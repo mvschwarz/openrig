@@ -6960,7 +6960,9 @@ export class QueueRepository {
    * The wait ends or moves as a local blocker's close would (decideBlockerClosed, the rule the hub shares): onto the one
    * live successor the handoff made on that host when someone else holds it, else released. A handoff to another host
    * names its successor there (`onward`): one on this daemon is checked here as a local successor would be; one on another
-   * registered host is waited on in turn, and read by the next check. Written only while the row still waits on the ref
+   * registered host is waited on in turn, and read by the next check. A successor on that host that was handed off again
+   * or canceled is waited on too: the next check reads it, and follows its own. One on this daemon that is held for a transfer to another
+   * host keeps the wait where it is: the transfer closes that copy without ending the waits on it. Written only while the row still waits on the ref
    * that was read, in the park it was in when the read went out (`parkTransitionId`, its newest transition then), and isn't
    * held for a transfer to another host, in one transaction: a second application, a claim, a resolve, a new park in
    * between (on the same ref too) or a transfer writes nothing.
@@ -6983,11 +6985,18 @@ export class QueueRepository {
         handedOffTo: item.handedOffTo && host ? `${item.handedOffTo}@${host}` : item.handedOffTo ?? null, handedOffFrom: null, claimedBy: null });
       const decide = (closed: WorkItem, successors: WorkItem[]) => decideBlockerClosed({ closed, waiting: work(row), successors,
         isPerson: (id) => this.isPersonAddress(id) });
-      const onSameHost = decide(work(input.remote, ref.hostId), (input.remote.successors ?? []).map((s) => work(s, ref.hostId)));
+      // A successor there that was handed off again, or canceled (as a finished queue transfer closes its copy), is waited
+      // on: the next check reads that row, which says whether the work went on. The only row the handoff made is its
+      // successor, even when a destination fallback moved it to another session.
+      const made = (input.remote.successors ?? [])
+        .map((s) => work(s.state === "handed-off" || s.state === "canceled" ? { ...s, state: "pending" } : s, ref.hostId));
+      const closed = work(input.remote, ref.hostId);
+      const onSameHost = decide(made.length === 1 ? { ...closed, handedOffTo: made[0]!.destination } : closed, made);
       let rebindTo = onSameHost.kind === "rebind" ? hostBlockerRef(ref.hostId, onSameHost.to) : null;
       const onward = input.onward;
       if (!rebindTo && onward && "ref" in onward) rebindTo = onward.ref;
       else if (!rebindTo && onward && "localId" in onward) {
+        if (this.transferFence(onward.localId)) return false;
         const local = this.getById(onward.localId, { waiting: false });
         // A handoff to this host names the session here it went to: compared as one of this host's. The row was identified
         // by its chain of record, so it is the handoff's successor even when a destination fallback moved it to another

@@ -5,7 +5,7 @@
 // the wait as it is, with the item's state unknown, and the wake the owner asked for stays its backstop.
 
 import { hostBlockerRef, parseHostBlockerRef } from "@openrig/work-rules/queue-blocker";
-import { isBlockerLive } from "@openrig/work-rules/queue-states";
+import { isBlockerLive, QUEUE_STATES } from "@openrig/work-rules/queue-states";
 import type { HostRegistryLoadResult, HttpHostEntry } from "./hosts/hosts-registry-reader.js";
 import { resolveQueueReadHost } from "./hosts/queue-route.js";
 import { loadLearnedHostBindings, type LearnedHostBindingsFile } from "./hosts/learned-host-bindings.js";
@@ -13,7 +13,7 @@ import { remoteJsonRequest } from "./hosts/remote-daemon-http.js";
 import { READ_THROUGH_TIMEOUT_MS } from "./hosts/read-through.js";
 import { getSelfHostId, resolvesToLocalHost } from "./hosts/fanout-contract.js";
 import { resolveStuckSweepIntervalSeconds } from "./queue-stuck-sweep.js";
-import type { QueueRepository } from "./queue-repository.js";
+import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { RemoteBlockerObservation } from "./queue-waiting.js";
 
 /** An answer larger than this reads as a remote error (the host read-through has no bound of its own). */
@@ -93,6 +93,8 @@ export function resolveRemoteBlockerHost(deps: RemoteHostReads, ref: { hostId: s
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+/** A state this daemon's rules know. Another host may run a newer daemon: a state it doesn't know decides nothing. */
+const knownState = (state: string): boolean => (QUEUE_STATES as readonly string[]).includes(state);
 
 /** One read of `ref`'s item from its host. Never throws. */
 export async function readRemoteBlocker(deps: RemoteHostReads, ref: { hostId: string; qitemId: string },
@@ -128,17 +130,22 @@ async function readFromHost(deps: RemoteHostReads, host: HttpHostEntry, ref: { h
   if (!payload || typeof payload.state !== "string") {
     return { kind: "unknown", failureClass: "remote-error", detail: `host '${ref.hostId}' answered without the item's state` };
   }
+  if (!knownState(payload.state)) {
+    return { kind: "unknown", failureClass: "remote-error", detail: `host '${ref.hostId}' answered with a state this daemon doesn't know: ${payload.state}` };
+  }
   // The queue read also answers a hub alias with the local item it names: that's another item, not this full id.
   if (payload.qitemId !== ref.qitemId || payload.hubQitemId !== undefined) {
     return { kind: "missing", detail: `host '${ref.hostId}' has no item ${ref.qitemId}; it answered with ${String(payload.qitemId)}` };
   }
-  // A missing face, or one that says the lookup failed, is no answer about the successor: never read as "none".
+  // A missing face, or one that says the lookup failed or names a state this daemon doesn't know, is no answer about the
+  // successor: never read as "none".
   const faceKnown = Array.isArray(payload.successors)
     && !(typeof payload.successorNote === "string" && payload.successorNote.startsWith(SUCCESSOR_LOOKUP_FAILED));
-  const successors = !faceKnown ? null : (payload.successors as Array<Record<string, unknown> | null>)
+  const made = !faceKnown ? null : (payload.successors as Array<Record<string, unknown> | null>)
     .filter((s): s is Record<string, unknown> => !!s && s.via === "handedOffFrom" && typeof s.qitemId === "string"
       && typeof s.destinationSession === "string" && typeof s.state === "string")
     .map((s) => ({ qitemId: s.qitemId as string, destinationSession: s.destinationSession as string, state: s.state as string }));
+  const successors = made?.every((s) => knownState(s.state)) ? made : null;
   const chainOfRecord = Array.isArray(payload.chainOfRecord) && payload.chainOfRecord.every((id) => typeof id === "string")
     ? payload.chainOfRecord as string[] : null;
   return { kind: "found", item: { qitemId: ref.qitemId, state: payload.state, destinationSession: text(payload.destinationSession) ?? "",
@@ -168,6 +175,13 @@ function descendsFrom(chain: string[] | null | undefined, qitemId: string): bool
   return last !== undefined && (last === qitemId || /^pushed:[^:]+:/.test(last) && last.slice(last.indexOf(":", 7) + 1) === qitemId);
 }
 
+/** Why a closed item decides nothing when it is the copy a finished queue transfer left behind (closed as superseded by the
+ *  same id on another host): the work went on there. Null for any other item. */
+function transferredAway(item: RemoteBlockerItem): OnwardUnknown | null {
+  if (item.state !== "canceled" || item.closureReason !== "superseded" || !item.closureTarget?.startsWith(`${item.qitemId}@`)) return null;
+  return { failureClass: "host-unresolved", detail: `${item.qitemId} was transferred to another host as ${item.closureTarget}; a wait isn't moved there` };
+}
+
 type OnwardUnknown = Omit<Extract<RemoteBlockerRead, { kind: "unknown" }>, "kind">;
 type OnwardSuccessor = { localId: string } | { ref: string } | null | { unknown: OnwardUnknown };
 
@@ -175,9 +189,10 @@ type OnwardSuccessor = { localId: string } | { ref: string } | null | { unknown:
  *  host in it is a name from the producing daemon's registry, so it doesn't say by itself which machine that is: a row on
  *  this daemon is the successor when it descends from the item (`localId`), whatever name the producer used; a host in
  *  this daemon's registry is followed (`ref`) only when its row descends from the item too. A row there that is live, or
- *  was handed off again, is followed: a later pass reads it there and follows its own successor. One that is closed there
- *  otherwise (done, canceled, failed, denied) is no successor (null: the wait is released). A name that isn't registered
- *  here is no successor (null: the wait is released, as before). Any other name, this daemon's own included, with no row
+ *  was handed off again, is followed: a later pass reads it there and follows its own successor. A row on this daemon that
+ *  was handed off again is followed on here (localSuccessor). One that is closed there otherwise (done, canceled, failed,
+ *  denied) is no successor (null: the wait is released), unless it was transferred to another host (its state is unknown).
+ *  A name that isn't registered here is no successor (null: the wait is released, as before). Any other name, this daemon's own included, with no row
  *  that descends from the item, or a host that can't be read, leaves the item's state unknown, and the wait as it is. */
 async function onwardSuccessor(deps: RemoteBlockerPassDeps, item: RemoteBlockerItem,
   readOnward: (host: HttpHostEntry, qitemId: string) => Promise<RemoteBlockerRead>): Promise<OnwardSuccessor> {
@@ -186,7 +201,7 @@ async function onwardSuccessor(deps: RemoteBlockerPassDeps, item: RemoteBlockerI
   if (!match) return null;
   const [, qitemId, hostId] = match as unknown as [string, string, string];
   const local = deps.repo.getById(qitemId, { waiting: false });
-  if (local && descendsFrom(local.chainOfRecord, item.qitemId)) return { localId: qitemId };
+  if (local && descendsFrom(local.chainOfRecord, item.qitemId)) return localSuccessor(deps, local, readOnward);
   const unrelated = (where: string) => ({ unknown: { failureClass: "host-unresolved" as const, detail: `the handoff names `
     + `${qitemId}@${hostId}, but ${where}: '${hostId}' may be another machine in the producing daemon's registry` } });
   const target = resolveRemoteBlockerHost(deps, { hostId, qitemId });
@@ -199,10 +214,26 @@ async function onwardSuccessor(deps: RemoteBlockerPassDeps, item: RemoteBlockerI
   const read = await readOnward(target.host, qitemId);
   if (read.kind === "unknown") return { unknown: { failureClass: read.failureClass, detail: read.detail } };
   if (read.kind === "found" && descendsFrom(read.item.chainOfRecord, item.qitemId)) {
+    const away = transferredAway(read.item);
+    if (away) return { unknown: away };
     return isBlockerLive(read.item.state) || read.item.state === "handed-off" ? { ref: hostBlockerRef(target.host.id, qitemId) } : null;
   }
   return unrelated(`host '${hostId}' here ` + (read.kind === "found"
     ? `has an item ${qitemId} that doesn't come from ${item.qitemId}` : `has no item ${qitemId}`));
+}
+
+/** The row on this daemon a wait moves to: `row`, or when it was handed off again, the row that handoff made (nothing here
+ *  moved this wait along with it: it wasn't waiting on `row` then). Whether that row is live is the apply's to decide. */
+async function localSuccessor(deps: RemoteBlockerPassDeps, row: QueueItem,
+  readOnward: (host: HttpHostEntry, qitemId: string) => Promise<RemoteBlockerRead>): Promise<OnwardSuccessor> {
+  if (row.state !== "handed-off") return { localId: row.qitemId };
+  // A destination fallback may have moved the row since, so the only row it made is the successor whatever its session.
+  const made = deps.repo.list({ handedOffFrom: row.qitemId });
+  const successors = made.length > 1 ? made.filter((r) => r.destinationSession === row.handedOffTo) : made;
+  if (successors.length === 1) return localSuccessor(deps, successors[0]!, readOnward);
+  if (made.length > 0) return { localId: row.qitemId };
+  return onwardSuccessor(deps, { qitemId: row.qitemId, state: row.state, destinationSession: row.destinationSession, handedOffTo: row.handedOffTo,
+    closureReason: row.closureReason, closureTarget: row.closureTarget, successors: [], chainOfRecord: row.chainOfRecord }, readOnward);
 }
 
 export interface RemoteBlockerPassDeps extends RemoteHostReads {
@@ -226,7 +257,11 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
     WHERE blocked_on >= 'host:' AND blocked_on < 'host;' AND state = 'blocked'`)
     .all() as Array<{ qitem_id: string; blocked_on: string }>;
   const waiting = new Map<string, string[]>();
-  for (const row of rows) if (parseHostBlockerRef(row.blocked_on)) waiting.set(row.blocked_on, [...(waiting.get(row.blocked_on) ?? []), row.qitem_id]);
+  for (const row of rows) {
+    const group = waiting.get(row.blocked_on);
+    if (group) group.push(row.qitem_id);
+    else if (parseHostBlockerRef(row.blocked_on)) waiting.set(row.blocked_on, [row.qitem_id]);
+  }
   const seen = repo.remoteBlockerObservations;
   for (const ref of [...seen.keys()]) if (!waiting.has(ref)) seen.delete(ref);
   if (waiting.size === 0) return;
@@ -260,12 +295,14 @@ export async function runRemoteBlockerPass(deps: RemoteBlockerPassDeps): Promise
       // The park each row is in as the read goes out: an answer ends that park only, never a later one on the same ref.
       const parks = waiting.get(ref)!.map((qitemId) => ({ qitemId, parkTransitionId: repo.newestTransitionId(qitemId) }));
       const answered = await Promise.race([readRemoteBlocker(deps, parsed, { signal: controller.signal }), deadline]);
-      // A handoff whose successors that host didn't give decides nothing: the wait keeps going, the item's state unknown.
+      // A handoff whose successors that host didn't give decides nothing, and neither does the copy a finished queue
+      // transfer left there: the wait keeps going, the item's state unknown.
+      const away = answered?.kind === "found" ? transferredAway(answered.item) : null;
       const read: RemoteBlockerRead = !answered
         ? { kind: "unknown", failureClass: "unreachable", detail: "the check's deadline passed before the host answered" }
         : answered.kind === "found" && answered.item.state === "handed-off" && !answered.item.successors
           ? { kind: "unknown", failureClass: "remote-error", detail: `host '${parsed.hostId}' didn't say which row its handoff of ${parsed.qitemId} made` }
-          : answered;
+          : away ? { kind: "unknown", ...away } : answered;
       // The item's own host is noted first, so an onward read of the same host that can't reach it keeps its backoff.
       if (read.kind !== "refused") noteHost(parsed.hostId, read.kind === "unknown" && read.failureClass === "unreachable", now());
       // A closed handoff to another host: its successor there is identified (and read) before the wait moves; one that

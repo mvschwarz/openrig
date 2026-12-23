@@ -2327,7 +2327,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--closure-target <target>", "Required for handed_off_to, escalation, and superseded; blocked_on park records use state=blocked with --blocked-on")
     .option("--closure-required-at <iso>", "Accept a revised closure deadline on an in-progress item; keeps the claim and records the old/new time and accepting actor")
     .option("--resolution <text>", "The outcome, stored on the row and shown by rig queue show. Needs --state done, canceled, denied, failed or handed-off, and non-blank text. Stored when the update closes an open row, after anything the row already has (a fallback line, an earlier outcome); a row that is already closed keeps what it has")
-    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. 'host:<host>/<qitem-id>' waits on a live item another registered host keeps: this daemon checks it on its stuck-sweep tick and returns the row to pending when it closes (--host still names where the row is). To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
+    .option("--blocked-on <blocker>", "For state=blocked: the blocker — a qitem id (must exist and be live), a human seat (FR-6 park; requires summary + evidence_ref), or a typed non-qitem gate 'fold:<what>' / 'auth:<what>' / 'external:<what>'. 'host:<host>/<qitem-id>' waits on a live item another registered host keeps: this daemon checks it on its stuck-sweep tick and returns the row to pending when it closes, or moves the wait to its successor when it was handed off (--host still names where the row is). To wait on a person, ask them with a row to their registered address (rig gateway human list) and block on that row, which their answer resolves; an unregistered human seat such as human@host asks no one and doesn't close by itself")
     .option("--wake-watchdog <jobId>", "For state=blocked: attach an existing live watchdog id targeting the row owner")
     .option("--wake-after <duration>", "For state=blocked: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--summary <text>", "Summary persisted onto the item, with or without a state change (a blank one isn't stored)")
@@ -2600,7 +2600,9 @@ Every deliberate HELD row should name its continuation and one live wake:
 A live blocker qitem supplied with --on also wakes the row when resolved.
 --on host:<host>/<qitem-id> waits on an item another registered host keeps:
 this daemon checks that host on its stuck-sweep tick and wakes the row when
-the item closes. Add --wake-after as a backstop in case that host can't be reached.
+the item closes. When the item is handed off, the wait follows it to its
+successor. Add --wake-after as a backstop in case that host can't be reached;
+rig queue resolve <qitemId> --decision "..." ends the wait by hand.
 
 --on external:<name> with no wake is an event-only hold: it stays visible, no
 reminder fires, and rig queue resolve <qitemId> --decision "..." ends it.
@@ -2666,7 +2668,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
   // in-progress on the SAME item) — never a closure, never a new owner.
   cmd
     .command("resolve <qitemId>")
-    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; qitem dependencies are not resolved by this command.")
+    .description("Resolve a qitem blocked on a human seat or a typed gate (external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host): records the decision or satisfaction evidence durably, unparks blocked -> in-progress, and nudges the owner. Non-closure; a wait on a qitem of this daemon is not resolved by this command.")
     .requiredOption("--decision <text>", "The human decision or typed-gate satisfaction evidence (non-empty; lands in transition_note + the audit row)")
     .option("--actor <session>", "(deprecated, ignored) resolver is derived from the seat env (X-OpenRig-Session)")
     .option("--bearer <token>", "Operator bearer token for the mission-control write gate (or set OPENRIG_AUTH_BEARER_TOKEN; loopback daemons without a configured bearer need none)")

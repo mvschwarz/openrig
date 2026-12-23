@@ -444,19 +444,29 @@ export function queueRoutes(opts: {
   /** #2739: a park on an outside condition (external:, fold:, auth:) with no timed wake. That blocker isn't a row that
    *  can finish, so no timer or watchdog will wake the owner: the reply says so and names the two existing ways out.
    *  Read from the row's own waiting view, the one `rig queue show` reports. Context, not a refusal: the park stands. */
-  function parkWithoutWakeAdvisory(item: QueueItem) {
+  function parkWithoutWakeAdvisory(item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>> = null) {
     if (item.state !== "blocked" || !isTypedGateBlocker(item.blockedOn) || item.waiting?.nextBackstop.mechanism !== NO_TIMED_BACKSTOP) return null;
     // Another host's item is checked by this daemon, so only a host that can't be reached leaves the owner without a wake.
     const remote = parseHostBlockerRef(item.blockedOn);
+    const uncheckable = remote && remoteBlockerUncheckable(item, check);
     return {
       code: "park_without_wake",
       qitemId: item.qitemId,
       blockedOn: item.blockedOn,
-      message: remote
-        ? `No wake is set for this park: this daemon checks ${remote.hostId} for ${remote.qitemId} every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes, but there is no timed backstop: nothing wakes ${item.destinationSession} while ${remote.hostId} can't be reached. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>).`
+      message: uncheckable
+        ? `No wake is set for this park: OpenRig can't check ${remote.qitemId} on ${remote.hostId} from here until that host's entry can be read through, so nothing wakes ${item.destinationSession} while ${item.qitemId} waits on it. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). ${endRemoteWait(item)}`
+        : remote
+        ? `No wake is set for this park: this daemon checks ${remote.hostId} for ${remote.qitemId} every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes, but there is no timed backstop: nothing wakes ${item.destinationSession} while ${remote.hostId} can't be reached. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). ${endRemoteWait(item)}`
         : `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
+  /** Whether the park check found that this daemon can't read the item's host at all: an ssh or pull-only entry, or an
+   *  unreadable registry. Only about the blocker the row waits on. */
+  function remoteBlockerUncheckable(item: QueueItem, check: Awaited<ReturnType<typeof remoteBlockerParkCheck>>): boolean {
+    return !!check && "unknown" in check && check.unknown.blockedOn === item.blockedOn && check.unknown.failureClass === "host-unresolved";
+  }
+  /** How a wait on another host's item is ended by hand. */
+  const endRemoteWait = (item: QueueItem): string => `To end the wait yourself, run rig queue resolve ${item.qitemId} --decision <evidence>.`;
   /** Whether a timer or watchdog the owner asked for is armed for this park, as the row's park wake reads it. */
   function backstopArmed(repo: QueueRepository, qitemId: string): boolean {
     try {
@@ -516,7 +526,9 @@ export function queueRoutes(opts: {
       blockerHost,
       failureClass,
       detail,
-      message: `${item.blockedOn} is parked on, but its state is unknown: host '${blockerHost}' gave no answer about it (${failureClass}: ${detail}). This daemon checks ${blockerHost} again every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes; backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}.`,
+      message: remoteBlockerUncheckable(item, check)
+        ? `${item.blockedOn} is parked on, but OpenRig can't check that item from here until host '${blockerHost}' can be read through (${failureClass}: ${detail}). This daemon looks at that entry again every ${resolveStuckSweepIntervalSeconds()}s; until then only a wake you set brings ${item.qitemId} back (backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}). ${endRemoteWait(item)}`
+        : `${item.blockedOn} is parked on, but its state is unknown: host '${blockerHost}' gave no answer about it (${failureClass}: ${detail}). This daemon checks ${blockerHost} again every ${resolveStuckSweepIntervalSeconds()}s and resumes ${item.qitemId} when that item closes; backstop: ${backstopArmed(repo, item.qitemId) ? "armed" : "none"}.`,
     };
   }
   /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
@@ -1792,6 +1804,8 @@ export function queueRoutes(opts: {
           return remoteBlocker.refusal;
         }
         const decided = decision;
+        // The blocker's read above was awaited: a runtime switch may have retired this occupant meanwhile.
+        if (parseHostBlockerRef(body.blockedOn)) { const held = switchCustody(c, sourceSession); if (held) return held; }
         try {
           item = await getRepo(c).create({
           qitemId: finalId,
@@ -1900,7 +1914,7 @@ export function queueRoutes(opts: {
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
         sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
-        parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
+        parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
@@ -2476,14 +2490,15 @@ export function queueRoutes(opts: {
       // that names no blocker keeps the row's own (a claimed row's previous one included): that one is read when it is
       // another host's, and the write is given exactly the reference that was read.
       let parkBlockedOn = body.blockedOn;
-      let keptRead: { qitemId: string; state: QueueState; blockedOn: string } | null = null;
-      if (body.state === "blocked" && body.blockedOn == null) {
+      let readRow: { qitemId: string; state: QueueState; blockedOn: string; kept: boolean; transitionId: number } | null = null;
+      if (body.state === "blocked") {
         const preview = byIdWriteTarget(getRepo(c).db, qitemId, sender);
         const row = "error" in preview ? null : getRepo(c).getById(preview.qitemId, { waiting: false });
-        const kept = row ? getRepo(c).effectiveBlockedOn(row, { state: "blocked" }) : null;
-        if (row && kept && parseHostBlockerRef(kept)) {
-          parkBlockedOn = kept;
-          keptRead = { qitemId: row.qitemId, state: row.state, blockedOn: kept };
+        const kept = body.blockedOn == null;
+        const ref = kept ? row && getRepo(c).effectiveBlockedOn(row, { state: "blocked" }) : body.blockedOn;
+        if (row && ref && parseHostBlockerRef(ref)) {
+          parkBlockedOn = ref;
+          readRow = { qitemId: row.qitemId, state: row.state, blockedOn: ref, kept, transitionId: getRepo(c).newestTransitionId(row.qitemId) };
         }
       }
       const remoteBlocker = body.state === "blocked" ? await remoteBlockerParkCheck(c, parkBlockedOn) : null;
@@ -2495,14 +2510,20 @@ export function queueRoutes(opts: {
         const { status, ...refusal } = target;
         return c.json(refusal, status);
       }
-      if (keptRead) {
-        // The kept blocker was read on its host above: write it only if the row still keeps that one, in the state it had.
-        const now = target.qitemId === keptRead.qitemId ? getRepo(c).getById(target.qitemId, { waiting: false }) : null;
-        if (!now || now.state !== keptRead.state || getRepo(c).effectiveBlockedOn(now, { state: "blocked" }) !== keptRead.blockedOn) {
+      if (readRow) {
+        // The blocker was read on its host above. A kept one is written only if the row still keeps it, in the state it had;
+        // and when anything newer was recorded on a parked row, a newer park above all, this one is refused: that park
+        // stays, with its timer, whichever blocker this one names.
+        const now = target.qitemId === readRow.qitemId ? getRepo(c).getById(target.qitemId, { waiting: false }) : null;
+        const keptChanged = readRow.kept && (!now || now.state !== readRow.state || getRepo(c).effectiveBlockedOn(now, { state: "blocked" }) !== readRow.blockedOn);
+        if (keptChanged || (now?.state === "blocked" && getRepo(c).newestTransitionId(now.qitemId) !== readRow.transitionId)) {
           throw new QueueRepositoryError("qitem_state_changed",
-            `qitem ${target.qitemId} changed while its blocker ${keptRead.blockedOn} was read on its host; nothing was written`,
-            { expectedState: keptRead.state, currentState: now?.state ?? null, rejectedBlocker: keptRead.blockedOn });
+            `qitem ${target.qitemId} changed while its blocker ${readRow.blockedOn} was read on its host; nothing was written`,
+            { expectedState: readRow.state, currentState: now?.state ?? null, rejectedBlocker: readRow.blockedOn });
         }
+        // The same read left time for a runtime switch to retire this occupant.
+        const held = switchCustody(c, actorSession);
+        if (held) return held;
       }
       const item = getRepo(c).update({
         qitemId: target.qitemId,
@@ -2528,7 +2549,7 @@ export function queueRoutes(opts: {
         ...resolveQueueWriterIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
-      const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
+      const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item, remoteBlocker) : null,
         body.state === "blocked" ? blankBlockerAdvisory(item) : null, body.state === "blocked" ? blockerNoLocalItemAdvisory(getRepo(c), item) : null,
         remoteBlockerUnknownAdvisory(getRepo(c), item, remoteBlocker),
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),

@@ -13,6 +13,8 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import type { HostRegistry, HostRegistryLoadResult } from "../src/domain/hosts/hosts-registry-reader.js";
 import { runRemoteBlockerPass } from "../src/domain/remote-blocker.js";
+import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
+import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const REGISTRY: HostRegistry = {
@@ -24,7 +26,7 @@ const REGISTRY: HostRegistry = {
 const NO_BINDINGS = { version: 1 as const, bindings: {} };
 const INTERVAL = 300;
 
-type Daemon = { db: Database.Database; repo: QueueRepository; app: Hono };
+type Daemon = { db: Database.Database; bus: EventBus; repo: QueueRepository; app: Hono };
 
 function makeDaemon(fetchImpl?: typeof fetch): Daemon {
   const db = createAllMigrationsTestDb();
@@ -36,13 +38,14 @@ function makeDaemon(fetchImpl?: typeof fetch): Daemon {
     const set = c.set.bind(c) as (k: string, v: unknown) => void;
     set("eventBus", bus);
     set("queueRepo", repo);
+    set("db", db);
     set("hostRegistryLoader", () => registry());
     set("hostBindingsLoader", () => NO_BINDINGS);
     if (fetchImpl) set("remoteFetchImpl", fetchImpl);
     await next();
   });
   app.route("/api/queue", queueRoutes());
-  return { db, repo, app };
+  return { db, bus, repo, app };
 }
 
 let far: Daemon;
@@ -88,9 +91,9 @@ afterEach(() => {
   for (const d of [far, near, home]) d.db.close();
 });
 
-async function post(app: Hono, path: string, body: Record<string, unknown>, session = "worker@rig") {
+async function post(app: Hono, path: string, body: Record<string, unknown>, session = "worker@rig", headers: Record<string, string> = {}) {
   const response = await app.request(path, {
-    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": session }, body: JSON.stringify(body),
+    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": session, ...headers }, body: JSON.stringify(body),
   });
   return { status: response.status, body: await response.json() as Record<string, any> };
 }
@@ -358,6 +361,100 @@ describe("a park on host:<host>/<id> (the reference and the park check)", () => 
     expect(home.repo.getById(id, { waiting: false })).toMatchObject({ state: "blocked", blockedOn: "qitem-other" });
     expect(notes(id).at(-1)).toBe("parked");
   });
+
+  // The newer park is on the same reference, so only its transition tells it from the one that was there before the read.
+  it.each([["with no blockedOn", false], ["naming the same blocker", true]] as const)(
+    "a delayed re-park %s, whose row was parked again while the host was read → 409 qitem_state_changed, the newer park keeps its timer", async (_case, named) => {
+      const upstream = await remoteItem();
+      const id = await waiter();
+      const ref = `host:far/${upstream}`;
+      parkDirect(id, ref);
+      beforeAnswer = () => parkDirect(id, ref, { wakeAfterSeconds: 60 });
+      const { status, body } = await post(home.app, `/api/queue/${id}/update`,
+        { state: "blocked", transitionNote: "the older request", wakeAfterSeconds: 1800, ...(named ? { blockedOn: ref } : {}) });
+      expect(status).toBe(409);
+      expect(body).toMatchObject({ error: "qitem_state_changed" });
+      expect(notes(id).at(-1)).toBe("parked");
+      const timer = home.repo.getParkWakeStatus(id)!;
+      expect(timer).toMatchObject({ kind: "timer", live: true });
+      expect(new WatchdogJobsRepository(home.db).getById(timer.ref)).toMatchObject({ intervalSeconds: 60 });
+    });
+
+  it("a park naming a host: blocker on a row that was only claimed again while the host was read still parks", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    beforeAnswer = () => { home.repo.claim({ qitemId: id, destinationSession: "worker@rig" }); };
+    const { status, body } = await park(id, `host:far/${upstream}`);
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+  });
+
+  // A runtime switch that commits while the blocker is read retires the occupant that asked: its write is refused.
+  const retire = (seat: string) => {
+    home.db.pragma("foreign_keys = OFF"); // the switch's node row doesn't matter here
+    home.db.prepare(`INSERT INTO seat_runtime_switches (id, node_id, canonical_session, staging_session, predecessor_pane, successor_pane,
+      predecessor_generation, successor_generation, from_runtime, to_runtime, phase, reason, plan_json, deadline_at, committed_at)
+      VALUES ('sw1', 'node-1', ?, 'openrig-switch-sw1', '%0', '%5', 'gen-old', 'gen-new', 'codex', 'claude-code', 'finished', 'limit', '{}',
+      '2026-12-14T03:00:00Z', '2026-12-14T00:00:01.000Z')`).run(seat);
+    home.db.pragma("foreign_keys = ON");
+  };
+  const OLD = { "X-OpenRig-Occupant-Generation": "gen-old" };
+
+  it("a park whose occupant is retired by a runtime switch while the host is read → 409 occupant_retired_by_switch, nothing written", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    const before = transitionCount(id);
+    beforeAnswer = () => { retire("worker@rig"); };
+    const { status, body } = await post(home.app, `/api/queue/${id}/update`,
+      { state: "blocked", blockedOn: `host:far/${upstream}`, transitionNote: "parked" }, "worker@rig", OLD);
+    expect(status).toBe(409);
+    expect(body).toMatchObject({ error: "occupant_retired_by_switch" });
+    expect(home.repo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+    expect(transitionCount(id)).toBe(before);
+  });
+
+  it("a create that starts parked, whose occupant is retired by a runtime switch while the host is read → 409 occupant_retired_by_switch, no row", async () => {
+    const upstream = await remoteItem();
+    beforeAnswer = () => { retire("orch@rig"); };
+    const { status, body } = await post(home.app, "/api/queue/create", { sourceSession: "orch@rig", destinationSession: "worker@rig",
+      body: "starts parked", blockedOn: `host:far/${upstream}`, nudge: false }, "orch@rig", OLD);
+    expect(status).toBe(409);
+    expect(body).toMatchObject({ error: "occupant_retired_by_switch" });
+    expect(home.db.prepare("SELECT COUNT(*) AS n FROM queue_items").get()).toEqual({ n: 0 });
+  });
+
+  it.each([["ssh", { id: "shell", transport: "ssh" as const, target: "shell.test" }],
+    ["pull-only", { id: "shell", transport: "http" as const, url: "http://shell.test", queue_delivery: "pull" as const }]] as const)(
+    "a park and a create on a host with an %s entry say OpenRig can't check the item from here, and how to end the wait", async (_case, entry) => {
+      registry = () => ({ ok: true, registry: { hosts: [...REGISTRY.hosts, entry] } as HostRegistry });
+      const id = await waiter();
+      const parked = (await park(id, "host:shell/qitem-x")).body;
+      const created = (await post(home.app, "/api/queue/create", { sourceSession: "orch@rig", destinationSession: "worker@rig",
+        body: "starts parked", blockedOn: "host:shell/qitem-x", nudge: false }, "orch@rig")).body;
+      for (const row of [parked, created]) {
+        expect(row).toMatchObject({ state: "blocked", blockedOn: "host:shell/qitem-x" });
+        for (const code of ["remote_blocker_state_unknown", "park_without_wake"]) {
+          const { message } = advisory(row, code);
+          expect(message).toContain("OpenRig can't check");
+          expect(message).toContain("from here until");
+          expect(message).toContain(`rig queue resolve ${row.qitemId} --decision`);
+          expect(message).not.toContain("when that item closes");
+        }
+      }
+    });
+
+  it("a wait on another host's item is ended by resolve, whose refusal names host: with the other gates", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    const contract = new MissionControlWriteContract({ db: home.db, eventBus: home.bus, queueRepo: home.repo,
+      actionLog: new MissionControlActionLog(home.db) });
+    await contract.act({ verb: "resolve", qitemId: id, actorSession: "worker@rig", decision: "far finished it by hand", notify: false });
+    expect(home.repo.getById(id)).toMatchObject({ state: "in-progress", blockedOn: null });
+    await expect(contract.act({ verb: "resolve", qitemId: id, actorSession: "worker@rig", decision: "again", notify: false }))
+      .rejects.toThrow("external:, fold:, auth: or host: gate");
+  });
 });
 
 describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
@@ -511,6 +608,193 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     await pass();
     expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${created.qitemId}` });
     expect(calls).toEqual([`http://near.test/api/queue/${succ}`]);
+  });
+
+  // Reconciliation closes the copy a finished transfer left behind as superseded by the same id on the destination host.
+  const transferAway = (on: Daemon, qitemId: string) => on.db.prepare(`UPDATE queue_items SET state = 'canceled', closure_reason = 'superseded',
+    closure_target = ? WHERE qitem_id = ?`).run(`${qitemId}@elsewhere`, qitemId);
+
+  it("pass: handed off on the same host to a successor that was handed off again → waits on it there, then on its successor", async () => {
+    const upstream = await remoteItem();
+    const { created: first } = await far.repo.handoff({ qitemId: upstream, fromSession: "builder@rig", toSession: "dev@rig", nudge: false });
+    far.repo.claim({ qitemId: first.qitemId, destinationSession: "dev@rig" });
+    const { created: second } = await far.repo.handoff({ qitemId: first.qitemId, fromSession: "dev@rig", toSession: "ops@rig", nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${first.qitemId}` });
+    clock += INTERVAL * 1000;
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${second.qitemId}` });
+    expect(wakeIntents(id)).toBe(0);
+  });
+
+  // Its host's face gives a successor's state, not why it closed: the wait moves to it, and the next check reads that row.
+  it.each([["transferred to another host by a finished queue transfer → the wait stays there, its state unknown", true],
+    ["canceled → release once that is read", false]] as const)(
+    "pass: handed off on the same host to a successor that was %s", async (_case, transferred) => {
+      const upstream = await remoteItem();
+      const { created: successor } = await far.repo.handoff({ qitemId: upstream, fromSession: "builder@rig", toSession: "dev@rig", nudge: false });
+      if (transferred) transferAway(far, successor.qitemId);
+      else far.repo.update({ qitemId: successor.qitemId, actorSession: "dev@rig", state: "canceled", transitionNote: "not needed" });
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${successor.qitemId}` });
+      clock += INTERVAL * 1000;
+      await pass();
+      if (!transferred) return void expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${successor.qitemId}` });
+      expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "host-unresolved" });
+      expect(wakeIntents(id)).toBe(0);
+    });
+
+  it.each([["still open", false], ["handed off again from there", true]] as const)(
+    "pass: handed off on the same host to a successor that a destination fallback moved to another session, %s → waits on it there", async (_case, again) => {
+      const upstream = await remoteItem();
+      const { created: successor } = await far.repo.handoff({ qitemId: upstream, fromSession: "builder@rig", toSession: "gone@rig", nudge: false });
+      far.repo.routeToFallback(successor.qitemId, "dev@rig", "gone@rig is unreachable");
+      if (again) {
+        far.repo.claim({ qitemId: successor.qitemId, destinationSession: "dev@rig" });
+        await far.repo.handoff({ qitemId: successor.qitemId, fromSession: "dev@rig", toSession: "ops@rig", nudge: false });
+      }
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${successor.qitemId}` });
+      expect(wakeIntents(id)).toBe(0);
+    });
+
+  it("pass: a successor on this host that was handed off again here, and whose own successor a destination fallback moved → rebind to that row", async () => {
+    const upstream = await remoteItem();
+    const first = await home.repo.create({ sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on here",
+      chainOfRecord: [upstream], nudge: false });
+    home.repo.claim({ qitemId: first.qitemId, destinationSession: "dev@rig" });
+    const { created: second } = await home.repo.handoff({ qitemId: first.qitemId, fromSession: "dev@rig", toSession: "gone@rig", nudge: false });
+    home.repo.routeToFallback(second.qitemId, "ops@rig", "gone@rig is unreachable");
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${first.qitemId}@home`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: second.qitemId });
+  });
+
+  it("pass: a successor on this host that was handed off again here → rebind to the row it was handed to", async () => {
+    const upstream = await remoteItem();
+    const first = await home.repo.create({ sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on here",
+      chainOfRecord: [upstream], nudge: false });
+    home.repo.claim({ qitemId: first.qitemId, destinationSession: "dev@rig" });
+    const { created: second } = await home.repo.handoff({ qitemId: first.qitemId, fromSession: "dev@rig", toSession: "ops@rig", nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${first.qitemId}@home`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: second.qitemId });
+    expect(wakeIntents(id)).toBe(0);
+  });
+
+  it("pass: a successor on this host that was handed off again to another registered host → waits on host:<that host>/<id>", async () => {
+    const upstream = await remoteItem();
+    const first = await home.repo.create({ sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on here",
+      chainOfRecord: [upstream], nudge: false });
+    const next = "qitem-20261214000000-onnear02";
+    await near.repo.create({ qitemId: next, sourceSession: "dev@rig", destinationSession: "ops@rig", body: "carried on near",
+      chainOfRecord: [upstream, first.qitemId], nudge: false });
+    home.db.prepare(`UPDATE queue_items SET state = 'handed-off', handed_off_to = 'ops@rig', closure_reason = 'handed_off_to',
+      closure_target = ? WHERE qitem_id = ?`).run(`${next}@near`, first.qitemId);
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${first.qitemId}@home`);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:near/${next}` });
+  });
+
+  it("pass: a successor on this host that is held for a transfer to another host → the wait stays on host:far/<id>", async () => {
+    const upstream = await remoteItem();
+    const successor = await home.repo.create({ sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on here",
+      chainOfRecord: [upstream], nudge: false });
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${successor.qitemId}@home`);
+    const unfenced = home.repo.transferFence.bind(home.repo);
+    let held = true;
+    vi.spyOn(home.repo, "transferFence").mockImplementation((qitemId: string) => held && qitemId === successor.qitemId
+      ? { fenced: true as const, destinationHostId: "near", archiveDigest: "d".repeat(64), reconciledAt: null } : unfenced(qitemId));
+    const before = transitionCount(id);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(transitionCount(id)).toBe(before);
+    held = false;
+    clock += INTERVAL * 1000;
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: successor.qitemId });
+  });
+
+  it.each([["the item", (b: Record<string, any>) => { b.state = "archived"; }],
+    ["its handoff's successor", (b: Record<string, any>) => { b.successors[0].state = "archived"; }]] as const)(
+    "pass: a state this daemon doesn't know for %s → the wait stays, its state unknown (remote-error)", async (_case, change) => {
+      const upstream = await remoteItem();
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`);
+      await far.repo.handoff({ qitemId: upstream, fromSession: "builder@rig", toSession: "dev@rig", nudge: false });
+      respond = async (_u, real) => { const b = await (await real()).json() as Record<string, any>; change(b); return json(b); };
+      const before = transitionCount(id);
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+      expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "remote-error", state: null });
+      expect(transitionCount(id)).toBe(before);
+    });
+
+  it("pass: the item was transferred to another host by a finished queue transfer → the wait stays, its state unknown", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    transferAway(far, upstream);
+    const before = transitionCount(id);
+    await pass();
+    expect(home.repo.getById(id)!.waiting!.blocker!.remote).toMatchObject({ status: "unknown", reason: "host-unresolved", state: null });
+    expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+    expect(transitionCount(id)).toBe(before);
+  });
+
+  it("pass: the onward host's successor was transferred away by a finished queue transfer → the wait stays, its state unknown", async () => {
+    const upstream = await remoteItem();
+    const succ = "qitem-20261214000000-movedoff";
+    await near.repo.create({ qitemId: succ, sourceSession: "builder@rig", destinationSession: "dev@rig", body: "carried on near",
+      chainOfRecord: [upstream], nudge: false });
+    transferAway(near, succ);
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    handOffFar(upstream, `${succ}@near`);
+    const before = transitionCount(id);
+    await pass();
+    expectWaitKept(id, upstream, before);
+  });
+
+  it("pass: an item superseded by another item (not a transfer) still releases", async () => {
+    const upstream = await remoteItem();
+    const id = await waiter();
+    parkDirect(id, `host:far/${upstream}`);
+    far.db.prepare("UPDATE queue_items SET state = 'canceled', closure_reason = 'superseded', closure_target = 'qitem-other' WHERE qitem_id = ?").run(upstream);
+    await pass();
+    expect(home.repo.getById(id)).toMatchObject({ state: "pending", blockedOn: null });
+  });
+
+  it("pass: grouping the rows that wait on one item doesn't copy the group for each row", async () => {
+    const upstream = await remoteItem();
+    const rows = 2_000;
+    const insert = home.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, blocked_on, body)
+      VALUES (?, '2026-12-14T00:00:00.000Z', '2026-12-14T00:00:00.000Z', 'orch@rig', 'worker@rig', 'blocked', ?, 'waits')`);
+    home.db.transaction(() => { for (let i = 0; i < rows; i++) insert.run(`qitem-many-${i}`, `host:far/${upstream}`); })();
+    // Every copy of a group iterates it: count the ids iterated while the pass groups its rows (it reads nothing here).
+    let iterated = 0;
+    const iterate = Array.prototype[Symbol.iterator];
+    Array.prototype[Symbol.iterator] = function (this: unknown[]) {
+      if (typeof this[0] === "string" && this[0].startsWith("qitem-many-")) iterated += this.length;
+      return iterate.call(this);
+    } as typeof iterate;
+    try { await pass({ maxReads: 0 }); } finally { Array.prototype[Symbol.iterator] = iterate; }
+    expect(iterated).toBeLessThanOrEqual(rows);
   });
 
   it("pass: handed off to a host that isn't registered → release", async () => {
@@ -1012,7 +1296,7 @@ describe("the backstop a host: park keeps", () => {
     const noWake = advisory(bare.body, "park_without_wake");
     expect(noWake.message).toContain("far");
     expect(noWake.message).toContain(`every ${INTERVAL}s`);
-    expect(noWake.message).not.toContain("rig queue resolve");
+    expect(noWake.message).toContain(`rig queue resolve ${bare.body.qitemId} --decision`);
   });
 
   it("a create that starts parked on host:… with wakeAfterSeconds → backstopArmed true", async () => {

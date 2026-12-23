@@ -461,24 +461,31 @@ message-passing closure (never 2PC).**
   (`work-rules/src/queue-blocker.ts:2`, `:18`): no local lookup, no `blocker`
   wake arm, and no `blocker_no_local_item` advisory. The
   park route reads the item from its host first
-  (`remoteBlockerParkCheck`, `routes/queue.ts:481`): an unknown host, no host
+  (`remoteBlockerParkCheck`, `routes/queue.ts:491`): an unknown host, no host
   registry at all, this daemon itself, a missing item or a closed one is
   refused as a local blocker is; no answer (unreachable, auth-failed,
   remote-error), an unreadable registry, or a pull or ssh entry
   (`host-unresolved`) still parks, with the `remote_blocker_state_unknown`
   advisory. A `host-unresolved` entry is resolved again on each pass, and its
   item is read only once the entry can be read through; until then the
-  owner's `--wake-after` or `--wake-watchdog` is the only wake. Nothing is pushed
-  between daemons: `runRemoteBlockerPass` (`domain/remote-blocker.ts:221`)
+  owner's `--wake-after` or `--wake-watchdog` is the only wake, and the reply
+  says so and names `rig queue resolve`, which ends any such wait by hand. A
+  park made while the read was out stays, and a runtime switch committed
+  meanwhile refuses the write. Nothing is pushed
+  between daemons: `runRemoteBlockerPass` (`domain/remote-blocker.ts:252`)
   runs on the stuck-sweep tick with its own in-flight flag
   (`index.ts:225`), at most 50 reads per pass under a 60 s deadline, one read
   per ref, and a per-host backoff capped at 1 h after an unreachable read. A
   closed item ends or moves the wait through the same per-row step as a local
   blocker's close (`applyRemoteBlockerOutcome` →
-  `releaseOrRebindWaiter`, `queue-repository.ts:6968`, `:6886`; a session
+  `releaseOrRebindWaiter`, `queue-repository.ts:6970`, `:6886`; a session
   on that host is never the waiting row's owner), fenced on
-  `state = 'blocked' AND blocked_on = <ref>`; a 404 found by a pass, or a
-  handoff whose host doesn't say which row it made, keeps the wait. What was
+  `state = 'blocked' AND blocked_on = <ref>`. The wait follows a handoff to a
+  live successor, or to one that was handed off again and on to its own. A 404
+  found by a pass, a state this daemon doesn't know, a handoff whose host
+  doesn't say which row it made, the copy a finished queue transfer closed (of
+  the item or of its successor), or
+  a successor here that is held for a transfer keeps the wait. What was
   last read is in memory only, shown as `waiting.blocker.remote`
   (`unknown`/`unchecked` after a restart until the boot pass), and a `host:` park's response carries `backstopArmed` for the
   `--wake-after`/`--wake-watchdog` that covers an unreachable host.
