@@ -129,6 +129,22 @@ function executionKeys(lines: ReturnType<typeof executionContentLines>): string[
 }
 
 describe("mission execution story — readable rows over the shipped projections", () => {
+  it("joins the earliest matching row when slice ids and directories overlap", () => {
+    const fixture = executionFixture(1);
+    fixture.q2_sequencing = [
+      { slice_id: "other", dir: "01-slice", source: { wave_map_row: "first-directory-match" } },
+      { slice_id: "OPR.0.5.8.1", dir: "other", source: { wave_map_row: "later-id-match" } },
+    ];
+    fixture.q1_lanes = [
+      { slice: "01-slice", qitem_id: "first", seat: "first-seat" },
+      { slice: "OPR.0.5.8.1", qitem_id: "later", seat: "later-seat" },
+    ];
+    const body = text(executionContentLines(fixture, executionScopes(1), [], "slice:OPR.0.5.8.1", 160));
+    expect(body).toContain("first-directory-match");
+    expect(body).toContain("first-seat");
+    expect(body).not.toContain("later-id-match");
+    expect(body).not.toContain("later-seat");
+  });
   it("keeps project daemon N/A out of lineage gaps and the SCOPES progress strip", () => {
     const fixture = executionFixture(1);
     fixture.q1_lanes = [];

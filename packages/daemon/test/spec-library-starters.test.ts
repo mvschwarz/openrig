@@ -780,4 +780,10 @@ describe("Starter specs", () => {
       expect(orchestrationSkill).not.toContain(demoSeat);
     }
   });
+
+  it("kernel culture does not cite the unshipped building-agent-software skill", () => {
+    const kernelCulture = readFileSync(join(SPECS_ROOT, "rigs/launch/kernel/culture/CULTURE.md"), "utf-8").replace(/\s+/g, " ");
+    expect(kernelCulture).toMatch(/3-part error \(fact \/ reason \/ fix\)/);
+    expect(kernelCulture).not.toContain("building-agent-software");
+  });
 });

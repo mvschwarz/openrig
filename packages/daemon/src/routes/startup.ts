@@ -14,7 +14,7 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import type { SnapshotCapture } from "../domain/snapshot-capture.js";
-import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
+import { restoreLaunchCwd, type RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import type { RuntimeAdapter } from "../domain/runtime-adapter.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
 import type { ResumeMetadataRefresher } from "../domain/resume-metadata-refresher.js";
@@ -39,7 +39,7 @@ import { seatLifecycleService } from "./seat.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { CLAUDE_DEFAULT_MODE, NativePermissionStore } from "../domain/native-permission-store.js";
-import { readSeatEffort } from "../domain/seat-effort.js";
+import { readSeatEffort, resolveSeatEffort } from "../domain/seat-effort.js";
 
 export const startupRoutes = new Hono();
 startupRoutes.use("*", async (c, next) => {
@@ -82,7 +82,8 @@ function sharedHistoryDeps(c: Context) {
     restoreOrchestrator: dep<RestoreOrchestrator>(c, "restoreOrchestrator") };
 }
 
-type HistoryRefs = { snapshotId: string; historySessionId: string; retained?: true };
+/** `keepModel`, original-only: a model for this launch only (the one the original ran), bound by the review's revision. */
+type HistoryRefs = { snapshotId: string; historySessionId: string; retained?: true; keepModel?: string };
 type SelectedState = { review: string; native: string } | { permissionUnavailable: true };
 
 /** The captured locator must still name the registry's same native history.
@@ -149,7 +150,9 @@ function selectedState(c: Context, rigId: string, nodeId: string, refs: HistoryR
     activeOccupant: data.activeOccupantsByNode?.[nodeId] ?? null,
     legacyOccupant: data.activeSessionIdByNode?.[nodeId] ?? null,
     rosterIncludes: data.topologyRoster?.intendedNodeIds.includes(nodeId) ?? null };
-  const { status: _status, last_seen_at: _seen, startup_status: _startup, ...stableSource } = source;
+  // ended_at moves with status: a trigger sets it when this launch supersedes a selected row that hadn't ended (a detached
+  // row after a reboot), so it isn't a change to the selected source either.
+  const { status: _status, last_seen_at: _seen, startup_status: _startup, ended_at: _ended, ...stableSource } = source;
   const context = one("SELECT * FROM node_startup_context WHERE node_id = ?", nodeId);
   const permissions = one("SELECT * FROM node_permission_selections WHERE node_id = ?", nodeId);
   let permissionPlan: ReturnType<typeof selectedPermissionFacts>;
@@ -166,8 +169,9 @@ function selectedState(c: Context, rigId: string, nodeId: string, refs: HistoryR
   const histories = db.prepare("SELECT id, status, resume_type, resume_token, restore_policy FROM sessions WHERE node_id = ? ORDER BY id").all(nodeId);
   const binding = one("SELECT * FROM bindings WHERE node_id = ?", nodeId);
   const occupancy = readFreshOccupantRelations(db, rigId)[nodeId] ?? null;
+  // A kept model is part of what was reviewed; without one, nothing is added.
   const review = createHash("sha256").update(JSON.stringify({ stable, histories, binding, occupancy,
-    snapshotId: snapshot.id, historySessionId: refs.historySessionId })).digest("hex");
+    snapshotId: snapshot.id, historySessionId: refs.historySessionId, ...(refs.keepModel ? { keepModel: refs.keepModel } : {}) })).digest("hex");
   return { review, native };
 }
 
@@ -196,12 +200,41 @@ function selectedRuntimeHome(c: Context, node: Node, snapshot: Snapshot, history
     uses };
 }
 
+/** The seat's reference in its current rig, which the seat lifecycle resolves to this seat alone: its canonical address, or for
+ *  a seat with no pod, its logical id at its rig. A name the seat last ran under can't stand in for it: that can be any name
+ *  the seat was given, another rig's spelling included. Nor can a flat seat's derived terminal name, which the lifecycle
+ *  matches only against seats' latest session names. Which name a launch starts under is the launcher's, not this. */
+function seatRef(rig: RigWithRelations, node: Node) {
+  const dot = node.logicalId.indexOf(".");
+  return dot > 0 && dot < node.logicalId.length - 1
+    ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
+    : `${node.logicalId}@${rig.rig.name}`;
+}
+
 async function observeSeat(c: Context, rig: RigWithRelations, node: Node) {
   const dot = node.logicalId.indexOf(".");
-  const name = sessions(c).getBindingForNode(node.id)?.tmuxSession ?? (node.podId && dot > 0
+  // Where restore would launch the seat: its binding's name, else the name its newest OpenRig-launched session ran under
+  // (restore-orchestrator.ts keeps it the same way), else the derived name.
+  const binding = sessions(c).getBindingForNode(node.id);
+  const newest = binding ? null : sessions(c).newestSession(node.id);
+  const kept = newest?.origin === "launched" ? newest.sessionName : null;
+  const name = binding?.tmuxSession ?? kept ?? (node.podId && dot > 0
     ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
     : deriveSessionName(rig.rig.name, node.logicalId));
   try {
+    // A kept name another seat now runs under is that seat's terminal, not evidence this seat is running, and a launch there
+    // would conflict with it. Say so without reading the other seat's pane.
+    const holder = !binding && kept ? sessions(c).resolveAddress(kept) : null;
+    if (holder && holder.nodeId !== node.id) {
+      // A fresh start doesn't use the kept name: the lifecycle launches it under the seat's own derived address, so it stays
+      // open while no terminal is there.
+      const fresh = dot > 0 && dot < node.logicalId.length - 1
+        ? deriveCanonicalSessionName(node.logicalId.slice(0, dot), node.logicalId.slice(dot + 1), rig.rig.name)
+        : deriveSessionName(rig.rig.name, node.logicalId);
+      const freshFree = (await tmux(c).probeSession(fresh)).state === "absent";
+      return { state: "address_conflict", sessionName: name, freshFree,
+        detail: `${holder.senderAddress} now runs under ${kept}, the name this seat last ran under, so that terminal isn't this seat's. Nothing was started; stop that seat or free the name, then retry${freshFree ? `, or start this seat fresh under its own address ${fresh}` : ""}.` };
+    }
     const presence = await tmux(c).probeSession(name);
     if (presence.state === "absent") return { state: "stopped", detail: "No live terminal", sessionName: name };
     if (presence.state === "transport_unavailable") return { state: "transport_unavailable",
@@ -301,7 +334,7 @@ startupRoutes.get("/:rigId", async (c) => {
     seats.push({ ...forecast, hasHistory, nodeId: node.id, runtime: node.runtime, model: node.model,
       revision: startupRevision(repo(c).db, node), observed,
       contextPending: history.some((session) => session.nodeId === node.id && dep<import("../domain/startup-orchestrator.js").StartupOrchestrator>(c, "startupOrchestrator")?.canContinueStartup(node.id, session.id)),
-      freshAllowed: available && observed.state === "stopped",
+      freshAllowed: available && (observed.state === "stopped" || ("freshFree" in observed && observed.freshFree)),
       ...(!available ? { prerequisite: `${node.runtime} is unavailable or unauthenticated. Repair it and retry; fresh history cannot repair this prerequisite.` } : {}) });
   }
   return c.json({ rigId: rig.rig.id, rigName: rig.rig.name, seats, ...(plan.warnings ? { warnings: plan.warnings } : {}) });
@@ -331,16 +364,20 @@ startupRoutes.post("/:rigId/nodes/:nodeId/history/validate", async (c) => {
     snapshotId: result.snapshotId, history: result.histories[0], eligibleForAttempt: true, mutated: false });
 });
 
-function selectedRefs(value: unknown, apply = false): (HistoryRefs & { revision?: string }) | null {
+/** `original`: the original-only routes also take an optional `keepModel`, a model id for this launch only. */
+function selectedRefs(value: unknown, apply = false, original = false): (HistoryRefs & { revision?: string }) | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const body = value as Record<string, unknown>;
-  const keys = Object.keys(body).sort().join(",");
+  const kept = original && "keepModel" in body;
+  const keys = Object.keys(body).filter((key) => !kept || key !== "keepModel").sort().join(",");
   if (keys !== (apply ? "action,historySessionId,revision,snapshotId" : "historySessionId,snapshotId")
     || !HISTORY_REF_RE.test(String(body.snapshotId)) || !HISTORY_REF_RE.test(String(body.historySessionId))
     || typeof body.snapshotId !== "string" || typeof body.historySessionId !== "string") return null;
   if (apply && (body.action !== "resume" || typeof body.revision !== "string" || !/^[a-f0-9]{64}$/.test(body.revision))) return null;
+  const keepModel = kept && typeof body.keepModel === "string" ? body.keepModel.trim() : undefined;
+  if (kept && !keepModel) return null;
   return { snapshotId: body.snapshotId, historySessionId: body.historySessionId,
-    ...(apply ? { revision: body.revision as string } : {}) };
+    ...(keepModel ? { keepModel } : {}), ...(apply ? { revision: body.revision as string } : {}) };
 }
 
 function redactDiagnostic(value: string | null | undefined, tokens: readonly string[]): string | null {
@@ -367,8 +404,9 @@ async function currentConversation(c: Context, rigName: string, node: Node, refs
   const banked = snapshot.data.sessions.find(row => row.nodeId === node.id && row.id === refs.historySessionId)?.resumeToken ?? null;
   const recorded = currentOriginal(repo(c).db, node.id);
   if (recorded.original && recorded.original !== banked) return { state: "changed", message: recordChanged(rigName) };
-  // No agent is present in a stopped seat or a proved-idle shell: the record decides there.
-  if (observed.state === "stopped" || observed.idleShell) return recorded.original && recorded.original === banked
+  // No agent of this seat is present in a stopped seat, a proved-idle shell, or a kept name another seat runs under: the
+  // record decides there.
+  if (observed.state === "stopped" || observed.state === "address_conflict" || observed.idleShell) return recorded.original && recorded.original === banked
     ? { state: "same", basis: "record" }
     : { state: "unknown", reason: recorded.candidates
       ? "This seat's record names more than one current session, so which conversation it holds isn't established."
@@ -392,12 +430,28 @@ function recordChanged(rigName: string): string {
   return `This seat's record changed since it was saved (most often a /clear, /resume or new conversation; also a changed resume type or restore policy), so the saved conversation can't be resumed from here. To save the current one, run rig snapshot ${rigName}; to start the seat blank, run rig seat launch <seat> --fresh --reason <why>.`;
 }
 
+/** Original-only: each launch setting this resume passes, beside the one the snapshot saved for the seat. It compares
+ *  OpenRig's saved records, not the original process (a seat's saved model can differ from the one its process ran);
+ *  a null model, effort or profile passes none, so the runtime's own default applies. The cwd is never null: a seat
+ *  with none resumes in "." (restoreLaunchCwd), and the cwd matches by what each value resolves to, so a seat with no
+ *  cwd saved and none now matches. The runtime home and its sign-in are under settingsSource. */
+function savedSettingsComparison(saved: Node, applied: { model: string | null; effort: string | null; cwd: string; codexProfile: string | null }) {
+  const pair = (was: string | null | undefined, now: string | null) => ({ saved: was ?? null, applied: now, matches: (was ?? null) === now });
+  const fields = { model: pair(saved.model, applied.model), effort: pair(resolveSeatEffort(saved).effective, applied.effort),
+    cwd: { ...pair(saved.cwd, applied.cwd), matches: restoreLaunchCwd(saved.cwd) === applied.cwd },
+    codexProfile: pair(saved.codexConfigProfile, applied.codexProfile) };
+  return { basis: "snapshot_seat_record" as const, allMatch: Object.values(fields).every((field) => field.matches), ...fields };
+}
+
 // The list/validate contract supplies both references. This review adds the
 // consent revision for precisely one captured row, without native preparation.
 async function reviewSelectedHistory(c: Context, retained = false) {
   const query = new URL(c.req.url).searchParams;
-  const refs = selectedRefs(Object.fromEntries(query.entries()));
-  if (!refs || [...query.keys()].length !== 2) return c.json({ ok: false, code: "invalid_request", message: "Supply snapshotId and historySessionId from the history list." }, 400);
+  const fields = Object.fromEntries(query.entries());
+  const refs = selectedRefs(fields, false, retained);
+  if (!refs || [...query.keys()].length !== Object.keys(fields).length) return c.json({ ok: false, code: "invalid_request", message: retained
+    ? "Supply snapshotId and historySessionId from the history list, and keepModel only once, naming a model."
+    : "Supply snapshotId and historySessionId from the history list." }, 400);
   if (retained) refs.retained = true;
   const rigId = c.req.param("rigId")!, nodeId = c.req.param("nodeId")!;
   const selection = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
@@ -436,7 +490,8 @@ async function reviewSelectedHistory(c: Context, retained = false) {
   return c.json({ ok: true, contract: "startup-history.v1", ...(retained ? { intent: "resume-original" } : {}), rigId, nodeId, logicalId: facts.node.logicalId,
     snapshotId: refs.snapshotId, historySessionId: refs.historySessionId, history: selection.histories[0],
     forecast, observed: { state: observed.state, sessionName: observed.sessionName },
-    settingsSource: { model: { value: retained ? facts.node.model : capturedNode?.model ?? null, source: retained ? "current_node" : "snapshot" },
+    settingsSource: { model: refs.keepModel ? { value: refs.keepModel, source: "kept_for_this_launch", insteadOf: facts.node.model ?? null }
+      : { value: retained ? facts.node.model : capturedNode?.model ?? null, source: retained ? "current_node" : "snapshot" },
       ...(retained ? { cwd: { value: facts.node.cwd, source: "current_node" },
         accountHome: { value: home.home ?? (facts.node.runtime === "codex" ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR) ?? null,
           source: home.source ?? ((facts.node.runtime === "codex" ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR) ? "daemon_environment" : "native_default"), authentication: "unconfirmed" } } : {}),
@@ -445,6 +500,10 @@ async function reviewSelectedHistory(c: Context, retained = false) {
       permission,
       codexProfile: { value: facts.node.codexConfigProfile ?? null, source: "current_node" },
       ...(runtimeHome ? { runtimeHome } : {}) },
+    // The cwd by the launch's own rule: an original-only launch plans the seat with its current cwd, and its live seat is
+    // this same node, so one with no cwd resumes in ".".
+    ...(retained && capturedNode ? { savedSettings: savedSettingsComparison(capturedNode, { model: refs.keepModel ?? facts.node.model ?? null,
+      effort: effort?.effective ?? null, cwd: restoreLaunchCwd(facts.node.cwd), codexProfile: facts.node.codexConfigProfile ?? null }) } : {}),
     ...(current ? { currentConversation: current } : {}),
     revision: state.review, mutated: false });
  }
@@ -462,15 +521,16 @@ async function applySelectedHistory(c: Context, original = false) {
     catch { return c.json({ ok: false, code: "invalid_request", message: "Supply the banked expectedOriginal identity." }, 400); }
   }
   const refs = selectedRefs(original && body ? { action: body.action, snapshotId: body.snapshotId,
-    historySessionId: body.historySessionId, revision: body.revision } : body, true);
-  if (!refs) return c.json({ ok: false, code: "invalid_request", message: "Apply requires action resume, snapshotId, historySessionId and the selected review revision." }, 400);
+    historySessionId: body.historySessionId, revision: body.revision, ...("keepModel" in body ? { keepModel: body.keepModel } : {}) } : body, true, original);
+  if (!refs) return c.json({ ok: false, code: "invalid_request", message: "Apply requires action resume, snapshotId, historySessionId and the selected review revision"
+    + (original ? ", and a keepModel only as reviewed, naming a model." : ".") }, 400);
   const rigId = c.req.param("rigId")!, nodeId = c.req.param("nodeId")!;
   if (original) refs.retained = true;
   return exclusive(c, nodeId, async () => {
     let identityIssue: { code: string; detail: string } | null = null;
-    const partial = (code: string, message: string) => c.json({ ok: false, partial: true, code, message,
+    const partial = (code: string, message: string, extra: Record<string, unknown> = {}) => c.json({ ok: false, partial: true, code, message,
       ...(identityIssue ? { identityEvidence: identityIssue } : {}),
-      operationId: body.operationId, rigId, nodeId, snapshotId: refs.snapshotId, historySessionId: refs.historySessionId }, 409);
+      operationId: body.operationId, rigId, nodeId, snapshotId: refs.snapshotId, historySessionId: refs.historySessionId, ...extra }, 409);
     const matchesRunning = async () => {
       if (!expected || expected.nodeId !== nodeId) return false;
       try {
@@ -496,15 +556,48 @@ async function applySelectedHistory(c: Context, original = false) {
     const selection = listSharedHistories(sharedHistoryDeps(c), rigId, nodeId, refs);
     if (!selection.ok) return original ? partial(selection.code, selection.message) : c.json(selection, selection.code === "seat_unavailable" ? 404 : 409);
     const facts = selectedFacts(c, rigId, nodeId, refs);
-    const state = facts && selectedState(c, rigId, nodeId, refs, facts.snapshot);
     if (original) {
       const captured = facts?.snapshot.data.sessions.find(row => row.nodeId === nodeId && row.id === refs.historySessionId);
       if (!captured || captured.resumeToken !== expected!.nativeId || facts?.node.runtime !== expected!.runtime)
         return partial("original_changed", "The retained source does not establish the expected original conversation.");
-      if (await matchesRunning()) return c.json({ ok: true, code: "already_running_original", operationId: body.operationId, rigId, nodeId, nativeEffect: false });
-      // A persisted operation is never dispatched twice, including after restart or an uncertain effect.
-      if (originalOperation?.state === "replay") return partial("operation_unconfirmed", "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.");
+      if (await matchesRunning()) {
+        // A retry of the same operation keeps its answer: its own launch changed what the review covers. Any other request
+        // also says whether it matches the current review, since a running original applies nothing from it. The review is
+        // read again after the identity lookup; a record that can't be read leaves the answer unknown, not an error.
+        const reread = () => {
+          try { return facts && selectedState(c, rigId, nodeId, refs, facts.snapshot); } catch { return "unreadable" as const; }
+        };
+        const now = originalOperation?.state === "replay" ? undefined : reread();
+        const review = now === undefined ? null : now === "unreadable" || now && "permissionUnavailable" in now ? "unknown"
+          : now && refs.revision === now.review ? "current" : "changed";
+        const message = review === "changed" ? "The original is already running, so nothing was launched. This request doesn't match the "
+            + "current review (the seat changed since it was reviewed, or the request differs from what was reviewed), so any model kept "
+            + "in it wasn't applied."
+          : review === "unknown" ? "The original is already running, so nothing was launched, and any model kept in this request wasn't "
+            + `applied. The seat's ${now === "unreadable" ? "current record" : "permission choice"} couldn't be read, so whether this request `
+            + "matches the current review couldn't be checked."
+          : null;
+        return c.json({ ok: true, code: "already_running_original", operationId: body.operationId, rigId, nodeId, nativeEffect: false,
+          ...(review ? { review } : {}), ...(message ? { message } : {}) });
+      }
+      // A persisted operation is never dispatched twice, including after restart or an uncertain effect. A home written back
+      // before an earlier launch of this review (its record's operation id) that is still the seat's latest home record wasn't
+      // put back, so the answer names it. A home record that can't be read is reported as unknown, never as no write.
+      if (originalOperation?.state === "replay") {
+        const unconfirmed = "The original-only operation is recorded but its current native outcome is unconfirmed. Inspect this seat; no second launch was attempted.";
+        let latest: RuntimeHomeRecordRef | null;
+        try { latest = latestRuntimeHomeRecord(repo(c).db, nodeId); }
+        catch {
+          return partial("operation_unconfirmed", unconfirmed + " The seat's recorded home couldn't be read, so whether an earlier attempt left a home "
+            + "written to the seat couldn't be checked.", { runtimeHome: { written: "unknown" } });
+        }
+        const written = refs.revision && latest?.operationId === `resume-${refs.revision.slice(0, 40)}` ? latest : null;
+        return partial("operation_unconfirmed", unconfirmed
+          + (written ? " An earlier attempt with this review wrote the selected original's recorded home to the seat before launching, and it wasn't put back." : ""),
+          written ? { runtimeHome: { written: { home: written.home, revision: written.revision }, putBack: null, notPutBack: "outcome_unknown" } } : {});
+      }
     }
+    const state = facts && selectedState(c, rigId, nodeId, refs, facts.snapshot);
     if (state && "permissionUnavailable" in state) return original
       ? partial("permission_unavailable", "The selected seat's current permission choice could not be resolved.")
       : c.json({ ok: false, code: "permission_unavailable", message: "The selected seat's saved permission choice needs repair before launch." }, 409);
@@ -515,7 +608,8 @@ async function applySelectedHistory(c: Context, original = false) {
     const homePlan = homeRuntime ? selectedHomePlan(repo(c).db, nodeId, homeRuntime, selectedToken) : null;
     const bound = { review: state.review, native: state.native };
     const observed = await observeSeat(c, facts.rig, facts.node);
-    if (observed.state !== "stopped") return original ? partial(observed.state, "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
+    const conflict = observed.state === "address_conflict" ? observed.detail : null;
+    if (observed.state !== "stopped") return original ? partial(observed.state, conflict ?? "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: conflict ?? "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
     // The ordinary path keeps its daemon-account prerequisite. Original-only resume uses
     // the selected seat home at the existing native adapter; no daemon login is represented as its account proof.
     if (!original) {
@@ -593,6 +687,7 @@ async function applySelectedHistory(c: Context, original = false) {
       result = await dep<RestoreOrchestrator>(c, "restoreOrchestrator").launchSingleNode(rigId, facts.node.logicalId, {
         snapshotId: refs.snapshotId, adapters: dep<Record<string, RuntimeAdapter>>(c, "runtimeAdapters"), fsOps: { exists: existsSync },
         selectedHistory: { nodeId, historySessionId: refs.historySessionId, beforeEffect, beforeRegistration, beforeNative, ...(original ? { currentChoices: true as const } : {}) },
+        ...(refs.keepModel ? { keepModel: refs.keepModel } : {}),
       });
     } catch (error) {
       // An error out of the launch can come before or after the terminal or the native resume, so what it left is
@@ -633,6 +728,8 @@ async function applySelectedHistory(c: Context, original = false) {
       warnings: result.warnings?.map(warning => redactDiagnostic(warning, tokens)),
       attentionEvidence: redactDiagnostic(outcome?.attentionEvidence, tokens),
       ...(outcome?.processLimits ? { processLimits: outcome.processLimits } : {}),
+      // The kept model selected for this launch and the one it replaced; selected isn't proof that the agent started.
+      ...(outcome?.keptModel ? { keptModel: outcome.keptModel } : {}),
       // The home this resume was bound to and attempted, and whether OpenRig registered a terminal session for it. That's
       // not the native resume: whether that ran and took is `ok` and `code`. A written-back home's put-back, or why it
       // stayed. The conversation id itself isn't repeated.
@@ -654,12 +751,16 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
     if (body.revision !== startupRevision(repo(c).db, node)) return c.json({ ok: false, code: "selection_changed", message: "The seat changed since this choice was displayed. Refresh and make a new decision." }, 409);
     const observed = await observeSeat(c, rig, node);
     if (body.action === "continue") {
-      const result = await seatLifecycleService(c).continueStartup(observed.sessionName);
+      // A kept name another seat runs under is said as it is, as the other actions below say it.
+      if (observed.state === "address_conflict") return c.json({ ok: false, code: observed.state, message: observed.detail, sessionName: observed.sessionName }, 409);
+      const result = await seatLifecycleService(c).continueStartup(seatRef(rig, node));
       await refreshNativeMetadata(c, rig.rig.id);
       return c.json(result, result.ok ? 200 : 409);
     }
-    // A present or unprobeable pane is never overwritten, even on explicit fresh.
-    if (observed.state !== "stopped" && !(observed.state === "transport_unavailable" && body.action !== "fresh")) return c.json({ ok: observed.state === "running", code: observed.state,
+    // A present or unprobeable pane is never overwritten, even on explicit fresh. A fresh start of a seat whose kept name another
+    // seat runs under goes on only while its own address has no terminal.
+    const freshPastConflict = body.action === "fresh" && "freshFree" in observed && observed.freshFree;
+    if (observed.state !== "stopped" && !(observed.state === "transport_unavailable" && body.action !== "fresh") && !freshPastConflict) return c.json({ ok: observed.state === "running", code: observed.state,
       message: observed.detail, sessionName: observed.sessionName }, observed.state === "running" ? 200 : 409);
     if (node.runtime === "codex" || node.runtime === "claude-code") {
       const auth = await defaultProbeRuntimes();
@@ -671,7 +772,7 @@ startupRoutes.post("/:rigId/:logicalId", async (c) => {
     const history = sessions(c).getSessionsForRig(rig.rig.id).filter((session) => session.nodeId === node.id);
     if (body.action === "start" && history.length > 0) return c.json({ ok: false, code: "history_present", message: "This seat has prior history. Choose resume, or explicitly confirm a fresh conversation." }, 409);
     if (body.action === "fresh") {
-      const result = await seatLifecycleService(c).launchFresh({ seatRef: observed.sessionName, fresh: true,
+      const result = await seatLifecycleService(c).launchFresh({ seatRef: seatRef(rig, node), fresh: true,
         reason: `TUI explicit fresh consent for ${node.logicalId}, observed revision ${body.revision}`, stop: false });
       await refreshNativeMetadata(c, rig.rig.id);
       if (result.ok) dep<SnapshotCapture>(c, "snapshotCapture").captureSnapshot(rig.rig.id, "auto-rehydrate");

@@ -266,16 +266,14 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // user-explicit from default-fallback so the daemon can
         // multi-bind (loopback + tailscale auto-detect) when the operator
         // never opted in to a specific host.
-        const hostResolution = configStore.resolveWithSource("daemon.host");
         // S20 — bind intent comes ONLY from the dedicated surfaces: the --host flag,
-        // a FILE-sourced daemon.host, or OPENRIG_BIND_HOST. An env-sourced daemon.host
-        // is the overloaded routing channel (ENV_MAP maps it from OPENRIG_HOST — the
-        // exact injected state a managed environment carries) and never creates intent.
+        // daemon.host read directly from the FILE layer, or OPENRIG_BIND_HOST. The
+        // injected OPENRIG_HOST routing channel never creates intent and must not
+        // hide a file declaration (#5009).
         const intent = resolveBindIntent({
           flagHost: opts.host,
           envBindHost: process.env["OPENRIG_BIND_HOST"],
-          configSource: hostResolution.source,
-          configHost: config.daemon.host,
+          fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined,
         });
         const hostUserExplicit = intent.explicit;
         const effectiveHost = intent.host ?? "127.0.0.1";
