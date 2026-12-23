@@ -1158,9 +1158,12 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         return targetDeliver(decision);
       }
     }
-    // The decision-resolved notice is written at closure, so a closed row is its normal case.
+    // The decision-resolved notice is written at closure, so a closed row is its normal case. A person's permission-alert
+    // delay (#5234) still owes a try that went in after its alert closes, and only its posted receipt ends that delay, so
+    // its fire goes on to the receipt check below.
     if (replayedAtStart.has(decision.decisionId) && p.qitemId && p.ownerNotificationKind !== "human-decision-resolved"
-      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost) {
+      && !(p as { deliveryDigestPost?: boolean }).deliveryDigestPost
+      && !(p.deliveryDeferralFire === true && (p as { permissionAlertDelay?: boolean }).permissionAlertDelay === true)) {
       const state = opts.queueRepo.getById(p.qitemId)?.state;
       if (state && !isBlockerLive(state)) {
         dropStaleNotification(p, state);

@@ -1558,6 +1558,8 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
   let seat: { state: "blocked" | "clear" | "unknown"; episode: string; prompt: string };
   let wires: Array<ReturnType<typeof buildSlackGatewayWire>>;
   let wireLog: string[];
+  /** While true, a post to Slack fails in transport, so the gateway keeps the decision for its next start. */
+  let slackDown: boolean;
   const read = (destination?: string) => (destination && destination !== DELAY_SEAT ? [] : [{
     destination: DELAY_SEAT, state: seat.state, episode: seat.episode, ...(seat.state === "blocked" ? { prompt: seat.prompt } : {}),
     observedAt: new Date().toISOString(), evidenceRef: "permission hook",
@@ -1572,6 +1574,7 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     requests = [];
     wires = [];
     wireLog = [];
+    slackDown = false;
     seat = { state: "blocked", episode: "occupant-1", prompt: "2026-01-01T00:00:00.000Z" };
   });
   afterEach(() => {
@@ -1593,6 +1596,7 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
       outboundIntervalMs: 60_000,
       log: (line) => wireLog.push(line),
       fetchImpl: async (url, init) => {
+        if (slackDown && String(url).endsWith("/chat.postMessage")) throw new TypeError("fetch failed");
         requests.push({ url: String(url), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
         return new Response(JSON.stringify({ ok: true, ts: `1800.000${requests.length}` }), { status: 200, headers: { "content-type": "application/json" } });
       },
@@ -1908,6 +1912,41 @@ describe("#5234 — a person's delay before a permission-prompt alert posts, end
     expect(await evaluate(after, jobId, due + 2 * 60_000, { jobsRepo: jobs })).toEqual({ fired: true });
     expect(delayJobs()).toHaveLength(1);
     expect(receiptsOf(alertId)).toHaveLength(1);
+  });
+
+  it("a try the gateway took but couldn't post goes out when the daemon restarts, even after an agent closed the alert, and its receipt ends the delay", async () => {
+    const prefs = { deliveryClass: "B", availability: "available", permissionAlertDelayMinutes: DELAY_MINUTES };
+    const d = delivery(prefs);
+    const { alertId, jobId, due, key } = await raise(d);
+    // The delay ends and the gateway takes the try, but Slack can't be reached: the post waits in the gateway's queue.
+    slackDown = true;
+    expect(await evaluate(d, jobId, due + 1_000)).toEqual({ fired: false, permissionAlertDelay: true });
+    await vi.waitFor(() => expect(notesOf(alertId).some((n) => n.startsWith("slack-owner-notification-transport-failed "))).toBe(true));
+    expect(new DispatchBuffer(home).pending().map((p) => p.decisionId)).toEqual([`deferral:${key}`]);
+    expect(slackPosts()).toHaveLength(0);
+    // An agent answers the prompt and closes the alert. The try already went in, so it isn't recalled.
+    const carrier = repo.getById(alertId)!.destinationSession;
+    repo.claim({ qitemId: alertId, destinationSession: carrier });
+    seat = { ...seat, state: "clear" };
+    repo.update({ qitemId: alertId, actorSession: carrier, state: "done", closureReason: "no-follow-on", transitionNote: "answered the seat's prompt" });
+    // The restart, with Slack back: fresh repositories and a fresh gateway wire over the same database and home.
+    for (const wire of wires.splice(0)) wire.stop();
+    slackDown = false;
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    repo.attachPermissionPromptReader(read);
+    const jobs = new WatchdogJobsRepository(db);
+    const after = delivery(prefs);
+    // The gateway's start replays the kept post: it goes out for the closed alert instead of being dropped as stale.
+    await vi.waitFor(() => expect(new DispatchBuffer(home).pending()).toEqual([]), { timeout: 5_000 });
+    expect(notesOf(alertId).filter((n) => n.startsWith("slack-owner-notification-dropped "))).toEqual([]);
+    await postedOnce(alertId);
+    // The delay's next check sees the receipt and ends it, with no other try.
+    expect(await evaluate(after, jobId, due + DELAY_MINUTES * 60_000 + 1_000, { jobsRepo: jobs })).toEqual({ fired: true });
+    expect(jobs.getById(jobId)!.state).toBe("terminal");
+    expect(notesOf(alertId).filter((n) => n.startsWith(`delivery-deferral-dispatching job_id=${jobId} `)))
+      .toEqual([`delivery-deferral-dispatching job_id=${jobId} notification_key=${key} attempt=1`]);
+    await settle();
+    expect(slackPosts()).toHaveLength(1);
   });
 
   it("the policy's waits are quiet and its ends are terminal", async () => {

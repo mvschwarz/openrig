@@ -228,15 +228,17 @@ that person. The alert still reaches the team's agents at once, and nothing is a
   else that happens to the alert doesn't restart it, and a daemon restart doesn't change it.
 - **Confirming an answer:** OpenRig records that a seat's prompt was answered on its wake-retry cycle
   (`queue.wake_retry_interval_seconds`, 5 minutes by default), and closes the alert then if an agent hasn't already.
-  If the seat reads answered when the wait ends but OpenRig hasn't recorded it yet, OpenRig waits up to one more cycle
-  for that record, then posts if it's still not there. That holds whether the alert is still open or an agent has
-  already closed it. If someone is holding the alert as blocked when the wait ends, it posts then.
+  If the seat reads answered when the wait ends but OpenRig hasn't recorded it yet, OpenRig waits up to one more cycle,
+  plus a minute, for that record, then posts if it's still not there. That holds whether the alert is still open or an
+  agent has already closed it. If someone is holding the alert as blocked when the wait ends, it posts then.
 - **A post that can't be sent:** each try is recorded on the alert's row (`delivery-deferral-dispatching ... attempt=N`,
-  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). OpenRig keeps trying until it records the
-  post, waiting longer each time: 5 minutes before the first repeat, or the wait if that's longer, then twice as long
-  before each one after, never more than an hour between tries. Each repeat reuses the same delivery ID, so a
-  recorded successful post prevents another post for that alert. A try OpenRig's gateway refused sent nothing, so if
-  the prompt is answered before the next try, nothing posts.
+  and `delivery-deferral-attempt-failed ... attempt=N` for a failed one). Tries repeat until OpenRig records the post,
+  waiting longer each time: 5 minutes before the first repeat, or the wait if that's longer, then twice as long before
+  each one after, never more than an hour between tries. A try OpenRig's gateway refused sent nothing, so the next try
+  sends it again, and if the prompt is answered before then, nothing posts. A try the gateway accepted but couldn't
+  deliver stays queued there and goes out when the daemon restarts, as other OpenRig posts do, even if the alert has
+  closed by then. A later try doesn't send it a second time: each repeat reuses the same delivery ID, and a recorded
+  successful post prevents another post for that alert.
 
 `rig gateway human show <id>` prints the setting as `permission-alert-delay`. An older daemon doesn't know this setting
 and refuses a person's file that has it, so unset it before going back to an older version.
