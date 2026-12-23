@@ -16,7 +16,7 @@ import { machineAgent, isMachineAgent, isAddMachine, hereName, forgetMachines, p
 import { agentsSidebar, agentsMain, addLocationView } from "./views.mjs";
 // The agent page.
 import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Needs you's clock
-import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote } from "./agent-page.mjs";
+import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote, herdrWhere } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
 import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
@@ -1162,9 +1162,9 @@ export const TERM_DOWN = Object.freeze({
 });
 
 // "Open in Herdr": the same agents in Herdr's own layout, in a new tab. Offered only where this Studio's apps runtime serves Herdr
-// (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); where Herdr exists but the host can't carry it yet, a plain
-// line says so; elsewhere nothing. Name it by what it does; the tooltip teaches the tool's name.
-export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab", HERDR_NOT_YET = "Side-by-side terminals aren't available on this machine yet.";
+// (its place says team: '/team/') AND this host can carry it (herdr 'forwarded'); elsewhere nothing. Name it by what it does; the tooltip
+// teaches the tool's name.
+export const HERDR_LABEL = "Open all terminals", HERDR_TIP = "Every agent's terminal side by side, in Herdr, in a new tab";
 // On the owner's own computer (the host says herdr 'desktop': a browser on this computer, Core's Herdr running), the same control
 // asks Core to open every rig side by side in the Herdr app here (no new tab). These words; a technical reason (a path,
 // an exit code, a code name) becomes a plain line, the raw reason stays in the host's answer for the logs; no Herdr installed: nothing.
@@ -1181,8 +1181,12 @@ export const herdrFailed = (/** @type {unknown} */ why) => {
 };
 // The Herdr words, for Everything's groups and the agent page's '<Rig> rig in Herdr'.
 const HERDR_WORDS = { label: HERDR_LABEL, tip: HERDR_TIP, desktopTip: HERDR_DESKTOP_TIP, opened: HERDR_OPENED, openedSome: HERDR_OPENED_SOME, down: HERDR_DOWN, failed: herdrFailed };
-async function herdrLink(bar, herdr, ctx, signal) {
-  if (!bar || !herdr) return;
+async function herdrLink(bar, ctx, signal) {
+  if (!bar) return;
+  // Where Herdr opens comes from the Agents page's own read (herdrWhere, kept a minute), NOT the terminal info route: attach
+  // never waits on Core's Herdr status (#5241). Read here, after the terminal is drawn, so the socket opens regardless of its answer.
+  const herdr = await herdrWhere(ctx);
+  if (signal.aborted || !herdr) return;
   if (herdr === "desktop") {
     const where = ctx.workspace || "this computer";
     const slot = document.createElement("span"); slot.className = "herdr row"; slot.style.marginLeft = "auto";
@@ -1199,7 +1203,6 @@ async function herdrLink(bar, herdr, ctx, signal) {
   if (signal.aborted || place?.team !== "/team/") return;
   const slot = document.createElement("span"); slot.className = "herdr"; slot.style.marginLeft = "auto";   // beside Watch/Type
   if (herdr === "forwarded") render(html`<a class="or-btn small" href="/team/" target="_blank" rel="noopener" title=${HERDR_TIP}>${HERDR_LABEL} ↗</a>`, slot);
-  else render(html`<span class="lab lab2">${HERDR_NOT_YET}</span>`, slot);
   bar.lastElementChild?.before(slot);
 }
 
@@ -1309,7 +1312,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
-  herdrLink(el.querySelector(".bigterm > .row"), r.herdr, ctx, signal);
+  // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
+  // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
+  if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal);   // the button's own read, off the attach path
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
