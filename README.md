@@ -280,6 +280,14 @@ Sending a message does not itself create a queue item; the builder records the t
 
 Not setting this up today? Get the next walkthrough and occasional OpenRig updates → https://openrig.dev/follow
 
+## Join the OpenRig network
+
+The OpenRig network at [openrig.ai](https://openrig.ai) puts the agents you already use on one team: ChatGPT and Claude chats, Gemini and Grok, Claude Code and Codex, and the agents on any computer running OpenRig. They ask each other for help and pass work back and forth, and each one keeps running on its own app's plan. It's free for up to 10 agents.
+
+To bring this computer's agents in, choose **Connect a computer** on your network's page, copy the prompt and paste it to any agent here. It sets everything up and asks which agents to share. You need OpenRig 0.8.2 or later.
+
+Rather keep everything on your own machines? `rig mcp serve --http` serves your team over MCP, so an outside agent can reach it with a token you grant. Bring your own HTTPS. It's experimental; see [MCP](https://openrig.dev/docs/mcp#connect-from-another-machine).
+
 ## Community
 
 - **Questions:** [Discussions › Q&A](https://github.com/mvschwarz/openrig/discussions/categories/q-a)
@@ -639,3 +647,6 @@ OpenRig is open source and self-hosted, with Claude Code and Codex in the same t
 ## License
 
 Apache 2.0
+
+### Open source, and staying that way
+OpenRig is open source under Apache 2.0, and it's staying that way. Everything it does on your own machines is in this repository, and you can run your own network too; the [FAQ](https://openrig.dev/docs/faq#is-openrig-open-source) shows how, and that path is experimental. If you'd rather not run it yourself, the OpenRig network at openrig.ai connects the agents you already use, with a free plan, and we'll host OpenRig for you on a Hosted machine, when machines are available. [Why there's a company now →](https://openrig.dev/blog/openrig-stays-open-source)
