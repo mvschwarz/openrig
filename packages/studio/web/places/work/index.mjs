@@ -163,7 +163,9 @@ const itemChip = (i) => html`<span class=${`or-chip ${stateTone(i)}`} data-state
 export const ITEM_AGAIN_MS = 15_000, ITEM_AGAIN_MAX_MS = 60_000;
 export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any, everyMs?: number, maxMs?: number, busy?: () => boolean, roster?: any }} */ { win = globalThis, everyMs = ITEM_AGAIN_MS, maxMs = ITEM_AGAIN_MAX_MS, busy = () => false, roster = null } = {}) {
   if (!i?.open || signal?.aborted || typeof signal?.addEventListener !== "function") return;   // no page signal: nothing that could stop it
-  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null]);
+  // Core's pickup state and grace too (#5293): a background command starting or ending changes the page's words. Not the evidence text,
+  // whose minutes move on every read.
+  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null, x?.pickup?.state ?? null, x?.pickup?.grace ?? null]);
   const assignee = i.assignee?.kind === "agent" ? i.assignee.address : null;
   const agentSig = (r) => { const row = rowOf(i, agentsOf(r)); return JSON.stringify(row.held); };
   const was = sig(i), wasAgent = agentSig(roster); let wait = everyMs, timer = /** @type {any} */ (null), moved = false, reading = false;
@@ -250,7 +252,9 @@ async function itemPage(el, id, ctx, signal) {
         addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}</p>` : ""}${tourLine(i)}${
       html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${same && agent.name === same.name ? (same.dir === "to" ? same.net : same.here) : agent.name}</a>` : html`<b>${whoWords(i.assignee)}</b>`}${
         i.stream ? ` · ${i.stream.name}` : ""} · ${u ? html`Updated <span title=${dayClock(i.updatedAt)}>${u}</span>` : "Last updated not recorded"}</p>`}</div>`,
-    showProg ? html`<div class=${`wk-iprog wk-prog ${p.tone}`}>${p.bar ? html`<span class=${`or-steps ${p.tone === "warn" || p.tone === "bad" ? p.tone : ""}`} aria-hidden="true">${Array.from({ length: p.bar.n }, (_, j) => html`<i class=${j < p.bar.k ? "on" : ""}></i>`)}</span>` : ""}<span class="wk-progw">${p.words}</span></div>` : "",
+    showProg || (i.open && i.pickup?.grace === "background-shell") ? html`<div class=${`wk-iprog wk-prog ${p.tone}`}>${p.bar ? html`<span class=${`or-steps ${p.tone === "warn" || p.tone === "bad" ? p.tone : ""}`} aria-hidden="true">${Array.from({ length: p.bar.n }, (_, j) => html`<i class=${j < p.bar.k ? "on" : ""}></i>`)}</span>` : ""}<span class="wk-progw">${p.words}</span></div>` : "",
+    // Core's own evidence for its pickup state (#5293), in Core's words: why it reads in progress, stuck or waiting.
+    i.open && i.pickup?.evidence ? html`<p class="wk-iline sub" data-pickup-evidence>${WKWORDS.pickupEvidence}: ${i.pickup.evidence}</p>` : "",
     row.paused ? html`<div class="or-notice warn band wk-notice" role="status" data-work-prompt><p><span class="or-dot waiting" aria-hidden="true"></span><span><b>${a?.name ?? agent?.name}</b>${WKWORDS.noticeOne("this item")}</span></p>${
       a?.terminal ? html`<a class="v2a-go" href=${ctx.href({ agent: agent.address, tab: "term" })}>Open its terminal →</a>` : ""}</div>` : "",
     // The held agent is one of this Studio's own: where a network agent shares its name, it reads "<agent> · <this machine>".

@@ -70,6 +70,9 @@ export const WKWORDS = Object.freeze({
   // Team recovery: an open item whose
   // agent has stopped, or can't work until a sign-in, says so where it's listed, with the one action.
   pausedStopped: "paused: its agent has stopped", pausedSignin: "paused: its agent needs a sign-in",
+  // #5293: Core counts it in progress because its agent, idle at its prompt, has a background command active (Core's pickup grace), and
+  // Core's own evidence for its pickup state, as Core words it.
+  background: "agent idle, background command active", pickupEvidence: "Pickup evidence",
   heldStopped: (/** @type {string} */ what, many = false) => ` has stopped, so ${what} ${many ? "are" : "is"} paused.`,
   heldSignin: (/** @type {string} */ p, /** @type {boolean} */ lost, /** @type {string} */ what, many = false) =>
     ` can't work until ${lost ? `you sign in to ${p} again` : `${p} is signed in`}, so ${what} ${many ? "are" : "is"} paused.`,
@@ -117,7 +120,10 @@ export function progressOf(i, { you = false, paused = false, stuck = false, held
   if (i.fyi) return { words: i.stateWords ?? "For you · FYI", tone: "", bar: null };
   if (you) return { words: then(WWORDS.onYou), tone: "warn", bar };
   if (held) return { words: `${step || WWORDS.state[i.state === "pending" ? "pending" : "in-progress"]} · ${held.reason === "signin" ? WKWORDS.pausedSignin : WKWORDS.pausedStopped}`, tone: "warn", bar };
-  if (i.state === "in-progress") return paused ? { words: `${step || WWORDS.state["in-progress"]} · ${WWORDS.pausedAt}`, tone: "warn", bar } : { words: step || WWORDS.state["in-progress"], tone: "", bar };
+  if (i.state === "in-progress" && paused) return { words: `${step || WWORDS.state["in-progress"]} · ${WWORDS.pausedAt}`, tone: "warn", bar };
+  // Working only on the background-command grace (Core's pickup record): said, never a claim the work is moving.
+  if (i.state === "in-progress" && i.pickup?.grace === "background-shell") return { words: `${step || WWORDS.state["in-progress"]} · ${WKWORDS.background}`, tone: "", bar };
+  if (i.state === "in-progress") return { words: step || WWORDS.state["in-progress"], tone: "", bar };
   if (i.state === "blocked" && isOwnerHold(i.blockedOn)) return { words: then(WKWORDS.onHold), tone: "", bar };
   if (i.state === "blocked") {
     const b = blockerOf(i.blockedOn);
@@ -250,7 +256,7 @@ export function tableTpl(m, ctx, { me = "" } = {}) {
     const who = q.assignee?.kind === "agent" && q.open && !q.nextItem ? html`<span class="v2-who">${markTpl(r.a?.app ?? "")}${whoCell(q, byId)}</span>` : whoCell(q, byId, youTpl);
     return html`<tr data-item=${q.id} class=${r.stuck ? "wk-stuck" : ""}><td data-label=${WKWORDS.cols.item}><a class="or-row-link wk-title" href=${ctx.href({ item: q.id })}>${q.title ? titleHtml(q.title) : WKWORDS.noSummary}</a>${q.tour ? html` ${tourChip(q)}` : nothing}<span class="wk-meta">${
       q.reference?.ref ? html`<span class="wk-ref">${q.reference.ref}</span>` : nothing}${sep([q.stream?.name, where(q), q.from?.kind === "person" ? `from ${whoWords(q.from)}` : "", q.network ? netFromHtml(q.network) : ""])}</span></td>${
-      html`<td data-label=${WKWORDS.cols.progress} class=${`wk-prog ${p.tone}`}>${p.bar ? barTpl(p.bar, p.tone) : nothing}<span class="wk-progw">${p.words}</span>${rowActTpl(r, ctx)}</td>`}${
+      html`<td data-label=${WKWORDS.cols.progress} class=${`wk-prog ${p.tone}`}>${p.bar ? barTpl(p.bar, p.tone) : nothing}<span class="wk-progw" title=${r.i?.pickup?.evidence ?? nothing}>${p.words}</span>${rowActTpl(r, ctx)}</td>`}${
       html`<td data-label=${WKWORDS.cols.who} class="wk-who">${who}</td><td data-label=${WKWORDS.cols.updated} class="muted nowrap wk-upd">${u ? html`<span title=${dayClock(q.updatedAt)}>${u}</span>` : html`<span data-untimed>${WKWORDS.notRecorded}</span>`}</td></tr>`}`;
   };
   const keys = rowKeys(m.shown.map((r) => r.i));

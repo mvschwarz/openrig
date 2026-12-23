@@ -13,6 +13,7 @@ import { shownAddress } from "./address.mjs";   // a network agent's address, it
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
+import { BG_WORDS, backgroundNote } from "./background.mjs";   // idle with a background command still running (#5293)
 import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
 import { foldEntries, isOpenRigNotice, isOpenRigGuidance, isGuidanceNotice, NEWS } from "./fold.mjs";   // the Conversation's fold: upkeep never becomes the card line
 
@@ -124,7 +125,7 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
- * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
+ * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null, background?: boolean }} s
  * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
  */
 export function stateOf(s, now = Date.now()) {
@@ -158,6 +159,8 @@ export function stateOf(s, now = Date.now()) {
   if (s.kind === "working") return { kind: "working", cls: "working", line: "", words: at("Working", s.last) };
   // "Idle since" only when Core reports the agent idle; running with no reported activity (a Pi seat may be working) is "Running", counted
   // under All only; where there's room (a card, the agent page) its detail says why it says no more.
+  // Idle with a background command its own report says is still running (#5293): still Idle (cls and kind), said so.
+  if (s.kind === "idle" && s.background) return { kind: "idle", cls: "idle", line: "", words: BG_WORDS.state };
   if (s.kind === "idle") return { kind: "idle", cls: "idle", line: "", words: idleWords(s.last, new Date(now)) };
   return { kind: "unknown", cls: "unknown", line: "", words: "Running", detail: "Running · activity isn't reported" };
 }
@@ -167,7 +170,8 @@ export function stateOf(s, now = Date.now()) {
  *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
- *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
+ *   notes?: { continuable: boolean, here: boolean, why?: string }, stateTitle?: string }} Row  stateTitle: the state line's hover, for an idle
+ *   agent with a background command (#5293). viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
@@ -318,7 +322,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
-    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
+    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen, background: !!r.background });
+    const bg = st.kind === "idle" && r.background ? backgroundNote(a) : null;
     const signin = a.signinNeeded ?? a.about?.signinNeeded, setup = a.contextPending ?? a.about?.contextPending ?? null;
     // An agent that needs sign-in or waits at a terminal prompt keeps the sign-in hint and the terminal's Answer; its open
     // ask replaces them only when it is that same question. Nothing ties a prompt to a Needs you item, so an ask counts as the same only when
@@ -331,6 +336,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
       cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
+      // Why an idle card says "background command active", and its queue check while that holds: the state line's hover.
+      ...(bg ? { stateTitle: [bg.why, bg.queue].filter(Boolean).join(" ") } : {}),
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
         // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).

@@ -36,7 +36,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, backgroundOf } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -704,6 +704,9 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     // Its provider stopped it for usage (Core's typed usage limit) and when that resets, for the agent's line: why it stopped, and when it
     // resumes. A sign-in it waits on says more.
     ...((u) => (u && !startup ? { usageLimit: u } : {}))(usageLimitOf(node)),
+    // Idle at its prompt with a background command its own report says is still running, and when it last checked its own queue while
+    // Core's listening window holds (#5293): beside the idle, never instead of it.
+    ...((b) => (b && !startup ? { background: b } : {}))(backgroundOf(node)),
     // Core's startup state for it ("pending", "ready", "attention_required", "failed"; null: no session yet), when Core says it: Home calls
     // the lead ready only once it's "ready" (startupUp).
     ...(Object.hasOwn(node, "startupStatus") ? { startupStatus: ["pending", "ready", "attention_required", "failed"].includes(node.startupStatus) ? node.startupStatus : null } : {}),
@@ -2009,6 +2012,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             if (over) delete about.usageLimit;   // working again since Core's read: the limit is over
             about.lastActivity = at;
           }
+          if (about.activity !== "idle") delete about.background;   // a background command qualifies an idle only (#5293)
           // A "stopped working" line right under "Started the agent that was waiting for this sign-in" said the wrong thing while the
           // lead answered on the new login.
           if (about.signinNeeded) {
@@ -2240,9 +2244,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const good = agentsServed.good;
     if (!n || !good) return;
     const f = aboutOf(n, { current: await signinCurrent(cfg, { fetchImpl }) });
-    agentsServed.good = { ...good, agents: (good.agents ?? []).map((a) => (a.id !== id ? a : { ...a, about: { ...(a.about ?? {}),
-      activity: f.activity, needsInput: f.needsInput, promptCommand: f.promptCommand ?? null, promptProgram: f.promptProgram ?? null, signinNeeded: f.signinNeeded, signinLost: f.signinLost, startedAt: f.startedAt ?? a.about?.startedAt ?? null,
-      lastActivity: later(a.about?.lastActivity, f.lastActivity) } })) };
+    agentsServed.good = { ...good, agents: (good.agents ?? []).map((a) => {
+      if (a.id !== id) return a;
+      const { background: _was, ...about } = a.about ?? {};
+      return { ...a, about: { ...about,
+        activity: f.activity, needsInput: f.needsInput, promptCommand: f.promptCommand ?? null, promptProgram: f.promptProgram ?? null, signinNeeded: f.signinNeeded, signinLost: f.signinLost, startedAt: f.startedAt ?? a.about?.startedAt ?? null,
+        lastActivity: later(a.about?.lastActivity, f.lastActivity), ...(f.background ? { background: f.background } : {}) } };
+    }) };
   };
 
   // One Chat mapping for an agent's conversation and the wall's tiles (box-chat's messages -> the page's).
@@ -2378,7 +2386,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
     // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
+    // So does its background command (null: none now, #5293), so an open page's line clears when the command ends.
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null, background: a.about.background ?? null } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read

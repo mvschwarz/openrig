@@ -688,6 +688,15 @@ export function stuckOf(row, now = Date.now()) {
   if (!p && row.state === "blocked" && !(due >= now) && Number.isFinite(ms(row.tsUpdated)) && now - ms(row.tsUpdated) > DAY_MS) return { kind: "blocked", since: row.tsUpdated };   // a wake ahead is waiting
   return null;
 }
+/** Core's pickup record on a row, for Work's line and item page (#5293): its state, a named grace (e.g. "background-shell": its agent is idle
+ *  at its prompt with a background command active) and Core's own evidence, as Core words it. null when Core sent none, or nothing past its
+ *  state. @param {any} row */
+export function pickupOf(row) {
+  const p = row?.pickup; if (!p || typeof p !== "object") return null;
+  const s = (/** @type {unknown} */ v, /** @type {number} */ n) => (typeof v === "string" && v.trim() ? v.trim().slice(0, n) : null);
+  const evidence = s(p.evidence, 400), grace = s(p.grace, 40);
+  return evidence || grace ? { state: s(p.state, 40), ...(grace ? { grace } : {}), ...(evidence ? { evidence } : {}) } : null;
+}
 /** A service's (or area's) health from its items: open count, the oldest open item's creation, what needs you, what's stuck, and the newest
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
 export function healthOf(items) {
@@ -1481,6 +1490,7 @@ export async function handle(req, res, args) {
     it.stream = c.stream(it.workstream);
     // Work's item page: Core's own stuck record and where the item is in its workflow, as the list says them (stuckOf, stepsFor).
     const stuck = stuckOf(one.body); if (stuck) it.stuck = stuck;
+    const pickup = pickupOf(one.body); if (pickup) it.pickup = pickup;   // and Core's evidence for it (#5293)
     await stepsFor(at, [it], [one.body], c).catch(() => {});
     const tr = await at(`/api/queue/${encodeURIComponent(arg)}/transitions`);
     const hist = tr.status === 200 ? (Array.isArray(tr.body) ? tr.body : Array.isArray(tr.body?.transitions) ? tr.body.transitions : null) : null;
@@ -1629,7 +1639,7 @@ export async function handle(req, res, args) {
     // permission ask is the person's to answer.
     const fold = route.view !== "needs-you";
     // Work's "Stuck": Core's own pickup record on the row (stuckOf, the services' rule), never a guess from its age alone.
-    for (const r of rows) { const it = c.item(r); if (it) { const st = stuckOf(r); if (st) it.stuck = st; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
+    for (const r of rows) { const it = c.item(r); if (it) { const st = stuckOf(r); if (st) it.stuck = st; const pk = pickupOf(r); if (pk) it.pickup = pk; if (fold && workBookkeeping(r, c.who)) { folded.push(it); continue; } items.push(it); } else if (!systemRow(r)) unreadable++; }
     let shown = items, shownFolded = folded;
     if (route.view === "not-in-a-slice") { shown = items.filter((i) => !i.mission && !i.slice); shownFolded = folded.filter((i) => !i.mission && !i.slice); }
     // A workstream's list: the rows in it by the rule, as its main workstream or as one it's also in.

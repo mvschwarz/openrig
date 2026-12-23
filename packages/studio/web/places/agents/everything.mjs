@@ -7,6 +7,7 @@
 import { html, render, nothing, mount } from "../../shell/tpl.mjs";
 import { otherMachinesAgents, MWORDS, hereName, hhmm } from "./machines.mjs";
 import { isNotSignedInBanner } from "./signin-banner.mjs";
+import { BG_WORDS, backgroundOf } from "./background.mjs";
 
 export const EWORDS = {
   subtitle: (/** @type {number} */ a, /** @type {number} */ m) => `${a} agent${a === 1 ? "" : "s"} on ${m} machine${m === 1 ? "" : "s"}`,
@@ -64,7 +65,9 @@ export function rowOf(a, where) {
   // Only Core's own 'idle' is idle; an activity Core doesn't know (or didn't send) is 'not known', never counted as Idle.
   const kind = offline ? "offline" : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
   return { a, id: a.id, name: a.name, rig: a.rig ?? "", pod: a.pod ?? "", app: a.app, machine: where.machine, machineId: where.machineId, seen: where.seen ?? null,
-    kind, last, ask, needsMe: kind === "prompt" || !!ask, stuck: false };   // stuck: when Core reports a restart loop (not yet a field), never guessed
+    kind, last, ask, needsMe: kind === "prompt" || !!ask, stuck: false,   // stuck: when Core reports a restart loop (not yet a field), never guessed
+    // Idle with a background command still running (#5293): it qualifies Idle only, and it's still counted Idle.
+    background: kind === "idle" ? backgroundOf(a) : null };
 }
 
 /** The words for a row's state, as a person reads it. @param {ReturnType<typeof rowOf>} r */
@@ -78,6 +81,7 @@ export function stateLine(r) {
   // Say what Core does know: up (a session Core reports running) but its activity unknown is 'Running', the agent
   // page chip's word; 'Not known' only when Core knows nothing about it. Either way it counts under All only.
   if (r.kind === "unknown") return UP_STATES.has(r.a?.state) ? EWORDS.running : EWORDS.notKnown;
+  if (r.background) return BG_WORDS.state;
   const t = r.last ? hhmm(r.last) : ""; return t ? EWORDS.idleSince(t) : EWORDS.idle;
 }
 
