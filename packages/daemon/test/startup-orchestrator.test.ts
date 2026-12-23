@@ -41,6 +41,7 @@ import { Hono } from "hono";
 import { execFileSync } from "node:child_process";
 import { nodesRoutes } from "../src/routes/sessions.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { stepWallClock } from "./helpers/wall-step.js";
 
 // -- Mocks --
 
@@ -690,6 +691,17 @@ describe("StartupOrchestrator", () => {
     expect(served[0]).toMatchObject({ startupStatus: "attention_required", needsAttention: true,
       latestError: expect.stringMatching(/logs in/) });
     expect(compactNodeProjection(served)[0]).toMatchObject({ needsAttention: true, latestError: expect.stringMatching(/logs in/) });
+  });
+
+  it("a wall-clock step doesn't time out a seat that is still starting", async () => {
+    const wall = stepWallClock();
+    try {
+      const seed = seedSession();
+      const adapter = mockAdapter({ checkReady: vi.fn().mockImplementationOnce(async () => { wall.step(); return { ready: false }; })
+        .mockResolvedValue({ ready: true }) });
+      const result = await createOrchestrator().startNode(makeInput(seed, { adapter, readinessTimeoutMs: 2_000 }));
+      expect(result.ok).toBe(true);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("a Claude that never draws its TUI still ends in the generic readiness timeout", async () => {

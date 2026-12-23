@@ -33,6 +33,7 @@ describe("rig capture says when a pane is too small to show the prompt the seat 
       getSessionMeta: () => ({ runtime: "claude-code", attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
       absenceProbeTarget: () => null,
       now: () => new Date(),
+      monotonicNow: () => performance.now(),
       recordSessionMissingVerdict: () => {},
       reconcileStartupReadiness: async () => {},
     });
@@ -89,6 +90,7 @@ describe("rig capture --readable reads a small seat, then gives its window back"
         getSessionMeta: () => ({ runtime: "claude-code", attachmentType: "tmux", nodeId: "n1", pane: "%1", occupant: null, resumeToken: null }),
         absenceProbeTarget: () => null,
         now,
+        monotonicNow: () => now().getTime(),
         sleep,
         recordSessionMissingVerdict: () => {},
         reconcileStartupReadiness: async () => {},

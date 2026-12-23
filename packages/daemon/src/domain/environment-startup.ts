@@ -233,8 +233,8 @@ export class EnvironmentStartup {
       const sent = await tmux.sendShellCommand(binding.tmuxSession!, `exec ${command}`, undefined, { stageIfLong: true });
       if (!sent.ok) throw new EnvironmentError("environment_viewer_unconfirmed", "The native execution may have started; its viewer dispatch is unconfirmed");
       let observed: Record<string, any> | undefined;
-      const deadline = Date.now() + 30_000;
-      while (Date.now() < deadline) {
+      const deadline = performance.now() + 30_000;
+      while (performance.now() < deadline) {
         try { observed = await this.platform.driver.guest(selected, ["--identity"]); break; }
         catch { await new Promise(resolve => setTimeout(resolve, 250)); }
       }
