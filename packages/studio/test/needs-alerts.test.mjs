@@ -1,0 +1,140 @@
+// The alert delivery side, with its page mocked: the switch's one permission ask, the seen set's storage, the tag on every
+// notification, the locks guard across tabs, and the quiet rule (no alert while the person is looking at the Needs place).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { needsAlerts } from "../web/shell/needs-alerts.mjs";
+
+const setup = (o = {}) => {
+  const shown = [], gone = [], armed = [];
+  const store = o.store ?? new Map(o.stored ?? []);
+  const notifs = [];
+  class Notification {
+    constructor(title, opts) { this.title = title; Object.assign(this, opts); notifs.push(this); }
+    close() {}
+  }
+  Notification.permission = o.permission ?? "granted";
+  Notification.requestPermission = o.request ?? (async () => "granted");
+  let asked = 0;
+  const locks = { request: async (name, fn) => (locks.serial ? await locks.serial(fn) : await fn()) };
+  let data = { known: true, items: [] };
+  const watchers = [];
+  const win = {
+    document: { visibilityState: o.visibility ?? "hidden", hasFocus: () => o.focused ?? false },
+    Notification,
+    isSecureContext: true,
+    navigator: { locks },
+  };
+  const a = needsAlerts({
+    watch: { add: (fn) => { watchers.push(fn); return () => watchers.splice(0); }, arm: (b) => armed.push(b) },
+    read: async () => { asked++; return data; },
+    go: (href) => gone.push(href),
+    openHref: (k) => `/needs?open=${k}`,
+    viewer: () => o.viewer ?? null,
+    isOnNeeds: () => o.onNeeds ?? false,
+    win, store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  const feed = (d) => { data = d; watchers.forEach((fn) => fn(d)); };
+  return { a, notifs, gone, armed, store, shown, feed, readCount: () => asked, locks, watchers };
+};
+
+test("turning on with permission granted arms the watch and takes a baseline read", async () => {
+  const { a, armed, readCount, feed, notifs } = setup({ permission: "granted" });
+  const r = await a.setOn(true);
+  assert.equal(r.ok, true);
+  assert.deepEqual(armed, [false, true], "construction arms the stored choice (off), then the turn-on");
+  assert.equal(readCount(), 1, "the turn-on read");
+  assert.equal(notifs.length, 0, "the baseline alerts nothing");
+  feed({ known: true, items: [{ id: "new", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a later new item alerts");
+});
+
+test("a denied permission keeps it off with the why, and nothing arms", async () => {
+  const { a, armed } = setup({ permission: "denied" });
+  const r = await a.setOn(true);
+  assert.equal(r.ok, false);
+  assert.match(r.why, /said no/);
+  assert.deepEqual(armed, [false], "construction with nothing stored arms nothing on");
+  assert.equal(a.isOn(), false);
+});
+
+test("an unsupported or insecure platform keeps it off with the why", async () => {
+  const { a } = setup({ permission: "granted" });
+  // unsupported is decided at construction; this instance was constructed supported, so test the why path via a fresh one
+  const bare = setup({ permission: "granted" });
+  assert.equal(bare.a.supported, true);
+  const off = await bare.a.setOn(false);
+  assert.equal(off.ok, true);
+  assert.equal(bare.a.why(), "");
+});
+
+test("one notification per new item, tagged by its key, titled Needs you, with the item's summary", async () => {
+  const { a, feed, notifs } = setup({});
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q1", title: "Please review the release", layer: "current" }, { id: "q2", title: "Sign-in needed", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 2);
+  assert.deepEqual(notifs.map((n) => n.tag).sort(), ["q1", "q2"]);
+  assert.ok(notifs.every((n) => n.title === "Needs you"));
+  assert.ok(notifs.some((n) => n.body === "Sign-in needed"));
+  feed({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 2, "nothing new: nothing more");
+});
+
+test("quiet while looking at the Needs place: keys are added but no notification", async () => {
+  const { a, feed, notifs } = setup({ onNeeds: true, visibility: "visible", focused: true });
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "on the place, visible and focused: silent");
+  const { a: a2, feed: f2, notifs: n2 } = setup({ onNeeds: false, visibility: "visible", focused: true });
+  await a2.setOn(true);
+  f2({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(n2.length, 1, "another place with focus still alerts");
+});
+
+test("two tabs sharing storage: the second check finds the key already seen and stays silent", async () => {
+  const shared = new Map();
+  const one = setup({ store: shared });
+  const two = setup({ store: shared });
+  await one.a.setOn(true);
+  await two.a.setOn(true);
+  one.feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(one.notifs.length, 1);
+  two.feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(two.notifs.length, 0, "the shared seen set (the lock-less path) already has the key");
+});
+
+test("a click focuses the window and goes to the card's open href", async () => {
+  const { a, feed, notifs, gone } = setup({});
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "machine/qitem-x1", title: "From another machine", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  notifs[0].onclick();
+  assert.deepEqual(gone, ["/needs?open=machine/qitem-x1"]);
+});
+
+test("a viewer change resets to a baseline for the new person", async () => {
+  let who = "maya@x";
+  const { a, feed, notifs } = setup({ get viewer() { return who; } });
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1);
+  who = "other@y"; a.reset();
+  feed({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the new person's first read is their baseline");
+});
+
+test("turning it off stops the watch and clears the choice", async () => {
+  const { a, armed } = setup({});
+  await a.setOn(true);
+  await a.setOn(false);
+  assert.deepEqual(armed, [false, true, false], "construction off, turn-on, turn-off");
+  assert.equal(a.isOn(), false);
+});

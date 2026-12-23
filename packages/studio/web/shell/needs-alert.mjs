@@ -22,9 +22,10 @@ export function alertable(d, { seen, chosen = null, viewerChanged = false, now =
   const keep = () => ({ alerts: [], seen: seen ?? new Map(), baseline: false });
   if (!complete(d)) return keep();
   const items = Array.isArray(d.items) ? d.items : [];
-  // The first complete read — no set yet, or the viewer changed hands — is the baseline: it fills the set silently, so
-  // turning alerts on never replays the whole backlog, and a new person never inherits the last one's cards.
-  const baseline = !seen || seen.size === 0 || viewerChanged;
+  // The first complete read — no set stored yet, or the viewer changed hands — is the baseline: it fills the set silently, so
+  // turning alerts on never replays the whole backlog, and a new person never inherits the last one's cards. A stored but
+  // EMPTY set is not one: it means the person has nothing waiting, so the next new item must alert, not vanish into a baseline.
+  const baseline = !seen || viewerChanged;
   const present = new Map();
   const alerts = [];
   for (const it of items) {
