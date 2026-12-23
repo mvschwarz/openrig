@@ -19,3 +19,5 @@ packages/daemon/scripts/gen-control-plane-json.mjs text eol=lf
 scripts/npm-command.mjs text eol=lf
 # The package build runs this script under Git Bash, which rejects a CRLF checkout (pipefail with a trailing CR).
 scripts/build-package.sh text eol=lf
+# Studio's kit manifests record exact file bytes. Keep kit text in LF on every checkout.
+packages/studio/web/kit/** text=auto eol=lf

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { QueueTransferActivation } from "../src/domain/queue-transfer-activation.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
@@ -120,10 +121,20 @@ it("preserves optional writer runtimes in both live and archived v2 history", ()
            (49, 'qitem-a', '1b', 'in-progress', 'a@old', '3', 'claude-code');
   `);
   service.activate(input);
-  const imported = new QueueTransitionLog(db).listForQitem("qitem-a").filter(row => row.importedFrom);
+  const log = new QueueTransitionLog(db);
+  const history = log.listForQitem("qitem-a");
+  const imported = history.filter(row => row.importedFrom);
   expect(imported.map(row => row.writerRuntime)).toEqual([undefined, "claude-code", "codex"]);
   expect(imported[0]).not.toHaveProperty("writerRuntime");
   expect(imported.every(row => row.actorSession === "a@old")).toBe(true);
+  expect(imported.map(row => row.importedFrom)).toEqual([48, 49, 50].map(transitionId => ({
+    hostId: "origin", mintedAt: "minted", transitionId,
+  })));
+
+  archiveAgedTerminalTransitions(db, { nowIso: "2099-01-01T00:00:00.000Z" });
+  expect(db.prepare("SELECT transition_id FROM queue_transitions WHERE qitem_id = ?").all("qitem-a")).toEqual([]);
+  const local = log.append({ qitemId: "qitem-a", state: "done", actorSession: "local@old" });
+  expect(log.listForQitem("qitem-a")).toEqual([...history, local]);
 });
 
 it.each([false, true])("keeps source timer evidence as history without a local timer (fired=%s)", fired => {

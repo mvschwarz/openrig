@@ -1,0 +1,14 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2026-12-04-r1",
+  "date": "2026-12-04",
+  "revision": 1,
+  "kind": "team",
+  "team": "app-team",
+  "label": "App team",
+  "author": "app-lead@harbor",
+  "writtenAt": "2026-12-04T17:54Z",
+  "lines": [
+    { "who": "app-builder@harbor", "at": "2026-12-04T16:00Z", "what": "Added saved addresses to checkout.", "links": [] }
+  ]
+}

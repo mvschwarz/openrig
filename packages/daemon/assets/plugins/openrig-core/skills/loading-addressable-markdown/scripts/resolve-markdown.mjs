@@ -46,9 +46,19 @@ export function parseAddress(address) {
 function scanHeaders(lines) {
   const hits = [];
   let fence = null;
+  let comment = false;
 
   for (let lineNumber = 0; lineNumber < lines.length; lineNumber++) {
     const line = lines[lineNumber];
+    // An HTML comment block ends on the line containing --> (or at EOF); its headings and fences are not structure.
+    if (comment) {
+      if (line.includes("-->")) comment = false;
+      continue;
+    }
+    if (!fence && /^ {0,3}<!--/.test(line)) {
+      comment = !line.includes("-->");
+      continue;
+    }
     const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
     if (fenceMatch) {
       const marker = fenceMatch[1][0];
@@ -60,10 +70,24 @@ function scanHeaders(lines) {
     }
     if (fence) continue;
 
-    const heading = line.match(/^(#{1,6})\s+(.*\S)\s*$/);
-    if (heading) hits.push({ level: heading[1].length, title: heading[2], line: lineNumber });
+    const heading = atxHeading(line);
+    if (heading) hits.push({ ...heading, line: lineNumber });
   }
   return hits;
+}
+
+// Up to three spaces, one to six `#`, whitespace, then a title without a line break. A linear scan: the regex
+// `/^ {0,3}(#{1,6})\s+(.*\S)\s*$/` backtracked quadratically on a long whitespace run.
+function atxHeading(line) {
+  let start = 0;
+  while (start < 3 && line[start] === " ") start++;
+  let level = 0;
+  while (line[start + level] === "#") level++;
+  if (level < 1 || level > 6) return null;
+  const rest = line.slice(start + level);
+  if (!/^\s/.test(rest)) return null;
+  const title = rest.trim();
+  return title === "" || /[\r\u2028\u2029]/.test(title) ? null : { level, title };
 }
 
 export function parseMarkdownSections(text) {

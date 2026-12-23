@@ -28,9 +28,11 @@ For a newly created Claude team with no declared permission policy, native
 rules or saved seat choice, keep the default: OpenRig records native Auto and
 passes `--permission-mode auto`. Starter and factory use this same path. Explain
 that Auto lets Claude decide which actions can proceed; it is not bypass and
-can still prompt. Do not ask the person to choose a permission mode before an
-otherwise authorized launch. Existing teams, explicit Manual/custom choices,
-the kernel and other runtimes keep their current settings.
+can still prompt. Before their yes, name it in the operator's words (its
+guidance: "Your Claude agents will use Auto mode: …"). Do not ask the person to
+choose a permission mode before an otherwise authorized launch. Existing teams,
+explicit Manual/custom choices, the kernel and other runtimes keep their current
+settings.
 
 Explain how to choose Manual: `rig seat set-permissions <seat> --mode manual
 --reason "Prefer Manual"` records it for the next managed launch without

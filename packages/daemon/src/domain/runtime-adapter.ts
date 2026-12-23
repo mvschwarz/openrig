@@ -59,6 +59,9 @@ export interface NodeBinding extends Binding {
   kernelAuthority?: boolean;
   /** Derived at launch only when no authored policy, seat choice or native profile applies. */
   teamPermissionDefault?: boolean;
+  /** A Claude seat on Claude's own mode (native-permission-store): its launch passes no
+   *  permission flag, so the person's settings, else Claude's built-in Auto where available, else Manual decide. */
+  claudeNativeDefault?: boolean;
   /** Reserved successor generation; current tenure remains the input fence until commit. */
   launchGeneration?: string;
   /** Slice 16: a successor staged beside the seat's current occupant on another runtime. That occupant stays the
@@ -305,7 +308,7 @@ export interface RuntimeAdapter {
   readonly runtime: string;
   /** Check launch preconditions before an in-place handover ends the predecessor.
    * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
-  preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
+  preflightLaunch?(binding: NodeBinding, opts?: { forkSource?: ForkSource }): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
   /** Native input acknowledgement, when supported. Preparation must precede the paste it acknowledges. */
   prepareInput?(sessionName: string, text: string): PreparedInput;
   /** The file an adapter's project() writes for a skill when it lives outside

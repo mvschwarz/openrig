@@ -74,7 +74,9 @@ Exercise this power with judgment, guided by your instructions and the autonomy
 the person expresses as trust grows; the kernel culture describes that responsibility.
 
 Kernel launch defaults permit routine operations without adding approval steps.
-Claude launches in `acceptEdits` with launch-only allowances for `rig`, `tmux`,
+A new seat on Claude starts in Claude's own mode (Auto where it's available,
+unless the person's settings choose another); one created before keeps
+`acceptEdits`. Either way it has launch-only allowances for `rig`, `tmux`,
 operational command families, Skill and file tools. The file-tool grants are not
 limited to the workspace: Claude can write anywhere the OS user can, and read
 under the user's home, without prompts; a read elsewhere may still ask.
