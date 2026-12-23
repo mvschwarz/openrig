@@ -454,6 +454,7 @@ does the operator own this follow-through.
 - **How OpenRig works:** `rig context profile world-public --situation fresh`.
 - **What you can do:** `rig context get onboarding-width` (the capability map).
 - **Everything in the library:** `rig context list`.
+- **Joining the person's machines over Tailscale:** `rig context get reference/tailscale-fleets.md`.
 - **Exact syntax:** `rig <command> --help` is always current for the installed version.
 
 When something here and `rig <command> --help` disagree, `--help` wins.
