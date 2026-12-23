@@ -237,6 +237,45 @@ describe("opt-in scope cleanup at stop boundaries", () => {
     expect(result.scopeStops).toEqual([expect.objectContaining({ state: "stopped", unit: UNIT })]);
     expect(result.errors.join(" ")).toContain(phase);
   });
+  it.each(["bookkeeping", "probe throws", "probe unavailable"])("reports a later native-exit capture without stopping it after %s", async phase => {
+    const f = fixture();
+    const captured = await f.adapter.captureSeatScope("%1", f.node.id);
+    if (captured.state !== "captured") throw new Error(JSON.stringify(captured));
+    const laterNode = f.rigRepo.addNode(f.rig.id, "later", { runtime: "claude-code" });
+    const later = f.sessionRegistry.registerSession(laterNode.id, "later@scope-fixture");
+    f.sessionRegistry.updateStatus(later.id, "running");
+    f.sessionRegistry.updateStartupStatus(later.id, "ready");
+    f.sessionRegistry.updateBinding(laterNode.id, { attachmentType: "tmux", tmuxSession: later.sessionName, tmuxPane: "%2" });
+    const laterUnit = "openrig-seat-later_scope-fixture-1234abcd.scope";
+    const pane = new Pane([{ ...claude(), ppid: 1 }], 200);
+    pane.session = later.sessionName;
+    Object.assign(f.adapter, pane.tmux());
+    vi.spyOn(f.adapter, "getSessionEnv").mockResolvedValue(laterNode.id);
+    vi.spyOn(f.adapter, "captureSeatScope").mockImplementation(async (target, nodeId) => ({ ...captured, pane: target, nodeId,
+      unit: nodeId === laterNode.id ? laterUnit : UNIT }));
+    vi.spyOn(f.adapter, "checkSeatScope").mockResolvedValue(true);
+    vi.mocked(f.adapter.probeSession).mockImplementation(async name => {
+      if (name === later.sessionName) {
+        if (phase === "probe throws") throw new Error("probe failed");
+        if (phase === "probe unavailable") return { state: "transport_unavailable", cause: "missing_socket" };
+      }
+      return { state: "present" };
+    });
+    if (phase === "bookkeeping") vi.spyOn(f.sessionRegistry, "clearBinding").mockImplementation(() => { throw new Error("bookkeeping failed"); });
+    const stopScope = vi.spyOn(f.adapter, "stopSeatScope").mockImplementation(async scope => ({
+      state: "stopped", unit: scope.unit, message: "scope stopped",
+    }));
+    const result = await new RigTeardownOrchestrator({ ...f, listProcesses: pane.list, runtimeExitTiming: timing })
+      .teardown(f.rig.id, { stopScopes: true });
+    expect(result.runtimeExits).toContainEqual(expect.objectContaining({ session: later.sessionName, path: "graceful" }));
+    expect(result.scopeStops).toEqual([
+      expect.objectContaining({ session: f.session.sessionName, state: "stopped", unit: UNIT }),
+      expect.objectContaining({ session: later.sessionName, state: "unverified", unit: laterUnit }),
+    ]);
+    expect(result.errors.join(" ")).toContain(laterUnit);
+    expect(stopScope).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unit: UNIT }));
+    expect(f.kill).toHaveBeenCalledExactlyOnceWith(f.session.sessionName, expect.any(Function));
+  });
   it("keeps the original down exception without scope cleanup", async () => {
     const f = fixture(), error = new Error("plain down failure");
     f.kill.mockRejectedValue(error);

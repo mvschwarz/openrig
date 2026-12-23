@@ -263,6 +263,15 @@ export class RigTeardownOrchestrator {
     const collectScopeStops = async () => {
       if (scopesCollected) return;
       const reports = await Promise.all(scopeStops);
+      // A failed probe or an earlier exception can leave native-exit captures unreached.
+      // Keep their exact units for recovery without bypassing the terminal stop's checks.
+      for (const session of liveSessions) {
+        const scope = scopeCaptures?.get(session.sessionId);
+        if (!scope) continue;
+        const report: SeatScopeStopReport = scope.state === "captured" ? { state: "unverified", unit: scope.unit,
+          message: `Scope ${scope.unit} left alone: its session's terminal stop was not reached or could not be verified.` } : scope;
+        reports.push({ session: session.sessionName, report, sessionStopped: false });
+      }
       scopesCollected = true;
       for (const { session, report, sessionStopped } of reports) {
         (result.scopeStops ??= []).push({ session, ...report });
@@ -344,6 +353,7 @@ export class RigTeardownOrchestrator {
             report: selectedScope.state === "captured" ? await this.deps.tmuxAdapter.stopSeatScope(selectedScope).catch(error => ({
               state: "failed" as const, unit: selectedScope.unit, message: `Scope ${selectedScope.unit} stop failed: ${(error as Error).message}`,
             })) : selectedScope }))());
+          scopeCaptures?.delete(session.sessionId);
         }
 
         const missingSession = (killResult as { code?: string; message?: string }).code === "session_not_found" &&
