@@ -4095,6 +4095,41 @@ describe("network connector", () => {
       expect(bindings.listed()).toEqual([]);
     });
 
+    it("an account binding whose refused key can't be removed isn't told to disconnect: it keeps waiting, and the sweep removes the key", async () => {
+      const { chmodSync } = await import("node:fs");
+      const b = enrolled(podSeat("dev", "alex"), IDS);
+      hub.revoked = true;
+      const secrets = join(home, "network-secrets", b.id);
+      chmodSync(secrets, 0o500);
+      try {
+        expect(await pass(b.id)).toMatchObject({ error: "revoked" });
+      } finally {
+        chmodSync(secrets, 0o700);
+      }
+      // `rig network disconnect` would end the wait, and with it the owner's Reconnect.
+      const { lastError } = bindings.get(b.id)!;
+      expect(lastError).toContain("couldn't be removed (EACCES). It still waits for its owner's Reconnect, and OpenRig retries the removal by itself.");
+      expect(lastError).not.toContain("rig network disconnect");
+      expect(bindings.sweepCredentials()).toEqual({ removed: [b.id], failed: [] });
+      expect(existsSync(networkCredentialFile(home, b.id))).toBe(false);
+      expect(bindings.get(b.id)).toMatchObject({ state: "disconnected", awaitingReconnectAt: expect.any(String) });
+    });
+
+    it("a refusal that arrives after a disconnect doesn't say the binding still waits when its key can't be removed", async () => {
+      const { chmodSync } = await import("node:fs");
+      const b = enrolled(podSeat("dev", "alex"), IDS);
+      const secrets = join(home, "network-secrets", b.id);
+      chmodSync(secrets, 0o500);
+      try {
+        const retry = expect.objectContaining({ code: "credential_cleanup_failed", message: expect.stringContaining(`Run \`rig network disconnect ${b.id}\` again to retry.`) });
+        expect(() => bindings.disconnect(b.id)).toThrow(retry);
+        expect(() => bindings.awaitReconnect(b.id, "refused")).toThrow(retry);
+        expect(bindings.get(b.id)!.awaitingReconnectAt).toBeNull();
+      } finally {
+        chmodSync(secrets, 0o700);
+      }
+    });
+
     it("takes the work addressed to its connection, never work at its address for another connection, and says when the hub sends work without connection ids", async () => {
       const b = bind();
       hub.add("hub-own");
