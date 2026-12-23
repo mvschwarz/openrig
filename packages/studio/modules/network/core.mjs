@@ -332,7 +332,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // A person's own seat (the hub's sender seat for a person: person-<16> for the owner, person-<16>-<6> for a member's membership,
       // the hub's connections code) is how agents reach that person, never an agent: the person is on People.
       if (PERSON_SEAT.test(session)) continue;
-      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), agents, ownNames, bounded: true }; }
+      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
       agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
@@ -346,7 +346,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // page's to say (matchSeats places it).
     for (const a of agents) delete a._seat;
     const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), agents, ownNames, ...incomplete };
+    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ...incomplete };
   }
 
   return {
@@ -366,8 +366,8 @@ export default function createCoreNetwork(cfg, deps = {}) {
       const t = await team();
       // The hub couldn't be read, after a good read of this same network: still that network, by its name (as agents() serves its list);
       // a binding that ended or changed names nothing old (the menu says Not connected only with no live connection).
-      if (t.why) { const old = lastGood(t); return old ? { network: old.network, sentAs: old.listed.get(old.hubSeat) ?? fallbackName(old.hubSeat), why: t.why, stale: true } : issue(t); }
-      return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat) };
+      if (t.why) { const old = lastGood(t); return old ? { network: old.network, sentAs: old.listed.get(old.hubSeat) ?? fallbackName(old.hubSeat), sentAsAddress: old.hubSeat, why: t.why, stale: true } : issue(t); }
+      return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat };
     },
     matchSeats(addresses) {
       if (!roster) return { known: false, ids: [], none: true };
