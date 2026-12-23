@@ -610,8 +610,9 @@ export class NetworkBindingStore {
     try {
       this.removeCredential(binding.id);
     } catch (error) {
+      // recordError cuts long text: the retry goes before the path, which the system error can repeat.
       throw new NetworkBindingError("credential_cleanup_failed",
-        `${binding.id} is ${this.get(binding.id)!.state}, but its credential at ${networkCredentialFile(this.home, binding.id)} couldn't be removed (${(error as Error).message}). Run \`rig network disconnect ${binding.id}\` again to retry.`, 500);
+        `${binding.id} is ${this.get(binding.id)!.state}, but its credential couldn't be removed. Run \`rig network disconnect ${binding.id}\` again to retry. The credential is at ${networkCredentialFile(this.home, binding.id)} (${(error as Error).message}).`, 500);
     }
     return this.get(binding.id)!;
   }

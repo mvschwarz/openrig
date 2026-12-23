@@ -1149,6 +1149,24 @@ describe("network connector", () => {
     expect(lines).toEqual([`network connector: removed the credentials of ended bindings ${b.id}`]);
   });
 
+  it("a credential that can't be removed under a long home path still records how to retry", async () => {
+    const { chmodSync } = await import("node:fs");
+    // The system error repeats the credential's path, so a long home fills the recorded error twice over.
+    const longHome = join(home, "h".repeat(200));
+    bindings = new NetworkBindingStore(db, longHome);
+    deps = { ...deps, bindings, home: longHome };
+    const b = bind();
+    hub.revoked = true;
+    const secrets = join(longHome, "network-secrets", b.id);
+    chmodSync(secrets, 0o500);
+    try {
+      expect(await pass(b.id)).toMatchObject({ error: "revoked" });
+      expect(bindings.get(b.id)!.lastError).toContain(`Run \`rig network disconnect ${b.id}\` again to retry.`);
+    } finally {
+      chmodSync(secrets, 0o700);
+    }
+  });
+
   it("a plain-http binding with its recorded choice is used pass after pass, and one without a choice sends no token", async () => {
     const b = bindings.create({ session: "dev-impl@lab", hubUrl: "http://192.0.2.7:7433/mcp", hubSeat: PARTICIPANT, token: "tok-1", allowHttp: true, ...IDS });
     hub.add("hub-9");
