@@ -861,9 +861,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * pane or processes can't be read is `unknown`, never not running; an unbound seat, or a session tmux says is gone, isn't
    * running.
    */
-  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; unlisted?: true }> {
+  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }> {
     const running: string[] = [];
     const unknown: string[] = [];
+    const homeUnreadable: string[] = [];
     if (!this.listCodexSeats) return { running, unknown };
     let seats: CodexSeatRecord[];
     try { seats = await this.listCodexSeats(); }
@@ -885,9 +886,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     for (const seat of live) {
       const values = seat.pids.map(pid => homes.get(pid));
       if (values.some(home => home && nodePath.isAbsolute(home) && realPathOf(home) === target)) running.push(seat.session);
-      else if (values.some(home => !home || !nodePath.isAbsolute(home))) unknown.push(`${seat.session} (Codex home unreadable)`);
+      else if (values.some(home => !home || !nodePath.isAbsolute(home))) {
+        unknown.push(`${seat.session} (Codex home unreadable)`);
+        homeUnreadable.push(seat.session);
+      }
     }
-    return { running, unknown };
+    return { running, unknown, homeUnreadable };
   }
 
   /** Whether a tmux session's pane runs a Codex process: the pane's own process or one below it. */
@@ -4640,13 +4644,19 @@ export function codexCorePluginNotice(result: CodexCorePluginResult, configPath:
   return result.reason;
 }
 
-function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; unlisted?: true }): string {
+function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; homeUnreadable?: string[]; unlisted?: true }): string {
   const installed = input.installed?.length ? `${CODEX_CORE_PLUGIN} ${input.installed.join(", ")}` : `the ${CODEX_CORE_PLUGIN} version installed there`;
   const parts = [`${CODEX_CORE_PLUGIN} ${input.version} waits to install in ${input.home}: replacing ${installed} under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts.`];
   if (input.running.length > 0) parts.push(`Codex seats running there: ${input.running.join(", ")}.`);
   if (input.unknown.length > 0) {
     const one = input.unknown.length === 1;
     parts.push(`Couldn't tell whether ${input.unknown.join(", ")} ${one ? "is" : "are"} running there, so ${one ? "it counts" : "they count"} as running.`);
+  }
+  // #5254: such a seat holds every home on the machine, so stopping only the seats of this home doesn't clear the wait.
+  if (input.homeUnreadable?.length) {
+    const one = input.homeUnreadable.length === 1;
+    parts.push(`${input.homeUnreadable.join(", ")} may run in another Codex home, for another team, and still ${one ? "holds" : "hold"} this install:`
+      + ` rig seat restart <seat> --keep-conversation --reason "<why>" on ${one ? "it" : "each"} starts a new Codex process, whose home OpenRig may be able to read.`);
   }
   if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
   parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`
