@@ -648,8 +648,8 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
       + "Continuing delivers the whole startup again, the refused turn included.; "
       + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
     const shown = `provider_auth_error (authentication_failed). Claude sign-in failed for ${seat}. Once Claude's login is in place (a stored `
-      + "login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, "
-      + "rig seat restart and a daemon restart keep the old terminal, which never sees the new login. "
+      + "login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. A token exported in "
+      + "your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep. "
       + `Start it with: rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`;
     const worker = { ...makeFatNode("rig-k", "kernel", "queue.worker", { needsAttention: true, startupStatus: "attention_required",
       lifecycleState: "attention_required", latestError: recorded }),

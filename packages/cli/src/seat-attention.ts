@@ -149,7 +149,8 @@ export async function checkSeatAttention(client: DaemonClient, seats: readonly s
         // A live question names its own reason. An older recorded error would describe something else.
         // #5275: while the kernel's sign-in is unconfirmed, a Claude seat whose turn failed on its sign-in gets one recovery, the fresh
         // launch (attentionLines). Its reason is that failure, not a recorded startup error that says to continue the seat: continuing
-        // keeps its old terminal, which never sees a new login. Every other seat keeps its own reason and advice.
+        // keeps its old terminal, which a token exported in the shell's startup files since never reaches. Every other seat keeps its own
+        // reason and advice.
         const signedOut = !question && !!check.signIn?.seats.includes(seat) && claudeSignInFailed(node);
         check.attention.push({ seat, reason: question ? questionReason(node) ?? "reason unavailable"
           : signedOut ? providerFailureReason(node)! : attentionReason(node), waitingOnPerson: question });
@@ -184,11 +185,12 @@ export async function checkKernelAttention(client: DaemonClient): Promise<Attent
 }
 
 /** #5275: what to do about Claude seats whose sign-in failed while the kernel's sign-in is unconfirmed. They keep their first
- *  terminal through rig seat continue, rig seat restart and a daemon restart, so a login added since never reaches them; a fresh
- *  launch opens a new terminal that reads it. */
+ *  terminal through rig seat continue, rig seat restart and a daemon restart, so a token exported in the shell's startup files since
+ *  never reaches them (what a stored login added since does there isn't claimed). A fresh launch opens a new terminal that reads
+ *  either. */
 export function signInRecoverySentence(seats: readonly string[]): string {
   const named = seats.length === 1 ? seats[0] : `${seats.slice(0, -1).join(", ")} and ${seats[seats.length - 1]}`;
-  return `Claude sign-in failed for ${named}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start ${seats.length === 1 ? "it" : "each"} again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.`;
+  return `Claude sign-in failed for ${named}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start ${seats.length === 1 ? "it" : "each"} again in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep.`;
 }
 
 export function signInLaunchCommand(seat: string): string {

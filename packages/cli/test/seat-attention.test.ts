@@ -225,7 +225,7 @@ it("#5275: with Claude's sign-in unconfirmed, every Claude seat is checked even 
     "fallback-lead@kernel: Claude sign-in not confirmed. It hasn't finished a turn and has no sign-in failure recorded, so OpenRig can't tell whether it can work. Look at it with: rig capture fallback-lead@kernel",
     "queue-worker@kernel finished a turn, so its Claude sign-in works.",
     // The fresh launch, for the Claude seat whose turn failed on its sign-in.
-    "Claude sign-in failed for operator-agent@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.",
+    "Claude sign-in failed for operator-agent@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep.",
     '  rig seat launch operator-agent@kernel --fresh --stop --reason "Claude sign-in"',
   ]);
 });
@@ -318,11 +318,12 @@ it("#5275: the fresh-launch command is offered only for a Claude seat whose turn
   const launches = attentionLines(check, "pane").filter(line => line.includes("rig seat launch"));
   expect(launches).toEqual(['  rig seat launch signedout@kernel --fresh --stop --reason "Claude sign-in"']);
   expect(check.signIn?.signedOut).toEqual(["signedout@kernel"]);
-  expect(attentionLines(check, "pane")).toContain("Claude sign-in failed for signedout@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login.");
+  expect(attentionLines(check, "pane")).toContain("Claude sign-in failed for signedout@kernel. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep.");
 });
 
 // #5275: a seat whose startup turn failed on its Claude sign-in carries the startup's own recorded error too, which says to continue
-// the seat. Continuing keeps its old terminal, which never sees a new login, so while the kernel's sign-in is unconfirmed that seat's
+// the seat. Continuing keeps its old terminal, which a token exported in the shell's startup files since never reaches, so while the
+// kernel's sign-in is unconfirmed that seat's
 // reason is the sign-in failure and its one recovery is the fresh launch. A startup that stopped for another reason keeps its
 // continue advice.
 it("#5275: a seat whose sign-in failed gets only the fresh launch, not the startup's continue advice; another startup stop keeps it", async () => {
@@ -394,7 +395,7 @@ it("#5275: rig ps shows a kernel seat whose sign-in failed with that failure and
   expect([...shown.signedOut]).toEqual(["queue-worker@kernel"]);
   expect(shown.nodes[0]!.latestError).toBe("provider_auth_error (authentication_failed). Claude sign-in failed for queue-worker@kernel. "
     + "Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files), start it again "
-    + "in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, which never sees the new login. "
+    + "in a new terminal. A token exported in your shell's startup files never reaches the old terminal, which rig seat continue, rig seat restart and a daemon restart keep. "
     + 'Start it with: rig seat launch queue-worker@kernel --fresh --stop --reason "Claude sign-in"');
   expect(shown.nodes[1]).toBe(elsewhere);
 

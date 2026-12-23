@@ -82,7 +82,8 @@ it("an older daemon's result without host provenance checks no seat by name, eve
 });
 
 // #5275: a kernel boot whose queue worker's startup turn failed on its Claude sign-in, while the kernel's sign-in is unconfirmed.
-// Its recorded error says to continue the seat, and continuing keeps the terminal that never sees the new login.
+// Its recorded error says to continue the seat, and continuing keeps the terminal that a token exported in the shell's startup files
+// since never reaches.
 it("an opened kernel seat whose Claude sign-in failed gets only the fresh launch, in text and JSON", async () => {
   const seat = "queue-worker@kernel";
   const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
@@ -108,8 +109,8 @@ it("an opened kernel seat whose Claude sign-in failed gets only the fresh launch
   expect(result.notes).toEqual([
     `${seat} needs attention: provider_auth_error (authentication_failed). Look at it in its tile with: rig capture ${seat}`,
     `Claude sign-in failed for ${seat}. Once Claude's login is in place (a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's `
-      + "startup files), start it again in a new terminal. rig seat continue, rig seat restart and a daemon restart keep the old terminal, "
-      + "which never sees the new login.",
+      + "startup files), start it again in a new terminal. A token exported in your shell's startup files never reaches the old terminal, "
+      + "which rig seat continue, rig seat restart and a daemon restart keep.",
     `  ${launch}`,
   ]);
   logs = [];

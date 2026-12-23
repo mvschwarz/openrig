@@ -398,27 +398,29 @@ startup or missing-seat problems.
 `rig setup` itself does not start the daemon. Preserve a daemon and kernel that
 already exist: daemon startup does not boot a second kernel when one is managed,
 and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
-including the restore below. If neither runtime is signed in, kernel boot
-reports `auth_blocked`. When Claude's sign-in check can't decide, Claude doesn't
-count as signed out: the kernel starts Claude, and
+including the restore below. If no runtime you selected at setup is signed in,
+kernel boot reports `auth_blocked`. When Claude is selected and its sign-in check
+can't decide, Claude doesn't count as signed out: the kernel starts Claude, and
 `rig daemon start --wait-for-kernel`, `rig start` and `rig status` say the kernel
 started but its Claude seats' sign-in isn't confirmed. That's the case for Claude
 signed in with `CLAUDE_CODE_OAUTH_TOKEN` when Claude Code runs `rig daemon start`:
 Claude Code doesn't pass the token to the commands it runs, so the daemon can't
 see it. The kernel's seats start in new terminals that run your shell's startup
-files, so a token exported there reaches them, and a token set only in the
-terminal you started Claude Code from doesn't. Those commands then list each
-Claude seat: one that failed a turn on its sign-in needs attention, one that
-finished a turn is signed in, and one that hasn't finished a turn yet can't be
-told either way, so look at it with `rig capture <seat>`. The commands say the
-kernel is ready once every Claude seat has finished a turn. An unconfirmed
-sign-in doesn't change their exit status. `rig ps --nodes --rig kernel` flags a
-seat that isn't signed in only after a turn has failed on it.
+files, so a token exported there reaches them (unless a tmux `default-command`
+skips those files, as described above for Codex tool commands), and a token set
+only in the terminal you started Claude Code from doesn't. Those commands then
+list each Claude seat: one that failed a turn on its sign-in needs attention, one
+that finished a turn is signed in, and one that hasn't finished a turn yet can't
+be told either way, so look at it with `rig capture <seat>`. The commands say the
+kernel is ready once every Claude seat has finished a turn. An unconfirmed sign-in
+doesn't change their exit status. `rig ps --nodes --rig kernel` flags a seat that
+isn't signed in only after a turn has failed on it.
 
 A seat whose turn failed on its sign-in (`rig status` lists it as needing
-attention with `provider_auth_error`) stays signed out after you add a login,
-because `rig seat continue`, `rig seat restart` and a daemon restart keep its old
-terminal. Once the login is in place, start that seat again with
+attention with `provider_auth_error`) needs a new terminal for a token exported in
+your shell's startup files: `rig seat continue`, `rig seat restart` and a daemon
+restart keep its old terminal, which that token doesn't reach. Once the login is
+in place, start that seat again with
 `rig seat launch <seat> --fresh --stop --reason "Claude sign-in"`, which opens
 it in a new terminal that reads the login; `rig status` prints the command for
 each such seat. It replaces the seat's conversation, so don't use it for a seat
