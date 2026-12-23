@@ -411,8 +411,12 @@ skips those files, as described above for Codex tool commands), and a token set
 only in the terminal you started Claude Code from doesn't. Those commands then
 list each Claude seat: one that failed a turn on its sign-in needs attention, one
 that finished a turn is signed in, and one that hasn't finished a turn yet can't
-be told either way, so look at it with `rig capture <seat>`. The commands say the
-kernel is ready once every Claude seat has finished a turn. An unconfirmed sign-in
+be told either way, so look at it with `rig capture <seat>`. Once every Claude
+seat has finished a turn, the commands stop saying the sign-in is unconfirmed.
+`rig status` and `rig daemon start --wait-for-kernel` then show the kernel's own
+state: `ready` only when every seat is ready, so a Codex seat that isn't ready
+leaves it `partial_ready`. `rig start` says the kernel is ready in both cases, so
+check `rig status` for which. An unconfirmed sign-in
 doesn't change their exit status. `rig ps --nodes --rig kernel` flags a seat that
 isn't signed in only after a turn has failed on it.
 
