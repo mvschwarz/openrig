@@ -252,13 +252,26 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
   return { wireSha256: createHash("sha256").update(bytes).digest("hex"), wireBytes: bytes.length, writtenAt: wire.at };
 }
 
-/** Whether a numbered row read as a choice is this send's own text: the first line it pasted, as the input box shows it after
- *  the prompt mark (a long first line wraps, and evidence may end "…", so the row is a start of that line). */
-function isOwnFirstLine(evidence: string | null | undefined, text: string): boolean {
+/** Whether a numbered row read as a choice is this send's own first line, as the input box shows it after the prompt mark:
+ *  the whole line, or its start where the row is visibly cut ("…", or "..." where the evidence was shortened) or where the line
+ *  wraps on to the next row of the screen. A row that is only the start of the line ("❯ 1. Yes" for "1. Yesterday…") is a choice. */
+function isOwnFirstLine(evidence: string | null | undefined, text: string, screen: string): boolean {
   const squash = (s: string) => s.replace(/\s+/g, " ").trim();
-  const row = squash((evidence ?? "").replace(/^\s*[❯›»]\s*/, "").replace(/…$/, ""));
+  const bare = (s: string) => squash(s.replace(/^[\s│]*[❯›»]?/, "").replace(/[\s│]*$/, ""));
+  const row = bare(evidence ?? "");
   const first = squash(text.split(/\r?\n/).find((line) => line.trim()) ?? "");
-  return row.length > 0 && first.startsWith(row);
+  if (!row || !first) return false;
+  if (row === first) return true;
+  const cut = row.endsWith("…") ? row.slice(0, -1) : evidence?.length === EVIDENCE_MAX && row.endsWith("...") ? row.slice(0, -3) : null;
+  if (cut !== null) return cut.trim().length > 0 && first.startsWith(cut.trimEnd());
+  if (!first.startsWith(row)) return false;
+  const lines = screen.split(/\r?\n/);
+  for (let i = lines.length - 2; i >= 0; i--) {
+    if (bare(lines[i]!) !== row) continue;
+    const next = bare(lines[i + 1]!);
+    return next.length > 0 && squash(first.slice(row.length)).startsWith(next);
+  }
+  return false;
 }
 
 function enterWithheld(reason: string | undefined): boolean {
@@ -317,9 +330,11 @@ function currentPromptRegion(lines: string[], runtime: string | null | undefined
   return prompt < 0 ? lines : lines.slice(prompt + 1);
 }
 
+const EVIDENCE_MAX = 240;
+
 function truncateEvidence(text: string): string {
   const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length > 240 ? `${compact.slice(0, 237)}...` : compact;
+  return compact.length > EVIDENCE_MAX ? `${compact.slice(0, EVIDENCE_MAX - 3)}...` : compact;
 }
 
 function findPatternEvidence(lines: string[], patterns: RegExp[]): string | null {
@@ -5131,9 +5146,9 @@ export class SessionTransport {
   }
 
   /** A dialog on the screen now, classified as the readiness check's dialog reader classifies one, on a runtime declared
-   *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). A draft,
-   *  including text this send just pasted, isn't a dialog: a first line that starts "1. " sits in the input box as a
-   *  numbered row, and that row is this message. Null when there is none, or the screen can't be read in time. */
+   *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). This send's own
+   *  first line isn't a dialog: one that starts "1. " sits in the input box as a numbered row (isOwnFirstLine). Null when
+   *  there is none, or the screen can't be read in time. */
   private async dialogOnScreen(input: {
     sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding;
     /** The text this send pasted, to tell its own first line in the input box from a dialog's numbered row. */
@@ -5155,7 +5170,7 @@ export class SessionTransport {
       : await this.readWithinDeadline("session_transport.pre_enter_dialog", () => this.tmuxAdapter.capturePaneContent(target, 20));
     if (typeof screen !== "string") return null;
     const seen = classifyPaneActivity(screen, { runtime, currentClaudeDialogueOnly: true });
-    if (seen.reason === "selection_prompt" && isOwnFirstLine(seen.evidence, input.text)) return null;
+    if (seen.reason === "selection_prompt" && isOwnFirstLine(seen.evidence, input.text, screen)) return null;
     const dialog = seen.reason === "selection_prompt"
       || (seen.reason === "permission_prompt" && (runtime !== "codex" || isCodexCommandApprovalEvidence(seen.evidence)))
       || (runtime === "codex" && seen.reason === "hook_trust_gate");

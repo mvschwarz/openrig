@@ -71,10 +71,15 @@ describe("a dialog drawn while a message is being typed doesn't take its Enter",
   });
 
   // The input box shows a message whose first line starts "1. " as a numbered row, which reads as a choice: that row is this
-  // message, so it's submitted. A long first line shows only its start (wrapped, or cut with "…").
+  // message, so it's submitted. A long first line shows only its start: wrapped on to the next row, or cut with "…" (or "..."
+  // where the evidence of a row past 240 characters is shortened).
+  const long = `1. ${"Review the change and the notes beside it ".repeat(8).trim()}`;
   it.each([
     ["a numbered first line", "1. Review the change\n2. Then merge it", "❯ 1. Review the change"],
     ["a long numbered first line, shown cut", `1. ${"Review the change and the notes beside it ".repeat(4)}`, `❯ 1. ${"Review the change and the notes beside it ".repeat(4).slice(0, 60)}…`],
+    ["a numbered first line wrapped on to the next row", "1. Review the change and the notes beside it, then merge it\n2. Close the task",
+      "❯ 1. Review the change and the notes\n  beside it, then merge it\n  2. Close the task"],
+    ["a numbered first line past 240 characters on one wide row", long, `❯ ${long}`],
   ])("%s in the input box is this message, not a picker: it's submitted", async (_name, text, row) => {
     const sent = await sendWhileTyping(screen(row), text);
     expect(sent.pastes).toBe(1);
@@ -84,6 +89,17 @@ describe("a dialog drawn while a message is being typed doesn't take its Enter",
 
   it("a numbered choice that isn't this message's text still withholds the Enter", async () => {
     const sent = await sendWhileTyping(screen("❯ 1. Yes, and use auto mode"));
+    expect(sent.enters).toBe(0);
+    expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", activity: { reason: "selection_prompt" } });
+  });
+
+  // A short choice whose text only starts this message's first line is still a choice: the Enter would answer it.
+  it.each([
+    ["1. Yesterday's run failed", "❯ 1. Yes"],
+    ["1. Yes, but check the logs first", "❯ 1. Yes"],
+  ])("a message starting %j, with the choice %j drawn, still withholds the Enter", async (text, row) => {
+    const sent = await sendWhileTyping(screen(`${row}\n  2. No`), text);
+    expect(sent.pastes).toBe(1);
     expect(sent.enters).toBe(0);
     expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", activity: { reason: "selection_prompt" } });
   });
