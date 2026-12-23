@@ -5,6 +5,7 @@
 import { html, render, nothing, mount } from "../../shell/tpl.mjs";
 import { api } from "../../shell/api.mjs";
 import { FWORDS } from "../work/fleet.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two senders with one short name read apart
 // The most one send through machinetalk carries: Core's 4000 less the line machinetalk adds to every send (machinetalk's ANSWER_HERE, 86
 // characters, plus a blank line), so no send takes words the server then refuses as too long. machine-talk.test pins the two together.
 export const TALK_MAX = 3909;
@@ -131,12 +132,14 @@ export function rowLine(i, now = Date.now()) {
 }
 /** Who a row is from, as the person knows them: the seat's name, never its raw address; a sender on another machine says so (Studio
  *  can't name that machine from the sender's address, which carries that machine's own id). @param {unknown} from @param {string} machine */
-export function fromWords(from, machine, me = "") {
+export function fromWords(from, machine, me = "", named = null) {
   const parts = typeof from === "string" ? from.split("@") : [];
   if (!parts[0]) return "";
   // The viewer's own Ask ('From <id>…', their raw entity id): said as theirs.
   if (me && parts[1] === "external" && parts[0] === me) return WWORDS.fromYou;
-  return parts.length >= 3 && parts[2] && parts[2] !== machine && parts[1] !== "external" ? WWORDS.fromAway(parts[0]) : WWORDS.from(parts[0]);
+  // A sender read apart from a namesake in the same list (named: Live's namesOf over the list's senders), as Live names it.
+  const apart = named && parts[1] !== "external" ? named(from) : "", name = apart.includes(" · ") ? apart : parts[0];
+  return parts.length >= 3 && parts[2] && parts[2] !== machine && parts[1] !== "external" ? WWORDS.fromAway(name) : WWORDS.from(name);
 }
 
 /** What the Work panel shows for the place server's answer (a pure model, so each state is tested).
@@ -295,10 +298,11 @@ async function drawWorkList(/** @type {Element} */ list, who, ctx, /** @type {Ab
   if (signal.aborted) return;
   const v = workView(r, { agent: who.agent, machine: machineName });
   const me = typeof r?.me === "string" ? r.me : "";
+  const named = namesOf((v.items ?? []).map((/** @type {any} */ i) => i.from).filter((/** @type {unknown} */ f) => typeof f === "string"));
   const row = (/** @type {any} */ i) => html`<li class="v2a-workrow" data-work-item=${i.id} style="padding:8px 0;border-top:1px solid var(--line)">
     <div class="row sb"><span><b>${i.summary || i.id}</b> <span class="sub" data-work-state>${rowLine(i)}</span></span>
       <button class="or-act" type="button" data-work-open=${i.id} aria-expanded="false">${WWORDS.open}</button></div>
-    ${fromWords(i.from, who.machine, me) ? html`<p class="sub" style="margin:2px 0 0">${fromWords(i.from, who.machine, me)}</p>` : nothing}<div data-work-detail=${i.id} hidden></div></li>`;
+    ${fromWords(i.from, who.machine, me, named) ? html`<p class="sub" style="margin:2px 0 0">${fromWords(i.from, who.machine, me, named)}</p>` : nothing}<div data-work-detail=${i.id} hidden></div></li>`;
   render(html`<div class="card" data-seat-work data-stale=${v.stale ? "1" : "0"} style="padding:12px 16px">
       <h3 class="lab" style="margin:0 0 8px">${WWORDS.heading(who.agent, machineName)}</h3>
       ${v.line ? html`<p class="muted" role="status" data-work-line>${v.line}</p>` : nothing}

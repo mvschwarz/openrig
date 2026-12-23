@@ -2010,7 +2010,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const rig = await rigIdFor(client, rigId);
         if ("content" in rig) return rig;
         const res = await client.get(`/api/rigs/${encodeURIComponent(rig.id)}/nodes`);
-        return mapResult(res);
+        if (res.status !== 200 || !Array.isArray(res.data)) return mapResult(res);
+        // #5275: a kernel seat whose sign-in failed while the kernel's sign-in is unconfirmed reads as rig ps shows it: that
+        // failure and its fresh launch, not a recorded startup error that says to continue it.
+        const { withKernelSignInRecovery } = await import("./seat-attention.js");
+        return mapResult({ ...res, data: (await withKernelSignInRecovery(client, res.data as never)).nodes });
       } catch (err) {
         return caught(err);
       }

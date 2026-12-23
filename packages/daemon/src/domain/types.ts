@@ -166,6 +166,9 @@ export interface RunnerObservation {
   observations: RunnerObservations;
 }
 
+/** Live: where a request was filed before a later filing (rig queue tag), on queue.updated; all three null when it was unfiled. */
+export interface FiledFrom { project: string | null; mission: string | null; slice: string | null }
+
 export type RigEvent =
   | { type: "scope.sources_changed"; scope: string }
   | { type: "proof.judged" | "proof.sources_changed"; scope: string; revision: string }
@@ -414,7 +417,7 @@ export type RigEvent =
   // OPR.0.4.4.19 FR-1: every queue.* payload carries the qitem's summary
   // (null for legacy/omitted — always present, never absent, so consumers
   // can title feed cards without a second fetch).
-  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null }
+  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null; project: string | null; mission: string | null; slice: string | null; missions: string[]; gates: string[] }
   // #3728: a queue write or send the daemon refused or could not settle, so it stays diagnosable when the caller loses
   // stderr. Three outcomes stay apart: these refusals (nothing stored), a send kept as a failed message in the sender's
   // outbox (queue outbox list, not an event), and a forwarded write whose result is unknown. Never carries the body.
@@ -433,7 +436,7 @@ export type RigEvent =
   // closure transitions, etc.). Lets the view-event-bridge wake SSE
   // consumers on /api/views/:name/sse when ANY queue state mutation
   // changes a view result-set, not just create/handoff/claim/unclaim.
-  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null }
+  | { type: "queue.updated"; qitemId: string; fromState: string; toState: string; closureReason: string | null; closureTarget: string | null; actorSession: string; summary: string | null; project?: string | null; mission?: string | null; slice?: string | null; missions?: string[]; filedFrom?: FiledFrom; gates?: string[] }
   // A person's clicked answer recorded on an ask with questions: `answered` of `questions` now have an answer, and
   // `complete` says whether that's all of them. A partial set is a change to the ask, not its answer: the ask stays open
   // until the set is complete and returned.
@@ -1063,6 +1066,10 @@ export interface NodeInventoryEntry {
   arbitratedNeedsInput?: boolean | null;
   needsInputEvidence?: import("./activity-taxonomy.js").ArbitratedSeatState["needsInputEvidence"];
   agentActivity?: AgentActivity;
+  /** A Claude seat's live occupant's newest finished turn (a Stop hook) that no later sign-in or billing failure followed:
+   *  evidence its sign-in works, kept while the seat idles. Null when there's none or it can't be read; absent for other
+   *  runtimes and on inventory that wasn't enriched. */
+  finishedTurnAt?: string | null;
   contextUsage?: ContextUsage;
   statusLineDecision?: StatusLineDecision;
   /** Health of the daemon-owned transcript capture for this seat. */

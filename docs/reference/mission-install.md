@@ -190,11 +190,17 @@ The layers compose from surfaces that already exist; no new mechanism is require
   project/mission/role/task → coverage map; `guided` keeps the fuller authored
   walk separately selectable. Both select from the same source graph.
 - Position: the `--rig`/`--seat` grant serves the seat's lessons and recap.
-- Runtime: `context profile` and `context work-install` both accept
-  `--runtime claude-code` (alias `claude`) or `--runtime codex`. Profile
-  composition retains the `claude` manifest/output key; skill projection
-  retains `claude-code`. Profile defaults from `OPENRIG_RUNTIME`, otherwise
-  Claude; work-install requires the flag to inspect or apply skills.
+- Runtime: `context profile` accepts built-in runtimes or the exact name of a
+  community harness registered with the daemon. The flag overrides `OPENRIG_RUNTIME`;
+  an absent or empty environment value defaults to Claude. Unknown or unusable registrations fail with the runtime's name,
+  without composing Claude's content. Composition retains the `claude`
+  manifest/output key for `claude-code` (alias `claude`) and every other runtime's own name otherwise.
+  Atoms marked `any` or the selected runtime apply. Named profiles declare that
+  same name in `runtimes`. Manifests validate the preset name grammar without
+  requiring that preset on the authoring host; the profile request checks its
+  registration before composing. `context work-install` skill inspection and
+  projection still take `claude-code` (alias `claude`) or `codex`, with the flag
+  required to inspect or apply skills.
 - Delivery: `rig walk <seat> --through-profile world-public --profile <profile>
   --situation <situation> ...` applies the already-inspected profile (walk's
   seat grant is `--seat-grant`, and its `--runtime` takes `claude` or `codex`,
