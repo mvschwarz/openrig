@@ -631,12 +631,14 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     const order: string[] = [];
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseAttach!: () => void;
+    const attachHeld = new Promise<void>((resolve) => { releaseAttach = resolve; });
     const served = await serveCounted({
       hasSession: async () => true,
       setWindowOption: async () => ({ ok: true }),
       resizeWindow: async () => ({ ok: true }),
       startPipePane: async () => {
-        await new Promise((r) => setTimeout(r, 120));
+        await attachHeld;
         return { ok: true };
       },
       stopPipePane: async () => ({ ok: true }),
@@ -655,6 +657,10 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         ws.send(JSON.stringify({ type: "text", text: "E1" }));
         ws.send(JSON.stringify({ type: "text", text: "E2" }));
       };
+      // The attach is held until the route has both frames, so E1 and E2 are queued as early frames.
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      expect(order).toEqual([]);
+      releaseAttach();
       // E1 is being written: the drain is in progress. A new frame now must not pass E2.
       await vi.waitFor(() => { expect(order).toEqual(["E1"]); }, { timeout: 2000 });
       ws.send(JSON.stringify({ type: "text", text: "N1" }));
@@ -664,6 +670,7 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       await vi.waitFor(() => { expect(order).toHaveLength(3); }, { timeout: 2000 });
       expect(order).toEqual(["E1", "E2", "N1"]);
     } finally {
+      releaseAttach();
       releaseFirst();
       ws.close();
       served.close();

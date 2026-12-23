@@ -1209,6 +1209,29 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
     expect(a.received.join("")).not.toContain("LIVE-BYTES");
   });
 
+  it("a return to live whose repaint fails keeps the viewer on its history, out of the fanout", async () => {
+    let screen: string | null = "LIVE-SCREEN";
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => "OLD-1\nOLD-2\nOLD-3\nOLD-4",
+      capturePaneScreen: async () => screen,
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    await broker.scroll(a, 2);
+
+    screen = null;
+    await broker.scroll(a, 0);
+    a.received.length = 0;
+
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
   it("scroll on an UNKNOWN subscriber is a no-op (never throws, sends nothing)", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10, rows: 3 }));
     await broker.attach(makeSub());

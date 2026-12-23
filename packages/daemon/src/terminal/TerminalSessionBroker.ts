@@ -392,11 +392,13 @@ export class TerminalSessionBroker {
     if (clamped === 0) {
       // Keep the subscriber out of live fanout until the screen repaint is complete.
       // Otherwise new pipe bytes can arrive before the snapshot and be overwritten.
+      // If the repaint did not land, the viewer keeps its offset, as in the failed-history path below.
       this.scrollOffsets.set(sub, 1);
+      let painted = false;
       try {
-        await this.repaintScreen(sub, current);
+        painted = await this.repaintScreen(sub, current);
       } finally {
-        if (current()) this.scrollOffsets.delete(sub);
+        if (painted && current()) this.scrollOffsets.delete(sub);
       }
       return;
     }
