@@ -813,9 +813,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
           throw new Error("dmUnknown" in plan ? plan.dmUnknown : `the DM with ${p.destinationSession ?? "the person"} isn't open`);
         },
         pinChannel: Boolean(cfg.channelMap?.length),
-        // #871 (F1): an earlier attempt with no channel record, for a post the current rules would send to a person's DM
-        // (a new conversation), was made before direct messages were on, so in the default channel. It finishes there,
-        // where a reconcile scan can find it; a DM post always records its channel.
+        // #871 (F1): a DM post is never sent without its channel record (slack-delivery's channel record), so an earlier
+        // attempt with no record was never a DM post. For a post the current rules would send to a person's DM (a new
+        // conversation), that attempt was made before direct messages were on, in the default channel. It finishes there,
+        // where a reconcile scan can find it.
         unrecordedAttemptChannel: (p) => {
           const plan = channelPlan(p);
           return "dmFor" in plan || "dmUnknown" in plan || ("personDm" in plan && plan.personDm) ? cfg.channel! : undefined;

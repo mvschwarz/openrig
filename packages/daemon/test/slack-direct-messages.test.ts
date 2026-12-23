@@ -8,7 +8,7 @@
 // Synthetic fixtures only.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -47,6 +47,8 @@ class FakeSlack {
   readonly messages: Array<{ channel: string; ts: string; threadTs?: string; text: string }> = [];
   readonly posts: Array<Record<string, unknown>> = [];
   readonly opened: string[] = [];
+  /** The channels history was read in (a reconcile scan, or settlement's read), in order. */
+  readonly scans: string[] = [];
   /** Slack user id → the error conversations.open answers with. */
   readonly dmRefused = new Map<string, string>();
   /** How the next post is answered: posted, posted with an unreadable answer, or refused. */
@@ -65,6 +67,7 @@ class FakeSlack {
     if (method === "conversations.history" || method === "conversations.replies") {
       const channel = u.searchParams.get("channel");
       const ts = u.searchParams.get("ts");
+      this.scans.push(String(channel));
       const found = this.messages.filter((m) => m.channel === channel
         && (method === "conversations.history" ? !m.threadTs : m.ts === ts || m.threadTs === ts));
       return reply({ ok: true, messages: found.map((m) => ({ ts: m.ts, text: m.text })), has_more: false });
@@ -600,6 +603,90 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       expect(await deliver(next.qitemId, "Merge the docs")).toMatchObject({ channel: DM.UALICE });
     });
   });
+});
+
+describe("a DM post whose channel record can't be written (#871 F2)", () => {
+  let home: string;
+  let db: ReturnType<typeof createAllMigrationsTestDb>;
+  let repo: QueueRepository;
+  let slack: FakeSlack;
+  let wire: ReturnType<typeof buildSlackGatewayWire> | undefined;
+  let failChannelRecord = false;
+  const stops: Array<() => void> = [];
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "slack-dm-f2-"));
+    db = createAllMigrationsTestDb();
+    repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
+    slack = new FakeSlack();
+    wire = undefined;
+    failChannelRecord = false;
+    // The attempted store's write of a post's channel record fails while `failChannelRecord` is set; every other write,
+    // the attempt record included, goes through.
+    const realAppend = fs.appendFileSync.bind(fs);
+    vi.spyOn(fs, "appendFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, data: string | Uint8Array, options?: fs.WriteFileOptions) => {
+      if (failChannelRecord && String(file).endsWith("slack-attempted-decisions.jsonl") && String(data).includes("::channel::")) {
+        throw new Error("EIO: the attempted store couldn't be written");
+      }
+      return realAppend(file, data, options);
+    }) as typeof fs.appendFileSync);
+  });
+  afterEach(() => { vi.restoreAllMocks(); for (const stop of stops.splice(0)) stop(); db.close(); rmSync(home, { recursive: true, force: true }); });
+
+  function start(channelMap?: Array<{ match: string; channel: string }>): void {
+    const secrets = join(home, "fake.env");
+    writeFileSync(secrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n");
+    saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: CHANNEL, secretsEnvFile: secrets, inboundDestination: LEAD,
+      minimumLevelThatInterrupts: "NOTICE", directMessages: "on", ...(channelMap ? { channelMap } : {}) }, home);
+    wire?.stop();
+    const built = buildSlackGatewayWire({ home, queueRepo: repo, registry: { loadHumanRegistry: () => registry, resolveSlackHandle },
+      outboundIntervalMs: 3_600_000, fetchImpl: slack.fetchImpl });
+    wire = built;
+    stops.push(() => built.stop());
+    built.startServices?.();
+  }
+
+  it.each([["without a channel map", undefined], ["with a channel map", [{ match: "my-rig", channel: "C-MAPPED" }]]] as const)(
+    "%s: marked as a possible repeat, it isn't posted, its row says why, and a later attempt posts it once, only in the DM", async (_label, channelMap) => {
+      start(channelMap ? [...channelMap] : undefined);
+      const forAlice = await repo.create({ sourceSession: LEAD, destinationSession: ALICE, humanIntent: "decision", humanAlert: true,
+        summary: "Ship the fix", body: "Ship the fix?", evidenceRef: "/proof/ask.md", nudge: false });
+      const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find((q) => q.qitemId === forAlice.qitemId)!;
+      failChannelRecord = true;
+      slack.postOutcome = () => "unreadable"; // a post that went out would be uncertain, so a retry would have to reconcile it
+      // The shape a re-shown ask or a digest carries when its attempt log couldn't be read (slack-subsystem).
+      expect(wire!.dispatcher.dispatch("post_message", ALICE, { ...alert, possibleRepeat: true })).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("transport-failed"));
+      expect(slack.posts).toEqual([]);
+      const notes = repo.listTransitions(forAlice.qitemId).map((t) => t.transitionNote ?? "");
+      expect(notes.some((n) => n.includes("class=channel-unrecorded") && n.includes("the DM post's channel couldn't be recorded"))).toBe(true);
+
+      failChannelRecord = false;
+      slack.postOutcome = () => "ok";
+      start(channelMap ? [...channelMap] : undefined); // the retry of retained posts, at the next start
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("posted"));
+      expect(slack.posts.map((p) => p.channel)).toEqual([DM.UALICE]);
+      expect(slack.posts.some((p) => String(p.channel).startsWith("C"))).toBe(false);
+      expect(slack.messages.filter((m) => m.text.includes("Ship the fix"))).toHaveLength(1);
+    });
+
+  it.each([["without a channel map", undefined], ["with a channel map", [{ match: "my-rig", channel: "C-MAPPED" }]]] as const)(
+    "%s: an uncertain DM post's retry looks for it in the DM and doesn't post it again", async (_label, channelMap) => {
+      start(channelMap ? [...channelMap] : undefined);
+      const forAlice = await repo.create({ sourceSession: LEAD, destinationSession: ALICE, humanIntent: "decision", humanAlert: true,
+        summary: "Ship the fix", body: "Ship the fix?", evidenceRef: "/proof/ask.md", nudge: false });
+      const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find((q) => q.qitemId === forAlice.qitemId)!;
+      slack.postOutcome = () => "unreadable";
+      expect(wire!.dispatcher.dispatch("post_message", ALICE, { ...alert, possibleRepeat: true })).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("transport-failed"));
+      expect(slack.posts.map((p) => p.channel)).toEqual([DM.UALICE]);
+      slack.postOutcome = () => "ok";
+      const scansBefore = slack.scans.length;
+      start(channelMap ? [...channelMap] : undefined);
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("posted"));
+      expect(slack.scans.slice(scansBefore)).toContain(DM.UALICE);
+      expect(slack.scans.slice(scansBefore).some((c) => c.startsWith("C"))).toBe(false);
+      expect(slack.posts.map((p) => p.channel)).toEqual([DM.UALICE]); // found by marker: no second post anywhere
+    });
 });
 
 describe("thread-scoped answer binding: the routing rules (#871)", () => {

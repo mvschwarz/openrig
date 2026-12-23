@@ -283,8 +283,18 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
       try {
         opts.attempted.mark(`${decision.decisionId}${CHANNEL_DECIDED_PREFIX}${channel}`, "channel-decided");
       } catch (e) {
-        if (!q.possibleRepeat) {
-          log(`channel record FAILED for ${q.qitemId ?? decision.decisionId}: ${(e as Error).message} — retained, nothing posted`);
+        // #871: a DM post never goes out without its channel record, even one marked as a possible repeat. A retry that found
+        // an attempt with no record would take it for a channel post (#192's default channel, or an attempt made before direct
+        // messages were on) and could post it there. It stays undelivered with the reason on its row, for the retry of
+        // retained posts, which records the channel first.
+        const dm = isDirectMessageChannel(channel);
+        if (!q.possibleRepeat || dm) {
+          log(`channel record FAILED for ${q.qitemId ?? decision.decisionId}: ${(e as Error).message} — retained, nothing posted`
+            + (dm && q.possibleRepeat ? " (a DM post is never sent without its channel record)" : ""));
+          if (dm) {
+            try { opts.onTransportFailed?.(q, "channel-unrecorded", `the DM post's channel couldn't be recorded: ${(e as Error).message}`); }
+            catch (receiptError) { log(`transport-failed receipt write FAILED for ${q.qitemId ?? decision.decisionId}: ${(receiptError as Error).message}`); }
+          }
           return { ok: false, class: "channel-unrecorded", detail: (e as Error).message };
         }
         log(`channel record FAILED for ${q.qitemId ?? decision.decisionId}: ${(e as Error).message} — posting once, marked as a possible repeat`);
