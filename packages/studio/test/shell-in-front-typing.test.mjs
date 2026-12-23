@@ -95,12 +95,12 @@ test("through the host, no shell here and an agent dropped to its shell: the pag
 
 test("through the host, unchanged elsewhere: a running agent where there's no shell, and a shell in front on a Studio that offers one", async (t) => {
   const running = await host(t, { noShell: true, n: node() });
-  assert.equal(running.agents[0].about.shellBlocked, undefined); assert.equal(running.term.type, true); assert.equal(running.term.typing, undefined);
+  assert.equal(running.agents[0].about.shellBlocked, false); assert.equal(running.term.type, true); assert.equal(running.term.typing, undefined);
   const desk = await host(t, { noShell: false, n: node(SHELL) });
   assert.equal(desk.agents[0].about.agentGone, true, "still Not running");
-  assert.equal(desk.agents[0].about.shellBlocked, undefined); assert.equal(desk.term.type, true); assert.equal(desk.term.typing, undefined);
+  assert.equal(desk.agents[0].about.shellBlocked, false); assert.equal(desk.term.type, true); assert.equal(desk.term.typing, undefined);
   const none = await host(t, { n: node(SHELL) });
-  assert.equal(none.agents[0].about.shellBlocked, undefined); assert.equal(none.term.type, true);
+  assert.equal(none.agents[0].about.shellBlocked, false); assert.equal(none.term.type, true);
 });
 
 test("the pane itself first: a shell in front is read from tmux at once, before Core reports it; the agent back in front types again", async (t) => {
@@ -256,4 +256,16 @@ test("the page: an exit while it's open redraws it stopped (Restart in place); i
   assert.match(term, /const unsure = !paired && r\.typing === "unknown";/);
   assert.match(term, /const said = t\?\.typing \?\? \(paired \? null : "unknown"\);/, "a failed local ask is unknown");
   assert.match(term, /if \(typingAt && \(mode === "type" \|\| unsure\)\) typeTimer = setTimeout\(recheckTyping, typingEvery\);/);
+});
+
+test("a live read whose enrichment didn't read the seat carries neither flag, so a Not running page stays Not running (CodeRabbit 5030828375)", async (t) => {
+  const latest = async (h) => (await h.get("/api/studio/agents/latest?ids=lead%40team")).agents[0];
+  const unread = await latest(await host(t, { noShell: true, n: null }));
+  assert.equal(Object.hasOwn(unread, "agentGone"), false, "unknown: no agentGone at all"); assert.equal(Object.hasOwn(unread, "shellBlocked"), false);
+  const { nowLine } = await import("../web/places/agents/agent-page.mjs");
+  const a = { id: "lead@team", name: "lead", state: "running", capabilities: { conversation: true }, about: { activity: "idle", agentGone: true, shellBlocked: true } };
+  const ac = new AbortController(); t.after(() => ac.abort());
+  nowLine({ addEventListener() {} }, a, { api: async () => ({ agents: [{ ...unread, chat: { changed: false } }] }) }, ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, paint: () => {}, everyMs: 10 });
+  await settle(40); ac.abort();
+  assert.equal(a.about.agentGone, true); assert.equal(a.about.shellBlocked, true, "the page keeps Not running and Restart");
 });

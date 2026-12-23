@@ -28,8 +28,8 @@ async function agents(t, n, state = "running") {
 
 test("through the agents route: a shell in front of the agent reaches the page as agentGone; a verified agent doesn't", async (t) => {
   assert.equal((await agents(t, node(SHELL)))[0].about.agentGone, true);
-  assert.equal((await agents(t, node()))[0].about.agentGone, undefined);
-  assert.equal((await agents(t, node({ agentLiveness: { state: "not_verified", reason: "something_else" } })))[0].about.agentGone, undefined, "only Core's shell_foreground");
+  assert.equal((await agents(t, node()))[0].about.agentGone, false, "a node Core read, with no shell in front: explicitly false");
+  assert.equal((await agents(t, node({ agentLiveness: { state: "not_verified", reason: "something_else" } })))[0].about.agentGone, false, "only Core's shell_foreground");
 });
 
 test("through the agents route: Core's 'attached' session is running, not 'unknown'", async (t) => {

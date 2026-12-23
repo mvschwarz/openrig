@@ -712,10 +712,10 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
     activity: startup ? "needs-input" : ["working", "idle", "needs-input", "unknown"].includes(node.activityState?.display) ? node.activityState.display : null,
     // Core saw a shell in front in the agent's pane, not the agent (agentLiveness not_verified, shell_foreground): its session runs, the
     // agent doesn't, so nothing in it will pick up a message. The cards and the agent page say "Not running", never Idle.
-    ...(shellInFront(node) ? { agentGone: true } : {}),
     // Where this machine offers no shell (noShell), that pane is a shell all the same, so the page offers Restart and no typing
-    // (shellBlocked).
-    ...(noShell && shellInFront(node) ? { shellBlocked: true } : {}),
+    // (shellBlocked). Both explicit booleans only here, for a node Core actually read: an about with no node (the base above) has neither,
+    // so a live read never turns an unknown into "running" (CodeRabbit 5030828375).
+    agentGone: shellInFront(node), shellBlocked: noShell && shellInFront(node),
     // Why it needs input (Core's arbitrated reason, e.g. permission_prompt), for the agent page's true state and Terminal banner;
     // and its working folder as Files can open it ({ root, path } under a Files root; null otherwise), for About's 'Open its folder in Files'.
     needsInput: startup?.needsInput ?? str(node.activityState?.needsInput?.reason, 40), folder: folderIn(roots, node.cwd),
@@ -1732,7 +1732,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Where this machine offers no shell (noShell), an agent whose pane has dropped to its shell is watch-only: its terminal refuses keys and
   // text. Read from the pane itself first (tmux): Core only reports shell_foreground some seconds after an exit, and a page left open in
   // Type would type into the shell meanwhile. The page's typing polls keep a pane reading PANE_TTL_MS; the terminal's input filter asks
-  // fresh ({ fresh: true }), so a key in the second after the agent exits is never let through on an older reading. Reads of one seat's
+  // fresh ({ fresh: true }), so a key in the second after the agent exits is never let through on an older pane reading. Reads of one seat's
   // pane already under way are shared (a burst across viewers, or a poll and a key together, costs one tmux call). Where the pane can't
   // be read, ask Core freshly (kept GONE_TTL_MS), never About's older or partially kept nodes. An unread answer or an absent seat is
   // unknown. cfg.paneCommand stands in for tmux in tests.
@@ -2448,7 +2448,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const movedChat = (had) => ({ cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: "This agent's conversation changed. Checking again." });
   const latestOne = async (viewer, a, raw, had, deadline, labels = null) => {
     // Its usage limit rides along (null: none), so an open page's note follows it; a rig that couldn't be read (no about) says nothing.
-    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null, agentGone: a.about.agentGone === true, shellBlocked: a.about.shellBlocked === true } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
+    const base = { id: a.id, state: a.state, activity: a.about?.activity ?? null, lastActivity: a.about?.lastActivity ?? null, ...(a.about ? { usageLimit: a.about.usageLimit ?? null } : {}),
+      // Only for a seat Core's enrichment read (aboutOf's booleans); absent means unknown, and the page keeps what it shows.
+      ...(typeof a.about?.agentGone === "boolean" ? { agentGone: a.about.agentGone } : {}), ...(typeof a.about?.shellBlocked === "boolean" ? { shellBlocked: a.about.shellBlocked } : {}), ...(a.readAt ? { readAt: a.readAt } : {}) };
     if (a.why) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: a.why } };   // its rig couldn't be read
     if (!a.capabilities?.conversation || !raw?.conversation) return { ...base, chat: { cursor: null, changed: false, messages: null, unavailable: "no-chat-record" } };
     // transient: a budget miss, not a failure. The wall keeps a tile's drawn messages quietly through it (with every read
