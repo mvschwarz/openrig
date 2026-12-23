@@ -128,12 +128,12 @@ export class WakeAttemptsStore {
   }
 
   /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. */
-  private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; completed_at: string | null }): DeliveryFact | null {
+  private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
     const late = this.unwrittenReceipts.get(row.attempt_id);
     if (late && row.fact === null) return late.receipt.fact;
     const settled = row.fact === "queued-not-started" && row.route === "hook-bridge" && row.outbox_id !== null
       ? this.unwrittenSettlements.get(row.outbox_id) : undefined;
-    return settled && row.completed_at !== null && row.completed_at <= settled.at ? settled.receipt.fact : row.fact;
+    return settled && row.decided_at <= settled.at ? settled.receipt.fact : row.fact;
   }
 
   /** Writes everything waiting, in one transaction. A failure is logged and the rows wait for the next try; past
@@ -166,11 +166,12 @@ export class WakeAttemptsStore {
         `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, outbox_id = ?, route = COALESCE(?, route),
            transport_attempt_id = ?, completed_at = ? WHERE attempt_id = ? AND completed_at IS NULL`,
       );
-      // A bridge end settles the written deposits of its entry recorded before it ended (completed_at <= its time), not a
-      // later attempt at the same entry.
+      // A bridge end settles the written deposits of its entry decided before it ended (decided_at <= its time), not a
+      // later attempt at the same entry. Decision time, not receipt time: a send's receipt can be stamped after the
+      // bridge already ended its deposit.
       const settle = this.unwrittenSettlements.size === 0 ? null : this.db.prepare(
         `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, route = COALESCE(?, route), completed_at = ?
-          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge' AND completed_at <= ?`,
+          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge' AND decided_at <= ?`,
       );
       this.db.transaction(() => {
         for (const row of this.unwritten.values()) insert.run(row);
@@ -378,10 +379,14 @@ export class ProviderHoldsStore {
         // The same occupant, or the first attribution of a hold whose sender couldn't be told: re-dated, with its
         // generation.
         if (open.generation === incoming || open.generation === null) {
+          // The checks count this occupant's reports: the first attribution starts at 0, as a new hold does, since the
+          // unattributed checks before it weren't this occupant's (the reconciler's backoff reads only its own).
+          const firstAttribution = open.generation === null && incoming !== null;
           this.db.prepare(
             `UPDATE seat_provider_holds SET generation = ?, source = ?, evidence_ref = ?, observed_at = ?, hold_until = ?,
-               reset_stated = ?, checks = checks + 1 WHERE hold_id = ?`,
-          ).run(incoming, evidence.source, evidence.evidenceRef ?? null, observedAt, holdUntil, evidence.resetStated ? 1 : 0, open.hold_id);
+               reset_stated = ?, checks = CASE WHEN ? THEN 0 ELSE checks + 1 END WHERE hold_id = ?`,
+          ).run(incoming, evidence.source, evidence.evidenceRef ?? null, observedAt, holdUntil, evidence.resetStated ? 1 : 0,
+            firstAttribution ? 1 : 0, open.hold_id);
           return open.hold_id;
         }
         // Another known occupant replaces the hold only when the ledger confirms it is the seat's current one: while the

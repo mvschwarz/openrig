@@ -13,8 +13,9 @@
 //      the wake until then. A send someone asked for explicitly is never held: it goes, and says the seat is held.
 //   3. A wake already delivered on the same evidence, with no newer evidence, isn't repeated. Only a positive
 //      "nothing reached it" (or a guard that held it, writing nothing) makes it eligible again; an uncertain receipt is
-//      never resent automatically. A held or deferred wake is still owed: its verdict never counts as a delivery, so it
-//      is considered again when the hold ends or the drain is released.
+//      never resent automatically while its record is kept (records last only as long as retention keeps them). A held
+//      or deferred wake is still owed: its verdict never counts as a delivery, so it is considered again when the hold
+//      ends or the drain is released.
 //   4. Unknown activity delivers, and says so. Unknown never silently suppresses a wake.
 // Native permission prompts are still refused where they always were, by the send's readiness check; a stopped seat is
 // never launched by this; a conversation is never replaced by a fresh run.
@@ -113,8 +114,9 @@ export interface WakeDecision {
 }
 
 /** The facts after which the same wake mustn't be sent again on the same evidence: it may have reached the seat. An
- *  uncertain one (`failed-effect-unknown`, `unknown`, or no receipt at all) is never resent automatically, whatever time
- *  passes: only new evidence or an explicit send is a new wake. A guard's `held` wrote nothing, so the wake is still
+ *  uncertain one (`failed-effect-unknown`, `unknown`, or no receipt at all) is never resent automatically while its record
+ *  is kept: only new evidence or an explicit send is a new wake. Records last only as long as retention keeps them
+ *  (WakeAttemptsStore.prune), so this is not a permanent guarantee against a repeat. A guard's `held` wrote nothing, so the wake is still
  *  owed and is considered again; so is a positive `not-delivered`. */
 const MAY_HAVE_REACHED: ReadonlySet<DeliveryFact> = new Set([
   "accepted",

@@ -3617,6 +3617,12 @@ export class QueueRepository {
           route: outcome.classified === "bridged" ? "hook-bridge" : read.route === "none" ? null : read.route });
       }
       return outcome;
+    }, (err: unknown) => {
+      // The route threw (a standby preflight's read, for one) instead of returning an outcome. As the watchdog's record
+      // does, the attempt is completed as uncertain, never as not delivered, and the original error goes on to the caller.
+      gate.complete(attemptId, { fact: "failed-effect-unknown", reporter: "openrig-observed",
+        outboxId: committedOutboxIds?.[0] ?? null, transportAttemptId });
+      throw err;
     });
   }
 

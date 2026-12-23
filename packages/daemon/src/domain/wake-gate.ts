@@ -158,6 +158,9 @@ export function recordWatchdogWakes(deliver: DeliveryFn, gate: WakeGate): Delive
     }
     const receipt = watchdogReceipt(outcome);
     const reached = outcome.targetSession ?? resolved;
+    // A delivery that ended at another recipient than the one resolved first: that recipient's decision can only be asked
+    // now, after the send, so its verdict reads state from after it. That is a limit of recording only (nothing acts on
+    // the verdict here); a decision that acts would have to ask before the send.
     if (asked && reached && reached !== resolved) {
       gate.complete(asked.attemptId, { fact: "not-delivered", reporter: "openrig-observed" });
       gate.complete(ask(reached).attemptId, receipt);

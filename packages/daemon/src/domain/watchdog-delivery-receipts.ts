@@ -371,7 +371,8 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       // Moved, or not resolvable (the job gone or changed, or its seat draining), before any input: not a failed attempt.
       // The next pass claims it again for the current recipient once it resolves.
       releaseClaim();
-      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession };
+      return { status: "failed", occurrenceTracked: true, deferred: true, sent: false, inputPhase: "not_reached", targetSession: activeRequest.targetSession,
+        ...(result.transportAttemptId ? { transportAttemptId: result.transportAttemptId } : {}) };
     }
     // A reminder whose send can't reach its seat ends, as on main. An artifact job keeps its receipt for custody only: a
     // refusal before input leaves it owed and the job active, as main leaves an artifact job (#4420).

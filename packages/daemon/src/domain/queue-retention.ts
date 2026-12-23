@@ -687,8 +687,9 @@ export async function runQueueRetentionSweep(
     await yieldToLoop();
   }
 
-  // Wake records keep the watchdog's retention. A wake's latest attempt with an uncertain receipt stays past it, so the
-  // wake is never resent just because its record aged out.
+  // Wake records keep the watchdog's retention. A wake's latest attempt with an uncertain receipt stays past it only until a
+  // newer attempt at the same wake was positively taken; that one then ages out like any other. So the records remember a
+  // wake only as long as retention keeps them: once both are gone, the wake has no evidence and reads as never attempted.
   const wakeCutoff = cutoffIso(opts.nowIso, opts.watchdogRetentionDays ?? RETENTION_DEFAULTS.watchdogRetentionDays);
   const wakeBatch = opts.batchSize ?? RETENTION_DEFAULTS.batchSize;
   for (const prune of [new WakeAttemptsStore(db), new ProviderHoldsStore(db)]) {

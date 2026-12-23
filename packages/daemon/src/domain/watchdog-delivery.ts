@@ -231,7 +231,8 @@ export function makeWatchdogDeliver(deps: {
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
       const evidence = transportAttemptId ? { transportAttemptId } : {};
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
-        return recipientChanged ? recipientMoved() : unresolved();
+        // Nothing reached the seat, but the transport's attempt id still joins this attempt to its delivery evidence.
+        return { ...(recipientChanged ? recipientMoved() : unresolved()), ...evidence };
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.

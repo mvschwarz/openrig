@@ -8,7 +8,8 @@ import type { Migration } from "../migrate.js";
  *  `attempt_key` is the idempotency key: the same decider, subject and evidence give the same key, so the newest row
  *  for a key is what the decision reads (idx_wake_attempts_key). `enforced` records whether the verdict acted or was
  *  only recorded beside the decider's own checks. `seen_at` is the agent's own later action (its claim), kept apart from the
- *  route's receipt: an accepted wake never reads as seen. `hub_connection_id` names the same agent to a network hub, for
+ *  route's receipt: an accepted wake never reads as seen. Nothing writes `seen_at` yet: it is reserved for the agent's claim.
+ *  `outbox_id` is indexed for the hook bridge's settlement of a deposit by its entry. `hub_connection_id` names the same agent to a network hub, for
  *  a seat bound to one. `transport_attempt_id` is the transport's own attempt id on its delivery evidence, joining the two
  *  records of one send. `route` is the route that carried the attempt (AttemptRoute in wake-records.ts). */
 export const wakeAttemptsSchema: Migration = {
@@ -42,5 +43,6 @@ export const wakeAttemptsSchema: Migration = {
     CREATE INDEX IF NOT EXISTS idx_wake_attempts_key ON wake_attempts(attempt_key, decided_at DESC);
     CREATE INDEX IF NOT EXISTS idx_wake_attempts_node ON wake_attempts(node_id, decided_at DESC);
     CREATE INDEX IF NOT EXISTS idx_wake_attempts_decided ON wake_attempts(decided_at);
+    CREATE INDEX IF NOT EXISTS idx_wake_attempts_outbox ON wake_attempts(outbox_id) WHERE outbox_id IS NOT NULL;
   `,
 };
