@@ -795,10 +795,8 @@ export class ContextUsageStore {
           const buffer = Buffer.alloc(size - start);
           readSync(fd, buffer, 0, buffer.length, start);
           const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
-          const lines = buffer.toString("utf-8").trimEnd().split("\n");
           // The whole tail keeps its first line, as this read always did.
-          if (!whole) lines.shift();
-          const found = latestCodexTokenCount(lines);
+          const found = latestCodexTokenCountIn(buffer, !whole);
           if (found || whole) return found;
         }
       } finally {
@@ -813,6 +811,47 @@ export class ContextUsageStore {
 /** The tail a Codex token read covers, and the first, short window it tries. */
 const CODEX_TOKEN_TAIL_BYTES = 4_000_000;
 const CODEX_TOKEN_FIRST_WINDOW_BYTES = 64 * 1024;
+
+const TOKEN_COUNT_MARKER = Buffer.from("\"token_count\"");
+
+/** latestCodexTokenCount over a rollout window's bytes, decoding only the lines that name token_count: a window is mostly
+ *  other events (tool output, messages), and decoding all of it on every poll is the cost. Lines end at a newline byte,
+ *  which UTF-8 never uses inside a character, so each line decodes as it would from the whole window. `skipFirst` drops
+ *  the window's first line, which a read that starts inside the file may have cut. */
+function latestCodexTokenCountIn(buffer: Buffer, skipFirst: boolean): CodexTokenCountEvent | null {
+  const firstEnd = skipFirst ? buffer.indexOf(0x0a) : -1;
+  if (skipFirst && firstEnd < 0) return null;
+  let newest = true;
+  for (let at = buffer.lastIndexOf(TOKEN_COUNT_MARKER); at >= 0;) {
+    const lineStart = buffer.lastIndexOf(0x0a, at) + 1;
+    if (skipFirst && lineStart <= firstEnd) break;
+    const newline = buffer.indexOf(0x0a, at);
+    let line = buffer.toString("utf-8", lineStart, newline < 0 ? buffer.length : newline);
+    // The whole-window read trimmed the window's end (trimEnd: every Unicode space and line end) before splitting it, so
+    // the last line with any content lost its trailing spaces. Only the newest marked line can be that line.
+    if (newest && onlySpacesAfter(buffer, newline)) line = line.trimEnd();
+    newest = false;
+    const found = latestCodexTokenCount([line]);
+    if (found) return found;
+    if (lineStart === 0) break;
+    at = buffer.lastIndexOf(TOKEN_COUNT_MARKER, lineStart - 1);
+  }
+  return null;
+}
+
+/** Whether everything after `newline` (a line end's index, or -1 for none) is what String.prototype.trim removes. Bytes
+ *  are checked first: any ASCII byte other than a space or control space ends the check without decoding. */
+function onlySpacesAfter(buffer: Buffer, newline: number): boolean {
+  if (newline < 0) return true;
+  let ascii = true;
+  for (let i = newline + 1; i < buffer.length; i++) {
+    const byte = buffer[i]!;
+    if (byte === 0x20 || (byte >= 0x09 && byte <= 0x0d)) continue;
+    if (byte < 0x80) return false;
+    ascii = false;
+  }
+  return ascii || buffer.toString("utf-8", newline + 1).trim() === "";
+}
 
 /** The newest token_count line, of these rollout lines in file order, that carries a context measurement. */
 function latestCodexTokenCount(lines: string[]): CodexTokenCountEvent | null {
