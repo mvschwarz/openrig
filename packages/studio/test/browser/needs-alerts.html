@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Harness base</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+</head>
+<body><div id="host"></div>
+<!-- The desktop alert for a new Needs-you item (web/shell/needs-watch.mjs + needs-alerts.mjs) under
+     test/browser/needs-alerts.mjs's window.harness. Nothing here talks to a daemon: the items read is a mock, Live a mock
+     feed, Notification a recording stand-in, and navigator.locks a serialized stand-in shared by the two "tabs". -->
+<script type="module" src="./needs-alerts.mjs"></script>
+</body></html>

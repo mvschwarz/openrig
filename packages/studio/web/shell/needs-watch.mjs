@@ -10,7 +10,9 @@ import { movesNeeds, NEEDS_EVENT_MIN_MS } from "../places/needs/index.mjs";
 /** @param {{ live?: { listen: (fn: (msg: any) => void) => () => void } | null, read: () => any, onBadge?: () => void,
  *            minMs?: number, pollMs: () => number, win?: any, timing?: { now: () => number, delay: typeof setTimeout, clear: typeof clearTimeout } }} o */
 export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, pollMs, win = globalThis, doc = win.document, timing }) {
-  const t = timing ?? { now: Date.now, delay: setTimeout, clear: clearTimeout };
+  // The default timing wraps the globals (never passes setTimeout itself: in a browser page it is a window method, and a
+  // call detached from its receiver is an illegal invocation — Node's plain function hides that).
+  const t = timing ?? { now: () => Date.now(), delay: (fn, ms) => setTimeout(fn, ms), clear: (j) => clearTimeout(j) };
   let armed = false, mounted = 0, lastRead = 0, pending = null, pollTimer = null, lastActive = 0;
   const subs = new Set();
 
@@ -34,7 +36,8 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
   for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.addEventListener?.(ev, onActive, { passive: true });
   // Returning to the tab reads once: while armed that serves the alert wherever the person was; while only mounted it is the
   // place's own read-on-visible (its today behaviour) — the trigger is shared, never a second listener with its own fetch.
-  doc?.addEventListener?.("visibilitychange", () => { if (doc.visibilityState === "visible" && running()) soon(0); });
+  const onVis = () => { if (doc.visibilityState === "visible" && running()) soon(0); };
+  doc?.addEventListener?.("visibilitychange", onVis);
 
   return {
     /** The place on screen: today's loop (its own pausing while hidden, when alerts are off) plus the shared read. */
@@ -45,6 +48,6 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
     add(fn) { subs.add(fn); return () => subs.delete(fn); },
     /** The viewer changed hands (or was chosen from nobody): the alert side resets its baseline from the next read. */
     readAll: () => void readAll(),
-    stop() { offLive?.(); for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.removeEventListener?.(ev, onActive); subs.clear(); t.clear(pending ?? null); t.clear(pollTimer ?? null); },
+    stop() { offLive?.(); for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.removeEventListener?.(ev, onActive); doc?.removeEventListener?.("visibilitychange", onVis); subs.clear(); t.clear(pending ?? null); t.clear(pollTimer ?? null); },
   };
 }
