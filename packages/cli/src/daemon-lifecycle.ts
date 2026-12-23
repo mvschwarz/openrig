@@ -109,6 +109,24 @@ export function inClaudeCodeCommandNamespace(env: NodeJS.ProcessEnv, namespace: 
   return Number.isSafeInteger(claudePid) && claudePid > 0 && !isProcessAlive(claudePid);
 }
 
+/** A process recorded in another pid namespace, in this shell's numbering. Only the host's own pid namespace sees every
+ *  process, each with its namespace (`/proc/<pid>/ns/pid`) and its number in each namespace (`NSpid`, the last being its
+ *  own namespace's), so only there can a recorded daemon be found, or shown not to be running: a daemon is the same user's
+ *  process, so its entries can be read. Anywhere else (another sandbox, an OS without pid namespaces) this can't tell. */
+export function locateInPidNamespace(namespace: string, pid: number, proc: {
+  ownNamespace(): string | undefined; list(): string[] | undefined; namespaceOf(entry: string): string | undefined; statusOf(entry: string): string | undefined;
+}): number | null | undefined {
+  if (proc.ownNamespace() !== INITIAL_PID_NAMESPACE) return undefined;
+  const entries = proc.list();
+  if (!entries) return undefined;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry) || proc.namespaceOf(entry) !== namespace) continue;
+    const ids = proc.statusOf(entry)?.match(/^NSpid:\s+(.+)$/m)?.[1]?.trim().split(/\s+/);
+    if (ids && Number(ids[ids.length - 1]) === pid) return Number(entry);
+  }
+  return null;
+}
+
 /** What a start inside that namespace says: the daemon is up now, until the command ends, and how to keep it. */
 export const CLAUDE_CODE_NAMESPACE_WARNING = "Warning: Claude Code ran this command in a process namespace of its own, as it does on Linux when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set, so this daemon stops when the command ends, and so does any agent it starts. To keep OpenRig running, start it in your own terminal, outside Claude Code: rig daemon start";
 
@@ -407,6 +425,10 @@ export interface LifecycleDeps {
   /** This shell's pid namespace ("host" where the OS has none, undefined when unreadable).
    *  Production: realDeps. Absent = no namespace evidence, a missing pid counts as dead. */
   pidNamespace?: () => string | undefined;
+  /** A recorded daemon's process in this shell's numbering, found by the pid namespace it was recorded in and its pid
+   *  there (production: realDeps, locateInPidNamespace): the number, null when it isn't running, undefined when this
+   *  shell can't tell. Absent = can't tell. */
+  locatePid?: (namespace: string, pid: number) => number | null | undefined;
   /** #3315 — this boot's ID (production: currentBootId). Absent = stop never acts on a start reservation. */
   bootId?: () => string | undefined;
   /** #3315 — a token naming one live process (production: processStartToken); a later process with its PID matches
@@ -1228,6 +1250,19 @@ function sharesPidNamespace(state: DaemonState, deps: LifecycleDeps): boolean {
   return own === "host" || own === INITIAL_PID_NAMESPACE;
 }
 
+/** The recorded daemon's process from this shell, and whether a "dead" here is positive evidence. In the daemon's own
+ *  namespace its number is read directly. A record from another pid namespace (as a daemon a Claude Code command started)
+ *  names a number that means another process here, so it's looked up by that namespace where this shell can (from the
+ *  host's own): found, its own process is checked; not there, it isn't running. Elsewhere a missing pid proves nothing. */
+function recordedPidLiveness(state: DaemonState, deps: LifecycleDeps): { liveness: ProcessLiveness; conclusive: boolean } {
+  const shares = sharesPidNamespace(state, deps);
+  const located = state.pidNamespace && !shares ? deps.locatePid?.(state.pidNamespace, state.pid) : undefined;
+  if (located === null) return { liveness: "dead", conclusive: true };
+  const pid = located ?? state.pid;
+  const liveness: ProcessLiveness = deps.processLiveness ? deps.processLiveness(pid) : deps.isProcessAlive(pid) ? "alive" : "dead";
+  return { liveness, conclusive: shares || located !== undefined };
+}
+
 /** Removes daemon.json while it still names exactly `state`, or, given `restore`, writes those bytes back in its place. */
 function removeMatchingState(deps: LifecycleDeps, stateFile: string, state: DaemonState, restore?: string): void {
   // A concurrent start/rebind must not have its state removed by an old stop/status.
@@ -1905,12 +1940,10 @@ export async function getDaemonStatus(
       const recorded = "explicitRemote" in endpoint ? null : readState(deps);
       if (!recorded || recorded.port !== ("port" in endpoint ? endpoint.port : undefined)) return { state: "stopped" };
       const recordedHost = recorded.host ?? DEFAULT_HOST;
-      const recordedLiveness: ProcessLiveness = deps.processLiveness
-        ? deps.processLiveness(recorded.pid)
-        : deps.isProcessAlive(recorded.pid) ? "alive" : "dead";
+      const { liveness: recordedLiveness, conclusive } = recordedPidLiveness(recorded, deps);
       const { receipt } = readShutdownReceipt(deps, resolveLifecycleFile(deps, "daemon.json"));
       if ((receiptMatchesState(receipt, recorded) && isCleanShutdown(receipt))
-        || (recordedLiveness === "dead" && sharesPidNamespace(recorded, deps))) return { state: "stopped" };
+        || (recordedLiveness === "dead" && conclusive)) return { state: "stopped" };
       const startPending = liveStartReservation(deps);
       return {
         state: "unverified", pid: recorded.pid, port: recorded.port, host: recordedHost, ...(startPending ? { startPending } : {}),
@@ -1949,9 +1982,8 @@ export async function getDaemonStatus(
     }
   }
 
-  let liveness: ProcessLiveness = deps.processLiveness
-    ? deps.processLiveness(state.pid)
-    : deps.isProcessAlive(state.pid) ? "alive" : "dead";
+  const recordedPid = recordedPidLiveness(state, deps);
+  let liveness = recordedPid.liveness;
   // #2860: down needs positive evidence: the daemon's clean-shutdown receipt, or a missing pid seen
   // from the daemon's own pid namespace. Elsewhere a missing pid may just be invisible.
   const stateFile = resolveLifecycleFile(deps, "daemon.json");
@@ -1962,7 +1994,7 @@ export async function getDaemonStatus(
       // A status read must not erase the identity needed to judge a failed stop.
       removeMatchingState(deps, stateFile, state);
     }
-    if (cleanShutdown || sharesPidNamespace(state, deps)) return { state: "stale" };
+    if (cleanShutdown || recordedPid.conclusive) return { state: "stale" };
     liveness = "unknown";
   }
 
