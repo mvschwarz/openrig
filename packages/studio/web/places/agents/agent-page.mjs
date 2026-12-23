@@ -7,6 +7,7 @@
 //   - no Allow/Deny anywhere: Core reports that it waits at a prompt, but no answer path for a Claude Code or Codex seat (decide-permission
 //     is the runner seats' verb), so the person answers in the terminal itself.
 import { html, render, nothing, trusted } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { icon } from "../../kit/icons.mjs";
 import { kindOf } from "../../kit/agent-view.mjs";   // About's Kind: the kit's one word per app, as on the network
 import { rowOf, sayOf } from "./everything.mjs";
@@ -686,7 +687,9 @@ export const asksFor = (d, a) => (Array.isArray(d?.items) ? d.items : []).filter
 const firstLine = (/** @type {unknown} */ t) => { const l = String(t ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? ""; return l.length > 240 ? `${l.slice(0, 239)}…` : l; };
 /** "came up through a → b": the names Needs you's path walk recorded, or "" when it isn't known (never made up). @param {any} i */
 export const throughOf = (i) => { const t = Array.isArray(i?.path?.through) ? i.path.through : [];
-  const names = t.map((/** @type {any} */ w) => String(w?.name || String(w?.address ?? "").split("@")[0] || "")).filter(Boolean);
+  const nm = namesOf(t.map((/** @type {any} */ w) => (typeof w?.address === "string" ? w.address : "")).filter(Boolean));   // the path's names, read apart
+  const names = t.map((/** @type {any} */ w) => { const a = typeof w?.address === "string" ? w.address : "", n = a ? nm(a) : "";
+    return n.includes(" · ") ? n : String(w?.name || a.split("@")[0] || ""); }).filter(Boolean);
   return names.length ? IWORDS.through(i.path.bounded ? ["…", ...names] : names) : ""; };
 
 /** One ask card. @param {any} i @param {any} a @param {any} ctx

@@ -46,7 +46,8 @@ async function row(id: string, source: string, destination: string, history: Arr
   wakeTrigger?: "openrig") {
   const secret = `secret-${id}`;
   await repo.create({ qitemId: id, sourceSession: source, destinationSession: destination, body: `${secret} body`, summary: `${secret} summary`,
-    tags: [`${secret}-tag`], wakeTrigger });
+    // Place and gate tags too: queue.created copies them onto its event (Live), so the scrub must take those copies with the tags.
+    tags: [`${secret}-tag`, `project:${secret}-project`, `mission:${secret}-mission`, `slice:${secret}-slice`, "gate:review"], wakeTrigger });
   db.prepare("UPDATE queue_transitions SET ts = ?, transition_note = ? WHERE qitem_id = ?").run(ago(400), `${secret} created`, id);
   for (const step of history) {
     const { transitionId } = log.append({ qitemId: id, state: step.state, actorSession: destination, transitionNote: `${secret} note` });
@@ -184,6 +185,8 @@ describe("routine closed-work retention", () => {
     expect(repo.getById("r-old-done")).not.toHaveProperty("relayedAnswers");
     const event = db.prepare("SELECT payload FROM events WHERE json_extract(payload, '$.qitemId') = 'r-old-done'").get() as { payload: string };
     expect(JSON.parse(event.payload)).toMatchObject({ type: "queue.created", qitemId: "r-old-done", contentErased: true });
+    // The event's copies of the row's tags go with them: no place, no filing source, no gates (an erased event reads as unknown).
+    for (const key of ["project", "mission", "slice", "missions", "filedFrom", "gates"]) expect(JSON.parse(event.payload)).not.toHaveProperty(key);
     // A second sweep finds nothing more to do.
     const again = await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 90 }, apply: true, nowIso: NOW });
     expect(again.qitems).toEqual([]);

@@ -210,6 +210,12 @@ test("the app is served for every place path; assets only from web/; nothing out
     assert.match(r.headers.get("content-security-policy"), /script-src 'self';/); assert.doesNotMatch(r.headers.get("content-security-policy"), /script-src[^;]*unsafe/);
   }
   assert.equal((await get("/shell/app.mjs")).status, 200);
+  for (const p of ["/live.mjs", "/live-log.mjs"]) {
+    const r = await get(p);
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /javascript/);
+    assert.doesNotMatch(await r.text(), /<!doctype html>/i, "Live's imported modules must not fall through to the app page");
+  }
   assert.equal((await get("/shell/missing.mjs")).status, 404);
   // A path that tries to climb out is just a place path: the app page, never the file it names.
   for (const p of ["/..%2fserver/host.mjs", "/%2e%2e/package.json", "/shell/..%2f..%2fserver/host.mjs"]) {
