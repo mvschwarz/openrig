@@ -2610,6 +2610,16 @@ interface SessionReconciliationSnapshot {
   startup_event_seq: number | null;
 }
 
+/** #14: OpenRig's own text left unsubmitted in a seat's input box: what was pasted, when, and for which occupant. */
+type OwnLeftover = { occupant: string | null; text: string; pastedAt: number };
+const ownLeftoverStores = new WeakMap<Database.Database, Map<string, OwnLeftover>>();
+/** The #14 records for every transport on this database, by node. */
+function ownLeftoversOf(db: Database.Database): Map<string, OwnLeftover> {
+  let store = ownLeftoverStores.get(db);
+  if (!store) { store = new Map(); ownLeftoverStores.set(db, store); }
+  return store;
+}
+
 export class SessionTransport {
   private readonly runnerChannel?: RunnerChannel;
   private contextUsageStore?: ContextUsageStore;
@@ -2641,12 +2651,15 @@ export class SessionTransport {
   private deliverOverDraft?: () => boolean;
   /** #14: OpenRig's own typed message left in a Claude seat's input box after its Enter and the guarded retries were
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
-   *  draft. Process memory only: after a daemon restart, such text is unattributed. */
-  private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number }>();
+   *  draft. One record per database, shared by every transport on it: a seat's startup sends through its own transport,
+   *  and what it leaves staged is submitted ahead of the next send on any other. Process memory only: after a daemon
+   *  restart, such text is unattributed. */
+  private readonly ownLeftovers: Map<string, OwnLeftover>;
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
   constructor(deps: SessionTransportDeps) {
+    this.ownLeftovers = ownLeftoversOf(deps.db);
     this.runnerChannel = deps.runnerChannel;
     this.contextUsageStore = deps.contextUsageStore;
     this.db = deps.db;
@@ -4666,6 +4679,11 @@ export class SessionTransport {
       }
     }
 
+    // #14 whatever the reads above showed: OpenRig's own recorded text can sit in a box that neither the readiness check
+    // nor the input-box reader classified (a startup's staged input, read unknown). #14's own reader decides; anything else
+    // in the box is left alone.
+    if (!ownLeftoverSubmitted && !ownLeftoverStillStaged && !guardOwnLeftover && !promptOverride && !opts?.preserveInput) await submitOwnLeftover();
+
     // A known owned message that survived its bounded submission attempts must not absorb this message, even when
     // ordinary draft delivery allows joining a person's draft. Its attribution remains for a later retry.
     if (callerSignal(opts)?.aborted) return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
@@ -5080,6 +5098,15 @@ export class SessionTransport {
   private invalidateStaleOwnLeftover(nodeId: string | null | undefined): void {
     // A partial write can leave the old text visible, and recovery ignores whitespace. Neither proves old ownership.
     if (nodeId) { this.ownLeftovers.delete(nodeId); this.tmuxAdapter.deliveryGuard?.forgetLeftover(nodeId); }
+  }
+
+  /** #14 for a seat's startup: its own input that it left staged in the input box (its Enter and retries lost) is
+   *  OpenRig's text, so the next send to this occupant submits it first and is typed as its own input, never joined to it
+   *  as a person's draft. `staged` false forgets it (a new startup paste). Recovery keeps #14's checks: the box must show
+   *  exactly this text, for the same occupant, with no terminal typing since the paste for a collapsed label. */
+  noteStartupInput(nodeId: string, text: string, pastedAt: number, staged: boolean): void {
+    if (staged) this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt });
+    else this.ownLeftovers.delete(nodeId);
   }
 
   /** #14: retain an unconfirmed paste for the next send to this occupant. A Codex read that couldn't identify the box

@@ -2023,6 +2023,8 @@ export class StartupOrchestrator {
     input.lastSubmissionUnconfirmedReason = undefined;
     let received: PreparedInput | undefined;
     let pastedAt = Date.now();
+    // A new paste of startup's own: text it left staged before is no longer the box's only text (#14).
+    if (input.adapter.runtime === "claude-code") this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, false);
     if (input.adapter.runtime === "omp-tui") {
       try {
         if (!input.adapter.prepareInput) throw new Error("OMP input acknowledgement unavailable; no text was sent.");
@@ -2198,6 +2200,9 @@ export class StartupOrchestrator {
         input.lastSubmissionUnconfirmedReason = UNCONFIRMED_STAGED;
         this.recordSubmissionWarning(input, warning);
         if (!retry.ok) this.recordSubmissionWarning(input, `Guarded retry did not submit: ${retry.error ?? retry.reason}`);
+        // This staged text is OpenRig's own: a message sent to the seat meanwhile, waiting for startup to finish, submits it
+        // first and is typed as its own input, never joined onto it as a person's draft (#14).
+        this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, true);
         return null;
       }
       if (observed === "unverified") {
