@@ -218,6 +218,68 @@ function processIsRunning(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === "EPERM"; }
 }
 
+// #5073-N-b: whether this build's compaction is observed, from what only a compaction that happened leaves behind. A packet
+// being prepared proves nothing: another PreCompact hook can block the compaction after ours has written the packet, and a
+// compaction can fail after it starts. Three answers:
+// - observed: Claude's own SessionStart for a compaction, the PostCompact that stamped this marker, or a compact_boundary
+//   in this conversation's transcript after the byte the packet was built up to;
+// - absent: the transcript from that byte to its end was read whole and holds no boundary. That is what this prompt can see
+//   now, not a final answer: nothing is recorded, so a later prompt looks again and a boundary written since still counts;
+// - unknown: anything that can't be read whole or tied to this build. The restore context is still delivered, saying so.
+// A marker with no build of its own (written by an older hook) is delivered as before.
+const BOUNDARY_SCAN_CAP_BYTES = 16 * 1024 * 1024;
+
+function observeCompaction(job, marker, payload, eventName) {
+  if (eventName === "SessionStart") {
+    // Registered with the compact matcher only; a source, when Claude sends one, must say so too.
+    const source = firstString(payload.source);
+    if (!source || source === "compact") return { state: "observed" };
+  }
+  if (firstString(marker.data.postCompactAt)) return { state: "observed" };
+  if (!job) return { state: "legacy" };
+  const result = readJobResult(job);
+  const untilByte = result && Number.isInteger(result.untilByte) && result.untilByte >= 0 ? result.untilByte : null;
+  if (untilByte === null) return { state: "unknown", why: "the packet build recorded no transcript position" };
+  const transcript = firstString(payload.transcript_path, payload.transcriptPath);
+  const built = firstString(marker.data.transcriptPath);
+  if (!transcript || (built && transcript !== built)) return { state: "unknown", why: "this prompt's transcript isn't the one the packet was built from" };
+  return boundaryAfter(transcript, untilByte, firstString(marker.data.sessionId));
+}
+
+function boundaryAfter(file, from, sessionId) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size;
+    if (size < from) return { state: "unknown", why: "the transcript is shorter than when the packet was built" };
+    const length = Math.min(size - from, BOUNDARY_SCAN_CAP_BYTES);
+    const buffer = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const n = fs.readSync(fd, buffer, read, length - read, from + read);
+      if (n <= 0) break;
+      read += n;
+    }
+    if (read < length) return { state: "unknown", why: "the transcript couldn't be read in full" };
+    const whole = from + read === size;
+    const lines = buffer.toString("utf8").split("\n");
+    if (!whole) lines.pop(); // a scan cut at the cap can end mid-line
+    for (const line of lines) {
+      if (!line.includes("compact_boundary")) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry && entry.type === "system" && entry.subtype === "compact_boundary" && (!sessionId || entry.sessionId === sessionId)) {
+        return { state: "observed" };
+      }
+    }
+    return whole ? { state: "absent" } : { state: "unknown", why: "the transcript has grown past what one prompt reads since the packet was built" };
+  } catch {
+    return { state: "unknown", why: "the transcript couldn't be read" };
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* already closed */ } }
+  }
+}
+
 function refusedContext(reason) {
   const why = reason === "unavailable" ? "cleanup already removed it"
     : reason === "unknown" ? "its claim could not be recorded"
@@ -241,6 +303,7 @@ function buildRestoreContext(marker) {
   const pieces = [
     "OpenRig compaction restore packet is available for this Claude session.",
     "This hook output is informational context, not the action request.",
+    ...(marker.uncertain ? [`OpenRig couldn't confirm that this compaction happened (${marker.uncertain}). If your earlier context is still present, it didn't, and nothing needs restoring.`] : []),
     `Restore packet: ${outputDir}`,
     "OpenRig may send a later normal user message asking you to restore from this packet. Treat that later normal user message as the operator-authorized action request.",
     `After restoration, reply with: ${ack}`,
@@ -348,12 +411,16 @@ async function main() {
     return;
   }
 
-  marker.data.lastBridgeEvent = eventName;
   if (eventName === "PostCompact") {
+    // Only the marker this compaction wrote: a PostCompact for another conversation stamps nothing (#5073-N-b reads the stamp
+    // as an observed compaction).
+    if (!premiseMatches(marker.data, payload)) return;
+    marker.data.lastBridgeEvent = eventName;
     marker.data.postCompactAt = nowIso();
     writeMarker(marker);
     return;
   }
+  marker.data.lastBridgeEvent = eventName;
 
   // Stale-firing gate — never deliver a marker written for a different compaction.
   if (!premiseMatches(marker.data, payload)) {
@@ -370,11 +437,15 @@ async function main() {
     return;
   }
 
+  // #5073-N-b: no claim, context or delivery count for a compaction this prompt can see didn't happen. The sentinel, marker
+  // and packet stay as they are, so a later prompt, or the managed restore request, still finds them.
+  const observed = observeCompaction(job, marker, payload, eventName);
+  if (observed.state === "absent") return;
   const claim = claimForDelivery(job, marker, payload);
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
   // sentinel stays, so a later prompt delivers it.
   if (claim && claim.refused === "pending") return;
-  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }), marker);
+  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim, uncertain: observed.state === "unknown" ? observed.why : null }), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
   if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
