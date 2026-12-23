@@ -10,7 +10,7 @@ import { makePredecessorRecapResolver } from "../src/domain/predecessor-recap-re
 // and parse the last N exchanges. Pure + injected deps → unit-testable without a live daemon.
 
 describe("makePredecessorRecapResolver", () => {
-  it("reads native Codex input/output blocks through the real on-disk recap parser", () => {
+  it("reads native Codex input/output blocks through the real on-disk recap parser", async () => {
     const dir = mkdtempSync(join(tmpdir(), "codex-recap-"));
     try {
       const path = join(dir, "rollout.jsonl");
@@ -27,11 +27,11 @@ describe("makePredecessorRecapResolver", () => {
         lookupResumeToken: () => "departing-thread",
         maxExchanges: 2,
       });
-      expect(resolve({ nodeId: "n", runtime: "codex", sessionName: "worker@rig" })).toEqual({
+      expect(await resolve({ nodeId: "n", runtime: "codex", sessionName: "worker@rig" })).toEqual({
         recordPath: path,
         recap: [{ role: "user", content: "finish the review" }, { role: "assistant", content: "first result\nsecond result" }],
       });
-      const bounded = makePredecessorRecapResolver({
+      const bounded = await makePredecessorRecapResolver({
         readClaudeRecord: () => ({ transcriptPath: null, sessionId: null }),
         readCodexTranscriptPath: () => path,
         lookupResumeToken: () => "departing-thread",
@@ -44,7 +44,7 @@ describe("makePredecessorRecapResolver", () => {
     }
   });
 
-  it("claude: reads the sidecar record and parses the last-N exchanges (no codex probe)", () => {
+  it("claude: reads the sidecar record and parses the last-N exchanges (no codex probe)", async () => {
     const readClaudeRecord = vi.fn(() => ({ transcriptPath: "/home/.claude/projects/x/abc.jsonl", sessionId: "sid-1" }));
     const readCodexTranscriptPath = vi.fn(() => null);
     const lookupResumeToken = vi.fn(() => "sid-1"); // predecessor token matches the sidecar owner
@@ -61,7 +61,7 @@ describe("makePredecessorRecapResolver", () => {
       maxExchanges: 6,
     });
 
-    const out = resolve({ nodeId: "n1", runtime: "claude-code", sessionName: "dev-impl@rig" });
+    const out = await resolve({ nodeId: "n1", runtime: "claude-code", sessionName: "dev-impl@rig" });
 
     expect(readClaudeRecord).toHaveBeenCalledWith("dev-impl@rig");
     expect(readCodexTranscriptPath).not.toHaveBeenCalled();
@@ -75,7 +75,7 @@ describe("makePredecessorRecapResolver", () => {
     });
   });
 
-  it("B16 ownership guard: a sidecar whose session_id is NOT the predecessor's returns a NAMED unavailable (never another tenure's recap)", () => {
+  it("B16 ownership guard: a sidecar whose session_id is NOT the predecessor's returns a NAMED unavailable (never another tenure's recap)", async () => {
     const parseExchanges = vi.fn(() => [{ role: "user", content: "successor boot noise" }]);
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: "/p/successor.jsonl", sessionId: "successor-id" }),
@@ -84,7 +84,7 @@ describe("makePredecessorRecapResolver", () => {
       parseExchanges,
     });
 
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
 
     expect("unavailableReason" in out).toBe(true);
     if ("unavailableReason" in out) {
@@ -94,18 +94,18 @@ describe("makePredecessorRecapResolver", () => {
     expect(parseExchanges).not.toHaveBeenCalled(); // never parses the wrong tenure's record
   });
 
-  it("B16 fail-open: missing session_id or missing predecessor token skips the guard and resolves by path", () => {
+  it("B16 fail-open: missing session_id or missing predecessor token skips the guard and resolves by path", async () => {
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: "/p/abc.jsonl", sessionId: null }),
       readCodexTranscriptPath: () => null,
       lookupResumeToken: () => null,
       parseExchanges: () => [{ role: "user", content: "hello" }],
     });
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
     expect("recap" in out).toBe(true);
   });
 
-  it("codex: looks up the departing resume token, reads the codex rollout_path, parses", () => {
+  it("codex: looks up the departing resume token, reads the codex rollout_path, parses", async () => {
     const readClaudeRecord = vi.fn(() => ({ transcriptPath: null, sessionId: null }));
     const readCodexTranscriptPath = vi.fn(() => "/home/.codex/sessions/roll.jsonl");
     const lookupResumeToken = vi.fn(() => "codex-thread-xyz");
@@ -118,7 +118,7 @@ describe("makePredecessorRecapResolver", () => {
       parseExchanges,
     });
 
-    const out = resolve({ nodeId: "n2", runtime: "codex", sessionName: "dev-impl@rig" });
+    const out = await resolve({ nodeId: "n2", runtime: "codex", sessionName: "dev-impl@rig" });
 
     expect(lookupResumeToken).toHaveBeenCalledWith("n2", "dev-impl@rig");
     expect(readCodexTranscriptPath).toHaveBeenCalledWith({ threadId: "codex-thread-xyz", sessionName: "dev-impl@rig" });
@@ -126,7 +126,7 @@ describe("makePredecessorRecapResolver", () => {
     expect(out).toEqual({ recap: [{ role: "assistant", content: "handing over" }], recordPath: "/home/.codex/sessions/roll.jsonl" });
   });
 
-  it("no record path resolves to a NAMED unavailable (parse not attempted)", () => {
+  it("no record path resolves to a NAMED unavailable (parse not attempted)", async () => {
     const parseExchanges = vi.fn(() => []);
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: null, sessionId: null }),
@@ -135,12 +135,27 @@ describe("makePredecessorRecapResolver", () => {
       parseExchanges,
     });
 
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
     expect("unavailableReason" in out && out.unavailableReason).toContain("sidecar");
     expect(parseExchanges).not.toHaveBeenCalled();
   });
 
-  it("bounds each exchange's content at maxCharsPerExchange with a visible truncation marker", () => {
+  it("does not parse a Codex record if the departing conversation changes during its asynchronous lookup", async () => {
+    let token = "predecessor";
+    const parseExchanges = vi.fn(() => [{ role: "assistant", content: "wrong tenure" }]);
+    const resolve = makePredecessorRecapResolver({
+      readClaudeRecord: () => ({ transcriptPath: null, sessionId: null }),
+      readCodexTranscriptPath: async () => { await Promise.resolve(); token = "successor"; return "/p/old.jsonl"; },
+      lookupResumeToken: () => token,
+      parseExchanges,
+    });
+    expect(await resolve({ nodeId: "n", runtime: "codex", sessionName: "s" })).toEqual({
+      unavailableReason: "the departing codex conversation changed while its record was being resolved",
+    });
+    expect(parseExchanges).not.toHaveBeenCalled();
+  });
+
+  it("bounds each exchange's content at maxCharsPerExchange with a visible truncation marker", async () => {
     const long = "x".repeat(800);
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: "/p/abc.jsonl", sessionId: null }),
@@ -153,7 +168,7 @@ describe("makePredecessorRecapResolver", () => {
       maxCharsPerExchange: 100,
     });
 
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
     if (!("recap" in out)) throw new Error("expected recap");
     expect(out.recap[0]).toEqual({ role: "user", content: "short" });
     expect(out.recap[1]!.content).toHaveLength(100 + "… [truncated; full text in the predecessor record]".length);
@@ -161,7 +176,7 @@ describe("makePredecessorRecapResolver", () => {
     expect(out.recap[1]!.content).toContain("[truncated; full text in the predecessor record]");
   });
 
-  it("caps per-exchange content at 500 chars by default (a pasted-file exchange must not flood the successor pane)", () => {
+  it("caps per-exchange content at 500 chars by default (a pasted-file exchange must not flood the successor pane)", async () => {
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: "/p/abc.jsonl", sessionId: null }),
       readCodexTranscriptPath: () => null,
@@ -169,14 +184,14 @@ describe("makePredecessorRecapResolver", () => {
       parseExchanges: () => [{ role: "user", content: "y".repeat(10_000) }],
     });
 
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
     if (!("recap" in out)) throw new Error("expected recap");
     expect(out.recap[0]!.content.startsWith("y".repeat(500))).toBe(true);
     expect(out.recap[0]!.content).toContain("[truncated; full text in the predecessor record]");
     expect(out.recap[0]!.content.length).toBeLessThan(600);
   });
 
-  it("a record with zero exchanges resolves to a NAMED unavailable citing the path (no fabrication)", () => {
+  it("a record with zero exchanges resolves to a NAMED unavailable citing the path (no fabrication)", async () => {
     const resolve = makePredecessorRecapResolver({
       readClaudeRecord: () => ({ transcriptPath: "/p/empty.jsonl", sessionId: null }),
       readCodexTranscriptPath: () => null,
@@ -184,7 +199,7 @@ describe("makePredecessorRecapResolver", () => {
       parseExchanges: () => [],
     });
 
-    const out = resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
+    const out = await resolve({ nodeId: "n", runtime: "claude-code", sessionName: "s" });
     expect("unavailableReason" in out && out.unavailableReason).toContain("/p/empty.jsonl");
   });
 });

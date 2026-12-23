@@ -12,7 +12,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,7 @@ import { sendCommand, type SendDeps } from "../src/commands/send.js";
 import { captureCommand, type CaptureDeps } from "../src/commands/capture.js";
 import { transcriptCommand, type TranscriptDeps } from "../src/commands/transcript.js";
 import { broadcastCommand, type BroadcastDeps } from "../src/commands/broadcast.js";
-import { resolveCrossHostTarget } from "../src/cross-host-target.js";
+import { resolveCrossHostTarget, type CrossHostNetworkView } from "../src/cross-host-target.js";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, SENDER_IDENTITY_HEADER } from "../src/client.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostRegistryLoadResult } from "../src/host-registry.js";
@@ -128,21 +128,30 @@ function httpDeps(harness: MockClientHarness, overrides: Partial<SendDeps & Capt
 
 describe("resolveCrossHostTarget (§4 sugar + precedence)", () => {
   const loader = () => REGISTRY;
+  // No network binding on this machine: an unknown location keeps today's pass-through (0.8.2).
+  const noNetwork = async (): Promise<CrossHostNetworkView> => ({ ok: true, bindings: [] });
+  const onNetwork = async (): Promise<CrossHostNetworkView> => ({ ok: true, bindings: [{ state: "active", networkId: "net7f3a9c" }] });
+  const noLearned = () => ({ version: 1 as const, bindings: {} });
 
-  it("plain 2-part target: untouched, no sugar, no hint, registry never loaded", () => {
+  it("plain 2-part target: untouched, no sugar, no hint, registry never loaded", async () => {
     const spy = vi.fn(loader);
-    const r = resolveCrossHostTarget("dev-impl@my-rig", undefined, spy);
+    const r = await resolveCrossHostTarget("dev-impl@my-rig", undefined, spy);
     expect(r).toEqual({ ok: true, target: "dev-impl@my-rig", sugarHost: undefined, hint: undefined });
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("3-part with REGISTERED suffix: host-qualified — target stripped, host extracted", () => {
-    const r = resolveCrossHostTarget("dev-impl@my-rig@vps-b", undefined, loader);
+  it("3-part with REGISTERED suffix: host-qualified — target stripped, host extracted", async () => {
+    const r = await resolveCrossHostTarget("dev-impl@my-rig@vps-b", undefined, loader, undefined, noLearned, noNetwork);
     expect(r).toEqual({ ok: true, target: "dev-impl@my-rig", sugarHost: "vps-b", hint: undefined });
+    // 0.8.2: vps-b's machine id isn't known yet, so on a machine with a network binding the alias route says so beside its
+    // result. Red before: the words came with no network binding too, as above.
+    expect(await resolveCrossHostTarget("dev-impl@my-rig@vps-b", undefined, loader, undefined, noLearned, onNetwork)).toEqual({
+      ok: true, target: "dev-impl@my-rig", sugarHost: "vps-b", hint: undefined,
+      notice: "Sent through your registered host 'vps-b'. Its machine id isn't known yet, so OpenRig can't confirm it's the machine 'vps-b' on your network. To choose it explicitly, use --host vps-b. To learn its id, run rig host doctor vps-b." });
   });
 
-  it("3-part with UNREGISTERED suffix: passes through UNCHANGED with the loud hint", () => {
-    const r = resolveCrossHostTarget("dev-impl@my-rig@nope", undefined, loader);
+  it("3-part with UNREGISTERED suffix: passes through UNCHANGED with the loud hint", async () => {
+    const r = await resolveCrossHostTarget("dev-impl@my-rig@nope", undefined, loader, undefined, noLearned, noNetwork);
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.target).toBe("dev-impl@my-rig@nope");
@@ -152,8 +161,8 @@ describe("resolveCrossHostTarget (§4 sugar + precedence)", () => {
     }
   });
 
-  it("registry load failure: passthrough + hint (a plain-target failure mode is never added)", () => {
-    const r = resolveCrossHostTarget("a@b@vps-b", undefined, () => ({ ok: false, error: "no file" }));
+  it("registry load failure: passthrough + hint (a plain-target failure mode is never added)", async () => {
+    const r = await resolveCrossHostTarget("a@b@vps-b", undefined, () => ({ ok: false, error: "no file" }), undefined, noLearned, noNetwork);
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.target).toBe("a@b@vps-b");
@@ -162,8 +171,8 @@ describe("resolveCrossHostTarget (§4 sugar + precedence)", () => {
     }
   });
 
-  it("--host X + sugar @Y, X≠Y: structured conflict", () => {
-    const r = resolveCrossHostTarget("dev-impl@my-rig@vps-b", "vps-c", loader);
+  it("--host X + sugar @Y, X≠Y: structured conflict", async () => {
+    const r = await resolveCrossHostTarget("dev-impl@my-rig@vps-b", "vps-c", loader, undefined, noLearned);
     expect(r.ok).toBe(false);
     if (!r.ok) {
       expect(r.error).toContain("ambiguous host");
@@ -172,17 +181,19 @@ describe("resolveCrossHostTarget (§4 sugar + precedence)", () => {
     }
   });
 
-  it("--host X + sugar @X (same host twice): fine", () => {
-    const r = resolveCrossHostTarget("dev-impl@my-rig@vps-b", "vps-b", loader);
+  it("--host X + sugar @X (same host twice): fine", async () => {
+    const r = await resolveCrossHostTarget("dev-impl@my-rig@vps-b", "vps-b", loader, undefined, noLearned);
     expect(r).toEqual({ ok: true, target: "dev-impl@my-rig", sugarHost: "vps-b", hint: undefined });
   });
 
-  it("adopted/raw 4-part-ish names keep working: only the LAST @ segment is a host candidate", () => {
-    const r = resolveCrossHostTarget("weird@name@extra@vps-b", undefined, loader);
-    expect(r.ok).toBe(true);
-    if (r.ok) {
-      expect(r.target).toBe("weird@name@extra");
-      expect(r.sugarHost).toBe("vps-b");
+  // 0.8.2: a fourth part is the network id (an address adds @<network id> only to leave a network), so it's no longer
+  // read as a host candidate after an @-bearing name. One that isn't this machine's network is refused in words.
+  it("a 4-part target names a network: not this machine's, so refused (crossing networks isn't supported yet)", async () => {
+    const r = await resolveCrossHostTarget("weird@name@extra@vps-b", undefined, loader, undefined, noLearned, noNetwork);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error).toContain("names the network 'vps-b'");
+      expect(r.error).toContain("Crossing networks isn't supported yet.");
     }
   });
 });
@@ -303,12 +314,15 @@ describe("send --host (http branch)", () => {
   });
 
   it("sugar target dev-impl@my-rig@vps-b routes http with the STRIPPED session", async () => {
-    const h = mockClient(() => ({ status: 200, data: {} }));
+    const h = mockClient((call) => call.path === "/api/network/bindings" ? { status: 200, data: { bindings: [] } } : { status: 200, data: {} });
     const cmd = sendCommand(httpDeps(h));
     await cmd.parseAsync(["dev-impl@my-rig@vps-b", "hello"], { from: "user" });
-    expect(h.calls.length).toBe(1);
-    expect((h.calls[0]!.body as Record<string, unknown>).session).toBe("dev-impl@my-rig");
-    expect(h.calls[0]!.url).toBe("http://vps-b:7433");
+    // 0.8.2: vps-b's machine id isn't known, so the local daemon's network view is read first (here it lists no network
+    // connections, so nothing is said; an unreadable view is said, in its own test); then the one remote call.
+    expect(h.calls.map((c) => c.path)).toEqual(["/api/network/bindings", "/api/transport/send"]);
+    expect((h.calls[1]!.body as Record<string, unknown>).session).toBe("dev-impl@my-rig");
+    expect(h.calls[1]!.url).toBe("http://vps-b:7433");
+    expect(captured.stderrLines.join("\n")).not.toContain("machine id isn't known yet");
   });
 
   it("--host conflict with a DIFFERENT sugar host: structured error, zero remote calls", async () => {
@@ -342,7 +356,7 @@ describe("send --host (http branch)", () => {
     const h = mockClient(() => ({ status: 200, data: {} }));
     const cmd = sendCommand(httpDeps(h));
     await cmd.parseAsync(["dev-impl@my-rig@vps-b", "hello"], { from: "user" });
-    expect(h.calls[0]!.url).toBe("http://vps-b:7433");
+    expect(h.calls.find((c) => c.path === "/api/transport/send")!.url).toBe("http://vps-b:7433");
   });
 
   it("--verify prints the REMOTE verdict verbatim (remote-authoritative, never locally synthesized)", async () => {
@@ -511,10 +525,12 @@ describe("send --host (http branch)", () => {
   });
 
   it("unknown --host: structured unknown-host with the sugar hint appended when the target was 3-part-shaped", async () => {
-    const h = mockClient(() => ({ status: 200, data: {} }));
+    // An explicit --host is the transport choice: the address goes to that host unchanged and this machine's network bindings
+    // aren't read, as before 0.8.2. Red before: an unknown location read them first, even with --host.
+    const h = mockClient((call) => call.path === "/api/network/bindings" ? { status: 200, data: { bindings: [] } } : { status: 200, data: {} });
     const cmd = sendCommand(httpDeps(h));
     await cmd.parseAsync(["--host", "ghost", "dev-impl@my-rig@nope", "hello"], { from: "user" });
-    expect(h.calls.length).toBe(0);
+    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual([]);
     const err = captured.stderrLines.join("\n");
     expect(err).toContain("host=ghost");
     expect(err).toContain("no registered host 'nope'");
@@ -586,7 +602,7 @@ describe("capture --host (http branch)", () => {
     const h = mockClient(() => ({ status: 200, data: { content: "x" } }));
     const cmd = captureCommand(httpDeps(h));
     await cmd.parseAsync(["dev-impl@my-rig@vps-b"], { from: "user" });
-    expect((h.calls[0]!.body as Record<string, unknown>).session).toBe("dev-impl@my-rig");
+    expect((h.calls.find((c) => c.path === "/api/transport/capture")!.body as Record<string, unknown>).session).toBe("dev-impl@my-rig");
   });
 
   it("ssh host still takes the ssh shell-out (branch selection)", async () => {
@@ -658,7 +674,8 @@ describe("transcript --host (net-new, CLI-direct GET)", () => {
     const h = mockClient(() => ({ status: 200, data: { matches: ["hit one", "hit two"] } }));
     const cmd = transcriptCommand(httpDeps(h));
     await cmd.parseAsync(["dev-impl@my-rig@vps-b", "--grep", "hit"], { from: "user" });
-    expect(h.calls[0]!.path).toBe("/api/transcripts/dev-impl%40my-rig/grep?pattern=hit");
+    // After the local network view, read for vps-b, whose machine id isn't known.
+    expect(h.calls.map((c) => c.path)).toEqual(["/api/network/bindings", "/api/transcripts/dev-impl%40my-rig/grep?pattern=hit"]);
     expect(captured.stdoutLines).toContain("hit one");
     expect(captured.stdoutLines).toContain("hit two");
   });
@@ -919,5 +936,226 @@ describe("broadcast --host (net-new, CLI-direct POST)", () => {
     expect(wire.headers[SENDER_IDENTITY_HEADER]).toBe("dev50@v-rig"); // 2-part, fail-open — no new failure mode
     expect(wire.headers["X-OpenRig-Origin-Unknown"]).toBe("true");
     expect(captured.stderrLines.join("\n")).toContain("Origin instance unknown");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.8.2 — the address steps through the three terminal verbs.
+// An address is pod-seat@rig@location; @<network id> is added only to leave a network. These verbs never reach the
+// network, so a location this machine doesn't know is refused when it's on one, and a network view that can't be read
+// refuses nothing. Capture and transcript read this machine's own id the way send does.
+// ---------------------------------------------------------------------------
+
+describe("send, capture and transcript — the 0.8.2 address steps", () => {
+  const LOCAL = "http://local-daemon:7433";
+  const SELF = "host-5e1f0000";
+  const NET = "net7f3a9c";
+  const ROWS_REGISTRY: HostRegistryLoadResult = {
+    ok: true,
+    registry: {
+      hosts: [
+        { id: "vps-b", transport: "http", url: "http://vps-b:7433", bearer_env: "MH4_TEST_BEARER" },
+        { id: "laptop", transport: "http", url: "http://laptop:7433", hostId: "host-1a2b3c4d" },
+        { id: "cloud1", transport: "http", url: "http://cloud1:7433" },
+      ],
+    },
+  };
+  const ACTIVE = [{ state: "active", networkId: NET }];
+  const NETWORK_WORDS = (address: string) =>
+    `'${address.split("@")[2]}' isn't a machine this one knows. If \`${address}\` is on your network, give it work with \`rig queue create --destination ${address}\`.`;
+  const CLOUD1_NOTICE = "Sent through your registered host 'cloud1'. Its machine id isn't known yet, so OpenRig can't confirm it's the "
+    + "machine 'cloud1' on your network. To choose it explicitly, use --host cloud1. To learn its id, run rig host doctor cloud1.";
+  let home: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "address-rows-"));
+    vi.stubEnv("OPENRIG_HOME", home); // no learned host bindings from the machine running the test
+    vi.stubEnv("OPENRIG_URL", LOCAL);
+  });
+  afterEach(() => { rmSync(home, { recursive: true, force: true }); });
+
+  /** The local daemon answers its self-host id on /healthz, and its network bindings on GET /api/network/bindings. */
+  function rowsHarness(networkBindings: unknown[], other: { status: number; data: unknown } = { status: 200, data: { content: "pane" } }) {
+    const h = mockClient((call) => call.path === "/api/network/bindings" ? { status: 200, data: { bindings: networkBindings } } : other);
+    const lifecycleDeps = { exists: () => false, sleep: async () => {}, fetch: async () => ({ ok: true, json: async () => ({ selfHostId: SELF }) }) } as never;
+    return { h, deps: httpDeps(h, { hostRegistryLoader: () => ROWS_REGISTRY, lifecycleDeps }) };
+  }
+  const wire = (h: MockClientHarness) => h.calls.map((c) => `${c.method} ${c.url}${c.path}`);
+  const stderr = () => captured.stderrLines.join("\n");
+
+  it("send: a location nothing here knows, on a networked machine, is refused in words and nothing is sent", async () => {
+    const { h, deps } = rowsHarness(ACTIVE);
+    await sendCommand(deps).parseAsync(["orch-lead@acme@box-c", "hello"], { from: "user" });
+    expect(stderr()).toContain(NETWORK_WORDS("orch-lead@acme@box-c"));
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("capture: the same refusal, nothing captured", async () => {
+    const { h, deps } = rowsHarness(ACTIVE);
+    await captureCommand(deps).parseAsync(["orch-lead@acme@box-c"], { from: "user" });
+    expect(stderr()).toContain(NETWORK_WORDS("orch-lead@acme@box-c"));
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("transcript: a provider location like claude takes the same row, nothing read", async () => {
+    const { h, deps } = rowsHarness(ACTIVE);
+    await transcriptCommand(deps).parseAsync(["orch-lead@acme@claude"], { from: "user" });
+    expect(stderr()).toContain(NETWORK_WORDS("orch-lead@acme@claude"));
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("capture: with no network binding, an unknown location keeps today's pass-through and hint", async () => {
+    const { h, deps } = rowsHarness([], { status: 404, data: { error: "session not found" } });
+    await captureCommand(deps).parseAsync(["orch-lead@acme@box-c"], { from: "user" });
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`, `POST ${LOCAL}/api/transport/capture`]);
+    expect((h.calls[1]!.body as Record<string, unknown>).session).toBe("orch-lead@acme@box-c");
+    expect(stderr()).toContain("hint: no registered host 'box-c'");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("capture: this machine's own id is captured here, even with another host selected", async () => {
+    process.env.OPENRIG_HOST_SELECTED = "vps-b";
+    const { h, deps } = rowsHarness(ACTIVE);
+    await captureCommand(deps).parseAsync([`orch-lead@acme@${SELF}`], { from: "user" });
+    expect(wire(h)).toEqual([`POST ${LOCAL}/api/transport/capture`]);
+    expect((h.calls[0]!.body as Record<string, unknown>).session).toBe("orch-lead@acme");
+    expect(captured.stdoutLines).toContain("pane");
+  });
+
+  it("transcript: this machine's own id is read here, even with another host selected", async () => {
+    process.env.OPENRIG_HOST_SELECTED = "vps-b";
+    const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: { content: "line1\n" } });
+    await transcriptCommand(deps).parseAsync([`orch-lead@acme@${SELF}`], { from: "user" });
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/transcripts/orch-lead%40acme/tail?lines=50`]);
+  });
+
+  it("send: an alias whose machine id isn't known yet routes there and, on a networked machine, says so in words", async () => {
+    const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: {} });
+    await sendCommand(deps).parseAsync(["orch-lead@acme@cloud1", "hello"], { from: "user" });
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`, "POST http://cloud1:7433/api/transport/send"]);
+    expect((h.calls[1]!.body as Record<string, unknown>).session).toBe("orch-lead@acme");
+    expect(stderr()).toContain(CLOUD1_NOTICE);
+  });
+
+  // With no network binding here, 'cloud1' can't be mistaken for a machine on one, so nothing is said. Red before: the
+  // words printed on a machine with no network at all.
+  it("send: an alias whose machine id isn't known yet, with no network binding here, routes there with no words", async () => {
+    const { h, deps } = rowsHarness([], { status: 200, data: {} });
+    await sendCommand(deps).parseAsync(["orch-lead@acme@cloud1", "hello"], { from: "user" });
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`, "POST http://cloud1:7433/api/transport/send"]);
+    expect(stderr()).not.toContain("machine id isn't known yet");
+  });
+
+  // Capture and transcript read through the alias, so their words say reached, not sent.
+  it("capture and transcript: an alias whose machine id isn't known yet says it was reached there", async () => {
+    const reached = CLOUD1_NOTICE.replace(/^Sent /, "Reached ");
+    const capture = rowsHarness(ACTIVE);
+    await captureCommand(capture.deps).parseAsync(["orch-lead@acme@cloud1"], { from: "user" });
+    expect(wire(capture.h)).toEqual([`GET ${LOCAL}/api/network/bindings`, "POST http://cloud1:7433/api/transport/capture"]);
+    expect(stderr()).toContain(reached);
+    const transcript = rowsHarness(ACTIVE, { status: 200, data: { content: "line1\n" } });
+    await transcriptCommand(transcript.deps).parseAsync(["orch-lead@acme@cloud1"], { from: "user" });
+    expect(wire(transcript.h)).toEqual([`GET ${LOCAL}/api/network/bindings`, "GET http://cloud1:7433/api/transcripts/orch-lead%40acme/tail?lines=50"]);
+    expect(stderr()).not.toContain(CLOUD1_NOTICE);
+  });
+
+  // These verbs never reach the network, so a network view the daemon can't give refuses nothing: the target goes as it
+  // does off a network, with the hint, and one line says the connections couldn't be read. Red before: refused, nothing sent.
+  it("capture, send and transcript: with the network connections unreadable, an unknown location goes as before, and one line says so", async () => {
+    const LINE = "This machine's network connections couldn't be read from its daemon (the daemon answered HTTP 503: starting), so "
+      + "OpenRig didn't check whether 'box-c' is a machine on your network.";
+    const unreadable = (other: { status: number; data: unknown }) => {
+      const h = mockClient((call) => call.path === "/api/network/bindings" ? { status: 503, data: { error: "starting" } } : other);
+      const lifecycleDeps = { exists: () => false, sleep: async () => {}, fetch: async () => ({ ok: true, json: async () => ({ selfHostId: SELF }) }) } as never;
+      return { h, deps: httpDeps(h, { hostRegistryLoader: () => ROWS_REGISTRY, lifecycleDeps }) };
+    };
+    const capture = unreadable({ status: 404, data: { error: "session not found" } });
+    await captureCommand(capture.deps).parseAsync(["orch-lead@acme@box-c"], { from: "user" });
+    expect(wire(capture.h)).toEqual([`GET ${LOCAL}/api/network/bindings`, `POST ${LOCAL}/api/transport/capture`]);
+    expect((capture.h.calls[1]!.body as Record<string, unknown>).session).toBe("orch-lead@acme@box-c");
+    expect(stderr()).toContain(LINE);
+    expect(stderr()).toContain("hint: no registered host 'box-c'");
+    const send = unreadable({ status: 404, data: { error: "session not found" } });
+    await sendCommand(send.deps).parseAsync(["orch-lead@acme@box-c", "hello"], { from: "user" });
+    expect(wire(send.h)).toEqual([`GET ${LOCAL}/api/network/bindings`, `POST ${LOCAL}/api/transport/send`]);
+    expect((send.h.calls[1]!.body as Record<string, unknown>).session).toBe("orch-lead@acme@box-c");
+    const transcript = unreadable({ status: 200, data: { content: "line1\n" } });
+    await transcriptCommand(transcript.deps).parseAsync(["orch-lead@acme@box-c"], { from: "user" });
+    expect(wire(transcript.h)).toEqual([`GET ${LOCAL}/api/network/bindings`, `GET ${LOCAL}/api/transcripts/orch-lead%40acme%40box-c/tail?lines=50`]);
+    expect(stderr()).not.toContain("isn't a machine this one knows");
+  });
+
+  it("send: --host naming that alias is the explicit choice, routed with no notice", async () => {
+    const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: {} });
+    await sendCommand(deps).parseAsync(["--host", "cloud1", "orch-lead@acme", "hello"], { from: "user" });
+    expect(wire(h)).toEqual(["POST http://cloud1:7433/api/transport/send"]);
+    expect(stderr()).not.toContain("machine id isn't known yet");
+  });
+
+  // An alias whose known machine id is a different string routes there, and the result names that machine.
+  it("send: an alias whose declared machine id differs routes there and names that machine", async () => {
+    const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: {} });
+    await sendCommand(deps).parseAsync(["orch-lead@acme@laptop", "hello"], { from: "user" });
+    expect(wire(h)).toEqual(["POST http://laptop:7433/api/transport/send"]);
+    expect(stderr()).toContain("Sent through your registered host 'laptop', which is the machine 'host-1a2b3c4d', not a machine named 'laptop'. "
+      + "To reach a different machine, use its address orch-lead@acme@<machine id>.");
+    expect(stderr()).not.toContain("machine id isn't known yet");
+  });
+
+  describe("alias cloud1 whose learned machine id is workstation-a", () => {
+    const WORDS = "Sent through your registered host 'cloud1', which is the machine 'workstation-a', not a machine named 'cloud1'. "
+      + "To reach a different machine, use its address orch-lead@acme@<machine id>.";
+    beforeEach(() => {
+      // What `rig host doctor cloud1` learns, in this machine's host-bindings sidecar.
+      writeFileSync(join(home, "host-bindings.json"), JSON.stringify({ version: 1, bindings: {
+        cloud1: { hostId: "workstation-a", firstObservedAt: "2026-12-19T00:00:00Z", lastObservedAt: "2026-12-19T00:00:00Z", observedUrl: "http://cloud1:7433" },
+      } }));
+    });
+
+    it("send routes to cloud1 and names the machine", async () => {
+      const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: {} });
+      await sendCommand(deps).parseAsync(["orch-lead@acme@cloud1", "hello"], { from: "user" });
+      expect(wire(h)).toEqual(["POST http://cloud1:7433/api/transport/send"]);
+      expect((h.calls[0]!.body as Record<string, unknown>).session).toBe("orch-lead@acme");
+      expect(stderr()).toContain(WORDS);
+    });
+
+    // A read through the alias says it was reached there; work sent says sent.
+    const READ_WORDS = WORDS.replace(/^Sent /, "Reached ");
+
+    it("capture routes to cloud1 and names the machine", async () => {
+      const { h, deps } = rowsHarness(ACTIVE);
+      await captureCommand(deps).parseAsync(["orch-lead@acme@cloud1"], { from: "user" });
+      expect(wire(h)).toEqual(["POST http://cloud1:7433/api/transport/capture"]);
+      expect((h.calls[0]!.body as Record<string, unknown>).session).toBe("orch-lead@acme");
+      expect(stderr()).toContain(READ_WORDS);
+      expect(stderr()).not.toContain("Sent through");
+    });
+
+    it("transcript routes to cloud1 and names the machine", async () => {
+      const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: { content: "line1\n" } });
+      await transcriptCommand(deps).parseAsync(["orch-lead@acme@cloud1"], { from: "user" });
+      expect(wire(h)).toEqual(["GET http://cloud1:7433/api/transcripts/orch-lead%40acme/tail?lines=50"]);
+      expect(stderr()).toContain(READ_WORDS);
+      expect(stderr()).not.toContain("Sent through");
+    });
+  });
+
+  it("send: @<network id> of this machine's network is stripped, then the known machine id routes", async () => {
+    const { h, deps } = rowsHarness(ACTIVE, { status: 200, data: {} });
+    await sendCommand(deps).parseAsync([`orch-lead@acme@host-1a2b3c4d@${NET}`, "hello"], { from: "user" });
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`, "POST http://laptop:7433/api/transport/send"]);
+    expect((h.calls[1]!.body as Record<string, unknown>).session).toBe("orch-lead@acme");
+  });
+
+  it("send: @<network id> of another network is refused (crossing networks isn't supported yet), nothing sent", async () => {
+    const { h, deps } = rowsHarness(ACTIVE);
+    await sendCommand(deps).parseAsync(["orch-lead@acme@host-1a2b3c4d@net0b0b0b", "hello"], { from: "user" });
+    expect(stderr()).toContain("names the network 'net0b0b0b', but this machine is connected only to 'net7f3a9c'. Crossing networks isn't supported yet.");
+    expect(wire(h)).toEqual([`GET ${LOCAL}/api/network/bindings`]);
+    expect(process.exitCode).toBe(1);
   });
 });

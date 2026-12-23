@@ -1426,7 +1426,7 @@ export async function handle(req, res, args) {
       older.length ? `${names(older)} need${older.length === 1 ? "s" : ""} a newer OpenRig to show ${older.length === 1 ? "its" : "their"} plans here.` : ""].filter(Boolean).join(" ");
   };
   const withUnread = (/** @type {any} */ x) => { const out = unreadOut(); if (!out.machinesUnread || !x || typeof x !== "object") return x; return x.ok === false && x.notFound ? { ...x, why: unreadWhy(), ...out } : { ...x, ...out }; };
-  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId });
+  const c = await requestContext({ viewer, daemon, cfg, netName: args?.netName, netId: args?.netId, netAddress: args?.netAddress });
   const url = new URL(req.url, "http://x");
   // A project on more than one paired machine (a fleet Studio) is listed once per machine and asked for as
   // "<id>@<machine>": every read for it (its missions, a mission, a slice, its names) sees only that machine's folders, so it resolves to

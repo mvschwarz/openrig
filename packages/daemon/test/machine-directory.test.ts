@@ -253,13 +253,13 @@ describe("GET /api/hosts with the directory", () => {
     return a;
   }
   /** Paired daemons by URL origin: each answers /healthz with its own id (or fails) and /api/info with a name. */
-  function daemons(byOrigin: Record<string, { selfHostId?: string; down?: boolean }>) {
+  function daemons(byOrigin: Record<string, { selfHostId?: string; down?: boolean; name?: string }>) {
     vi.stubGlobal("fetch", (async (input: string | URL | Request) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
       const d = byOrigin[url.origin];
       if (!d || d.down) throw new TypeError("fetch failed: connect ECONNREFUSED");
       if (url.pathname === "/healthz") return Response.json(d.selfHostId ? { ok: true, selfHostId: d.selfHostId } : { ok: true });
-      if (url.pathname === "/api/info") return Response.json({ name: "its own name" });
+      if (url.pathname === "/api/info") return Response.json({ name: d.name ?? "its own name" });
       return new Response(null, { status: 404 });
     }) as typeof fetch);
   }
@@ -285,7 +285,8 @@ describe("GET /api/hosts with the directory", () => {
       { id: "net-2", name: "Network net-2", asOf: "2026-12-12T16:29:00.000Z", state: "stale", reason: null, source: "enrollment" },
     ]);
     const b = body.hosts.find((h: any) => h.id === "box-b");
-    expect(b).toMatchObject({ transport: "ssh", hostId: "host-b", machineId: "host-b", name: "Build box" });
+    // An ssh machine gives no name of its own, and its two networks name it differently: no network's name is picked.
+    expect(b).toMatchObject({ transport: "ssh", hostId: "host-b", machineId: "host-b", name: null });
     expect(b.directory).toEqual([record("net-1", "Build box"), record("net-2", "Shared box", { routes: [] })]);
     expect(JSON.stringify(body)).not.toContain("tail.ts.net");
     expect(body.self).toEqual({ id: SELF, machineId: SELF, directory: [record("net-1", "Home Mac", { self: true })] });
@@ -302,7 +303,7 @@ describe("GET /api/hosts with the directory", () => {
     const res = await app(() => [net("net-1", [machine("host-b", { displayName: "Build box" })])]).request("/api/hosts");
     const body = await res.json() as Record<string, any>;
     expect(body.hosts).toHaveLength(1);
-    expect(body.hosts[0]).toMatchObject({ id: "box-b", machineId: "host-b", name: "Build box", transport: "http", directory: [record("net-1", "Build box")] });
+    expect(body.hosts[0]).toMatchObject({ id: "box-b", machineId: "host-b", name: "its own name", transport: "http", directory: [record("net-1", "Build box")] });
   });
 
   it("an offline paired machine keeps the id it reported while this daemon runs, so it isn't listed twice", async () => {
@@ -357,7 +358,7 @@ describe("GET /api/hosts with the directory", () => {
     }) as typeof fetch;
     const hub = { status: () => ({ state: "connected" }), fetchVia: () => via, forget: () => {} };
     const body = await (await app(() => [net("net-1", [machine("host-l", { displayName: "Laptop" })])], { reverseHub: hub as never }).request("/api/hosts")).json() as Record<string, any>;
-    expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "Laptop", "reverse"]]);
+    expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "its own name", "reverse"]]);
   });
 
   it("a linked machine behind a sign-in door gets its door pass on the identity and name reads, as forwarding does, so it's listed once", async () => {
@@ -380,7 +381,7 @@ describe("GET /api/hosts with the directory", () => {
     const hub = { status: () => ({ state: "connected" }), fetchVia: () => via, forget: () => {} };
     const body = await (await app(() => [net("net-1", [machine("host-l", { displayName: "Laptop" })])], { reverseHub: hub as never }).request("/api/hosts")).json() as Record<string, any>;
     expect(seen.filter(([p]) => p === "/healthz" || p === "/info")).toEqual(expect.arrayContaining([["/healthz", "pass-1"], ["/info", "pass-1"]]));
-    expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "Laptop", "reverse"]]);
+    expect(body.hosts.map((h: any) => [h.id, h.machineId, h.name, h.transport])).toEqual([["laptop", "host-l", "its own name", "reverse"]]);
   });
 
   it("a rename shows on the next read and a removed machine is gone, while the paired entry stays", async () => {
@@ -413,6 +414,56 @@ describe("GET /api/hosts with the directory", () => {
     expect(removed.status).toBe(400);
     expect(await removed.json()).toEqual({ error: "directory_only",
       message: "'directory:host-c' is listed in the network's directory, but this machine has no route to it yet. Pair or link it here to act on it." });
+  });
+
+  const orders = [["net-1 first", ["net-1", "net-2"]], ["net-2 first", ["net-2", "net-1"]]] as const;
+
+  it.for(orders)("a machine's own name wins over every network's name, whichever network is listed first (%s)", async ([, order]) => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: desk\n    transport: http\n    url: http://127.0.0.1:1\n    hostId: host-p\n");
+    daemons({ "http://127.0.0.1:1": { selfHostId: "host-p" } });
+    const names: Record<string, string> = { "net-1": "Computer 1", "net-2": "Desk" };
+    const body = await (await app(() => order.map((id) => net(id, [machine("host-p", { displayName: names[id] })]))).request("/api/hosts")).json() as Record<string, any>;
+    expect(body.hosts).toHaveLength(1);
+    expect(body.hosts[0]).toMatchObject({ id: "desk", machineId: "host-p", name: "its own name", transport: "http" });
+    expect(body.hosts[0].directory).toEqual(order.map((id) => record(id, names[id]!)));
+  });
+
+  it.for(orders)("a machine with no name of its own takes a directory name only when its networks agree, otherwise none (%s)", async ([, order]) => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), "hosts:\n  - id: box-b\n    transport: ssh\n    target: 10.0.0.2\n    hostId: host-b\n");
+    const names: Record<string, Record<string, string>> = {
+      "net-1": { "host-b": "Computer 1", "host-c": "Laptop", "host-d": "Shared" },
+      "net-2": { "host-b": "Build box", "host-c": "Old laptop", "host-d": "Shared" },
+    };
+    const body = await (await app(() => order.map((id) => net(id, ["host-b", "host-c", "host-d"].map((m) => machine(m, { displayName: names[id]![m] })))))
+      .request("/api/hosts")).json() as Record<string, any>;
+    const byMachine = Object.fromEntries(body.hosts.map((h: any) => [h.machineId, h]));
+    expect(byMachine["host-b"]).toMatchObject({ id: "box-b", name: null, transport: "ssh" });
+    expect(byMachine["host-c"]).toMatchObject({ id: "directory:host-c", name: null, status: "unrouted" });
+    expect(byMachine["host-d"]).toMatchObject({ id: "directory:host-d", name: "Shared", status: "unrouted" });
+    expect(byMachine["host-b"].directory).toEqual(order.map((id) => record(id, names[id]!["host-b"]!)));
+  });
+
+  // In one network too: the name a machine reports is its name, a hostname included (machine-name.ts falls back to the hostname, and
+  // that name is still the machine's own); a network's label fills in only for a machine that gives none: offline, or an ssh entry.
+  it("a machine's own name, even its hostname, wins over its one network's label; an offline or ssh machine takes that label", async () => {
+    process.env.OPENRIG_HOME = home;
+    setSelfHostId(SELF);
+    writeFileSync(join(home, "hosts.yaml"), ["hosts:",
+      "  - id: dev01\n    transport: http\n    url: http://127.0.0.1:1\n    hostId: host-h",
+      "  - id: box-o\n    transport: http\n    url: http://127.0.0.1:2\n    hostId: host-o",
+      "  - id: box-s\n    transport: ssh\n    target: 10.0.0.3\n    hostId: host-s", ""].join("\n"));
+    daemons({ "http://127.0.0.1:1": { selfHostId: "host-h", name: "build-box-07" }, "http://127.0.0.1:2": { down: true } });
+    const label = { "host-h": "Computer 1", "host-o": "Old desk", "host-s": "Build box" } as Record<string, string>;
+    const body = await (await app(() => [net("net-1", Object.keys(label).map((m) => machine(m, { displayName: label[m] })))]).request("/api/hosts")).json() as Record<string, any>;
+    const byMachine = Object.fromEntries(body.hosts.map((h: any) => [h.machineId, h]));
+    expect(byMachine["host-h"]).toMatchObject({ id: "dev01", name: "build-box-07" });
+    expect(byMachine["host-o"]).toMatchObject({ id: "box-o", name: "Old desk" });
+    expect(byMachine["host-s"]).toMatchObject({ id: "box-s", name: "Build box", transport: "ssh" });
+    for (const m of Object.keys(label)) expect(byMachine[m].directory).toEqual([record("net-1", label[m]!)]);
   });
 });
 

@@ -18,7 +18,7 @@ import { needsPollMs } from "../needs/filters.mjs";   // its asks re-read on Nee
 import { headTpl, followCrumbs, NOW_READ, stateChip, needsSignIn, followConversation, followReturn, headActions, aboutCards, aboutWrites, aboutSignin, aboutFolder, inlineAsks, headState, atPermission, promptRef, PWORDS, onSigninAnywhere, restartNote } from "./agent-page.mjs";
 import { installCopy } from "../../kit/copy.mjs";
 import { AWORDS, TABS as VIEW_TABS, headerLine, KINDS } from "../../kit/agent-view.mjs";   // one agent view with the network
-import { networkAgentLink } from "../../shell/crossing.mjs";   // the way back to this agent's page on openrig.ai
+import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs";   // the link back to this agent's page on the network
 import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
@@ -28,8 +28,11 @@ import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired m
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
-import { signinLine, signinEvidence, signinLostWithAccount, checkingLine } from "./recovery.mjs";
+import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
+import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
+import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
+import { addressLine, addressField } from "./address-view.mjs";   // its direct messages with other agents, in its Conversation
 export { splitRosterName };
 // A message's time as a person reads it: local time today, with the date otherwise.
 /** A moving wall reads relative times within the day ("just now", "14 min", "3 h"); older ones as when(). */
@@ -191,6 +194,8 @@ function netKind(a) {
 export function networkAboutRows(a, { network = "" } = {}) {
   const last = a.lastCallAt || a.checkedInAt, W = AWORDS.about;   // the kit's labels, in the kit's order (agent-view.mjs ABOUT_KEYS)
   return [
+    // What it is starts with its address (pod-seat@rig@location), byte-exact, with Copy.
+    ...(a.address ? [[ADDRESS_WORDS.address, addressField(a.address)]] : []),
     [W.app, netApp(a) ? withSub(html`<span class="row" style="gap:8px;flex-wrap:nowrap">${appIcon(netApp(a).id)}${netApp(a).name}</span>`, "as the network records it") : missing(NOT_SHARED)],
     [W.kind, netKind(a) ? netKind(a) : missing(NOT_SHARED)],
     [W.whose, netWhose(a) ? netWhose(a) : missing(NOT_KNOWN)],
@@ -293,7 +298,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
   },
   // about=<queue item id> asks about an item; folder=<root>:<path> asks about a proposed Work slice (or, with kind=release, a proposed
   // release) by its folder.
-  href(r = {}) { return r.agent ? `/${encodeURIComponent(r.agent)}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
+  // A network agent's link carries its address, never Studio's own id for it (netHref).
+  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
 
   // One sidebar for every Agents address: the kit's tree (views.mjs), with what's open ringed.
   sidebar(el, route, ctx, signal) { return agentsSidebar(el, route, ctx, signal); },
@@ -330,18 +336,25 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`
       : need ? html`<p class="v2a-note" role="status" data-signin-hint>${signinLine(need, lost)} <a class="lnk" href="/accounts">${lost ? SIGNIN_HINT.again : SIGNIN_HINT.link}</a></p>` : nothing}`;
     render(html`<div class="agentview v2a">${headTpl(a, ctx, { APP, mark: pi(a.app), pinned, extra })}<nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs} id="atabs"></nav><div id="ab" class="v2a-body"></div></div>`, mount(el));
+    // Out of usage on its plan (Core's usage limit): why it stopped and when it resumes, under its name. A sign-in or a stop says more.
+    // Its own render root, kept current while the page is open (followLimit): a limit reached or over (the Now read, onState below), and
+    // its stated reset passing.
+    const limitSlot = el.querySelector("[data-limit-slot]");
+    // The sign-in it waits on is read live (a.about.signinNeeded, cleared once it's done), never only as it was when the page opened.
+    const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !a.about?.signinNeeded ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
     // The header's sign-in line goes once Accounts reads that provider as signed in (the Conversation's own line reads the same answer), and
     // again whenever a sign-in happens anywhere, without a reload. A sign-in that stopped working follows Core instead: the
     // Sign in app can still read an expired login as signed in, so the line goes when Core no longer reports it (it's cleared once the agent
     // works again), or when this page sees it working.
     if (need) {
-      const clearHead = () => el.querySelector(".v2a-note[data-signin-hint]")?.remove();
+      // Signed in: the line goes, and the agent no longer waits on it, so a usage limit it then reaches can say so (drawLimit).
+      const clearHead = () => { el.querySelector(".v2a-note[data-signin-hint]")?.remove(); if (a.about) delete a.about.signinNeeded; drawLimit(); };
       const check = async (/** @type {boolean} */ fresh) => {
         if (lost) {
           const r = await ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null);
@@ -396,7 +409,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // over then (it stayed until a reload: 3+ min on a fresh Codex seat). The first box's words carry over as its draft (firstSend).
       onConversation: () => { drawTabs(); el.querySelector("[data-signin-hint]")?.remove(); if (tab === "conv" && el.querySelector("[data-conv-why]")) ctx.go(location.pathname + location.search, { replace: true }); },
       onState: () => {
-        chip(); refreshAsks();
+        chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
         if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
@@ -604,6 +617,34 @@ export function netReadOf(r) {
   if (stale) return { rows: true, notice: NWORDS.asOf(String(r.why ?? ""), r.asOf ? hhmm(r.asOf) : "") };
   if (!r || r.ok === false || r.why || r.partial === true || r.complete === false || !Array.isArray(r.requests)) return { rows: false, notice: r?.why || "Its exchanges couldn't be read." };
   return { rows: true, notice: "" };
+}
+/** What one refresh of a network agent's Conversation draws. Its requests and its messages are read separately and fail separately: a
+ *  good requests read is drawn as it is (and kept); when the requests can't be read, the messages read is still drawn, beside the last
+ *  requests that could be (none yet: none), so a good messages read is never hidden and a later one replaces the old. null: nothing new.
+ *  @param {any} r @param {any} kept @returns {{ r: any, kept: any }} */
+export function threadRead(r, kept) {
+  if (netReadOf(r).rows) return { r, kept: r };
+  if (!r?.dms) return { r: null, kept };
+  // requestsUnread: these requests are the last that could be read (or none yet), shown, never read now. Nothing settles a send from
+  // them, and an empty list here is unknown, never "no messages".
+  return { r: { ...(kept ?? { ok: true, requests: [] }), dms: r.dms, requestsUnread: true }, kept };
+}
+/** How often an open network agent's Conversation reads its messages with other agents while it polls. Each read can wait on the account
+ *  (Core gives it up to 8 s), so it is off the requests' 2 s poll: read when the page opens, on Check again, and then at most this often. */
+export const NET_DMS_MS = 15_000;
+/** One messages read at a time. now() reads at once (the page opening, Check again); tick() (each requests poll) reads only when NET_DMS_MS
+ *  has passed since the last read began. Either joins a read in flight, never starting a second; tick() answers null when none is due.
+ *  A read that fails frees it for the next. @param {() => Promise<unknown> | unknown} read @param {{ everyMs?: number, now?: () => number }} [o] */
+export function dmPacer(read, { everyMs = NET_DMS_MS, now = Date.now } = {}) {
+  /** @type {Promise<void> | null} */ let flight = null; let startedAt = -Infinity;
+  const start = () => {
+    if (flight) return flight;
+    startedAt = now();
+    let begun; try { begun = read(); } catch (error) { begun = Promise.reject(error); }
+    const p = flight = Promise.resolve(begun).then(() => {}, () => {}).finally(() => { if (flight === p) flight = null; });
+    return p;
+  };
+  return { now: start, tick: () => (flight ?? (now() - startedAt >= everyMs ? start() : null)) };
 }
 /** The person's own last message in an earlier session when nothing from the agent came after it, so
  *  a fresh start can offer it again; "" otherwise. OpenRig's and other senders' lines don't count either way, nor Claude's own "Not logged
@@ -1405,6 +1446,38 @@ export const NET_WAIT_MS = 8000;
 // answer under 15 s old is reused. It carries no view's signal, so one view leaving never cancels another's answer.
 // Shared per page render: the sidebar and the main view get the same reader (ctx.api), so it's the key; a new navigation reads afresh.
 const netShared = new WeakMap();
+/** Whether a network agent's page key is its address (what the page's link carries), not Studio's own id. @param {string} key */
+export const netAddressKey = (key) => !!shownAddress(key);
+/** The agent a network list holds at exactly this address now, or null (byte-exact; a renamed agent's old address names none).
+ *  @param {any} list @param {string} address */
+export const netAgentOf = (list, address) => (list && list.ok !== false && Array.isArray(list.agents) ? list.agents.find((a) => a?.address === address) ?? null : null);
+// Each listed agent's address by its id, from the latest network list this page read: the page's links carry the address (netHref), and
+// the sidebar marks the agent whose page is open (netRowKey). Replaced whole on every read, so an address no agent has now is never in it.
+const netAddressById = new Map();
+// The reader (a page render's ctx.api) whose read the map is from: a map from an earlier visit may give an address to another agent now.
+let netAddressesFrom = /** @type {unknown} */ (null);
+const rememberAddresses = (/** @type {any} */ v, /** @type {unknown} */ from) => {
+  if (!v || v.ok === false || !Array.isArray(v.agents)) return;
+  netAddressById.clear(); netAddressesFrom = from;
+  for (const a of v.agents) if (typeof a?.id === "string" && shownAddress(a.address)) netAddressById.set(a.id, a.address);
+};
+/** A link's agent for the page's address: a network agent's id (net:<id>) as its address (net:<address>) when the list knows it, so the
+ *  address bar and a copied link carry the address. Anything else as it is. @param {string} agent */
+export const netHref = (agent) => (typeof agent === "string" && agent.startsWith("net:") && netAddressById.has(agent.slice(4)) ? `net:${netAddressById.get(agent.slice(4))}` : agent);
+/** The other way, for what the page marks open: net:<address> as net:<id> while an agent has that address now. @param {string} agent */
+export function netRowKey(agent) {
+  if (typeof agent !== "string" || !agent.startsWith("net:") || !netAddressKey(agent.slice(4))) return agent;
+  for (const [id, address] of netAddressById) if (address === agent.slice(4)) return `net:${id}`;
+  return agent;
+}
+/** netRowKey for one sidebar visit: once the page's net:<address> resolves to its row (net:<id>) by this visit's own list read (its reader,
+ *  ctx.api), that row stays marked for the visit, even after the agent is renamed while its page is open (its new address isn't the page's
+ *  link). Until then each draw asks again: a list from an earlier visit may give the address to another agent now.
+ *  @param {string} agent the page's agent, as its link carries it @param {unknown} reader this visit's ctx.api */
+export function netRowKeeper(agent, reader) {
+  let kept = "";
+  return () => { if (kept) return kept; const k = netRowKey(agent); if (k !== agent && netAddressesFrom === reader) kept = k; return k; };
+}
 export function networkList(ctx, { maxAgeMs = 15_000, now = Date.now } = {}) {
   let netShared1 = netShared.get(ctx.api); if (!netShared1) netShared.set(ctx.api, (netShared1 = { at: 0, value: null, flight: null }));
   return sharedRead(netShared1, ctx, maxAgeMs, now);
@@ -1412,7 +1485,7 @@ export function networkList(ctx, { maxAgeMs = 15_000, now = Date.now } = {}) {
 function sharedRead(netShared, ctx, maxAgeMs, now) {
   if (netShared.value && now() - netShared.at < maxAgeMs) return Promise.resolve(netShared.value);
   return (netShared.flight ??= Promise.resolve(ctx.api("/api/studio/network", { fresh: true }))
-    .then((v) => { if (v && v.ok !== false && !v.why) { netShared.value = v; netShared.at = now(); } return v; })
+    .then((v) => { rememberAddresses(v, ctx.api); if (v && v.ok !== false && !v.why) { netShared.value = v; netShared.at = now(); } return v; })
     .finally(() => { netShared.flight = null; }));
 }
 // The first of: the read's own answer ({ value } or { error }), or { timedOut: true } after ms. The read itself goes on.
@@ -1424,6 +1497,9 @@ export function raceTimeout(read, ms) {
 /** True when the host says this Studio has no network (ctx.has, from /api/studio/info): Agents asks for no network agents (views.mjs).
  *  An older shell without ctx.has keeps asking. */
 export const noNetwork = (ctx) => typeof ctx?.has === "function" && !ctx.has("network");
+/** The agent's name on an exchange matched to it by address alone (the module's addressOnly): the same words as Sent's.
+ *  @param {string} name */
+export const byAddressOnly = (name) => `${name} (matched by address only)`;
 // A sent message's RECORDED state in the network's own words: Waiting, "Claimed by <agent> · <when>",
 // Done. An agent behind a rig's connector (its app 'openrig') is claimed by that connector
 // before the seat starts, so its claim reads "Delivered to <agent>'s rig", never "Claimed". A request passed on to someone else reads
@@ -1462,6 +1538,9 @@ export function workState(q, app = null) {
 // from: through Core's binding a request is the team's lead agent's, so its row says "From <lead> · <time>".
 export function threadItem(q, name, answer = /** @type {unknown} */ (""), renderedMessage = "", app = /** @type {unknown} */ (null), from = /** @type {string | null} */ (null)) {
   const at = q?.at ? when(q.at) : "";
+  // An exchange from before rows carried the agent's connection is this agent's by its address only, which another agent may
+  // have held then: every line that names the agent says so, never that this agent wrote it.
+  name = q?.addressOnly === true ? byAddressOnly(name) : name;
   const value = typeof q?.text === "string" ? q.text : q?.summary;
   // An older message outside the 12 newest (textNotLoaded: never read) is drawn compactly, with no error: a retry wouldn't load it, and
   // its state and time are in Work. Only a read that was tried and failed (textUnavailable) says so and offers Check again.
@@ -1517,13 +1596,56 @@ export function sentAsLine(agent, sentAs, lead, network = "") {
   const here = typeof lead === "string" ? lead.split("@")[0] : "";
   return here && here !== sentAs ? NWORDS.sentAsRenamed(agent, here, sentAs, network) : NWORDS.sentAs(agent, sentAs);
 }
-export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
+/**
+ * A network agent renamed while its page is open: the head's address line, the page's key, its tabs, Work's links to its items, About's
+ * Address and what its Copy copies, and its way back to the network's page follow its address now. Its thread, drafts and sends stay keyed by its id. Nothing changes for what isn't an
+ * address.
+ * @param {any} el the page @param {unknown} address its address now
+ * @param {{ tabHref: (tab: string) => string, refHref: (ref: string) => string, backHref: () => string }} links each tab's link, an item's
+ *   link, and the way back's ("" for none), by that address
+ */
+export function followAddress(el, address, { tabHref, refHref, backHref }) {
+  if (typeof address !== "string" || !shownAddress(address)) return;
+  const line = el.querySelector("[data-agent-address]"), page = el.querySelector("[data-agent-page]");
+  if (line && line.textContent !== address) line.textContent = address;
+  if (!page || page.getAttribute("data-agent-page") === address) return;
+  page.setAttribute("data-agent-page", address);
+  for (const t of el.querySelectorAll(".v2a-tabs [data-tab]")) t.setAttribute("href", tabHref(t.getAttribute("data-tab") ?? ""));
+  for (const r of el.querySelectorAll("[data-net-ref]")) r.setAttribute("href", refHref(r.getAttribute("data-net-ref") ?? ""));
+  const field = el.querySelector("[data-address-field]"), code = field?.querySelector("code"), copy = field?.querySelector("[data-copy-address]");
+  if (code) code.textContent = address;
+  if (copy) copy.setAttribute("data-copy-address", address);
+  // An address the network page can't be opened by has no way back, never the old one (which may be another agent's now).
+  const back = el.querySelector("[data-network-agent-link]"), href = back ? backHref() : "";
+  if (back) { if (href) back.setAttribute("href", href); else back.remove(); }
+}
+export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const tab = NET_TABS.some(([t]) => t === route.tab) ? route.tab : "conv";
+  // The page's address names the agent by its address (net:<address>, what a person sees and copies): it's resolved to the agent's id
+  // (keyed by its connection) through the network's current list, before anything is read by that id. An address no agent has now (a
+  // renamed agent's old one) opens the not-found state below: no redirect, no alias. Studio's own id (net:<id>) is taken as it is.
+  const byAddress = netAddressKey(key);
+  const first = byAddress ? await networkList(ctx) : null; if (signal.aborted) return;
+  const id = byAddress ? netAgentOf(first, key)?.id ?? "" : key;
   const reqUrl = `/api/studio/network/${encodeURIComponent(id)}/requests`;
-  const [list, reqs] = await Promise.all([networkList(ctx), tab === "about" ? null : ctx.api(reqUrl, { signal })]); if (signal.aborted) return;
+  // Its direct messages with other agents (read-only; never work, so the Work tab doesn't read them): a failed read is unread, with its line.
+  const dmUrl = `/api/studio/network/${encodeURIComponent(id)}/messages`;
+  // A failed call to this Studio's own route is an unread set (the line says so), never none; null stays for tabs that don't read them.
+  const readDms = () => Promise.resolve().then(() => ctx.api(dmUrl, { signal })).then(dmsOf, () => UNREAD_DMS);
+  // The messages are read on their own (dmPacer), never with the requests: a slow or failed messages read holds neither the page, its
+  // requests refresh, nor a send's settling. dmsNow is the latest messages read (READING_DMS, with its own line, until one answers); lastReqs the latest requests read,
+  // which a messages read that lands is drawn beside (only once the page has drawn).
+  let dmsNow = /** @type {any} */ (READING_DMS), lastReqs = /** @type {any} */ (null), redrawDms = /** @type {((d: any) => Promise<void>) | null} */ (null);
+  const dms = dmPacer(async () => {
+    const d = await readDms(); if (signal.aborted) return;
+    dmsNow = d; if (redrawDms) await redrawDms(d);
+  }, { everyMs: NET_DMS_MS });
+  if (id && tab === "conv") void dms.now();
+  const [list, reqs] = id ? await Promise.all([first ?? networkList(ctx), tab === "about" ? null : ctx.api(reqUrl, { signal })])
+    : [first, null]; if (signal.aborted) return;
   // A stale list (the hub couldn't be read: its last good read, core.mjs lastGood) still shows the agent, greyed.
   const stale = !!list && list.ok !== false && !!list.why && list.stale === true;
-  const a = list.ok === false || (list.why && !stale) ? null : list.agents.find((x) => x.id === id);
+  const a = !id || list.ok === false || (list.why && !stale) ? null : list.agents.find((x) => x.id === id);
   // Its why alone: "Showing the list as of" belongs only where that list is shown (a stale list shows this agent, below).
   if (!a) { render(html`<div class="pad"><p class="muted">${list.why ? String(list.why) : "This network agent isn't available here."}</p></div>`, mount(el)); return; }
   // Through Core's binding (sentAs): who this agent sees a request from.
@@ -1546,14 +1668,47 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
   const title = html`<h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${pi(app?.id ?? a.app)}</span><span class="v2a-name">${name}</span>${stateChipTpl({ kind: st.kind, cls: st.cls, words: st.words, line: st.line }, { net: true })}</h1>`;
   const netTabs = NET_TABS.map(([t, lab]) => html`<a href=${ctx.href({ agent: "net:" + id, tab: t })} data-tab=${t} aria-current=${tab === t ? "page" : nothing}>${lab}</a>`);
   // The same agent's page on openrig.ai, on the same tab: only with openrig.ai's own https address (the account link or an enrollment).
-  const back = networkAgentLink({ network: ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null, seat: String(id).split("@")[0], label: NWORDS.onOpenrig, section: tab });
-  render(html`<div class="agentview v2a"><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  // By its address (?view=agents&agent=<address>), the key both apps know it by: never a slug.
+  const netPage = ctx.cloud?.site ? { url: `${ctx.cloud.site}/account${ctx.cloud.net ? `?n=${encodeURIComponent(ctx.cloud.net)}` : ""}` } : null;
+  const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
+  // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
+  // title, muted monospace.
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
+  // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
+  // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
+  // (onRoster).
+  let shownState = st.kind, onRoster = (/** @type {any} */ _now) => {};
+  const followRoster = async () => {
+    const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
+    const staleNow = l.stale === true && !!l.why;
+    const notice = el.querySelector("[data-stale]");
+    if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
+    const now = l.agents.find((/** @type {any} */ x) => x.id === id);
+    onRoster(now); if (!now) return;
+    // Renamed while the page is open: the same agent (its id, so its thread, drafts and sends stay), shown and linked at its new address.
+    followAddress(el, now.address, { tabHref: (t) => ctx.href({ agent: `net:${now.address}`, tab: t }),
+      refHref: (ref) => ctx.href({ agent: `net:${now.address}`, tab: "conv", ref }),
+      backHref: () => networkAgentLinkHref({ network: netPage, seat: now.address, section: tab }) });
+    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
+    if (ns.kind === shownState) return;
+    shownState = ns.kind;
+    const chip = el.querySelector("[data-net-state]");
+    // The header is drawn once (never re-rendered by lit afterwards), so its chip is updated in place.
+    if (chip) {
+      const dot = globalThis.document.createElement("span"); dot.className = `or-dot ${ns.cls}`; dot.setAttribute("aria-hidden", "true");
+      chip.replaceChildren(dot, globalThis.document.createTextNode(ns.words));
+      chip.setAttribute("data-net-state", ns.kind); chip.classList.toggle("ok", ns.cls === "working");
+    }
+  };
+  let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
+  headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
   if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];
     render(html`<div class="pad"><div class="card tblw"><table class="tbl qtbl"><thead><tr><th>Item</th><th>State</th><th class="hide-p">Sent</th></tr></thead><tbody>${
-      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })}>${netWorkTitle(q)}</a></td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
+      rows.length ? rows.map((q) => html`<tr><td><a href=${ctx.href({ agent: "net:" + id, tab: "conv", ref: q.id })} data-net-ref=${q.id}>${netWorkTitle(q)}</a>${q.addressOnly === true ? html` <span class="muted">· matched by address only</span>` : nothing}</td><td><span class="chip">${workState(q, a.app)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td></tr>`)
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }
@@ -1617,7 +1772,8 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
       long ? html`<button class="btn ghost sm" type="button" data-answer-toggle="${i}" aria-controls="network-answer-${i}" aria-expanded="${open}" @click=${() => toggle(q.id)}>${open ? "Show less" : "Show all"}</button>` : nothing}${
       q.answerTruncated ? html`<p class="sub">${q.answer?.length ? `Only the first ${q.answer.length.toLocaleString()} of ${Number(q.answerLength).toLocaleString()} characters of this answer show here.` : `This answer is too long to show here (${Number(q.answerLength).toLocaleString()} characters).`}</p>` : nothing}</div>`;
   };
-  const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${threadItem(x.q, name, x.md === null ? "" : answerTpl(x), x.message, a.app, sentAs)}</div>`;
+  const rowTpl = (x) => html`<div data-message-id="${x.q.id}" tabindex="-1" style="display:flex;flex-direction:column;gap:16px;flex:none">${x.q.dm ? threadMessage(x.q.dm, x.q.at ? when(x.q.at) : "")
+    : threadItem(x.q, name, x.md === null ? "" : answerTpl(x), x.message, a.app, sentAs)}</div>`;
   // The messages that weren't sent, or may not have been, each its own bubble; then the one being sent, last in the thread.
   const unsentTpl = (/** @type {NonNullable<typeof send.unsent>[number]} */ u) => u.phase === "sending"
     ? html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${u.text}</span></div></div>`
@@ -1628,8 +1784,8 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
     : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">You · ${ECHO_WORDS.sending}</span><div class="bub"><span style="white-space:pre-wrap">${send.echo.text}</span></div></div>`}`;
   const paint = () => {
     const { r, rows } = shown ?? { r: { ok: true }, rows: [] }, keys = messageKeys(rows.map((x) => x.q));
-    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${
-      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
+    render(r.ok === false ? html`<p class="muted small">${r.why}</p>${echoTpl()}` : html`${r.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}${dmsLine(r.dms)}${
+      rows.length ? repeat(rows, (x, k) => keys[k], rowTpl) : send.echo || unsentList().length || r.requestsUnread || !dmsAnsweredNone(r.dms) ? nothing : html`<p class="muted small">No messages between you yet.</p>`}${echoTpl()}${r.why && r.stale !== true ? html`<p class="sub">${r.why}</p>` : nothing}`, history);
     // A refused message's Retry sends it again as itself, in its own place.
     for (const retry of history.querySelectorAll("[data-net-retry]")) retry.onclick = () => {
       const u = unsentList().find((x) => String(x.key) === retry.getAttribute("data-net-retry")); if (u?.phase === "failed") void sendNow(u.text, null, u);
@@ -1637,22 +1793,30 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
     for (const button of history.querySelectorAll("[data-message-retry]")) button.onclick = refresh;
   };
   const toggle = (qid) => { if (expanded.has(qid)) expanded.delete(qid); else expanded.add(qid); paint(); };
-  const draw = async (r) => {
+  let keptRead = /** @type {any} */ (null);   // the last requests read that could be read (threadRead)
+  // settles: false for a redraw a messages read made from the requests already read, which settles nothing a second time.
+  const draw = async (/** @type {any} */ r, { settles = true } = {}) => {
     if (signal.aborted) return; controls();
     const said = netReadOf(r);
     readNotice = said.notice; updateReadNotice();
-    if (!said.rows) return;
+    // The messages read on its own: a requests read that failed hides neither them nor a later read's (threadRead).
+    const t = threadRead(r, keptRead); keptRead = t.kept;
+    if (!t.r) return;
+    r = t.r;
     // The composer's "Waiting" belongs to the request it sent: once that request is answered (or ends), it clears.
-    if (send.id && requestsEnded(r.requests, send.id)) { send.id = null; send.status = ""; controls(); }
-    if (landed(r.requests)) { if (send.status === NET_UNCONFIRMED && !unsentList().some((u) => u.phase === "unconfirmed")) send.status = ""; controls(); paint(); }
+    // Only a read made now settles a send: the last good requests, shown while a refresh fails, never stand as its receipt.
+    if (settles && !r.requestsUnread && send.id && requestsEnded(r.requests, send.id)) { send.id = null; send.status = ""; controls(); }
+    if (settles && !r.requestsUnread && landed(r.requests)) { if (send.status === NET_UNCONFIRMED && !unsentList().some((u) => u.phase === "unconfirmed")) send.status = ""; controls(); paint(); }
     const next = JSON.stringify(r); if (next === previous) return; previous = next;
     const version = ++renderVersion, cache = new Map(), rows = [];
     const requests = r.requests ?? [];
     const live = new Set(requests.map((q) => q.id));
     for (const id of expanded) if (!live.has(id)) expanded.delete(id);
-    // One thread, oldest first, whatever order the module returns (it scrolls to the newest at the end).
-    const ordered = requests.map((q, i) => [q, i]).sort(([x, i], [y, j]) => ((Date.parse(x.at) || 0) - (Date.parse(y.at) || 0)) || i - j);
-    for (const [q, i] of ordered) {
+    // One thread, oldest first, whatever order the module returns (it scrolls to the newest at the end); the agent's direct messages
+    // with other agents sit among the requests by their own time.
+    const ordered = threadEntries(requests, r.dms?.available === true ? r.dms.messages : []);
+    for (const { q, i } of ordered) {
+      if (q.dm) { rows.push({ q, i, md: null, long: false, message: "" }); continue; }
       let md = null, long = false;
       if (q.direction !== "received" && (q.answer || q.answerTruncated)) {
         // Use the same escape-first Markdown view as conversations. Availability reads remain bounded across the list.
@@ -1688,9 +1852,10 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
   const refresh = () => refreshPending ??= (async () => {
     const version = ++readVersion;
     const r = await ctx.api(reqUrl, { signal });
-    if (version === readVersion) await draw(r);
+    if (version === readVersion && !signal.aborted) { lastReqs = r; await draw({ ...r, dms: dmsNow }); }
   })().finally(() => { refreshPending = null; });
-  body.querySelector("#ncheck").onclick = refresh;
+  // Check again reads both now (a messages read in flight is joined, never doubled).
+  body.querySelector("#ncheck").onclick = () => { void dms.now(); return refresh(); };
   // One send, from the box or a refused message's Retry (it answers at once). The message shows in the thread now and the box
   // clears with it; a refusal keeps it there with Retry, so nothing written is lost.
   const sendNow = async (text, sentDraft, /** @type {NonNullable<typeof send.unsent>[number] | null} */ again = null) => {
@@ -1724,29 +1889,11 @@ export async function networkAgent(el, id, route, ctx, signal, opts = {}) {
     if (text.length > 4000) { send.status = "This message is too long. The limit is 4,000 characters. Shorten it and try again."; controls(); return; }
     await sendNow(text, f.text.value);
   };
-  await draw(reqs); if (signal.aborted) return;
-  // The header's state and the not-connected line follow the roster while the page is open ("Disconnected" stayed 80 s after
-  // the agent reconnected and answered). networkList is the page's shared read, re-read at most every 15 s, so this adds no extra load.
-  let shownState = st.kind;
-  const followRoster = async () => {
-    const l = await networkList(ctx); if (signal.aborted || l?.ok === false || (l?.why && l.stale !== true) || !Array.isArray(l?.agents)) return;
-    const staleNow = l.stale === true && !!l.why;
-    const notice = el.querySelector("[data-stale]");
-    if (notice) { notice.textContent = staleNow ? NWORDS.asOf(String(l.why), l.asOf ? hhmm(l.asOf) : "") : ""; notice.hidden = !staleNow; }
-    updateReadNotice();
-    const now = l.agents.find((/** @type {any} */ x) => x.id === id); if (!now) return;
-    const ns = staleNow ? stateOf({ kind: "", seen: true, seenAt: l.asOf }) : stateOf({ kind: "", last: now.lastCallAt || null, checkedIn: now.checkedInAt || null, net: true, connection: now.connection ?? null, app: now.app ?? null });
-    const conn = el.querySelector("#nconn"); if (conn) conn.textContent = offlineLine(now, name);
-    if (ns.kind === shownState) return;
-    shownState = ns.kind;
-    const chip = el.querySelector("[data-net-state]");
-    // The header is drawn once (never re-rendered by lit afterwards), so its chip is updated in place.
-    if (chip) {
-      const dot = globalThis.document.createElement("span"); dot.className = `or-dot ${ns.cls}`; dot.setAttribute("aria-hidden", "true");
-      chip.replaceChildren(dot, globalThis.document.createTextNode(ns.words));
-      chip.setAttribute("data-net-state", ns.kind); chip.classList.toggle("ok", ns.cls === "working");
-    }
-  };
-  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); await followRoster().catch(() => {}); if (!signal.aborted) timer = setTimeout(poll, 2000); };
+  lastReqs = reqs; redrawDms = (d) => draw({ ...lastReqs, dms: d }, { settles: false });
+  await draw({ ...reqs, dms: dmsNow }); if (signal.aborted) return;
+  // Its own lines follow the page's roster read (followRoster, above): the read notice, and the not-connected line.
+  onRoster = (now) => { updateReadNotice(); const conn = el.querySelector("#nconn"); if (now && conn) conn.textContent = offlineLine(now, name); };
+  // The requests every 2 s; the messages, from the same poll, only when NET_DMS_MS has passed and none is in flight (never awaited here).
+  let timer; const poll = async () => { if (signal.aborted) return; await refresh(); if (!signal.aborted) void dms.tick(); if (!signal.aborted) timer = setTimeout(poll, 2000); };
   timer = setTimeout(poll, 2000); signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
 }
