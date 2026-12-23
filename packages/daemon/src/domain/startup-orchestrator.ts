@@ -2013,9 +2013,12 @@ export class StartupOrchestrator {
     }
     const sendOrder = input.sendOrder + 1;
     const tmuxSession = input.binding.tmuxSession!;
+    // A seat started with only its session bound (`rig up` and the kernel's boot) is read by that session. Unread, the paste
+    // went in while Claude was still starting, and Claude could take the Enter into the paste: a label one line longer, unsent.
     const firstPane = input.binding.tmuxPane;
-    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore && firstPane) {
-      await waitForClaudeInputBox(() => this.tmuxAdapter.capturePaneScreen(firstPane), this.sleep);
+    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore) {
+      await waitForClaudeInputBox(() => firstPane ? this.tmuxAdapter.capturePaneScreen(firstPane)
+        : this.tmuxAdapter.captureSessionScreen(tmuxSession), this.sleep);
     }
     if (skipPaste?.()) return null;
     input.sendOrder = sendOrder;

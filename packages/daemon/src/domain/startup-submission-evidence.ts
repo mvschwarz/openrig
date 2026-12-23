@@ -80,6 +80,9 @@ export const isComposerFooter = (line: string): boolean => {
 export const CLAUDE_NOT_STATUS_LINE_ROW = /^\s*$|[❯›»╭╮╰╯┌┐└┘]|^[\s│┃⎿]*\d+[.)]\s|^\s*[│┃].*[│┃]\s*$/;
 // This placeholder occupies an empty composer while submitted text is queued.
 export const QUEUED_PLACEHOLDER = normalize("Press up to edit queued messages");
+// Claude's faint `Try "…"` suggestion in an empty box. The capture is unstyled, so it is read as other text and
+// never as the sent text, even when the text is the suggestion itself. Matched on the normalized body.
+export const CLAUDE_TRY_SUGGESTION = /^Try"[^"]*"$/;
 
 /** The same composer region used by the startup Enter guard. No transcript fallback. */
 export function composerRegion(pane: string | null, runtime: string | null = null) {
@@ -196,11 +199,19 @@ export async function waitForClaudeInputBox(readScreen: ReadPane, sleep: Sleep):
   }
 }
 
+/** Whether Claude's input box holds only its own `Try "…"` suggestion: drawn, with nothing typed or pasted into it yet. */
+function claudeSuggestionOnly(pane: string, runtime: string | null): boolean {
+  const { body } = composerRegion(pane, runtime);
+  return runtime === "claude-code" && body !== null && CLAUDE_TRY_SUGGESTION.test(body);
+}
+
 /**
  * Claude can take the startup Enter after the first look while the composer still shows our paste collapsed, and a
- * fresh Claude can still be drawing its screen, with no input line at all, when the first look comes. Only those
- * two transients are looked at again, until the composer reads clear or staged, shows anything else, or the looks
- * run out. A draft, ghost text, a dialog or any other mismatch keeps its verdict. Observation only.
+ * fresh Claude can still be drawing its screen, with no input line at all, or show its input box with only its
+ * `Try "…"` suggestion, our paste not drawn yet, when the first look comes. Only those three transients are looked at
+ * again, until the composer reads clear or staged, shows anything else, or the looks run out. A draft, ghost text
+ * after our text, a dialog or any other mismatch keeps its verdict. Observation only: a suggestion that stays is still
+ * unverified and gets no Enter.
  * Remaining ambiguity: a person who clears a collapsed paste with the same line count inside the window reads
  * as submitted.
  */
@@ -212,7 +223,7 @@ export async function settleOwnStartupPaste(read: ReadPane, pane: string, text: 
   let looks = 0;
   const ownLabel = (p: string) => startupOwnCollapsedPaste(p, text, runtime) || (ownsLoneLabel && startupLonePasteLabel(p, runtime));
   while (state === "unverified" && looks < STARTUP_SUBMIT_SETTLE_LOOKS
-    && (ownLabel(pane) || startupNoInputLine(pane, runtime))) {
+    && (ownLabel(pane) || startupNoInputLine(pane, runtime) || claudeSuggestionOnly(pane, runtime))) {
     await sleep(200);
     // A failed re-look adds nothing; the last usable observation stands.
     const next = await read().catch(() => null);
