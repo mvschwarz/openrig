@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { shellWord } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { reminder as skillReminder, shellWord, WHOLE_RIG } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 import { pressDuties, teamsOf, frontLeadOf, findSkill, coreRoster, envAs, REGISTRAR } from "../server/press-duties.mjs";
 
 const SKILL = "/core/plugins/openrig-core/skills/digests/scripts/digests.mjs";
@@ -688,4 +688,31 @@ test("off: after an unreadable watchdog list and a good retry, status() no longe
   await d.check();
   assert.equal(w.active().length, 0);
   assert.notEqual(d.status().watchdog?.state, "unread");
+});
+
+// Every Press reminder as the skill itself words it (digests.mjs reminder()): a wording change there that "off" can't read fails here.
+for (const [name, template] of [
+  ["post", { kind: "post", name: "booking" }],
+  ["post with --folder", { kind: "post", name: "booking", folder: "/srv/editions" }],
+  ["another rig's post", { kind: "post", name: "crew", team: { pod: "crew", rig: "far", host: "vm1" } }],
+  ["whole rig's post", { kind: "post", name: WHOLE_RIG, team: { pod: WHOLE_RIG, rig: "yard", host: null } }],
+  ["team digest", { kind: "team", name: "booking" }],
+  ["journal", { kind: "journal", name: "ops" }],
+  ["front page", { kind: "front-page", name: "UTC" }],
+]) {
+  test(`off reads the skill's own ${name} reminder`, async () => {
+    const mine = "/srv/my studio/o'brien.json";
+    const job = (jobId, config) => ({ ...forConfig(jobId, config), specYaml: skillReminder({ ...template, lead: "booking-lead@shop", me: REGISTRAR, specDir: os.tmpdir(), config }).yaml });
+    const w = world({ jobs: [job("wd-mine", mine), job("wd-other", `${mine}.other`)] });
+    await make(w, { cfg: OFF, configFile: mine }).d.check();
+    assert.deepEqual(w.active().map((j) => j.jobId), ["wd-other"]);
+  });
+}
+
+test("off: \"--config\" written in the skill's own path doesn't hide this Studio's reminder", async () => {
+  const job = forConfig("wd-mine", "/srv/my studio/s.json");
+  job.specYaml = job.specYaml.replaceAll(SKILL, "/tmp/--config 'bogus/digests/scripts/digests.mjs");
+  const w = world({ jobs: [job] });
+  await make(w, { cfg: OFF, configFile: "/srv/my studio/s.json" }).d.check();
+  assert.equal(w.active().length, 0);
 });

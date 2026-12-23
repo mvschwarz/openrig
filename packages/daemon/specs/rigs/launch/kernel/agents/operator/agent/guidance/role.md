@@ -574,9 +574,11 @@ configurations, as below; do not take the pin from a cached page summary.
      and every 10 minutes it reads the teams and registers each team's daily
      post for its lead, the location's one front page and a journal for each
      workstream an agent here leads, keeping any that already exist. A duty
-     someone stopped with no reason stays off, and a Studio whose config says
-     `pressDuties: false` sets none up (a location that sets its duties up
-     another way). You don't set it up or offer it. Before this message, look
+     someone stopped with no reason stays off. To turn the Press off for good
+     when the person asks, run `rig config set press.enabled false`, then
+     `rig daemon stop && rig daemon start`: Studio sets none up and stops the
+     reminders it registered itself, keeping their history. You don't set it up
+     or offer it. Before this message, look
      for the team's post in `rig watchdog list --json --full` (without `--full` the list
      doesn't show what a job runs): it's the periodic reminder whose `specYaml`
      names `digests.mjs draft post --pod <pod>`, and the front page is the one

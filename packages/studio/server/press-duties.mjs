@@ -471,8 +471,9 @@ export function pressDuties({ readRoster, rig = rigCli(), skill = skillCli(), cf
   const mineHere = (/** @type {any} */ x) => {
     if (!configFile) return true;
     const msg = messageOf(String(x.specYaml ?? "")), words = [shellWord(configFile), `'${configFile}'`];
-    // each search resumes after the shell word just named, so a "--config " written inside another Studio's quoted path is never read
-    for (let i = msg.indexOf("--config "), rest = ""; i >= 0; i = msg.indexOf("--config ", i + 9 + (/^(?:'[^']*'|\\.|[^\s'\\])*/.exec(rest)?.[0].length ?? 0))) {
+    // The arguments start after the command's "digests.mjs draft ": the skill's own path before it is written unquoted, so it is never read.
+    // Each search resumes after the shell word just named, so a "--config " written inside another Studio's quoted path is never read.
+    for (let i = msg.indexOf("--config ", Math.max(0, msg.indexOf("digests.mjs draft "))), rest = ""; i >= 0; i = msg.indexOf("--config ", i + 9 + (/^(?:'[^']*'|\\.|[^\s'\\])*/.exec(rest)?.[0].length ?? 0))) {
       rest = msg.slice(i + 9);
       if (words.some((w) => rest.startsWith(w) && /^(?:$|\.$|, (?:write|then) | gives )/.test(rest.slice(w.length)))) return true;
     }
