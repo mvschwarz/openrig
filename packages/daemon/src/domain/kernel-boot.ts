@@ -30,6 +30,7 @@ import { probeInterruptedKernelRestore, type InterruptedKernelRestore } from "./
 import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
+import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
@@ -231,7 +232,9 @@ export type ManagedKernel =
  *  - stopped: some seat was stopped on purpose (`rig down kernel` or a seat stop marks it exited);
  *  - unknown: anything else, including more than one current kernel rig or a seat with no session.
  *  Only `lost` is restored, so a deliberate stop survives daemon restarts and a long-gone kernel
- *  doesn't come back with its old conversations. */
+ *  doesn't come back with its old conversations. A seat attached as an external CLI is left out:
+ *  OpenRig neither runs nor checks its process, so its session still reads running after a reboot. A kernel
+ *  with only external seats is read from them. */
 export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: SessionRegistry,
   detachedAtStart: ReadonlySet<string> = new Set()): ManagedKernel {
   try {
@@ -247,18 +250,21 @@ export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: S
         latest.set(session.nodeId, session);
       }
     }
-    const statuses = nodes.map((node) => latest.get(node.id)?.status ?? null);
     const seats = nodes.map((node) => node.logicalId);
+    const owned = nodes.filter((node) =>
+      seatProcessOwner(resolveSeatKind(sessionRegistry.getBindingForNode(node.id)?.attachmentType)) === "openrig");
+    const read = owned.length > 0 ? owned : nodes;
+    const statuses = read.map((node) => latest.get(node.id)?.status ?? null);
     if (statuses.some((status) => status === "running")) return { kind: "live", rigId, seats };
     // Reconcile leaves a lost seat's binding in place; unclaiming a seat (which also marks it
     // detached) clears it and releases ownership. Only seats still bound to their newest session are
     // the daemon's to bring back.
-    const stillBound = nodes.every((node) => {
+    const stillBound = read.every((node) => {
       const session = latest.get(node.id);
       return !!session && sessionRegistry.getBindingForNode(node.id)?.tmuxSession === session.sessionName;
     });
     if (statuses.every((status) => status === "detached") && stillBound) {
-      return nodes.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
+      return read.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
     }
     if (statuses.some((status) => status === "exited")) return { kind: "stopped" };
     return { kind: "unknown" };
