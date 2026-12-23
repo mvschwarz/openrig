@@ -108,6 +108,9 @@ The principal is the contract's, `{ email?, workspace?, access?, exp?, session?,
   isn't waited for. Within 2 seconds of the close, if the frame under way hasn't finished or the browser hasn't hung up
   after the close frame, the connection is dropped (without a close frame, if none went yet). A connection whose upgrade
   hasn't been answered yet is closed outright, since there is no WebSocket to close.
+- **Live's event stream** (`/api/live/stream`, the long answer that tells an open Work, Needs you or Live page when
+  work moves) is held the same way: at `exp`, or your `onClose`, the answer ends. The page's stream then asks again,
+  and your door answers that request as it answers any other.
 
 While your sign-in's issuer can't be reached, a door that checks each sign-in with it may keep admitting a person it
 last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during

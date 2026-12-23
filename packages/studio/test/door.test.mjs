@@ -5,12 +5,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, holdSession, holdResponse, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
 import { loadServerHooks } from "@openrig/studio/tools/server-hooks.mjs";
 
 const HOST = fileURLToPath(new URL("../server/host.mjs", import.meta.url));
@@ -240,6 +241,70 @@ test("a session that ends mid-frame: the upstream's frame under way finishes, th
   assert.deepEqual(await got, Buffer.concat([Buffer.from([0x82, 4, 0x61, 0x62, 0x63, 0x64]), frame(4005, "Signing you in again")]));
   assert.equal(await closed(open.socket), true);
   globalThis.__door = {};
+});
+
+// Live's event stream (SSE) at `p`, read as it arrives: { status, opened, ended } where opened resolves once the first bytes came and
+// ended resolves when the response closes (true) or `ms` passes (false).
+const stream = (port, headers = {}, ms = 4000) => new Promise((resolve) => {
+  const req = http.get({ host: "127.0.0.1", port, path: "/api/live/stream", headers: { accept: "text/event-stream", ...headers } }, (res) => {
+    let first; const opened = new Promise((r) => { first = r; });
+    const ended = new Promise((r) => { const t = setTimeout(() => { req.destroy(); r(false); }, ms); const done = () => { clearTimeout(t); r(true); }; res.once("close", done); res.once("aborted", done); res.on("error", () => {}); });
+    res.on("data", () => first(true));
+    resolve({ status: res.statusCode, opened, ended });
+  });
+  req.on("error", () => resolve({ status: 0, opened: Promise.resolve(false), ended: Promise.resolve(true) }));
+});
+test("Live's event stream is held to the sign-in as a live socket is: it ends when the session ends or at exp, and the next one is refused", async (t) => {
+  const sessions = new Map();
+  globalThis.__door = { principal: { session: "sess-live", sessions: { register: (id, onClose) => { sessions.set(id, onClose); return () => sessions.delete(id); } } } };
+  const s = await studio(t, { door: doorFile("cookie") });
+  const open = await stream(s.port, SIGNED_IN);
+  assert.equal(open.status, 200);
+  assert.equal(await open.opened, true, "the stream began");
+  assert.ok(sessions.has("sess-live"), "the stream registered with the principal's session");
+  globalThis.__door = { ended: true };
+  sessions.get("sess-live")({ code: 4003, reason: "Your account signed out." });
+  assert.equal(await open.ended, true, "the stream ended when the session did");
+  assert.equal(sessions.has("sess-live"), false, "and its session was let go");
+  assert.equal((await stream(s.port, SIGNED_IN)).status, 302, "the page's reconnect is asked again and refused");
+  // exp: ended when it passes; already past, never started.
+  globalThis.__door = { principal: { exp: Math.floor(Date.now() / 1000) + 1 } };
+  const timed = await stream(s.port, SIGNED_IN);
+  assert.equal(timed.status, 200);
+  assert.equal(await timed.ended, true, "the stream ended at exp");
+  globalThis.__door = { principal: { exp: Math.floor(Date.now() / 1000) - 1 } };
+  const late = await stream(s.port, SIGNED_IN);
+  assert.equal(late.status, 403, "a sign-in already past never opens a stream");
+  await late.ended;
+  globalThis.__door = {};
+});
+test("Live's event stream: with no exp or session the door's stream stays open, and without a door nothing holds it", async (t) => {
+  const s = await studio(t, { door: doorFile("cookie") });
+  const kept = await stream(s.port, SIGNED_IN, 1500);
+  assert.equal(kept.status, 200);
+  assert.equal(await kept.ended, false, "a principal with neither keeps the stream as before");
+  const plain = await studio(t);
+  const open = await stream(plain.port, {}, 1500);
+  assert.equal(open.status, 200);
+  assert.equal(await open.opened, true);
+  assert.equal(await open.ended, false, "no door: the stream stays open as before");
+});
+test("holdResponse: ended at exp or when the session ends, its timer and session let go when the answer goes; a bad exp or a throwing register refuses", async () => {
+  const fake = () => { const res = new (class extends EventEmitter {})(); res.destroyed = false; res.destroy = () => { if (res.destroyed) return; res.destroyed = true; res.emit("close"); }; return res; };
+  let end, gone = 0;
+  const a = fake();
+  assert.equal(holdResponse(a, { session: "x", sessions: { register: (_id, onClose) => { end = onClose; return () => { gone++; }; } } }), true);
+  end({ code: 4003, reason: "signed out" });
+  assert.equal(a.destroyed, true, "the session's end ended the answer");
+  assert.equal(gone, 1, "and unregistered it");
+  const b = fake();
+  assert.equal(holdResponse(b, { exp: (Date.now() + 50) / 1000 }), true);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(b.destroyed, true, "exp ended the answer");
+  assert.equal(holdResponse(fake(), {}), true);
+  assert.equal(holdResponse(fake(), { exp: "soon" }), false);
+  assert.equal(holdResponse(fake(), { exp: Date.now() / 1000 - 1 }), false);
+  assert.equal(holdResponse(fake(), { sessions: { register() { throw new Error("x"); } } }), false);
 });
 
 // A connected pair of sockets on a real port (the server side may stay half-open, as an upgraded socket may), and holdSession on the server side
