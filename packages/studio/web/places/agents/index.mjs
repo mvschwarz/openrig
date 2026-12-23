@@ -797,7 +797,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   // unconfirmed one, comes back to the same hold): { words, state: "pending" | "unknown" }. Send stays off while it's on its way, and while
   // an unconfirmed one's words are still in the box, so a second click can't send it twice; editing the words lets it go. A pending one is
   // stamped (at): one older than REQUEST_PENDING_MS, whose page was reloaded or closed before the answer came, reads as unconfirmed, so Send
-  // is never off for good (review-r1 on #5164).
+  // is never off for good.
   const requestKey = "request:" + key, pendingMs = Number.isFinite(opts.requestPendingMs) ? opts.requestPendingMs : REQUEST_PENDING_MS;
   const requestHeld = () => {
     const h = drafts.get(requestKey, "");
