@@ -673,6 +673,17 @@ describe("network connector", () => {
       expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${kept[0]!.id}).`);
     });
 
+    it("a file name with a line break is said on one line, and the close still counts as this OpenRig's", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      await answer(b.id, "hub-l3", png(outside, "two\nlines.png"));
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-l3")!.resolution)
+        .toBe(`The chart is attached.\n\nThe file two lines.png isn't in a folder ${PARTICIPANT} shares, so the answer went without it.`);
+      // Red before: the line held the name's break, and the readback took its own close for someone else's.
+      expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+    });
+
     it("a close whose answer was lost still counts as this OpenRig's when its file line differs on the retry", async () => {
       hub.takesFiles = true;
       const b = bind();
