@@ -20,6 +20,9 @@ import type { WsLike } from "../src/domain/gateway/slack/socket-inbound.js";
 import { DEFAULT_CONFIG, saveConfig, type SlackConnectorConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
+import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
+import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
+import { InboundRouter, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -145,8 +148,10 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       type: "message", ...(channel.startsWith("D") ? { channel_type: "im" } : {}), user, text, ts, channel, ...(threadTs ? { thread_ts: threadTs } : {}),
     } } }) });
   }
+  /** The person's message is fully handled: its item exists, a top-level message's root is minted, and the event is marked
+   *  seen (the last step), so a follow-up in its thread finds the root. */
   async function landed(channel: string, ts: string) {
-    await vi.waitFor(() => expect(repo.getById(inboundId(channel, ts))).not.toBeNull());
+    await vi.waitFor(() => expect(new SeenStore(join(home, "state", "slack-inbound-seen.jsonl")).load().has(`${channel}:${ts}`)).toBe(true));
     return repo.getById(inboundId(channel, ts))!;
   }
   /** What the outbound driver does for one item: dispatch its pending post. */
@@ -457,5 +462,222 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.state).toBe("done"));
       expect(slack.opened).toEqual([]);
     });
+  });
+
+  describe("questions in the thread a person chose", () => {
+    /** Alice writes a top-level DM, then replies in its thread; the thread reply is the item an agent asks about. */
+    async function aliceThread(replies: string[]) {
+      say("UALICE", DM.UALICE!, "100.000001", "Please fix the build");
+      const top = await landed(DM.UALICE!, "100.000001");
+      const inThread = [];
+      for (const [i, text] of replies.entries()) {
+        const ts = `100.00001${i}`;
+        say("UALICE", DM.UALICE!, ts, text, "100.000001");
+        inThread.push(await landed(DM.UALICE!, ts));
+      }
+      return { top, inThread };
+    }
+
+    it("a question about a reply the person wrote in a thread is posted in that thread, as its own message, and its thread reply answers it", async () => {
+      await start();
+      const { top, inThread: [reply] } = await aliceThread(["It's the linter"]);
+      park(reply!.qitemId, "Should I turn the linter rule off");
+      const question = await deliver(reply!.qitemId, "Should I turn the linter rule off");
+      expect(question).toMatchObject({ channel: DM.UALICE, thread_ts: "100.000001" });
+      const questionTs = slack.messages.find((m) => m.text.includes("Should I turn the linter rule off"))!.ts;
+      // Its own identity: the message maps to the question's item, not to the thread's root item.
+      expect(new ThreadSeatMap(db).partOf(questionTs, DM.UALICE!)).toMatchObject({ conversationId: reply!.qitemId, threadTs: "100.000001" });
+      expect(new ThreadSeatMap(db).resolveByThread("100.000001", DM.UALICE)?.conversationId).toBe(top.qitemId);
+
+      say("UALICE", DM.UALICE!, "5000.000001", "yes, but only for this file", "100.000001");
+      await vi.waitFor(() => expect(repo.getById(reply!.qitemId)?.state).toBe("in-progress"));
+      const answerRow = await landed(DM.UALICE!, "5000.000001");
+      expect(answerRow).toMatchObject({ sourceSession: ALICE, destinationSession: LEAD, replyTo: reply!.qitemId });
+      expect(repo.getById(top.qitemId)?.state).toBe("pending");
+      // The agent's answer to that reply stays in the thread.
+      const followUp = await answer(answerRow.qitemId, "Rule turned off for that file");
+      expect(await deliver(followUp.qitemId, "Rule turned off for that file")).toMatchObject({ channel: DM.UALICE, thread_ts: "100.000001" });
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
+    it("with two questions open in the thread, a typed reply answers neither: it reaches the agent with both named, the person is told, and the agent's answer comes back there", async () => {
+      await start();
+      const { inThread: [first, second] } = await aliceThread(["It's the linter", "And the tests time out"]);
+      park(first!.qitemId, "Turn the linter rule off");
+      await deliver(first!.qitemId, "Turn the linter rule off");
+      park(second!.qitemId, "Raise the test timeout");
+      await deliver(second!.qitemId, "Raise the test timeout");
+
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      const words = await landed(DM.UALICE!, "5000.000001");
+      expect(repo.getById(first!.qitemId)?.state).toBe("blocked");
+      expect(repo.getById(second!.qitemId)?.state).toBe("blocked");
+      expect(words).toMatchObject({ sourceSession: ALICE, destinationSession: LEAD, replyTo: null });
+      expect(words.tags).toContain("open-questions");
+      expect(words.body).toContain(`Open questions in this thread when this reply arrived: ${first!.qitemId}, ${second!.qitemId}.`);
+      expect(repo.arrivalThreadFor(words.qitemId)).toEqual({ threadTs: "100.000001", channel: DM.UALICE });
+      const notice = slack.posts.filter((p) => String(p.text).includes("2 questions are open in this thread"));
+      expect(notice).toEqual([expect.objectContaining({ channel: DM.UALICE, thread_ts: "100.000001" })]);
+
+      const clarify = await answer(words.qitemId, "Which one did you mean");
+      expect(await deliver(clarify.qitemId, "Which one did you mean")).toMatchObject({ channel: DM.UALICE, thread_ts: "100.000001" });
+      // Once only one is open, a clear answer settles it as before.
+      repo.update({ qitemId: first!.qitemId, actorSession: LEAD, state: "in-progress", transitionNote: "handled in words" });
+      say("UALICE", DM.UALICE!, "5000.000002", "the timeout one: yes, double it", "100.000001");
+      await vi.waitFor(() => expect(repo.getById(second!.qitemId)?.state).toBe("in-progress"));
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
+    it("the seat the work was handed to asks in the same thread, and the person's reply answers its question and reaches it", async () => {
+      await start();
+      const { inThread: [reply] } = await aliceThread(["It's the linter"]);
+      const { created } = await repo.handoff({ qitemId: reply!.qitemId, fromSession: LEAD, toSession: HELPER, nudge: false });
+      park(created.qitemId, "Can I change the lint config", HELPER);
+      const question = await deliver(created.qitemId, "Can I change the lint config");
+      expect(question).toMatchObject({ channel: DM.UALICE, thread_ts: "100.000001" });
+      expect(String(question.text)).toContain(`From ${HELPER}`);
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      await vi.waitFor(() => expect(repo.getById(created.qitemId)?.state).toBe("in-progress"));
+      expect((await landed(DM.UALICE!, "5000.000001"))).toMatchObject({ destinationSession: HELPER, replyTo: created.qitemId });
+    });
+
+    it("a daemon restart between the question and the answer keeps the binding; Slack redelivering the answer makes no second answer", async () => {
+      await start();
+      const { inThread: [reply] } = await aliceThread(["It's the linter"]);
+      park(reply!.qitemId, "Should I turn the linter rule off");
+      await deliver(reply!.qitemId, "Should I turn the linter rule off");
+      await start();
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      await vi.waitFor(() => expect(repo.getById(reply!.qitemId)?.state).toBe("in-progress"));
+      await new Promise((r) => setTimeout(r, 50));
+      const answers = db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE source_session = ? AND reply_to = ?").get(ALICE, reply!.qitemId) as { n: number };
+      expect(answers.n).toBe(1);
+    });
+
+    it("a decision with --reply-to is still refused, and the refusal says how to ask in the person's thread", async () => {
+      await start();
+      const { inThread: [reply] } = await aliceThread(["It's the linter"]);
+      await expect(repo.create({ sourceSession: LEAD, destinationSession: ALICE, humanIntent: "decision", summary: "Turn it off",
+        body: "Turn it off?", evidenceRef: "/proof/ask.md", replyTo: reply!.qitemId, nudge: false }))
+        .rejects.toMatchObject({ code: "reply_to_requires_update", message: expect.stringContaining("park the item that message became on them") });
+    });
+
+    it("a fresh question stays its own top-level message in the DM, never in a thread", async () => {
+      await start({ directMessages: "on" });
+      await aliceThread(["It's the linter"]);
+      const fresh = await ask("Ship the release", ALICE);
+      const post = await deliver(fresh.qitemId, "Ship the release");
+      expect(post).toMatchObject({ channel: DM.UALICE });
+      expect(post.thread_ts).toBeUndefined();
+    });
+
+    it("an answer to a reply in a DM thread OpenRig has no root for goes back to that thread, never to the channel", async () => {
+      await start();
+      say("UALICE", DM.UALICE!, "100.000009", "About that old message", "999.000001");
+      const stray = await landed(DM.UALICE!, "100.000009");
+      expect(repo.arrivalThreadFor(stray.qitemId)).toEqual({ threadTs: "999.000001", channel: DM.UALICE });
+      const reply = await answer(stray.qitemId, "Here is the context");
+      expect(await deliver(reply.qitemId, "Here is the context")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+  });
+
+  describe("turning direct messages on while a post is being retried", () => {
+    it("a post first tried in the channel before the switch finishes there, with a receipt, and opens no DM", async () => {
+      await start({}, { inbound: false });
+      slack.postOutcome = () => ({ error: "ratelimited" });
+      const forAlice = await ask("Ship the fix", ALICE);
+      await dispatch(forAlice.qitemId);
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("transport-failed"));
+      slack.postOutcome = () => "ok";
+      await start({ directMessages: "on" }, { inbound: false });
+      await vi.waitFor(() => expect(repo.getById(forAlice.qitemId)?.deliveryOutcome).toBe("posted"));
+      expect(slack.postsOf("Ship the fix").map((p) => p.channel)).toEqual([CHANNEL, CHANNEL]);
+      expect(slack.opened).toEqual([]);
+      // Its next new ask goes to the DM.
+      const next = await ask("Merge the docs", ALICE);
+      expect(await deliver(next.qitemId, "Merge the docs")).toMatchObject({ channel: DM.UALICE });
+    });
+  });
+});
+
+describe("thread-scoped answer binding: the routing rules (#871)", () => {
+  let db: ReturnType<typeof createAllMigrationsTestDb>;
+  let map: ThreadSeatMap;
+  const open = new Set<string>();
+  const D = "DALICE01";
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    map = new ThreadSeatMap(db);
+    open.clear();
+    map.open({ threadTs: "100.000001", channel: D, human: ALICE, seat: LEAD, conversationId: "q-root", origin: "person" });
+    map.recordPart({ messageTs: "200.000001", channel: D, threadTs: "100.000001", seat: LEAD, conversationId: "q-first" });
+    map.recordPart({ messageTs: "300.000001", channel: D, threadTs: "100.000001", seat: HELPER, conversationId: "q-second" });
+  });
+  afterEach(() => db.close());
+  const resolve = (ev: SlackEvent) => makeThreadRouteResolver({ map, unroutedDestination: LEAD, openAsk: (id) => open.has(id) })(ev);
+  const reply = (ts: string, threadTs = "100.000001", channel = D): SlackEvent => ({ type: "message", user: "UALICE", text: "yes", ts, thread_ts: threadTs, channel });
+
+  it("a click on a message inside a thread binds to that message's own item: not the root's, not the newest question's", () => {
+    expect(resolve({ type: "block_actions", ts: "200.000001", thread_ts: "100.000001", channel: D })).toMatchObject({ correlationQitemId: "q-first", destination: LEAD });
+    expect(resolve({ type: "block_actions", ts: "300.000001", thread_ts: "100.000001", channel: D })).toMatchObject({ correlationQitemId: "q-second", destination: HELPER });
+    expect(resolve({ type: "block_actions", ts: "250.000001", thread_ts: "100.000001", channel: D }).correlationQitemId).toBeUndefined();
+    expect(resolve({ type: "message", thread_ts: "100.000001", channel: D }).correlationQitemId).toBe("q-root"); // a click on the root message
+  });
+
+  it("a click on a question's older placement answers nothing once it was posted somewhere newer", () => {
+    map.open({ threadTs: "400.000001", channel: D, human: ALICE, seat: LEAD, conversationId: "q-first" });
+    expect(resolve({ type: "block_actions", ts: "200.000001", thread_ts: "100.000001", channel: D }).correlationQitemId).toBeUndefined();
+  });
+
+  it("a typed reply answers the one open question posted into the thread; with more than one open, none, and both are named", () => {
+    open.add("q-first");
+    expect(resolve(reply("500.000001"))).toMatchObject({ correlationQitemId: "q-first", destination: LEAD, routeClass: "thread-question" });
+    open.add("q-second");
+    const both = resolve(reply("500.000002"));
+    expect(both.correlationQitemId).toBeUndefined();
+    expect(both).toMatchObject({ openQuestions: ["q-first", "q-second"], arrivalThread: { threadTs: "100.000001", channel: D } });
+    expect(both.tags).toContain("open-questions");
+    // The root's own open question counts too.
+    open.delete("q-second");
+    open.add("q-root");
+    expect(resolve(reply("500.000003"))).toMatchObject({ openQuestions: ["q-root", "q-first"] });
+  });
+
+  it("a reply written before a question posted isn't its answer, and with no open question here the root decides, as before", () => {
+    open.add("q-second");
+    expect(resolve(reply("250.000001")).correlationQitemId).toBe("q-root");
+    open.clear();
+    expect(resolve(reply("500.000001"))).toMatchObject({ correlationQitemId: "q-root", destination: LEAD });
+  });
+
+  it("keeps #96: a superseded root answers nothing, and an unknown thread is recorded only in a DM", () => {
+    map.open({ threadTs: "600.000001", channel: D, human: ALICE, seat: LEAD, conversationId: "q-root" });
+    const old = resolve(reply("700.000001"));
+    expect(old.correlationQitemId).toBeUndefined();
+    expect(old.arrivalThread).toEqual({ threadTs: "100.000001", channel: D });
+    expect(resolve(reply("700.000002", "999.000001")).arrivalThread).toEqual({ threadTs: "999.000001", channel: D });
+    expect(resolve(reply("700.000003", "999.000001", "C-TEST")).arrivalThread).toBeUndefined();
+  });
+
+  it("through the inbound router, a click inside the thread records its answer on the clicked question only", async () => {
+    open.add("q-first");
+    open.add("q-second");
+    const recorded: string[] = [];
+    const memory = new Map<string, string>();
+    const fsOps = { readFileSync: (f: string) => { if (!memory.has(f)) throw new Error("ENOENT"); return memory.get(f)!; },
+      appendFileSync: (f: string, d: string) => memory.set(f, (memory.get(f) ?? "") + d), writeFileSync: (f: string, d: string) => memory.set(f, d),
+      rename: (a: string, b: string) => { memory.set(b, memory.get(a) ?? ""); memory.delete(a); }, mkdirp: () => {} };
+    const router = new InboundRouter({
+      queue: { createQitem: async () => "unused", getQitem: () => ({ state: "blocked" }) as never },
+      seen: new SeenStore("/seen.jsonl", fsOps), deadLetter: { append: () => {}, readAll: () => [] } as never,
+      destination: LEAD, resolveSender: () => ({ admitted: true, source: ALICE }), resolveRoute: resolve,
+      recordHumanAnswer: (input) => { recorded.push(input.qitemId); return { status: "refused", reason: "state-done" } as never; },
+    });
+    await router.routeAction({ type: "block_actions", user: { id: "UALICE" }, channel: { id: D },
+      container: { message_ts: "200.000001", thread_ts: "100.000001", channel_id: D }, message: { ts: "200.000001", thread_ts: "100.000001" },
+      actions: [{ block_id: "or-q:q1", action_id: "or-opt:yes", value: "yes", action_ts: "800.000001" }] });
+    expect(recorded).toEqual(["q-first"]);
   });
 });

@@ -179,8 +179,19 @@ How a DM conversation works:
   stays in the thread.
 - **Questions are their own messages.** A question for the person is a message of its own in their DM, and they answer
   it by replying in its thread or with its buttons. A message they type in the DM itself reaches the agent as a new
-  message, never as the answer to the latest question. A question about a DM the person sent goes to that same DM. With
-  direct messages on, a new question or notice for a registered person goes to their DM.
+  message, never as the answer to the latest question. A question about a top-level message the person sent in their DM
+  goes to that same DM, top level. With direct messages on, a new question or notice for a registered person goes to
+  their DM.
+- **Questions in a thread the person chose.** When the person replies in a thread and the agent asks about that reply,
+  the question is posted in that thread, as a message of its own. To ask it, the agent parks the item the reply became on
+  the person: `rig queue update <item> --state blocked --blocked-on <person> --summary "<question>" --evidence-ref
+  <file>`. A question sent as a new `--human-intent decision` item is a new top-level message instead.
+  - A button answers the question it's on, never the thread's own item or another question in the thread.
+  - A typed reply in the thread answers the question when it's the only question open there, the same as a reply in a
+    question's own thread.
+  - With more than one question open in the thread, a typed reply answers none of them. It reaches the agent with the open
+    questions named, the person is told so in the thread, and the agent's answer comes back to the thread.
+  - A question that was later asked again somewhere else is answered only there.
 - **Nothing goes to a channel instead.** A post for a person's DM (one that belongs to a conversation there, or, with
   direct messages on, a new ask or notice) is posted only in that DM. If it can't be posted there (the DM can't be opened, or Slack refuses the post), the item stays
   undelivered with the reason on it, where `rig queue undelivered` and `--verify` show it, and the post is retried with
@@ -198,6 +209,8 @@ Limits:
   isn't found later.
 - On one app shared across machines, DMs are handled by the machine that holds the app-level token.
 - A person registered without a Slack user ID has no DM to open, so their asks keep posting to the channel.
+- A question asked by parking an item has no buttons. With two of them open in one thread, the person can't pick one in
+  Slack: their reply reaches the agent, which asks which one they meant.
 - An answer addressed to someone other than the person whose DM it answers goes where that other person's posts go.
 - The socket's delivery check counts only posts in channels, because a post in a DM comes back to the app only when it
   subscribes to `message.im`.

@@ -107,6 +107,19 @@ export function clickedRootTs(payload: SlackBlockActions): string | undefined {
   return payload.container?.thread_ts ?? payload.message?.thread_ts ?? payload.container?.message_ts ?? payload.message?.ts;
 }
 
+/** #871 — the message a click was made on itself. Inside a thread it isn't the root: it may be a question OpenRig posted
+ *  into the thread a person chose, which is its own item, not the root's. */
+export function clickedMessageTs(payload: SlackBlockActions): string | undefined {
+  return payload.container?.message_ts ?? payload.message?.ts;
+}
+
+/** #871 — what a person reads in the thread when their typed reply answered no question because more than one is open
+ *  there. The words still reached the agent, with the open questions named. */
+export function openQuestionsReply(destination: string, count: number): string {
+  return `Your reply reached ${destination} as a message, not as an answer: ${count} questions are open in this thread. A `
+    + `question's buttons answer it directly; otherwise ${destination} will ask which one you meant.`;
+}
+
 export type InboundDisposition = "accepted" | "ignored" | "refused" | "dead-lettered" | "handler-failed";
 
 /** Tags a row whose Slack root is the person's own message: an update replying to it posts in
@@ -200,7 +213,9 @@ export interface InboundDeps {
   /** S10 thread routing (deterministic, zero inference): resolve the destination + tags for an
    *  admitted event. Absent → every event lands on the static `destination` (the pre-routing
    *  shape, and the fallback the tests pin). */
-  resolveRoute?: (ev: SlackEvent) => { destination: string; tags?: string[]; correlationQitemId?: string; arrivalThread?: { threadTs: string; channel: string }; routeClass?: string };
+  resolveRoute?: (ev: SlackEvent) => { destination: string; tags?: string[]; correlationQitemId?: string; arrivalThread?: { threadTs: string; channel: string }; routeClass?: string;
+    /** #871: the open questions a reply in this thread could answer, when it's more than one; the reply answers none. */
+    openQuestions?: string[] };
   /** Open a thread root for a person's top-level message (its own ts), so the seat's
    *  `--reply-to` reply and later updates land under it. Absent: nothing is minted. */
   mintThread?: (m: { threadTs: string; channel: string; human: string; seat: string; conversationId: string }) => void;
@@ -381,9 +396,16 @@ export class InboundRouter {
       // Keep guidance in the attribution footer, not the person's answer (which is extracted above it).
       // Apply it on replay too, so the durable answer's event footer remains identical.
       const guidance = "Read the person's words; closing the decision does not mean approval.";
+      // #871: a reply in a thread with more than one open question answers none of them; the agent reads which one it's
+      // for, from this line, kept with OpenRig's context after the person's words (above the footer).
+      const footerStart = incomingBody.lastIndexOf("\n\n---\n");
+      const openQuestionsLine = route.openQuestions?.length && footerStart >= 0
+        ? `\n\nOpen questions in this thread when this reply arrived: ${route.openQuestions.join(", ")}. It wasn't taken as the answer to any of them: read it, then answer the person or ask which question it's for.`
+        : "";
+      const withQuestions = openQuestionsLine ? `${incomingBody.slice(0, footerStart)}${openQuestionsLine}${incomingBody.slice(footerStart)}` : incomingBody;
       const body = !asChannel && correlated?.humanIntent === "decision" && correlated.humanQuestions?.length
-        ? `${incomingBody}\n${guidance}`
-        : incomingBody;
+        ? `${withQuestions}\n${guidance}`
+        : withQuestions;
       // A question parked on the person it asked takes their reply after its current question as the answer, as a click.
       const parkOpen = correlated?.state === "blocked" && route.correlationQitemId !== undefined
         && this.deps.queue.answersPark?.(route.correlationQitemId, who.source, ev.ts) === true;
@@ -495,6 +517,13 @@ export class InboundRouter {
           return { landed: false, qitemId, reason: "resolve_failed", correlationQitemId: route.correlationQitemId };
         }
       }
+      // #871: tell the person their reply answered none of the open questions here. Once: a redelivery is a duplicate above.
+      if (!replayedAnswer && route.openQuestions?.length && ev.channel && ev.thread_ts) {
+        try {
+          await this.deps.acknowledgeAnswer?.({ channel: ev.channel, threadTs: ev.thread_ts,
+            text: escapeSlackText(openQuestionsReply(route.destination, route.openQuestions.length)) });
+        } catch (e) { this.deps.log?.(`open-questions notice failed: ${(e as Error).message}`); }
+      }
       if (earlierAnswer && ev.channel && ev.thread_ts) {
         try {
           await this.deps.acknowledgeAnswer?.({ channel: ev.channel, threadTs: ev.thread_ts,
@@ -598,7 +627,12 @@ export class InboundRouter {
       if (live) await acknowledge(CLICK_REPLIES.unregistered);
       return { status: "refused", reason: "unregistered" };
     }
-    const route = rootTs ? this.deps.resolveRoute?.({ type: "message", thread_ts: rootTs, channel }) : undefined;
+    // #871: a click inside a thread is on a message of its own (a question posted there is its own item): it's routed by
+    // that message, never by the thread's root. A click on a root message is routed by the root, as before.
+    const messageTs = clickedMessageTs(payload);
+    const route = !rootTs ? undefined : messageTs && messageTs !== rootTs
+      ? this.deps.resolveRoute?.({ type: "block_actions", ts: messageTs, thread_ts: rootTs, channel })
+      : this.deps.resolveRoute?.({ type: "message", thread_ts: rootTs, channel });
     const qitemId = route?.correlationQitemId;
     if (!rootTs || !route || !qitemId) {
       if (live) await acknowledge(CLICK_REPLIES.unmapped);

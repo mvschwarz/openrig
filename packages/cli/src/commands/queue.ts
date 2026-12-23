@@ -1931,7 +1931,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // #96: a thread root routes replies to the item that opened it, so only an update
       // (which never takes a reply) may join another item's thread. Fail before the daemon.
       if (opts.replyTo !== undefined && opts.humanIntent !== "update") {
-        const message = "reply_to_requires_update: --reply-to is accepted only with --human-intent update; a decision keeps its own thread so its reply stays unambiguous.";
+        const message = "reply_to_requires_update: --reply-to is accepted only with --human-intent update; a decision keeps its own thread so its reply stays unambiguous. To ask a person in the Slack thread their message is in, park the item that message became on them: rig queue update <item> --state blocked --blocked-on <person> --summary \"<question>\" --evidence-ref <file>.";
         if (opts.json) console.error(JSON.stringify({ error: "reply_to_requires_update", message }));
         else console.error(message);
         process.exitCode = 1;

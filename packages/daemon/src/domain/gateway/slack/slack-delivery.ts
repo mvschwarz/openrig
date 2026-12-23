@@ -42,6 +42,10 @@ export interface SubsystemSlackDeliveryOpts {
    *  before any map existed) retries in the default `channel`, where it went. With pinChannel off
    *  (no map) nothing is recorded and the channel is resolved as before. */
   pinChannel?: boolean;
+  /** #871: with pinChannel off, where an earlier attempt of this payload that recorded no channel went, when the current
+   *  rules can't say (a post they would now send to a person's DM, attempted before direct messages were on). Absent or
+   *  undefined: resolve as usual. */
+  unrecordedAttemptChannel?: (payload: OutboundPostPayload) => string | undefined;
   sourceLabel: string; // host/box/rig — from config, never hardcoded (item 7)
   /** Human-row previews; absent defaults off. */
   unfurl?: "on" | "off";
@@ -129,10 +133,14 @@ function decidedChannel(attempted: Set<string>, decisionId: string): string | un
 
 /** The channel this post's first attempt went to, if it has had one: its recorded channel, or, with
  *  a map now configured (pinChannel) but no record, the default channel. A post attempted before the
- *  map existed went where unmapped posts go, so its retries stay there. Undefined = not attempted yet
- *  (or no map): resolve as usual. */
-function firstAttemptChannel(opts: SubsystemSlackDeliveryOpts, attempted: Set<string>, decisionId: string): string | undefined {
-  return decidedChannel(attempted, decisionId) ?? (opts.pinChannel && attempted.has(decisionId) ? opts.channel : undefined);
+ *  map existed went where unmapped posts go, so its retries stay there. Without a map, an unrecorded
+ *  attempt goes where `unrecordedAttemptChannel` says (#871: before direct messages were on). Undefined =
+ *  not attempted yet (or no map): resolve as usual. */
+function firstAttemptChannel(opts: SubsystemSlackDeliveryOpts, attempted: Set<string>, decisionId: string, payload?: OutboundPostPayload): string | undefined {
+  const decided = decidedChannel(attempted, decisionId);
+  if (decided !== undefined || !attempted.has(decisionId)) return decided;
+  if (opts.pinChannel) return opts.channel;
+  return payload ? opts.unrecordedAttemptChannel?.(payload) : undefined;
 }
 const TRANSPORT_FAILURE_RECEIPT_REPAIRED = "::repaired";
 
@@ -268,7 +276,7 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
     const q = (decision.payload ?? {}) as DeliveryPart;
     // #192: the channel first, from this post's record when it has one, so the thread below is
     // chosen inside the channel the post actually goes to (and went to, on a retry).
-    const pinned = firstAttemptChannel(opts, opts.attempted.load(), decision.decisionId);
+    const pinned = firstAttemptChannel(opts, opts.attempted.load(), decision.decisionId, q);
     const channel = pinned ?? opts.resolveChannel?.(q) ?? opts.channel;
     // #871: a post to a person's DM records its channel too, map or not, so its retries and reconcile scans stay in that DM.
     if (!pinned && (opts.pinChannel || isDirectMessageChannel(channel))) {
@@ -626,7 +634,7 @@ async function firstMessageMayHaveLanded(
   // #192: look where the first message went: its first attempt's channel, with the same precedence
   // a supplemental part uses (recorded, else this ask's channel, else the default), and that
   // channel's thread. With no map this is the default channel, as before.
-  const channel = firstAttemptChannel(opts, attempted, firstId) ?? opts.resolveChannel?.(q) ?? opts.channel;
+  const channel = firstAttemptChannel(opts, attempted, firstId, q) ?? opts.resolveChannel?.(q) ?? opts.channel;
   const scan = await fetchRecentMessageTexts(opts.botToken, channel, opts.resolveThreadTs?.(q, channel), opts.fetchImpl, undefined, undefined, marker);
   if (scan.messages.some((m) => m.text.includes(marker))) return "found";
   return !scan.ok || scan.incomplete ? "maybe" : "absent";
@@ -747,8 +755,8 @@ export function subsystemSlackDeliver(opts: SubsystemSlackDeliveryOpts): Subsyst
     // that form from its recorded cuts, even after its first part established a thread for the remaining parts.
     if (q.reminder) {
       const attempted = opts.attempted.load();
-      const channel = firstAttemptChannel(opts, attempted, decision.decisionId)
-        ?? firstAttemptChannel(opts, attempted, partIdFor(decision.decisionId, 2, 0))
+      const channel = firstAttemptChannel(opts, attempted, decision.decisionId, q)
+        ?? firstAttemptChannel(opts, attempted, partIdFor(decision.decisionId, 2, 0), q)
         ?? opts.resolveChannel?.(q) ?? opts.channel;
       if (recorded?.body || opts.resolveThreadTs?.(q, channel) === undefined) {
         q = { ...q, reminder: null };
@@ -859,7 +867,7 @@ export function subsystemSlackDeliver(opts: SubsystemSlackDeliveryOpts): Subsyst
         // channel re-resolved after a remap; without a record, resolution as before.
         resolveChannel: index === 0
           ? opts.resolveChannel
-          : (part) => firstAttemptChannel(opts, opts.attempted.load(), partId(0)) ?? opts.resolveChannel?.(part) ?? opts.channel,
+          : (part) => firstAttemptChannel(opts, opts.attempted.load(), partId(0), part) ?? opts.resolveChannel?.(part) ?? opts.channel,
         // #2234: a later part has the primary's thread, so this fires only when Slack posted it top-level because that root was
         // deleted between parts. It then opens a root of its own for the same conversation, as a single part does.
         onPostedRoot: opts.onPostedRoot,
