@@ -319,7 +319,7 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .option("-a, --all", "Include stopped and terminal history")
     .option("--full", "Show complete per-job fields")
     .option("--limit <n>", "Result limit (default: 100 unless --full)", positiveIntArg)
-    .option("--state <states>", "Only jobs in these states XX")
+    .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
     .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
@@ -465,7 +465,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
   cmd
     .command("pause [jobId]")
     .description("Pause a watchdog job and keep it (id, history, target and queue attachments); it doesn't fire until resumed by hand or at --until")
-    .option("--until <when>", "When to resume on its own: a duration (90m, 12h, 72h), HH:MM, or an ISO time with an offset", untilArg)
+    .option("--until <when>", "When to resume on its own: a duration (90m, 12h, 72h), HH:MM (this machine's local time), or an ISO time with an offset", untilArg)
     .option("--rig <rig>", "Pause every plain reminder that wakes a seat in this rig")
     .option("--session <seat>", "Pause every plain reminder that wakes this seat")
     .option("--reason <text>", "Why it is paused (kept on the job)")
@@ -474,15 +474,18 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
 On resume (rig watchdog resume, or at --until) its schedule starts again from that moment: it next fires one
 interval later, and the runs it missed while paused are not replayed. The answer says when it next fires.
 
---until takes a duration from now (90m, 12h, 72h: the --wake-after form), HH:MM (its next occurrence in this
-machine's timezone) or an ISO time with an offset (2026-12-26T09:00:00-05:00). Pausing a paused job again replaces
-its end time.
+--until takes a duration from now (90m, 12h, 72h: the --wake-after form), HH:MM (its next occurrence in the local
+time of the machine running this command) or an ISO time with an offset (2026-12-26T09:00:00-05:00). Pausing a paused
+job again replaces its end time.
 
 --rig and --session pause only plain reminders (periodic-reminder) that wake that rig's seats or that seat, whether
 registered with rig watchdog register or declared in the rig spec. They leave running, and list with the reason:
 recovery and delivery jobs (every other policy), queue timers and waits (rig queue block), a reminder that is a blocked
-row's wake, a delivery drain's review reminder, and jobs already paused. Pause one of those by its id if you mean to.
-OpenRig never pauses a job on its own.
+row's wake, a delivery drain's review reminder, and jobs already paused. Pause one of those by its id if you mean to;
+the answer then names what that job does. OpenRig never pauses a job on its own.
+
+--rig matches the recipient's rig (the part after the last @ of member@rig). A recipient on another host, written
+member@rig@host, does not match --rig rig: pause those by --session member@rig@host or by id.
 
 Examples:
   rig watchdog pause <jobId> --until 66h --reason "team parked until the usage window resets"
@@ -514,7 +517,7 @@ Examples:
 
   cmd
     .command("resume [jobId]")
-    .description("Turn a paused job back on (or every paused job that wakes a rig's seats or one seat). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed. The answer says when")
+    .description("Turn a paused job back on, by id, or with --rig/--session every paused plain reminder that selector would pause (a job paused by its id is listed as still paused: resume it by id). Its schedule starts from now: it next fires one interval later, and the runs it missed are not replayed, except that a wake marked while it was paused wakes its owner once. The answer says when")
     .option("--rig <rig>", "Resume every paused job that wakes a seat in this rig")
     .option("--session <seat>", "Resume every paused job that wakes this seat")
     .option("--json", "JSON output for agents")

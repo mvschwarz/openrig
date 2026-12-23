@@ -394,11 +394,11 @@ at `--until`. It stays `active` in `rig watchdog list`, with `pausedAt` (and `pa
 stays paused until you resume it.
 
 When it resumes, its schedule starts again from that moment: it next fires one interval later, and the runs it missed
-while paused are not replayed. Nothing fires at the resume. The answer to `pause` and to `resume` says when it next fires.
+while paused are not replayed. Nothing fires at the resume, except that a wake marked while the job was paused (a blocker change on a queue wait) wakes its owner once. The answer to `pause` and to `resume` says when it next fires.
 Pausing a paused job again replaces its end time.
 
 `--until` takes a duration from now (`90m`, `12h`, `72h`, the `--wake-after` form), `HH:MM` (its next occurrence in
-this machine's timezone) or an ISO time with an offset (`2026-12-26T09:00:00-05:00`).
+the local time of the machine running the command) or an ISO time with an offset (`2026-12-26T09:00:00-05:00`).
 
 To pause every plain reminder that wakes a rig's seats, or one seat, use `--rig` or `--session`:
 
@@ -411,5 +411,8 @@ rig watchdog resume --rig my-team
 These pause only `periodic-reminder` jobs, whether registered with `rig watchdog register` or declared in the rig
 spec. They leave running, and list with the reason: recovery and delivery jobs (every other policy), queue timers and
 waits (`rig queue block`), a reminder attached to a blocked row, a delivery drain's review reminder, daemon-managed
-jobs and jobs already paused. Pause one of those by its id if you mean to. `resume --rig` or `--session` lifts every
-pause on a job that wakes those seats. OpenRig never pauses a job on its own.
+jobs and jobs already paused. Pause one of those by its id if you mean to; the answer then says what the job does.
+`--rig` matches the recipient's rig, so a recipient on another host (`member@rig@host`) doesn't match `--rig rig`; use
+`--session member@rig@host` or the id. `resume --rig` or `--session` lifts what the same selector would pause and
+lists any other paused job that wakes those seats as still paused, to resume by its id. OpenRig never pauses a job on
+its own.

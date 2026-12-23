@@ -743,6 +743,20 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
         .commands.find((c) => c.name() === name)!;
     };
 
+    it("keeps the help text the review asked for: --state, HH:MM's local time, --rig across hosts, resume's selector", () => {
+      const flat = (t: string) => t.replace(/\s+/g, " ");
+      const list = flat(sub("list").helpInformation());
+      expect(list).toContain("Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon");
+      const pause = sub("pause");
+      expect(flat(pause.helpInformation())).toContain("HH:MM (this machine's local time)");
+      let after = "";
+      pause.configureOutput({ writeOut: (t) => { after += t; } });
+      pause.outputHelp();
+      expect(flat(after)).toContain("local time of the machine running this command");
+      expect(flat(after)).toContain("member@rig@host, does not match --rig rig");
+      expect(sub("resume").description()).toContain("a job paused by its id is listed as still paused");
+    });
+
     it("pauses one job with no end and no other field", async () => {
       expect(await run(["pause", "job-1", "--json"])).toEqual([{ method: "POST", path: "/api/watchdog/job-1/pause", body: {} }]);
     });
