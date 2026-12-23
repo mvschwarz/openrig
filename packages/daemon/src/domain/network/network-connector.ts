@@ -649,7 +649,7 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
     // hears the size in MB, rounded up so it never reads as within the cap.
     const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
     return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)" : read.skipped,
-      reader: outside ? didntGo(said, "it isn't in a folder this team shares")
+      reader: outside ? didntGo(said, `it isn't in a folder shared on ${where}`)
         : size ? didntGo(said, `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with an answer up to 2 MB`)
         : unreadable };
   }
@@ -815,7 +815,10 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       const pickedUp = !receipt.pickup_sent_at && local.claimedAt ? ` It was picked up at ${local.claimedAt}.` : "";
       // The file the close itself named goes with the answer to a hub that keeps files, the same selection on every retry.
       // The hub lands the answer whatever becomes of the file, and the seat hears which it was once the result is settled.
-      const file = answerFile(deps, end, binding.hubSeat);
+      // The computer the requester's line names: the network's name for this one, the place in the participant's address
+      // (`pod-seat@rig@place`). A folder is shared on a computer, so no agent's address goes in that line.
+      const machine = binding.hubSeat.split("@").at(-1) || binding.hubSeat;
+      const file = answerFile(deps, end, machine);
       // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
       // and update still work, so the answer then goes without the file; it never stops this or any other result.
       let takesFiles: boolean | null = false;
@@ -827,7 +830,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // When the named file won't go, the requester reads why at the end of the answer itself: a chat client's read of a
       // closed request shows its resolution, not the close's notes.
-      const readerLine = file ? answerFileReaderLine(file, takesFiles, binding.hubSeat) : null;
+      const readerLine = file ? answerFileReaderLine(file, takesFiles, machine) : null;
       const resolution = readerLine ? `${words}\n\n${readerLine}` : words;
       let refused: HubCloseResult["attachmentsRefused"] = [];
       // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
