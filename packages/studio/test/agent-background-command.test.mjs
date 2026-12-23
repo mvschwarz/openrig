@@ -23,7 +23,7 @@ const checked = (agoMs) => ({ queueCheck: { at: iso(NOW - agoMs), until: iso(NOW
 const agent = (about = {}) => ({ id: "build@team", name: "Builder", rig: "team", pod: "dev", app: "claude-code", state: "running", capabilities: { conversation: true },
   about: { activity: "idle", lastActivity: "2026-12-23T11:30:00.000Z", ...about } });
 
-test("the words: PM's, in one place, and none says what the command is or that the agent waits for work", () => {
+test("the words, in one place, and none says what the command is or that the agent waits for work", () => {
   assert.equal(BG_WORDS.state, "Idle · background command active");
   assert.equal(BG_WORDS.why, "Idle at its prompt with a background command active. OpenRig cannot identify the command or tell whether it is making progress.");
   assert.equal(BG_WORDS.queue("40 seconds ago"), "Queue checked 40 seconds ago.");
@@ -62,7 +62,7 @@ test("the state: 'Idle · background command active', still Idle in every count;
 // buildModel reads the viewer's clock: a check made just now, by it.
 const checkedNow = (agoMs) => ({ queueCheck: { at: iso(Date.now() - agoMs), until: iso(Date.now() - agoMs + 120_000) } });
 
-test("PM's case: only a queue wait. The background label, and the queue check said as a read", () => {
+test("only a queue wait: the background label, and the queue check said as a read", () => {
   const a = agent({ background: checked(40_000) });
   assert.deepEqual(backgroundNote(a, NOW), { why: BG_WORDS.why, queue: "Queue checked 40 seconds ago." });
   const m = buildModel({ hereName: "Bench", agents: [agent({ background: checkedNow(40_000) })] });
@@ -70,14 +70,14 @@ test("PM's case: only a queue wait. The background label, and the queue check sa
   assert.equal(m.rows[0].kind, "idle");
 });
 
-test("PM's case: a real job beside a queue read. The same words: nothing says which it is", () => {
+test("a real job beside a queue read gets the same words, and nothing says which it is", () => {
   // Core can't tell a test run plus a queue list from a queue wait, so Studio can't either: the label stays, the read is said as a read.
   const row = buildModel({ hereName: "Bench", agents: [agent({ background: checkedNow(15_000) })] }).rows[0];
   assert.equal(row.words, BG_WORDS.state);
   assert.match(row.stateTitle ?? "", new RegExp(`^${BG_WORDS.why.replace(/[.]/g, "\\.")} Queue checked 1[56] seconds ago\\.$`));
 });
 
-test("PM's case: the check-in expires while the shell is still live. The label stays; the queue line goes, even from a kept read", () => {
+test("the queue check expires while the shell is still live: the label stays; the queue line goes, even from a kept read", () => {
   const b = checked(40_000);
   assert.equal(queueLine(b, NOW + 79_000), "Queue checked 1 min ago.");
   assert.equal(queueLine(b, NOW + 80_000), "", "at the window's end");
@@ -86,7 +86,7 @@ test("PM's case: the check-in expires while the shell is still live. The label s
   assert.equal(queueLine({ queueCheck: { at: iso(NOW - 900), until: iso(NOW + 60_000) } }, NOW), "Queue checked 1 second ago.");
 });
 
-test("PM's case: the shell ends, or the evidence is unavailable. No background line is kept", () => {
+test("the shell ends, or the evidence is unavailable: no background line is kept", () => {
   assert.equal(backgroundNote(agent(), NOW), null);
   const ended = buildModel({ hereName: "Bench", agents: [agent()] }).rows[0];
   assert.match(ended.words, /^Idle (for|since)/); assert.equal(ended.stateTitle, undefined);
