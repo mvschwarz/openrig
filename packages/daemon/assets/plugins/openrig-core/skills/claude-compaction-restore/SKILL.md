@@ -278,7 +278,7 @@ The next restore map links this note, which keeps the chain unbroken.
 
 ## Then resume
 
-Before resuming older work, apply [queue-handoff's receiver check](../queue-handoff/SKILL.md#before-resuming-older-or-parked-work).
+Before resuming older work, apply [queue-handoff's receiver check](../queue-handoff/SKILL.md#before-resuming-older-or-parked-work); when that skill is unavailable, use `refocusing`'s inline rule; a missing skill is not a stop.
 
 Resume the outcome selected by the user's current instructions, standing duties and assigned work. Use existing
 task records, decisions and your recap to recover the next useful action, remaining constraints and evidence
