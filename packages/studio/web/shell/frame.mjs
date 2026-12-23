@@ -117,6 +117,9 @@ export function mergeNetworkInfo(old, next) {
     changed = true;
     if (next?.[k] === undefined) delete info[k]; else info[k] = next[k];
   }
+  // This Studio's own name (the header's "OpenRig Studio · <name>") moves with the same read: a computer that joins a network takes the
+  // name the network gives it, and an open page says it without a reload. Only a name a read gives replaces it; a read without one keeps it.
+  if (typeof next?.workspace === "string" && next.workspace.trim() && next.workspace !== info.workspace) { info.workspace = next.workspace; changed = true; }
   return { info, changed };
 }
 

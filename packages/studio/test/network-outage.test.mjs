@@ -175,3 +175,14 @@ test("a Restart whose stop Core didn't answer in time keeps the agent held; a se
   const again = await fetch(`${r.origin}/api/studio/agents/dev-qa%40team/restart`, { method: "POST", headers: { "content-type": "application/json", origin: r.origin }, body: "{}" });
   assert.equal(again.status, 409, "held: Core may still be stopping it"); assert.equal(stops, 1);
 });
+
+// A computer that joins a network takes the name the network gives it ("Computer 1"); an open page's periodic read carries it, so the
+// header says it without a reload. A read without a name keeps the one it has.
+test("an open page takes this Studio's new name from its periodic read, and a read without one keeps it", () => {
+  const joined = mergeNetworkInfo({ workspace: "linux-box-7", network: true }, { workspace: "Computer 1", network: true });
+  assert.deepEqual([joined.changed, joined.info.workspace], [true, "Computer 1"]);
+  assert.equal(mergeNetworkInfo(joined.info, { workspace: "Computer 1", network: true }).changed, false, "the same name: nothing redraws");
+  const none = mergeNetworkInfo(joined.info, { network: true });
+  assert.deepEqual([none.changed, none.info.workspace], [false, "Computer 1"], "no name in the read: the name stays");
+  assert.equal(mergeNetworkInfo(joined.info, { workspace: "  ", network: true }).info.workspace, "Computer 1", "a blank one isn't a name");
+});
