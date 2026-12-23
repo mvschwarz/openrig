@@ -16,10 +16,12 @@ import "../kit/drawer.mjs";     // <or-drawer>: the one drawer (beside for readi
 import "../kit/menu.mjs";       // <or-menu>: the account menu
 import { installSearchKey } from "../kit/search-key.mjs";   // "/" to the page's search (kit 1.13.0)
 import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtml, chooserOf, siteLinks, mergeExposed, mergeNetworkInfo, productLabel } from "./frame.mjs";
+import { titleSync } from "./title.mjs";   // the Needs-you count in the tab title and the opt-in app-icon badge
+import { liveClient } from "../live.mjs";   // the page's one Live stream, shared with the places
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
+const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity, iconBadgeWhy: "" };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
@@ -201,7 +203,8 @@ function headerNodes() {
   const shown = mp ? { ...links, account: "" } : links;
   return placesNodes() + helpHtml(links.help)
     + accountHtml({ email: viewerEmail(), name: S.info.me?.name ?? "", links: shown,
-      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp });
+      choosable: !!S.info.choosable, viewing: viewingHtml(), mode: !mp,
+      iconBadge: { supported: title.supported, on: title.isOn(), why: S.iconBadgeWhy } });
 }
 /** Replace the shell's children that carry one of these slots; the rest (tools, sidebar, page, drawer) are left as they are. */
 function setSlots(slots, html) {
@@ -237,7 +240,16 @@ function drawStrip() {
   const cur = parse().place.id, sh = shell();
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
   sh.querySelector(":scope > [slot=sidebar]")?.insertAdjacentHTML("beforebegin", toolsHtml(shownPlaces(), cur, S.badges, icon));
+  title.apply(S.badges.needs);   // the title and the icon take the same value the strip just drew, whatever wrote it
 }
+// The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
+// events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+const title = titleSync({
+  read: () => { const p = PLACES.find((x) => x.id === "needs");
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+  live: liveClient(globalThis),
+});
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is
 // 'KIND · name' ('LEARNED.md · Testing', 'DECIDED', 'result.md'), then Open in Files or Open full, and ✕; Esc closes it.
@@ -425,7 +437,7 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (!signal.aborted && n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted) return; if (p.id === "needs") title.markRead(); if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
 }
 
 // ---------- events ----------
@@ -454,6 +466,12 @@ document.addEventListener("studio-person-changed", async () => {
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
+// The icon-badge switch: one change, the one moment a permission may be asked (where the platform needs one); refused, it goes
+// back off and the menu says why.
+document.addEventListener("change", (e) => {
+  const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+});
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;
   if (t.dataset.updateReload !== undefined) {   // the update band's: carry only into a version that puts the words back
