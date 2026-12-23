@@ -253,6 +253,9 @@ then names the notice, and `rig whoami` names it too, so the seat can read it ag
 - **A notice that can't be written now** is the binding's last error, and the next pass tries again. Work still comes in
   meanwhile.
 - **OpenRig records delivery, not reading:** a notice counts as read only once the seat claims it or closes it itself.
+- **The notice is information, not work,** so the stuck sweep files no finding about it, however long it waits unread,
+  and `rig queue show` promises no sweep for it. A seat that runs only while its person is in it can leave it for that
+  person's next visit. Requests from the network, and any other work the seat is given, still get their findings.
 
 1. It lists the participant's own items on the hub, claims each pending one, and creates a local queue item for the
    seat's current address. The local item comes from OpenRig itself, and it says where the work came from first: its

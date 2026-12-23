@@ -40,6 +40,7 @@ import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSucce
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { allRegistryEntries, loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -804,10 +805,15 @@ function isRosterNotice(item: QueueItem): boolean {
   return isRosterReadyNotice({ qitem_id: item.qitemId, source_session: item.sourceSession });
 }
 
-/** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's
- *  roster-ready notice, which is information about the team, not work. Any already-owed wake keeps its recovery path. */
+function isNetworkNotice(item: QueueItem): boolean {
+  return isNetworkInstructionsNotice({ qitem_id: item.qitemId, source_session: item.sourceSession });
+}
+
+/** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's own
+ *  notices that are information, not work: the roster-ready notice, about the team, and a network's standing instructions,
+ *  given when a seat joins a network and again when its guidance changes. Any already-owed wake keeps its recovery path. */
 function isSweepExempt(item: QueueItem): boolean {
-  return isFindingRow(item) || isRosterNotice(item);
+  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item);
 }
 
 /** Without OWNER history a receipt has no recipient/episode key. A simple
@@ -846,6 +852,7 @@ function deliveryResolutionEvidence(
     return `source closed (${row.state})`;
   }
   if (isRosterNotice(row)) return "source is OpenRig's roster-ready notice: information about the team, not work";
+  if (isNetworkNotice(row)) return "source is OpenRig's standing instructions for a network: information to read, not work";
   // An agent's claim/park resolves its failed wake or unclaimed work, not the
   // separate notification owed to a person while that agent is waiting on them.
   if (kind !== "undelivered-human-notice") {
