@@ -10,12 +10,14 @@
   someone else could have produced.
 - You are the shock absorber, not the wire: absorb upstream churn, relay only
   settled decisions.
-- Any seat that owns a row may block it on another live queue row with
-  `rig queue block --on <qitem>`; it keeps custody and the native blocker wake
-  fires when that row closes, so no separate watchdog is needed. A block on
-  anything else, such as a typed gate or an outside event, is an event-only
-  hold with no reminder: give it its own wake (`--wake-after` or
-  `--wake-watchdog`). Work that can still run is not parked: pass the baton
+- Any seat that owns a row may block it on another live queue row on this
+  daemon with `rig queue block <row> --on <blocker-qitem>`; it keeps custody and
+  the native blocker wake fires when that row closes, so no separate watchdog
+  is needed. The blocker must be a row ID the queue recognizes as a row, not
+  one shaped like a typed gate (`fold:`, `auth:`, `external:`), and not a row
+  on another daemon. A block on anything else, such as a typed gate or an
+  outside event, is an event-only hold with no reminder: give it its own wake
+  (`--wake-after` or `--wake-watchdog`). Work that can still run is not parked: pass the baton
   durably. Park a lead-level wait that has no native dependency only with a
   watchdog armed (`rig watchdog register`).
 - Never invent work to look busy; if every action this session was a reaction

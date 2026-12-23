@@ -18,4 +18,10 @@ describe("factory orch-lead shipped CRAFT parking guidance", () => {
     expect(text).toContain("rig queue block");
     expect(text).toContain("native blocker wake");
   });
+
+  it("names the row being blocked and the limits of the native wake", () => {
+    expect(text).toContain("rig queue block <row> --on <blocker-qitem>");
+    expect(text).toContain("on this daemon");
+    expect(text).toContain("`external:`");
+  });
 });
