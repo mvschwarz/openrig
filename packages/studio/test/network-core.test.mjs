@@ -68,6 +68,7 @@ test("this machine's own seat listed under another address (its location named a
   assert.equal(n.matchSeats([MOVED, ANSWERER]).ids.length, 1, "never placed under another machine either");
   assert.equal(n.addressFor("con_lead"), null); assert.equal(n.idFor("con_lead"), null);
   assert.equal(n.addressFor("con_answerer"), ANSWERER, "another agent's connection still names it");
+  assert.deepEqual(r.ownConnectionNames, { con_lead: "workshop-lead" }, "its listed name by its connection, for About");
 });
 
 test("agents: the network's agents through the lead's binding; own seat and people's Studios left out; the network's id and the agent a send comes from", async () => {

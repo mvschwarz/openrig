@@ -730,11 +730,14 @@ export function ownHubSeats(bindings, ownSessions) {
   return list.filter((b) => b && own.has(b.localSession) && typeof b.hubSeat === "string" && b.hubSeat).map((b) => b.hubSeat.slice(0, 200));
 }
 // The lead's network, as the page says it ("Northwind, as northwind-lead"): the module's network name, and the display name the module lists
-// for the lead's own hub seat (ownNames: { hubSeat: label }, optional), without the network's label suffix. Never the hub address itself.
-export function leadNetworkOf(r, seats) {
+// for the lead's own hub seat (ownNames: { hubSeat: label }, else ownConnectionNames: { connectionId: label }, by the lead binding's
+// connections), without the network's label suffix. Never the hub address itself.
+export function leadNetworkOf(r, seats, connections = []) {
   if (!r || typeof r !== "object") return null;
-  const own = r.ownNames && typeof r.ownNames === "object" && !Array.isArray(r.ownNames) ? r.ownNames : null;
-  const listed = own ? seats.map((s) => own[s]).find((x) => typeof x === "string" && x.trim()) : null;
+  const map = (/** @type {any} */ v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
+  const own = map(r.ownNames), byConn = map(r.ownConnectionNames);
+  // By the binding's address, else by its connection (a seat the network lists under an address the binding doesn't hold).
+  const listed = [...(own ? seats.map((s) => own[s]) : []), ...(byConn ? connections.map((c) => byConn[c]) : [])].find((x) => typeof x === "string" && x.trim()) ?? null;
   const as = listed ? splitRosterName(listed.trim()).name : null;
   const safe = (x) => typeof x === "string" && x && !/@|\bcus-/.test(x) ? x : null;   // a hub address never reaches the page
   return { name: safe(str(r.network?.name)), as: safe(str(as)) };
@@ -1643,6 +1646,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // This workspace's lead's own network binding(s) (Core GET /api/network/bindings): the hub seat(s) it's
   // listed under. Any read failure: none (no fold, no alias; never guessed).
+  // The same bindings' connections (Core's connectionId): About finds the lead's listed name by them when its address moved.
+  const leadConnections = (/** @type {any} */ r) => {
+    const list = Array.isArray(r?.body) ? r.body : r?.body?.bindings;
+    if (!cfg.lead || r?.status !== 200 || !Array.isArray(list)) return [];
+    return list.filter((b) => b && b.localSession === cfg.lead && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
+  };
   const leadHubSeats = async (r0 = null) => {
     if (!cfg.lead) return [];
     const r = r0 ?? await daemon("/api/network/bindings");
@@ -1948,8 +1957,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
 
   // Network names enrich the next roster read; a slow network never holds the local list.
   let leadNetCache = null, leadNetKey = "", leadNetFlight = null;
-  const refreshLeadNetwork = (seats) => {
-    const key = JSON.stringify(seats);
+  const refreshLeadNetwork = (seats, connections = []) => {
+    const key = JSON.stringify([seats, connections]);
     if (key !== leadNetKey) { leadNetKey = key; leadNetCache = null; }
     const last = leadNetCache;
     if (seats.length && net && !leadNetFlight) {
@@ -1958,7 +1967,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try {
           const r = await Promise.race([Promise.resolve().then(() => net.agents()), new Promise((_, no) => { timer = setTimeout(() => no(new Error("slow")), 4000); })]);
           // The module answers a failure as {agents: [], why}; that keeps the last good name for these bindings.
-          if (leadNetKey === key && !(r && typeof r === "object" && r.why)) leadNetCache = leadNetworkOf(r, seats);
+          if (leadNetKey === key && !(r && typeof r === "object" && r.why)) leadNetCache = leadNetworkOf(r, seats, connections);
         } catch { /* Keep the last known name for these same bindings. */ }
         finally { clearTimeout(timer); leadNetFlight = null; }
       })();
@@ -2004,7 +2013,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const b = bound ?? { status: 0, body: null };
         const seats = await leadHubSeats(b);
         if (b.status === 200) { ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id)); ownConnectionsCache = ownHubConnections(b.body, r.agents.map((a) => a.id)); }
-        const leadNet = refreshLeadNetwork(seats);
+        const leadNet = refreshLeadNetwork(seats, leadConnections(b));
         const bySession = new Map(); for (const n of nodes ?? []) for (const k of [n.canonicalSessionName, n.sessionName]) if (typeof k === "string" && k && !bySession.has(k)) bySession.set(k, n);
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));
         const agents = r.agents.map((a, i) => {

@@ -333,15 +333,19 @@ export default function createCoreNetwork(cfg, deps = {}) {
 
   // One roster as the page's list of network agents (a fresh read, or the last good one when the hub can't be read).
   function agentListOf(t) {
-    const own = ownSeats(), conns = ownConnections(), ownNames = {}, agents = [];
-    for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+    const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
+    for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
+      ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
+      const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
+    }
     for (const s of membersOf(t.team)) {
       const session = s.session;
       if (!onNetwork(session, t.network.id) || session === t.hubSeat || ownSeat(own, conns, session, s.connection) || s.caveat === STUDIO_CAVEAT) continue;
       // A person's own seat (the hub's sender seat for a person: person-<16> for the owner, person-<16>-<6> for a member's membership,
       // the hub's connections code) is how agents reach that person, never an agent: the person is on People.
       if (PERSON_SEAT.test(session)) continue;
-      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, bounded: true }; }
+      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
       agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
@@ -355,7 +359,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // page's to say (matchSeats places it).
     for (const a of agents) delete a._seat;
     const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ...incomplete };
+    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...incomplete };
   }
 
   return {

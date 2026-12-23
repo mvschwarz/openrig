@@ -180,6 +180,9 @@ test("own agents are folded INSIDE the network module by their explicit bindings
   assert.deepEqual(ownHubConnections(C, ["lead@team", "dev-qa@team"]), ["con_lead"]);
   assert.deepEqual(ownHubConnections({ bindings: C }, ["lead@team"]), ["con_lead"]);
   for (const bad of [null, {}, "x"]) assert.deepEqual(ownHubConnections(bad, ["lead@team"]), [], String(bad));
+  // About's "as <listed name>": by the binding's address, else by its connection when the network lists the lead under a moved address.
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: { "lead@team@north-box": "Team lead" }, ownConnectionNames: { con_lead: "Team lead" } }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: "Team lead" });
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: {} }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: null }, "nothing listed: no name");
   // The host hands the module its function, and no longer filters by any session itself (the module never sends one to the host).
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache, ownConnections: \(\) => ownConnectionsCache \}\)/);
