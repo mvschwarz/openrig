@@ -229,8 +229,9 @@ interface SeatHandoverMutationResult {
   restorePacket?: { status: "unconfirmed" | "accepted"; reason: string; firstInput?: { path: string; submission: "unconfirmed" }; consumption?: "unconfirmed" };
   /** #2456: the required startup files the successor started without, where a start would have failed. */
   startedWithoutRequired?: string[];
-  /** #2985: this handover adopted the running successor of an earlier failed one (`--recover`). */
-  recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
+  /** #2985: this handover adopted the running successor of an earlier failed one (`--recover`). One that left no record
+   *  (`evidence: "live_process"`) has no attempt, and its step, code and time are unknown (null). */
+  recoveredFrom?: { attemptId: string | null; failedStep: string | null; failureCode: string | null; failedAt: string | null; evidence?: "live_process" };
   sideEffects: {
     departingSessionKilled: false;
     /** Absent from an older daemon, whose receipt reported both side effects as a fixed false. */
@@ -598,6 +599,11 @@ function printHumanHandoverResult(result: SeatHandoverMutationResult): void {
   if (result.recoveredFrom) {
     // #2985: the successor was adopted as it runs; the recovery typed nothing into its pane.
     const r = result.recoveredFrom;
+    if (r.evidence) {
+      console.log("Adopted the running successor of a handover that left no record, proven from its process; its conversation was kept and nothing was typed into its pane.");
+      console.log("Whether that handover delivered its context packet isn't recorded; none was delivered now.");
+      return;
+    }
     console.log(`Adopted the running successor of the handover that failed at "${r.failedStep}" (${r.failureCode}, ${r.failedAt}); its conversation was kept and nothing was typed into its pane.`);
     if (!result.sideEffects.startupContextDelivered && result.restorePacket?.status !== "unconfirmed" && result.source.mode !== "fork") {
       console.log("The context packet that handover didn't deliver was not delivered now either: the successor started without it.");
@@ -953,7 +959,7 @@ Examples:
     .option("--operator <address>", "Operator initiating the handover")
     .option("--expect-occupant <generation>", EXPECT_OCCUPANT_HELP)
     .option("--dry-run", "Plan the handover without changing topology")
-    .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
+    .option("--recover", "Adopt the running Claude Code or Codex successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")
     .description("Hand a seat to a successor (two-phase). Pass --dry-run to plan without changing topology.")
     .addHelpText("after", `
@@ -2822,7 +2828,7 @@ export function handoverCommand(depsOverride?: SeatDeps): Command {
     .option("--operator <address>", "Operator initiating the handover")
     .option("--expect-occupant <generation>", EXPECT_OCCUPANT_HELP)
     .option("--dry-run", "Plan the handover without changing topology")
-    .option("--recover", "Adopt the running successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
+    .option("--recover", "Adopt the running Claude Code or Codex successor of a handover that failed after launching it, keeping its conversation (needs --reason; not with --source or --dry-run)")
     .option("--json", "JSON output for agents")
     .description("Hand a seat to a successor: create -> deliver context -> verify continuity -> rebind")
     .addHelpText("after", `

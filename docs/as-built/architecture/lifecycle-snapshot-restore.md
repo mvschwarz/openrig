@@ -371,7 +371,7 @@ cited here by number with the code that carries them):
   `rig restore-packet` below. The rebuild source primes from the seat's
   durable chain (`buildRebuildPrimingChain`, `rebuild-priming-chain.ts:22`).
 - **Seat handover recovery** (#2985, #2861) — a handover that fails after
-  the in-place respawn with its Claude successor launched records the attempt
+  the in-place respawn with its Claude or Codex successor launched records the attempt
   in `seat_handover_attempts` (migration 167; `seat-handover-attempts.ts`):
   the generation it reserved, the pane, the session id it generated for
   the launch and its frozen executable (a `#!` script or not, #2341).
@@ -403,6 +403,20 @@ cited here by number with the code that carries them):
   Claude), but only when a second sample,
   `UNPROVABLE_CONFIRM_MS` (3 s) later, finds the same foreground: a `#!`
   wrapper in its start window has not yet exec'd or started its Claude.
+  A Codex successor's attempt is recorded too, with its thread when the
+  launch captured one, else none. Its proof (`proveCodexSuccessor`) is the
+  only-pane rule, one foreground Codex in two samples
+  (`verifyCodexPaneProcess`), and its launch environment
+  (`readNativeProcessLaunch`, read transiently) naming the reserved
+  `OPENRIG_OCCUPANT_GENERATION` and the seat's `OPENRIG_NODE_ID`. Its
+  conversation is the captured thread, else it is read after the commit as
+  a discovered session's is (`captureDiscoveredResumeToken`), else it is
+  said to be unread. With no recorded attempt, a Codex seat's attempt is
+  built in memory from the bound pane (`codexUnrecordedAttempt`): a
+  generation never registered for the node, the node and session names in
+  the environment, and a launch naming no conversation. It is never stored.
+  `recoveredFrom` is then `{ attemptId: null, evidence: "live_process" }`
+  with null step, code and time, and `continuity_outcome` stays NULL.
   The result and
   `seat.handover_completed` carry `recoveredFrom`. Codes: 404
   `no_handover_to_recover`, 409 `handover_attempt_superseded` and

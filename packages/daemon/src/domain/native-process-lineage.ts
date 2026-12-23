@@ -281,6 +281,12 @@ export function codexProcessResumeToken(row: Pick<NativeProcessRow, "argv"> & Pa
   return argv ? codexConversationToken(argv.slice(1), "resume", true) : undefined;
 }
 
+/** Whether a Codex process's own argv names a conversation (a `resume` or a `fork`): undefined when its argv can't be read. */
+export function codexProcessNamesConversation(row: Pick<NativeProcessRow, "argv"> & Partial<NativeProcessRow>): boolean | undefined {
+  const argv = codexProcessArgv(row)?.slice(1);
+  return argv ? codexConversationToken(argv, "resume", true) !== undefined || codexConversationToken(argv, "fork", true) !== undefined : undefined;
+}
+
 function validNativeArgv(row: Pick<NativeProcessRow, "argv"> & Partial<NativeProcessRow>): row is { argv: string[] } {
   let bytes = 0;
   return Array.isArray(row.argv) && row.argv.length > 0 && row.argv.length <= 4096

@@ -974,7 +974,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
     expect(discoveryRepo.getDiscoveredSession(row.id)?.claimedNodeId).toBe(other.id);
   });
 
-  it("a Codex seat's finalization refusal records no attempt and offers no --recover, which adopts Claude only (#2861 item 2)", async () => {
+  it("a Codex seat's finalization refusal records the attempt and leads with --recover, as a Claude seat's does (#2861 item 2)", async () => {
     const { rig, node } = seedSeat();
     const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "codex" });
     const exited = sessionRegistry.registerSession(other.id, "dev-other@seat-rig");
@@ -986,8 +986,9 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
 
     expect(result).toMatchObject({ ok: false, code: "discovered_not_active" });
     if (result.ok) throw new Error("expected a refusal");
-    expect(result.guidance).not.toContain("--recover");
-    expect(openHandoverAttempt(db, node.id)).toBeNull();
+    expect(result.guidance).toContain("rig seat handover 'dev-impl@seat-rig' --recover");
+    expect(openHandoverAttempt(db, node.id)).toMatchObject({ runtime: "codex", pane: "%9", failedStep: "finalize", failureCode: "discovered_not_active",
+      resumeToken: "post-launch-tok" });
   });
 
   it("discovered-source adoption does not reclaim an archived owner's pane (#2861)", async () => {
