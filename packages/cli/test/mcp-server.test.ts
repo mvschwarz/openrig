@@ -13,9 +13,11 @@ function mockClient(overrides?: {
   get?: (path: string) => Promise<DaemonResponse>;
   post?: (path: string, body?: unknown, options?: { timeoutMs?: number }) => Promise<DaemonResponse>;
   postText?: (path: string, text: string, contentType?: string, extraHeaders?: Record<string, string>) => Promise<DaemonResponse>;
+  getBytes?: (path: string) => Promise<DaemonResponse<Uint8Array>>;
 }): DaemonClient {
   const client = new DaemonClient("http://127.0.0.1:9999");
   client.get = overrides?.get ?? vi.fn(async () => ({ status: 200, data: { status: "ok" } }));
+  client.getBytes = overrides?.getBytes ?? vi.fn(async () => ({ status: 404, data: new Uint8Array() }));
   client.post = overrides?.post ?? vi.fn(async () => ({ status: 200, data: { status: "ok" } }));
   client.postText = overrides?.postText ?? vi.fn(async () => ({ status: 200, data: { valid: true, errors: [] } }));
   return client;
@@ -365,6 +367,43 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("rig_artifact_read gives an image up to 2 MiB as MCP image content beside its text, read through the same root and path; other files and larger images stay text only", async () => {
+    const chart = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const sizes: Record<string, number> = { "chart.png": chart.length, "huge.png": 2 * 1024 * 1024 + 1, "report.pdf": 40, "photo.JPG": chart.length };
+    const getFn = vi.fn(async (p: string) => {
+      const item = /^\/api\/queue\/(q-[a-z]+)$/.exec(p);
+      if (item) return { status: 200, data: { qitemId: item[1], state: "done", evidenceRef: `/shared/proof/${({ "q-chart": "chart.png", "q-huge": "huge.png", "q-pdf": "report.pdf", "q-photo": "photo.JPG" } as Record<string, string>)[item[1]!]}` } };
+      if (p === "/api/files/roots") return { status: 200, data: { roots: [{ name: "proof", path: "/shared/proof" }] } };
+      const read = /^\/api\/files\/read\?root=proof&path=(.+)$/.exec(p);
+      if (read) { const name = decodeURIComponent(read[1]!); return { status: 200, data: { root: "proof", path: name, binary: true, size: sizes[name] } }; }
+      return { status: 404, data: {} };
+    });
+    const bytesFn = vi.fn(async (p: string) => p === "/api/files/asset?root=proof&path=chart.png" || p === "/api/files/asset?root=proof&path=photo.JPG"
+      ? { status: 200, data: new Uint8Array(chart) } : { status: 404, data: new Uint8Array() });
+    await setup({ get: getFn, getBytes: bytesFn });
+    const shown = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-chart" } });
+    expect(shown.structuredContent).toMatchObject({ available: true, binary: true, path: "chart.png" });
+    const content = shown.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+    expect(content.map((part) => part.type)).toEqual(["text", "image"]);
+    expect(content[1]).toEqual({ type: "image", data: chart.toString("base64"), mimeType: "image/png" });
+    // The extension is matched whatever its case.
+    const photo = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-photo" } });
+    expect((photo.content as Array<{ type: string; mimeType?: string }>)[1]).toMatchObject({ type: "image", mimeType: "image/jpeg" });
+    // Past the cap, and a file that isn't an image, the bytes aren't read and the answer is text only, as before.
+    for (const qitemId of ["q-huge", "q-pdf"]) {
+      const text = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId } });
+      expect((text.content as Array<{ type: string }>).map((part) => part.type)).toEqual(["text"]);
+      expect(text.structuredContent).toMatchObject({ available: true, binary: true });
+    }
+    expect(bytesFn.mock.calls.map(([p]) => p)).toEqual(["/api/files/asset?root=proof&path=chart.png", "/api/files/asset?root=proof&path=photo.JPG"]);
+    // A read of the picture that fails leaves the text answer.
+    bytesFn.mockRejectedValueOnce(new Error("socket hang up"));
+    const failed = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-chart" } });
+    expect(failed.isError).toBeFalsy();
+    expect((failed.content as Array<{ type: string }>).map((part) => part.type)).toEqual(["text"]);
+    await cleanup();
   });
 
   it("rig_artifact_read returns a code-result manifest's exact pair as codeResult, and every other file as before", async () => {

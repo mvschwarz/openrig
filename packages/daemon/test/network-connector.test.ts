@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -18,7 +18,7 @@ import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } fro
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -40,6 +40,8 @@ const IDS = { connection: CONNECTION, network: NETWORK };
 /** Another agent on the participant's network, which the participant may send to, and its connection. */
 const PEER = PARTICIPANT.replace(/^alex/, "sam");
 const PEER_CONNECTION = "con_sam";
+/** A PNG's first bytes, which the network hub types an image by. */
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 class FakeHub {
   readonly items = new Map<string, HubItem & { notes: string[] }>();
@@ -96,6 +98,32 @@ class FakeHub {
   /** Runs while a rig_policy read waits on the hub, before it answers. */
   duringPolicy: (() => void) | null = null;
   policyCalls = 0;
+  /** A hub whose rig_queue_update declares attachments: it keeps one file with an answer, as the network hub does (images
+   *  by their first bytes, up to 2 MiB, the same bytes on the same item as one file), after the close itself lands. */
+  takesFiles = false;
+  /** The files kept with each item, as rig_queue_show lists them, with their bytes. */
+  readonly files = new Map<string, Array<HubAttachment & { data: Buffer }>>();
+  /** What each close sent as files, by item. */
+  readonly closeFiles = new Map<string, Array<{ name: string; data: string }> | undefined>();
+  /** A file this hub refuses whatever it is, with this code and these words. */
+  refuseFile: { code: string; message: string } | null = null;
+
+  private keepFiles(id: string, sent: Array<{ name: string; data: string }>): HubCloseResult {
+    const result: HubCloseResult = { attachments: [], attachmentsRefused: [] };
+    for (const file of sent) {
+      const data = Buffer.from(file.data, "base64");
+      if (this.refuseFile) { result.attachmentsRefused.push({ name: file.name, ...this.refuseFile }); continue; }
+      if (data.length > 2 * 1024 * 1024) { result.attachmentsRefused.push({ name: file.name, code: "file_too_large", message: `${file.name} is too big. The answer went without it.` }); continue; }
+      if (!data.subarray(0, 8).equals(PNG_SIGNATURE)) { result.attachmentsRefused.push({ name: file.name, code: "file_kind", message: `${file.name} can't travel with an answer yet. The answer went without it.` }); continue; }
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      const kept = this.files.get(id) ?? [];
+      if (!kept.some((f) => f.sha256 === sha256)) kept.push({ id: `att-${sha256.slice(0, 16)}`, name: file.name, mimeType: "image/png", size: data.length, sha256, data });
+      this.files.set(id, kept);
+      const { data: _data, ...record } = kept.find((f) => f.sha256 === sha256)!;
+      result.attachments.push(record);
+    }
+    return result;
+  }
 
   private get self(): { address: string; connection: string; network: string } {
     return this.you ?? { address: PARTICIPANT, ...IDS };
@@ -144,7 +172,8 @@ class FakeHub {
           await new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new HubError("unavailable", "The hub couldn't be reached: closed")), { once: true }));
         }
         const { notes: _notes, ...item } = get(id);
-        return { ...item };
+        const kept = this.files.get(id);
+        return { ...item, ...(kept?.length ? { attachments: kept.map(({ data: _data, ...record }) => record) } : {}) };
       },
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
@@ -167,7 +196,11 @@ class FakeHub {
         for (const waiting of this.items.values()) if (waiting.state === "blocked" && waiting.blockedOn === id) {
           Object.assign(waiting, { state: this.beforeBlocks.get(waiting.qitemId) ?? "in-progress", blockedOn: null });
         }
+        this.closeFiles.set(id, input.attachments);
+        // The close lands first; then the files are kept or refused, and the answer says which.
+        const files = this.takesFiles && input.attachments?.length ? this.keepFiles(id, input.attachments) : undefined;
         if (this.loseCloseAnswer.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        return files;
       },
       // Asked without a rig, as the connector asks: the members the participant may address, each with its connection, and
       // the participant itself.
@@ -213,7 +246,7 @@ class FakeHub {
       },
       offers: async (_tool, property) => {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
-        return property === undefined || (property === "requesterOf" && this.requesterQuestions);
+        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles);
       },
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
@@ -249,6 +282,16 @@ describe("a refused hub call's explanation", () => {
       expect(error.message).not.toContain("{");
     }
     expect(refused("").message).toBe("The hub refused this call.");
+  });
+});
+
+describe("the files a hub names with an answer", () => {
+  it("are the records with an id and a sha256, read as the hub gives them; anything else is left out", () => {
+    const record = { id: "att-0123456789abcdef", name: "chart.png", mimeType: "image/png", size: 300, sha256: "a".repeat(64), createdAt: "2026-12-23T18:00:00.000Z" };
+    expect(hubAttachments([record, { name: "no-id.png" }, null, "x", { id: "att-1" }]))
+      .toEqual([{ id: record.id, name: "chart.png", mimeType: "image/png", size: 300, sha256: record.sha256 }]);
+    expect(hubAttachments(undefined)).toEqual([]);
+    expect(hubAttachments({ id: "att-1", sha256: "b" })).toEqual([]);
   });
 });
 
@@ -355,6 +398,147 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
+  });
+
+  describe("a file with an answer", () => {
+    let root: string;
+    let outside: string;
+    /** A PNG of `size` bytes in `dir`. */
+    const png = (dir: string, name: string, size = 64) => {
+      const file = join(dir, name);
+      writeFileSync(file, Buffer.concat([PNG_SIGNATURE, Buffer.alloc(Math.max(0, size - PNG_SIGNATURE.length), 7)]));
+      return file;
+    };
+    beforeEach(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-root-")));
+      outside = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-outside-")));
+      deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }];
+    });
+    afterEach(() => {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    });
+    /** Take one hub item, and close its local item as the seat is told to, naming this file (or none). */
+    const answer = async (bindingId: string, hubId: string, evidenceRef: string | null) => {
+      hub.add(hubId);
+      await pass(bindingId);
+      const [local] = runs(hubId);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on",
+        resolution: "The chart is attached.", ...(evidenceRef ? { evidenceRef } : {}) });
+      return local!.qitemId;
+    };
+    const lastNote = (qitemId: string) => repo.listTransitions(qitemId).at(-1);
+
+    it("on a hub that keeps files, new work says how to send one image, and the close sends only the file it names, which the seat hears went", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      hub.add("hub-f1");
+      await pass(b.id);
+      const [local] = runs("hub-f1");
+      const after = local!.body!.split("\n---\n")[1]!.split("\n");
+      expect(after[0]).toBe("The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one. The connector does not copy other notes, unrelated items or other files to the hub.");
+      expect(after[3]).toBe("To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only that file, and notes on this item whether it went.");
+      // Another image beside it, which the close doesn't name, never goes.
+      png(root, "other.png");
+      const chart = png(root, "chart.png", 300);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The chart is attached.", evidenceRef: chart });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-f1")).toMatchObject({ state: "done", resolution: "The chart is attached." });
+      const sent = hub.closeFiles.get("hub-f1")!;
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.name).toBe("chart.png");
+      expect(Buffer.from(sent[0]!.data, "base64").equals(readFileSync(chart))).toBe(true);
+      const kept = hub.files.get("hub-f1")!;
+      expect(kept.map((f) => f.name)).toEqual(["chart.png"]);
+      expect(lastNote(local!.qitemId)).toMatchObject({ actorSession: "daemon@kernel", state: "done",
+        transitionNote: `chart.png went with the answer (image/png, 300 bytes, ${kept[0]!.id}).` });
+      // Settled once: a later pass sends nothing more.
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+    });
+
+    it("the answer goes whatever becomes of the file, and the seat hears why one didn't go", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      mkdirSync(join(root, "dir"));
+      symlinkSync(outside, join(root, "dir", "out"));
+      const cases: Array<[string, string | null, string]> = [
+        ["hub-g1", png(outside, "secret.png"), "The answer went without secret.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)."],
+        ["hub-g2", (png(outside, "private.png"), join(root, "dir", "out", "private.png")), "The answer went without private.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)."],
+        ["hub-g3", (writeFileSync(join(root, "PROOF.md"), "# proof"), join(root, "PROOF.md")), "The answer went without PROOF.md: only a PNG, JPEG, GIF or WebP image can go with an answer."],
+        ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`],
+        ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: missing or unreadable."],
+        ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine."],
+      ];
+      // All taken in one pass and closed before the next, so that one pass reports every result.
+      for (const [hubId] of cases) hub.add(hubId);
+      await pass(b.id);
+      const locals = cases.map(([hubId]) => runs(hubId)[0]!.qitemId);
+      for (const [index, [, ref]] of cases.entries()) {
+        await repo.update({ qitemId: locals[index]!, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on",
+          resolution: "The chart is attached.", ...(ref ? { evidenceRef: ref } : {}) });
+      }
+      expect(await pass(b.id)).toMatchObject({ resultsSent: cases.length });
+      cases.forEach(([hubId, , words], index) => {
+        expect(hub.items.get(hubId)).toMatchObject({ state: "done", resolution: "The chart is attached." });
+        // Closed, and with no file.
+        expect(hub.closeFiles.has(hubId)).toBe(true);
+        expect(hub.closeFiles.get(hubId)).toBeUndefined();
+        expect(lastNote(locals[index]!)).toMatchObject({ actorSession: "daemon@kernel", transitionNote: words });
+      });
+      expect(hub.files.size).toBe(0);
+      // A close that names no file gets no note about one.
+      const plain = await answer(b.id, "hub-g7", null);
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-g7")).toBeUndefined();
+      expect(lastNote(plain)!.transitionNote ?? "").not.toMatch(/went with|went without/);
+    });
+
+    it("with no shared roots, no file goes; a hub that doesn't keep files gets the answer alone, in the old words", async () => {
+      const b = bind();
+      hub.add("hub-h1");
+      await pass(b.id);
+      const [local] = runs("hub-h1");
+      expect(local!.body).toContain("The connector does not copy other notes, unrelated items or files to the hub.");
+      expect(local!.body).not.toContain("--evidence-ref");
+      const chart = png(root, "chart.png");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done.", evidenceRef: chart });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closeFiles.has("hub-h1")).toBe(true);
+      expect(hub.closeFiles.get("hub-h1")).toBeUndefined();
+      expect(lastNote(local!.qitemId)!.transitionNote).toBe("The answer went without chart.png: this network's hub doesn't take files with answers.");
+      hub.takesFiles = true;
+      deps.filesAllowlist = () => [];
+      const none = await answer(b.id, "hub-h2", png(root, "chart2.png"));
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-h2")).toBeUndefined();
+      expect(lastNote(none)!.transitionNote).toBe("The answer went without chart2.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
+    });
+
+    it("a file the hub refuses still lets the answer land, and the seat hears the hub's own words", async () => {
+      hub.takesFiles = true;
+      hub.refuseFile = { code: "files_full", message: "chart.png didn't go: this network already holds the most files it can keep with answers. The answer went without it." };
+      const b = bind();
+      const local = await answer(b.id, "hub-r1", png(root, "chart.png"));
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-r1")).toMatchObject({ state: "done", resolution: "The chart is attached." });
+      expect(hub.closeFiles.get("hub-r1")).toHaveLength(1);
+      expect(lastNote(local)!.transitionNote).toBe(hub.refuseFile.message);
+    });
+
+    it("a close whose answer was lost is read back on the next pass, file included, and never sent twice", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-l1", png(root, "chart.png", 100));
+      hub.loseCloseAnswer.add("hub-l1");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      expect(lastNote(local)!.transitionNote ?? "").not.toMatch(/went with/);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l1")!;
+      expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${kept[0]!.id}).`);
+    });
   });
 
   it("a claim whose answer was lost: the next pass finds the item it holds and makes its one local item", async () => {
