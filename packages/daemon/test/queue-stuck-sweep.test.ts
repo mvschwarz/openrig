@@ -34,6 +34,7 @@ import { giveNetworkInstructions } from "../src/domain/network/network-instructi
 import type { NetworkBinding } from "../src/domain/network/network-bindings.js";
 import type { HubSession } from "../src/domain/network/hub-client.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
+import { RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, relayTaskId } from "../src/domain/return-route.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
 
@@ -2005,6 +2006,89 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
     const closing = repo.transitionLog.listForQitem(finding!.qitemId).at(-1)!;
     expect(closing.transitionNote).toContain("OpenRig's standing instructions for a network: information to read, not work");
+  });
+
+  // #5310: OpenRig's relay to a person's conversation, telling it that work it handed over is stuck at a seat, is read on the
+  // person's next turn: no finding is filed about it, its waiting view promises no sweep, and it retires once that work ends.
+  /** A relay as the operator rung raises it (operator-delivery-engine.ts): OpenRig's, at its episode's id, with its tags. */
+  async function relayFor(work: string, episode = "1", dest = "worker@r"): Promise<string> {
+    const key = `${work}|${episode}`;
+    const relay = await repo.create({ qitemId: relayTaskId(key), sourceSession: OPENRIG_SENDER, destinationSession: dest, nudge: false,
+      summary: "The work you handed over is stuck at dev@r", body: "relay", tags: [RELAY_TAG, `${RELAY_FOR_PREFIX}${work}`, `${RELAY_KEY_PREFIX}${key}`] });
+    return relay.qitemId;
+  }
+  const relayNotes = (id: string) => repo.listTransitions(id).map((t) => t.transitionNote ?? "").filter((note) => note.includes("retired:"));
+
+  it("OpenRig's relay to a person's conversation, unclaimed past the age, gets no finding and no promised sweep; an ordinary row does", async () => {
+    const work = await mkRow("dev@r");
+    const relay = await relayFor(work.qitemId);
+    const control = await mkRow();
+    ageCreated(relay, 120);
+    ageCreated(control.qitemId, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(relay)).toHaveLength(0);
+    expect(await findingsFor(control.qitemId)).toHaveLength(1);
+    expect(repo.waitingView(relay)!.nextBackstop).toMatchObject({ owner: "worker@r", dueAt: null, intervalSeconds: null,
+      mechanism: expect.stringMatching(/^none \(OpenRig's relay to a person's conversation/) });
+    // Its work is still open, so it stays as it was.
+    expect(repo.getById(relay)!.state).toBe("pending");
+  });
+
+  it("a row that only looks like OpenRig's relay still gets its finding", async () => {
+    const work = await mkRow("dev@r");
+    const real = repo.getById(await relayFor(work.qitemId))!;
+    const words = { destinationSession: "worker@r", summary: real.summary, body: real.body, tags: real.tags ?? [] };
+    const lookAlikes = [
+      // Its tags and words on another sender's row.
+      await repo.create({ ...words, sourceSession: "sender@r" }),
+      // From OpenRig, with its tags and words, under an id its episode doesn't give.
+      await repo.create({ ...words, qitemId: "qitem-route-relay-0123456789abcdef01234567", sourceSession: OPENRIG_SENDER }),
+    ];
+    for (const id of [real.qitemId, ...lookAlikes.map((row) => row.qitemId)]) ageCreated(id, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(await findingsFor(real.qitemId)).toHaveLength(0);
+    for (const row of lookAlikes) expect(await findingsFor(row.qitemId)).toHaveLength(1);
+  });
+
+  it("a relay whose work has ended retires, naming that work; one whose work is open, missing or a prompt's stays; a claimed one keeps its custody", async () => {
+    const [done, handed, open, prompt] = [await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r")];
+    db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(done.qitemId);
+    db.prepare("UPDATE queue_items SET state = 'handed-off' WHERE qitem_id = ?").run(handed.qitemId);
+    db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on', tags = ? WHERE qitem_id = ?")
+      .run(JSON.stringify(["wake-prompt-refusal"]), prompt.qitemId);
+    const relays = { done: await relayFor(done.qitemId), handed: await relayFor(handed.qitemId), open: await relayFor(open.qitemId),
+      prompt: await relayFor(prompt.qitemId), missing: await relayFor("qitem-no-such-work"), claimed: await relayFor(done.qitemId, "2") };
+    db.prepare("UPDATE queue_items SET state = 'in-progress', claimed_at = ? WHERE qitem_id = ?").run(new Date().toISOString(), relays.claimed);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    for (const [relay, work, state] of [[relays.done, done.qitemId, "done"], [relays.handed, handed.qitemId, "handed-off"]] as const) {
+      expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+      expect(relayNotes(relay)).toEqual([expect.stringContaining(`the work it was raised for, ${work}, has ended (${state})`)]);
+    }
+    for (const relay of [relays.open, relays.prompt, relays.missing]) {
+      expect(repo.getById(relay)!.state).toBe("pending");
+      expect(relayNotes(relay)).toEqual([]);
+    }
+    expect(repo.getById(relays.claimed)!.state).toBe("in-progress");
+    expect(relayNotes(relays.claimed)).toHaveLength(1);
+    // A second pass neither notes the held one again nor touches the rest.
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(relayNotes(relays.claimed)).toHaveLength(1);
+    expect(repo.getById(relays.open)!.state).toBe("pending");
+  });
+
+  it("an unclaimed finding filed about OpenRig's relay before this change closes, naming why", async () => {
+    const work = await mkRow("dev@r");
+    const id = await relayFor(work.qitemId);
+    // Before the exemption the sweep treated the relay as work: file the finding while the row's source isn't OpenRig, as the
+    // network-instructions case does, then give it back OpenRig's source.
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run("sender@r", id);
+    ageCreated(id, 120);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    const [finding] = await findingsFor(id);
+    expect(finding).toMatchObject({ state: "pending" });
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run(OPENRIG_SENDER, id);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
   });
 
   it("OpenRig's network instructions whose wake was recorded unroutable before their seat's pane was bound are still woken", async () => {

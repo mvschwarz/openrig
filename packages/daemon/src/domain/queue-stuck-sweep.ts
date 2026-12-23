@@ -41,6 +41,9 @@ import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
 import { stalledPickupFinding } from "./queue-pickup.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
+import { genuineRelayOf, RELAY_TAG } from "./return-route.js";
+import { retireEndedRelay } from "./relay-retirement.js";
+import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { allRegistryEntries, loadHostRegistry, resolvePullReceiver } from "./hosts/hosts-registry-reader.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -809,11 +812,18 @@ function isNetworkNotice(item: QueueItem): boolean {
   return isNetworkInstructionsNotice({ qitem_id: item.qitemId, source_session: item.sourceSession });
 }
 
+/** #5310: OpenRig's relay to a person's conversation, telling it that work it handed over is stuck at a seat. The
+ *  conversation reads it on the person's next turn; the stuck work itself keeps its own findings. */
+function isRelayNotice(item: QueueItem): boolean {
+  return genuineRelayOf(item, OPENRIG_SENDER) !== null;
+}
+
 /** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's own
- *  notices that are information, not work: the roster-ready notice, about the team, and a network's standing instructions,
- *  given when a seat joins a network and again when its guidance changes. Any already-owed wake keeps its recovery path. */
+ *  notices that are information, not work: the roster-ready notice, about the team; a network's standing instructions,
+ *  given when a seat joins a network and again when its guidance changes; and a relay to a person's conversation about
+ *  work it handed over. Any already-owed wake keeps its recovery path. */
 function isSweepExempt(item: QueueItem): boolean {
-  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item);
+  return isFindingRow(item) || isRosterNotice(item) || isNetworkNotice(item) || isRelayNotice(item);
 }
 
 /** Without OWNER history a receipt has no recipient/episode key. A simple
@@ -853,6 +863,7 @@ function deliveryResolutionEvidence(
   }
   if (isRosterNotice(row)) return "source is OpenRig's roster-ready notice: information about the team, not work";
   if (isNetworkNotice(row)) return "source is OpenRig's standing instructions for a network: information to read, not work";
+  if (isRelayNotice(row)) return "source is OpenRig's relay to a person's conversation: read on their next turn, not work";
   // An agent's claim/park resolves its failed wake or unclaimed work, not the
   // separate notification owed to a person while that agent is waiting on them.
   if (kind !== "undelivered-human-notice") {
@@ -1295,6 +1306,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (dueToYield()) await yieldLoop();
       try { retireUnclaimedReminder(deps.queueRepo, notice.qitem_id); }
       catch (error) { deps.log?.(`Parked-owner reminder ${notice.qitem_id} kept: source reconciliation failed: ${String(error)}`); }
+    }
+    // #5310: and OpenRig's relays to a person's conversation whose work has ended, by the escalation each one records.
+    const openRelays = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+      AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(RELAY_TAG) as Array<{ qitem_id: string }>;
+    for (const relay of openRelays) {
+      if (dueToYield()) await yieldLoop();
+      try { retireEndedRelay(deps.queueRepo, relay.qitem_id, "stuck-sweep@system"); }
+      catch (error) { deps.log?.(`Relay ${relay.qitem_id} kept: its work couldn't be reconciled: ${String(error)}`); }
     }
     const suppressionMinutes = deps.ladderSuppressionMinutes ?? resolveLadderSuppressionMinutes();
     /** The dedup tags of the candidates the LADDER suppressed in this pass, and only those:
