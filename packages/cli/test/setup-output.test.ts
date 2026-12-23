@@ -314,7 +314,8 @@ describe("setup's whole run: the router line beside other options, --json progre
 // to fix; an installing agent that reads only the end (`rig setup | tail -40`) still meets its whole reminder just above.
 describe("setup's end: the person's outcome last, the installing agent's reminder whole just above it", () => {
   const TAIL = 40;
-  const READY = "Setup complete. Next: rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.";
+  // Addressed to the person, so an installing agent that acts on the last line of output doesn't take this step as its own.
+  const READY = "Setup complete. Your next step (an installing agent follows its own steps above instead): rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.";
   const ok = (cmd: string) => cmd === "cmux capabilities --json" ? '{"capabilities":[]}' : "available";
   const notReady = (cmd: string) => {
     if (cmd === "claude auth status") throw new Error("Not logged in");
@@ -390,7 +391,7 @@ describe("setup's end: the person's outcome last, the installing agent's reminde
       expect(r.logs).toHaveLength(1);
       const result = JSON.parse(r.logs[0]!) as SetupResult & { nextSteps: string[] };
       expect(result.nextSteps).toEqual(goldenPathNextSteps());
-      expect(r.logs[0]).not.toMatch(/Setup complete\. Next|Setup isn't complete|Still to fix|Also worth fixing|Plan only: no setup changes were made\. Next/);
+      expect(r.logs[0]).not.toMatch(/Setup complete\. Your next step|Setup isn't complete|Still to fix|Also worth fixing|Plan only: no setup changes were made\. Next/);
     }
   });
 });

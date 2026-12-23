@@ -961,7 +961,7 @@ function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: 
   const items = open.map((item) => `  ${item.name}: ${item.fix ?? item.message}`);
   if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
   return [
-    "Setup complete. Next: rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.",
+    "Setup complete. Your next step (an installing agent follows its own steps above instead): rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.",
     ...(items.length ? ["Also worth fixing (details above):", ...items] : []),
   ];
 }
