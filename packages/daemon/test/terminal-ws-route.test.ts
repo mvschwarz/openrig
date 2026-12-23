@@ -674,8 +674,11 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
     const order: string[] = [];
     const stopped: string[] = [];
     let cursorReads = 0;
+    let captures = 0;
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseSecondSeed!: () => void;
+    const secondSeedHeld = new Promise<void>((resolve) => { releaseSecondSeed = resolve; });
     const served = await serveCounted({
       hasSession: async () => true,
       setWindowOption: async () => ({ ok: true }),
@@ -691,9 +694,10 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         if (text === "A1") await firstHeld;
         return { ok: true };
       },
-      // A slow seed keeps the second viewer's at-open frame early.
+      // The second viewer's seed is held, so its at-open frame stays early until the test releases it.
       capturePaneScreen: async () => {
-        await new Promise((r) => setTimeout(r, 120));
+        captures += 1;
+        if (captures === 2) await secondSeedHeld;
         return null;
       },
       getPaneCursorPosition: async () => { cursorReads += 1; return null; },
@@ -707,9 +711,12 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       b = served.open("early-close");
       const second = b;
       second.onopen = () => { second.send(JSON.stringify({ type: "text", text: "B1" })); };
+      // B's seed is held: B1 reaches the route while B's attach is still in flight, so it is an early frame.
+      await vi.waitFor(() => { expect(captures).toBe(2); }, { timeout: 2000 });
+      await vi.waitFor(() => { expect(served.frames()).toBe(2); }, { timeout: 2000 });
+      releaseSecondSeed();
       // B's seed has read the cursor, its last read: by this later check its drain has queued B1 behind A1.
       await vi.waitFor(() => { expect(cursorReads).toBe(2); }, { timeout: 2000 });
-      expect(served.frames()).toBe(2);
       second.close();
       a.close();
       // Both viewers detached, so the broker tears down while A1 is still held.
@@ -719,6 +726,7 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       expect(order).toEqual(["A1"]);
     } finally {
       releaseFirst();
+      releaseSecondSeed();
       a.close();
       b?.close();
       served.close();

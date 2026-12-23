@@ -1171,6 +1171,44 @@ describe("TerminalSessionBroker - per-subscriber scroll-back (OPR.0.4.0.39)", ()
     expect(capturePaneContent).not.toHaveBeenCalled();
   });
 
+  it("a failed history capture repaints the live screen and the viewer rejoins the fanout", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => { throw new Error("capture failed"); },
+      capturePaneScreen: async () => "LIVE-SCREEN",
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    await broker.attach(a);
+    a.received.length = 0;
+
+    await broker.scroll(a, 2);
+
+    expect(a.received.join("")).toContain("LIVE-SCREEN");
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(a.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+  });
+
+  it("a failed history capture whose live repaint also fails keeps the viewer out of the fanout", async () => {
+    const broker = track(new TerminalSessionBroker("dev@rig", makeTmux({
+      capturePaneContent: async () => null,
+      capturePaneScreen: async () => null,
+    }), { pollMs: 10, rows: 3 }));
+    const a = makeSub();
+    const live = makeSub();
+    await broker.attach(a);
+    await broker.attach(live);
+    a.received.length = 0;
+
+    await broker.scroll(a, 2);
+
+    fs.appendFileSync(broker.pipeOutputPath!, "LIVE-BYTES");
+    await vi.waitFor(() => {
+      expect(live.received.join("")).toContain("LIVE-BYTES");
+    }, { timeout: 1000 });
+    expect(a.received.join("")).not.toContain("LIVE-BYTES");
+  });
+
   it("scroll on an UNKNOWN subscriber is a no-op (never throws, sends nothing)", async () => {
     const broker = track(new TerminalSessionBroker("dev@rig", makeTmux(), { pollMs: 10, rows: 3 }));
     await broker.attach(makeSub());

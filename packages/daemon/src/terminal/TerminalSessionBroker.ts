@@ -413,7 +413,14 @@ export class TerminalSessionBroker {
     } catch {
       content = null;
     }
-    if (content === null || !current()) return;
+    if (!current()) return;
+    if (content === null) {
+      // No history to show: return this viewer to live the same way scroll(0) does. The offset still holds it out of
+      // the fanout while the screen repaints, and is cleared only if the repaint landed; if it did not, the viewer
+      // keeps its offset rather than get live bytes appended to a screen we could not refresh.
+      if (await this.repaintScreen(sub, current) && current()) this.scrollOffsets.delete(sub);
+      return;
+    }
     const lines = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     // Drop a single trailing empty line (capture-pane's trailing newline) so the last
     // element is the true live-bottom row and the offset stays honest.
@@ -427,19 +434,20 @@ export class TerminalSessionBroker {
   }
 
   /** Repaint the current visible screen to ONE subscriber (scroll-back to live). */
-  private async repaintScreen(sub: TerminalSubscriber, current: () => boolean): Promise<void> {
+  /** Resolves true only when the live screen was painted to the viewer. */
+  private async repaintScreen(sub: TerminalSubscriber, current: () => boolean): Promise<boolean> {
     let snapshot: string | null = null;
     let cursor: TmuxCursorPosition | null = null;
     try { snapshot = await this.tmux.capturePaneScreen(this.sessionName, { escapeSequences: true }); } catch { snapshot = null; }
     const read = ++this.geometryReads;
     try { cursor = await this.tmux.getPaneCursorPosition(this.sessionName); } catch { cursor = null; }
     // A viewer that left during these reads gets nothing: telling it the size would record it again after detach.
-    if (!this.subscribers.has(sub)) return;
+    if (!this.subscribers.has(sub)) return false;
     this.sendGeometry(sub, cursor, read);
     // A newer scroll started during these reads: it owns the paint.
-    if (snapshot !== null && current()) {
-      try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { /* dead */ }
-    }
+    if (snapshot === null || !current()) return false;
+    try { sub.send(screenSnapshotEscape(snapshot, cursor)); } catch { return false; }
+    return true;
   }
 
   /**
