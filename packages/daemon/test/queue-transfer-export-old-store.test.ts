@@ -71,6 +71,7 @@ it("exports a pre-196 store read-only, without the absent evidence roots", () =>
 it("omits optional columns across tables, including mixed live/archive history", () => {
   store(false, db => db.exec(`ALTER TABLE queue_items DROP COLUMN evidence_ref_roots;
     ALTER TABLE queue_transitions DROP COLUMN identity_principal;
+    DROP INDEX IF EXISTS idx_queue_transitions_archive_slack_owner_notice;
     ALTER TABLE queue_transitions_archive DROP COLUMN transition_note;
     ALTER TABLE queue_transition_wakes DROP COLUMN delivery_status;
     ALTER TABLE mission_control_actions DROP COLUMN audit_notes_json;
