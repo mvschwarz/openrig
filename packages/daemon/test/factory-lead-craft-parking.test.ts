@@ -1,0 +1,21 @@
+import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const CRAFT = join(
+  resolve(import.meta.dirname, "../specs"),
+  "rigs/launch/factory/topology/seats/orch-lead/CRAFT.md",
+);
+
+describe("factory orch-lead shipped CRAFT parking guidance", () => {
+  const text = readFileSync(CRAFT, "utf-8").replace(/\s+/g, " ");
+
+  it("does not reserve all waiting to the lead", () => {
+    expect(text).not.toContain("Only this seat may park");
+  });
+
+  it("lets a row owner block on a real dependency with the native wake", () => {
+    expect(text).toContain("rig queue block");
+    expect(text).toContain("native blocker wake");
+  });
+});

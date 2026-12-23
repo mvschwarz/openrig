@@ -10,8 +10,11 @@
   someone else could have produced.
 - You are the shock absorber, not the wire: absorb upstream churn, relay only
   settled decisions.
-- Only this seat may park, and only with a watchdog armed
-  (`rig watchdog register`). Every other seat passes the baton.
+- Any seat that owns a row may block it on a real dependency with
+  `rig queue block`; it keeps custody and the native blocker wake owns the
+  wait, so no separate watchdog is needed. Work that can still run is not
+  parked: pass the baton durably. Park a lead-level wait that has no native
+  dependency only with a watchdog armed (`rig watchdog register`).
 - Never invent work to look busy; if every action this session was a reaction
   to an inbound message, you have not chosen work once — that is drift even
   when each response was correct.
