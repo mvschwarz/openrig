@@ -189,6 +189,15 @@ describe("routine closed-work retention", () => {
     expect(again.qitems).toEqual([]);
   });
 
+  // #5282: each window is its own, so one longer than JavaScript's date range keeps what it covers and the other still applies.
+  it("a window longer than JavaScript's date range keeps everything it covers", async () => {
+    const actions = async (contentDays: number, metadataDays: number) =>
+      (await eraseQueue(db, { scope: { kind: "routine", contentDays, metadataDays }, apply: false, nowIso: NOW })).qitems.map((q) => [q.qitemId, q.action]);
+    expect(await actions(1e9, 1e9)).toEqual([]);
+    expect(await actions(1e9, 90)).toEqual([["r-ancient-canceled", "delete"]]);
+    expect(await actions(30, 1e9)).toEqual([["r-ancient-canceled", "scrub"], ["r-old-done", "scrub"]]);
+  });
+
   it("a retried create for a scrubbed row returns that row and makes no new work", async () => {
     await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 0 }, apply: true, nowIso: NOW });
     const transitions = () => (db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = 'r-old-done'").get() as { n: number }).n;
