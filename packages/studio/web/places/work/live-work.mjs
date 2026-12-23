@@ -139,16 +139,17 @@ export function sayTpl({ requests, now, scope = null, live, r, ctx, stuck: judge
 
 // ---- request pieces: a slice's requests as small pieces (done, being worked on, waiting), from the log at a moment
 /** A mission whose records couldn't be read (Work's read: { id, ok: false, why }) has no slices to place its requests in: its open
- *  requests, whichever slice they name. @param {Map<string, any>} requests @param {any} m @param {string} [project] */
+ *  requests, whichever slice they name, by its folder name and any recorded id Work could still read (recordedIds).
+ *  @param {Map<string, any>} requests @param {any} m @param {string} [project] */
 export function unreadPiecesOf(requests, m, project = "") {
-  const ms = new Set([m?.id, m?.recordedId].filter(Boolean).map(String));
+  const ms = new Set([m?.id, m?.recordedId, ...(Array.isArray(m?.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String));
   return [...requests.values()].filter((q) => q.st !== "done" && inProject(q, project) && inMissions(q, ms)).sort((a, b) => a.asked - b.asked);
 }
 /** The requests a project's views place: all but those whose every mission couldn't be read. Those are shown with their mission instead
  *  (unreadPiecesOf), so they never read as "Not in a mission or service". @param {Map<string, any>} requests @param {any[]} unread */
 export function placedOf(requests, unread) {
   if (!unread.length) return requests;
-  const names = new Set(unread.flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String)));
+  const names = new Set(unread.flatMap((m) => [m.id, m.recordedId, ...(Array.isArray(m.recordedIds) ? m.recordedIds : [])].filter(Boolean).map(String)));
   return new Map([...requests].filter(([, q]) => { const ms = missionsOf(q); return !ms.length || ms.some((x) => !names.has(x)); }));
 }
 /** The requests on a slice (or a mission's, slice null: those in no slice), oldest first. @param {Map<string, any>} requests @param {{ mission: string[], slice?: string[] | null, project?: string }} at */
@@ -519,9 +520,9 @@ export async function followLog(ctx, signal, { win = globalThis, now = () => Dat
   /** @type {any[]} */ let steps = []; let lastSeq = 0, status = "reading", ready = false;
   const { from } = lastNight(now());
   const seqOf = (/** @type {any[]} */ evs) => { for (const e of evs) if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return evs.map((e) => stepOf(e, { isPerson })).filter(Boolean); };
-  // A title step mergeSteps dropped (a note: the same title) changed nothing, so it's no news.
+  // A title step that renames nothing at its place in the log (mergeSteps marks it quiet: a note's same title) is no news.
   const add = (/** @type {any[]} */ evs) => { const fresh = seqOf(evs); if (!fresh.length) return; steps = mergeSteps(steps, fresh);
-    const kept = new Set(steps), news = fresh.filter((s) => s.k !== "title" || kept.has(s)); if (ready && news.length) onSteps(steps, news); };
+    const news = fresh.filter((/** @type {any} */ s) => s.k !== "title" || !s.quiet); if (ready && news.length) onSteps(steps, news); };
   // Two kinds of evidence, kept apart: the stream's own state (transport: up only once the stream says so; the shared client's state when
   // this page attaches, connecting until then, none without a stream) and whether the log was read whole (live-cover.mjs). Live needs both;
   // down or unreadable is said as such; anything else (connecting, a gap being read, a read that ended short) is Behind live. A gap makes

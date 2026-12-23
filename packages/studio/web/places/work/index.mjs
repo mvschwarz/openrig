@@ -439,10 +439,11 @@ export function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ 
   if (lw) setPlaces(readable(missions), project);
   // A mission whose records can't be read stays on the page, said as before Live ("Can't be read (why)"), with its open requests beside
   // it. The views draw only what they can read, and its requests aren't theirs to place, so none reads as "Not in a mission or service".
+  // Agents takes every request: its own scope counts one outside the readable missions as Elsewhere, never as nothing.
   const placed = lw ? placedOf(lw.requests, missions.filter((m) => m.ok === false)) : null;
   const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: placed, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
     : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: placed, project, ctx, now: lw.now, r: lw.r })
-    : v === "agents" ? agentsTpl({ requests: placed, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms), read: lw.read })
+    : v === "agents" ? agentsTpl({ requests: lw.requests, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms), read: lw.read })
     : rowsTpl({ missions: readable(ms), services: [], requests: placed, project, r: lw.r, ctx, now: lw.now }));
   const unreadTpl = (/** @type {any[]} */ ms) => ((xs) => (xs.length ? html`<ul class="outl">${list(xs, (m) => li(m, piecesTpl(unreadPiecesOf(lw.requests, m, project), { now: lw.now })))}</ul>` : ""))(ms.filter((m) => m.ok === false));
   const feed = (/** @type {any[]} */ ms) => html`<h3 class="h3s">${lw.live ? LW_WORDS.latest : "Slices"}</h3>${feedTpl({ rows: feedRows(readable(ms), project), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, project, cap: 5, key: lw.key, within: readable(ms),

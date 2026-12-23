@@ -179,15 +179,16 @@ export function mergeSteps(...logs) {
     if (s.placeKnown === false && kept) real.set(s.seq, { ...s, project: s.project ?? kept.project, mission: s.mission ?? kept.mission ?? null, slice: s.slice ?? kept.slice ?? null, ...(kept.missions ? { missions: kept.missions } : {}) });
     fallback.delete(`${s.id}:${s.k}`);
   }
-  // A title step is a step only when it renames the request: a note carries the summary unchanged, and one about a request whose ask isn't
-  // in the log names nothing the page shows.
+  // Every title step stays in the log: it's evidence of the order, so a rename back (A, then B, then A again while disconnected) still
+  // wins when its pages arrive out of order. One that doesn't rename at its place in the log (a note carries the summary unchanged, or its
+  // ask isn't in the log) is marked quiet, worked out again on each merge: it's no news for a feed. applyLog applies every one.
   const named = new Map();
-  return [...fallback.values(), ...real.values()].sort((a, b) => a.t - b.t || a.seq - b.seq).filter((s) => {
-    if (!s.id) return true;
-    if (s.k === "title") { if (!named.has(s.id) || named.get(s.id) === s.title) return false; }
+  return [...fallback.values(), ...real.values()].sort((a, b) => a.t - b.t || a.seq - b.seq).map((s) => {
+    if (!s.id) return s;
+    if (s.k === "title") { s.quiet = !named.has(s.id) || named.get(s.id) === s.title; if (!s.quiet) named.set(s.id, s.title); return s; }
     if ((s.k === "ask" || s.k === "need") && !named.has(s.id)) named.set(s.id, s.title ?? null);
     else if (typeof s.title === "string" && named.has(s.id)) named.set(s.id, s.title);
-    return true;
+    return s;
   });
 }
 

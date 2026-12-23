@@ -9,7 +9,7 @@ import path from "node:path";
 import http from "node:http";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
 import { runLevel, agentsTpl } from "../web/places/work/live-work.mjs";
-import { agentTpl, sliceTpl, sidebarPeek, sliceRef, AGENT_PEEK, SLICE_PEEK } from "../web/places/work/live-sidebar.mjs";
+import { agentTpl, sliceTpl, sidebarPeek, sliceRef, AGENT_PEEK, SLICE_PEEK, stateWords } from "../web/places/work/live-sidebar.mjs";
 import { liveMain } from "../web/places/work/live.mjs";
 import { stepOf, applyLog } from "../web/live-log.mjs";
 import { createHost } from "../server/host.mjs";
@@ -158,4 +158,26 @@ test("the seen point keeps where the person left off across a restart, when the 
   assert.equal(await c.get(), 9); assert.equal(await c.put(5), 200); assert.equal(await c.get(), 9, "never moves back");
   assert.equal(await c.put(12), 200); await c.close();
   assert.equal(JSON.parse(fs.readFileSync(path.join(existing, "live-seen.json"), "utf8")).seq, 12); assert.ok(fs.existsSync(path.join(existing, "other.json")), "the folder's other files are kept");
+});
+
+test("'At least' is a floor only once the log since the snapshot was read through; before that, no count (a replayed ask's close may be unread)", async () => {
+  // The replay holds an ask whose close is on a page Live hasn't read: counted as open, it would make "at least" a lie.
+  const page = [{ seq: 41, type: "queue.created", qitemId: "q2", createdAt: "2026-01-01 11:40:00", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "Recent", mission: "launch" }];
+  const run = async (more) => {
+    const el = fakeEl({}), ac = new AbortController();
+    const api = async (p) => (p === "/api/live/open" ? { events: OPEN_ONE.events.slice(0, 1), more: true } : p.startsWith("/api/live/page") ? { events: page, next: 41, more } : null);
+    await liveMain(el, { api, href: (t) => JSON.stringify(t) }, ac.signal, { win: {}, now: () => NOW });
+    const h = text(el.innerHTML); ac.abort(); return h;
+  };
+  const owed = await run(true);
+  assert.doesNotMatch(owed, /\b\d+ open\b/, "history not read through: no count at all"); assert.match(owed, /hasn't read all the open requests yet, so it can't say how many are open/);
+  assert.match(await run(false), /At least 2 open\./, "read through: every counted request has its whole story, so it's a floor");
+});
+
+test("a denied request reads Denied in the drawer, never Done", () => {
+  assert.match(stateWords({ st: "done", how: "denied", since: NOW }, NOW).text, /^Denied/);
+  assert.match(stateWords({ st: "done", how: "done", since: NOW }, NOW).text, /^Done/);
+  const done = applyLog([stepOf({ seq: 1, type: "queue.created", qitemId: "d", createdAt: "2026-01-01 11:00:00", sourceSession: "lead@ops", destinationSession: "maker@ops", summary: "x" }),
+    stepOf({ seq: 2, type: "queue.updated", qitemId: "d", createdAt: "2026-01-01 11:05:00", fromState: "pending", toState: "denied", actorSession: "maker@ops" })].filter(Boolean)).requests.get("d");
+  assert.equal(done.st, "done"); assert.match(stateWords(done, NOW).text, /^Denied/, "Core's denied close, through the log");
 });

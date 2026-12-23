@@ -34,7 +34,7 @@ export const LS_WORDS = Object.freeze({
   doing: (/** @type {number} */ n, /** @type {number} */ w) => (n ? `Working on ${things(n)}${w ? `, with ${w} waiting` : ""}.` : `${things(w)} waiting, nothing picked up.`),
   since: (/** @type {number} */ n, /** @type {string} */ t, /** @type {number} */ h) => `${things(n)} finished since ${t}.${h ? ` ${h} on hold.` : ""}`,
   more: (/** @type {number} */ n) => `And ${n} more.`,
-  ended: /** @type {Record<string, string>} */ ({ done: "Done", handed_off: "Handed on", answered: "Answered", canceled: "Canceled", cancelled: "Canceled", failed: "Failed", expired: "Expired" }),
+  ended: /** @type {Record<string, string>} */ ({ done: "Done", handed_off: "Handed on", answered: "Answered", canceled: "Canceled", cancelled: "Canceled", failed: "Failed", expired: "Expired", denied: "Denied" }),
 });
 const things = (/** @type {number} */ n) => `${n} thing${n === 1 ? "" : "s"}`;
 

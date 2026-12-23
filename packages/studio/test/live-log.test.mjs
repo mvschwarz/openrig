@@ -111,10 +111,21 @@ test("a request picked up by an update (rig queue update --state in-progress) sh
   assert.deepEqual([r.st, r.to, r.claimedAt], ["claim", "maker@orders", Date.parse("2026-12-20T01:02:00Z")], "claimed from the update, not still waiting");
 });
 
-test("a summary edit renames the request on Live from then on; a note, which carries the summary unchanged, adds no step", () => {
+test("a summary edit renames the request on Live from then on; a note, which carries the summary unchanged, is quiet: kept for the order, no news", () => {
   const steps = mergeSteps([asked(1, "t"), moved(2, "t", "pending", "pending", { summary: "Task t" }), moved(3, "t", "pending", "pending", { summary: "Bake the bread" }),
     moved(4, "t", "pending", "pending", { summary: "Bake the bread" }), moved(5, "elsewhere", "pending", "pending", { summary: "Not in this log" })].map((e) => stepOf(e)).filter(Boolean));
-  assert.deepEqual(steps.map((s) => [s.id, s.k]), [["t", "ask"], ["t", "title"]], "only the rename is a step: not the notes, nor a request whose ask isn't here");
+  assert.deepEqual(steps.filter((s) => !(s.k === "title" && s.quiet)).map((s) => [s.id, s.k]), [["t", "ask"], ["t", "title"]], "only the rename is news: not the notes, nor a request whose ask isn't here");
+  assert.equal(steps.filter((s) => s.k === "title").length, 4, "every title step stays in the log as evidence of the order");
   assert.equal(applyLog(steps).requests.get("t").title, "Bake the bread");
   assert.equal(applyLog(steps, Date.parse("2026-12-20T01:02:30Z")).requests.get("t").title, "Task t", "before the edit, its old title");
+});
+
+test("A, then B, then A again while disconnected: the rename back still wins when it arrives before the catch-up page that holds B", () => {
+  const ask = stepOf(asked(1, "t")), toB = stepOf(moved(2, "t", "pending", "pending", { summary: "Bake the bread" })), backToA = stepOf(moved(3, "t", "pending", "pending", { summary: "Task t" }));
+  // The live stream delivers the rename back first (it reads as unchanged against what's shown), then the first catch-up page brings B.
+  let steps = mergeSteps([ask], [backToA]);
+  assert.equal(applyLog(steps).requests.get("t").title, "Task t");
+  steps = mergeSteps(steps, [toB]);
+  assert.equal(applyLog(steps).requests.get("t").title, "Task t", "B, then back to A: the request reads A, never a stale B");
+  assert.deepEqual(steps.filter((s) => s.k === "title").map((s) => [s.title, s.quiet]), [["Bake the bread", false], ["Task t", false]], "both are renames in order");
 });

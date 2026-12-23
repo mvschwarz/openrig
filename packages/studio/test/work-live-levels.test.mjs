@@ -506,6 +506,23 @@ test("a project page keeps a mission whose records can't be read, saying so, wit
   }
 });
 
+test("an unreadable mission keeps a request labelled with its recorded id (not its folder name), and Agents counts its requests as elsewhere", () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const steps = [ev({ seq: 1, id: "oven", project: "bakery", mission: "kitchen-v2", summary: "Fix the oven", createdAt: at }),
+    ev({ seq: 2, id: "bread", project: "bakery", mission: "menu", slice: "draft", summary: "Bake bread", createdAt: at })].map((e) => stepOf(e));
+  const requests = applyLog(steps).requests;
+  const menu = { id: "menu", project: "bakery", title: "Menu", slices: [{ key: "draft", title: "Draft", run: { open: 1 } }] };
+  // The folder is "kitchen"; the request names the mission's recorded id, which Work could still read (recordedIds).
+  const broken = { id: "kitchen", ok: false, why: "it doesn't list its slices", recordedIds: ["kitchen-v2"] };
+  const words = (h) => h.replace(/<[^>]+>/g, " ").replace(/&#39;|&#x27;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const rows = toHtml(projectMissionsHtml({ ok: true, missions: [menu, broken] }, "bakery", ctx, { r: { project: "bakery", live: true }, requests, now: Date.now(), live: true }));
+  assert.match(rows, /title="Fix the oven"/, "its request shows with the mission it can't read, matched by the recorded id");
+  assert.doesNotMatch(words(rows), /Not in a mission or service/);
+  // Agents gets every request: the oven request is outside the readable missions, so the holder's row says it holds work elsewhere.
+  const agents = toHtml(projectMissionsHtml({ ok: true, missions: [menu, broken] }, "bakery", ctx, { r: { project: "bakery", live: true, as: "agents" }, requests, now: Date.now(), live: true, read: "complete" }));
+  assert.match(words(agents), /\b1 slice\b/, "the unreadable mission's request counts as elsewhere, never a dash");
+});
+
 test("Work's feed row for a request says its new title after a summary edit", () => {
   const steps = mergeSteps([ev({ seq: 1, id: "t", summary: "Old name" }), ev({ seq: 2, id: "t", type: "queue.updated", fromState: "pending", toState: "pending", actorSession: "b@x", summary: "New name" })].map((e) => stepOf(e)).filter(Boolean));
   assert.equal(latestOf(steps).get("req:t")?.r.title, "New name");
