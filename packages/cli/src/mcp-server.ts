@@ -39,6 +39,10 @@ export const QUEUE_WAIT_DEFAULT_SECONDS = 45;
 const QUEUE_WAIT_PROGRESS_SECONDS = 20;
 /** The most text rig_context_get and rig_artifact_read return in one call; a longer file or section is cut, and says so. */
 const CONTEXT_TEXT_LIMIT = 48_000;
+/** The images rig_artifact_read also returns as MCP image content, by extension, and the most bytes one may be (as a
+ *  network answer's file). Other files stay text only. */
+const ARTIFACT_IMAGE_TYPES: ReadonlyMap<string, string> = new Map([[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"]]);
+const ARTIFACT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 /** Where a cut of text at end goes: one unit earlier when end falls inside a surrogate pair (an emoji, say), so the
  *  cut text and the rest after it both hold whole characters. */
@@ -53,6 +57,10 @@ type TextResult = {
   content: Array<{ type: "text"; text: string }>;
   isError?: true;
   structuredContent?: Record<string, unknown>;
+};
+/** A result with an image beside its text (rig_artifact_read's image). */
+type ImageResult = Omit<TextResult, "content"> & {
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
 };
 
 /** The one error shape every error a tool returns carries in structuredContent; its text stays as it always was. ok is
@@ -981,7 +989,7 @@ export const MCP_OPERATIONS: ReadonlyArray<{ tool: string; routes: readonly stri
   { tool: "rig_mission", routes: ["GET /api/missions/:missionId"], effect: "read", access: "workspace" },
   { tool: "rig_context_pack", routes: ["GET /api/context-packs/library/by-ref"], effect: "read", access: "workspace" },
   { tool: "rig_context_get", routes: ["GET /api/context-packs/library/resolve-address"], effect: "read", access: "workspace" },
-  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read"], effect: "read", access: "work" },
+  { tool: "rig_artifact_read", routes: ["GET /api/queue/:qitemId", "GET /api/files/roots", "GET /api/files/read", "GET /api/files/asset"], effect: "read", access: "work" },
   { tool: "rig_question_list", routes: ["GET /api/attention", "GET /api/queue/:qitemId"], effect: "read", access: "person" },
   { tool: "rig_question_answer", routes: ["GET /api/attention", "GET /api/queue/:qitemId", "POST /api/mission-control/action"], effect: "destructive", access: "person" },
   { tool: "rig_human_decision_room", routes: ["GET /api/queue/:qitemId", "GET /api/gateway/human/:entityId/decision-room"], effect: "read", access: "work" },
@@ -3250,7 +3258,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_artifact_read")) server.registerTool(
     "rig_artifact_read",
     {
-      ...worded("rig_artifact_read", `Read a finished item's artifact (its evidenceRef), or a named file, through the daemon's shared roots (OPENRIG_FILES_ALLOWLIST), as text: at most ${CONTEXT_TEXT_LIMIT} characters from offset; nextOffset reads on. An artifact outside every shared root, a link, or an item with no evidenceRef comes back as available: false with the reason and the shared roots' names; nothing outside those roots is read. A code-result manifest (kind openrig.code-result/v1) also comes back parsed as codeResult: its repo, the exact base and revision commits, and paths; a branch or fetch ref in it is a hint, never the revision.`, READ_ONLY),
+      ...worded("rig_artifact_read", `Read a finished item's artifact (its evidenceRef), or a named file, through the daemon's shared roots (OPENRIG_FILES_ALLOWLIST), as text: at most ${CONTEXT_TEXT_LIMIT} characters from offset; nextOffset reads on. An image (PNG, JPEG, GIF or WebP, up to 2 MiB) also comes back as MCP image content beside that text, so you can look at it. An artifact outside every shared root, a link, or an item with no evidenceRef comes back as available: false with the reason and the shared roots' names; nothing outside those roots is read. A code-result manifest (kind openrig.code-result/v1) also comes back parsed as codeResult: its repo, the exact base and revision commits, and paths; a branch or fetch ref in it is a hint, never the revision.`, READ_ONLY),
       inputSchema: z.object({
         qitemId: z.string().optional().describe("Read this item's evidenceRef"),
         root: z.string().optional().describe("A shared root's name: with path, the file to read; with qitemId, the root a relative evidenceRef is under"),
@@ -3260,10 +3268,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     },
     async ({ qitemId, root, path, offset }) => {
       try {
-        const read = async (source: string, rootName: string, inside: string): Promise<TextResult> => {
-          const res = await client.get(`/api/files/read?${new URLSearchParams({ root: rootName, path: inside }).toString()}`);
+        const read = async (source: string, rootName: string, inside: string): Promise<TextResult | ImageResult> => {
+          const where = new URLSearchParams({ root: rootName, path: inside }).toString();
+          const res = await client.get(`/api/files/read?${where}`);
           if (res.status >= 400) return mapResult(scope ? scopedRootUnknown(res, scope) : res);
-          return mapResult({ status: 200, data: artifactView(source, (res.data ?? {}) as FileRead, offset ?? 0) }, undefined, { structured: true });
+          const file = (res.data ?? {}) as FileRead;
+          const result = mapResult({ status: 200, data: artifactView(source, file, offset ?? 0) }, undefined, { structured: true });
+          // An image also comes as MCP image content, read through the same root and path (the daemon's own containment),
+          // so a client that shows images to its model can look at the picture. Past the cap, or unread, it stays text only.
+          const mimeType = ARTIFACT_IMAGE_TYPES.get(nodePath.extname(inside).toLowerCase());
+          if (!mimeType || (file.size ?? 0) > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          // The picture is extra: a read of it that fails leaves the text answer as it is.
+          const bytes = await client.getBytes(`/api/files/asset?${where}`).catch(() => null);
+          if (!bytes || bytes.status !== 200 || bytes.data.length === 0 || bytes.data.length > ARTIFACT_IMAGE_MAX_BYTES) return result;
+          return { ...result, content: [...result.content, { type: "image", data: Buffer.from(bytes.data).toString("base64"), mimeType }] };
         };
         // A network member reads a room item's evidence through the item: that item's evidenceRef, in whichever shared root
         // holds it, and nothing else. A root or path of its own choosing isn't its room's.
