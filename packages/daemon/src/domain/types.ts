@@ -653,7 +653,7 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started" | "stopped before its first start, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started" | "unclaimed, not started";
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";

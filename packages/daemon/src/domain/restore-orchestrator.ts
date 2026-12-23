@@ -3,7 +3,7 @@ import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObser
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
-import { captureKernelRestoreWitness, probeInterruptedKernelRestore, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
+import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasReleased, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
@@ -611,7 +611,15 @@ export class RestoreOrchestrator {
         if (drainedByLogicalId.has(current.logicalId) || selectedIds.has(current.id) || opts?.freshLogicalIds?.includes(current.logicalId)) continue;
         if (stopBeforeStart(this.db, current.id)) stoppedBeforeStart.set(current.logicalId, current.id);
       }
-      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart]);
+      // Daemon start brings back what a reboot took down, not a seat someone unclaimed: launching it would resume a
+      // conversation OpenRig was told to let go of. `rig up --existing` still brings it back.
+      const unclaimed = new Map<string, string>();
+      if (opts?.automatic) {
+        for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
+          if (seatWasReleased(this.db, this.sessionRegistry, current.id)) unclaimed.set(current.logicalId, current.id);
+        }
+      }
+      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart, ...unclaimed]);
       const keptLogicalIds = [...keptDownByLogicalId.keys()];
       const checked = validatePreRestore(snapshot.data, {
         fsOps: opts?.fsOps,
@@ -659,7 +667,8 @@ export class RestoreOrchestrator {
       ]);
       const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
         .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
-          reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started" : "drained pool agent, not started" }));
+          reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
+            : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started" }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -797,7 +806,7 @@ export class RestoreOrchestrator {
       }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).
-      const drainedKept = keptDown.filter((kept) => !stoppedBeforeStart.has(kept.logicalId));
+      const drainedKept = keptDown.filter((kept) => !stoppedBeforeStart.has(kept.logicalId) && !unclaimed.has(kept.logicalId));
       if (nothingToLaunch && drainedKept.length > 0) {
         restoreWarnings.push(`Restore: nothing to launch: ${drainedKept.map((kept) => kept.logicalId).join(", ")} `
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `

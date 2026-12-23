@@ -563,6 +563,27 @@ describe("existing-kernel boundaries", () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
+  it("an unclaimed seat neither hides a running external CLI seat nor keeps a lost seat down", async () => {
+    const withExternal = async (release: number) => {
+      const h = host(true);
+      const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod" });
+      h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+      h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+      const { rigLifecycleService } = createTestApp(h.db, { tmux: h.tmux });
+      for (const { name } of h.nodes.slice(0, release)) expect((await rigLifecycleService.unclaimSession(name)).ok).toBe(true);
+      return h;
+    };
+    // Every tmux seat unclaimed: what is left of the kernel is the external seat, and it runs.
+    const external = await withExternal(2);
+    expect(classifyManagedKernel(external.rigRepo, external.sessionRegistry)).toMatchObject({ kind: "live" });
+    // One unclaimed, the other lost to a reboot: the lost one comes back.
+    const lost = await withExternal(1);
+    lost.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    (await lost.daemonStart(restore)).stop();
+    expect(restore).toHaveBeenCalledOnce();
+  });
+
   it("a missing kernel seat does not project full readiness", async () => {
     const h = host();
     h.rigRepo.addNode(h.rig.id, "kernel.queue", { runtime: "claude-code", podId: "kernel-pod" });
