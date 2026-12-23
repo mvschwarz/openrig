@@ -1,0 +1,38 @@
+// The desktop-alert core for Needs you, pure: which items of a read deserve one alert each. The impure sides (the shared
+// watcher that runs the read, the Notification calls, the switch) live around it; everything here is a function of its
+// arguments, so the rules are testable without a browser.
+import { incompleteOf, incompleteRead } from "../places/needs/index.mjs";
+
+// The badge's own population test, not a second derivation: with nobody chosen every current item counts (the badge's
+// "everyone"); with a person chosen, the unattributed-and-theirs ones — which the server's view rewrite marks by carrying
+// no `for` (it keeps `for`, rewritten, exactly on other people's asks).
+export const countsAsYours = (item, chosen) => (chosen ? item?.for == null : true);
+// A read is complete only when it is neither partial nor still running; anything else alerts nothing and keeps the set.
+const complete = (d) => d?.known !== false && d?.ok !== false && !incompleteOf(d) && !incompleteRead(d);
+// The seen set lives per viewed person; nobody chosen is its own stable key, not collidable with a real address.
+export const VIEWER_DEFAULT = "~default";
+export const seenKey = (viewer) => `openrig.needs.seen:${viewer || VIEWER_DEFAULT}`;
+const SEEN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;   // the drafts' bound: a set that never prunes grows without limit
+
+/** One read's alerts and the set it leaves.
+ *  @param {any} d the Needs-you items read (the list response's shape)
+ *  @param {{ seen: Map<string, number> | null, chosen?: string | null, viewerChanged?: boolean, now?: number }} o
+ *  @returns {{ alerts: string[], seen: Map<string, number>, baseline: boolean }} */
+export function alertable(d, { seen, chosen = null, viewerChanged = false, now = Date.now() } = {}) {
+  const keep = () => ({ alerts: [], seen: seen ?? new Map(), baseline: false });
+  if (!complete(d)) return keep();
+  const items = Array.isArray(d.items) ? d.items : [];
+  // The first complete read — no set yet, or the viewer changed hands — is the baseline: it fills the set silently, so
+  // turning alerts on never replays the whole backlog, and a new person never inherits the last one's cards.
+  const baseline = !seen || seen.size === 0 || viewerChanged;
+  const present = new Map();
+  const alerts = [];
+  for (const it of items) {
+    if (it?.layer !== "current" || !countsAsYours(it, chosen)) continue;
+    const k = String(it.id);
+    present.set(k, now);
+    if (!baseline && !seen.has(k)) alerts.push(k);
+  }
+  if (baseline) return { alerts: [], seen: present, baseline: true };
+  return { alerts, seen: present, baseline: false };
+}
