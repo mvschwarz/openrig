@@ -74,6 +74,9 @@ export interface ParkedOwnerConsumerDeps {
     listTransitions: (qitemId: string) => RowTransitionView[];
     /** Best-effort state-preserving attempt note. Failure is not a transport refusal. */
     appendNote: (qitemId: string, note: string) => { ok: boolean };
+    /** Several notes on one row, written together and only while the row is live; returns how many were written. A row
+     *  closing thousands of episodes reads its long history once instead of once per note. Without it, appendNote per note. */
+    appendNotes?: (qitemId: string, notes: string[]) => number;
     /** Lands a failed wake in the ladder's native vocabulary (last_nudge_result). */
     recordNudgeResult: (qitemId: string, result: string) => void;
     /** FRESH open-obligation ids for a seat at the send boundary (B1 recheck). */
@@ -259,27 +262,46 @@ function changedSince(listTransitions: (qitemId: string) => RowTransitionView[],
 /** Every open reserve key on a row, across all obligation-set hashes — the set a
  *  not-parked observation must close. */
 function openKeysOnRow(transitions: RowTransitionView[]): string[] {
+  // One pass over the row, newest first. A row a seat holds for a long time collects a reserve per reminder, and
+  // its history can run to thousands of open keys: a list lookup per key made this quadratic in them.
   const closed = new Set<string>();
-  const open: string[] = [];
+  const open = new Set<string>();
   for (let i = transitions.length - 1; i >= 0; i--) {
     const note = transitions[i]!.transitionNote ?? "";
     const key = keyOfNote(note);
     if (!key) continue;
     if (note.startsWith(CLOSE_PREFIX)) closed.add(key);
-    else if (note.startsWith(RESERVE_PREFIX) && !closed.has(key) && !open.includes(key)) open.push(key);
+    else if (note.startsWith(RESERVE_PREFIX) && !closed.has(key)) open.add(key);
   }
-  return open;
+  return [...open];
+}
+
+/** Each open key's oldest refusal and oldest reserve, read in one pass over the row rather than one per key. */
+function openRefusalEpisodes(transitions: RowTransitionView[]):
+  Array<{ key: string; ids: string[]; refusedAt: string; note: string; reserve: RowTransitionView | undefined }> {
+  const open = openKeysOnRow(transitions);
+  if (open.length === 0) return [];
+  const firstRefusal = new Map<string, RowTransitionView>();
+  const firstReserve = new Map<string, RowTransitionView>();
+  for (const t of transitions) {
+    const note = t.transitionNote;
+    const first = note?.startsWith(REFUSED_PREFIX) ? firstRefusal : note?.startsWith(RESERVE_PREFIX) ? firstReserve : null;
+    if (!first) continue;
+    const key = keyOfNote(note!);
+    if (key && !first.has(key)) first.set(key, t);
+  }
+  return open.flatMap(key => {
+    const refusal = firstRefusal.get(key);
+    if (!refusal) return [];
+    const reserve = firstReserve.get(key);
+    const ids = reserve?.transitionNote?.split("; obligations ")[1]?.split(",") ?? [];
+    return [{ key, ids, refusedAt: refusal.ts, note: refusal.transitionNote ?? "", reserve }];
+  });
 }
 
 /** Open positive refusals and the exact obligation set reserved before delivery. */
 export function openPromptRefusals(transitions: RowTransitionView[]): Array<{ key: string; ids: string[]; refusedAt: string; note: string }> {
-  return openKeysOnRow(transitions).flatMap(key => {
-    const refusal = transitions.find(t => t.transitionNote?.startsWith(REFUSED_PREFIX) && keyOfNote(t.transitionNote) === key);
-    if (!refusal) return [];
-    const reserve = transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key);
-    const ids = reserve?.transitionNote?.split("; obligations ")[1]?.split(",") ?? [];
-    return [{ key, ids, refusedAt: refusal.ts, note: refusal.transitionNote ?? "" }];
-  });
+  return openRefusalEpisodes(transitions).map(({ reserve: _reserve, ...episode }) => episode);
 }
 
 export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Policy {
@@ -445,11 +467,18 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               // The episode ends when the seat reads not-parked: close every open
               // reserve key on the seat's rows, durably, on this pass (bounded —
               // one close note per open key, never a write per clean scan).
+              const closed = new Set(closures);
+              const record = (key: string) => { if (!closed.has(key)) { closed.add(key); closures.push(key); } };
               for (const qitemId of knownRows) {
                 try {
-                  for (const key of openKeysOnRow(deps.rows.listTransitions(qitemId))) {
-                    if (deps.rows.appendNote(qitemId, `${CLOSE_PREFIX} ${key} (no longer observed parked)`).ok && !closures.includes(key)) closures.push(key);
+                  const keys = openKeysOnRow(deps.rows.listTransitions(qitemId));
+                  const note = (key: string) => `${CLOSE_PREFIX} ${key} (no longer observed parked)`;
+                  // A seat held for a long time closes thousands of keys on one row at once: one write for them all.
+                  if (deps.rows.appendNotes && keys.length > 1) {
+                    if (deps.rows.appendNotes(qitemId, keys.map(note)) === keys.length) keys.forEach(record);
+                    continue;
                   }
+                  for (const key of keys) if (deps.rows.appendNote(qitemId, note(key)).ok) record(key);
                 } catch { /* best-effort closure of old prompt-refusal records */ }
               }
               return undefined;
@@ -552,8 +581,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               return undefined;
             }
             const reserve = [...transitions].reverse().find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && matches(keyOfNote(t.transitionNote) ?? ""));
-            const refused = openPromptRefusals(transitions).find(({ key }) => {
-              const prior = generationOf(transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key));
+            const refused = openRefusalEpisodes(transitions).find(({ key, reserve: first }) => {
+              const prior = generationOf(first);
               return matches(key) && (generation === null || prior === null || prior === generation);
             });
             if (refused) {

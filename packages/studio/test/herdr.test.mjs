@@ -1,0 +1,180 @@
+// "Open in Herdr". The SDK's /team/ (Herdr in the browser) reached through this host, same origin: the page and its socket only
+// where this host reaches the SDK directly; otherwise neither, said plainly.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import { createHost, herdrForwarded, SDK_PATH, teamUpgrade } from "../server/host.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+test("herdrForwarded: a direct apps runtime, not the shared sign-in", () => {
+  assert.equal(herdrForwarded({ sdkRuntime: "http://127.0.0.1:9" }), true);
+  assert.equal(herdrForwarded({ sdkRuntime: "http://127.0.0.1:9", frontDoor: "access" }), true);
+  assert.equal(herdrForwarded({ sdkRuntime: null }), false);
+  assert.ok(SDK_PATH.test("/team/") && SDK_PATH.test("/team/ws") && SDK_PATH.test("/team/token"));
+  assert.ok(!SDK_PATH.test("/teams/") && !SDK_PATH.test("/team"));
+});
+
+const AGENTS = [{ key: "agent-aaa", seat: "team-lead@team", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
+const chat = { handle: async (req, verb) => (req.viewer?.owner && verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : [403, {}]) };
+
+// An apps runtime stand-in: answers /team/ pages over HTTP and records /team/ws upgrades (answering 101).
+async function world(t, extra = {}) {
+  const seen = { http: [], ws: [] };
+  const sdk = http.createServer((req, res) => { seen.http.push(req.url); res.writeHead(200, { "content-type": "text/html" }); res.end("<title>Herdr</title>"); });
+  sdk.on("upgrade", (req, socket) => { seen.ws.push({ url: req.url, origin: req.headers.origin, assertion: req.headers["x-forwarded-email"] ?? null, cookie: req.headers.cookie ?? null });
+    socket.end("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n"); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "team-lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {},
+    origins: [], terminalWs: true, paneGeometry: async () => null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, ...extra };
+  const h = await createHost(cfg, { boxChat: chat }); const s = http.createServer(h); s.on("upgrade", h.upgrade);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const up = (path, headers = {}) => new Promise((ok) => {
+    const c = net.connect(cfg.port, "127.0.0.1", () => c.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${cfg.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${Object.entries({ Origin: `http://127.0.0.1:${cfg.port}`, ...headers }).filter(([, v]) => v !== null).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`));
+    let b = ""; c.on("data", (d) => { b += d; if (b.includes("\r\n\r\n")) { ok(b.split("\r\n")[0]); c.destroy(); } }); c.on("error", () => ok("error"));
+  });
+  const get = async (p) => { const r = await fetch(`http://127.0.0.1:${cfg.port}${p}`); return { status: r.status, door: r.headers.get("x-openrig-refused"), text: await r.text() }; };
+  return { up, get, seen, cfg };
+}
+
+test("direct runtime: /team/ and its socket reach the SDK, same origin, with the browser's Origin and no cookie", async (t) => {
+  const w = await world(t);
+  const page = await w.get("/team/");
+  assert.equal(page.status, 200); assert.match(page.text, /Herdr/); assert.deepEqual(w.seen.http, ["/team/"]);
+  assert.match(await w.up("/team/ws", { Cookie: "orc_person=secret" }), /101/);
+  assert.deepEqual(w.seen.ws, [{ url: "/team/ws", origin: `http://127.0.0.1:${w.cfg.port}`, assertion: null, cookie: null }]);
+});
+
+test("the socket is refused cross-origin, without an Origin, and on any other path", async (t) => {
+  const w = await world(t);
+  assert.match(await w.up("/team/ws", { Origin: "https://evil.example" }), /403/);
+  assert.match(await w.up("/team/ws", { Origin: null }), /403/);
+  assert.match(await w.up("/team/ws/x"), /404/);
+  assert.equal(w.seen.ws.length, 0);
+});
+
+test("a viewer the host didn't admit gets 403 on /team/ws and never reaches the SDK", async (t) => {
+  const seen = [];
+  const sdk = http.createServer(); sdk.on("upgrade", (req, socket) => { seen.push(req.url); socket.end("HTTP/1.1 101 Switching Protocols\r\n\r\n"); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  const cfg = { port: 0, origins: [], sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, owner: { name: "Maya" } };
+  const team = teamUpgrade(cfg, net.connect, () => ({ owner: false, name: "Sam" }));
+  const s = http.createServer(); s.on("upgrade", team);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const line = await new Promise((ok) => {
+    const c = net.connect(cfg.port, "127.0.0.1", () => c.write(`GET /team/ws HTTP/1.1\r\nHost: 127.0.0.1:${cfg.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1:${cfg.port}\r\n\r\n`));
+    let b = ""; c.on("data", (d) => { b += d; if (b.includes("\r\n\r\n")) { ok(b.split("\r\n")[0]); c.destroy(); } }); c.on("error", () => ok("error"));
+  });
+  assert.match(line, /403/);
+  assert.deepEqual(seen, [], "the SDK is never reached");
+});
+
+// On the owner's OWN computer, "Open all terminals" asks Core to open every rig in Herdr on this
+// desktop (POST /api/terminal/open-all, the terminal token). Only the local Studio, only a browser at a loopback name with nothing proxying it, only
+// while Core says Herdr is there and running.
+async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false } = {}) {
+  const seen = [];
+  const core = http.createServer(async (req, res) => {
+    let body = ""; for await (const c of req) body += c;
+    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization ?? null, body });
+    // strict: as the real Core (terminalAuth), /api/terminal/* answers only the terminal token.
+    if (strict && req.url.startsWith("/api/terminal/") && req.headers.authorization !== "Bearer term-token") {
+      res.writeHead(401, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "unauthorized" }));
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.url.startsWith("/api/terminal/status")) return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] }));
+    if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
+    if (req.url === "/api/ps") return res.end(JSON.stringify([{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
+    if (req.url === "/api/terminal/open") return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }] }));
+    res.end("{}");
+  });
+  await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
+  const chatC = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb.endsWith("/curtain") ? [200, { text: "$ ls" }] : [403, {}]) };
+  const cfg = { port: 0, daemon: `http://127.0.0.1:${core.address().port}`, bearer: "op-token", terminalBearer: "term-token", workspace: "W", lead: "team-lead@team", customer: "maya@team", owner: { name: "Maya" },
+    writes: false, appsRoot: null, roots: {}, origins: [], terminalWs: true, paneGeometry: async () => null, sdkRuntime: null, ...extra };
+  const h = await createHost(cfg, { boxChat: chatC }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const origin = () => `http://127.0.0.1:${cfg.port}`;
+  const info = async (headers = {}) => (await (await fetch(`${origin()}/api/studio/agents/team-lead%40team/terminal`, { headers })).json()).herdr;
+  const open = async (headers = {}, body = "{}") => { const r = await fetch(`${origin()}/api/studio/terminal/open-all`, { method: "POST", headers: { "content-type": "application/json", origin: origin(), ...headers }, body }); return { status: r.status, body: await r.json() }; };
+  const where = async (headers = {}) => (await (await fetch(`${origin()}/api/studio/terminal/herdr`, { headers })).json()).herdr;
+  return { info, open, where, seen, cfg };
+}
+
+test("desk + a browser on this computer + Herdr running: 'desktop'; open-all goes to Core with the TERMINAL token and says what opened", async (t) => {
+  const w = await desk(t);
+  assert.equal(await w.info(), "desktop");
+  const r = await w.open();
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 2, absent: 0 });
+  const call = w.seen.find((x) => x.url === "/api/terminal/open-all");
+  assert.equal(call.method, "POST"); assert.equal(call.auth, "Bearer term-token"); assert.deepEqual(JSON.parse(call.body), { provider: "herdr", reuseLive: true }, "a second click reuses the live views");
+});
+
+// Core reads Herdr's status only with the terminal token (the operator bearer gets 401), and a local Studio always has a direct SDK
+// runtime, so it also looks able to carry /team/ (herdrForwarded) while its place offers no /team/. A local Studio with Core's real token rule.
+test("a local Studio (direct SDK runtime, Core strict about the terminal token): 'desktop', and open-all opens", async (t) => {
+  const w = await desk(t, { strict: true, extra: { sdkRuntime: "http://127.0.0.1:9" } });
+  assert.equal(await w.info(), "desktop");
+  assert.equal(w.seen.find((x) => x.url.startsWith("/api/terminal/status"))?.auth, "Bearer term-token", "Herdr's status is read with the terminal token");
+  const r = await w.open();
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 2, absent: 0 });
+  // Proxied, the same desk falls back to what it could carry (the client then shows /team/ only where the place offers it).
+  assert.equal(await w.info({ "x-forwarded-for": "100.64.0.9" }), "forwarded");
+});
+
+test("not offered (and open-all refused, Core never asked to open): Herdr not running, proxied, or a hosted box", async (t) => {
+  const off = await desk(t, { herdr: { available: true, alive: false } });
+  assert.equal(await off.info(), null); const refused = await off.open(); assert.equal(refused.status, 409); assert.equal(refused.body.kind, "herdr_down");
+  assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open-all"), "Core is never asked to open");
+  const proxied = await desk(t);
+  assert.equal(await proxied.info({ "x-forwarded-for": "100.64.0.9" }), null);
+  assert.equal((await proxied.open({ "cf-connecting-ip": "203.0.113.4" })).status, 409);
+  assert.ok(!proxied.seen.some((x) => x.url === "/api/terminal/open-all"));
+});
+
+// Everything's group action. 'Where Herdr opens' is its own small read, and { rig } opens that one rig: its id from Core's rig list,
+// then Core's canonical open of view rig:<id> with the terminal token. A name that isn't a rig here is refused before Core is asked to open.
+test("one rig: { rig } opens view rig:<id> through Core's open with the terminal token; Everything learns where Herdr opens", async (t) => {
+  const w = await desk(t, { strict: true });
+  assert.equal(await w.where(), "desktop");
+  assert.equal(await w.where({ "x-forwarded-for": "100.64.0.9" }), null, "proxied: not this computer's desktop");
+  const r = await w.open({}, JSON.stringify({ rig: "research" }));
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, opened: 3, absent: 1 });
+  const call = w.seen.find((x) => x.url === "/api/terminal/open");
+  assert.equal(call.auth, "Bearer term-token"); assert.deepEqual(JSON.parse(call.body), { provider: "herdr", view: "rig:rig-02", reuseLive: true });
+  assert.ok(!w.seen.some((x) => x.url === "/api/terminal/open-all"), "only that rig");
+  for (const bad of ["nope", "../team", "a b"]) {
+    const x = await w.open({}, JSON.stringify({ rig: bad }));
+    assert.ok(x.status === 404 || x.status === 400, `${bad}: ${x.status}`); assert.equal(x.body.why, "That isn't a rig on this machine.");
+  }
+  assert.equal(w.seen.filter((x) => x.url === "/api/terminal/open").length, 1, "a name that isn't a rig never reaches Core's open");
+  const off = await desk(t, { herdr: { available: true, alive: false } });
+  assert.equal((await off.open({}, JSON.stringify({ rig: "team" }))).status, 409);
+  assert.ok(!off.seen.some((x) => x.url === "/api/terminal/open"));
+});
+
+test("open-all: Core's failure is passed on as its reason; a partial open counts the absent", async (t) => {
+  const bad = await desk(t, { openAll: { ok: false, provider: "herdr", rigs: [], code: "herdr_unavailable", error: "herdr exited with code 1" } });
+  assert.deepEqual((await bad.open()).body, { ok: false, why: "herdr exited with code 1" });
+  const some = await desk(t, { openAll: { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a"], absent: [{ seat: "b" }] }] } });
+  assert.deepEqual((await some.open()).body, { ok: true, opened: 1, absent: 1 });
+});
+
+// ttyd serves its index.html gzipped; Node's fetch decodes it, so passing on the COMPRESSED content-length
+// would leave the browser only the first bytes (the title). The decoded page must arrive whole.
+test("a gzip answer from the SDK (ttyd's index.html) arrives whole through /team/, without the compressed length", async (t) => {
+  const zlib = await import("node:zlib");
+  const HTML = "<!doctype html><title>ttyd - Terminal</title><script>/*" + "x".repeat(20000) + "*/</script><div id=terminal-container></div>";
+  const gz = zlib.gzipSync(HTML);
+  const sdk = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/html", "content-encoding": "gzip", "content-length": gz.length }); res.end(gz); });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "team-lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {},
+    origins: [], terminalWs: true, paneGeometry: async () => null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}` };
+  const h = await createHost(cfg, { boxChat: chat }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const raw = await new Promise((ok) => http.get({ host: "127.0.0.1", port: cfg.port, path: "/team/", headers: { host: `127.0.0.1:${cfg.port}` } }, (res) => { let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; }); res.on("end", () => ok({ headers: res.headers, body: b })); }));
+  assert.equal(raw.body, HTML, "the whole decoded page");
+  assert.notEqual(raw.headers["content-length"], String(gz.length), "never the compressed length");
+});

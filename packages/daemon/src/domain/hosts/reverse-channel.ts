@@ -48,8 +48,8 @@ export const REVERSE_CHANNEL_BASE = "http://reverse-channel.openrig.invalid";
 /** The route a machine dials: `/api/reverse-channel/<its id in this daemon's registry>`. A path segment, not `?host=`,
  *  which the read-through edge would claim. */
 export const REVERSE_CHANNEL_ROUTE = "/api/reverse-channel/:hostId";
-/** Origin answer headers a peer passes back (the read-through's page markers and the content type). */
-const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-truncated"];
+/** Origin answer headers a peer passes back (the read-through's page markers, the content type, and a file's range answer). */
+const PASSED_ANSWER_HEADERS = ["content-type", "x-openrig-limit", "x-openrig-truncated", "content-range", "accept-ranges"];
 /** The pass a sign-in door in front of a machine's daemon admits : the home sends it from that machine's headers_file,
  *  read per request; the channel carries it by name, untouched, and the machine never mints one. */
 export const DOOR_PASS_HEADER = "openrig-door-pass";
@@ -57,8 +57,11 @@ export const DOOR_PASS_HEADER = "openrig-door-pass";
  *  request's own), so readHostHeaders leaves any other name out and says so in a warning, rather than letting it vanish unsaid. */
 export const REVERSE_HEADERS_CARRIED = ["Openrig-Door-Pass"] as const;
 /** Request headers a machine passes to its own daemon: the home's pairing token among them, as an http host would receive it, and a
- *  door's pass when the home's entry carries one. */
-const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay", DOOR_PASS_HEADER];
+ *  door's pass when the home's entry carries one. A forwarded save's identity stamp (session, relay, provenance) and person, and a
+ *  file read's byte range, cross as they do over http: without the provenance, the machine would record the relayed actor as
+ *  claimed. */
+const PASSED_REQUEST_HEADERS = ["authorization", "content-type", "x-openrig-session", "x-openrig-relay", "x-openrig-provenance",
+  "x-openrig-by", "range", DOOR_PASS_HEADER];
 /** Frames a relayed terminal may queue before the peer's own terminal socket opens (the relay's own bound). */
 const MAX_EARLY_FRAMES = 32;
 /** Backpressure on the machine's side: when the channel holds more than HIGH_WATER bytes the home hasn't taken (a link slower than this

@@ -135,7 +135,8 @@ export function makeWatchdogDeliver(deps: {
     const recipientMoved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientChanged: true,
       error: "The reminder recipient changed before input; nothing was written, and the next pass delivers it to the current recipient.",
       targetSession, continuityActionCompleted });
-    // An unresolved recipient (a draining seat) before any input is not a spent attempt: the receipt gives its claim back.
+    // An unresolved recipient (the job gone or changed, or its seat draining) before any input is not a spent attempt:
+    // the receipt gives its claim back.
     let recipientUnresolved = false;
     const unresolved = (): DeliveryOutcome => ({ status: "failed", sent: false, inputPhase: "not_reached", recipientUnresolved: true,
       error: "The current recipient could not be resolved.", targetSession });
@@ -149,7 +150,9 @@ export function makeWatchdogDeliver(deps: {
     try {
       const initialTarget = refreshTarget?.();
       if (initialTarget === null) return unresolved();
-      if (initialTarget) targetSession = initialTarget;
+      // A caller that passes its own refresh (the receipts) chose this attempt's recipient: a different one now is a
+      // move, checked below. Otherwise the attempt starts at the current recipient.
+      if (initialTarget && !request.refreshTarget) targetSession = initialTarget;
       const sharedReminder = source.members ? null : deps.resolveSharedParkReminder?.(source.jobId) ?? null;
       // The queue-only writer names the row from main's occurrence id where the policy keeps one (#4420).
       const queueSource = source.queueRowOccurrenceId ? { ...source, occurrenceId: source.queueRowOccurrenceId } : source;

@@ -1407,6 +1407,17 @@ export class SessionRegistry {
     }));
   }
 
+  /** The node's newest session row of any origin, by created_at then id. With no binding row, a newest row OpenRig launched
+   *  names the address the seat last ran under (`rig seat stop`, `rig seat clean` and `rig down` delete the binding row and
+   *  keep the session rows): restore launches it there, and the startup review looks for it there. A newest row OpenRig
+   *  didn't launch (an adopted seat's) names nothing to keep. */
+  newestSession(nodeId: string): { sessionName: string; status: string; intentionallyStopped: boolean; origin: string } | null {
+    const row = this.db.prepare(
+      "SELECT session_name, status, intentionally_stopped, origin FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+    ).get(nodeId) as { session_name: string; status: string; intentionally_stopped: number; origin: string } | undefined;
+    return row ? { sessionName: row.session_name, status: row.status, intentionallyStopped: row.intentionally_stopped === 1, origin: row.origin } : null;
+  }
+
   getBindingForNode(nodeId: string): Binding | null {
     const row = this.db
       .prepare("SELECT * FROM bindings WHERE node_id = ?")

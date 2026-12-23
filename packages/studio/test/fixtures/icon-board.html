@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- QA fixture: every agent mark at 18px and 32px on Studio's dark ground and on a light ground.
+     Serve the repo root over loopback and open /test/fixtures/icon-board.html; screenshot both panels. -->
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent icons</title>
+<link rel="stylesheet" href="/web/shell/studio.css">
+<style>
+  body{margin:0;display:grid;grid-template-columns:1fr 1fr}
+  .panel{padding:24px} .panel.dark{background:#111210;--ink:#eeeae2;--muted:#9a978f;color:var(--ink)}
+  .panel.light{background:#eeeae2;--ink:#191b18;--muted:#5d5b55;--edge:#cfcac0;color:var(--ink)}
+  .row{display:flex;align-items:center;gap:16px;margin:10px 0;font:14px/20px system-ui}
+  .big{display:inline-flex;width:32px;height:32px;align-items:center;justify-content:center}
+  .big .pi{transform:scale(1.777777778)}
+  code{min-width:120px}
+</style></head><body>
+<section class="panel dark" id="dark"></section><section class="panel light" id="light"></section>
+<script type="module">
+  import { appIcon } from "/web/shell/icons.mjs";
+  const apps = ["claude-code", "codex", "claude", "chatgpt", "pi", "openrig", "studio", "unknown-app"];
+  for (const id of ["dark", "light"]) document.getElementById(id).innerHTML = `<h2 style="font:600 16px system-ui">${id}</h2>`
+    + apps.map((a) => `<div class="row"><code>${a}</code>${appIcon(a)}<span class="big">${appIcon(a)}</span></div>`).join("");
+</script></body></html>

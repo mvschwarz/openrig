@@ -1,0 +1,1 @@
+../../../../docs/reference/studio-local-install.md

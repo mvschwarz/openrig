@@ -11,10 +11,11 @@ comes from a web page, only when that page is the OpenRig UI or a page you allow
 - Other OpenRig hosts and clients that reach this daemon by its IP address, its own hostname, or
   its own Tailscale name (for example `my-machine.your-tailnet.ts.net`, or the short `my-machine`).
   The daemon learns its own Tailscale name automatically from Tailscale on this machine.
-- The web UI, when it is turned on (`rig config set ui.enabled true`, then restart the daemon) and
-  opened over `http` on the daemon's own port at any address the daemon accepts, including its
-  Tailscale name. A UI page served any other way, such as over `https` through your own domain,
-  also needs its exact origin in `OPENRIG_ALLOWED_ORIGINS`, then a daemon restart.
+- The older web UI (on unless `ui.enabled` is set to `false`), when it is opened over `http` on
+  the daemon's own port in a browser on this machine, at `http://127.0.0.1:<daemon port>/classic/`
+  (the classic UI); the daemon serves it only there. A UI page
+  served any other way, such as over `https` through your own domain, also needs its exact origin
+  in `OPENRIG_ALLOWED_ORIGINS`, then a daemon restart.
 
 ### When you see a refusal
 

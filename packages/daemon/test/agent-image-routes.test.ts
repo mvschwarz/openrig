@@ -282,7 +282,7 @@ session_source:
     expect(body.evictable.map((e) => e.imageName).sort()).toEqual(["evictable"]);
   });
 
-  it("POST /prune (no dry-run) deletes evictable + leaves protected", async () => {
+  it.each([false, true])("POST /prune (no dry-run) deletes evictable + leaves protected (cyclic YAML=%s)", async (cyclic) => {
     writeImage(libRoot, "delete-me", `
 name: delete-me
 version: 1
@@ -303,6 +303,7 @@ files: []
 `);
     mkdirSync(join(specRoot, "rigs", "x"), { recursive: true });
     writeFileSync(join(specRoot, "rigs", "x", "rig.yaml"), `
+${cyclic ? "loop: &loop { again: *loop }" : ""}
 name: x
 pods:
   - id: dev

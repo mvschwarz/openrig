@@ -13,6 +13,8 @@ import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 
 const CHILD = "11111111-1111-4111-8111-111111111111";
 const PARENT = "22222222-2222-4222-8222-222222222222";
+// The seat whose hooks save a long context's complete text beside its own restore marker and refocus state.
+const SAVED = "owner@rig";
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(managed = false) {
@@ -73,6 +75,8 @@ it.each([
     ...bundledSpecReads,
     ...spellings(f.home).flatMap(home => [
       `Read(/${home}/compaction/restore-pending/owner@rig.json)`,
+      `Read(/${home}/compaction/restore-pending/${SAVED}.json.*.context.txt)`,
+      `Read(/${home}/refocus/${SAVED}__*.context.txt)`,
       `Read(/${home}/plugins/openrig-core/skills/refocusing/SKILL.md)`,
       `Read(/${home}/plugins/openrig-core/skills/claude-compaction-restore/SKILL.md)`,
       `Read(/${home}/compaction/post-compact-extra/owner@rig.md)`,
