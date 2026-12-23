@@ -69,6 +69,24 @@ describe("context-pack atoms — parse + round-trip (mini-req 1)", () => {
     });
   });
 
+  it("preserves community runtime names in atoms and named profiles without consulting host registration", () => {
+    const yaml = withAtoms(GOOD_ATOM.replace("runtime: claude", "runtime: gemini-example")) + `
+profiles:
+  - id: own-profile
+    situations: [fresh]
+    runtimes: [gemini-example]
+    phases: [{ id: start, atoms: [ontology-width] }]
+`;
+    const manifest = parseManifest(yaml, "m.yaml");
+    expect(manifest.atoms?.[0]?.runtime).toBe("gemini-example");
+    expect(manifest.profiles?.[0]?.runtimes).toEqual(["gemini-example"]);
+  });
+
+  it.each(["invalid name", "../outside", "claude-code"])("rejects malformed or reserved manifest runtime %s", runtime => {
+    expect(() => parseManifest(withAtoms(GOOD_ATOM.replace("runtime: claude", `runtime: ${runtime}`)), "m.yaml"))
+      .toThrow(/runtime/);
+  });
+
   it("defaults: runtime 'any'; regions/requires/probe optional", () => {
     const m = parseManifest(withAtoms(`
   - id: minimal
@@ -294,7 +312,7 @@ ${over}`);
       ["taxonomy: cosmos", /taxonomy/],
       ["situations: []", /situations/],
       ["purpose: girth", /purpose/],
-      ["runtime: gemini", /runtime/],
+      ["runtime: invalid name", /runtime/],
       ["order: 1.5", /order/],
       ["priority: urgent", /priority/],
       ["probe: { prompt: only-half }", /probe/],

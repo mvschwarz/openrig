@@ -428,7 +428,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         if (binding.installationId) deps.bindings.awaitReconnect(binding.id, awaitingReconnectWords(local, `The network refused this connection's key (${error.message}).`));
         else deps.bindings.markRevoked(binding.id, error.message);
       } catch (cleanup) {
-        // The binding is revoked either way; only its credential's removal failed, and the error says how to retry.
+        // The binding is revoked either way; only its credential's removal failed, and the error says how that's retried.
         if (!(cleanup instanceof NetworkBindingError) || cleanup.code !== "credential_cleanup_failed") throw cleanup;
         deps.bindings.recordError(binding.id, cleanup.message);
       }
