@@ -5103,7 +5103,7 @@ export class SessionTransport {
   /** #14 for a seat's startup: its own input that it left staged in the input box (its Enter and retries lost) is
    *  OpenRig's text, so the next send to this occupant submits it first and is typed as its own input, never joined to it
    *  as a person's draft. `staged` false forgets it (a new startup paste). Recovery keeps #14's checks: the box must show
-   *  exactly this text, for the same occupant, with no terminal typing since the paste for a collapsed label. */
+   *  exactly this text (or Claude's collapsed label for it), for the same occupant, with no terminal typing since the paste. */
   noteStartupInput(nodeId: string, text: string, pastedAt: number, staged: boolean): void {
     if (staged) this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt });
     else this.ownLeftovers.delete(nodeId);

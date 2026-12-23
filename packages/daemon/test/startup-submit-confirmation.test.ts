@@ -143,6 +143,45 @@ describe("startup prompt submission", () => {
       expect(sent.warning).toContain("OpenRig first submitted its own earlier message");
     });
 
+    // Startup's own check after its Enter can't always read the input box (its closing rule not drawn yet, as while Claude is
+    // still drawing), so startup ends unverified with its text possibly still in the box. A message sent next is typed as its
+    // own input after that text once the box shows exactly it, and alone when the text went in.
+    const unreadableDuringStartup = (f: ReturnType<typeof fixture>) => {
+      const drawn = f.tmux.capturePaneContent.getMockImplementation()!;
+      let boxDrawn = false;
+      f.tmux.capturePaneContent.mockImplementation(async (target: string, lines?: number) =>
+        boxDrawn ? drawn(target, lines) : `Previous turn\n────────────────────\n❯ ${f.composer()}\n`);
+      return () => { boxDrawn = true; };
+    };
+
+    it("a message sent after a startup that ended unverified, its text still in the box, is typed as its own input", async () => {
+      const f = fixture(new Set([2]), "claude-code", false, true);
+      f.readFile.mockImplementation(p => p.endsWith("first.md") ? `${p}\n${"f".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : p);
+      const drawBox = unreadableDuringStartup(f);
+      expect(await f.start({ resolvedStartupFiles: [file("first.md"), file("second.md")] })).toMatchObject({ startupStatus: "ready", submission: { status: "unverified" } });
+      expect(f.composer()).toBe("/fixture/second.md");
+      drawBox();
+      Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => null) });
+      const sent = await f.send("A person's question");
+      expect(f.submitted.slice(1)).toEqual(["/fixture/second.md", "A person's question"]);
+      expect(sent).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    });
+
+    it("control: after a startup that ended unverified with its text gone in, a message is typed alone", async () => {
+      const f = fixture(0, "claude-code", false, true);
+      f.readFile.mockImplementation(p => p.endsWith("first.md") ? `${p}\n${"f".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : p);
+      const drawBox = unreadableDuringStartup(f);
+      expect(await f.start({ resolvedStartupFiles: [file("first.md"), file("second.md")] })).toMatchObject({ startupStatus: "ready", submission: { status: "unverified" } });
+      expect(f.composer()).toBe("");
+      drawBox();
+      Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => null) });
+      const before = f.submitted.length;
+      const sent = await f.send("A person's question");
+      expect(f.submitted.slice(before)).toEqual(["A person's question"]);
+      expect(sent.ok).toBe(true);
+      expect(sent.ownPasteSubmitted).toBeUndefined();
+    });
+
     it("a message to a seat whose startup input went in is typed alone, as before", async () => {
       const f = fixture(0, "claude-code", false, true);
       expect(await f.start()).toMatchObject({ startupStatus: "ready" });

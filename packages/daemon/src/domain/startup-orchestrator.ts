@@ -2109,6 +2109,10 @@ export class StartupOrchestrator {
     const unverified = (reason: string, operatorReason: string): null => {
       input.lastSubmissionUnconfirmedReason = operatorReason;
       this.recordSubmissionWarning(input, reason);
+      // OpenRig's own text may still be in the box, as it can be at the staged exit below: a message sent to the seat next
+      // submits it first and is typed as its own input, once #14's own checks find exactly this text there. A box that's
+      // empty or shows anything else is left alone (#14).
+      this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, true);
       return null; // An unavailable observation is not a failed delivery.
     };
     // tmux accepting Enter does not prove the TUI submitted a large bracketed paste.
