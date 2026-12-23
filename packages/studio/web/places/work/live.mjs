@@ -99,9 +99,12 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   const add = (events, { live = false } = {}) => {
     const fresh = events.map((e) => { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return stepOf(e, { isPerson }); }).filter(Boolean);
     if (!fresh.length) return;
-    if (live && paused) { held = mergeSteps(held, fresh).filter((s) => !steps.some((p) => p.seq > 0 && p.seq === s.seq)); draw(); return; }
+    // Merged with what's shown, so a rename is judged against the title the request has (mergeSteps); a note's same title isn't a step.
+    if (live && paused) { const had = new Set(steps), seqs = new Set(steps.map((p) => p.seq).filter((q) => q > 0)); held = mergeSteps(steps, held, fresh).filter((s) => !had.has(s) && !seqs.has(s.seq)); draw(); return; }
     steps = mergeSteps(steps, fresh);
-    for (const s of fresh) if (s.id) changed.add(s.id);
+    const kept = new Set(steps), news = fresh.filter((s) => s.k !== "title" || kept.has(s));
+    if (!news.length) return;
+    for (const s of news) if (s.id) changed.add(s.id);
     draw();
   };
 

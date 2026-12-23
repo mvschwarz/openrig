@@ -3,7 +3,8 @@
 // - stepOf(event, { isPerson }) turns one daemon event into one of the page's steps, or null:
 //     ask (a request created), need (a request created for a person: Needs you), claim, back (unclaimed or sent back to waiting),
 //     pass (handed off: this request ends, its successor is its own ask), done (closed, with how), answer (a person's answer recorded),
-//     route (rerouted to another agent: its holder from then on), reopen (a closed request opened again).
+//     route (rerouted to another agent: its holder from then on), reopen (a closed request opened again), title (its summary changed).
+//   A step from an update carries the request's title as the update stored it.
 //   An opening snapshot's steps (opening: true) are today's rows standing in for events older than the log: they say a request was open,
 //   never who held it, which gate it had or where it was filed at a moment before now (today's tags, dated at its creation), so a request
 //   known only from them has an unknown holder (known: false) and place (placed: false) until a dated filing places it.
@@ -14,7 +15,10 @@
 
 import { kernelNameOf } from "./places/agents/kernel-team.mjs";
 const ms = (s) => { if (typeof s !== "string") return NaN; const iso = /Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s.replace(" ", "T")}Z`; return Date.parse(iso); };
-const DONE_STATES = new Set(["done", "canceled", "cancelled", "failed", "expired"]);
+// Core's closed states. handed-off is closed too, and drawn as a hand-off (pass): an update to it (rig queue update --state handed-off,
+// a workflow's step) carries no queue.handed_off event of its own.
+const DONE_STATES = new Set(["done", "canceled", "cancelled", "failed", "expired", "denied"]);
+const closed = (/** @type {unknown} */ st) => DONE_STATES.has(String(st)) || st === "handed-off";
 
 /** One daemon event (a PersistedEvent) as a Live step, or null when Live doesn't draw it. isPerson(address) says a destination is a
  *  person, so the request is a Needs you item.
@@ -47,24 +51,34 @@ export function stepOf(e, { isPerson = () => false } = {}) {
     case "queue.unclaimed": return { ...base, k: "back", to: e.destinationSession, by: e.actorSession ?? e.destinationSession ?? null };
     case "queue.handed_off": return { ...base, k: "pass", from: e.fromSession, to: e.toSession };
     case "queue.answer_recorded": return e.complete ? { ...base, k: "answer", by: e.actorSession } : null;
-    case "queue.updated":
+    case "queue.updated": {
+      // Every update carries the request's summary as stored by it, so a retitle (rig queue update --summary) names the request from then on.
+      const title = typeof e.summary === "string" && e.summary.trim() ? { title: e.summary } : {};
+      // Handed off by an update: a hand-off to the closure's target, as a queue.handed_off event draws one.
+      if (e.toState === "handed-off" && !closed(e.fromState)) return { ...base, k: "pass", from: e.actorSession ?? null, to: e.closureTarget ?? null, ...title };
       // Core closes a withdrawn ask as state done with closureReason canceled (rig queue drop): canceled, never finished.
-      if (DONE_STATES.has(e.toState)) return { ...base, k: "done", how: e.toState === "done" && e.closureReason === "canceled" ? "canceled" : e.toState, by: e.actorSession ?? null };
-      // Opened again after it closed: open from this moment, waiting or claimed.
-      if ((DONE_STATES.has(e.fromState) || e.fromState === "handed-off") && !DONE_STATES.has(e.toState)) return { ...base, k: "reopen", st: e.toState === "in-progress" ? "claim" : "wait", by: e.actorSession ?? null };
-      if (e.toState === "pending" && e.fromState === "in-progress") return { ...base, k: "back", to: null, by: e.actorSession ?? null };
+      if (DONE_STATES.has(e.toState)) return { ...base, k: "done", how: e.toState === "done" && e.closureReason === "canceled" ? "canceled" : e.toState, by: e.actorSession ?? null, ...title };
+      // Opened again after it closed: open from this moment, waiting, claimed or on hold.
+      if (closed(e.fromState) && !closed(e.toState)) return { ...base, k: "reopen", st: e.toState === "in-progress" ? "claim" : "wait", hold: e.toState === "blocked", by: e.actorSession ?? null, ...title };
+      if (e.toState === "pending" && e.fromState === "in-progress") return { ...base, k: "back", to: null, by: e.actorSession ?? null, ...title };
+      // Picked up by an update (rig queue update --state in-progress) rather than a claim: claimed from this moment, by whoever it's for.
+      if (e.toState === "in-progress" && e.fromState === "pending") return { ...base, k: "claim", to: null, ...title };
       // Blocked on something else: on hold, and back when it leaves blocked.
-      if (e.toState === "blocked" && e.fromState !== "blocked") return { ...base, k: "hold", by: e.actorSession ?? null };
-      if (e.fromState === "blocked" && e.toState !== "blocked") return { ...base, k: "unhold", st: e.toState === "in-progress" ? "claim" : "wait", by: e.actorSession ?? null };
+      if (e.toState === "blocked" && e.fromState !== "blocked") return { ...base, k: "hold", by: e.actorSession ?? null, ...title };
+      if (e.fromState === "blocked" && e.toState !== "blocked") return { ...base, k: "unhold", st: e.toState === "in-progress" ? "claim" : "wait", by: e.actorSession ?? null, ...title };
       // Filed: tags placed it in a mission or slice (rig queue tag); its state is unchanged.
       // Each place field as the event says it: null is known-none, absent isn't said (it keeps what was known). Placed only when all three are said.
       if (e.fromState === e.toState && (e.project || e.mission || e.slice)) return { ...base, k: "file", mission: e.mission, slice: e.slice, project: e.project, by: e.actorSession ?? null,
         placeKnown: e.project !== undefined && e.mission !== undefined && e.slice !== undefined,
         ...(Array.isArray(e.missions) ? { missions: e.missions.filter((m) => typeof m === "string") } : {}),
-        from: { mission: e.filedFrom?.mission ?? null, slice: e.filedFrom?.slice ?? null, ...(e.filedFrom?.project ? { project: e.filedFrom.project } : {}) }, ...(Array.isArray(e.gates) ? { gates: e.gates } : {}) };
+        from: { mission: e.filedFrom?.mission ?? null, slice: e.filedFrom?.slice ?? null, ...(e.filedFrom?.project ? { project: e.filedFrom.project } : {}) }, ...(Array.isArray(e.gates) ? { gates: e.gates } : {}), ...title };
       // A gate added after it was asked (a tag-add's gates): its gates from this moment.
-      if (e.fromState === e.toState && Array.isArray(e.gates)) return { ...base, k: "gate", gates: e.gates.filter((g) => typeof g === "string") };
+      if (e.fromState === e.toState && Array.isArray(e.gates)) return { ...base, k: "gate", gates: e.gates.filter((g) => typeof g === "string"), ...title };
+      // Nothing else changed, so only its title may have: a summary edit, or a note, which carries the summary unchanged (mergeSteps keeps
+      // only a title that differs from the one the request has).
+      if (e.fromState === e.toState && title.title) return { ...base, k: "title", ...title };
       return null;
+    }
     default: return null;
   }
 }
@@ -97,8 +111,10 @@ export function applyLog(steps, upTo = Infinity, { doneHoldMs = 0 } = {}) {
       r = { id: s.id, title: s.title, from: s.from, to: s.to, known: !s.opening, placed: !s.opening && s.placeKnown !== false, gates: s.opening ? null : s.gates, mission: s.mission, slice: s.slice, ...(s.project !== undefined ? { project: s.project } : {}), missions: s.missions ?? (s.mission ? [s.mission] : []), inherited: s.inherited ?? null, filed: null, ...(unseen.has(s.id) ? { closedUnseen: true } : {}), st: "wait", need: s.k === "need", asked: s.t, since: s.t, backs: 0, how: null, lane: null };
       requests.set(s.id, r); take(r); continue;
     }
-    if (r && r.st === "done" && s.k === "reopen") {   // closed, then opened again: open from now, in a lane again
-      releasing.delete(r.id); free(r); r.st = s.st ?? "wait"; r.since = s.t; r.how = null; delete r.doneAt; r.movedAt = s.t; take(r); continue;
+    if (r && typeof s.title === "string") r.title = s.title;   // renamed: its title from this moment, open or closed
+    if (s.k === "title") continue;
+    if (r && r.st === "done" && s.k === "reopen") {   // closed, then opened again: open from now, in a lane again, on hold if it reopened blocked
+      releasing.delete(r.id); free(r); r.st = s.st ?? "wait"; r.since = s.t; r.how = null; r.hold = s.hold === true; delete r.doneAt; r.movedAt = s.t; take(r); continue;
     }
     if (!r || r.st === "done") continue;   // a step about a request whose ask is outside the log, or after it ended
     // When the log last saw it change hands or state (claimed, sent back, held, let go, rerouted; an event, not today's snapshot): a
@@ -163,7 +179,16 @@ export function mergeSteps(...logs) {
     if (s.placeKnown === false && kept) real.set(s.seq, { ...s, project: s.project ?? kept.project, mission: s.mission ?? kept.mission ?? null, slice: s.slice ?? kept.slice ?? null, ...(kept.missions ? { missions: kept.missions } : {}) });
     fallback.delete(`${s.id}:${s.k}`);
   }
-  return [...fallback.values(), ...real.values()].sort((a, b) => a.t - b.t || a.seq - b.seq);
+  // A title step is a step only when it renames the request: a note carries the summary unchanged, and one about a request whose ask isn't
+  // in the log names nothing the page shows.
+  const named = new Map();
+  return [...fallback.values(), ...real.values()].sort((a, b) => a.t - b.t || a.seq - b.seq).filter((s) => {
+    if (!s.id) return true;
+    if (s.k === "title") { if (!named.has(s.id) || named.get(s.id) === s.title) return false; }
+    if ((s.k === "ask" || s.k === "need") && !named.has(s.id)) named.set(s.id, s.title ?? null);
+    else if (typeof s.title === "string" && named.has(s.id)) named.set(s.id, s.title);
+    return true;
+  });
 }
 
 // ---- agents' names in one reading (the drawer, the feeds)

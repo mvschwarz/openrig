@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import { once } from "node:events";
 import { createLiveHub, parseSse, serveLive, LIVE_TYPES } from "../server/live.mjs";
 
@@ -136,4 +137,41 @@ test("serveLive writes batches and status as SSE events, keeps alive, and unsubs
   assert.ok(written.includes('event: batch\ndata: [{"seq":1}]\n\n'));
   closeFn();
   assert.equal(offCalled, true);
+});
+
+test("real HTTP: a page that stops reading its stream has it ended once about the cap is waiting for it; the host doesn't keep every batch", async (t) => {
+  let sendFn = null, active = 0, served = null;
+  const hub = { subscribe(send) { sendFn = send; active++; return () => { active--; }; } };
+  const server = http.createServer((req, res) => { served = res; serveLive(req, res, hub, { bufferMax: 256 * 1024, setTimer: () => 0, clearTimer: () => {} }); });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  // A page that asked for its stream and then stopped reading it: nothing it is sent leaves the host once the connection's buffers are full.
+  const page = net.connect(server.address().port, "127.0.0.1");
+  await once(page, "connect");
+  page.write("GET /api/live/stream HTTP/1.1\r\nHost: studio\r\n\r\n");
+  page.pause();
+  t.after(() => page.destroy());
+  for (let i = 0; i < 200 && !sendFn; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(sendFn, "subscribed");
+  const batch = [{ seq: 1, type: "queue.created", summary: "x".repeat(64 * 1024) }];
+  let most = 0;
+  for (let i = 0; i < 600 && !served.destroyed; i++) {
+    sendFn({ events: batch });
+    most = Math.max(most, served.writableLength);
+    if (i % 8 === 0) await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(served.destroyed, true, "its stream was ended");
+  assert.ok(most < 256 * 1024 + 2 * 70 * 1024, `at most the cap and a batch waited for it (${most} bytes)`);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(active, 0, "and its subscription released, so the hub stops queueing for it");
+});
+
+test("a page reading slowly keeps its stream: a write that waits under the cap ends nothing", () => {
+  let waiting = 0, destroyed = false, sendFn = null;
+  const res = { writeHead() {}, write: (text) => { waiting += text.length; return false; }, get writableLength() { return waiting; }, destroy() { destroyed = true; }, on() {} };
+  serveLive({ on() {} }, res, { subscribe: (send) => { sendFn = send; return () => {}; } }, { bufferMax: 1000, setTimer: () => 0, clearTimer: () => {} });
+  sendFn({ events: [{ seq: 1 }] }); sendFn({ status: "up" });
+  assert.equal(destroyed, false, "under the cap: still open, however slow");
+  sendFn({ events: [{ seq: 2, summary: "x".repeat(1000) }] });
+  assert.equal(destroyed, true, "past the cap: ended");
 });

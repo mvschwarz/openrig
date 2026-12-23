@@ -6,7 +6,7 @@
 // draw into the same element updates only what changed (the sidebar redraws as each read answers).
 import { liveClient, aboutItem } from "../../live.mjs";
 import { liveMain } from "./live.mjs";
-import { runLevel, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
+import { runLevel, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, unreadPiecesOf, placedOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
 import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
@@ -414,7 +414,7 @@ function missionLine(m) {
     const older = chosen.reduce((n, s) => n + (s.unlabelled ?? 0), 0);
     return [`${chosen.length} slice${chosen.length === 1 ? "" : "s"}`, ...[...tally].map(([w, n]) => `${n} ${w}`), ...(proposed ? [`${proposed} proposed`] : []), ...(m.noWork ? ["No work yet"] : []), ...(older ? [olderUnlabelled(older)] : [])].join(" · ");
 }
-function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null)) {
+export function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null)) {
   if (!plan) return "";
   // A project with no folder here (a tag-only project, or no Files roots) shows just its items, as before; only real doubt is said.
   // A project with no project folder says plainly what's missing (its items are in the views), never an empty page.
@@ -437,14 +437,18 @@ function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null))
   // The project's work: Rows (the default), Board or Diagram, then its slices table, the live feed (five, then Show all).
   const v = lw ? shownView(lw.r, lw.views ?? viewsOf(lw.r)) : "rows", readable = (/** @type {any[]} */ ms) => ms.filter((m) => m.ok !== false);
   if (lw) setPlaces(readable(missions), project);
-  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
-    : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: lw.requests, project, ctx, now: lw.now, r: lw.r })
-    : v === "agents" ? agentsTpl({ requests: lw.requests, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
-    : rowsTpl({ missions: readable(ms), services: [], requests: lw.requests, project, r: lw.r, ctx, now: lw.now }));
+  // A mission whose records can't be read stays on the page, said as before Live ("Can't be read (why)"), with its open requests beside
+  // it. The views draw only what they can read, and its requests aren't theirs to place, so none reads as "Not in a mission or service".
+  const placed = lw ? placedOf(lw.requests, missions.filter((m) => m.ok === false)) : null;
+  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: placed, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
+    : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: placed, project, ctx, now: lw.now, r: lw.r })
+    : v === "agents" ? agentsTpl({ requests: placed, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
+    : rowsTpl({ missions: readable(ms), services: [], requests: placed, project, r: lw.r, ctx, now: lw.now }));
+  const unreadTpl = (/** @type {any[]} */ ms) => ((xs) => (xs.length ? html`<ul class="outl">${list(xs, (m) => li(m, piecesTpl(unreadPiecesOf(lw.requests, m, project), { now: lw.now })))}</ul>` : ""))(ms.filter((m) => m.ok === false));
   const feed = (/** @type {any[]} */ ms) => html`<h3 class="h3s">${lw.live ? LW_WORDS.latest : "Slices"}</h3>${feedTpl({ rows: feedRows(readable(ms), project), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, project, cap: 5, key: lw.key, within: readable(ms),
     now: lw.now, more: lw.more?.(), onMore: lw.onMore, many: ms.length > 1, r: lw.r })}`;
   // Live: the feed goes beside the whole page (drawList); Calm: it follows the work here.
-  const rows = (/** @type {any[]} */ ms) => (lw ? html`${visual(ms)}${lw.live ? "" : feed(ms)}` : html`<ul class="outl">${list(ms)}</ul>`);
+  const rows = (/** @type {any[]} */ ms) => (lw ? html`${visual(ms)}${unreadTpl(ms)}${lw.live ? "" : feed(ms)}` : html`<ul class="outl">${list(ms)}</ul>`);
   if (!releases.length) return html`${other.length ? html`<h3 class="h3s">Missions</h3>${rows(other)}` : ""}${svc}${closed}`;
   return html`${trainHtml(releases, project, ctx)}${other.length ? html`<h3 class="h3s">Other missions</h3>${lw ? rows(other) : html`<ul class="outl">${list(other, (m) => li(m, m.shape?.shape === "unknown" ? html` <span class="sub" style="display:inline">Recorded as “${m.shape.shapeRaw}”</span>` : ""))}</ul>`}` : ""}${svc}${closed}`;
 }
