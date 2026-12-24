@@ -26,7 +26,6 @@ const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", le
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
 let viewerAt = 0;   // the title read's view of who is viewing: bumped on every viewer change, so a read the previous viewer started commits nothing
-let badgeSeq = 0;   // the needs badge's two readers (the title's direct refresh and the 30 s loop): newest start wins, a slower older response publishes nothing
 const cache = swrCache(api, { onChange: (path) => {
   if (!S.read?.seen.has(path) || redrawSoon) return;
   // Never under the person's hands: not while they type or hold a draft, nor once they've touched the view since it drew.
@@ -91,7 +90,7 @@ export function go(to, { replace = false } = {}) {
 
 // ---------- the ctx every place gets ----------
 function ctxFor(place, read = S.read ?? cache.reader()) {
-  const ns = `studio:${place.id}:`;
+  const ns = `studio:${place.id}:`, at = viewerAt;   // the ctx belongs to the viewer it was built for
   return {
     api: read, go, href,
     /** This view keeps itself current; background changes never redraw it (it's redrawn by navigation only). */
@@ -113,7 +112,7 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
       get: (k, d = null) => { try { const v = sessionStorage.getItem(ns + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
       set: (k, v) => { try { sessionStorage.setItem(ns + k, JSON.stringify(v)); } catch { /* private mode: view state only */ } },
     },
-    badge: (n) => { S.badges[place.id] = n; drawStrip(); },
+    badge: (n) => { if (viewerAt !== at) return; S.badges[place.id] = n; drawStrip(); },   // a view mounted for a previous viewer writes nothing into the next one's strip
     // openrig.ai's pages for this Studio (frame.mjs siteLinks): Account, Plan & billing, Invite people, a hosted machine; "" when unknown.
     get cloud() { return siteLinks(S.info, deskOf()); },
   };
@@ -260,15 +259,27 @@ function drawStrip() {
 }
 // The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
 // events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
-// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset. The badge
-// read goes through the shared cache as a forced-fresh reader: a hit would answer with the last value at once (stale for
-// this publisher), so fresh bypasses hits - but the answer still lands in the cache via keep(), so the shell's gated loop
-// reads the same fresh value instead of replaying an older one; this publisher is the revalidator.
-const title = titleSync({
-  read: () => { const at = viewerAt, mySeq = ++badgeSeq; const p = shownPlaces().find((x) => x.id === "needs");
-    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => { if (mySeq !== badgeSeq || viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
-  live: liveClient(globalThis),
-});
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+// The one Needs-badge read both readers share: the title's refresh and the 30 s loop await the same in-flight promise
+// instead of racing (a cached hit can never supersede the forced-fresh read, and a render's cancellation can never kill
+// the loop's read — the flight's signal is its own, a read's lifetime tied to no render). One flight at a time; a caller
+// arriving while one is out joins it. The flight still goes through the shared cache as a forced-fresh reader: fresh
+// bypasses hits but the answer lands via keep(), so the shell's gated loop reads the same fresh value; this publisher is the revalidator.
+let needsFlight = null;
+const needsBadge = () => {
+  if (needsFlight) return needsFlight;
+  const at = viewerAt;   // the flight belongs to the viewer it started under: a change mid-read discards the result
+  const p = shownPlaces().find((x) => x.id === "needs");
+  if (!p?.badge) return Promise.resolve(null);
+  needsFlight = Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => {
+    if (viewerAt !== at) return undefined;   // a read the previous viewer started commits nothing
+    if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); }   // drawStrip's title.apply keeps the one publisher
+    title.markRead();
+    return n;
+  }).finally(() => { needsFlight = null; });
+  return needsFlight;
+};
+const title = titleSync({ read: needsBadge, live: liveClient(globalThis) });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is
 // 'KIND · name' ('LEARNED.md · Testing', 'DECIDED', 'result.md'), then Open in Files or Open full, and ✕; Esc closes it.
@@ -456,8 +467,11 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) { const mySeq = p.id === "needs" ? ++badgeSeq : 0;   // the needs badge has two readers (this loop and the title's direct refresh): newest start wins
-    Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted) return; if (p.id === "needs" && mySeq !== badgeSeq) return; if (p.id === "needs") title.markRead(); if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {}); }
+  const at = viewerAt;   // the pass belongs to the viewer it ran under: no badge completion may land in the next viewer's strip
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) {
+    if (p.id === "needs") { void needsBadge().catch(() => {}); continue; }   // the shared flight: its own signal, its own viewer guard, its own markRead
+    Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted || viewerAt !== at) return; if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  }
 }
 
 // ---------- events ----------

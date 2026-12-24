@@ -11,7 +11,7 @@ test("the shell wires the title sync to the one badge read and the person's trig
   assert.match(app, /const title = titleSync\(\{/, "the sync is made once, at the shell's boot");
   assert.match(app, /live: liveClient\(globalThis\)/, "woken by the page's one Live stream, shared with the places");
   assert.match(app, /title\.apply\(S\.badges\.needs\)/, "every strip draw syncs the title and the icon from the same value");
-  assert.match(app, /if \(p\.id === "needs"\) title\.markRead\(\)/, "the strip's own Needs read counts toward the visibility floor");
+  assert.match(app, /title\.markRead\(\);/, "the shared flight's completion counts toward the visibility floor (markRead lives in the helper now)");
   assert.match(app, /data-icon-badge/, "the account menu's switch is handled");
   assert.doesNotMatch(app, /setInterval/, "no new timer in the shell for this");
 });
@@ -35,7 +35,7 @@ test("the title read follows the shown places, never the boot's whole roster", (
   const app = src("../web/shell/app.mjs");
   assert.match(app, /const p = shownPlaces\(\)\.find\(\(x\) => x\.id === "needs"\)/, "the read closure reads only the places the person can see");
   assert.doesNotMatch(app, /PLACES\.find\(\(x\) => x\.id === "needs"\)/, "never the whole roster: a machine page reads no Needs count");
-  assert.match(app, /if \(mySeq !== badgeSeq \|\| viewerAt !== at\) return undefined;/, "a badge read a previous viewer started, or a newer start superseded, publishes nothing");
+  assert.match(app, /if \(viewerAt !== at\) return undefined;/, "a badge read the previous viewer started commits nothing");
 });
 
 test("both viewer-change paths reset the title and bump the read's view", () => {
@@ -71,13 +71,18 @@ test("the title's badge read is forced-fresh through the shared cache", () => {
   assert.match(app, /this publisher is the revalidator/, "the WHY is said where the read is made");
 });
 
-test("the shell's badge reads publish newest-start-first: one sequence over both readers", () => {
+test("the shell's Needs badge has one coalescing reader: the title's refresh and the 30 s loop share one flight", () => {
   const app = src("../web/shell/app.mjs");
   const title = src("../web/shell/title.mjs");
-  assert.match(app, /let badgeSeq = 0;/, "one shared start counter for the needs badge's two readers (the direct refresh and the 30 s loop)");
-  assert.match(app, /const at = viewerAt, mySeq = \+\+badgeSeq;/, "the title's direct read takes a start number");
-  assert.match(app, /const mySeq = p\.id === "needs" \? \+\+badgeSeq : 0;/, "the 30 s loop's needs read takes the same counter");
-  assert.match(app, /if \(p\.id === "needs" && mySeq !== badgeSeq\) return;/, "a superseded loop read neither marks the visibility floor nor publishes");
-  assert.match(title, /let readSeq = 0;/, "the title's own refreshes sequence their reads too");
+  assert.match(app, /const needsBadge = \(\) => \{/, "the single shared Needs-badge reader exists");
+  assert.match(app, /if \(needsFlight\) return needsFlight;/, "an in-flight read is joined, never raced");
+  assert.match(app, /cache\.reader\(\{ fresh: true \}\)/, "the shared flight is always the forced-fresh reader - a cached hit can never supersede it");
+  assert.match(app, /new AbortController\(\)\.signal/, "the flight's signal is its own, never a render's");
+  assert.match(app, /read: needsBadge,/, "the title's read is the shared flight");
+  assert.match(app, /void needsBadge\(\)\.catch/, "the 30 s loop's needs entry joins the same flight");
+  assert.match(app, /if \(signal\.aborted \|\| viewerAt !== at\) return;/, "the loop's other badge completions discard after a render abort or a viewer change");
+  assert.match(app, /badge: \(n\) => \{ if \(viewerAt !== at\) return;/, "the mounted view's badge write (ctxFor's callback) carries the same viewer guard");
+  assert.doesNotMatch(app, /badgeSeq/, "the two-reader sequence counter is gone - one reader, no race");
+  assert.match(title, /let readSeq = 0;/, "the title's own refreshes still sequence their reads");
   assert.match(title, /if \(mySeq === readSeq\) apply\(v\);/, "a refresh older than a started-later one publishes nothing");
 });
