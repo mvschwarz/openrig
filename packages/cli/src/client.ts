@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { readBoundedText } from "./bounded-body.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
 import { assessLocalDaemonOwner, ForeignLocalDaemonError, type LocalDaemonOwner } from "./local-daemon-owner.js";
@@ -213,12 +214,21 @@ export function formatDaemonHostForUrl(host: string): string {
 
 interface DaemonRequestOptions {
   timeoutMs?: number;
+  /** Suppress only this request's retry/give-up lines on stderr; retries, deadlines and errors are unchanged. */
+  suppressRetryLog?: boolean;
+  /** Skip the one-time "Origin instance unknown" stderr line for this request only, and leave it pending for the next
+   *  request that doesn't set this. The provenance headers are sent as before. For an advisory read whose answer may be
+   *  discarded, so a discarded answer prints nothing; an actual operation's request keeps the line. */
+  suppressOriginWarning?: boolean;
   /** Caller cancellation applies to the request and its finite response body. */
   signal?: AbortSignal;
   /** Per-call header overrides (e.g., `Authorization: Bearer ...`). */
   headers?: Record<string, string>;
   /** Absent: fetch's default (follow). "manual": a 3xx comes back as its status, not followed. */
   redirect?: "follow" | "manual" | "error";
+  /** A JSON body over this many bytes is cancelled while it arrives, before it is decoded or parsed, and the request
+   *  fails (DaemonResponseError). Absent: no cap, as before. */
+  maxResponseBytes?: number;
 }
 
 interface DaemonClientOptions {
@@ -622,6 +632,7 @@ export class DaemonClient {
     const policy = new ConfigStore().resolveTransport();
     // One budget per call: its own deadline. A caller that wants a longer retry window asks for a longer timeout.
     const retry = policy.retryEnabled;
+    const retryLog = !options?.suppressRetryLog;
     const budgetMs = options?.timeoutMs ?? this.timeoutMs;
     const attempts = retry ? policy.retryAttempts : 1;
     const remaining = () => Math.floor(start + budgetMs - performance.now());
@@ -636,7 +647,7 @@ export class DaemonClient {
     let lastError: DaemonConnectionError | undefined;
     let attemptsMade = 0;
     const gaveUp = () => {
-      if (attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
+      if (retryLog && attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
     };
     try {
       const identity = await untilAborted(signal, () => this.identityFor());
@@ -671,7 +682,7 @@ export class DaemonClient {
               receivedHeaders = true;
               await consumeResponse?.(response);
             },
-          });
+          }, options?.suppressOriginWarning === true);
         } catch (err) {
           if (caller?.aborted || receivedHeaders || !(err instanceof DaemonConnectionError)) throw err;
           const retryable = !requestMayHaveArrived(err) || (read && (
@@ -687,7 +698,7 @@ export class DaemonClient {
           // Spread attempts across the full window so callers don't hit the accept queue in lockstep.
           const windowMs = Math.min(policy.retryCapMs, policy.retryBaseMs * 2 ** (attempt - 1));
           const waitMs = Math.max(0, Math.min(remaining(), Math.floor(Math.random() * windowMs)));
-          process.stderr.write(`[openrig] Daemon request retry: attempt ${attempt + 1}/${attempts}, waiting ${waitMs}ms.\n`);
+          if (retryLog) process.stderr.write(`[openrig] Daemon request retry: attempt ${attempt + 1}/${attempts}, waiting ${waitMs}ms.\n`);
           if (waitMs > 0) {
             let waitTimer: ReturnType<typeof setTimeout> | undefined;
             try {
@@ -713,7 +724,9 @@ export class DaemonClient {
     }
   }
 
-  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, options: Parameters<typeof fetchWithTimeout>[3]): Promise<Response> {
+  // `options` stays the fourth argument (a test spies on this method and reads it there); the flag follows it and defaults
+  // to the old behaviour, so a caller that doesn't pass it is unchanged.
+  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, options: Parameters<typeof fetchWithTimeout>[3], quietOrigin = false): Promise<Response> {
     let responseStatus: number | undefined;
     try {
       const response = await fetchWithTimeout(
@@ -729,7 +742,8 @@ export class DaemonClient {
         },
       );
       init.signal?.throwIfAborted();
-      if (response.ok && this.originUnknown) {
+      // A request that asked to be quiet neither prints the line nor uses it up: the next ordinary request still says it.
+      if (response.ok && this.originUnknown && !quietOrigin) {
         console.error("Origin instance unknown: local durable identity is unavailable; delivery continues with origin-unknown provenance.");
         this.originUnknown = false;
       }
@@ -773,7 +787,9 @@ export class DaemonClient {
 
   private async requestJson<T>(path: string, init: RequestInit, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {
     let text = "";
-    const res = await this.fetch(path, init, options, async (response) => { text = await response.text(); });
+    const res = await this.fetch(path, init, options, async (response) => {
+      text = options?.maxResponseBytes !== undefined ? await readBoundedText(response, options.maxResponseBytes) : await response.text();
+    });
     this.redirected(res.status, res.headers, text);
     // Read the raw body once, THEN parse — so a truncated / unparseable response
     // (a real symptom under daemon saturation) surfaces as a typed
