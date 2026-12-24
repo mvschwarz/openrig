@@ -283,6 +283,17 @@ export function writtenFact(result: SendResult): WrittenFact {
   return "unknown";
 }
 
+/** A wake attempt's receipt from a transport send. Deposited for the seat's hook bridge is `queued-not-started` on the
+ *  bridge's route: nothing was typed, and the bridge hands it over at the seat's next stop. Everything else reads as the
+ *  send's own outcome (readSendOutcome) on the terminal route. */
+export function sendReceipt(result: SendResult): import("./wake-records.js").WakeReceipt {
+  if (result.outcome === "bridged" || result.reason === "hook_bridge_claimed") {
+    return { fact: "queued-not-started", reporter: "openrig-observed", route: "hook-bridge" };
+  }
+  const read = readSendOutcome(result, writtenFact(result));
+  return { fact: read.fact, reporter: read.reporter, route: "terminal", ...(read.renderVerified ? { renderVerified: true } : {}) };
+}
+
 /** The text reached the seat's input, or may have: the sends a usage-limit record describes. */
 function reachedInput(result: SendResult): boolean {
   const fact = writtenFact(result);
@@ -2216,6 +2227,12 @@ export function readInputBox(pane: string | null, runtime: "claude-code" | "code
 }
 
 export interface SendOpts {
+  /** This send is a wake OpenRig decided on its own (a notice, a compaction prompt, a held-sender notice): it is asked of
+   *  the one wake decision and recorded as an attempt with its result (wake-gate.ts). The queue's and the watchdog's
+   *  wakes are recorded where they decide, so they don't set it. */
+  wake?: Omit<import("./wake-gate.js").WakeAsk, "sessionName" | "route">;
+  /** Told the attempt id the transport's delivery evidence carries for this send, so a wake attempt can name it. */
+  onDeliveryEvidence?: (attemptId: string) => void;
   /** Internal dedicated native wake, never accepted by the transport HTTP route. */
   nativeWake?: true;
   expectedIdentity?: ExpectedConversation;
@@ -3071,7 +3088,37 @@ export class SessionTransport {
    * recorded usage limit while the text reached its input, add a notice saying so. Each notice is context beside the
    * send's own result, which it never changes.
    */
+  private wakeGate?: import("./wake-gate.js").WakeGate;
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+  }
+
   async send(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
+    const gate = opts?.wake ? this.wakeGate : undefined;
+    if (!gate || !opts?.wake) return this.sendCore(sessionName, text, opts);
+    const asked = gate.consider({ ...opts.wake, sessionName, route: "terminal" });
+    let transportAttemptId: string | null = null;
+    let inputEffect = false;
+    const watchInput: NonNullable<SendOpts["onInputEffect"]> = (effect, written) => { inputEffect = true; opts.onInputEffect?.(effect, written); };
+    // Only watching: a send with no observer of its own keeps the path it would have taken without one.
+    if (!opts.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) evidenceOnlyObservers.add(watchInput);
+    const observed: SendOpts = { ...opts,
+      onDeliveryEvidence: (id) => { transportAttemptId = id; opts.onDeliveryEvidence?.(id); }, onInputEffect: watchInput };
+    let result: SendResult;
+    try {
+      result = await this.sendCore(sessionName, text, observed);
+    } catch (err) {
+      // A refusal thrown before any input wrote nothing; input that was attempted or written may have landed.
+      const effect = err && typeof err === "object" ? err as { inputWritten?: boolean; inputAttempted?: boolean } : {};
+      gate.complete(asked.attemptId, { fact: inputEffect || effect.inputWritten || effect.inputAttempted ? "failed-effect-unknown" : "not-delivered",
+        reporter: "openrig-observed", route: "terminal", transportAttemptId });
+      throw err;
+    }
+    gate.complete(asked.attemptId, { ...sendReceipt(result), outboxId: result.outboxIds?.[0] ?? null, transportAttemptId });
+    return result;
+  }
+
+  private async sendCore(sessionName: string, text: string, opts?: SendOpts): Promise<SendResult> {
     // A terminal seat's shell would run the envelope lines as commands. Swap before the guard,
     // whose outbox body, hash and delivery-ID identity all key on the text actually typed.
     // Without the envelope there's no Sent: line, so stampISO is dropped too: the delivered-latency
@@ -3079,8 +3126,8 @@ export class SessionTransport {
     if (opts?.exactText !== undefined && !opts.dangerouslyInteract) {
       const { exactText, ...rest } = opts;
       // An agent seat gets the envelope; the message inside it is what a caller's delivery ID names.
-      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.send(sessionName, text, { ...rest, identityText: exactText });
-      return { ...(await this.send(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
+      if (!isBoundTerminalSeat(this.db, sessionName) && !isBoundTerminalSeat(this.db, physicalSessionName(this.db, sessionName))) return this.sendCore(sessionName, text, { ...rest, identityText: exactText });
+      return { ...(await this.sendCore(sessionName, exactText, { ...rest, stampISO: undefined, typedExactly: true })), envelopeOmitted: true };
     }
     const observe = () => { try { return this.compactionObserver?.(sessionName) ?? null; } catch { return null; } };
     const before = observe();
@@ -3110,7 +3157,7 @@ export class SessionTransport {
       opts?.onInputEffect?.(phase, written);
     };
     // Only the caller's own input-effect callback is a write-time contract; this observer alone isn't (bridgeable).
-    if (!opts?.onInputEffect) evidenceOnlyObservers.add(observer);
+    if (!opts?.onInputEffect || evidenceOnlyObservers.has(opts.onInputEffect)) evidenceOnlyObservers.add(observer);
     let bridgeUnavailable: string | null = null;
     // A combined wake's recheck can drop members before anything is written: the evidence admits only those it kept.
     let members: string[] | null = null;
@@ -3154,6 +3201,7 @@ export class SessionTransport {
       let admissionUnknown = false;
       const admitted = outboxIds.filter((id) => { try { return Boolean(outbox.getById(id)); } catch { admissionUnknown = true; return false; } });
       const attemptId = randomUUID();
+      try { opts?.onDeliveryEvidence?.(attemptId); } catch { /* the evidence is recorded whatever a listener does */ }
       this.eventBus.emit({
         type: "transport.delivery_evidence", sessionName: result.sessionName ?? sessionName, seatKind: seat.kind,
         pane: seat.pane, occupantGeneration: seat.occupant, messageId: opts?.deliveryId ?? outboxIds[0] ?? attemptId, attemptId,
@@ -3444,6 +3492,7 @@ export class SessionTransport {
         const admitted = row.heldRetry ? this.heldRetryAdmission : undefined;
         const result = await this.send(entry.destinationSession, entry.body, { committedOutboxIds: [outboxId],
           hookBridgeFallback: { nodeId, reason, admission: row.admission }, actorSession: entry.senderSession,
+          wake: { decider: "hook-bridge-fallback", kind: "message", subject: outboxId, evidenceKey: "fallback" },
           ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
           ...(admitted ? { retryAdmission: () => admitted(entry.destinationSession) } : {}) });
         if (result.reason === "hook_bridge_claimed") break;

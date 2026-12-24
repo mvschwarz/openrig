@@ -222,7 +222,8 @@ describe("ClaudeCompactionEnforcer", () => {
     expect(send).toHaveBeenLastCalledWith(
       "claude-seat@rig",
       expect.stringContaining("OpenRig automatic compaction preparation is now required"),
-      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+      { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+        wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
     );
     expect(send.mock.calls[0]![1]).toContain("Current context usage is 80%; configured compaction threshold is 80%");
     expect(send.mock.calls[0]![1]).toContain("Operator pre-compaction instruction");
@@ -1544,7 +1545,8 @@ describe("ClaudeCompactionEnforcer", () => {
         expect(send).toHaveBeenCalledWith(
           "claude-seat@rig",
           expect.stringContaining("OpenRig automatic compaction preparation"),
-          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function) },
+          { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite: expect.any(Function),
+            wake: { decider: "compaction", kind: "compaction", subject: expect.any(String), evidenceKey: "prep" } },
         );
 
         const compact = await enforcer.maybeAutoCompact({

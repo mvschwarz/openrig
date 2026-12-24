@@ -1,0 +1,487 @@
+// The two records behind the wake decision (wake-decision.ts): each wake attempt (wake_attempts, migration 233) and
+// each dated provider hold (seat_provider_holds, migration 234). Every read here is a point lookup on an index, since the
+// decision runs on the watchdog's 1 s tick and inside queue writes.
+
+import type Database from "better-sqlite3";
+import { ulid } from "ulid";
+import type { DeliveryFact, Reporter } from "./connection-contract.js";
+import type {
+  ActiveProviderHold,
+  PriorAttempt,
+  ProviderHoldKind,
+  WakeDecision,
+  WakeDecisionReader,
+  WakeRequest,
+  WakeSeat,
+} from "./wake-decision.js";
+
+/** Changes when the decision's rules change, so an attempt says which rules decided it. */
+export const WAKE_POLICY_VERSION = "wake-decision.v1";
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+}
+
+/** The route that carried an attempt: a typed terminal input, a hosted trigger, the gateway, or the seat's hook bridge
+ *  (deposited for the bridge to hand over at the seat's next stop). The queue's recorded result reads into the same
+ *  words (readWakeOutcome's route, with `terminal` for typed input). */
+export type AttemptRoute = "terminal" | "hook-bridge" | "hosted-trigger" | "gateway";
+
+export interface WakeReceipt {
+  fact: DeliveryFact;
+  reporter: Reporter;
+  renderVerified?: boolean;
+  outboxId?: string | null;
+  /** The route that carried it, when the attempt's result names one. */
+  route?: AttemptRoute | null;
+  /** The transport's own attempt id on its delivery evidence, so the two records of one send can be joined. */
+  transportAttemptId?: string | null;
+}
+
+/** Facts after which the wake may have reached the seat (wake-decision.ts reads the same set). */
+const REACHED_SQL = "('accepted', 'queued-not-started', 'turn-started', 'failed-effect-unknown', 'unknown')";
+/** An attempt acted when its path went ahead: it was recorded only, its verdict delivered, or a receipt came back. */
+const ACTED_SQL = "(enforced = 0 OR verdict = 'deliver' OR fact IS NOT NULL)";
+
+interface AttemptRow {
+  attempt_id: string; attempt_key: string; node_id: string; generation: string | null; session_name: string;
+  hub_connection_id: string | null; decider: string; subject: string; kind: string; policy_version: string;
+  route: string | null; verdict: string; reason: string; hold_id: string | null; enforced: 0 | 1; decided_at: string;
+  fact: DeliveryFact | null; reporter: string | null; render_verified: 0 | 1 | null; outbox_id: string | null;
+  transport_attempt_id: string | null; completed_at: string | null;
+}
+
+const MAX_UNWRITTEN = 10_000;
+
+/** Wake attempts. Recording never waits on the database writer in the path of a wake: `record` and `complete` keep the
+ *  row in memory and write it after the wake's own turn of the event loop (one transaction for everything waiting), and
+ *  reads see unwritten rows too. With `deferWrites: false` (tests, tools) each call writes at once. */
+export class WakeAttemptsStore {
+  private readonly available: boolean;
+  private readonly deferWrites: boolean;
+  private readonly unwritten = new Map<string, AttemptRow>();
+  private readonly unwrittenReceipts = new Map<string, { receipt: WakeReceipt; at: string }>();
+  /** Bridge ends for deposits already written, by outbox entry: written by the next flush like any receipt. */
+  private readonly unwrittenSettlements = new Map<string, { receipt: WakeReceipt; at: string }>();
+  private flushScheduled = false;
+  private busyRetries = 0;
+  constructor(private readonly db: Database.Database, opts: { deferWrites?: boolean } = {}) {
+    this.available = hasTable(db, "wake_attempts");
+    this.deferWrites = opts.deferWrites ?? false;
+  }
+
+  /** Records a decision and returns its attempt id; null when the table isn't there (an older database). */
+  record(input: { request: WakeRequest; decision: WakeDecision; enforced: boolean; route?: AttemptRoute | null }): string | null {
+    if (!this.available) return null;
+    const { request, decision } = input;
+    const attemptId = ulid();
+    const verdict = decision.verdict;
+    this.unwritten.set(attemptId, {
+      attempt_id: attemptId, attempt_key: decision.attemptKey, node_id: request.seat.nodeId, generation: request.seat.generation,
+      session_name: request.seat.sessionName, hub_connection_id: request.seat.hubConnectionId ?? null, decider: request.decider,
+      subject: request.subject, kind: request.kind, policy_version: WAKE_POLICY_VERSION, route: input.route ?? null,
+      verdict: verdict.verdict, reason: verdict.reason, hold_id: "holdId" in verdict ? verdict.holdId ?? null : null,
+      enforced: input.enforced ? 1 : 0, decided_at: request.now.toISOString(), fact: null, reporter: null,
+      render_verified: null, outbox_id: null, transport_attempt_id: null, completed_at: null,
+    });
+    this.written();
+    return attemptId;
+  }
+
+  /** What the route said happened. Written once; a later receipt for the same attempt doesn't overwrite it. */
+  complete(attemptId: string | null, receipt: WakeReceipt, at: Date): void {
+    if (!this.available || !attemptId) return;
+    const row = this.unwritten.get(attemptId);
+    if (row) {
+      if (row.completed_at === null) applyReceipt(row, receipt, at.toISOString());
+    } else if (!this.unwrittenReceipts.has(attemptId)) {
+      this.unwrittenReceipts.set(attemptId, { receipt, at: at.toISOString() });
+    }
+    this.written();
+  }
+
+  /** A hook-bridge deposit's receipt (`queued-not-started` on the bridge's route) says only that the bridge took the
+   *  message to hand over at the seat's next stop. When the bridge says how that ended, every attempt still recorded as
+   *  that deposit (found by the outbox entry its receipt names: a repeated send can observe the same pending entry) is
+   *  settled with that end instead: once, and only a deposit. Attempts still in memory are settled there; ones already
+   *  written are settled by the next flush, so a settlement never waits for the database writer either, and reads see it
+   *  at once. */
+  settleBridgeDeposit(outboxId: string, receipt: WakeReceipt, at: Date): void {
+    if (!this.available) return;
+    const iso = at.toISOString();
+    const deposit = (fact: DeliveryFact | null, route: string | null) => fact === "queued-not-started" && route === "hook-bridge";
+    for (const row of this.unwritten.values()) {
+      if (row.outbox_id === outboxId && deposit(row.fact, row.route)) {
+        applyReceipt(row, { ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
+          transportAttemptId: receipt.transportAttemptId ?? row.transport_attempt_id }, iso);
+      }
+    }
+    for (const [attemptId, late] of this.unwrittenReceipts) {
+      if (late.receipt.outboxId === outboxId && deposit(late.receipt.fact, late.receipt.route ?? null)) {
+        this.unwrittenReceipts.set(attemptId, { receipt: { ...late.receipt, ...receipt, outboxId, route: receipt.route ?? "hook-bridge",
+          transportAttemptId: receipt.transportAttemptId ?? late.receipt.transportAttemptId ?? null }, at: iso });
+      }
+    }
+    // The first end settles the entry; a later one for the same entry changes nothing.
+    if (!this.unwrittenSettlements.has(outboxId)) this.unwrittenSettlements.set(outboxId, { receipt, at: iso });
+    this.written();
+  }
+
+  /** A written attempt's fact with the receipts and bridge settlements not yet written applied: what it will read as. */
+  private pendingFact(row: { attempt_id: string; fact: DeliveryFact | null; route: string | null; outbox_id: string | null; decided_at: string }): DeliveryFact | null {
+    const late = this.unwrittenReceipts.get(row.attempt_id);
+    if (late && row.fact === null) return late.receipt.fact;
+    const settled = row.fact === "queued-not-started" && row.route === "hook-bridge" && row.outbox_id !== null
+      ? this.unwrittenSettlements.get(row.outbox_id) : undefined;
+    return settled && row.decided_at <= settled.at ? settled.receipt.fact : row.fact;
+  }
+
+  /** Writes everything waiting, in one transaction. A failure is logged and the rows wait for the next try; past
+   *  MAX_UNWRITTEN the oldest are dropped, so recording can never grow without bound. With deferred writes a flush never
+   *  waits for the database writer: while another connection holds it, the write gives up at once (busy timeout 0 for this
+   *  transaction only) and is tried again shortly, so recording can't stall the event loop a wake's delivery runs on. */
+  flush(): void {
+    this.flushScheduled = false;
+    if (this.unwritten.size === 0 && this.unwrittenReceipts.size === 0 && this.unwrittenSettlements.size === 0) return;
+    // A deferred flush can run after its connection closed (a shutdown, or a test's teardown between the record and
+    // its turn). A closed handle can't write and never reopens, so what waits for it is dropped, not thrown.
+    if (!this.db.open) {
+      this.unwritten.clear();
+      this.unwrittenReceipts.clear();
+      this.unwrittenSettlements.clear();
+      return;
+    }
+    const busyTimeout = this.deferWrites ? Number(this.db.pragma("busy_timeout", { simple: true })) : null;
+    if (busyTimeout !== null) this.db.pragma("busy_timeout = 0");
+    try {
+      const insert = this.db.prepare(
+        `INSERT INTO wake_attempts (attempt_id, attempt_key, node_id, generation, session_name, hub_connection_id, decider,
+           subject, kind, policy_version, route, verdict, reason, hold_id, enforced, decided_at, fact, reporter,
+           render_verified, outbox_id, transport_attempt_id, completed_at)
+         VALUES (@attempt_id, @attempt_key, @node_id, @generation, @session_name, @hub_connection_id, @decider, @subject,
+           @kind, @policy_version, @route, @verdict, @reason, @hold_id, @enforced, @decided_at, @fact, @reporter,
+           @render_verified, @outbox_id, @transport_attempt_id, @completed_at)`,
+      );
+      const update = this.db.prepare(
+        `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, outbox_id = ?, route = COALESCE(?, route),
+           transport_attempt_id = ?, completed_at = ? WHERE attempt_id = ? AND completed_at IS NULL`,
+      );
+      // A bridge end settles the written deposits of its entry decided before it ended (decided_at <= its time), not a
+      // later attempt at the same entry. Decision time, not receipt time: a send's receipt can be stamped after the
+      // bridge already ended its deposit.
+      const settle = this.unwrittenSettlements.size === 0 ? null : this.db.prepare(
+        `UPDATE wake_attempts SET fact = ?, reporter = ?, render_verified = ?, route = COALESCE(?, route), completed_at = ?
+          WHERE outbox_id = ? AND fact = 'queued-not-started' AND route = 'hook-bridge' AND decided_at <= ?`,
+      );
+      this.db.transaction(() => {
+        for (const row of this.unwritten.values()) insert.run(row);
+        for (const [attemptId, { receipt, at }] of this.unwrittenReceipts) {
+          update.run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
+            receipt.outboxId ?? null, receipt.route ?? null, receipt.transportAttemptId ?? null, at, attemptId);
+        }
+        for (const [outboxId, { receipt, at }] of this.unwrittenSettlements) {
+          settle!.run(receipt.fact, receipt.reporter, receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0,
+            receipt.route ?? null, at, outboxId, at);
+        }
+      })();
+      this.unwritten.clear();
+      this.unwrittenReceipts.clear();
+      this.unwrittenSettlements.clear();
+      this.busyRetries = 0;
+    } catch (err) {
+      const busy = (err as { code?: string }).code === "SQLITE_BUSY" || (err as { code?: string }).code === "SQLITE_BUSY_SNAPSHOT";
+      if (!busy || this.busyRetries === 0) {
+        console.error("WakeAttemptsStore: wake attempts could not be written yet; they'll be tried again:", err);
+      }
+      for (const id of [...this.unwritten.keys()].slice(0, Math.max(0, this.unwritten.size - MAX_UNWRITTEN))) this.unwritten.delete(id);
+      for (const id of [...this.unwrittenReceipts.keys()].slice(0, Math.max(0, this.unwrittenReceipts.size - MAX_UNWRITTEN))) {
+        this.unwrittenReceipts.delete(id);
+      }
+      for (const id of [...this.unwrittenSettlements.keys()].slice(0, Math.max(0, this.unwrittenSettlements.size - MAX_UNWRITTEN))) {
+        this.unwrittenSettlements.delete(id);
+      }
+      if (this.deferWrites && !this.flushScheduled) {
+        this.flushScheduled = true;
+        // A busy writer is usually released within milliseconds: try again soon, backing off to at most a second.
+        const delay = busy ? Math.min(1000, 25 * 2 ** Math.min(this.busyRetries++, 6)) : 1000;
+        setTimeout(() => this.flush(), delay).unref?.();
+      }
+    } finally {
+      if (busyTimeout !== null) this.db.pragma(`busy_timeout = ${busyTimeout}`);
+    }
+  }
+
+  private written(): void {
+    if (!this.deferWrites) return this.flush();
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    setImmediate(() => this.flush());
+  }
+
+  latest(attemptKey: string): PriorAttempt | null {
+    if (!this.available) return null;
+    // Every unwritten attempt was recorded after every written one, so it ranks above any rowid; among themselves they
+    // rank in the order they were recorded, as their rowids will once written.
+    const pending = [...this.unwritten.values()].filter((row) => row.attempt_key === attemptKey).map((row, i) => {
+      const late = this.unwrittenReceipts.get(row.attempt_id);
+      return { ...(late && row.completed_at === null ? { ...row, fact: late.receipt.fact } : row), rid: Number.MAX_SAFE_INTEGER - this.unwritten.size + i };
+    });
+    type Stored = Pick<AttemptRow, "attempt_id" | "verdict" | "fact" | "enforced" | "decided_at" | "route" | "outbox_id" | "completed_at"> & { rid: number };
+    // The stored attempts that may have reached the seat, newest first, read a page at a time until one still may have
+    // after the receipts not yet written are applied (normally the first): so no number of newer buffered no-input
+    // receipts can hide an older uncertain attempt, and the read stays a short index walk.
+    const page = this.db.prepare(
+      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at, route, outbox_id, completed_at FROM wake_attempts
+        WHERE attempt_key = ? AND ${ACTED_SQL} AND (fact IS NULL OR fact IN ${REACHED_SQL})
+          AND (? IS NULL OR decided_at < ? OR (decided_at = ? AND rowid < ?))
+        ORDER BY decided_at DESC, rowid DESC LIMIT 64`,
+    );
+    const mayHaveReached: Stored[] = [];
+    for (let after: { decided_at: string; rid: number } | null = null; ;) {
+      const rows = page.all(attemptKey, after?.decided_at ?? null, after?.decided_at ?? null, after?.decided_at ?? null,
+        after?.rid ?? null) as Stored[];
+      mayHaveReached.push(...rows);
+      const stillReached = rows.find((row) => {
+        const fact = this.pendingFact(row);
+        return fact === null || REACHED.has(fact);
+      });
+      if (stillReached || rows.length < 64) break;
+      after = rows[rows.length - 1]!;
+    }
+    const newestActed = this.db.prepare(
+      `SELECT rowid AS rid, attempt_id, verdict, fact, enforced, decided_at, route, outbox_id, completed_at FROM wake_attempts WHERE attempt_key = ? AND ${ACTED_SQL}
+        ORDER BY decided_at DESC, rowid DESC LIMIT 1`,
+    ).get(attemptKey) as Stored | undefined;
+    const withReceipt = (row: Stored) => ({ ...row, fact: this.pendingFact(row) });
+    const acted = (row: { enforced: 0 | 1; verdict: string; fact: DeliveryFact | null }) =>
+      row.enforced === 0 || row.verdict === "deliver" || row.fact !== null;
+    const reached = (row: { fact: DeliveryFact | null }) => row.fact === null || REACHED.has(row.fact);
+    // Newest by decision time, then by when it was recorded (the stored read's own `decided_at DESC, rowid DESC`).
+    const newest = <T extends { decided_at: string; rid: number }>(rows: Array<T | undefined>): T | undefined =>
+      rows.filter((row): row is T => !!row).sort((a, b) => (a.decided_at === b.decided_at ? b.rid - a.rid : a.decided_at < b.decided_at ? 1 : -1))[0];
+    const candidates = [...pending.filter(acted), ...[...mayHaveReached, ...(newestActed ? [newestActed] : [])].map(withReceipt)];
+    const row = newest(candidates.filter(reached)) ?? newest(candidates);
+    return row ? { attemptId: row.attempt_id, verdict: row.verdict as PriorAttempt["verdict"], fact: row.fact, enforced: row.enforced === 1 } : null;
+  }
+
+  /** Deletes up to `batchSize` attempts decided before `cutoffIso`, except one that holds a still-owed uncertain
+   *  delivery: an attempt that acted with no receipt, `unknown` or `failed-effect-unknown`, whatever its verdict, is kept
+   *  until a newer attempt at the same wake was positively taken (accepted, queued, or a started turn). That newer attempt
+   *  then ages out with the window like any other, so the records remember a wake only as long as retention keeps it:
+   *  once both are gone, the wake has no evidence and reads as never attempted. */
+  prune(cutoffIso: string, batchSize: number): number {
+    if (!this.available) return 0;
+    this.flush();
+    return this.db.prepare(
+      `DELETE FROM wake_attempts WHERE attempt_id IN (
+         SELECT a.attempt_id FROM wake_attempts a
+          WHERE a.decided_at < ?
+            AND NOT ((a.enforced = 0 OR a.verdict = 'deliver' OR a.fact IS NOT NULL)
+                     AND (a.fact IS NULL OR a.fact IN ('unknown', 'failed-effect-unknown'))
+                     AND NOT EXISTS (SELECT 1 FROM wake_attempts n WHERE n.attempt_key = a.attempt_key
+                                       AND n.decided_at > a.decided_at
+                                       AND n.fact IN ('accepted', 'queued-not-started', 'turn-started')))
+          LIMIT ?)`,
+    ).run(cutoffIso, batchSize).changes;
+  }
+}
+
+const REACHED: ReadonlySet<DeliveryFact> = new Set(["accepted", "queued-not-started", "turn-started", "failed-effect-unknown", "unknown"]);
+
+function applyReceipt(row: AttemptRow, receipt: WakeReceipt, at: string): void {
+  row.fact = receipt.fact;
+  row.reporter = receipt.reporter;
+  row.render_verified = receipt.renderVerified === undefined ? null : receipt.renderVerified ? 1 : 0;
+  row.outbox_id = receipt.outboxId ?? null;
+  if (receipt.route) row.route = receipt.route;
+  row.transport_attempt_id = receipt.transportAttemptId ?? null;
+  row.completed_at = at;
+}
+
+export interface ProviderHoldEvidence {
+  seat: WakeSeat;
+  kind: ProviderHoldKind;
+  /** False when the seat's ledger couldn't confirm the report's generation as its current occupant (the reconciler
+   *  states it either way): such a report can't replace another occupant's hold. */
+  generationConfirmed?: boolean;
+  /** Where the evidence came from: `claude-hook`, `provider-signal`, `codex-banner`, ... */
+  source: string;
+  evidenceRef?: string | null;
+  observedAt: Date;
+  holdUntil: Date;
+  /** The provider stated this time (a reset), rather than OpenRig choosing when to look again. */
+  resetStated: boolean;
+}
+
+export interface ProviderHoldRow {
+  holdId: string;
+  nodeId: string;
+  generation: string | null;
+  sessionName: string;
+  kind: ProviderHoldKind;
+  source: string;
+  observedAt: string;
+  holdUntil: string;
+  resetStated: boolean;
+  checks: number;
+}
+
+export class ProviderHoldsStore {
+  private readonly available: boolean;
+  private readonly hasRecoveries: boolean;
+  constructor(private readonly db: Database.Database) {
+    this.available = hasTable(db, "seat_provider_holds");
+    this.hasRecoveries = hasTable(db, "seat_provider_recoveries");
+  }
+
+  /** The hold in force for this seat now: open, not yet past its date, and for this occupant. When several kinds are
+   *  open, the one that lasts longest. A hold applies only to the occupant it names, so it needs a known occupant on both
+   *  sides: a seat whose occupant the ledger can't name isn't held by any hold, and an unattributed hold (its sender
+   *  couldn't be told) holds no seat; two unknowns don't name the same occupant. It stays as evidence, and unknown never
+   *  suppresses a wake (wake-decision.ts rule 4). */
+  active(seat: WakeSeat, now: Date): ActiveProviderHold | null {
+    if (!this.available) return null;
+    const rows = this.db.prepare(
+      "SELECT hold_id, generation, kind, hold_until FROM seat_provider_holds WHERE node_id = ? AND cleared_at IS NULL",
+    ).all(seat.nodeId) as Array<{ hold_id: string; generation: string | null; kind: ProviderHoldKind; hold_until: string }>;
+    let best: ActiveProviderHold | null = null;
+    for (const row of rows) {
+      if (seat.generation === null || row.generation !== seat.generation) continue;
+      if (Date.parse(row.hold_until) <= now.getTime()) continue;
+      if (!best || row.hold_until > best.holdUntil) best = { holdId: row.hold_id, kind: row.kind, holdUntil: row.hold_until };
+    }
+    return best;
+  }
+
+  open(seat: WakeSeat): ProviderHoldRow[] {
+    if (!this.available) return [];
+    return (this.db.prepare(
+      `SELECT hold_id, node_id, generation, session_name, kind, source, observed_at, hold_until, reset_stated, checks
+         FROM seat_provider_holds WHERE node_id = ? AND cleared_at IS NULL`,
+    ).all(seat.nodeId) as Array<Record<string, unknown>>).map(toHoldRow);
+  }
+
+  /** Opens a hold, or re-dates the open one of the same kind. Only newer evidence re-dates it: an older observation
+   *  never extends a hold. Returns the hold id, or null when nothing changed. */
+  hold(evidence: ProviderHoldEvidence, now: Date): string | null {
+    if (!this.available) return null;
+    return this.db.transaction(() => {
+      const open = this.db.prepare(
+        "SELECT hold_id, observed_at, generation FROM seat_provider_holds WHERE node_id = ? AND kind = ? AND cleared_at IS NULL",
+      ).get(evidence.seat.nodeId, evidence.kind) as { hold_id: string; observed_at: string; generation: string | null } | undefined;
+      const observedAt = evidence.observedAt.toISOString();
+      const holdUntil = evidence.holdUntil.toISOString();
+      if (open) {
+        const incoming = evidence.seat.generation;
+        // Only newer evidence changes an open hold. Unattributed evidence never re-dates or replaces an attributed hold:
+        // it can't say it is about that occupant.
+        if (observedAt <= open.observed_at || (open.generation !== null && incoming === null)) return null;
+        // The same occupant, or the first attribution of a hold whose sender couldn't be told: re-dated, with its
+        // generation.
+        if (open.generation === incoming || open.generation === null) {
+          // The checks count this occupant's reports: the first attribution starts at 0, as a new hold does, since the
+          // unattributed checks before it weren't this occupant's (the reconciler's backoff reads only its own).
+          const firstAttribution = open.generation === null && incoming !== null;
+          this.db.prepare(
+            `UPDATE seat_provider_holds SET generation = ?, source = ?, evidence_ref = ?, observed_at = ?, hold_until = ?,
+               reset_stated = ?, checks = CASE WHEN ? THEN 0 ELSE checks + 1 END WHERE hold_id = ?`,
+          ).run(incoming, evidence.source, evidence.evidenceRef ?? null, observedAt, holdUntil, evidence.resetStated ? 1 : 0,
+            firstAttribution ? 1 : 0, open.hold_id);
+          return open.hold_id;
+        }
+        // Another known occupant replaces the hold only when the ledger confirms it is the seat's current one: while the
+        // ledger can't say, either may be the predecessor.
+        if (evidence.generationConfirmed === false) return null;
+        // A new occupant: the old hold was about someone else.
+        this.db.prepare("UPDATE seat_provider_holds SET cleared_at = ?, cleared_by = 'occupant-changed' WHERE hold_id = ?")
+          .run(now.toISOString(), open.hold_id);
+      }
+      const holdId = ulid();
+      this.db.prepare(
+        `INSERT INTO seat_provider_holds (hold_id, node_id, generation, session_name, kind, source, evidence_ref, observed_at,
+           hold_until, reset_stated, checks, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      ).run(
+        holdId, evidence.seat.nodeId, evidence.seat.generation, evidence.seat.sessionName, evidence.kind, evidence.source,
+        evidence.evidenceRef ?? null, observedAt, holdUntil, evidence.resetStated ? 1 : 0, now.toISOString(),
+      );
+      return holdId;
+    })();
+  }
+
+  /** Ends the seat's open holds (all kinds, or one), on positive evidence it can act again: only holds whose own report
+   *  is older than that evidence, and, when the evidence states its occupant, only that occupant's (or unattributed)
+   *  holds; evidence stated unattributed (`generation: null`) ends only unattributed holds.
+   *  The evidence is kept as the seat's newest recovery, so a provider report older than it, arriving late, opens no hold. */
+  clear(nodeId: string, by: string, at: Date, opts: { kind?: ProviderHoldKind; observedAt?: Date; generation?: string | null } = {}): number {
+    if (!this.available) return 0;
+    const observedAt = opts.observedAt?.toISOString() ?? null;
+    // The recovery and the holds it ends are one change: a recovery kept without its clear would refuse a later report
+    // while the hold it should have ended still stands.
+    return this.db.transaction(() => {
+      if (observedAt && this.hasRecoveries) {
+        this.db.prepare(
+          `INSERT INTO seat_provider_recoveries (node_id, generation, kind, observed_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (node_id, generation, kind) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at)`,
+        ).run(nodeId, opts.generation ?? "", opts.kind ?? "*", observedAt);
+      }
+      // Attributed evidence ends its occupant's holds and unattributed ones; evidence stated unattributed (null) ends
+      // only unattributed holds, since it can't say it is about any occupant's. With no generation given at all, the
+      // caller ends the seat's holds whoever they name.
+      const scoped = opts.generation !== undefined;
+      return this.db.prepare(
+        `UPDATE seat_provider_holds SET cleared_at = ?, cleared_by = ?
+          WHERE node_id = ? AND cleared_at IS NULL
+            AND (? IS NULL OR kind = ?)
+            AND (? IS NULL OR observed_at <= ?)
+            AND (? = 0 OR generation IS NULL OR generation = ?)`,
+      ).run(at.toISOString(), by, nodeId, opts.kind ?? null, opts.kind ?? null, observedAt, observedAt,
+        scoped ? 1 : 0, opts.generation ?? null).changes;
+    })();
+  }
+
+  /** Whether this occupant reported it could act again (a running turn, or this kind cleared) at or after `observedAt`. */
+  recoveredSince(nodeId: string, generation: string | null, kind: ProviderHoldKind, observedAt: Date): boolean {
+    if (!this.available || !this.hasRecoveries) return false;
+    return !!this.db.prepare(
+      `SELECT 1 FROM seat_provider_recoveries WHERE node_id = ? AND generation = ? AND kind IN ('*', ?) AND observed_at >= ? LIMIT 1`,
+    ).get(nodeId, generation ?? "", kind, observedAt.toISOString());
+  }
+
+  /** Deletes up to `batchSize` holds cleared before `cutoffIso`. Open holds are never pruned. */
+  prune(cutoffIso: string, batchSize: number): number {
+    if (!this.available) return 0;
+    return this.db.prepare(
+      `DELETE FROM seat_provider_holds WHERE hold_id IN (
+         SELECT hold_id FROM seat_provider_holds WHERE cleared_at IS NOT NULL AND cleared_at < ? LIMIT ?)`,
+    ).run(cutoffIso, batchSize).changes;
+  }
+}
+
+function toHoldRow(row: Record<string, unknown>): ProviderHoldRow {
+  return {
+    holdId: String(row.hold_id),
+    nodeId: String(row.node_id),
+    generation: (row.generation as string | null) ?? null,
+    sessionName: String(row.session_name),
+    kind: row.kind as ProviderHoldKind,
+    source: String(row.source),
+    observedAt: String(row.observed_at),
+    holdUntil: String(row.hold_until),
+    resetStated: row.reset_stated === 1,
+    checks: Number(row.checks),
+  };
+}
+
+/** The decision's reader over the drain and the two records. */
+export function wakeDecisionReader(deps: {
+  drainHolds: (sessionName: string, jobId?: string) => boolean;
+  holds: ProviderHoldsStore;
+  attempts: WakeAttemptsStore;
+}): WakeDecisionReader {
+  return {
+    drainHolds: deps.drainHolds,
+    activeProviderHold: (seat, now) => deps.holds.active(seat, now),
+    latestAttempt: (key) => deps.attempts.latest(key),
+  };
+}

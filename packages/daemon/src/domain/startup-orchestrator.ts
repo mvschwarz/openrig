@@ -413,6 +413,13 @@ export class StartupOrchestrator {
   }
 
   private readFile: (path: string) => string;
+  private wakeGate?: import("./wake-gate.js").WakeGate;
+
+  /** The one wake decision, for this orchestrator's own notices (its private transport included). */
+  attachWakeGate(gate: import("./wake-gate.js").WakeGate): void {
+    this.wakeGate = gate;
+    this.sessionTransport.attachWakeGate(gate);
+  }
 
   /** The process this Claude resume launch started, as the launch itself observes it (#1077): the one
    *  the adapter's readiness check pinned first, else one observed now. A rotation its hook later
@@ -1422,10 +1429,17 @@ export class StartupOrchestrator {
       // For a fork reopen, report in the result without starting a native turn.
       if (!fork) {
         if (input.adapter.runtime === "omp-tui") {
+          const held = !!deliveryInput.continuationDeferred;
+          const asked = this.wakeGate?.consider({ sessionName: input.binding.tmuxSession!, decider: "startup-held-notice", kind: "notice",
+            subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}`, route: "terminal" });
           const failure = await this.sendInteractiveText(deliveryInput, heldNotice, "after_ready");
+          // Submission is confirmed when it returns nothing, unless the input was held for a deferred continuation.
+          this.wakeGate?.complete(asked?.attemptId ?? null, { reporter: "openrig-observed", route: "terminal",
+            fact: held ? "held" : failure ? "unknown" : "accepted" });
           if (failure) warnings.push(`Held-message notice submission unconfirmed: ${failure.error}`);
         } else {
-          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true }).catch(() => undefined);
+          await this.sessionTransport.send(input.binding.tmuxSession!, heldNotice, { openrigNotice: true,
+            wake: { decider: "startup-held-notice", kind: "notice", subject: input.binding.tmuxSession!, evidenceKey: `${Date.now()}` } }).catch(() => undefined);
         }
       }
     }

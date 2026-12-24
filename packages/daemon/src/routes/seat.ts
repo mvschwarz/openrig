@@ -140,7 +140,8 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
         // Leaving hold: one notice follows the effective transition. Nothing held is typed.
         const notice = heldMessagesNotice(guard.db, target.nodeId, target.session);
         const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
-        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true }).catch(() => undefined);
+        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true,
+          wake: { decider: "hold-released-notice", kind: "notice", subject: target.nodeId, evidenceKey: new Date().toISOString() } }).catch(() => undefined);
       });
     return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {

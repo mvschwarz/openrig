@@ -30,7 +30,7 @@ describe("(i-c) wiring pin — startup injects the real target-generation resolv
   });
 
   it("gives scheduled occurrence delivery the daemon's shared durable outbox", () => {
-    expect(src).toMatch(/deliver:\s*makeWatchdogDeliver\(\{\s*sessionTransport,\s*outbox:\s*outboxHandlerInstance/);
+    expect(src).toMatch(/deliver:\s*recordWatchdogWakes\(makeWatchdogDeliver\(\{\s*sessionTransport,\s*outbox:\s*outboxHandlerInstance/);
   });
 });
 

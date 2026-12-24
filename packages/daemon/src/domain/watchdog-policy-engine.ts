@@ -94,6 +94,8 @@ export interface DeliveryOutcome {
   terminalReason?: string;
   /** The recipient actually used after the dispatch re-check. */
   targetSession?: string;
+  /** The transport's own attempt id on the send's delivery evidence, so the wake attempt's record names it. */
+  transportAttemptId?: string;
   /** A seat move changed the recipient before any input (#4420): nothing was written, and the occurrence is still owed
    *  to the current recipient without spending an attempt. */
   recipientChanged?: boolean;

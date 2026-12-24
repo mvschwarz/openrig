@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expectedActivity, expectedConversation, EXPECTED_ACTIVITY_SUPERSEDED, type ExpectedActivity, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { Hono, type Context } from "hono";
 import { CAPTURE_INPUT_BOX_DEADLINE_MS, CAPTURE_READABLE_BUDGET_MS, type SessionTransport, type TargetSpec } from "../domain/session-transport.js";
@@ -293,6 +294,12 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       // transport by the expected-staged-text precheck.
       submitOnly: body.submitOnly,
       expectedStagedText: body.expectedStagedText,
+      // A message is a sender's own new intent, recorded as explicit; raw keystrokes (interact, submit-only, unchecked
+      // typing) are input to a terminal, not a wake, and aren't recorded.
+      ...(body.dangerouslyInteract || body.submitOnly || body.typeWithoutChecking ? {} : {
+        wake: { decider: "rig-send", kind: "message" as const, explicit: true, subject: derivedActor ?? "unknown",
+          evidenceKey: body.deliveryId ?? createHash("sha256").update(text).digest("hex").slice(0, 32) },
+      }),
       expectedStagedLineCount: body.expectedStagedLineCount,
       exactText,
       // The caller's request: if it goes away while the send still waits, nothing is typed later.
@@ -569,6 +576,13 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       ...(body.urgent === true ? { urgent: { by: derivedActor ?? "unknown" } } : {}),
       envelopeSender, // the From: is the DERIVED identity (never the body value) — orch ruling (a)
       ...(derivedActor ? { identityProvenance: "transport:v1" } : {}),
+      // Each recipient's message is recorded as a single send's is (explicit, the sender's own intent); raw keystrokes
+      // (interact, unchecked typing) aren't a wake and aren't recorded. The seat is in each attempt's key, so one
+      // evidence key names the message for every recipient.
+      ...(body.dangerouslyInteract || body.typeWithoutChecking ? {} : {
+        wake: { decider: "rig-send", kind: "message" as const, explicit: true, subject: derivedActor ?? "unknown",
+          evidenceKey: createHash("sha256").update(body.text).digest("hex").slice(0, 32) },
+      }),
       // With waitForIdleMs (a direct API caller; the CLI refuses --wait-for-idle on a fan-out), recipients not
       // yet started when the caller goes away are not written, as for a single send (#1513): a canceled wait
       // must not type later. Without it (every `rig broadcast` and `rig send --to/--pod/--rig`), the fan-out runs
