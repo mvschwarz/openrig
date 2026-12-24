@@ -7,7 +7,11 @@ import Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
-import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { giveNetworkInstructions, GUIDANCE_RECHECK_MS } from "../src/domain/network/network-instructions.js";
+import type { NetworkBinding } from "../src/domain/network/network-bindings.js";
+import type { HubSession } from "../src/domain/network/hub-client.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)", () => {
@@ -48,6 +52,28 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     .filter((item) => item.destinationSession === session && (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG))
     .map((item) => queue.getById(item.qitemId)!);
   const isOpen = (item: QueueItem) => ["pending", "in-progress", "blocked"].includes(item.state);
+  /** Every standing notice filed for `seat`'s rows, wherever it went, open or closed, read whole. */
+  const backlogOf = (seat: string): QueueItem[] => queue.list({ limit: 500 })
+    .filter((item) => (item.tags ?? []).includes(unclaimedBacklogTag(seat)))
+    .map((item) => queue.getById(item.qitemId)!);
+  let guidanceClock = Date.now();
+  /** OpenRig's standing instructions for a network, given to `destination` as the connector gives them
+   *  (giveNetworkInstructions), actionable since `minutesAgo`. New `guidance` words give new ones in place of the last. */
+  async function networkNotice(destination: string, minutesAgo: number, guidance?: string): Promise<string> {
+    const binding = { id: "netb-00000000000000000001", nodeId: "node-net", connectionId: "con_01", networkId: "net01",
+      hubSeat: "member@net01", installationId: null } as unknown as NetworkBinding;
+    const hub = (guidance === undefined ? {} : { offers: async () => true,
+      policy: async () => ({ text: guidance, writtenBy: null, updatedAt: null, note: null }) }) as unknown as HubSession;
+    // Past the guidance's re-read interval, so a pass with new words reads them.
+    guidanceClock += GUIDANCE_RECHECK_MS;
+    const given = await giveNetworkInstructions({ db, queueRepo: queue }, binding, hub, destination, { now: () => guidanceClock });
+    expect(given).toEqual({ id: expect.stringMatching(/^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/) });
+    const id = given.id!;
+    const at = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(at, id);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at, id);
+    return id;
+  }
 
   it("gives a seat with no route one standing notice for its unclaimed rows, not a finding per row, and doesn't repeat it", async () => {
     seat("front", "door.root", "root@front");
@@ -107,6 +133,86 @@ describe("stuck sweep: unclaimed rows of a seat with no escalation route (#2430)
     expect(reopened[0]!.summary).toBe("Checked on root@front's work: 2 items nobody has picked up");
     expect(reopened[0]!.body).toContain(old.qitemId);
     expect(reopened[0]!.body).toContain(newer.qitemId);
+  });
+
+  // OpenRig's standing instructions for a network, the notice a seat gets when it joins one, are information to read, not
+  // work, as the roster-ready notice is. Before, the sweep listed them as unclaimed work: a seat that runs only while its
+  // person is in it got a standing notice for them, and since a closed notice holds back only the rows it listed, any
+  // row that came after a close, newly given instructions too, filed a new one that listed them again.
+  it("leaves OpenRig's network instructions out of the seat's notice: alone, beside work, and newly given after a close", async () => {
+    seat("front", "door.root", "root@front");
+    const first = await networkNotice("root@front", 240);
+    await sweep();
+    expect(backlogOf("root@front")).toEqual([]);
+    const task = await work("root@front", 120);
+    await sweep();
+    const [standing, ...more] = backlogOf("root@front");
+    expect(more).toEqual([]);
+    expect(standing).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 1 item nobody has picked up" });
+    expect(standing!.body).toContain(task.qitemId);
+    expect(standing!.body).not.toContain(first);
+    // Someone closes it. Then the network's guidance changes, and OpenRig gives the seat new instructions in place of the
+    // first: a new row, newer than the close.
+    queue.update({ qitemId: standing!.qitemId, actorSession: "root@front", state: "done", closureReason: "no-follow-on", transitionNote: "read" });
+    db.prepare("UPDATE queue_items SET ts_updated = ? WHERE qitem_id = ?").run(new Date(Date.now() - 100 * 60_000).toISOString(), standing!.qitemId);
+    const second = await networkNotice("root@front", 90, "Share build logs and test results.");
+    expect(second).not.toBe(first);
+    expect(queue.getById(first)).toMatchObject({ state: "done", closureReason: "canceled" });
+    await sweep();
+    expect(backlogOf("root@front").filter(isOpen)).toEqual([]);
+    // Work that comes later still files a new notice, which lists the work and not the instructions.
+    const later = await work("root@front", 70);
+    await sweep();
+    const [reopened, ...others] = backlogOf("root@front").filter(isOpen);
+    expect(others).toEqual([]);
+    expect(reopened).toMatchObject({ summary: "Checked on root@front's work: 2 items nobody has picked up" });
+    for (const id of [task.qitemId, later.qitemId]) expect(reopened!.body).toContain(id);
+    for (const id of [first, second]) expect(reopened!.body).not.toContain(id);
+  });
+
+  it("a seat attached from an outside program gets a notice for its work alone, not for OpenRig's network instructions", async () => {
+    const { node } = seat("hub", "outside", "outside@hub");
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type) VALUES ('bind-outside', ?, 'external_cli')").run(node.id);
+    queue.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) } as never);
+    const notice = await networkNotice("outside@hub", 240);
+    const mentions = () => queue.list({ limit: 500 }).filter((item) => (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG))
+      .map((item) => queue.getById(item.qitemId)!).filter((item) => item.body.includes(notice));
+    await sweep();
+    expect(mentions()).toEqual([]);
+    // Real work there, woken as any create is, still gets the seat's one notice.
+    const task = await queue.create({ sourceSession: "sender@lane", destinationSession: "outside@hub", body: "Decide the scope",
+      summary: "Scope decision needed" });
+    const at = new Date(Date.now() - 120 * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(at, task.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at, task.qitemId);
+    await sweep();
+    const [standing, ...more] = backlogOf("outside@hub");
+    expect(more).toEqual([]);
+    expect(standing!.body).toContain("a seat attached from an outside program");
+    expect(standing!.body).toContain(task.qitemId);
+    expect(mentions()).toEqual([]);
+  });
+
+  it("a notice filed before this change lets go of OpenRig's network instructions: it keeps only the work, then closes", async () => {
+    seat("front", "door.root", "root@front");
+    const notice = await networkNotice("root@front", 240);
+    const task = await work("root@front", 120);
+    // Before, the sweep listed the instructions as work. Model that state as the roster-ready case does: file the notice
+    // while the row's source isn't OpenRig, then give it back OpenRig's source.
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run("sender@lane", notice);
+    await sweep();
+    const [standing] = backlogOf("root@front");
+    expect(standing).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 2 items nobody has picked up" });
+    db.prepare("UPDATE queue_items SET source_session = ? WHERE qitem_id = ?").run(OPENRIG_SENDER, notice);
+    await sweep();
+    const kept = queue.getById(standing!.qitemId)!;
+    expect(kept).toMatchObject({ state: "pending", summary: "Checked on root@front's work: 1 item nobody has picked up" });
+    expect(kept.body).toContain(task.qitemId);
+    expect(kept.body).not.toContain(notice);
+    queue.claim({ qitemId: task.qitemId, destinationSession: "root@front" });
+    await sweep();
+    expect(queue.getById(standing!.qitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    expect(backlogOf("root@front").filter(isOpen)).toEqual([]);
   });
 
   it("files no finding for a queue-only seat's cold watchdog reminder: held and readable at the seat, not stuck (#3076)", async () => {

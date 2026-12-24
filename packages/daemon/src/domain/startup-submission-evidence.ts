@@ -28,8 +28,11 @@ export const CLAUDE_STATUS_WARNINGS = [
   /^✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-ai\/claude-c…$/,
   /^tmux focus-events off · add 'set -g focus-events on' to ~\/\.tmux\.conf and re…$/,
   /^You've used (?:\d|[1-9]\d)% of your weekly limit · resets \d{1,2}(?::\d{2})?(?:am|pm) \(UTC\)$/,
-  // #1641: Claude 2.1.293's update banner, whatever installer it names.
+  // #1641: Claude's update banner, whatever installer it names: Claude 2.1.293's wording, and the wording that replaced
+  // it in Claude Code 2.1.326 (reported on 2.1.345): `Update available · run <command>`, then ` (auto-update failed)`
+  // when that failed.
   /^Update available! Run: \S.*$/,
+  /^Update available · run \S.*$/,
   // The context hint, as Claude prints it; reported as the last line below the mode bar on one seat.
   CLAUDE_CLEAR_HINT,
   /^~\d+(?:\.\d+)?k uncached · \/clear to start fresh$/,

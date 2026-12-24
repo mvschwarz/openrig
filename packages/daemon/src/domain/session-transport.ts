@@ -253,9 +253,47 @@ function wireFingerprint(wire: { text: string; at: string } | null): { wireSha25
   return { wireSha256: createHash("sha256").update(bytes).digest("hex"), wireBytes: bytes.length, writtenAt: wire.at };
 }
 
+/** Whether a numbered row read as a choice is this send's own first line, as the input box shows it after the prompt mark:
+ *  the whole line, or its start where the row is visibly cut ("…", or "..." where the evidence was shortened) or where the line
+ *  wraps on to the next row of the screen. A row that is only the start of the line ("❯ 1. Yes" for "1. Yesterday…") is a choice. */
+function isOwnFirstLine(evidence: string | null | undefined, text: string, screen: string): boolean {
+  const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+  const bare = (s: string) => squash(s.replace(/^[\s│]*[❯›»]?/, "").replace(/[\s│]*$/, ""));
+  const row = bare(evidence ?? "");
+  const first = squash(text.split(/\r?\n/).find((line) => line.trim()) ?? "");
+  if (!row || !first) return false;
+  if (row === first) return true;
+  const cut = row.endsWith("…") ? row.slice(0, -1) : evidence?.length === EVIDENCE_MAX && row.endsWith("...") ? row.slice(0, -3) : null;
+  if (cut !== null) return cut.trim().length > 0 && first.startsWith(cut.trimEnd());
+  if (!first.startsWith(row)) return false;
+  const lines = screen.split(/\r?\n/);
+  for (let i = lines.length - 2; i >= 0; i--) {
+    if (bare(lines[i]!) !== row) continue;
+    const next = bare(lines[i + 1]!);
+    return next.length > 0 && squash(first.slice(row.length)).startsWith(next);
+  }
+  return false;
+}
+
+/** Whether an Enter pressed now goes into Claude's own input box with this send's text in it. The box is the one Claude draws
+ *  at the bottom of its screen: a top rule, the prompt row, the closing rule, then the composer footer. It holds this text,
+ *  or Claude's collapsed label for a paste of its line count. Claude Code 2.1.316 draws a permission prompt or a picker in
+ *  place of that box, and an Enter there answers it. 2.1.356 keeps the box, with the typed text, under a prompt, and queues
+ *  what is sent. The box is read from its own top rule down, so the text's own lines (a quoted prompt or choice) and
+ *  prompt-like rows above the box are neither a dialog nor the start of the box. */
+function enterGoesToOwnClaudeBox(screen: string, text: string): boolean {
+  const close = (composerRegion(screen, "claude-code").closingRuleLine ?? 0) - 1;
+  if (close < 0) return false;
+  const lines = screen.split("\n").map((line) => line.trimEnd());
+  let top = close - 1;
+  while (top >= 0 && !/^[ \t]*─{3,}(?: .+ ─+)?$/.test(lines[top]!)) top--;
+  if (top < 0 || top + 1 >= close || !isFramedClaudePrompt(lines[top]!, lines[top + 1]!, /^[ \t]*/.exec(lines[top]!)![0])) return false;
+  return startupOwnCollapsedPaste(screen, text, "claude-code") || boxHoldsText(stripBoxGlyph(lines.slice(top + 1, close)), text) !== "other";
+}
+
 function enterWithheld(reason: string | undefined): boolean {
   return typeof reason === "string" && (reason.startsWith("expected_identity_") || reason === EXPECTED_ACTIVITY_SUPERSEDED
-    || reason.startsWith("draft_") || reason === "managed_compaction_pending");
+    || reason.startsWith("draft_") || reason === "managed_compaction_pending" || reason === "target_needs_input");
 }
 
 /** What a send's own result shows reached the seat's input. A send that succeeded without being retained issued the text
@@ -309,9 +347,11 @@ function currentPromptRegion(lines: string[], runtime: string | null | undefined
   return prompt < 0 ? lines : lines.slice(prompt + 1);
 }
 
+const EVIDENCE_MAX = 240;
+
 function truncateEvidence(text: string): string {
   const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length > 240 ? `${compact.slice(0, 237)}...` : compact;
+  return compact.length > EVIDENCE_MAX ? `${compact.slice(0, EVIDENCE_MAX - 3)}...` : compact;
 }
 
 function findPatternEvidence(lines: string[], patterns: RegExp[]): string | null {
@@ -4541,6 +4581,8 @@ export class SessionTransport {
       ? (text.endsWith("A") ? "Up" : "Down") : undefined;
     // Positive evidence of an interactive prompt: there an Enter after a consumed answer lands in the next prompt.
     let overrideAtPrompt = false;
+    // What the readiness check last read on this send (a wait's own reading is in waitEvidence).
+    let checkedActivity: AgentActivity | undefined;
     if (waitForIdleMs === undefined || promptOverride) {
       const readiness = await this.classifySendReadiness({
         sessionName,
@@ -4548,6 +4590,7 @@ export class SessionTransport {
         attachmentType: sessionMeta.attachmentType,
         binding: observed?.binding,
       }, opts?.dangerouslyInteract === true);
+      checkedActivity = readiness;
 
       // Explicit interaction selects key input even when readiness cannot recognize the prompt.
       // A named OMP key always requires a successful audit, as does overriding a recognized prompt.
@@ -4906,7 +4949,8 @@ export class SessionTransport {
       } else await this.sleep(200);
 
       // With transport.verify_input_box on, one bounded read of the input box and its pane process before
-      // Enter (a 500 ms budget after the 200 ms wait). It only reports: nothing here decides whether Enter is sent.
+      // Enter (a 500 ms budget after the 200 ms wait). Its input-box reading only reports; its capture is also the screen the
+      // dialog check below reads, so the screen isn't captured twice.
       // The seat is read from the existing --verify capture taken before the paste (the whole screen); no new read.
       if (inputBoxRuntime && !promptOverride) {
         const read = await this.readWithinDeadline("session_transport.input_box_capture", () => Promise.all([
@@ -4936,6 +4980,26 @@ export class SessionTransport {
           : staged === "unreadable"
             ? "prompt-override: answer sent as unbracketed input; the screen couldn't be read, so Enter was sent without confirming the staged answer."
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
+      }
+
+      // A dialog drawn after the readiness check, while this message was being typed, can take the Enter as its answer:
+      // Claude Code 2.1.316 draws a permission prompt in place of the input box and accepts its highlighted Yes. A seat
+      // mid-turn can start a tool and show its permission dialog at any moment, so unless the check read the seat idle, the
+      // screen is read once more just before the Enter, with the readiness check's own dialog reader. A dialog there
+      // withholds it, unless Claude's own input box is still drawn under it holding this text (2.1.356 keeps the box and
+      // queues the message). A deliberate answer (--dangerously-interact) has its own check above.
+      if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
+        const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
+          ...(boxBefore ? { screen: boxBefore.pane } : {}) });
+        // As after the prompt-override read above: a binding that changed during this read means it wasn't of the pane the
+        // Enter would go to, whatever it showed.
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
+        if (dialog) {
+          // Wait evidence keeps its waitedMs and attempts; the activity is the dialog's, not what the wait ended on.
+          return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
+            ...(waitMode ? waitEvidence : {}), activity: dialog,
+            error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
+        }
       }
 
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
@@ -5205,6 +5269,41 @@ export class SessionTransport {
 
   private inputBoxSettingOn(): boolean {
     try { return this.verifyInputBox?.() === true; } catch { return false; }
+  }
+
+  /** A dialog on the screen now, classified as the readiness check's dialog reader classifies one, on a runtime declared
+   *  to read dialogs: a permission prompt or a picker (on Codex, its command approval or hook trust gate). This send's own
+   *  first line isn't a dialog: one that starts "1. " sits in the input box as a numbered row (isOwnFirstLine). On Claude,
+   *  nothing is a dialog while its own input box is drawn holding this text (enterGoesToOwnClaudeBox): the Enter goes
+   *  there. Null when there is none, or the screen can't be read in time. */
+  private async dialogOnScreen(input: {
+    sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding;
+    /** The text this send pasted, to tell its own first line in the input box from a dialog's numbered row. */
+    text: string;
+    /** The capture this send already took after the paste (transport.verify_input_box), classified instead of capturing
+     *  again; null when that capture didn't come back in time, which isn't read again (uncertainty is never a refusal). */
+    screen?: string | null;
+  }): Promise<AgentActivity | null> {
+    const { runtime } = input;
+    if (input.screen === null) return null;
+    if (runtime !== "claude-code" && runtime !== "omp-tui" && runtime !== "codex") return null;
+    if (declaredCapabilities("typed", runtime).observe.dialog !== "supported") return null;
+    if (seatInboundTransport(resolveSeatKind(input.attachmentType as "tmux" | "external_cli" | null | undefined)) === "none") return null;
+    // The seat's own pane, resolved as the readiness check resolves it.
+    let pane = input.binding?.pane;
+    if (!pane) { try { pane = this.getSessionMeta(input.sessionName).pane ?? undefined; } catch { /* the session name, as the readiness check falls back */ } }
+    const target = pane ?? input.sessionName;
+    const screen = typeof input.screen === "string" ? input.screen
+      : await this.readWithinDeadline("session_transport.pre_enter_dialog", () => this.tmuxAdapter.capturePaneContent(target, 20));
+    if (typeof screen !== "string") return null;
+    if (runtime === "claude-code" && enterGoesToOwnClaudeBox(screen, input.text)) return null;
+    const seen = classifyPaneActivity(screen, { runtime, currentClaudeDialogueOnly: true });
+    if (seen.reason === "selection_prompt" && isOwnFirstLine(seen.evidence, input.text, screen)) return null;
+    const dialog = seen.reason === "selection_prompt"
+      || (seen.reason === "permission_prompt" && (runtime !== "codex" || isCodexCommandApprovalEvidence(seen.evidence)))
+      || (runtime === "codex" && seen.reason === "hook_trust_gate");
+    return dialog ? { state: "needs_input", reason: seen.reason, evidence: seen.evidence, evidenceSource: "pane_heuristic",
+      sampledAt: this.now().toISOString(), fallback: true } : null;
   }
 
   /** One input-box read, timed by the slow-op recorder and raced against the deadline. Null on timeout or
