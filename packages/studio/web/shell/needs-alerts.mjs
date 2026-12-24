@@ -31,7 +31,10 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   const saveSeen = (v, seen) => { try { ls.setItem(seenKey(v), JSON.stringify(Object.fromEntries(seen))); } catch { /* no storage: this page's set only */ } };
   const clearSeen = (v) => { try { ls.removeItem(seenKey(v)); } catch { /* as above */ } };
 
-  let lastViewer = viewer();
+  // The viewer state starts unknown on purpose: the first complete read after Studio opens (or reopens) is the baseline,
+  // whether or not a person is chosen — the info read can land after the first items read — and navigation within Studio
+  // never re-baselines, because only a page load constructs this. A viewer change mid-session resets to the same unknown.
+  let lastViewer = undefined;
   // The item's summary line for the notification's body, falling back to its identity (the machine-qualified key the
   // click opens) when the item carries no title.
   const bodyOf = (item, key) => (typeof item?.title === "string" && item.title ? item.title.slice(0, 200) : String(key));
@@ -44,17 +47,18 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // One read's check-and-add, atomic across this browser's tabs where Web Locks exist; the notification's tag collapses any
   // duplicate a lock-less browser still lets through, named in the PR.
   const check = async (d) => {
-    const v = viewer(), changed = v !== lastViewer; lastViewer = v;
+    const v = viewer(), changed = v !== lastViewer;
     const run = () => {
       // No coalescing here: a missing stored set must reach alertable as null — that null IS the baseline signal
       // ("nothing stored for this person yet"), and `?? new Map()` would silently erase it.
       const seen = loadSeen(v);
       const r = alertable(d, { seen, chosen: v, viewerChanged: changed });
-      saveSeen(v, r.seen);
+      if (!r.incomplete) saveSeen(v, r.seen);   // an incomplete read keeps what was stored as it was — nothing stays nothing
       return r;
     };
     const r = nav.locks?.request ? await nav.locks.request("openrig-needs-alert", run).catch(() => null) : run();
-    if (!r) return;
+    if (!r || r.incomplete) return;   // and it consumes no viewer change: the next complete read judges the change itself
+    lastViewer = v;
     // Quiet exactly when the person is looking at the Needs place: on it, the tab visible, the window focused. Anywhere
     // else — another place with focus, or a hidden tab — the alert sounds; the keys are added either way.
     const quiet = isOnNeeds() && doc?.visibilityState === "visible" && (doc?.hasFocus?.() ?? false);
@@ -71,11 +75,19 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       if (!supported) { why = "This browser doesn't support desktop alerts here."; return { ok: false, why }; }
       const p = win.Notification.permission;
       if (p === "denied") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
-      if (p !== "granted" && await win.Notification.requestPermission() !== "granted") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
+      if (p !== "granted") {
+        // The ask itself can reject (a platform that fails the dialog rather than answering it): caught here, the switch
+        // reports off with the reason instead of leaving a checked box over a rejected promise.
+        let asked; try { asked = await win.Notification.requestPermission(); } catch { asked = "denied"; }
+        if (asked !== "granted") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
+      }
       on = true; why = ""; flag("1");
       clearSeen(viewer());   // turning alerts on starts from a baseline, never replays the backlog
       watch.arm(true);
-      void read().then((d) => { if (d != null) void check(d); }).catch(() => {});
+      // The baseline read is awaited, not fired and forgotten: "on" must mean the baseline is established (or the read
+      // answered and failed, keeping nothing stored) — a check racing a subscriber's read made the first item's alert
+      // depend on microtask order.
+      try { const d = await read(); if (d != null) await check(d); } catch { /* the turn-on read is best effort */ }
       return { ok: true };
     },
     /** The viewed person changed hands: the next read is their baseline, not the last one's continuation — even over a

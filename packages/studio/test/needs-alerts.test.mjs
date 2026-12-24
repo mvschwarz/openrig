@@ -167,6 +167,53 @@ test("without a store handed in, the page's own localStorage keeps the choice an
   assert.ok(String(store.get("openrig.needs.seen:~default")).includes("q1"), "the seen set persisted");
 });
 
+test("a failed first read keeps nothing stored: the next complete read is the baseline, not a backlog replay", async () => {
+  const { a, feed, notifs, store } = setup({});
+  feed({ known: false, why: "one paired machine is unreachable" });
+  await a.setOn(true);   // the turn-on read answers failed
+  assert.equal(store.get("openrig.needs.seen:~default"), undefined, "nothing stored stays nothing (no empty set written)");
+  feed({ known: true, items: [{ id: "q1", title: "Waiting", layer: "current" }, { id: "q2", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the complete read is the baseline, not a replay of the backlog");
+});
+
+test("a viewer change followed by a failed then complete read: the complete read is the new baseline", async () => {
+  let who = "maya@x";
+  const { a, feed, notifs } = setup({ get viewer() { return who; } });
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the first complete read after turn-on baselined; a new item alerts");
+  who = "other@y";
+  feed({ known: false, why: "down" });
+  await new Promise((res) => setImmediate(res));
+  feed({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q9", title: "New for the new person", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the failed read consumed no viewer change; the complete one is the new person's baseline");
+});
+
+test("reopening with a stored set baselines the first complete read, chosen person or not", async () => {
+  const pre = new Map([["studio:needs-alerts", "1"], ["openrig.needs.seen:~default", JSON.stringify({ q1: 1 })]]);
+  const one = setup({ stored: pre });
+  assert.equal(one.a.isOn(), true, "the kept choice arms at construction");
+  one.feed({ known: true, items: [{ id: "q1", title: "Waited", layer: "current" }, { id: "q2", title: "Arrived while Studio was closed", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(one.notifs.length, 0, "nobody chosen: items already waiting when Studio reopens do not alert");
+  const two = setup({ stored: pre, viewer: "maya@x" });
+  two.feed({ known: true, items: [{ id: "q1", title: "Waited", layer: "current" }, { id: "q3", title: "Also arrived while closed", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(two.notifs.length, 0, "a person chosen: the same — the first complete read after opening is the baseline");
+});
+
+test("a rejected requestPermission is caught: the switch reports off with the reason, not a hanging promise", async () => {
+  const rejected = Object.assign(function () {}, { permission: "default", requestPermission: () => Promise.reject(new Error("no dialogs")) });
+  const { a } = setup({ notification: rejected });
+  const r = await a.setOn(true);
+  assert.equal(r.ok, false);
+  assert.match(r.why, /said no/);
+  assert.equal(a.isOn(), false);
+});
+
 test("turning it off stops the watch and clears the choice", async () => {
   const { a, armed } = setup({});
   await a.setOn(true);

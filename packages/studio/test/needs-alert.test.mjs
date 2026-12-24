@@ -32,6 +32,15 @@ test("a partial or still-incomplete read alerts nothing and keeps the set unchan
     const r = alertable(read([item("a"), item("b")], extra), { seen, chosen: "maya@x", now: NOW });
     assert.deepEqual(r.alerts, [], JSON.stringify(extra));
     assert.equal(r.seen, seen, JSON.stringify(extra));
+    assert.equal(r.incomplete, true, `an incomplete read says so (${JSON.stringify(extra)})`);
+  }
+});
+
+test("an incomplete read with nothing stored keeps nothing stored: it never hands back an empty set", () => {
+  for (const bad of [{ known: false, why: "x" }, { ok: false, why: "down" }, { known: true, referencesKnown: false, items: [] }]) {
+    const r = alertable(bad, { seen: null, chosen: null, now: NOW });
+    assert.equal(r.incomplete, true, JSON.stringify(bad));
+    assert.equal(r.seen, null, `nothing stored stays nothing (${JSON.stringify(bad)})`);
   }
 });
 

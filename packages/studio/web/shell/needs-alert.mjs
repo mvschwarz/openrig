@@ -20,7 +20,10 @@ const SEEN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;   // the drafts' bound: a set that
  *  @param {{ seen: Map<string, number> | null, chosen?: string | null, viewerChanged?: boolean, now?: number }} o
  *  @returns {{ alerts: string[], seen: Map<string, number>, baseline: boolean }} */
 export function alertable(d, { seen, chosen = null, viewerChanged = false, now = Date.now() } = {}) {
-  const keep = () => ({ alerts: [], seen: seen ?? new Map(), baseline: false });
+  // An incomplete read keeps everything as it was: nothing stored stays nothing (an empty set written here would read as
+  // "the person has nothing waiting" on the next complete read and replay the backlog), and a stored set is handed back
+  // untouched. The incomplete marker tells the impure side to save nothing and consume no viewer change.
+  const keep = () => ({ alerts: [], seen: seen ?? null, incomplete: true });
   if (!complete(d)) return keep();
   const items = Array.isArray(d.items) ? d.items : [];
   // The first complete read — no set stored yet, or the viewer changed hands — is the baseline: it fills the set silently, so

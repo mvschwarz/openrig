@@ -40,10 +40,13 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
   doc?.addEventListener?.("visibilitychange", onVis);
 
   return {
-    /** The place on screen: today's loop (its own pausing while hidden, when alerts are off) plus the shared read. */
-    mount() { mounted++; poll(); return () => { if (--mounted <= 0) { mounted = 0; t.clear(pollTimer ?? null); pollTimer = null; } }; },
-    /** Alerts turned on: the watch reads wherever the person is, hidden included; turned off, today's behaviour returns. */
-    arm(on) { armed = !!on; if (armed) { poll(); } else { t.clear(pollTimer ?? null); pollTimer = null; } },
+    /** The place on screen: today's loop (its own pausing while hidden, when alerts are off) plus the shared read. Unmounting
+     *  stops the poll only when alerts are off too — with alerts on, the poll keeps reading wherever the person is. */
+    mount() { mounted++; poll(); return () => { if (--mounted <= 0) { mounted = 0; if (!running()) { t.clear(pollTimer ?? null); pollTimer = null; } } }; },
+    /** Alerts turned on: the watch reads wherever the person is, hidden included. Turned off, the poll stops only when the
+     *  page is gone too — while the place is on screen, turning alerts off returns it to its own today behaviour, not to
+     *  silence. */
+    arm(on) { armed = !!on; if (armed) { poll(); } else if (!running()) { t.clear(pollTimer ?? null); pollTimer = null; } },
     /** A read's other consumers. @param {(d: any) => void} fn */
     add(fn) { subs.add(fn); return () => subs.delete(fn); },
     /** The viewer changed hands (or was chosen from nobody): the alert side resets its baseline from the next read. */

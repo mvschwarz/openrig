@@ -259,8 +259,10 @@ const title = titleSync({
 });
 // The shared Needs-you watch: the items read and its two triggers (the live stream's queue events under the place's
 // own floor, and the poll floor — the only way other machines' items appear) lifted out of the place. One read per trigger feeds
-// the place when mounted, the alerts when armed, and the badge through titleSync's own refresh — never a second badge fetch, so
-// the badge keeps its one reader and one floor. While alerts are off the place's behaviour is exactly today's (the watch pauses
+// the place when mounted and the alerts when armed, and refreshes the badge through titleSync's own read. A live event can
+// reach both this watch and titleSync, each with its own trigger and floor, and titleSync's refresh is not itself throttled —
+// the two can both ask on one event, and the shell's one cached badge read is what keeps that from meaning two network fetches.
+// While alerts are off the place's behaviour is exactly today's (the watch pauses
 // while hidden); while they are on it reads wherever the person is, hidden included.
 const needsPlace = PLACES.find((x) => x.id === "needs") ?? null;
 const needsRead = () => { const c = ctxFor(needsPlace, cache.reader()); return c.api("/api/places/needs/items", { fresh: true }); };

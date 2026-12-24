@@ -71,6 +71,27 @@ test("mounted with alerts off: returning to the tab reads once (the place's toda
   un();
 });
 
+test("alerts on, the page mounted then unmounted: the poll keeps reading (other machines' items still need it)", async () => {
+  const { t, w, reads } = setup();
+  w.arm(true);
+  const un = w.mount();
+  t.advance(30_000); await flush();
+  const r0 = reads.n;
+  un();
+  t.advance(30_000); await flush();
+  assert.ok(reads.n > r0, `unmounted but still armed: the poll continues (${reads.n} vs ${r0})`);
+});
+
+test("page mounted, alerts on then off: the poll keeps reading (the page's own loop)", async () => {
+  const { t, w, reads } = setup();
+  const un = w.mount();
+  w.arm(true);
+  w.arm(false);
+  t.advance(30_000); await flush();
+  assert.ok(reads.n >= 1, `mounted with alerts turned off: the poll reads (${reads.n})`);
+  un();
+});
+
 test("alerts on, unmounted: the poll reads wherever the person is, hidden included", async () => {
   const doc = { visibilityState: "hidden", addEventListener: () => {}, removeEventListener: () => {} };
   const { t, w, reads } = setup({ doc });
