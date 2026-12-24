@@ -274,8 +274,8 @@ selected providers, add `--providers claude` (or `codex`, or `claude,codex`) aft
 `--dry-run`; the script passes it to both setup steps, and setup skips the providers not selected. A failed step prints
 `FAILED [n/4] <command or check> (exit <code>)` for steps 1–3. If step 4 is not ready, it reports
 `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any Fix, then rerun
-`rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider
-sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
+`rig setup` with the same `--providers`, if you gave one; the CLI does not need reinstalling. If the only remaining
+failures are provider sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
 [Start the kernel](#start-the-kernel-and-check-its-state). To run each step yourself instead:
 
 ### Choose your providers
@@ -1082,7 +1082,8 @@ What it costs:
 `rig down <rig-name>` ends that rig's agent sessions and work in progress.
 A terminal OpenRig didn't start, such as a seat joined with `rig attach --self`
 from a tmux pane, is left running as its owner's: `rig down` releases its seat, as `rig unclaim` does, and names it
-("Released, not stopped").
+("Released, not stopped"). A seat joined with `rig attach --self` outside tmux is left running and keeps its claim
+("Not stopped"); `rig unclaim` releases it.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
 before stopping them, then what still depends on those seats: open rows routed or
