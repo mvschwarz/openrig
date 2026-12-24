@@ -70,7 +70,7 @@ export const BASE_STUDIO_APPS: readonly string[] = Object.freeze(["files", "cont
 /** First-party apps added after that: a new Studio keeps them from the start, and an existing Studio is offered each one once
  *  (offerFirstPartyApps). Add a new first-party app here, and only here. Observatory shows a running team live: who's working,
  *  coordination overhead, what's finished; it reads, never changes the team. Rig Architect designs a team with you and starts it. */
-export const ADDED_STUDIO_APPS: readonly string[] = Object.freeze(["observatory", "rig-architect"]);
+export const ADDED_STUDIO_APPS: readonly string[] = Object.freeze(["observatory", "rig-architect", "herdr"]);
 
 /** Shipped apps need the catalog's explicit keep selection as well as SDK activation. This is a new Studio's
  *  configuration only: an existing Studio keeps its own app list, and gets later first-party apps from offerFirstPartyApps. */

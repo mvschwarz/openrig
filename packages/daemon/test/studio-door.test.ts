@@ -30,7 +30,7 @@ describe("the composition", () => {
   });
 
   it("a new Studio lists Files, Writing and Terminal; an existing Studio keeps its own list (this is the create seed only)", () => {
-    expect(localStudioInitialConfig({ project: "/work" })).toMatchObject({ apps: ["files", "content", "terminal", "observatory", "rig-architect", "accounts"], profileKeep: ["files", "content", "terminal", "observatory", "rig-architect"] });
+    expect(localStudioInitialConfig({ project: "/work" })).toMatchObject({ apps: ["files", "content", "terminal", "observatory", "rig-architect", "herdr", "accounts"], profileKeep: ["files", "content", "terminal", "observatory", "rig-architect", "herdr"] });
   });
 });
 
