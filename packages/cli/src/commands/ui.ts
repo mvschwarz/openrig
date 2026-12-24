@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { powershellQuote, windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { getDaemonStatus, getDaemonUrl, type LifecycleDeps , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
+import { renderCaughtTransportError } from "../cli-error.js";
 import { realDeps } from "./daemon.js";
 
 /** Keep the complete health answer, including address choices and whether Core could read them. */
@@ -234,7 +235,7 @@ export function uiCommand(depsOverride?: UiDeps): Command {
     .action(async (dir: string, options: { provider?: string; replace?: boolean; json?: boolean }) => {
       const deps = getDeps();
       const status = await getDaemonStatus(deps.lifecycleDeps);
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { json: options.json })) return;
       try {
         const { resolve } = await import("node:path");
         const client = new DaemonClient(getDaemonUrl(status));
@@ -253,6 +254,8 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         else console.log(`${data.name} was added; the Studio hasn't reported on it yet. Open Apps in a moment.`);
         if (data.state === "failed") process.exitCode = 1;
       } catch (error) {
+        // A timeout, a lost connection or an unreadable answer may still have added the app: under --json, the shared transport error says so.
+        if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
         const message = error instanceof Error ? error.message : String(error);
         const { status, code } = (error ?? {}) as { status?: number; code?: string };
         // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse.

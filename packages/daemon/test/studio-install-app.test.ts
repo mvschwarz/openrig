@@ -90,6 +90,24 @@ describe("installStudioApp", () => {
     expect(seen).toEqual([[source, "--enable"], [source, "--enable", "--force"]]);
   });
 
+  it("an active report that lists this app as missing is a failed start: the app isn't running", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
+    const run: RunInstaller = async () => {
+      writeJson(path.join(workspace, ".studio-release", "extensions.json"), { marker: "m-3" });
+      writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-3", state: "active", missing: ["releases"] });
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    expect(await installStudioApp({ workspace, source, run, sleep: noSleep })).toEqual(
+      { id: "releases", name: "Releases", state: "failed", error: "the Studio couldn't find this app's files", missing: ["releases"], output: "" });
+  });
+
+  it("an enable that fails after the copy names --replace, not the installer's own flags", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases" });
+    const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: "\nThe app was installed but could not be enabled. Resolve the settings error, then retry the same command with --force --enable.\n" });
+    const error = await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(e => e);
+    expect(error.message).toBe("The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.");
+  });
+
   it("refuses a missing folder or a folder with no app.json id before running anything", async () => {
     const workspace = studio();
     let ran = 0;

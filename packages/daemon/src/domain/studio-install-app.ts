@@ -60,7 +60,8 @@ export async function installStudioApp(opts: {
   const output = `${r.stdout}${r.stderr}`.trim();
   // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
   if (r.code !== 0) throw new StudioAppRefused(((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
-    .replace("Use --force to replace it.", "Add it again with --replace to replace it."), output);
+    .replace("Use --force to replace it.", "Add it again with --replace to replace it.")
+    .replace("retry the same command with --force --enable.", "add it again with --replace."), output);
   // The installer's last write is the registration record with a fresh marker; the runtime reports on that marker.
   const record = readJson(path.join(workspace, ".studio-release", "extensions.json"));
   const marker = typeof record?.marker === "string" ? record.marker : null;
@@ -68,8 +69,12 @@ export async function installStudioApp(opts: {
   for (let waited = 0; marker && waited <= waitMs; waited += pollMs) {
     const status = readJson(path.join(workspace, ".runtime", "extensions-status.json"));
     if (status?.marker === marker && (status.state === "active" || status.state === "failed")) {
-      return { id, name, state: status.state, ...(status.error ? { error: String(status.error) } : {}),
-        ...(Array.isArray(status.missing) && status.missing.length ? { missing: status.missing.map(String) } : {}), output };
+      const missing = Array.isArray(status.missing) ? status.missing.map(String) : [];
+      // The runtime can be active while it lists this app as missing (its files aren't where studio.json says): the app isn't running.
+      const gone = status.state === "active" && missing.includes(id);
+      return { id, name, state: gone ? "failed" : status.state,
+        ...(status.error ? { error: String(status.error) } : gone ? { error: "the Studio couldn't find this app's files" } : {}),
+        ...(missing.length ? { missing } : {}), output };
     }
     await sleep(pollMs);
   }

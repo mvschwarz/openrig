@@ -522,6 +522,45 @@ describe("rig ui disable-extension", () => {
         expect(process.exitCode).toBe(1);
       });
     });
+
+    const parsed = (lines: string[]) => lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+    it("--json with the daemon stopped: the shared not-running error as JSON, exit 1", async () => {
+      const program = new Command();
+      // Stopped: no state file and nothing answers on the port.
+      program.addCommand(uiCommand({ ...runningDeps(1), lifecycleDeps: mockLifecycleDeps({ fetch: vi.fn(async () => { throw new Error("connect ECONNREFUSED"); }) }) }));
+      const prior = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        const out = parsed(await captureLogs(() => program.parseAsync(["node", "rig", "ui", "install-app", "/abs/releases", "--json"])));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" } });
+        expect(process.exitCode).toBe(1);
+      } finally { process.exitCode = prior; }
+    });
+
+    it("--json when the connection drops mid-request: the shared transport error (it may have been added), never 'refused'", async () => {
+      const server = createServer((req) => { req.socket.destroy(); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+      const prior = process.exitCode;
+      try {
+        vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+        vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "synthetic-install-operator");
+        process.exitCode = undefined;
+        const out = parsed(await runIn(address.port, ["/abs/releases", "--json"]));
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ ok: false });
+        expect(out[0].state).toBeUndefined();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = prior;
+        vi.unstubAllEnvs();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    });
   });
 
   // Studio first: a daemon that serves Studio gets no word about the older web UI.
