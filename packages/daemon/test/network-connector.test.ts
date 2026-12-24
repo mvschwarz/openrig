@@ -3159,12 +3159,15 @@ describe("network connector", () => {
       const response = await res.json();
       expect(response).toMatchObject({ localQitemId: "route-approve", peer: "your person", state: "sent" });
       expect(hub.personAsks.at(-1)).toEqual({ qitemId: response.hubQitemId, humanQuestions, tags });
-      // Without personQuestion, choices and tags are not a request's: refused, nothing recorded.
+      // Without personQuestion, choices are not a request's: refused in words with nothing recorded or sent, even to a real teammate.
+      const creates = hub.creates;
       const plain = await app.request(`/api/network/bindings/${binding.id}/requests`, { method: "POST",
         headers: { "content-type": "application/json", "X-OpenRig-Session": "reviewer@lab" },
-        body: JSON.stringify({ humanQuestions, requestId: "route-plain", body: "x", peer: "someone" }) });
-      expect(plain.status).toBeGreaterThanOrEqual(400);
+        body: JSON.stringify({ humanQuestions, requestId: "route-plain", body: "x", peer: PEER }) });
+      expect(plain.status).toBe(400);
+      expect(await plain.json()).toMatchObject({ error: "invalid_request_route" });
       expect(repo.getById("route-plain")).toBeNull();
+      expect(hub.creates).toBe(creates);
     });
 
     it("pins the route by work id, mirrors its wait, and resumes the same work on the explicit answer", async () => {
@@ -4171,6 +4174,20 @@ describe("network connector", () => {
       await expect(ask("req-p6", {})).rejects.toMatchObject({ code: "person_question_unsupported" });
       for (const id of ["req-p1", "req-p2", "req-p3", "req-p4", "req-p5", "req-p6"]) expect(repo.getById(id)).toBeNull();
       expect(hub.personAsks).toHaveLength(0);
+    });
+
+    it("erasing a question to your person clears its recorded choices and tags, and it's never sent after", async () => {
+      const b = bind();
+      hub.personQuestions = true;
+      const humanQuestions = [{ id: "approve", question: "Approve?", options: [{ id: "approve", label: "Approve" }, { id: "not-now", label: "Not now" }] }];
+      hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+      expect((await originateNetworkRequest(deps, bindings.get(b.id)!, { personQuestion: true, humanQuestions, tags: ["piece:launch-post"], requestId: "req-erase", body: "Approve?" })).state).toBe("unknown");
+      hub.refuseCreate = null;
+      const sent = hub.personAsks.length;
+      await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "req-erase", action: "scrub" }] }, apply: true, nowIso: new Date().toISOString() });
+      expect(db.prepare("SELECT human_questions, forward_tags FROM network_requests WHERE local_qitem_id = ?").get("req-erase")).toEqual({ human_questions: null, forward_tags: null });
+      await pass(b.id);
+      expect(hub.personAsks.length).toBe(sent);
     });
 
     it("a revoked binding leaves its open request open and says once that its answer can't be read here; a new binding brings the answer back", async () => {

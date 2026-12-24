@@ -241,8 +241,8 @@ const personNotice = (peer: string): boolean => peer.startsWith("person:");
  *  seat belongs to and puts it in their Needs you, where only that person's answer closes it. Its peer text is this, which
  *  has a space, so no agent's address is ever it. */
 export const PERSON_QUESTION_PEER = "your person";
-const isPersonQuestion = (receipt: Pick<RequestRow, "peer" | "human_questions">): boolean =>
-  receipt.peer === PERSON_QUESTION_PEER && typeof receipt.human_questions === "string";
+// By its peer text alone: an erased question (its choices cleared) is still a person question, so it's never sent, not read as a legacy one.
+const isPersonQuestion = (receipt: Pick<RequestRow, "peer">): boolean => receipt.peer === PERSON_QUESTION_PEER;
 /** A tag a person question carries to the hub: lowercase words, a colon, then a value (`piece:launch-post`,
  *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */
 const FORWARD_TAG = /^[a-z][a-z0-9-]{0,39}:[A-Za-z0-9._:/-]{1,200}$/;

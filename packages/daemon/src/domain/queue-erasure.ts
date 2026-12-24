@@ -392,8 +392,15 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
   }
 }
 
+/** A network request's recorded choices and tags (a question to the seat's person; migration 241) go with the question's content. */
+function clearRequestChoices(st: Statements, params: { ids: string }): void {
+  if (st.hasColumn("network_requests", "human_questions")) {
+    st.get(`UPDATE network_requests SET human_questions = NULL, forward_tags = NULL WHERE local_qitem_id IN ${IDS}`).run(params);
+  }
+}
 function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   const params = { ids: JSON.stringify(ids) };
+  clearRequestChoices(st, params);
   // A scrubbed reply's wait for the item it answers (#4345) goes with its content.
   if (st.hasTable("queue_pull_unresolved_replies")) st.get(`DELETE FROM queue_pull_unresolved_replies WHERE local_qitem_id IN ${IDS}`).run(params);
   // Closure targets that don't name a successor, found here: SQLite has no pattern match for the id shapes.
@@ -527,6 +534,7 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_transitions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions_archive WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
+  clearRequestChoices(st, params);
   // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
   if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
   // A pulled reply's wait for the item it answers (#4345) goes with the row.

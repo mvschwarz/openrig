@@ -223,7 +223,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const result = await originateNetworkRequest(deps, target, {
         peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
         // A question to this seat's own person, with its choices and the tags it carries to the hub (a Studio's Approve).
-        ...(body.personQuestion === true ? { personQuestion: true, humanQuestions: body.humanQuestions, tags: body.tags } : {}),
+        // Choices always reach the request, so choices without personQuestion are refused there, never dropped. Tags only on a person
+        // question: on any other request, body.tags are the caller's conversation tags (above).
+        ...(body.humanQuestions !== undefined ? { humanQuestions: body.humanQuestions } : {}),
+        ...(body.personQuestion === true ? { personQuestion: true, tags: body.tags } : {}),
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });
