@@ -268,6 +268,14 @@ edges: []
     expect(() => router.route("/tmp/nonexistent")).toThrow(/Source not found/);
   });
 
+  it.each([
+    ["a drive-rooted path", "C:\\rigs\\nonexistent"],
+    ["a relative path with a backslash", "rigs\\nonexistent"],
+  ])("%s with no extension → NOT rig_name (file path)", (_name, source) => {
+    const router = new UpCommandRouter({ fsOps: realFsOps() });
+    expect(() => router.route(source)).toThrow(/Source not found/);
+  });
+
   // ── OPR.0.4.4.11 — topology classification (guard G-1 enumerated set) ──
   // The FR-1 detection contract: `.rigtopology` extension OR a YAML document
   // with a top-level `rigs:` LIST. Extension beats sniff; no-slash

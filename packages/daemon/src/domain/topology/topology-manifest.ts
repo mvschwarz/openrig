@@ -155,7 +155,7 @@ export function validateTopologyManifest(parsed: unknown, sourcePath: string): T
       errors.push(`${prefix}.source: nested topology manifests are not supported — every entry must be a single-rig spec path.`);
       continue;
     }
-    if (!source.includes("/") && !/\.ya?ml$/i.test(source)) {
+    if (!/[\\/]/.test(source) && !/\.ya?ml$/i.test(source)) {
       errors.push(
         `${prefix}.source: '${source}' is a bare library/rig name — v0 topology entries are SPEC PATHS ONLY (name entries need a daemon-side resolution seam; deferred). Workaround: run 'rig up ${source}' individually, or reference its spec file by path.`,
       );
