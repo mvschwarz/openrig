@@ -112,3 +112,28 @@ test("the permission retry after a later off never re-marks the badge (the retry
   assert.equal(calls.cleared, 1, "the off's own clear");
   assert.deepEqual(store, ["0"], "only the off is persisted");
 });
+
+
+test("an enable over an unknown value never wipes a badge a failed clear left live", async () => {
+  const calls = { cleared: 0 };
+  let clearOk = false;
+  const win = { document: { title: "OpenRig Studio" },
+    navigator: { setAppBadge: () => Promise.resolve(), clearAppBadge: () => { calls.cleared++; return clearOk ? Promise.resolve() : Promise.reject(new Error("busy")); } },
+    localStorage: { getItem: () => "1", setItem: () => {} } };
+  const t = titleSync({ read: async () => undefined, live: null, win });
+  t.apply(3);   // a count is on the icon: the badge is live
+  await new Promise((res) => setImmediate(res));
+  t.apply("?");   // the value goes unread (a keep): the count stays on the icon
+  const off = await t.setIconOn(false);   // the off's clear fails: the count survives
+  assert.equal(off.ok, true);
+  const on = await t.setIconOn(true);     // the enable's commit over an unknown value: no clear - the badge that survived is left
+  assert.equal(on.ok, true);
+  assert.equal(calls.cleared, 1, "the enable's keep did not wipe the badge that survived the failed off-clear");
+  clearOk = true;
+  const off2 = await t.setIconOn(false); // a successful clear: the badge is really gone now
+  assert.equal(off2.ok, true);
+  assert.equal(calls.cleared, 2);
+  const on2 = await t.setIconOn(true);   // over a clean state, the probe's plain mark goes as before
+  assert.equal(on2.ok, true);
+  assert.equal(calls.cleared, 3, "over a clean state the probe's plain mark still goes");
+});

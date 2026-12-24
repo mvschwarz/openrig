@@ -64,8 +64,9 @@ test("the icon switch is named for the typeahead and updated in place after a ch
   assert.match(menu, /aria-label/, "the kit's itemName reads an item's aria-label first");
 });
 
-test("the title's badge read goes to the host, never the tap cache", () => {
+test("the title's badge read is forced-fresh through the shared cache", () => {
   const app = src("../web/shell/app.mjs");
-  assert.match(app, /p\.badge\(ctxFor\(p, api\)/, "the title read uses the host api directly");
-  assert.doesNotMatch(app, /ctxFor\(p, cache\.reader\(\)\)\), new AbortController/, "a cache hit would answer with the last value while the revalidation updates only the cache, not this publisher");
+  assert.match(app, /p\.badge\(ctxFor\(p, cache\.reader\(\{ fresh: true \}\)\)/, "the title read bypasses hits but lands its answer in the cache via keep");
+  assert.doesNotMatch(app, /ctxFor\(p, api\), new AbortController/, "never a bare host read either: the fresh answer must reach the cache the gated loop reads");
+  assert.match(app, /this publisher is the revalidator/, "the WHY is said where the read is made");
 });

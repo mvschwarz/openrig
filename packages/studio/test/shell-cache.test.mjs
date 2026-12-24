@@ -142,3 +142,18 @@ test("an explicit background poll notifies the shell of changed data, without fo
   body = { ok: false }; await read("/items", { fresh: true, notify: true }); assert.equal(changed.length, 1, "a failed read cannot replace good data or redraw it");
   assert.deepEqual(await c.reader()("/items"), { items: ["new"] });
 });
+
+
+test("a fresh reader bypasses hits but still lands its answer in the cache", async () => {
+  let n = 0;
+  const api = async () => ({ ok: true, n: ++n });
+  const cache = swrCache(api);
+  const first = await cache.reader()("/x");   // n:1, stored
+  assert.equal(first.n, 1);
+  const plain = await cache.reader()("/x");    // the hit answers n:1
+  assert.equal(plain.n, 1);
+  const fresh = await cache.reader({ fresh: true })("/x");   // bypasses the hit, stores n:2
+  assert.equal(fresh.n, 2, "a fresh reader never answers from a hit");
+  const after = await cache.reader()("/x");    // the plain reader now sees the fresh answer
+  assert.equal(after.n, 2, "the fresh answer landed in the cache for the shared readers");
+});

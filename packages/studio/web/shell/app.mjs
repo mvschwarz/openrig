@@ -260,12 +260,12 @@ function drawStrip() {
 // The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
 // events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
 // stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset. The badge
-// read goes to the host directly, never through the tap cache: a cache hit would answer with the last value at once while the
-// background revalidation updates only the cache, so this publisher (the title and icon) would keep a stale count until some
-// other read happened to come through.
+// read goes through the shared cache as a forced-fresh reader: a hit would answer with the last value at once (stale for
+// this publisher), so fresh bypasses hits - but the answer still lands in the cache via keep(), so the shell's gated loop
+// reads the same fresh value instead of replaying an older one; this publisher is the revalidator.
 const title = titleSync({
   read: () => { const at = viewerAt; const p = shownPlaces().find((x) => x.id === "needs");
-    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, api), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
   live: liveClient(globalThis),
 });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
