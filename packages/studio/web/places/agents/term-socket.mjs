@@ -9,6 +9,8 @@
 //
 // Why sockets close: a network drop, a host restart or Core can close it any time; every close is 'down'.
 
+import { fitFrame } from "./term-fit-phone.mjs";
+
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
   "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1b[H": "Home", "\x1b[F": "End", "\x1b[3~": "DC", "\x1b[5~": "PPage", "\x1b[6~": "NPage" };
@@ -21,9 +23,10 @@ const OPEN = 1;
  * 'connecting' | 'open' | 'down', with info { everOpened, code, reason, error } on 'down' (everOpened: THIS attempt ever opened).
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null }} o
+ * onFit: who holds "Fit to my phone" (./term-fit-phone.mjs), from Core's fit frame on the same binary channel.
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onFit?: ((f: { holder: string | null, you: boolean }) => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null }) {
+export function termConnection({ connect, term, typing, onState, onGeometry = null, onFit = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   const set = (s, info) => {
     state = s;
@@ -38,13 +41,15 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     const my = ++gen; opened = false;
     set("connecting");
     ws = connect();
-    if (onGeometry) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
+    if (onGeometry || onFit) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
     ws.onopen = () => { if (my === gen) { opened = true; set("open"); } };
     ws.onmessage = (m) => {
       if (my !== gen) return;
       if (typeof m.data === "string") { term.write(m.data); return; }
       const g = onGeometry ? geometryFrame(m.data) : null;
-      if (g) onGeometry(g.cols, g.rows);
+      if (g) { onGeometry(g.cols, g.rows); return; }
+      const f = onFit ? fitFrame(m.data) : null;
+      if (f) onFit(f);
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
@@ -59,6 +64,8 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
     reconnect() { const old = ws; gen++; try { old?.close(); } catch { /* closed */ } open(); },
+    /** A control frame (Fit to my phone's fit, renew and release), only into an OPEN socket; never buffered. */
+    send(frame) { if (state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frame)); },
     /** The tab is going away: let the socket go quietly. */
     close() { gen++; try { ws?.close(); } catch { /* closed */ } },
     get state() { return state; },
@@ -75,4 +82,32 @@ export function geometryFrame(data) {
     const ok = (n) => Number.isInteger(n) && n >= 2 && n <= 1000;
     return j?.type === "geometry" && ok(j.cols) && ok(j.rows) ? { cols: j.cols, rows: j.rows } : null;
   } catch { return null; }
+}
+
+/** The keys the conversation page's unstick buttons send: clear a menu (Escape), choose an option (1-4), or
+ *  interrupt what the agent is doing (C-c, Ctrl-C). An interrupt is a key, never a stop of the seat: the agent keeps running. */
+export const UNSTICK_KEYS = Object.freeze({ escape: ["Escape"], "1": ["1"], "2": ["2"], "3": ["3"], "4": ["4"], interrupt: ["C-c"] });
+
+/**
+ * Send keys through the terminal's own input path, Type mode's socket (Core's humanInput typing guard applies, as it does to a person
+ * typing), then let the socket go. The keys go once the terminal has attached, which its first screen frame shows: Core drops input still
+ * queued for an attach when the socket closes first. The socket stays open a moment after, so the key is written before the close.
+ * Resolves true once sent; false when it never attached in time. Nothing is buffered or sent late.
+ * @param {{ connect: () => any, keys: string[], timeoutMs?: number, lingerMs?: number }} o
+ */
+export function sendKeysOnce({ connect, keys, timeoutMs = 5000, lingerMs = 400 }) {
+  return new Promise((resolve) => {
+    let done = false, sent = false, ws = null;
+    const finish = (ok) => { if (done) return; done = true; clearTimeout(t); try { ws?.close(); } catch { /* closed */ } resolve(ok); };
+    const t = setTimeout(() => finish(false), timeoutMs);
+    try { ws = connect(); } catch { finish(false); return; }
+    ws.onmessage = (m) => {
+      if (sent || typeof m?.data !== "string") return;   // a text frame is the screen: attached
+      sent = true;
+      try { ws.send(JSON.stringify({ type: "keys", keys })); } catch { finish(false); return; }
+      setTimeout(() => finish(true), lingerMs);
+    };
+    ws.onerror = () => finish(sent);
+    ws.onclose = () => finish(sent);
+  });
 }

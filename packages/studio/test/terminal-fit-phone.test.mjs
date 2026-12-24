@@ -1,0 +1,76 @@
+// "Fit to my phone" in Studio's terminal (web/places/agents/term-fit-phone.mjs, term-socket.mjs): the size that fills a phone, Core's fit
+// frame, and the lease's renewals, which stop while the page is hidden so Core gives the size back by itself.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fitSize, fitFrame, fitLease, FIT_WORDS } from "../web/places/agents/term-fit-phone.mjs";
+import { termConnection } from "../web/places/agents/term-socket.mjs";
+
+const bin = (o) => new TextEncoder().encode(JSON.stringify(o)).buffer;
+
+test("the grid that fills a phone at a readable font, inside Core's range", () => {
+  assert.deepEqual(fitSize({ width: 390, height: 600, ratio: 0.6, rowRatio: 1.2 }), { cols: 50, rows: 38 });
+  assert.deepEqual(fitSize({ width: 50, height: 20, ratio: 0.6 }), { cols: 20, rows: 5 }, "never below Core's minimum");
+  assert.deepEqual(fitSize({ width: 99999, height: 99999, ratio: 0.6 }), { cols: 300, rows: 200 });
+});
+
+test("Core's fit frame is read; anything else isn't", () => {
+  assert.deepEqual(fitFrame(bin({ type: "fit", holder: "an iPhone", you: false })), { holder: "an iPhone", you: false });
+  assert.deepEqual(fitFrame(bin({ type: "fit", holder: null, you: false })), { holder: null, you: false });
+  assert.equal(fitFrame(bin({ type: "geometry", cols: 80, rows: 24 })), null);
+  assert.equal(fitFrame(bin({ type: "fit", holder: 5 })), null);
+  assert.equal(fitFrame("text"), null);
+});
+
+test("the lease: start asks, renews while visible, stops renewing while hidden, and stop releases", () => {
+  const sent = [], ticks = [];
+  let visible = true;
+  const lease = fitLease({ send: (f) => sent.push(f), visible: () => visible, setTimer: (fn) => { ticks.push(fn); return ticks.length; }, clearTimer: () => {} });
+  lease.start(46, 30, "an iPhone");
+  assert.deepEqual(sent.shift(), { type: "fit", cols: 46, rows: 30, label: "an iPhone" });
+  ticks[0](); ticks[0]();
+  assert.deepEqual(sent.splice(0), [{ type: "fit-renew" }, { type: "fit-renew" }]);
+  visible = false; ticks[0](); visible = true; ticks[0]();
+  assert.deepEqual(sent.splice(0), [], "after a hidden spell it never renews again: Core has let it go, and the person chooses Fit again");
+  assert.equal(lease.holding, false);
+  lease.stop();
+  assert.deepEqual(sent.splice(0), [{ type: "fit-release" }]);
+  lease.stop();
+  assert.deepEqual(sent, [], "released once");
+});
+
+test("the socket hands fit frames to onFit and sends control frames only while open", () => {
+  const sockets = [], fits = [];
+  const term = { options: {}, write() {}, focus() {}, blur() {}, onData() {} };
+  const conn = termConnection({ connect: () => { const ws = { readyState: 0, sent: [], send(d) { this.sent.push(d); }, close() {} }; sockets.push(ws); return ws; },
+    term, typing: true, onState: () => {}, onGeometry: () => {}, onFit: (f) => fits.push(f) });
+  const ws = sockets[0];
+  conn.send({ type: "fit-renew" });
+  assert.deepEqual(ws.sent, [], "not before it opens");
+  ws.readyState = 1; ws.onopen();
+  conn.send({ type: "fit-renew" });
+  assert.deepEqual(ws.sent.map((d) => JSON.parse(d)), [{ type: "fit-renew" }]);
+  ws.onmessage({ data: bin({ type: "fit", holder: "a phone", you: true }) });
+  assert.deepEqual(fits, [{ holder: "a phone", you: true }]);
+});
+
+test("the words name the phone and say the size is shared", () => {
+  assert.equal(FIT_WORDS.label("Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X)"), "an iPhone");
+  assert.match(FIT_WORDS.fitTitle, /for everyone watching/);
+  assert.equal(FIT_WORDS.heldBy("an iPhone"), "Sized for an iPhone while they type.");
+});
+
+test("unstick: a key goes only once the terminal has attached (its first screen frame), then the socket closes; never sent late", async () => {
+  const { sendKeysOnce, UNSTICK_KEYS } = await import("../web/places/agents/term-socket.mjs");
+  assert.deepEqual(UNSTICK_KEYS.interrupt, ["C-c"]);
+  let ws;
+  const p = sendKeysOnce({ connect: () => (ws = { sent: [], closed: false, send(d) { this.sent.push(d); }, close() { this.closed = true; } }), keys: ["Escape"], lingerMs: 10 });
+  ws.onopen?.();
+  assert.deepEqual(ws.sent, [], "open isn't attached yet");
+  ws.onmessage({ data: "\x1b[H screen" });
+  assert.deepEqual(ws.sent.map((d) => JSON.parse(d)), [{ type: "keys", keys: ["Escape"] }]);
+  assert.equal(await p, true); assert.equal(ws.closed, true);
+  let ws2;
+  const q = sendKeysOnce({ connect: () => (ws2 = { sent: [], send(d) { this.sent.push(d); }, close() {} }), keys: ["1"], timeoutMs: 20 });
+  assert.equal(await q, false, "never attached: nothing sent");
+  assert.deepEqual(ws2.sent, []);
+});

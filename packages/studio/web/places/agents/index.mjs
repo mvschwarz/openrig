@@ -24,7 +24,9 @@ import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, 
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
-import { termConnection, frameFor } from "./term-socket.mjs";
+import { termConnection, frameFor, sendKeysOnce, UNSTICK_KEYS } from "./term-socket.mjs";
+import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
+import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -745,6 +747,30 @@ export const CWORDS = Object.freeze({
   // An agent this Studio doesn't type into: the box still takes words, and they can only go as a request.
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
 });
+export const UNSTICK_WORDS = Object.freeze({
+  label: "Send a key to its terminal",
+  escape: "Esc", interrupt: "Interrupt (Ctrl-C)",
+  interruptTitle: "Sends Ctrl-C to what it's doing now. The agent keeps running.",
+  sent: (/** @type {string} */ k, /** @type {string} */ n) => `Sent ${k} to ${n}'s terminal.`,
+  failed: (/** @type {string} */ n) => `Couldn't reach ${n}'s terminal. Open it and try there.`,
+});
+/** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. */
+function unstickRow(a, ctx, say) {
+  const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
+  const send = async (name, words) => {
+    const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
+    const ok = info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys: UNSTICK_KEYS[name] }) : false;
+    say(ok ? UNSTICK_WORDS.sent(words, a.name) : UNSTICK_WORDS.failed(a.name));
+  };
+  for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
+    if (title) b.title = title;
+    b.onclick = () => { b.disabled = true; send(name, words).finally(() => { b.disabled = false; }); };
+    row.append(b);
+  }
+  return row;
+}
+
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const about = aboutOf(route);
   const key = JSON.stringify([a.id, about?.item ?? (about ? `${about.kind}:${about.folder.root}:${about.folder.path}` : "")]);
@@ -840,6 +866,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     }
     out.textContent = state.status;
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
+    // Unstick it from here: while it's waiting on a choice, Esc, 1-4 and Interrupt go to its terminal through
+    // Type's own socket, so a person on a phone can clear a menu without the terminal. Only where this Studio can type into it.
+    if ((state.statusLink || a.state === "waiting") && a.capabilities?.terminal && !opts.noUnstick) out.append(unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }));
   };
   const toFile = (f) => ctx.href({ agent: a.id, tab: "conv", ...(about?.folder ? { folder: `${about.folder.root}:${about.folder.path}`, kind: about.kind, title: about.title } : about ? { about: about.item } : {}), peek: { file: f } });
   // Under Claude's own "Not logged in · Please run /login" (the WHOLE message, isNotSignedInBanner), Studio
@@ -1338,7 +1367,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div></div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -1439,8 +1468,10 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
-      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : r.ws}`), term, typing,
-      onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
+      // Every socket asks for geometry now: a local terminal follows a fit's size at once too, and hears who holds Fit to my phone.
+      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${withGeometry(r.ws)}`), term, typing,
+      onGeometry: (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); },
+      onFit: (f) => { if (!signal.aborted) drawFit(f); },
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
@@ -1465,7 +1496,51 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         tdown.style.display = "flex";
       },
     });
-    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    // Fit to my phone (./term-fit-phone.mjs): offered while typing; whoever holds it is shown to every viewer, with a way to give it back.
+    const tfit = el.querySelector("#tfit");
+    const lease = fitLease({ send: (frame) => conn.send(frame) });
+    let fitState = { holder: null, you: false };
+    function drawFit(f) {
+      fitState = f;
+      if (!f.you && lease.holding) lease.lost();
+      if (!tfit) return;
+      const giveBack = html`<button class="or-btn small" type="button" data-fit-release @click=${() => { if (lease.holding) lease.stop(); else conn.send({ type: "fit-release" }); }}>${FIT_WORDS.undo}</button>`;
+      render(f.you ? html`<span>${FIT_WORDS.fitted}</span> ${giveBack}`
+        : f.holder ? html`<span>${FIT_WORDS.heldBy(f.holder)}</span> ${giveBack}`
+        : typing ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
+            const g = fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio });
+            lease.start(g.cols, g.rows, FIT_WORDS.label(navigator.userAgent));
+          }}>${FIT_WORDS.fit}</button>` : nothing, tfit);
+    }
+    drawFit(fitState);
+    // The composer (./term-composer.mjs): words to the prompt through this socket, and a picture through Core's image route.
+    const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");
+    const sayC = (w) => { if (said) said.textContent = w; };
+    if (form && box) {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
+        for (const f of sendFrames(box.value)) conn.send(f);
+        box.value = ""; sayC("");
+      };
+      const sendPicture = async (file) => {
+        if (!file) return;
+        // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
+        if (a.state === "waiting") { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
+        sayC(COMPOSER_WORDS.sendingPicture);
+        try {
+          const pic = await sendablePicture(file);
+          const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
+          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
+        } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
+      };
+      el.querySelector("#tcfile")?.addEventListener("change", (e) => { sendPicture(e.target.files?.[0]); e.target.value = ""; }, { signal });
+      box.addEventListener("paste", (e) => {
+        const item = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"));
+        if (item) { e.preventDefault(); sendPicture(item.getAsFile()); }
+      }, { signal });
+    }
+    signal.addEventListener("abort", () => { lease.stop(); clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.

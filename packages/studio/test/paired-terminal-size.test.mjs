@@ -71,10 +71,11 @@ test("termConnection: a geometry frame resizes, never writes; text writes as bef
   assert.deepEqual(term2.written, []);
 });
 
-test("the paired page asks for the size and refits on each frame; the local page keeps its own size read", async () => {
+test("every terminal asks for the size and refits on each frame (Fit to my phone needs it locally too); the local page keeps its own size read", async () => {
   const fs = await import("node:fs");
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes("${paired ? withGeometry(r.ws) : r.ws}"), "a paired terminal opens with ?geometry=1");
-  assert.ok(src.includes("onGeometry: paired ? (cols, rows) =>"), "and resizes on its frames");
+  assert.ok(src.includes("${withGeometry(r.ws)}"), "every terminal opens with ?geometry=1 (paired, and local for Fit to my phone)");
+  assert.ok(src.includes("onGeometry: (cols, rows) =>"), "and resizes on its frames");
+  assert.ok(src.includes("if (known && !paired) sizeTimer = setTimeout(followSize, 3000);"), "a local terminal still polls its own size too");
   assert.ok(src.includes('el.querySelector("#tsz")?.remove()'), "the size note goes once the size is known");
 });

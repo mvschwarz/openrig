@@ -1,7 +1,8 @@
 // @ts-check
 // A Studio terminal that looks like the agent's real terminal (the text used to never fill the full width, like floating text). The browser terminal takes the agent's pane size exactly (cols x rows), so every line wraps
 // where the agent's terminal wraps it, and it fills the view by FONT SIZE, never by changing columns: Core never resizes the agent's pane
-// for a viewer, and a viewer never squeezes it for others. Core's own UI does the same (FocusedTerminal: the font scales).
+// for a viewer, and a viewer never squeezes it for others. Core's own UI does the same (FocusedTerminal: the font scales). The one
+// exception is a person's explicit "Fit to my phone" (docs/reference/terminal-sessions.md), leased and shown to every viewer.
 
 // Core's canonical terminal size (CANONICAL_COLS/ROWS), used when this machine can't report the agent's pane size.
 export const FALLBACK_GEOMETRY = Object.freeze({ cols: 90, rows: 27 });
