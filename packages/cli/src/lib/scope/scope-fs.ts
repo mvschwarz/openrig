@@ -390,6 +390,8 @@ export function resolveMissionsRoot(opts: {
    * fallback would operate on a tree the caller never named (#995).
    */
   strictOverride?: boolean;
+  /** A mission named by its absolute path is an explicit target: no other-project lines, selection unchanged. */
+  quietOtherProjects?: boolean;
 } = {}): string {
   const cwd = opts.cwd ?? process.cwd();
   // Which one named it matters for the refusal below: dropping --workspace does
@@ -459,7 +461,7 @@ export function resolveMissionsRoot(opts: {
   if (configured) {
     if (!fromOverride && !(opts.targetPath && path.isAbsolute(opts.targetPath))) {
       console.error(`Project unbound: ${configured} (configured missions root)`);
-      for (const line of otherProjectLines(configured, cwd, opts.configPath)) console.error(line);
+      if (!opts.quietOtherProjects) for (const line of otherProjectLines(configured, cwd, opts.configPath)) console.error(line);
     }
     return configured;
   }
@@ -474,8 +476,19 @@ export function resolveMissionsRoot(opts: {
 // Other catalogued projects
 // ---------------------------------------------------------------------
 
-/** A project in the workspace catalog, with the missions root its project.yaml declares. */
-interface CatalogProject { id: string; root: string; missionsRoot: string }
+/** A project in the workspace catalog, with the missions root its project.yaml declares. `unreadable`: its root is
+ *  there but can't be reached, so its missions root is unknown (""). */
+interface CatalogProject { id: string; root: string; missionsRoot: string; unreadable?: true }
+
+/** Whether `file` exists: false only when it's really not there; any other failure (no access, an I/O error) throws,
+ *  so an unreachable file never reads as an absent one. */
+function presentOrThrow(file: string): boolean {
+  try { fs.statSync(file); return true; } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+}
 
 function samePath(a: string, b: string): boolean {
   const real = (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -504,7 +517,13 @@ function otherCatalogProjects(selectedRoot: string, configPath?: string): { cata
   for (const entry of entries ?? []) {
     const root = path.resolve(path.dirname(catalogPath), entry.root);
     let isDirectory = false;
-    try { isDirectory = fs.statSync(root).isDirectory(); } catch { continue; }
+    try { isDirectory = fs.statSync(root).isDirectory(); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      // There, but not reachable: kept as unreadable, never dropped as if it weren't catalogued.
+      projects.push({ id: entry.id, root, missionsRoot: "", unreadable: true });
+      continue;
+    }
     if (!isDirectory) continue;
     const missionsRoot = readProjectMissionsRoot(root, []);
     if (!missionsRoot || samePath(missionsRoot, selectedRoot)) continue;
@@ -513,23 +532,41 @@ function otherCatalogProjects(selectedRoot: string, configPath?: string): { cata
   return { catalogPath, projects, problem: null };
 }
 
-/** The other catalogued projects that have a mission named `name` (a bare name, as a `<mission>` argument is). */
+/** The other catalogued projects that have a mission named `name` (a bare name, as a `<mission>` argument is), and the
+ *  ids of those that couldn't be checked (their root or missions can't be read), so a partial answer says it's partial. */
 export function missionsNamedElsewhere(missionsRoot: string, name: string, configPath?: string): {
   catalogPath: string;
   found: Array<CatalogProject & { missionPath: string }>;
+  unchecked: string[];
   problem: string | null;
 } {
-  if (!name || name === "." || name === ".." || path.basename(name) !== name) return { catalogPath: "", found: [], problem: null };
+  if (!name || name === "." || name === ".." || path.basename(name) !== name) return { catalogPath: "", found: [], unchecked: [], problem: null };
   const { catalogPath, projects, problem } = otherCatalogProjects(missionsRoot, configPath);
-  const found = projects
-    .map((project) => ({ ...project, missionPath: path.join(project.missionsRoot, name) }))
-    .filter((project) => resolveNodeFile(project.missionPath) !== null);
-  return { catalogPath, found, problem };
+  const found: Array<CatalogProject & { missionPath: string }> = [];
+  const unchecked: string[] = [];
+  for (const project of projects) {
+    if (project.unreadable) { unchecked.push(project.id); continue; }
+    const missionPath = path.join(project.missionsRoot, name);
+    try {
+      if (NODE_FILE_PRECEDENCE.some((file) => presentOrThrow(path.join(missionPath, file)))) found.push({ ...project, missionPath });
+    } catch {
+      unchecked.push(project.id);
+    }
+  }
+  return { catalogPath, found, unchecked, problem };
 }
 
-/** The command that shows mission `name` in `project`. */
+/** The sentence for catalogued projects whose missions couldn't be checked, or "" when there are none. */
+export function uncheckedProjectsSentence(unchecked: string[]): string {
+  if (unchecked.length === 0) return "";
+  return unchecked.length === 1
+    ? `Project ${unchecked[0]} couldn't be checked: its missions aren't readable.`
+    : `Projects ${listWords(unchecked)} couldn't be checked: their missions aren't readable.`;
+}
+
+/** The command that shows mission `name` in `project`. A name that starts with "-" follows "--", so it isn't read as an option. */
 export function showMissionIn(project: { root: string }, name: string): string {
-  return `rig scope --workspace ${shellWord(project.root)} mission show ${shellWord(name)}`;
+  return `rig scope --workspace ${shellWord(project.root)} mission show ${name.startsWith("-") ? "-- " : ""}${shellWord(name)}`;
 }
 
 /** "a", "a and b", "a, b and c". */
@@ -544,20 +581,22 @@ function listWords(words: string[]): string {
  * picks a project.
  */
 function missionElsewhere(missionsRoot: string, name: string, lead: string): { fact?: string; action: string } | null {
-  const { catalogPath, found, problem } = missionsNamedElsewhere(missionsRoot, name);
+  const { catalogPath, found, unchecked, problem } = missionsNamedElsewhere(missionsRoot, name);
+  const partial = uncheckedProjectsSentence(unchecked);
   if (found.length === 1) {
     return {
-      fact: `${lead} in catalogued project ${found[0]!.id}: ${found[0]!.missionPath}.`,
+      fact: `${lead} in catalogued project ${found[0]!.id}: ${found[0]!.missionPath}.${partial ? ` ${partial}` : ""}`,
       action: `Select that project with the parent --workspace option and run the command again, for example: ${showMissionIn(found[0]!, name)}`,
     };
   }
   if (found.length > 1) {
     return {
-      fact: `Catalogued projects ${listWords(found.map((project) => project.id))} each have a mission named ${name}: ${found.map((project) => project.missionPath).join("; ")}.`,
+      fact: `Catalogued projects ${listWords(found.map((project) => project.id))} each have a mission named ${name}: ${found.map((project) => project.missionPath).join("; ")}.${partial ? ` ${partial}` : ""}`,
       action: `Select the one you mean with the parent --workspace option and run the command again: ${found.map((project) => `${showMissionIn(project, name)} (${project.id})`).join(", or ")}`,
     };
   }
-  return problem ? { action: `The project catalog (${catalogPath}) could not be read, so other projects were not checked: ${problem}` } : null;
+  if (problem) return { action: `The project catalog (${catalogPath}) could not be read, so other projects were not checked: ${problem}` };
+  return partial ? { action: partial } : null;
 }
 
 /** The refusal for mission `name` not found under `missionsRoot`, naming any other catalogued project that has it. */
@@ -577,16 +616,9 @@ export function missionNotFoundError(
  *  is there but can't be read, so an unknown count never reads as none. */
 function countMissions(missionsRoot: string): number | null {
   // A folder that can be listed but not entered throws here, rather than reading as a folder with no node file.
-  const there = (file: string) => {
-    try { fs.statSync(file); return true; } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") return false;
-      throw error;
-    }
-  };
   try {
     return fs.readdirSync(missionsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && NODE_FILE_PRECEDENCE.some((name) => there(path.join(missionsRoot, entry.name, name)))).length;
+      .filter((entry) => entry.isDirectory() && NODE_FILE_PRECEDENCE.some((name) => presentOrThrow(path.join(missionsRoot, entry.name, name)))).length;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? 0 : null;
   }
@@ -610,10 +642,18 @@ function otherProjectLines(selectedRoot: string, cwd: string, configPath?: strin
   if (projects.length === 0) return [];
   const here = projectHoldingCwd(catalogPath, cwd);
   return projects.map((project) => {
+    const where = project.id === here ? ["the working directory is inside it"] : [];
+    // A project whose root or missions tree can't be reached, or that has no missions tree yet, gets no select command: the
+    // listing command falls back to the configured root when it can't see the tree, so it would list another project's missions.
+    let tree: boolean | null;
+    try { tree = project.unreadable ? null : presentOrThrow(project.missionsRoot); } catch { tree = null; }
+    if (tree !== true) {
+      const state = tree === false ? "no missions tree yet" : "missions not readable";
+      return `Also catalogued, not used here: project ${project.id} at ${project.root} (${[state, ...where].join("; ")}).`;
+    }
     const count = countMissions(project.missionsRoot);
     const missions = count === null ? "missions not readable" : `${count === 0 ? "no" : count} mission${count === 1 ? "" : "s"}`;
-    const details = [missions, ...(project.id === here ? ["the working directory is inside it"] : [])];
-    return `Also catalogued, not used here: project ${project.id} at ${project.root} (${details.join("; ")}). Select it with: rig scope --workspace ${shellWord(project.root)} mission ls`;
+    return `Also catalogued, not used here: project ${project.id} at ${project.root} (${[missions, ...where].join("; ")}). Select it with: rig scope --workspace ${shellWord(project.root)} mission ls`;
   });
 }
 

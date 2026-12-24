@@ -51,6 +51,7 @@ import {
   missionNotFoundError,
   missionsNamedElsewhere,
   showMissionIn,
+  uncheckedProjectsSentence,
   indexerReadsStatusIn,
   readIndexerSliceStatus,
   resolveNodeFile,
@@ -505,7 +506,7 @@ function buildSliceCreateCommand(): Command {
         // still assigned in order below, so the folder is never numbered twice (01-01-build-cli).
         const numbered = /^(\d{2})-(.+)$/.exec(given);
         const slug = numbered ? numbered[2]! : given;
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName), strictOverride: true });
         const mission = findMission(missionsRoot, missionName);
         let nn = nextSliceNN(mission.absPath);
         const title = opts.title ?? titleFromSlug(slug);
@@ -760,7 +761,7 @@ function buildMissionSetCommand(): Command {
         if (status === "" || (status && /[\r\n]/.test(status))) {
           throw new ScopeCliError({ fact: "--status must be one non-empty word or line.", consequence: "Nothing was written.", action: "Pass --status <word>, for example --status active." });
         }
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName), strictOverride: true });
         const mission = findMission(missionsRoot, missionName);
         const manifestPath = path.join(mission.absPath, "mission.yaml");
         const editor = await scopeManifest();
@@ -1325,7 +1326,7 @@ function buildMissionShowCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         const readme = mission.readmePath ? fs.readFileSync(mission.readmePath, "utf8") : null;
         const slices = listSlices(mission, "all").map((s) => ({
@@ -1410,7 +1411,9 @@ function resolveMissionCreateRoot(override: string | null | undefined, advisorie
   const childMissionsRoot = path.join(candidate, "missions");
   const hasChildMissionsRoot =
     fs.existsSync(childMissionsRoot) && fs.statSync(childMissionsRoot).isDirectory();
-  const directMissionsRoot = path.basename(candidate) === "missions" && !hasChildMissionsRoot;
+  // A folder named missions with a project.yaml is a project, as mission show reads it (resolveMissionsRoot), so create
+  // writes where show and slice create look.
+  const directMissionsRoot = path.basename(candidate) === "missions" && !hasChildMissionsRoot && !fs.existsSync(path.join(candidate, "project.yaml"));
   const workspaceRoot = directMissionsRoot ? path.dirname(candidate) : candidate;
   // A named workspace that doesn't exist is refused, not created: a mistyped path would otherwise start a new tree
   // there. The configured root is never used in its place (#70).
@@ -1535,6 +1538,8 @@ function buildMissionCreateCommand(): Command {
         if (elsewhere.problem) {
           rootAdvisories.push(`Other catalogued projects couldn't be checked for a mission named ${name}: the project catalog (${elsewhere.catalogPath}) could not be read: ${elsewhere.problem}`);
         }
+        // A project that couldn't be checked may have one too: a create here isn't a check that the name is unique.
+        if (elsewhere.unchecked.length > 0) rootAdvisories.push(uncheckedProjectsSentence(elsewhere.unchecked));
         // Resolve titles + render templates before any filesystem side
         // effects. A stale current or legacy notes-template override must
         // fail before mkdir, or it leaks a half-created mission directory.
@@ -1671,7 +1676,7 @@ function buildMissionParentCommand(): Command {
       const out = makeStdout(), json = Boolean(opts.json);
       try {
         if (Boolean(parent) === Boolean(opts.clear)) throw new ScopeCliError({ fact: "Choose a parent ID or --clear.", consequence: "No parent was changed.", action: "Pass exactly one parent ID or --clear." });
-        const root = resolveMissionsRoot({ override: getOpts(command).workspace, strictOverride: true });
+        const root = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(name), strictOverride: true });
         const mission = findMission(root, name);
         const realRoot = fs.realpathSync(root);
         const realMission = fs.realpathSync(mission.absPath);
@@ -1718,7 +1723,7 @@ function buildMissionGraphCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const graph = buildMissionDependencyGraph(findMission(missionsRoot, missionName));
         emit(out, { ok: true, graph }, json, [
           `Ready: ${graph.ready.join(", ") || "(none)"}`,
@@ -2212,7 +2217,7 @@ function buildMissionProgressCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         runProgressUpdate(mission.absPath, "mission", mission.name, opts, out, json);
       } catch (err) {
@@ -2370,7 +2375,7 @@ function buildMissionStageCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const stage = validateStage(newStage);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         if (!mission.readmePath) {
           throw new ScopeCliError({
@@ -2435,7 +2440,7 @@ function buildMissionVerifiedCommand(): Command {
       const json = Boolean(opts.json);
       try {
         const source = validateAgainst(opts.against);
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const mission = findMission(missionsRoot, missionName);
         if (!mission.readmePath) {
           throw new ScopeCliError({
@@ -2601,7 +2606,7 @@ function buildMissionRepairCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace, quietOtherProjects: path.isAbsolute(missionName) });
         const legacyMission = findMission(missionsRoot, missionName);
         const missionSpec = ensureCurrentSpec(legacyMission.absPath, legacyMission.readmePath, legacyMission.name);
         const mission = findMission(missionsRoot, missionName);

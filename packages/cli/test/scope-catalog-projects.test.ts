@@ -9,6 +9,7 @@ import path from "node:path";
 import { Command } from "commander";
 
 import { scopeCommand } from "../src/commands/scope.js";
+import { createLazyProgram, runProgram } from "../src/lazy-program.js";
 
 interface CaptureResult {
   exitCode: number;
@@ -39,6 +40,40 @@ async function run(args: string[]): Promise<CaptureResult> {
   } catch (err) {
     const msg = (err as Error).message ?? "";
     if (!msg.startsWith("__EXIT__")) stderrBuf.push(msg + "\n");
+  } finally {
+    process.stdout.write = origWrite;
+    process.stderr.write = origErrWrite;
+    console.error = origError;
+    process.exit = origExit;
+  }
+  return { exitCode, stdout: stdoutBuf.join(""), stderr: stderrBuf.join("") };
+}
+
+/** The scope command as the shipped `rig` runs it: the one-command program the wrapper loads, through its runProgram. */
+async function runReal(args: string[]): Promise<CaptureResult> {
+  const stdoutBuf: string[] = [];
+  const stderrBuf: string[] = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  const origErrWrite = process.stderr.write.bind(process.stderr);
+  const origError = console.error;
+  const origExit = process.exit;
+  let exitCode = 0;
+  process.stdout.write = ((chunk: unknown) => { stdoutBuf.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown) => { stderrBuf.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  console.error = (...parts: unknown[]) => { stderrBuf.push(parts.map(String).join(" ") + "\n"); };
+  process.exit = ((code?: number) => {
+    exitCode = code ?? 0;
+    throw new Error(`__EXIT__${exitCode}`);
+  }) as typeof process.exit;
+  try {
+    const program = await createLazyProgram("scope");
+    if (!program) throw new Error("no scope program");
+    const code = await runProgram(program, ["node", "rig", "scope", ...args], {
+      out: (line) => stdoutBuf.push(line + "\n"),
+      err: (line) => { if (!line.includes("__EXIT__")) stderrBuf.push(line + "\n"); },
+      exit: (c) => { exitCode = c; },
+    });
+    if (exitCode === 0) exitCode = code;
   } finally {
     process.stdout.write = origWrite;
     process.stderr.write = origErrWrite;
@@ -206,6 +241,80 @@ describe("rig scope with a mission in another catalogued project", () => {
     const full = await run(["mission", "show", path.join(habits, "missions", "habit-tracker")]);
     expect(full.exitCode, full.stderr).toBe(0);
     expect(full.stdout).toContain("Mission: habit-tracker");
+    // A mission named by its absolute path is an explicit target: no other project is listed, not even its own as "not used".
+    expect(full.stderr).not.toContain("Also catalogued");
+  });
+
+  it("creates a mission where mission show then finds it, when the named workspace is a project folder called missions", async () => {
+    const plans = path.join(root, "missions");
+    writeFile(path.join(plans, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: plans\nmissions:\n  root: work\n");
+    writeFile(path.join(plans, "work", "team-plan", "SPEC.md"), "---\nid: OPR.99.0.5\n---\n# Team plan\n");
+    const created = await run(["--workspace", plans, "mission", "create", "demo", "--json"]);
+    expect(created.exitCode, created.stderr).toBe(0);
+    expect(JSON.parse(created.stdout).mission.path).toBe(path.join(plans, "work", "demo"));
+    const shown = await run(["--workspace", plans, "mission", "show", "demo"]);
+    expect(shown.exitCode, shown.stderr).toBe(0);
+    expect(shown.stdout).toContain(`path: ${path.join(plans, "work", "demo")}`);
+    expect(fs.existsSync(path.join(plans, "demo"))).toBe(false);
+  });
+
+  it("lists a catalogued project with no missions tree yet without a select command, since that listing would fall back to the configured root", async () => {
+    writeFile(path.join(root, "fresh", "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: fresh\n");
+    writeCatalog("  - id: fresh\n    root: ../fresh\n");
+    const result = await run(["mission", "ls"]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stderr).toContain(`Also catalogued, not used here: project fresh at ${path.join(root, "fresh")} (no missions tree yet).\n`);
+    expect(result.stderr).not.toContain(`rig scope --workspace ${q(path.join(root, "fresh"))} mission ls`);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "keeps a catalogued project whose root can't be reached, as missions not readable, never dropped", async () => {
+      const locked = path.join(root, "locked-parent");
+      writeFile(path.join(locked, "hidden", "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: hidden\n");
+      writeFile(path.join(locked, "hidden", "missions", "habit-tracker", "SPEC.md"), "---\nid: OPR.99.0.6\n---\n# Hidden\n");
+      writeCatalog("  - id: hidden\n    root: ../locked-parent/hidden\n");
+      fs.chmodSync(locked, 0o000);
+      try {
+        const ls = await run(["mission", "ls"]);
+        expect(ls.exitCode, ls.stderr).toBe(0);
+        expect(ls.stderr).toContain(`Also catalogued, not used here: project hidden at ${path.join(locked, "hidden")} (missions not readable).\n`);
+        const show = await run(["mission", "show", "habit-tracker"]);
+        expect(show.exitCode).toBe(1);
+        expect(show.stderr).toContain(`${pointer()} Project hidden couldn't be checked: its missions aren't readable.`);
+      } finally {
+        fs.chmodSync(locked, 0o755);
+      }
+    });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "names a project whose missions can't be entered as unchecked, never as having no such mission", async () => {
+      const missions = path.join(habits, "missions");
+      fs.chmodSync(missions, 0o444);
+      try {
+        const show = await run(["mission", "show", "habit-tracker"]);
+        expect(show.exitCode).toBe(1);
+        expect(show.stderr).toContain("Project habits couldn't be checked: its missions aren't readable.");
+        expect(show.stderr).not.toContain("It is in catalogued project habits");
+        const created = await run(["mission", "create", "habit-tracker", "--json"]);
+        expect(created.exitCode, created.stderr).toBe(0);
+        expect(JSON.parse(created.stdout).mission.advisories).toContain("Project habits couldn't be checked: its missions aren't readable.");
+      } finally {
+        fs.chmodSync(missions, 0o755);
+      }
+    });
+
+  it("suggests a command the shipped rig runs for a mission whose name starts with a dash", async () => {
+    writeFile(path.join(habits, "missions", "-dash", "SPEC.md"), "---\nid: OPR.99.0.7\n---\n# Dash\n");
+    const lookup = await runReal(["mission", "show", "--", "-dash"]);
+    expect(lookup.exitCode).toBe(1);
+    const suggested = `rig scope --workspace ${q(habits)} mission show -- -dash`;
+    expect(lookup.stderr).toContain(suggested);
+    const pasted = await runReal(suggested.replace(/^rig scope /, "").split(" "));
+    expect(pasted.exitCode, pasted.stderr).toBe(0);
+    expect(pasted.stdout).toContain(`path: ${path.join(habits, "missions", "-dash")}`);
+    // Every other name's suggestion is unchanged.
+    const plain = await run(["mission", "show", "habit-tracker"]);
+    expect(plain.stderr).toContain(route("show habit-tracker"));
   });
 
   it("adds nothing when a rig's catalog entry selects the project", async () => {
