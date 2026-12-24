@@ -125,8 +125,8 @@ describe("current Claude MCP menus through assessment, readiness and HTTP send",
     }
     const classified = classifyPaneActivity(frame.pane, { runtime: "claude-code" });
     const structural = await new SeatStructuralActivityService(tmux).pollSeat("worker@test");
-    // startup.ts's existing permission reader calls this seam with runtime codex.
-    const startupActivity = await probeSessionActivity({ sessionName: "worker@test", runtime: "codex", attachmentType: "tmux", tmuxAdapter: tmux, now });
+    // startup.ts's permission reader calls this seam with the seat's runtime, claude-code here. (It once passed codex for every seat.)
+    const startupActivity = await probeSessionActivity({ sessionName: "worker@test", runtime: "claude-code", attachmentType: "tmux", tmuxAdapter: tmux, now });
     const startupPermission = startupActivity.state === "unknown" ? null
       : startupActivity.state === "needs_input" && ["permission_prompt", "selection_prompt"].includes(startupActivity.reason);
     const inventory = await attachAgentActivity(getNodeInventory(db, "rig"), { tmuxAdapter: tmux, captureFallback: true, now });
@@ -222,6 +222,7 @@ describe("MCP menu structure and history boundaries", () => {
 // Claude has moved on from does not acquire a veto.
 describe("the prompt for one new MCP server: structure and history boundaries", () => {
   const single = CLAUDE_MCP_SERVER_PROMPT;
+  const noFooter = single.split("\n").slice(0, -2).join("\n");
   const reasonFor = (server: string) =>
     `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`;
   const variants: Array<[string, string, boolean, string | null]> = [
@@ -247,6 +248,10 @@ describe("the prompt for one new MCP server: structure and history boundaries", 
     ["followed by Claude's input box", `${single}\n${composer}`, false, null],
     ["followed by a draft in Claude's input box", `${single}\n${composer.replace("❯ ", "❯ a draft")}`, false, null],
     ["followed by a shell prompt after Claude exited", `${single}\nuser@host:~/project$`, false, null],
+    // With no footer drawn, a shell prompt is the only row below the choices once Claude has exited.
+    ["no footer, then a shell prompt after Claude exited", `${noFooter}\nuser@host:~/project$`, false, null],
+    ["no footer, then a root shell prompt", `${noFooter}\nroot@box:/srv# `, false, null],
+    ["no footer, then a zsh prompt", `${noFooter}\nuser@host project % `, false, null],
     ["prose about the prompt above Claude's input box",
       `● Claude asked: New MCP server found in this project: mine. I chose Continue without using this MCP server.\n\n${composer}`, false, null],
   ];
@@ -260,5 +265,10 @@ describe("the prompt for one new MCP server: structure and history boundaries", 
       if (current) expect(assessment).toEqual({ status: "inconclusive", code: "mcp_gate", detail: reason });
       else expect(assessment.code).not.toBe("mcp_gate");
     }
+  });
+
+  it("a Codex or Pi pane that prints the prompt is that agent's output, not Claude's prompt", () => {
+    for (const runtime of ["codex", "pi"]) expect(classifyPaneActivity(single, { runtime }).reason).not.toBe("selection_prompt");
+    expect(classifyPaneActivity(single, { runtime: "claude-code" }).reason).toBe("selection_prompt");
   });
 });

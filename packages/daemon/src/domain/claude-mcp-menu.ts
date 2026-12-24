@@ -55,6 +55,7 @@ function currentClaudeMcpServerPrompt(lines: string[]): string | null {
     || choices.filter(line => /^[❯›]/.test(line)).length !== 1) return null;
   const below = lines.slice(first + SERVER_PROMPT_CHOICES.size);
   if (/^─{3,} \S+ ─+$/.test(below.at(-1) ?? "")) below.pop();
-  if (below.length > 1 || below.some(line => /^[❯›>]/.test(line) || /^[─━═-]{3,}$/.test(line))) return null;
+  // A row ending like a shell prompt ($, # or %) is the shell Claude exited to; Claude's key-hint footers don't end that way.
+  if (below.length > 1 || below.some(line => /^[❯›>]/.test(line) || /^[─━═-]{3,}$/.test(line) || /[$#%]\s*$/.test(line))) return null;
   return lines[header]!;
 }
