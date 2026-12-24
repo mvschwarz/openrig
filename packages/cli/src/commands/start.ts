@@ -718,6 +718,7 @@ ever run). Left-out rigs don't change the exit code.
             const requested = freshByRig.get(rigId) ?? [];
             const preLaunchRefusal = code === "pre_restore_validation_failed" || code === "rig_not_stopped";
             const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
+            const keptDownSeats = res.data["keptDown"];
             await serializePrompt(async () => { if (code === "pre_restore_validation_failed") {
               console.error(`  ${rigLabel}: restore blocked (pre-validation failed)`);
               const blockers = (res.data["blockers"] as Array<{ message: string; remediation: string }>) ?? [];
@@ -731,10 +732,19 @@ ever run). Left-out rigs don't change the exit code.
             if (!opts.json) {
               for (const id of requested) console.log(preLaunchRefusal
                 ? `    ${id}: fresh requested, not applied.` : `    ${id}: fresh outcome unknown; inspect the rig before retrying.`);
+              if (Array.isArray(keptDownSeats)) {
+                for (const seat of keptDownSeats as Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>) {
+                  if (!seat?.logicalId) continue;
+                  const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+                  const cmd = seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+                  console.log(`    ${seat.logicalId}${reason}${cmd}`);
+                }
+              }
               for (const warning of restoreWarnings) console.log(`    Warning: ${warning}`);
             } });
             results[index] = { rigId, rigName, status: code ?? "error", error: errorText, nodes: [], ...(requested.length ? preLaunchRefusal
               ? { freshRequestedNotApplied: requested } : { freshOutcomeUnknown: requested } : {}),
+              ...(keptDownSeats !== undefined ? { keptDown: keptDownSeats } : {}),
               ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}) };
             return;
           }
