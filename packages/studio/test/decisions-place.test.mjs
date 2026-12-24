@@ -134,6 +134,32 @@ test("with no reader of standing decisions here, Needs you offers no switch and 
   assert.equal((await call(needs, has.d, cfg2, { p: "/items" })).body.standing, true, "the decisions skill is in the catalog: the switch is offered");
 });
 
+// A place's daemon read keeps its own timeout: the host's daemon is { get, post }, and normalize used to drop the second argument, so the
+// reader check's 1.5 s read waited the host's default instead.
+test("normalize passes a read's own timeout through to the host's daemon", async () => {
+  const { normalize } = await import("../server/places/lib/context.mjs");
+  const seen = [];
+  const n = normalize({ daemon: { get: async (p, ms) => { seen.push([p, ms]); return { status: 200, body: {} }; } }, json: (c, o) => [c, o] });
+  await n.daemon("/api/config?view=browser", 1500);
+  assert.deepEqual(seen, [["/api/config?view=browser", 1500]]);
+});
+
+// A failed read never turns the switch off: the last answer stands (a card the person turned Standing stays Standing), and only a read
+// that answers changes it.
+test("a reader check that fails after one that answered keeps 'a reader is here'", async () => {
+  const core = fakeCore(), cfg = cfgOf(), failing = { on: false };
+  const d = Object.assign((p, ...a) => (failing.on && String(p).startsWith("/api/config") ? Promise.resolve({ status: 500, body: null }) : core.d(p, ...a)), { post: core.d.post });
+  const { standingReader, READER_MS } = needsModule;
+  const t0 = Date.now();
+  assert.equal(await standingReader(d, cfg, t0), true, "the skill is in the catalog");
+  failing.on = true;
+  await standingReader(d, cfg, t0 + 2 * READER_MS);   // stale: the last answer, while a fresh read runs (and fails)
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(await standingReader(d, cfg, Date.now()), true, "a failed read keeps the last answer");
+  const none = cfgOf();
+  assert.equal(await standingReader(d, none, Date.now()), false, "with no answer before it, a failed read is no reader");
+});
+
 test("the list marks the viewer's own decisions as theirs (Decisions says 'you'); another viewer's read of the same record doesn't", async () => {
   const core = fakeCore(), cfg = cfgOf();
   assert.equal((await decideInNeeds(core, cfg)).body.outcome, "recorded");

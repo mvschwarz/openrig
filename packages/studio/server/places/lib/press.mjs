@@ -30,7 +30,7 @@
 //               the day before (the evening's posts a morning journal or front page draws on) is named <YYYY-MM-DD>/<id>, that day only.
 //   needs       the Needs you refs the writing links (e.g. ND-0141)
 //   at          optional ISO time it was written (with Z or an offset); without it Studio uses the file's modified time
-// Any other field is refused (the skill imports this validator, so a new field is added here and in the skill together).
+// Any other field is left out of the piece, never a reason it can't be read (a writer's own field, like a journal's status, doesn't hide it).
 // Cap: 1 MB per file. A file that breaks any rule is listed as "can't be read, because <reasons>" with every reason; it is never dropped
 // and never shown as content.
 //

@@ -43,7 +43,7 @@ export const HISTORY_MAX = 200;
 // "Agents follow this from now on" shows only where something reads a standing decision: the decisions skill in Core's skill catalog
 // (<skills.root>/decisions/SKILL.md, the root read from Core's browser-safe settings). Core itself ships no such read, so on a machine
 // without the skill the switch would promise what never happens: there the card offers none, and every answer saves one-time.
-// Kept a minute per Core; a read that fails counts as no reader.
+// Kept a minute per Core; a read that fails keeps the last answer (no reader, before any).
 export const READER_MS = 60_000;
 /** @type {Map<string, { at: number, has: boolean, flight: Promise<boolean> | null }>} */
 const readers = new Map();
@@ -56,9 +56,13 @@ export async function standingReader(daemon, cfg, now = Date.now()) {
   if (e.at && now - e.at < READER_MS) return e.has;
   e.flight ??= (async () => {
     const r = await Promise.resolve(daemon("/api/config?view=browser", 1500)).catch(() => null);
-    const row = Array.isArray(r?.body?.entries) ? r.body.entries.find((/** @type {any} */ x) => x?.key === "skills.root") : null;
-    const root = row?.visibility === "shown" && typeof row.value === "string" && nodePath.isAbsolute(row.value) ? row.value : null;
-    e.has = !!root && await fs.promises.access(nodePath.join(root, "decisions", "SKILL.md")).then(() => true, () => false);
+    // Only a read that answers sets it: a failed one keeps the last answer (a switch the person turned on stays on), and with none
+    // before it, no reader.
+    if (r?.status === 200 && Array.isArray(r.body?.entries)) {
+      const row = r.body.entries.find((/** @type {any} */ x) => x?.key === "skills.root");
+      const root = row?.visibility === "shown" && typeof row.value === "string" && nodePath.isAbsolute(row.value) ? row.value : null;
+      e.has = !!root && await fs.promises.access(nodePath.join(root, "decisions", "SKILL.md")).then(() => true, () => false);
+    }
     e.at = Date.now();
     return e.has;
   })().finally(() => { e.flight = null; });
