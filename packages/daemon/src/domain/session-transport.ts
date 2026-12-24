@@ -4991,14 +4991,17 @@ export class SessionTransport {
       // turn, so the screen is read then too, whether or not the seat confirmed taking it. A dialog there
       // withholds it, unless Claude's own input box is still drawn under it holding this text (2.1.356 keeps the box and
       // queues the message). A deliberate answer (--dangerously-interact) has its own check above.
-      const earlierPressed = ownLeftoverPressed || this.tmuxAdapter.deliveryGuard?.submittedOwnLeftover(sessionName) === true;
-      if (!promptOverride && (earlierPressed || (checkedActivity ?? waitEvidence.activity)?.state !== "idle")) {
+      const guardPressed = this.tmuxAdapter.deliveryGuard?.submittedOwnLeftover(sessionName) === true;
+      if (!promptOverride && (ownLeftoverPressed || guardPressed || (checkedActivity ?? waitEvidence.activity)?.state !== "idle")) {
         const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
           ...(boxBefore ? { screen: boxBefore.pane } : {}) });
         // As after the prompt-override read above: a binding that changed during this read means it wasn't of the pane the
         // Enter would go to, whatever it showed.
         if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         if (dialog) {
+          // After the guard's own paste, this one stays the guard's, as when it can't read the input before an Enter: the
+          // next delivery submits it once the prompt is gone, rather than every later one being held behind it (#2429).
+          if (guardPressed) this.tmuxAdapter.deliveryGuard?.noteEnterWithheld(sessionName);
           // Wait evidence keeps its waitedMs and attempts; the activity is the dialog's, not what the wait ended on.
           return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
             ...(waitMode ? waitEvidence : {}), activity: dialog,

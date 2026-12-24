@@ -746,8 +746,9 @@ describe("current draft-aware delivery through the real transport", () => {
   // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
   // on a seat the readiness check read idle. The guard's Enter on its own leftover starts a turn after that reading, and
   // the turn can open a permission prompt: here Claude Code 2.1.316 draws one in place of the input box as this message
-  // is pasted. The send then says so, as for a busy seat.
-  it("a prompt that opens as the next message is pasted, after the guard submitted its own leftover, gets no Enter (#2429)", async () => {
+  // is pasted. The send then says so, as for a busy seat, and its message stays the guard's own paste: once the prompt is
+  // gone, the next delivery submits it first, once, instead of being held behind it.
+  it("a prompt that opens as the next message is pasted, after the guard submitted its own leftover, gets no Enter, and the next delivery submits it (#2429)", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
     await leaveOwnPaste(f, "one line");
     let prompt = false;
@@ -766,6 +767,12 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(next).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "target_needs_input", ownPasteSubmitted: true,
       activity: { state: "needs_input", reason: "permission_prompt" } });
     readiness.mockRestore();
+    prompt = false; f.hooks.paste = undefined;
+    expect(f.bodies.a).toBe("next work");
+    const later = await f.send("later-wake", "later work", { verify: false });
+    expect(later).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
+    expect(f.submissions).toEqual(["one line", "next work", "later work"]);
+    expect(f.bodies.a).toBe("");
   });
 
   it.each(["a different label", "human input", "an unrecorded label"])("keeps the next wake held when its unreadable leftover isn't provably its own: %s (#2429)", async condition => {
