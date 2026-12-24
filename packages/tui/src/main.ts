@@ -271,7 +271,11 @@ async function run(): Promise<void> {
     startDaemon: () => startTimeoutMs().then((timeout) => new Promise<void>((resolve, reject) => {
       runDaemonStart(cliExecutable, cliArgs(daemonStartArgs(client.baseUrl)), { cwd: helperCwd(), timeout }, (error, stdout, stderr) => {
         if (error) reject(new Error(`Daemon start did not confirm completion: ${stderr.trim() || stdout.trim() || error.message}`));
-        else resolve();
+        else {
+          // A started daemon whose Studio isn't ready exits 0 and says why on stderr: show it, or the person never sees it.
+          if (stderr.trim()) view.dispatch({ type: "notice", message: stderr.trim() });
+          resolve();
+        }
       });
     })),
     onChange: () => {
@@ -362,7 +366,12 @@ async function run(): Promise<void> {
     restoreCancelRequested = false;
     restoreScrollOffset = 0;
     startTimeoutMs(true).then((timeout) => new Promise<void>((resolve, reject) =>
-      runDaemonStart("rig", ["daemon", "start"], { cwd: helperCwd(), timeout }, (err) => (err ? reject(err) : resolve())),
+      runDaemonStart("rig", ["daemon", "start"], { cwd: helperCwd(), timeout }, (err, _stdout, stderr) => {
+        if (err) return reject(err);
+        // Core is running and the restore goes on; why its Studio isn't ready stays visible.
+        if (stderr.trim()) view.dispatch({ type: "notice", message: stderr.trim() });
+        resolve();
+      }),
     ))
       .then(() => pollRestore(daemonClient))
       .catch((e: unknown) => {
@@ -408,7 +417,11 @@ async function run(): Promise<void> {
           void refreshCrashCart();
           void live?.refresh();
           // Daemon only: no seat was started. Start and return lists the rigs, with a kernel first if there is one, to bring one back.
-          if (startup) view.dispatch({ type: "notice", message: "Daemon started; this start didn't start any seats. Press S to choose seats to bring back; a kernel, if you have one, is listed first." });
+          // With why its Studio isn't ready, when the start said so on stderr.
+          const studio = stderr.trim();
+          if (startup) view.dispatch({ type: "notice", message: "Daemon started; this start didn't start any seats. Press S to choose seats to bring back; a kernel, if you have one, is listed first."
+            + (studio ? `\n${studio}` : "") });
+          else if (studio) view.dispatch({ type: "notice", message: studio });
         }
       }));
       return;

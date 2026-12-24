@@ -97,6 +97,18 @@ describe("daemon start caller budget", () => {
     expect(source).not.toMatch(/DAEMON_START_COMMAND_TIMEOUT_MS/);
     expect(source).not.toMatch(/execFileSync/);
   });
+
+  it("shows a successful start's stderr in all three: a started daemon whose Studio isn't ready exits 0 and says why there", () => {
+    const source = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    // Each start's success branch, from its runDaemonStart call to the next one (or the end of the restore's promise).
+    const calls = source.split(/runDaemonStart\(/).slice(1).map((s) => s.slice(0, 1600));
+    expect(calls).toHaveLength(3);
+    // The startup controller and the restore show a non-empty stderr as a notice before going on.
+    expect(calls[0]).toMatch(/else \{\s+\/\/[^\n]*\n\s+if \(stderr\.trim\(\)\) view\.dispatch\(\{ type: "notice", message: stderr\.trim\(\) \}\);\s+resolve\(\);/);
+    expect(calls[1]).toMatch(/if \(err\) return reject\(err\);[\s\S]*?if \(stderr\.trim\(\)\) view\.dispatch\(\{ type: "notice", message: stderr\.trim\(\) \}\);\s+resolve\(\);/);
+    // The crash cart's start adds it to its "Daemon started" notice, or shows it alone without the startup screen.
+    expect(calls[2]).toMatch(/const studio = stderr\.trim\(\);[\s\S]*?\+ \(studio \? `\\n\$\{studio\}` : ""\)[\s\S]*?else if \(studio\) view\.dispatch\(\{ type: "notice", message: studio \}\);/);
+  });
 });
 
 // #3637: a long wait prints a progress line about every 20 s; execFile's default 1 MiB maxBuffer would stop the CLI
