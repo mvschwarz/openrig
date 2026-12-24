@@ -28,7 +28,7 @@ Locally, `npm test` builds work-rules and the daemon, `test:workspaces` builds o
 | Unit tests | `npm run test:workspaces` | `packages/work-rules` + `packages/daemon` + `packages/cli` + `packages/tui` |
 | UI unit tests | `npm run test:ui` | `packages/ui` vitest. NOT part of `npm test`, but every pull request runs it as `package-tests (ui)` (the `package-tests` matrix in `.github/workflows/tests.yml`) |
 | Installed-package scenario | CI only: `scripts/run-pr-scenarios.sh` | the installed package, a daemon restart and a seeded durability failure. The script refuses to run outside GitHub Actions unless given `--remote` with `DOCKER_HOST=ssh://…` |
-| Package file lists | CI only | records each package's published file list (`npm pack --dry-run`) |
+| Package file lists | CI only | records the published file list of the cli, daemon and tui packages (`npm pack --dry-run`) |
 
 `npm test` runs `test:repo` and `test:workspaces`; `npm run test:ui` is the separate UI
 suite. Both sets are readable in the root `package.json` scripts.
