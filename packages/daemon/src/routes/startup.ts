@@ -634,7 +634,7 @@ async function applySelectedHistory(c: Context, original = false) {
     // checked, starts nothing, and says so without suggesting an occupant.
     const noTerminal = observed.state === "stopped" || "serverMissing" in observed;
     const said = observed.state === "address_conflict" ? observed.detail
-      : observed.state === "transport_unavailable" ? "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started."
+      : observed.state === "transport_unavailable" ? "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again."
       : observed.state === "unverified" ? "This seat's terminal couldn't be checked, so whether an agent runs there isn't known. No resume was started." : null;
     if (!noTerminal) return original ? partial(observed.state, said ?? "The current occupant is not established as the expected original. It was left untouched.") : c.json({ ok: false, code: observed.state, message: said ?? "The selected seat is running or its terminal state is uncertain. No resume was started." }, 409);
     // The ordinary path keeps its daemon-account prerequisite. Original-only resume uses

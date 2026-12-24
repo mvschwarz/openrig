@@ -459,7 +459,7 @@ describe("selected-history startup", () => {
       const response = await request(f.path, { action: "resume", ...f.refs, revision: body.revision });
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ ok: false, code: "transport_unavailable",
-        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again." });
       expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
     });
   });

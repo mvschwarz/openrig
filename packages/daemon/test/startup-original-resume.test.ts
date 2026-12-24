@@ -574,7 +574,7 @@ describe("opt-in original conversation resume", () => {
       expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
       expect(seatRecords(f)).toEqual(before);
       expect(out).toMatchObject({ ok: false, partial: true, code: "transport_unavailable",
-        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again." });
       expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.source.sessionName });
       expect(body.currentConversation).toMatchObject({ state: "unknown" });
     });
@@ -590,7 +590,7 @@ describe("opt-in original conversation resume", () => {
       expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
       expect(seatRecords(f)).toEqual(before);
       expect(out).toMatchObject({ ok: false, partial: true, code: "transport_unavailable",
-        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started. Start the terminal server once the seat is known to be gone (t in rig tui's seat list, or POST /api/startup/terminal), then choose again." });
       expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.source.sessionName });
       expect(body.currentConversation).toMatchObject({ state: "unknown" });
     });
