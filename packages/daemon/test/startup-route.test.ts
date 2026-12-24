@@ -138,6 +138,25 @@ describe("startup consent and effect boundary", () => {
     // One of its four seats is up: the status follows it, instead of staying skipped until the daemon restarts.
     expect((await (await setup.app.request("/api/kernel/status")).json()).kernel_state).toBe("partial_ready");
   });
+  it("a Claude kernel prepared on a sign-in check that couldn't decide is followed with that note", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "unavailable", claudeCode: "unconfirmed", claudeCodeNote: note });
+    const { tracker, deps } = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) });
+    const prepared = await setup.app.request("/api/startup/kernel", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ runtime: "claude-code" }) });
+    expect(await prepared.json()).toMatchObject({ ok: true, rigId: expect.any(String) });
+    // Red before: the status followed the new kernel with nothing to say its Claude sign-in wasn't confirmed, so it could read
+    // ready once its seats did.
+    expect(await (await setup.app.request("/api/kernel/status")).json()).toMatchObject({ kernel_state: "skipped", sign_in_unconfirmed: note });
+  });
+  it("a Codex kernel the TUI prepares carries no Claude sign-in note", async () => {
+    vi.mocked(defaultProbeRuntimes).mockResolvedValue({ codex: "ok", claudeCode: "unconfirmed", claudeCodeNote: "Claude's sign-in wasn't confirmed." });
+    const { tracker, deps } = await authBlockedDaemon();
+    withDaemon({ kernelBootTracker: tracker, retryKernelBoot: kernelBootRetry(deps) });
+    expect(await (await prepareKernel()).json()).toMatchObject({ ok: true });
+    expect(await (await setup.app.request("/api/kernel/status")).json()).not.toHaveProperty("sign_in_unconfirmed");
+  });
   it("after preparing a kernel, the daemon's kernel status no longer reads auth_blocked", async () => {
     const { tracker, deps, bootstrap } = await authBlockedDaemon();
     setup = createTestApp(db, { podInstantiatorFsOps: { exists: existsSync, readFile: (path) => readFileSync(path, "utf8") },

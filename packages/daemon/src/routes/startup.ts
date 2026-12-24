@@ -303,8 +303,10 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
     cwdOverride: prepareNewKernelCwd(new SettingsStore().resolveConfig().workspaceRoot),
   });
   // The daemon's boot may have stopped at auth_blocked; it runs again now and finds this kernel, so the kernel's status
-  // stops reading auth_blocked and follows this kernel's seats as they start. It does nothing from any other state.
-  if (result.ok) await dep<KernelBootRetry | undefined>(c, "retryKernelBoot")?.().catch(() => undefined);
+  // stops reading auth_blocked and follows this kernel's seats as they start. It does nothing from any other state. A Claude
+  // kernel prepared on a sign-in check that couldn't decide is followed with that note, as a boot that starts Claude so is.
+  const signInUnconfirmed = body.runtime === "claude-code" && auth.claudeCode === "unconfirmed" ? (auth.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+  if (result.ok) await dep<KernelBootRetry | undefined>(c, "retryKernelBoot")?.({ signInUnconfirmed }).catch(() => undefined);
   return c.json(result.ok ? { ok: true, rigId: result.result.rigId, message: "Kernel prepared. Choose the seats to start." } : result, result.ok ? 200 : 409);
 }));
 

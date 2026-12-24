@@ -594,6 +594,22 @@ describe("kernelBootRetry — the boot again after a sign-in, on the daemon's on
     sessions.push(seat("n2", "queue-worker@kernel"));
     expect(tracker.getStatus()).toMatchObject({ kernelState: "ready", firstUnreadySince: null });
   });
+
+  it("keeps the note it's given for a kernel it finds, and only for one it follows from auth_blocked", async () => {
+    const note = "Claude's sign-in wasn't confirmed: `claude auth status` didn't answer within 5 s.";
+    const rigs: Array<{ id: string; name: string }> = [];
+    const deps = makeBaseDeps({ rigRepo: makeRigRepo(rigs) }, tmpSpecsDir);
+    const tracker = trackerFor(deps);
+    tracker.setAuthBlocked("Error: Kernel rig cannot boot");
+    rigs.push({ id: "k1", name: "kernel" });
+    expect(await kernelBootRetry({ ...deps, tracker })({ signInUnconfirmed: note })).toEqual({ started: true });
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "skipped", signInUnconfirmed: note });
+    // From any other state the retry does nothing, the note included.
+    const ready = trackerFor(deps);
+    ready.setSkipped("kernel rig already managed");
+    expect(await kernelBootRetry({ ...deps, tracker: ready })({ signInUnconfirmed: note })).toEqual({ started: false });
+    expect(ready.getStatus()).not.toHaveProperty("signInUnconfirmed");
+  });
 });
 
 // Issue #194 — a Codex provider that does not use an OpenAI login.

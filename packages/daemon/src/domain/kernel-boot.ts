@@ -84,15 +84,17 @@ export interface KernelBootDeps {
 }
 
 /** Runs the daemon's boot again, only while its tracker reads auth_blocked with no bootstrap running.
- *  `started` says whether this call ran it; the tracker's status says where it got to. */
-export type KernelBootRetry = () => Promise<{ started: boolean }>;
+ *  `started` says whether this call ran it; the tracker's status says where it got to. `signInUnconfirmed`: the TUI's kernel
+ *  setup prepared a Claude kernel on a sign-in check that couldn't decide, so a status that follows that kernel says so, as
+ *  one does for a boot that starts Claude that way. */
+export type KernelBootRetry = (opts?: { signInUnconfirmed?: string | null }) => Promise<{ started: boolean }>;
 
 /** The retry for one daemon: `bootKernelIfNeeded` again with the deps the daemon booted with and its tracker, so the probe
  *  re-reads provider.selected and a kernel made since is found, as at daemon start. Any state other than auth_blocked
  *  (spec_missing included) is left as it is. Its callers hold the routes' "kernel" lock (routes/operation-lock.ts), and a
  *  bootstrap it starts keeps the tracker's bootstrapRunning() until it returns: those two are the one coordination point. */
 export function kernelBootRetry(deps: KernelBootDeps & { tracker: KernelBootTracker }): KernelBootRetry {
-  return async () => {
+  return async (opts = {}) => {
     if (!deps.tracker.waitingOnSignIn()) return { started: false };
     (deps.log ?? defaultLog)("info", "kernel-boot: the boot was blocked on sign-in; running it again");
     await bootKernelIfNeeded(deps);
@@ -100,7 +102,7 @@ export function kernelBootRetry(deps: KernelBootDeps & { tracker: KernelBootTrac
     // stopped at auth_blocked), most often by the TUI's kernel setup, before any of its seats ran: the status follows its
     // seats as they start, as it does for a kernel the daemon start found.
     if (!deps.tracker.followsManagedKernel() && deps.tracker.getStatus().kernelState === "skipped" && kernelAlreadyManaged(deps.rigRepo)) {
-      deps.tracker.observeManagedKernel("kernel rig already managed");
+      deps.tracker.observeManagedKernel("kernel rig already managed", undefined, opts.signInUnconfirmed ?? null);
     }
     return { started: true };
   };

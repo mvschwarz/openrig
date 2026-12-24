@@ -123,11 +123,13 @@ export class KernelBootTracker {
   /** The daemon skipped its boot because a kernel rig already exists. Its status then follows that
    *  rig's seats when they read ready or partial_ready (the same aggregation as a cold boot), including
    *  seats brought back after this daemon started. `detailWhenUp` replaces the skip detail, unless partial
-   *  readiness has its own diagnostic. With no ready seats the tracker stays `skipped`. */
-  observeManagedKernel(detailWhenUp: string | null = null, detailWhenPartial?: string): void {
+   *  readiness has its own diagnostic. With no ready seats the tracker stays `skipped`. `signInUnconfirmed`: why the kernel's
+   *  Claude sign-in wasn't confirmed when it was prepared (only for one the TUI's setup prepared, which the retry follows). */
+  observeManagedKernel(detailWhenUp: string | null = null, detailWhenPartial?: string, signInUnconfirmed: string | null = null): void {
     this.managedKernelLive = true;
     this.managedKernelDetail = detailWhenUp;
     this.managedKernelPartialDetail = detailWhenPartial;
+    if (signInUnconfirmed) this.signInUnconfirmed = signInUnconfirmed;
   }
 
   /** Auth-blocked terminal. Operator sees the 3-part error in detail. */
