@@ -206,7 +206,7 @@ describe("saved model and effort health finding", () => {
   it("compares a Claude alias through the model table, and leaves a selector with no fixed id unjudged", async () => {
     const { node } = seat("claude-code", { model: "opus" });
     launched("claude-code", []);
-    model = ran("claude-opus-5-5");
+    model = ran("claude-opus-5-6");
     expect(await findings()).toEqual([]);
 
     db.prepare("UPDATE nodes SET model = 'opusplan' WHERE id = ?").run(node.id);
