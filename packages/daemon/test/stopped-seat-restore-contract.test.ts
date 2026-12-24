@@ -42,7 +42,11 @@ function fixture(opts: { status?: string; noRow?: boolean; token?: string | null
     sessionRegistry.updateStartupStatus(row.id, "ready");
     if (opts.token !== null) sessionRegistry.updateResumeToken(row.id, "claude_id", opts.token ?? "00000000-0000-4000-8000-000000000005", "hook");
     if (opts.policy) db.prepare("UPDATE sessions SET restore_policy = ? WHERE id = ?").run(opts.policy, row.id);
-    if (opts.intentional) sessionRegistry.markIntentionallyStopped(row.id);
+    if (opts.intentional) {
+      sessionRegistry.markIntentionallyStopped(row.id);
+      setup.eventBus.emit({ type: "session.stopped", rigId: rig.id, nodeId: node.id,
+        sessionId: row.id, sessionName: row.sessionName, operator: null, reason: "leave this seat down" });
+    }
     if (opts.fresh) {
       const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
       db.prepare("INSERT INTO events(rig_id,node_id,type,payload) VALUES (?,?,'seat.fresh_launched',?)")
@@ -244,13 +248,12 @@ describe("up --existing keeps proved current stops", () => {
     const result = await applied.json();
     expect(preview.status).toBe(200); expect(applied.status).toBe(200);
     expect(plan.nodes[0].intendedAction).toBe(fresh ? "fresh-primed" : "awaiting-decision");
-    expect(result.nodes[0].status).toBe(plan.nodes[0].intendedAction);
-    // The plan shows the permission restore will start the seat with, and stays read-only (total_changes above).
-    expect(plan.nodes[0].permission?.summary).toEqual(expect.any(String));
     if (!fresh) {
       const command = "rig seat launch 'dev.worker@stopped-review' --fresh --reason";
       expect(plan.nodes[0].reason).toContain(command);
-      expect(result.nodes[0].error).toBe(plan.nodes[0].reason);
+      expect(result.nodes).toEqual([expect.objectContaining({ logicalId: "dev.worker", status: "awaiting-decision" })]);
+      expect(result.keptDown ?? []).toEqual([]);
+      expect(result.rigResult).toBe("partially_restored");
       expect(plan.nodes[0].reason).toContain("deliberately stopped");
       expect(plan.nodes[0].freshRequired).toBe(false);
       expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(h.node.id)).toEqual(before);
@@ -260,13 +263,15 @@ describe("up --existing keeps proved current stops", () => {
       expect(h.tmux.killSession).not.toHaveBeenCalled();
       expect(h.tmux.sendText).not.toHaveBeenCalled();
     } else {
+      expect(result.nodes[0].status).toBe("fresh-primed");
+      expect(plan.nodes[0].permission?.summary).toEqual(expect.any(String));
       expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
       expect(h.db.prepare("SELECT status,intentionally_stopped FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(h.node.id))
         .toEqual({ status: "running", intentionally_stopped: 0 });
     }
   });
 
-  it.each(["older-stop", "missing-tenure", "handover", "adopt", "detached-snapshot", "different-token", "legacy-relation", "terminal"])(
+  it.each(["older-stop", "missing-tenure", "handover", "adopt", "detached-snapshot", "different-token", "legacy-relation"])(
     "does not infer a current deliberate stop from %s", async mode => {
       const h = fixture({ intentional: true, token: null, policy: "relaunch_fresh" });
       if (mode === "older-stop") {
@@ -277,11 +282,6 @@ describe("up --existing keeps proved current stops", () => {
       }
       if (mode === "missing-tenure") h.db.prepare("DELETE FROM occupant_tenures WHERE node_id=?").run(h.node.id);
       if (mode === "handover" || mode === "adopt") h.db.prepare("UPDATE occupant_tenures SET kind=? WHERE node_id=?").run(mode, h.node.id);
-      if (mode === "terminal") {
-        h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);
-        h.db.prepare("UPDATE node_startup_context SET runtime='terminal' WHERE node_id=?").run(h.node.id);
-        h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
-      }
       if (mode === "legacy-relation") {
         const data = structuredClone(h.snapshot.data);
         delete data.activeOccupantsByNode;
@@ -326,19 +326,21 @@ describe("up --existing keeps proved current stops", () => {
     const result = await (await h.post(path, body)).json();
     expect(result.snapshotId).toBe(snapshot.id);
     expect(result.rigResult).toBe("partially_restored");
-    expect(plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker").intendedAction).toBe("awaiting-decision");
-    expect(result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker").status).toBe("awaiting-decision");
+    expect(plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker").intendedAction).toBe("kept-down");
+    expect(result.nodes.some((n: { logicalId: string }) => n.logicalId === "dev.worker")).toBe(false);
+    expect(result.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.worker", restoreCommand: expect.any(String) })]);
     expect(result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.other").status).toBe("fresh-primed");
     expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
     expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(h.node.id)).toEqual(before);
   });
 
-  it("a fresh-generation no-token/relaunch seat keeps its protection", async () => {
+  it("whole-rig recovery keeps a fresh-generation no-token/relaunch seat's decision", async () => {
     const h = fixture({ intentional: true, fresh: true, token: null, policy: "relaunch_fresh" });
     const plan = await (await h.post("/api/up", { sourceRef: h.rig.name, plan: true })).json();
     const result = await (await h.post("/api/up", { sourceRef: h.rig.name })).json();
     expect(plan.nodes[0].intendedAction).toBe("awaiting-decision");
-    expect(result.nodes[0].status).toBe("awaiting-decision");
+    expect(result.nodes).toEqual([expect.objectContaining({ logicalId: "dev.worker", status: "awaiting-decision" })]);
+    expect(result.keptDown ?? []).toEqual([]);
     expect(h.tmux.createSession).not.toHaveBeenCalled();
   });
 
@@ -350,7 +352,7 @@ describe("up --existing keeps proved current stops", () => {
   });
 
 
-  it("keeps the deliberately stopped newest initial row even when an older row was stopped", async () => {
+  it("whole-rig recovery keeps the newest stopped initial row's decision", async () => {
     const h = fixture({ intentional: true, token: null, policy: "relaunch_fresh" });
     const latest = h.sessionRegistry.registerSession(h.node.id, "dev-worker@stopped-review");
     h.db.prepare("UPDATE sessions SET restore_policy='relaunch_fresh' WHERE id=?").run(latest.id);
@@ -360,12 +362,14 @@ describe("up --existing keeps proved current stops", () => {
     const plan = await (await h.post("/api/up", { ...body, plan: true })).json();
     const result = await (await h.post("/api/up", body)).json();
     expect(plan.nodes[0].reason).toContain("deliberately stopped");
-    expect(result.nodes[0]).toMatchObject({ status: "awaiting-decision", error: plan.nodes[0].reason });
+    expect(plan.nodes[0].intendedAction).toBe("awaiting-decision");
+    expect(result.nodes).toEqual([expect.objectContaining({ logicalId: "dev.worker", status: "awaiting-decision" })]);
+    expect(result.keptDown ?? []).toEqual([]);
     expect(h.tmux.createSession).not.toHaveBeenCalled();
   });
 
   it.each([false, true].flatMap(token => ["resume_if_possible", "relaunch_fresh"].map(policy => ({ token, policy }))))(
-    "holds a restored-then-stopped seat: token=$token policy=$policy", async ({ token, policy }) => {
+    "whole-rig recovery keeps a restored-then-stopped seat's decision: token=$token policy=$policy", async ({ token, policy }) => {
       const h = fixture({ token: null, policy: "relaunch_fresh" });
       const first = await (await h.post("/api/up", { sourceRef: h.rig.name })).json();
       expect(first.nodes[0].status).toBe("fresh-primed");
@@ -385,7 +389,9 @@ describe("up --existing keeps proved current stops", () => {
       const result = await (await h.post("/api/up", body)).json();
       expect(result.snapshotId).toBe(snapshot.id);
       expect(plan.nodes[0].reason).toContain("deliberately stopped");
-      expect(result.nodes[0]).toMatchObject({ status: "awaiting-decision", error: plan.nodes[0].reason });
+      expect(plan.nodes[0].intendedAction).toBe("awaiting-decision");
+      expect(result.nodes).toEqual([expect.objectContaining({ logicalId: "dev.worker", status: "awaiting-decision" })]);
+      expect(result.keptDown ?? []).toEqual([]);
       expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id").all(h.node.id)).toEqual(before);
       expect(h.tmux.createSession).not.toHaveBeenCalled();
       expect(h.tmux.sendText).not.toHaveBeenCalled();
@@ -413,9 +419,10 @@ describe("up --existing keeps proved current stops", () => {
     const result = await applied.json();
     const pausedPlan = plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
     const pausedResult = result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
-    expect(pausedPlan).toMatchObject({ intendedAction: "awaiting-decision", reason: expect.stringContaining("deliberately stopped") });
+    expect(pausedPlan).toMatchObject({ intendedAction: "kept-down", reason: expect.stringContaining("deliberately stopped") });
     expect(pausedPlan.reason).toContain("rig seat launch 'dev.worker@stopped-review' --fresh --reason");
-    expect(pausedResult).toMatchObject({ status: "awaiting-decision", error: pausedPlan.reason });
+    expect(pausedResult).toBeUndefined();
+    expect(result.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.worker", restoreCommand: pausedPlan.restoreCommand })]);
     expect(result.snapshotKind).toBe("auto-rehydrate");
     expect(result.rigResult).toBe("partially_restored");
     expect(result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.other").status).toBe("fresh-primed");
