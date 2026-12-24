@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serve } from "@hono/node-server";
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFullTestDb, createTestApp } from "../../daemon/test/helpers/test-app.js";
-import type { TmuxAdapter } from "../../daemon/src/adapters/tmux.js";
+import type { TmuxAdapter, ExecFn } from "../../daemon/src/adapters/tmux.js";
 import { startCommand } from "../src/commands/start.js";
 import { upCommand } from "../src/commands/up.js";
 import { DaemonClient } from "../src/client.js";
@@ -16,7 +16,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture(failOther = false, onlyStopped = false, snapshotBeforeStop = false, stopSeats = true) {
+async function fixture(failOther = false, onlyStopped = false, snapshotBeforeStop = false, stopSeats = true, failServices = false) {
   const db = createFullTestDb();
   cleanup.push(() => db.close());
   const root = mkdtempSync(join(tmpdir(), "stopped-start-"));
@@ -39,8 +39,16 @@ async function fixture(failOther = false, onlyStopped = false, snapshotBeforeSto
     sendKeys: vi.fn(async () => ({ ok: true })),
     setSessionOption: vi.fn(async () => ({ ok: true })),
   } satisfies Partial<TmuxAdapter>;
-  const h = createTestApp(db, { tmux, wireRuntimeAdapters: true });
+  const serviceExec = failServices ? vi.fn<ExecFn>().mockRejectedValue(new Error("synthetic service boot failure")) : undefined;
+  const h = createTestApp(db, { tmux, wireRuntimeAdapters: true, ...(serviceExec ? { serviceExec } : {}) });
   const rig = h.rigRepo.createRig("stopped-start");
+  if (failServices) {
+    writeFileSync(join(root, "compose.yml"), "services: {}\n");
+    h.rigRepo.setServicesRecord(rig.id, {
+      kind: "compose", rigRoot: root, composeFile: "compose.yml",
+      specJson: JSON.stringify({ kind: "compose", composeFile: "compose.yml" }),
+    });
+  }
   db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod", rig.id, "Development");
   const nodes = ["terminal", "claude-code", "terminal"].slice(0, onlyStopped ? 2 : 3).map((runtime, index) => {
     const member = ["terminal", "agent", "other"][index]!;
@@ -104,6 +112,56 @@ async function fixture(failOther = false, onlyStopped = false, snapshotBeforeSto
 }
 
 describe("explicit existing-rig startup preserves deliberate seat stops", () => {
+  it("service failure returns the same failed result as its event, after recording the real restore attempt", async () => {
+    const h = await fixture(false, false, false, true, true);
+    const other = h.nodes[2]!;
+    h.sessionRegistry.updateStatus(other.session.id, "running"); // recorded running but absent from the synthetic terminal
+    const snapshot = h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
+    const outcome = await h.restoreOrchestrator.restore(snapshot.id, { preserveStoppedInitial: true });
+    expect(outcome).toMatchObject({ ok: false, code: "service_boot_failed", result: {
+      snapshotId: snapshot.id, preRestoreSnapshotId: expect.any(String), rigResult: "failed", nodes: [],
+      keptDown: expect.arrayContaining([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: "rig launch stopped-start dev.terminal" })]),
+    } });
+    if (outcome.ok || outcome.code !== "service_boot_failed") throw new Error("Expected service failure");
+    const beforeId = outcome.result.preRestoreSnapshotId;
+    if (typeof beforeId !== "string") throw new Error("Expected the pre-restore snapshot");
+    expect(h.snapshotRepo.getSnapshot(beforeId)?.kind).toBe("pre_restore");
+    expect(h.sessionRegistry.getSessionsForRig(h.rig.id).find(row => row.id === other.session.id)?.status).toBe("detached");
+    const events = h.db.prepare<[string], { type: string; payload: string }>("SELECT type, payload FROM events WHERE rig_id = ? AND type IN ('restore.started', 'restore.completed') ORDER BY seq").all(h.rig.id);
+    expect(events.map(row => row.type)).toEqual(["restore.started", "restore.completed"]);
+    expect(JSON.parse(events[1]!.payload).result).toEqual(outcome.result);
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each((["start", "up"] as const).flatMap(entry => [false, true].map(json => ({ entry, json }))))
+  ("$entry retains held-seat actions on service failure (json=$json)", async ({ entry, json }) => {
+    const h = await fixture(false, false, false, true, true);
+    const result = await h.run(entry, json);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.exitCode).toBeDefined();
+    if (entry === "up") expect(result.exitCode).toBe(2);
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+    if (json) {
+      const data = JSON.parse(result.logs.find(line => line.startsWith("{")) ?? "{}");
+      const restored = entry === "up" ? data : data.restoredRigs[0];
+      expect(restored.status).toBe(entry === "up" ? "failed" : "service_boot_failed");
+      if (entry === "up") expect(restored).toMatchObject({
+        code: "service_boot_failed", rigResult: "failed", snapshotId: expect.any(String), preRestoreSnapshotId: expect.any(String),
+      });
+      expect(restored.keptDown).toEqual(expect.arrayContaining(["dev.terminal", "dev.agent"].map(logicalId => expect.objectContaining({
+        logicalId, reason: "deliberately stopped, not started", restoreCommand: `rig launch stopped-start ${logicalId}`,
+      }))));
+    } else {
+      const text = result.logs.join("\n");
+      expect(text).toContain("Service boot failed");
+      expect(text).not.toContain("pre-validation failed");
+      for (const logicalId of ["dev.terminal", "dev.agent"]) {
+        expect(text).toContain(`${logicalId}: deliberately stopped, not started`);
+        expect(text).toContain(`rig launch stopped-start ${logicalId}`);
+      }
+    }
+  });
+
   it.each((["rigs", "up"] as const).flatMap(entry => [false, true].map(snapshot => ({ entry, snapshot }))))
   ("$entry recovers remaining seats after a seat is removed (newer snapshot=$snapshot)", async ({ entry, snapshot }) => {
     const h = await fixture(false, false, false, false);

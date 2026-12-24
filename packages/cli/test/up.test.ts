@@ -9,6 +9,9 @@ import { formatRemoteUpFailure, upCommand } from "../src/commands/up.js";
 import { DaemonClient } from "../src/client.js";
 import { LOG_FILE, STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { bootstrapFailureResponse } from "../../daemon/src/routes/bootstrap-failure-response.js";
+
+const bootstrapServiceError = "Service boot failed: compose exited 1; inherited Compose project demo retained.";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -76,6 +79,16 @@ describe("Up CLI", () => {
 
       if (req.url === "/api/up" && req.method === "POST") {
         const parsed = JSON.parse(body);
+        if (String(parsed.sourceRef).includes("fresh-service-boot")) {
+          const failure = bootstrapFailureResponse({
+            runId: "fresh-service-failure", status: "failed",
+            stages: [{ stage: "import_rig", status: "failed", detail: { code: "service_boot_failed" } }],
+            errors: [bootstrapServiceError], warnings: [],
+          }, "apply");
+          res.writeHead(failure.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(failure.body));
+          return;
+        }
         if (String(parsed.sourceRef).includes("reinstall-cause")) {
           const code = String(parsed.sourceRef).match(/reinstall-cause-([\w]+)\.rigbundle$/)?.[1];
           res.writeHead(code ? 400 : 500, { "Content-Type": "application/json" });
@@ -152,6 +165,19 @@ describe("Up CLI", () => {
     expect(malformed.join("\n")).not.toContain("[object Object]");
   });
 
+  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s keeps the held seat's action on its own host", code => {
+    const text = formatRemoteUpFailure("build-host", { error: "HTTP 400", data: {
+      error: "Restore failed", code,
+      keptDown: [null, { logicalId: 12 }, { logicalId: "dev.worker", reason: "deliberately stopped, not started",
+        restoreCommand: "rig launch demo dev.worker" }, { logicalId: "dev.never", reason: "unclaimed, not started" }],
+    } }).join("\n");
+    expect(text).toContain("dev.worker: deliberately stopped, not started");
+    expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
+    expect(text).toContain("dev.never: unclaimed, not started");
+    expect(text).not.toContain("[object Object]");
+    expect(text).not.toContain("undefined");
+  });
+
   it("help positions managed apps as first-class launch targets", () => {
     const logs: string[] = [];
     const cmd = makeCmd().commands.find((c) => c.name() === "up")!;
@@ -226,6 +252,21 @@ describe("Up CLI", () => {
   });
 
   // T12: Failure -> exit 2
+  it.each([false, true])("fresh bootstrap service failure preserves its error and launch context (json=%s)", async json => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/fresh-service-boot.yaml", ...(json ? ["--json"] : []),
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.startsWith("{")) ?? "{}")).toMatchObject({
+        runId: "fresh-service-failure", status: "failed", code: "service_boot_failed", errors: [bootstrapServiceError],
+      });
+    } else {
+      expect(logs.join("\n")).toContain(`Up failed: ${bootstrapServiceError}`);
+      expect(logs.join("\n")).not.toContain("Restore failed");
+    }
+  });
+
   it("failure response returns exit 2", async () => {
     const failServer = http.createServer((_, res) => {
       res.writeHead(500, { "Content-Type": "application/json" });

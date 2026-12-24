@@ -763,7 +763,7 @@ export type RestoreOutcome =
   | { ok: false; code: "rig_not_stopped"; message: string }
   | { ok: false; code: "restore_error"; message: string }
   | { ok: false; code: "restore_in_progress"; message: string }
-  | { ok: false; code: "service_boot_failed"; message: string }
+  | { ok: false; code: "service_boot_failed"; message: string; result: RestoreResult }
   | { ok: false; code: "pre_restore_validation_failed"; message: string; result: RestoreResult };
 
 // -- Node inventory projection (NS-T02) --

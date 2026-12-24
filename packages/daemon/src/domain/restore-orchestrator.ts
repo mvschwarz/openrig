@@ -753,23 +753,24 @@ export class RestoreOrchestrator {
         if (svcRecord) {
           const bootResult = await this.serviceOrchestrator.boot(rigId);
           if (!bootResult.ok) {
+            const result: RestoreResult = {
+              snapshotId,
+              preRestoreSnapshotId: preRestoreSnapshot.id,
+              rigResult: "failed",
+              nodes: [],
+              warnings: [`Service boot failed: ${bootResult.error}`],
+              snapshotSelection,
+              intendedRoster: topology.intendedRoster,
+              excludedNodes,
+              ...withKeptDown,
+            };
             this.eventBus.emit({
               type: "restore.completed",
               rigId,
               snapshotId,
-              result: {
-                snapshotId,
-                preRestoreSnapshotId: preRestoreSnapshot.id,
-                rigResult: "failed",
-                nodes: [],
-                warnings: [`Service boot failed: ${bootResult.error}`],
-                snapshotSelection,
-                intendedRoster: topology.intendedRoster,
-                excludedNodes,
-                ...withKeptDown,
-              },
+              result,
             });
-            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}` };
+            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}`, result };
           }
         }
       }

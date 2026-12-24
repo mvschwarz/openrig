@@ -39,6 +39,8 @@ import { SnapshotRepository } from "../../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../../src/domain/snapshot-capture.js";
 import { RestoreOrchestrator } from "../../src/domain/restore-orchestrator.js";
+import { ServiceOrchestrator } from "../../src/domain/service-orchestrator.js";
+import { ComposeServicesAdapter } from "../../src/adapters/compose-services-adapter.js";
 import { RigSpecExporter } from "../../src/domain/rigspec-exporter.js";
 import { RigSpecPreflight } from "../../src/domain/rigspec-preflight.js";
 import { RigInstantiator, PodRigInstantiator } from "../../src/domain/rigspec-instantiator.js";
@@ -227,6 +229,8 @@ export function createTestApp(
   opts?: {
     cmux?: CmuxAdapter;
     tmux?: TmuxAdapter;
+    /** Opt in to the real service gate with a synthetic Compose executor. */
+    serviceExec?: ExecFn;
     adapters?: Partial<Record<string, RuntimeAdapter>>;
     activityHookToken?: string;
     activityFreshnessMs?: number;
@@ -305,6 +309,9 @@ export function createTestApp(
   const restoreOrchestrator = new RestoreOrchestrator({
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
     checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume,
+    ...(opts?.serviceExec ? { serviceOrchestrator: new ServiceOrchestrator({
+      rigRepo, composeAdapter: new ComposeServicesAdapter(opts.serviceExec),
+    }) } : {}),
     ...(opts?.listProcesses ? { listProcesses: opts.listProcesses } : {}),
     ...(opts?.freshLaunch ? { freshLaunch: opts.freshLaunch } : {}),
     ...(opts?.freshLaunchAvailable ? { freshLaunchAvailable: opts.freshLaunchAvailable } : {}),
