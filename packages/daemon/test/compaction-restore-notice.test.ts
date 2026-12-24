@@ -236,6 +236,8 @@ it("a late restore note settles the open uptake notice once, and leaves closed o
     expect(row.summary).toContain("uptake confirmed");
     const last = queue.listTransitions(id).at(-1)!;
     expect(last.transitionNote).toContain("restore note appeared");
+    // An agent-owned notice keeps the path - only a human/unknown recipient omits it.
+    expect(last.transitionNote).toContain("/maps/attempt-late/RESTORED-20261121-0335.md");
     // Settling again, or after an owner closed it, changes nothing.
     await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0336.md" });
     expect(queue.listTransitions(id).at(-1)!.transitionId).toBe(last.transitionId);
