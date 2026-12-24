@@ -100,3 +100,24 @@ describe("rig telemetry", () => {
         expect(body.coverage.historyCompleteness).toBe("unknown");
     });
 });
+
+describe("rig telemetry overhead: the human reading says when a seat was read only in part", () => {
+  it("names unreadable records and unread old sessions beside the number, and counts them on the coverage line", async () => {
+    const { overheadLines } = await import("../src/commands/telemetry.js");
+    const shares = { total: 1, P: 0.6, C: 0.3, O: 0.1, H: 0, overhead: 0.4 };
+    const lines = overheadLines({
+      rig: { name: "demo" }, window: { since: "2026-12-24T10:00:00.000Z", until: null }, observedAt: "2026-12-24T11:00:00.000Z",
+      team: { shares, seatsMeasured: 2, seatsRough: 0, tally: { calls: { P: 6, C: 3, O: 1, H: 0 } } },
+      seats: [
+        { logicalId: "lead", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 3, C: 1, O: 1, H: 0 } }, transcripts: { read: 1, unreadable: 2 } },
+        { logicalId: "impl", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 3, C: 2, O: 0, H: 0 } }, transcripts: { read: 3, unreadable: 0, truncated: true } },
+        { logicalId: "qa", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 1, C: 0, O: 0, H: 0 } }, transcripts: { read: 1, unreadable: 0 } },
+      ],
+      coverage: { seats: 3, measured: 3, noCalls: 0, unknown: 0 },
+    });
+    expect(lines.find((l) => l.includes("lead:"))).toMatch(/partial \(2 unreadable\)$/);
+    expect(lines.find((l) => l.includes("impl:"))).toMatch(/partial \(oldest sessions not read\)$/);
+    expect(lines.find((l) => l.includes("qa:"))).not.toMatch(/partial/);
+    expect(lines.at(-1)).toMatch(/; 2 read in part$/);
+  });
+});

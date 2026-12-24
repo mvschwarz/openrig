@@ -13,7 +13,7 @@ import fs from "node:fs";
 import { nativeSessionsForNode, nativeSessionRecord } from "./native-session-history.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
 import {
-  createClaudeTranscriptParser, createCodexRolloutParser, emptyTally, mergeTallies, sharesOf, tallyTurns,
+  createClaudeTranscriptParser, createCodexRolloutParser, emptyTally, mergeTallies, ms, sharesOf, tallyTurns,
   type OverheadShares, type OverheadTally, type OverheadTurn, type TranscriptParser,
 } from "./coordination-overhead.js";
 
@@ -174,8 +174,8 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
     for (const entry of res.sessions) {
       if (entry.runtime !== "claude-code" && entry.runtime !== "codex") continue;
       const started = coreTimeToIso(entry.startedAt), ended = entry.endedAt ? coreTimeToIso(entry.endedAt) : null;
-      if (window.until && started >= window.until) continue;
-      if (ended && ended < window.since) continue;
+      if (window.until && ms(started) >= ms(window.until)) continue;
+      if (ended && ms(ended) < ms(window.since)) continue;
       const rec = nativeSessionRecord(db, nodeId, entry.id, { ...opts, byStartDate: true });
       if (!rec || rec.record === null) continue; // no native id recorded for this session yet
       // Claude saves a conversation once it takes a prompt, so a recorded session with no file yet is "not saved", not a failure.
@@ -252,8 +252,19 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
       (SELECT s.session_name FROM sessions s WHERE s.node_id = n.id ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1) AS session_name
     FROM nodes n WHERE n.rig_id = ? ORDER BY n.logical_id`).all(rig.id) as Array<{ id: string; logical_id: string; runtime: string | null; session_name: string | null }>;
 
+  // The window's end for the totals and the buckets alike: until, or the moment of this read.
+  const end = until ?? observedAt;
+  // Buckets are set before any file is read, so each file's buckets are tallied in the same synchronous step as its total,
+  // from the same turns: a concurrent read that extends a cached file can't land between the two.
+  let bounds: Array<{ from: string; until: string }> | null = null;
+  if (buckets) {
+    const lo = Date.parse(since), hi = Date.parse(end);
+    const step = (hi - lo) / buckets; // ends stay at or before hi; on a tiny window, buckets may be empty
+    bounds = Array.from({ length: buckets }, (_, i) => ({ from: new Date(lo + i * step).toISOString(),
+      until: new Date(i === buckets - 1 ? hi : lo + (i + 1) * step).toISOString() }));
+  }
   const seats: SeatOverhead[] = [];
-  const seatTurns = new Map<string, OverheadTurn[][]>();
+  const teamBuckets = bounds ? bounds.map(() => emptyTally()) : null;
   let team = emptyTally(), seatsMeasured = 0, seatsRough = 0;
   const needed = new Set<string>();
   for (const n of nodes) {
@@ -264,14 +275,15 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
     }
     const found = transcriptsOf(n.id, window);
     let tally = emptyTally(), read = 0, unreadable = found.unreadable;
+    const seatBuckets = bounds ? bounds.map(() => emptyTally()) : null;
     for (const src of found.sources) {
       needed.add(src.path);
       const r = await cache.read(src.path, src.runtime, { notBefore: Date.parse(since) });
       if (!r.ok) { unreadable += 1; continue; }
       read += 1;
-      tally = tallyTurns(r.turns, { since, until: until ?? undefined }, tally);
-      if (!seatTurns.has(n.id)) seatTurns.set(n.id, []);
-      seatTurns.get(n.id)!.push(r.turns as OverheadTurn[]);
+      // No await between these: the total and the buckets come from the same turns.
+      tally = tallyTurns(r.turns, { since, until: end }, tally);
+      if (bounds && seatBuckets) bounds.forEach((b, i) => { seatBuckets[i] = tallyTurns(r.turns, { since: b.from, until: b.until }, seatBuckets[i]); });
     }
     const transcripts = { read, unreadable, ...(found.truncated ? { truncated: true } : {}) };
     if (read === 0) {
@@ -279,31 +291,17 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
       continue;
     }
     const shares = sharesOf(tally);
-    seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares, series: null });
+    const series = seatBuckets ? seatBuckets.map((t, i) => { teamBuckets![i] = mergeTallies(teamBuckets![i]!, t);
+      return { calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, cost: { ...t.weight.cost } }; }) : null;
+    seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares, series });
     if (shares) { team = mergeTallies(team, tally); seatsMeasured += 1; if (base.rough) seatsRough += 1; }
   }
 
   cache.trim(needed);
 
-  let series: RigOverhead["series"] = null;
-  if (buckets) {
-    const lo = Date.parse(since), hi = Date.parse(until ?? observedAt);
-    const step = Math.max(1, (hi - lo) / buckets);
-    const bounds = Array.from({ length: buckets }, (_, i) => ({ from: new Date(lo + i * step).toISOString(),
-      until: new Date(i === buckets - 1 ? hi : lo + (i + 1) * step).toISOString() }));
-    const teamBuckets = bounds.map(() => emptyTally());
-    for (const seat of seats) {
-      const turnsList = seatTurns.get(seat.nodeId);
-      if (!turnsList) continue;
-      seat.series = bounds.map((b, i) => {
-        let t = emptyTally();
-        for (const turns of turnsList) t = tallyTurns(turns, { since: b.from, until: b.until }, t);
-        teamBuckets[i] = mergeTallies(teamBuckets[i]!, t);
-        return { calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, cost: { ...t.weight.cost } };
-      });
-    }
-    series = bounds.map((b, i) => { const t = teamBuckets[i]!; return { ...b, calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, shares: sharesOf(t) }; });
-  }
+  const series: RigOverhead["series"] = bounds && teamBuckets
+    ? bounds.map((b, i) => { const t = teamBuckets[i]!; return { ...b, calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, shares: sharesOf(t) }; })
+    : null;
 
   return {
     rig: { id: rig.id, name: rig.name }, window, observedAt, method: OVERHEAD_METHOD,

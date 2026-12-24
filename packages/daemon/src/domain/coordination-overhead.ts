@@ -444,19 +444,25 @@ export function emptyTally(): OverheadTally {
 export interface TallyOptions { since?: string; until?: string; scripts?: ScriptMode; mode?: ResolveMode }
 
 /** Add a transcript's turns to a tally. Each turn is classified whole; only its calls inside [since, until) are counted. */
+/** A time as milliseconds, NaN when it isn't one. Times are compared as instants, never as strings: Core writes some at second
+ *  precision ("…:00Z") and normalized bounds carry milliseconds ("…:00.000Z"), and as strings 'Z' sorts after '.'. */
+export const ms = (t: string | null | undefined): number => (t ? Date.parse(t) : NaN);
+
 export function tallyTurns(turns: readonly OverheadTurn[], opts: TallyOptions = {}, into: OverheadTally = emptyTally()): OverheadTally {
+  const lo = opts.since ? ms(opts.since) : null, hi = opts.until ? ms(opts.until) : null;
   for (const turn of turns) {
     const cls = resolveTurn(turn, opts.scripts ?? "hint", opts.mode ?? "call");
     let counted = false;
     turn.calls.forEach((c, i) => {
-      if ((opts.since && c.ts < opts.since) || (opts.until && c.ts >= opts.until)) return;
+      // With a window, a call with no readable time is outside it.
+      if (lo !== null || hi !== null) { const t = ms(c.ts); if (!Number.isFinite(t) || (lo !== null && t < lo) || (hi !== null && t >= hi)) return; }
       const k = cls[i]!, w = callWeights(c.tokens);
       for (const name of WEIGHT_NAMES) into.weight[name][k] += w[name];
       into.calls[k] += 1;
       counted = true;
-      if (c.ts) {
-        if (into.firstCallAt === null || c.ts < into.firstCallAt) into.firstCallAt = c.ts;
-        if (into.lastCallAt === null || c.ts > into.lastCallAt) into.lastCallAt = c.ts;
+      if (Number.isFinite(ms(c.ts))) {
+        if (into.firstCallAt === null || ms(c.ts) < ms(into.firstCallAt)) into.firstCallAt = c.ts;
+        if (into.lastCallAt === null || ms(c.ts) > ms(into.lastCallAt)) into.lastCallAt = c.ts;
       }
     });
     if (counted) into.turns += 1;
@@ -469,8 +475,9 @@ export function mergeTallies(a: OverheadTally, b: OverheadTally): OverheadTally 
   for (const name of WEIGHT_NAMES) for (const k of CALL_CLASSES) out.weight[name][k] = a.weight[name][k] + b.weight[name][k];
   for (const k of CALL_CLASSES) out.calls[k] = a.calls[k] + b.calls[k];
   out.turns = a.turns + b.turns;
-  const lo = [a.firstCallAt, b.firstCallAt].filter((x): x is string => !!x).sort();
-  const hi = [a.lastCallAt, b.lastCallAt].filter((x): x is string => !!x).sort();
+  const byTime = (x: string, y: string) => ms(x) - ms(y);
+  const lo = [a.firstCallAt, b.firstCallAt].filter((x): x is string => !!x).sort(byTime);
+  const hi = [a.lastCallAt, b.lastCallAt].filter((x): x is string => !!x).sort(byTime);
   out.firstCallAt = lo[0] ?? null;
   out.lastCallAt = hi[hi.length - 1] ?? null;
   return out;

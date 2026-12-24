@@ -35,6 +35,7 @@ describe("TranscriptTurnCache — incremental reads equal a full read", async ()
     appendFileSync(f, text.slice(at));
     const r = await cache.read(f, "claude-code");
     expect(r.ok).toBe(true);
+    expect(r.ok).toBe(true);
     if (r.ok) expect(tallyTurns(r.turns)).toEqual(fullTally(lines));
   });
 
@@ -47,6 +48,7 @@ describe("TranscriptTurnCache — incremental reads equal a full read", async ()
     appendFileSync(f, last.slice(10) + "\n");
     const after = await cache.read(f, "claude-code");
     expect(before.ok && after.ok).toBe(true);
+    expect(after.ok).toBe(true);
     if (after.ok) expect(tallyTurns(after.turns)).toEqual(fullTally([...lines, last]));
   });
 
@@ -59,6 +61,7 @@ describe("TranscriptTurnCache — incremental reads equal a full read", async ()
     const small = claudeTranscript(6, { turns: 2 });
     writeFileSync(f, small.join("\n") + "\n");
     const r = await cache.read(f, "claude-code");
+    expect(r.ok).toBe(true);
     if (r.ok) expect(tallyTurns(r.turns)).toEqual(fullTally(small));
   });
 
@@ -275,3 +278,43 @@ describe("a Codex seat's rollout is found in its dated folder, whatever the size
     expect(found.sources).toEqual([{ path: join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), runtime: "codex" }]);
   }, 60_000);
 });
+
+describe("window bounds are instants, and buckets stay inside the window", () => {
+  const turn = (ts: string[]) => ({ ts: ts[0]!, trigger: "human" as const, fyi: false,
+    calls: ts.map((t) => ({ ts: t, tokens: { input: 10, cacheWrite: 0, cacheRead: 0, output: 1, cacheWrite1h: 0 }, kinds: { prod: 1 } })) });
+
+  it("a call at second precision is compared with a millisecond bound as a time, not as text", () => {
+    // As text, "…:00Z" sorts after "…:00.500Z" ('Z' after '.'), which would drop a call that is inside the window.
+    const t = tallyTurns([turn(["2026-12-24T12:00:00Z"])] as never, { since: "2026-12-24T11:00:00.000Z", until: "2026-12-24T12:00:00.500Z" });
+    expect(t.calls.P + t.calls.C + t.calls.O + t.calls.H).toBe(1);
+    expect(t.firstCallAt).toBe("2026-12-24T12:00:00Z");
+  });
+
+  it("with a window, a call without a readable time stays outside it", () => {
+    const t = tallyTurns([turn(["", "not a time"])] as never, { since: "2026-12-24T11:00:00.000Z" });
+    expect(t.calls.P + t.calls.C + t.calls.O + t.calls.H).toBe(0);
+  });
+
+  it("totals stop at the moment of the read when no until is given, as the buckets do", async () => {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "demo", "2026-12-24 09:59:00");
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-a", "rig-1", "a", "claude-code");
+    const f = join(tmp(), "a.jsonl");
+    writeFileSync(f, claudeTranscript(3, { turns: 40, start: "2026-12-24T10:00:00Z" }).join("\n") + "\n");
+    const opts = { now: () => "2026-12-24T10:30:00.000Z", buckets: 4, transcriptsOf: () => ({ sources: [{ path: f, runtime: "claude-code" as const }], unreadable: 0 }) };
+    const r = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), opts))!;
+    const seat = r.seats[0]!;
+    const total = callsTotal(seat.tally!);
+    expect(total).toBe(seat.series!.reduce((a, b) => a + b.calls, 0));
+    expect(Date.parse(seat.tally!.lastCallAt!)).toBeLessThan(Date.parse("2026-12-24T10:30:00.000Z"));
+  });
+
+  it("on a tiny window, every bucket ends at or before the window's end", async () => {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "demo", "2026-12-24 09:59:00");
+    const r = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T10:00:00.000Z", until: "2026-12-24T10:00:00.002Z", buckets: 96 }))!;
+    expect(r.series!).toHaveLength(96);
+    for (const b of r.series!) expect(Date.parse(b.until)).toBeLessThanOrEqual(Date.parse("2026-12-24T10:00:00.002Z"));
+  });
+});
+const callsTotal = (t: { calls: Record<string, number> }) => Object.values(t.calls).reduce((a, b) => a + b, 0);

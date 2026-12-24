@@ -37,12 +37,20 @@ interface OverheadReading {
     window: { since: string; until: string | null };
     observedAt: string;
     team: { shares: OverheadShares | null; seatsMeasured: number; seatsRough: number; tally: { calls: Record<string, number> } };
-    seats: Array<{ logicalId: string; runtime: string | null; status: string; reason: string | null; rough: boolean; shares: OverheadShares | null; tally: { calls: Record<string, number> } | null }>;
+    seats: Array<{ logicalId: string; runtime: string | null; status: string; reason: string | null; rough: boolean; shares: OverheadShares | null; tally: { calls: Record<string, number> } | null;
+        transcripts?: { read: number; unreadable: number; truncated?: boolean } }>;
     coverage: { seats: number; measured: number; noCalls: number; unknown: number };
 }
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const callsOf = (t: { calls: Record<string, number> } | null) => (t ? Object.values(t.calls).reduce((a, b) => a + b, 0) : 0);
-/** The human reading: the team's share, then one line per seat; a seat that couldn't be measured says why, never 0%. */
+/** The human reading: the team's share, then one line per seat; a seat that couldn't be measured says why, never 0%, and a seat
+ *  read only in part (a record it couldn't read, or more sessions than one read looks through) says so beside its number. */
+const partialOf = (s: OverheadReading["seats"][number]): string | null => {
+    const t = s.transcripts;
+    if (!t) return null;
+    const bits = [t.unreadable > 0 ? `${t.unreadable} unreadable` : "", t.truncated ? "oldest sessions not read" : ""].filter(Boolean);
+    return bits.length ? `partial (${bits.join(", ")})` : null;
+};
 /** A first read of a rig with long transcripts takes seconds (it reads each file once, then only what is appended). */
 const OVERHEAD_TIMEOUT_MS = 30_000;
 export function overheadLines(r: OverheadReading): string[] {
@@ -52,11 +60,12 @@ export function overheadLines(r: OverheadReading): string[] {
         : "team: not measurable yet (no model calls read in this window)");
     for (const s of r.seats) {
         if (s.shares)
-            out.push(`  ${s.logicalId}: ${pct(s.shares.overhead)} (C ${pct(s.shares.C)}, O ${pct(s.shares.O)}, P ${pct(s.shares.P)}, H ${pct(s.shares.H)}) ${callsOf(s.tally)} calls${s.rough ? ", rough" : ""}`);
+            out.push(`  ${s.logicalId}: ${pct(s.shares.overhead)} (C ${pct(s.shares.C)}, O ${pct(s.shares.O)}, P ${pct(s.shares.P)}, H ${pct(s.shares.H)}) ${callsOf(s.tally)} calls${s.rough ? ", rough" : ""}${partialOf(s) ? `, ${partialOf(s)}` : ""}`);
         else
-            out.push(`  ${s.logicalId}: ${s.status === "no_calls" ? "no model calls in this window" : `not measurable (${s.reason ?? "unknown"})`}`);
+            out.push(`  ${s.logicalId}: ${s.status === "no_calls" ? "no model calls in this window" : `not measurable (${s.reason ?? "unknown"})`}${s.status !== "unknown" && partialOf(s) ? `, ${partialOf(s)}` : ""}`);
     }
-    out.push(`coverage: ${r.coverage.measured} measured, ${r.coverage.noCalls} without calls, ${r.coverage.unknown} unknown, of ${r.coverage.seats}`);
+    const partial = r.seats.filter((s) => s.status !== "unknown" && partialOf(s)).length;
+    out.push(`coverage: ${r.coverage.measured} measured, ${r.coverage.noCalls} without calls, ${r.coverage.unknown} unknown, of ${r.coverage.seats}${partial ? `; ${partial} read in part` : ""}`);
     return out;
 }
 /** Thin, single-page consumer: a printed cursor is never automatically followed. */
@@ -115,7 +124,7 @@ export function telemetryCommand(depsOverride?: StatusDeps): Command {
         .requiredOption("--rig <name>", "Rig name or immutable rig ID")
         .option("--since <iso>", "Window start, ISO UTC (default: when the rig started)")
         .option("--until <iso>", "Window end, ISO UTC (default: now)")
-        .option("--buckets <n>", "Also split the window into n buckets for the team's share over time (1-96)")
+        .option("--buckets <n>", "Also split the window into n buckets for the team's share over time (1-96; in --json's `series`)")
         .option("--json", "Return the complete reading: per seat, team, coverage and method")
         .action(async (opts: { rig: string; since?: string; until?: string; buckets?: string; json?: boolean }) => {
         const deps = depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
