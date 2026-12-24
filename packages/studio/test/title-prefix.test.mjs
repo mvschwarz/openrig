@@ -137,3 +137,54 @@ test("an enable over an unknown value never wipes a badge a failed clear left li
   assert.equal(on2.ok, true);
   assert.equal(calls.cleared, 3, "over a clean state the probe's plain mark still goes");
 });
+
+test("a viewer switch whose handoff clear fails leaves the badge stale: the next unknown value retries the cleanup", async () => {
+  const calls = { set: 0, cleared: 0 };
+  let clearOk = false;
+  const win = { document: { title: "(3) OpenRig Studio" },
+    navigator: { setAppBadge: () => { calls.set++; return Promise.resolve(); }, clearAppBadge: () => { calls.cleared++; return clearOk ? Promise.resolve() : Promise.reject(new Error("busy")); } },
+    localStorage: { getItem: () => "1", setItem: () => {} } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  t.apply(3);   // a count is on the icon: the badge is live and ours
+  await new Promise((res) => setImmediate(res));
+  t.reset();    // the viewer changes hands: the handoff clear FAILS - the badge is live but the previous person's
+  await new Promise((res) => setImmediate(res));
+  assert.equal(calls.cleared, 1, "the handoff clear was attempted");
+  t.apply("?");   // an unknown value over a STALE badge: retry the cleanup, never preserve the previous person's count
+  await new Promise((res) => setImmediate(res));
+  assert.equal(calls.cleared, 2, "the stale badge is retried for cleanup");
+  t.apply(2);   // a successful set replaces the wrong badge with correct data: the stale flag ends
+  await new Promise((res) => setImmediate(res));
+  t.apply("?");   // and an unknown value over our own fresh count keeps it again
+  await new Promise((res) => setImmediate(res));
+  assert.equal(calls.cleared, 2, "no further retries once a set replaced the stale badge");
+  assert.equal(calls.set, 2, "the count set, then the replacement set");
+});
+
+test("an enable's unknown value does not preserve a stale badge either (the previous viewer's)", async () => {
+  const calls = { set: 0, cleared: 0 };
+  const win = { document: { title: "(3) OpenRig Studio" },
+    navigator: { setAppBadge: () => { calls.set++; return Promise.resolve(); }, clearAppBadge: () => { calls.cleared++; return Promise.reject(new Error("busy")); } },
+    localStorage: { getItem: () => "1", setItem: () => {} } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  t.apply(3);
+  await new Promise((res) => setImmediate(res));
+  t.reset();   // the handoff clear fails: the badge is live but stale
+  await new Promise((res) => setImmediate(res));
+  const on = await t.setIconOn(true);   // the enable's probe marks the badge ours; its unknown-value commit must not keep the stale one
+  assert.equal(on.ok, true);
+  assert.equal(calls.cleared, 2, "the enable's commit cleared the stale badge instead of preserving it");
+});
+
+test("a slower older refresh publishes nothing when a newer one started after it", async () => {
+  const gates = [];
+  const win = { document: { title: "OpenRig Studio" }, navigator: {}, localStorage: { getItem: () => "0", setItem: () => {} } };
+  const t = titleSync({ read: () => new Promise((res) => { gates.push(res); }), live: null, win });
+  const r1 = t.refresh();   // the older read launches
+  const r2 = t.refresh();   // a newer one launches before the older answers
+  gates[1](7);              // the newer answers first: it publishes
+  await r2;
+  gates[0](3);              // the older answers last: newest START wins, it publishes nothing
+  await r1;
+  assert.equal(win.document.title, "(7) OpenRig Studio", "the older count never reverses the newer one");
+});

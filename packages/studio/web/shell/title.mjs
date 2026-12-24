@@ -40,6 +40,9 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
   // What we know about the icon's badge: true once a count or a plain mark was applied and no clear has SUCCEEDED since -
   // a failed clearAppBadge() leaves a badge live, and an enable over an unknown value must not wipe it.
   let badgeLive = false;
+  // ...and whether a live badge is OURS: a viewer switch whose handoff clear failed leaves the previous person's count
+  // live but known-wrong — stale. A stale badge is retried for cleanup on the next unknown value instead of preserved.
+  let badgeStale = false;
   const supported = typeof nav?.setAppBadge === "function" && typeof nav?.clearAppBadge === "function";
 
   const apply = (v = value) => {
@@ -47,12 +50,14 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
     const { title, icon } = titleAndIcon(v, doc?.title);
     if (doc) doc.title = title;
     if (!on || !supported) return;   // off (or nowhere to put it): the title alone, and no badge calls at all
-    if (icon.act === "set") Promise.resolve(nav.setAppBadge(icon.n)).then(() => { badgeLive = true; }, () => {});   // the number, the numeric portion of a partial count
-    else if (icon.act === "clear") Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; }, () => {});
+    if (icon.act === "set") Promise.resolve(nav.setAppBadge(icon.n)).then(() => { badgeLive = true; badgeStale = false; }, () => {});   // the number, the numeric portion of a partial count
+    else if (icon.act === "clear") Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; badgeStale = false; }, () => {});
+    else if (badgeStale) Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; badgeStale = false; }, () => {});   // a live-but-stale badge (the previous viewer's, its handoff clear failed) is wrong data: retry the cleanup, not preserve
     // "keep": an unread or not-yet-read value never zeroes the icon's last badge
   };
 
-  const refresh = async () => { lastRead = Date.now(); try { apply(await read()); } catch { apply("?"); } };
+  let readSeq = 0;   // newest START wins on overlapping reads: a slower older response publishes nothing (the cache's own keep() discipline)
+  const refresh = async () => { const mySeq = ++readSeq; lastRead = Date.now(); try { const v = await read(); if (mySeq === readSeq) apply(v); } catch { if (mySeq === readSeq) apply("?"); } };
   // A burst of live events makes one fetch, not one per event: a pending read absorbs them, and the floor keeps
   // a busy fleet at the place's own pace.
   const soon = (ms) => { if (pending) return; pending = setTimeout(() => { pending = null; void refresh(); }, Math.max(ms, minMs - (Date.now() - lastRead))); pending?.unref?.(); };
@@ -68,7 +73,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
     reset() {
       value = undefined;
       if (doc) doc.title = String(doc?.title ?? "").replace(PREFIX_RE, "");
-      if (on && supported) Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; }, () => {});
+      if (on && supported) Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; badgeStale = false; }, () => { badgeStale = true; });   // the clear failed: the badge is live but the PREVIOUS viewer's
     },
     refresh,
     /** A needs badge read made outside this sync (the shell's own 30 s loop): it counts toward the visibility floor too. */
@@ -79,13 +84,13 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
      *  badge it had set — leaving it would outlive the choice. @param {boolean} v @returns {Promise<{ ok: boolean, why?: string }>} */
     setIconOn: async (v) => {
       const seq = ++choice; const stale = () => seq !== choice;   // a later choice supersedes an in-flight permission ask
-      const wasLive = badgeLive;   // what the badge was before this enable's probe mark: a count whose clear failed stays live
+      const wasLive = badgeLive && !badgeStale;   // what the badge was before this enable's probe mark: a count whose clear failed stays live — a stale (previous viewer's) badge does not
       // Every refusal leaves the choice off in both places — memory and storage — or a persisted "1" from
       // before would keep the switch checked through a refusal that never granted anything (and survive a reload).
       const refuse = (why) => { if (stale()) return { ok: false, why: "" }; on = false; flag("0"); return { ok: false, why }; };
-      if (!v) { on = false; flag("0"); try { await nav?.clearAppBadge?.(); badgeLive = false; } catch { /* already gone, or the clear failed: a badge may remain live */ } return { ok: true }; }
+      if (!v) { on = false; flag("0"); try { await nav?.clearAppBadge?.(); badgeLive = false; badgeStale = false; } catch { /* already gone, or the clear failed: a badge may remain live */ } return { ok: true }; }
       if (!supported) return refuse("This browser doesn't support an app-icon badge.");
-      const set = () => Promise.resolve(nav.setAppBadge()).then((r) => { badgeLive = true; return r; });   // a successful mark (or count) leaves the badge live
+      const set = () => Promise.resolve(nav.setAppBadge()).then((r) => { badgeLive = true; badgeStale = false; return r; });   // a successful mark (or count) leaves the badge live, ours
       try { await set(); } catch (/** @type {any} */ e) {
         if (e?.name === "NotAllowedError" && typeof win.Notification?.requestPermission === "function") {
           if (await win.Notification.requestPermission() !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
@@ -95,7 +100,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
       }
       if (stale()) return { ok: false, why: "" };   // the choice changed while the permission ask was out: its answer commits nothing
       on = true; flag("1");
-      if (titleAndIcon(value).icon.act === "keep" && !wasLive) Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; }, () => {});   // a plain mark over a clean state is not this page state - but a badge that was live before the enable survives the unknown
+      if (titleAndIcon(value).icon.act === "keep" && !wasLive) Promise.resolve(nav.clearAppBadge()).then(() => { badgeLive = false; badgeStale = false; }, () => {});   // a plain mark over a clean state is not this page state - but a badge that was live before the enable survives the unknown
       else apply();
       return { ok: true };
     },

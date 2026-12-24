@@ -35,7 +35,7 @@ test("the title read follows the shown places, never the boot's whole roster", (
   const app = src("../web/shell/app.mjs");
   assert.match(app, /const p = shownPlaces\(\)\.find\(\(x\) => x\.id === "needs"\)/, "the read closure reads only the places the person can see");
   assert.doesNotMatch(app, /PLACES\.find\(\(x\) => x\.id === "needs"\)/, "never the whole roster: a machine page reads no Needs count");
-  assert.match(app, /if \(viewerAt !== at\) return undefined;/, "a badge read the previous viewer started commits nothing");
+  assert.match(app, /if \(mySeq !== badgeSeq \|\| viewerAt !== at\) return undefined;/, "a badge read a previous viewer started, or a newer start superseded, publishes nothing");
 });
 
 test("both viewer-change paths reset the title and bump the read's view", () => {
@@ -69,4 +69,15 @@ test("the title's badge read is forced-fresh through the shared cache", () => {
   assert.match(app, /p\.badge\(ctxFor\(p, cache\.reader\(\{ fresh: true \}\)\)/, "the title read bypasses hits but lands its answer in the cache via keep");
   assert.doesNotMatch(app, /ctxFor\(p, api\), new AbortController/, "never a bare host read either: the fresh answer must reach the cache the gated loop reads");
   assert.match(app, /this publisher is the revalidator/, "the WHY is said where the read is made");
+});
+
+test("the shell's badge reads publish newest-start-first: one sequence over both readers", () => {
+  const app = src("../web/shell/app.mjs");
+  const title = src("../web/shell/title.mjs");
+  assert.match(app, /let badgeSeq = 0;/, "one shared start counter for the needs badge's two readers (the direct refresh and the 30 s loop)");
+  assert.match(app, /const at = viewerAt, mySeq = \+\+badgeSeq;/, "the title's direct read takes a start number");
+  assert.match(app, /const mySeq = p\.id === "needs" \? \+\+badgeSeq : 0;/, "the 30 s loop's needs read takes the same counter");
+  assert.match(app, /if \(p\.id === "needs" && mySeq !== badgeSeq\) return;/, "a superseded loop read neither marks the visibility floor nor publishes");
+  assert.match(title, /let readSeq = 0;/, "the title's own refreshes sequence their reads too");
+  assert.match(title, /if \(mySeq === readSeq\) apply\(v\);/, "a refresh older than a started-later one publishes nothing");
 });

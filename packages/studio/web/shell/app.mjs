@@ -26,6 +26,7 @@ const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", le
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
 let viewerAt = 0;   // the title read's view of who is viewing: bumped on every viewer change, so a read the previous viewer started commits nothing
+let badgeSeq = 0;   // the needs badge's two readers (the title's direct refresh and the 30 s loop): newest start wins, a slower older response publishes nothing
 const cache = swrCache(api, { onChange: (path) => {
   if (!S.read?.seen.has(path) || redrawSoon) return;
   // Never under the person's hands: not while they type or hold a draft, nor once they've touched the view since it drew.
@@ -264,8 +265,8 @@ function drawStrip() {
 // this publisher), so fresh bypasses hits - but the answer still lands in the cache via keep(), so the shell's gated loop
 // reads the same fresh value instead of replaying an older one; this publisher is the revalidator.
 const title = titleSync({
-  read: () => { const at = viewerAt; const p = shownPlaces().find((x) => x.id === "needs");
-    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+  read: () => { const at = viewerAt, mySeq = ++badgeSeq; const p = shownPlaces().find((x) => x.id === "needs");
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader({ fresh: true })), new AbortController().signal)).then((n) => { if (mySeq !== badgeSeq || viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
   live: liveClient(globalThis),
 });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
@@ -455,7 +456,8 @@ export async function render({ soft = false } = {}) {
   // changed badge never redraws the page.
   if (soft || performance.now() - S.badgesAt < 30_000) return;
   S.badgesAt = performance.now();
-  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted) return; if (p.id === "needs") title.markRead(); if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {});
+  for (const p of shownPlaces()) if (p.badge && p.id !== place.id) { const mySeq = p.id === "needs" ? ++badgeSeq : 0;   // the needs badge has two readers (this loop and the title's direct refresh): newest start wins
+    Promise.resolve(p.badge(ctxFor(p, cache.reader()), signal)).then((n) => { if (signal.aborted) return; if (p.id === "needs" && mySeq !== badgeSeq) return; if (p.id === "needs") title.markRead(); if (n !== S.badges[p.id]) { S.badges[p.id] = n; drawStrip(); } }).catch(() => {}); }
 }
 
 // ---------- events ----------
