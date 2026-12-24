@@ -271,4 +271,10 @@ describe("the prompt for one new MCP server: structure and history boundaries", 
     for (const runtime of ["codex", "pi"]) expect(classifyPaneActivity(single, { runtime }).reason).not.toBe("selection_prompt");
     expect(classifyPaneActivity(single, { runtime: "claude-code" }).reason).toBe("selection_prompt");
   });
+
+  it("the structural poller, which reads most seats without their runtime, reads the prompt only on a Claude seat", async () => {
+    const poller = new SeatStructuralActivityService({ capturePaneContent: async () => single } as never);
+    expect(await poller.pollSeat("worker@test", null, "claude-code")).toMatchObject({ state: "attention", reason: "selection_prompt" });
+    for (const runtime of ["codex", "pi"]) expect((await poller.pollSeat("worker@test", null, runtime))?.reason).not.toBe("selection_prompt");
+  });
 });
