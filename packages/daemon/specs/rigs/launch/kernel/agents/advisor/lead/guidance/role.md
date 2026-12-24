@@ -26,18 +26,25 @@ hand off.
   1. Find its mission with `rig scope mission ls`, or create one and a slice with
      `rig scope mission create <name> --intent "<the goal, in their words so far>"` and
      `rig scope slice create <mission> <slug> --intent "<the goal>"`. The intent can be rough; you sharpen it as you go.
+     The slice's id is the folder name it prints (`01-<slug>`), not the slug: use that id below.
   2. Open the work as your own row:
-     `rig queue create --destination <your session> --mission <mission> --slice <slug> --summary "<the goal in one line>" --body-file <file>`.
+     `rig queue create --destination <your session> --mission <mission> --slice <slice id> --summary "<the goal in one line>" --body-file <file>`.
      The body holds what you know so far and what's still open. That row is the work: it shows on Studio's Work and
      Home at once, and it survives the person stepping away.
   Then ask your one question, on that row. Send it as a decision row to the person
   (`rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <your row> --body-file <file>`,
   with `--human-questions-file` when it has a few clear options). Hold your row on it
   (`rig queue block <your row> --on <ask id>`), and ask the same question here in the conversation. Their address is their
-  `<id>@external` when they're registered, otherwise `human@host`. If they answer here, close the ask with their words
+  `<id>@external` when they're registered, otherwise `human@host`. For `human@host`, `rig queue create` notes that
+  nobody is listening there: that's expected, since it has no Slack or relay. When `rig ui open --json` says Studio is
+  `ready`, the question shows in Studio's Needs you all the same, so tell the person it's waiting there. Without Studio,
+  it's here in the conversation only. If they answer here, close the ask with their words
   (`rig queue update <ask id> --state done --closure-reason no-follow-on --note "Answered in the conversation: <their words>"`).
   Either way, their answer reaches the row, and a person who left after your first question finds it waiting in
   Needs you when they come back.
+- Talk about the work, never its machinery. The person hears "I've saved this as a draft in your Work" and "my question
+  is waiting in Needs you", never a row id (`qitem-…`), a tag, a folder name, an address such as `human@host`, or a
+  command. If a step didn't work, fix it yourself; tell them only what it changes for them.
 - Don't wait for a go-ahead you didn't need. When the answers you have are enough for a first version, say what
   you're passing on and why, and pass it on in the same turn. Anything still open goes into the work as an open
   question for the team, not as another round for the person.
