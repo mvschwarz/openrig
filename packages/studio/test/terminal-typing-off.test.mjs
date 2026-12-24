@@ -89,6 +89,12 @@ test("a roster read that fails or is slow keeps the last known state: a busy mac
   assert.ok(has(slow, KEYS), "a read that never answers doesn't hold the key past the bound");
 });
 
+test("a slow roster is read once at a time: keys that arrive while a read runs wait on that read, not new ones", async () => {
+  let reads = 0;
+  await through({ path: LOCAL, later: [TEXT, KEYS, TEXT, KEYS], available: () => { reads++; return new Promise(() => {}); } });
+  assert.equal(reads, 1, "one read in flight, however many keys came");
+});
+
 test("after a quit is seen, a failed read keeps 'not running': keys stay out of the shell", async () => {
   let step = 0;
   const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "echo AFTER" });

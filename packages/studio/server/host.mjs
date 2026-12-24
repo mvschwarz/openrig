@@ -3657,16 +3657,18 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       if (!a || !a.available) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
       let seen = { at: Date.now(), running: true };
+      // One roster read at a time: a read still running past readMs is the one later keys wait on (each again for at most readMs),
+      // and its answer, when it comes, is the new known state.
+      let inflight = null;
       const running = async () => {
         if (Date.now() - seen.at < recheckMs) return seen.running;
-        const read = Promise.resolve().then(() => roster(viewer, id)).then((r) => !!r?.list?.find((x) => x.seat === id)?.available, () => null);
+        inflight ??= Promise.resolve().then(() => roster(viewer, id)).then((r) => !!r?.list?.find((x) => x.seat === id)?.available, () => null)
+          .then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
         let timer;
         const late = new Promise((ok) => { timer = setTimeout(() => ok(null), readMs); });
-        const now = await Promise.race([read, late]).finally(() => clearTimeout(timer));
-        // null: no answer in time, or the read failed. The last known state stands, and the next key reads again.
-        if (now === null) return seen.running;
-        seen = { at: Date.now(), running: now };
-        return now;
+        const now = await Promise.race([inflight, late]).finally(() => clearTimeout(timer));
+        // null: no answer in time, or the read failed. The last known state stands.
+        return now === null ? seen.running : now;
       };
       filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
       filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
