@@ -190,6 +190,26 @@ describe("a refused sample is reported beside the reading it can't replace", () 
     }
   });
 
+  // The refusal decision falls back to the registry when no resolver is passed, so its explanation does too.
+  it("a store built without a generation resolver names the registry's current generation beside the refusal", () => {
+    const plain = new ContextUsageStore(db, { stateDir: "/unused" });
+    plain.persist(nodeId, plain.normalizeSample({ session_name: seat, session_id: "conversation", occupant_generation: earlierLaunch,
+      sampled_at: new Date().toISOString(), context_window: { context_window_size: 200000, used_percentage: 95, remaining_percentage: 5 } }));
+    for (const usage of [plain.getForNode(nodeId, seat), plain.getForNodes([{ nodeId, currentSessionName: seat }]).get(nodeId)!]) {
+      expect(usage).toMatchObject({ rejectedSample: { reason: "stale_generation", sampleGeneration: earlierLaunch, currentGeneration: currentLaunch } });
+    }
+  });
+
+  it("doesn't show a refusal once a new occupant is registered before the next poll", () => {
+    store.persist(nodeId, sample(30, currentLaunch));
+    store.persist(nodeId, sample(95, earlierLaunch));
+    expect(read()[0]).toMatchObject({ rejectedSample: { currentGeneration: currentLaunch } });
+    // A handover registers the next occupant; the refusal named a generation that is no longer the seat's.
+    registry.registerSession(nodeId, seat, "handover");
+    expect(registry.currentOccupantTenure(nodeId)!.generationUuid).not.toBe(currentLaunch);
+    for (const usage of read()) expect(usage).not.toHaveProperty("rejectedSample");
+  });
+
   it("accepts a fresh sample from a resumed process after reconcile binds it, and still refuses an earlier launch's writer", () => {
     store.persist(nodeId, sample(40, currentLaunch, new Date(Date.now() - 120_000).toISOString()));
     // The process keeps running; reconcile supersedes its row and binds it again as a no-launch adoption.

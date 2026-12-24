@@ -2053,6 +2053,6 @@ export interface ContextUsage {
   /** Claude only: the occupant generation the status-line collector recorded with this sample; null when none. */
   occupantGeneration?: string | null;
   /** Set when the daemon refused the seat's newest sample: this reading is then the last one it accepted (or unknown),
-   *  and automatic compaction can't use it. Absent once a sample is accepted again. */
+   *  and automatic compaction can't use it. Absent once a poll refuses nothing (an accepted sample, or none to read). */
   rejectedSample?: ContextSampleRejection;
 }

@@ -1,6 +1,6 @@
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { settleClaudeCompactionAfter } from "./compaction-observations.js";
-import { physicalSessionName } from "./session-registry.js";
+import { physicalSessionName, SessionRegistry } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
@@ -151,13 +151,17 @@ export class ContextUsageStore {
   }
 
   private currentGeneration(nodeId: string): string | null {
-    try { return this.resolveOccupantGeneration?.(nodeId) ?? null; } catch { return null; }
+    try {
+      return this.resolveOccupantGeneration
+        ? this.resolveOccupantGeneration(nodeId) ?? null
+        : new SessionRegistry(this.db).currentOccupantTenure(nodeId)?.generationUuid ?? null;
+    } catch { return null; }
   }
 
   /** The reading, with the seat's newest refused sample beside it while the newest poll refused one. */
   private withRejection(nodeId: string, usage: ContextUsage): ContextUsage {
     const rejectedSample = this.rejectedSamples.get(nodeId);
-    return rejectedSample ? { ...usage, rejectedSample } : usage;
+    return rejectedSample && rejectedSample.currentGeneration === this.currentGeneration(nodeId) ? { ...usage, rejectedSample } : usage;
   }
 
   private ownershipReason(nodeId: string, identity: { sessionId?: string | null; sessionName?: string | null; occupantGeneration?: string | null }): ContextUnknownReason | null {
