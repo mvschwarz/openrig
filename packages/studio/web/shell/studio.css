@@ -18,6 +18,8 @@
   --featured:#1d1c16; --route:#735538; --prop:#8fb7ff; --prop-s:#17202e; --term:#0c0d0b; --term-ink:#cfd3c6;
   color-scheme:dark;
 }
+/* The names above resolve on :root, outside the kit's app scope, so its higher-contrast values are taken here. */
+@media (prefers-contrast:more){openrig-shell{--edge:var(--or-line);--dim:var(--or-dim)}}
 *{box-sizing:border-box}
 p,li{text-wrap:pretty}
 html,body{background:var(--bg);color:var(--ink)}

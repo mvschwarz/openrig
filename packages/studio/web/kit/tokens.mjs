@@ -172,6 +172,13 @@ export const TOKENS_CSS = `/* OpenRig UI kit: THE token file (kit/tokens.css). A
   --bg: var(--or-base); --panel: var(--or-panel); --ink: var(--or-text); --muted: var(--or-muted); --line: var(--or-line);
   --accent: var(--or-signal); --accent-ink: var(--or-on-signal); --link: var(--or-connect);
   --warn: var(--or-signal); --warn-bg: var(--or-signal-tint); --bad: var(--or-danger);
+  /* More contrast, when the system asks for it: quiet lines reach the field ring's 3:1, field borders and quiet text go up a step.
+     Nested so it stays inside the app scope. */
+  @media (prefers-contrast: more) {
+    --or-line: #6d6b62; --or-card-ring: #6d6b62; --or-row-line: #6d6b62; --or-control-ring: #6d6b62;
+    --or-field-ring: #9d9a91; --or-control-ring-open: #9d9a91; --or-selected-ring: #9d9a91; --or-tile-ring-on: #9d9a91;
+    --or-muted: #c9c6bd; --or-dim: #b1b3aa; --or-placeholder: #b1b3aa;
+  }
 }
 /* Icons (kit/icons.mjs, <or-icon>): Lucide's line set drawn in the text colour (currentColor, so ink unless the words around it are muted
    or orange) at this stroke. The rule sits every icon on the text's baseline and keeps it from shrinking in a flex row. */
