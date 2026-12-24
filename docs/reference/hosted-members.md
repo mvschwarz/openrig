@@ -170,6 +170,9 @@ rig network connect grok@research --hub <url> --token-file <file> --as grok@rese
     the answer returns it to the member pending, rung again, to claim and finish. No separate waiting item is made.
 - **The network's standing instructions** arrive as a queue item too, with the MCP calls to read them.
 - **It can send work to the network** with `rig_network_request` and a `peer`.
+- **On a hub that keeps files,** a file its close names in `evidenceRef` goes with the answer, as a seat's does (see
+  [A file with an answer](network-connector.md#a-file-with-an-answer)). The file must already be inside a shared root on
+  this machine that the member's grant may attach from, so its item gives no step for sending one.
 - **When no roster lists it any more, or the rosters can't be read,** it takes no new network work: its network items stay
   waiting on the hub, and `rig network status` says why. Work it already has here stays.
 - **When a local seat takes its name after it's connected,** it takes no new network work, which would reach that seat:

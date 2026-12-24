@@ -18,6 +18,7 @@ import {
   evaluateHealthDetectors,
   type HealthDetectorObservation,
 } from "../src/health-detectors-surface.js";
+import type { PassiveCeremony } from "../src/domain/health-projection.js";
 import { usageSamplesSchema } from "../src/db/migrations/062_usage_samples.js";
 import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -198,6 +199,60 @@ describe("deterministic health detectors", () => {
     expect(records.every((record) => record.evidence.length > 0)).toBe(true);
     expect(records.find((record) => record.detector === "process.ceremony-amplification")?.explanation)
       .toContain("product-outcome census unavailable, so no ratio is computed");
+  });
+
+  describe("a passive ceremony assessment on a lineage with no recent activity", () => {
+    const scope = { type: "slice", projectId: "openrig", missionId: "release-0.5.10", sliceId: "S04" } as const;
+    const endedAt = "2026-09-04T11:00:00Z";
+    const quietAt = "2026-09-04T09:00:00Z"; // two hours before the read; the default freshness window is ten minutes
+    const established = (boundedAuthority: boolean): PassiveCeremony => ({
+      origin: "passive", stage: "needs-diagnosis", lineageId: "lineage-1", basis: "basis-1", transitionIds: [1, 2], context: [], workflowReceipts: [],
+      assessment: {
+        actor: "diagnoser@rig", at: quietAt, transitionId: 3, identityProvenance: null,
+        result: { basis: "basis-1", conclusion: "established", outcomes: [{ id: "outcome-1", observedAt: quietAt, evidenceRefs: ["outcome.md"] }],
+          boundedAuthority, boundary: "the release slice", evidenceRefs: ["outcome.md"], missingFacts: [] },
+      },
+      missingFacts: [],
+    });
+    const evaluate = (lastObservedAt: string, ceremony: PassiveCeremony, coordinationTransitions: number, fresh = true) => {
+      const evidence = queueEvidence({ sourceOrder: 0, transitionId: 1, observedAt: lastObservedAt });
+      const [record] = evaluateHealthDetectors([{
+        ...simpleSource(scope, evidence, "2026-09-04T00:00:00Z", endedAt),
+        source: boundedSource({ evidence: [evidence], startedAt: "2026-09-04T00:00:00Z", endedAt, fresh }),
+        lastObservedAt,
+        kind: "coordination-lineage", lineageId: "lineage-1", coordinationTransitions, productStateChanges: null,
+        boundedAuthority: false, reviewReturns: 0, candidateChanges: 1, newRiskClasses: 0, ceremony,
+      }]);
+      return record!;
+    };
+
+    it.each([
+      ["bounded authority", true, 30],
+      ["a ratio below the threshold", false, 4],
+    ])("clears an established assessment with %s, though the lineage is quiet", (_name, boundedAuthority, transitions) => {
+      const record = evaluate(quietAt, established(boundedAuthority), transitions);
+      expect(record.status).toBe("cleared");
+      expect(record.ceremony?.stage).toBe("cleared");
+    });
+
+    it.each([
+      ["a quiet lineage", quietAt, "indeterminate", "indeterminate"],
+      ["a lineage with recent activity", endedAt, "confirmed", "active"],
+    ])("an established assessment above the threshold is confirmed only with recent activity (%s)", (_name, lastObservedAt, stage, status) => {
+      const record = evaluate(lastObservedAt, established(false), 30);
+      expect([record.ceremony?.stage, record.status]).toEqual([stage, status]);
+    });
+
+    it.each([
+      ["bounded authority", true, 30],
+      ["a ratio below the threshold", false, 4],
+      ["a ratio above the threshold", false, 30],
+    ])("an established assessment with %s, read from a source that is not fresh, stays indeterminate and computes no ratio", (_name, boundedAuthority, transitions) => {
+      const record = evaluate(quietAt, established(boundedAuthority), transitions, false);
+      expect([record.ceremony?.stage, record.status]).toEqual(["indeterminate", "indeterminate"]);
+      expect(record.explanation).toContain("no ratio is computed");
+      expect(record.explanation).not.toMatch(/\d:1\)/);
+    });
   });
 
   it("does not mistake signed quiescence breadth for ceremony amplification", () => {
