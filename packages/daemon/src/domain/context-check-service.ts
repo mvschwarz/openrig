@@ -11,6 +11,7 @@ import nodePath from "node:path";
 import type Database from "better-sqlite3";
 import type { ContextPackLibraryService } from "./context-packs/context-pack-library-service.js";
 import { resolveLibraryAddress } from "./context-packs/library-address.js";
+import { parseManifest } from "./context-packs/manifest-parser.js";
 import { checkSeatContext, type CheckEnv, type ContextFinding, type ContextRepair, type SeatCheck } from "./context-check.js";
 import { OPENRIG_ASSETS_ROOT, OPENRIG_SPECS_ROOT, readSeatContext, type SeatContext } from "./seat-context.js";
 import { traceTopologyChain } from "./topology-trace.js";
@@ -22,6 +23,9 @@ import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 export interface StoredRepair extends ContextRepair {
   /** When the change reaches the seat, in a person's words (takesEffect): the card says what the CLI and Studio say. */
   takesEffect?: string;
+  /** The same as a fact, so the card and Studio don't read it from the words: "next-start" (a file the runtime reads at every start)
+   *  or "rig-up" (a block's source, which only a launch or restore writes in). */
+  effectAt?: "next-start" | "rig-up";
   rigId: string;
   logicalId: string;
   session?: string | null;
@@ -60,13 +64,21 @@ export function repairsDir(openrigHome: string = getOpenRigHome()): string {
 
 /** Resolve a ref the way `rig context get` does: an address with '#', an exact pack ref, a file in a pack, or a pack by name. */
 export function libraryResolver(lib: CheckDeps["library"]): CheckEnv["resolveLibrary"] {
-  return (ref: string) => {
+  return (ref: string, verb: "get" | "profile" = "get") => {
     if (!lib) return { ok: false, message: "this daemon has no context library to check it against." };
+    // `rig context profile` composes from a pack's atoms, as its route refuses a pack without them (no_atoms).
+    const composable = (entry: { sourcePath: string; relativePath: string }): { ok: true } | { ok: false; message: string } => {
+      if (verb !== "profile") return { ok: true };
+      try {
+        const m = parseManifest(fs.readFileSync(nodePath.join(entry.sourcePath, "manifest.yaml"), "utf8"), entry.sourcePath);
+        return m.atoms && m.atoms.length > 0 ? { ok: true } : { ok: false, message: `pack '${entry.relativePath}' declares no atoms, so a profile has nothing to compose.` };
+      } catch (e) { return { ok: false, message: `pack '${entry.relativePath}'s manifest can't be read: ${(e as Error).message}` }; }
+    };
     if (!ref.includes("#")) {
-      try { if (lib.getByRef(ref)) return { ok: true }; } catch { /* not a safe pack ref: try it as an address */ }
+      try { const e = lib.getByRef(ref); if (e) return composable(e); } catch { /* not a safe pack ref: try it as an address */ }
       if (!ref.includes("/")) {
         const byName = lib.list().filter((e) => e.name === ref || e.relativePath === ref);
-        if (byName.length === 1) return { ok: true };
+        if (byName.length === 1) return composable(byName[0]!);
         if (byName.length > 1) return { ok: false, message: `more than one pack is named '${ref}'.`, candidates: byName.map((e) => e.relativePath) };
         return { ok: false, message: `no context pack is named '${ref}'.`, candidates: lib.list().map((e) => e.relativePath).filter((r) => r.split("/").pop() === ref) };
       }
@@ -106,7 +118,9 @@ function keep(deps: CheckDeps, ctx: SeatContext, findings: ContextFinding[]): vo
   const dir = repairsDir(deps.openrigHome);
   for (const f of findings) {
     if (!f.repair) continue;
-    const record: StoredRepair = { ...f.repair, takesEffect: takesEffect(ctx, f.repair.file), rigId: ctx.seat.rigId, logicalId: ctx.seat.logicalId, session: ctx.seat.session, findingId: f.id, kind: f.kind, message: f.message, createdAt: (deps.now?.() ?? new Date()).toISOString() };
+    // The check's answer carries when it takes effect too, so Studio reads the fact (Build's read of #5439, N2).
+    f.repair.effectAt = effectAt(ctx, f.repair.file);
+    const record: StoredRepair = { ...f.repair, takesEffect: takesEffect(ctx, f.repair.file), effectAt: effectAt(ctx, f.repair.file), rigId: ctx.seat.rigId, logicalId: ctx.seat.logicalId, session: ctx.seat.session, findingId: f.id, kind: f.kind, message: f.message, createdAt: (deps.now?.() ?? new Date()).toISOString() };
     try {
       fs.mkdirSync(dir, { recursive: true });
       const file = nodePath.join(dir, `${f.repair.id}.json`);
@@ -154,11 +168,13 @@ function allowedTarget(deps: CheckDeps, repair: StoredRepair, ctx: SeatContext):
   for (const p of ctx.pieces) {
     if (p.kind === "seat-text" && p.file) named.add(p.file);
     if ((p.kind === "managed-block" || p.kind === "startup-text") && p.source.path) named.add(p.source.path);
+    if (p.kind === "managed-block" && p.block?.kept && p.file) named.add(p.file);
   }
   if (!named.has(repair.file)) return "It isn't one of the files this seat's context comes from now.";
   if (ctx.guidanceFile === repair.file) {
-    // Inside OpenRig's blocks a start rewrites the text; the repair belongs in the block's source.
-    const pieces = ctx.pieces.filter((p) => p.kind === "managed-block" && p.file === repair.file && p.lines);
+    // Inside a block a start rewrites, the repair belongs in the block's source. A block a start keeps (a person's edit) persists as
+    // it stands, so a repair may change it there (decideManagedBlock keeps it edited).
+    const pieces = ctx.pieces.filter((p) => p.kind === "managed-block" && p.file === repair.file && p.lines && !p.block?.kept);
     if (pieces.some((p) => repair.line >= p.lines!.start && repair.line <= p.lines!.end)) return "It is inside one of OpenRig's blocks, which a start rewrites from the block's source.";
   }
   return null;
@@ -206,12 +222,16 @@ function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult {
 
 /** Write `lines` to `file` in one step (a temporary file beside it, then a rename), keeping its mode. */
 function writeLines(file: string, lines: string[]): string | null {
+  const tmp = `${file}.context-repair-${process.pid}`;
   try {
-    const tmp = `${file}.context-repair-${process.pid}`;
     fs.writeFileSync(tmp, lines.join("\n"), { mode: fs.statSync(file).mode & 0o777 });
     fs.renameSync(tmp, file);
     return null;
-  } catch (e) { return (e as Error).message; }
+  } catch (e) {
+    // A write or rename that failed leaves no temporary file beside the person's file.
+    try { fs.rmSync(tmp, { force: true }); } catch { /* nothing to take away */ }
+    return (e as Error).message;
+  }
 }
 
 export type UndoResult =
@@ -262,6 +282,12 @@ function stillThere(recheck: SeatCheckResult | null, repair: StoredRepair): bool
     || (f.severity === "gap" && f.kind === "path" && f.at?.file === repair.file && f.at?.line === repair.line)) ?? false;
 }
 
+/** When a change to `file` reaches the seat: the seat's own guidance file (a kept block in it too) at its next start; a block's
+ *  source when a launch or restore writes it in. */
+function effectAt(ctx: SeatContext, file?: string): "next-start" | "rig-up" {
+  return file && file === ctx.guidanceFile ? "next-start" : "rig-up";
+}
+
 function takesEffect(ctx: SeatContext, file?: string): string {
   const who = ctx.seat.session ?? ctx.seat.logicalId;
   // The seat's own guidance file is read by its runtime at every start, an in-place restart's too, and a running session may be
@@ -303,7 +329,8 @@ export function repairAsk(deps: Pick<CheckDeps, "openrigHome">, id: string, pers
   // A card a person reads in seconds: what's wrong and the fix, the two lines before and after, and that it can be undone. The
   // commands and the full timing go below, for a terminal.
   const lines = repair.diff.trimEnd().split("\n").filter((l) => !/^(--- |\+\+\+ |@@ )/.test(l));
-  const ownFile = /\b(reads the change for certain at its next start)\b/.test(repair.takesEffect ?? "");
+  // A record kept before effectAt existed reads from its words, as it was written.
+  const ownFile = repair.effectAt ? repair.effectAt === "next-start" : /\b(reads the change for certain at its next start)\b/.test(repair.takesEffect ?? "");
   // Written in Needs you's card parts: the problem reads open (what's wrong, the two lines, that it can be undone); the facts (the
   // commands and the full timing, for a terminal) fold behind one click.
   const body = [

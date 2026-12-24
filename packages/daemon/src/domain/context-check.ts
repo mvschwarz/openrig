@@ -26,7 +26,7 @@ export type FindingKind = "path" | "context-ref" | "skill" | "routing" | "guidan
 export interface ContextRepair {
   /** Stable: the same change gives the same id on every run. */
   id: string;
-  /** The file the repair edits (never one built into OpenRig, never inside a managed block). */
+  /** The file the repair edits: never one built into OpenRig, and inside a managed block only one a start keeps (a person's edit). */
   file: string;
   /** sha256 of the whole file when the check read it; apply refuses if it changed. */
   baseSha256: string;
@@ -37,6 +37,8 @@ export interface ContextRepair {
   diff: string;
   /** Says what changes, in a person's words. */
   summary: string;
+  /** When the seat gets the change (set by the service): "next-start" for its own guidance file, "rig-up" for a block's source. */
+  effectAt?: "next-start" | "rig-up";
 }
 
 export interface ContextFinding {
@@ -76,7 +78,8 @@ export interface SeatCheck {
 
 export interface CheckEnv {
   /** Does a library ref resolve the way `rig context get` resolves it? */
-  resolveLibrary(ref: string): { ok: true } | { ok: false; message: string; candidates?: string[] };
+  /** `profile`: the command is `rig context profile`, which composes from a pack's atoms, so a pack without them doesn't resolve. */
+  resolveLibrary(ref: string, verb?: "get" | "profile"): { ok: true } | { ok: false; message: string; candidates?: string[] };
   /** The seat's ROUTING.yaml, if it has one: path and text. */
   routingFile?: { path: string; text: string } | null;
   exists?: (p: string) => boolean;
@@ -208,6 +211,8 @@ function editableSource(p: ContextPiece, env: CheckEnv, read: (p: string) => str
   const protectedFile = (f: string) => protectedFileOf(env, f);
   if (p.kind === "seat-text" && p.file && p.lines) return { file: p.file, offset: p.lines.start - 1 };
   if (p.kind === "managed-block" && p.file && p.file === p.source.path && !protectedFileOf(env, p.file)) return { file: p.file, offset: 0 };
+  // A block a start keeps as it stands: its text in the guidance file is what persists, so that's where the line changes.
+  if (p.kind === "managed-block" && p.block?.kept && p.file && p.lines) return { file: p.file, offset: p.lines.start - 1 };
   if ((p.kind === "managed-block" || p.kind === "startup-text") && p.source.path) {
     if (protectedFile(p.source.path)) return { why: "It is built into OpenRig, so it isn't changed here; change the rig's own startup files instead." };
     const text = read(p.source.path);
@@ -224,8 +229,11 @@ function editableSource(p: ContextPiece, env: CheckEnv, read: (p: string) => str
 function oneLineRepair(file: string, fileText: string, line: number, before: string, after: string, summary: string): ContextRepair | null {
   const lines = fileText.split("\n");
   const current = lines[line - 1];
-  if (current === undefined || !current.includes(before)) return null;
-  const next = current.replace(before, after);
+  if (current === undefined) return null;
+  // The written token itself, never a longer one that begins or ends with it (`/a/b` in `/a/bc`).
+  const token = new RegExp(`(?<![\\w./~-])${before.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w/-]|\\.\\w)`);
+  if (!token.test(current)) return null;
+  const next = current.replace(token, () => after);
   const diff = `--- a/${nodePath.basename(file)}\n+++ b/${nodePath.basename(file)}\n@@ -${line} +${line} @@\n-${current}\n+${next}\n`;
   return { id: shortId(file, String(line), current, next), file, baseSha256: sha(fileText), line, before: current, after: next, diff, summary };
 }
@@ -280,10 +288,13 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
 
   for (const piece of ctx.pieces) {
     if (!piece.text || piece.channel === "skills" || piece.channel === "resources") continue;
-    // A block is checked as its source has it: that is what the seat's next start writes (the running seat keeps the
-    // copy it started with, which the view notes). Its lines are the source's lines.
-    const fromSource = piece.kind === "managed-block" && piece.source.path ? read(piece.source.path) : null;
-    const p: ContextPiece = fromSource !== null ? { ...piece, text: fromSource, file: piece.source.path, lines: { start: 1, end: fromSource.split("\n").length } } : piece;
+    // A block a start rewrites is checked as its source has it: that is what the seat's next start writes (the running seat keeps
+    // the copy it started with, which the view notes), and its lines are the source's. A block a start keeps (a person's edit, or
+    // one whose record can't be read: decideManagedBlock) is checked as it stands in the file, where a repair changes it.
+    const fromSource = piece.kind === "managed-block" && piece.source.path && !piece.block?.kept ? read(piece.source.path) : null;
+    // A kept block's lines start at its BEGIN marker; its text starts on the line after.
+    const p: ContextPiece = fromSource !== null ? { ...piece, text: fromSource, file: piece.source.path, lines: { start: 1, end: fromSource.split("\n").length } }
+      : piece.kind === "managed-block" && piece.block?.kept && piece.lines ? { ...piece, lines: { start: piece.lines.start + 1, end: piece.lines.end - 1 } } : piece;
     const text = p.text ?? "";
     const src = editableSource(p, env, read);
     const at = (line: number) => (p.file ? { file: p.file, line: (p.lines?.start ?? 1) + line - 1 } : undefined);
@@ -352,7 +363,7 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
   // The commands a seat is told to run for more context.
   for (const p of ctx.pieces) {
     if (p.channel !== "pulled" || !p.pointer?.ref) continue;
-    const r = env.resolveLibrary(p.pointer.ref);
+    const r = env.resolveLibrary(p.pointer.ref, /^rig context profile\b/.test(p.pointer.command) ? "profile" : "get");
     if (r.ok) continue;
     const toldBy = ctx.pieces.filter((q) => p.pointer!.toldBy.includes(q.order));
     const teller = toldBy[0];
@@ -367,7 +378,7 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
         const fixed = p.pointer.ref.replace(base, sameName[0]!);
         const lineInPiece = teller.text.split("\n").findIndex((l) => l.includes(p.pointer!.ref!)) + 1;
         const sourceLine = fileText === null || lineInPiece === 0 ? null
-          : teller.kind === "managed-block" || teller.kind === "startup-text" ? lineInSource(fileText, p.pointer.ref, lineInPiece) : src.offset + lineInPiece;
+          : (teller.kind === "managed-block" && !teller.block?.kept) || teller.kind === "startup-text" ? lineInSource(fileText, p.pointer.ref, lineInPiece) : src.offset + lineInPiece;
         if (fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, p.pointer.ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
       } else decide = src.why;
     }
@@ -399,8 +410,11 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
       else if (!skillMatches(pick.id, c.expect)) why = `${pick.id}'s description matches the task's words better than ${c.expect}'s does.`;
       else { pass = true; why = `${c.expect}'s description carries the task's words.`; }
       cases.push({ task: c.task, expect: c.expect, picked: pick?.id ?? null, pass, why });
-      if (!pass) add({ severity: "gap", kind: "routing", ref: `${c.expect} <- ${c.task}`, piece: null, at: { file: env.routingFile.path, line: 1 },
-        message: `Given "${c.task}", ${who} wouldn't reach ${c.expect}: ${why}`,
+      // Only a missing skill, or one with no description, is a fact; the word overlap is a guess about the model, so a skill that's there
+      // with a description and loses on words is a note (Build's read of #5439, C4).
+      const heuristic = !!has && !!has.description.trim();
+      if (!pass) add({ severity: heuristic ? "note" : "gap", kind: "routing", ref: `${c.expect} <- ${c.task}`, piece: null, at: { file: env.routingFile.path, line: 1 },
+        message: heuristic ? `Given "${c.task}", ${who} might not reach ${c.expect}, by a word count only: ${why}` : `Given "${c.task}", ${who} wouldn't reach ${c.expect}: ${why}`,
         decide: has ? `Say in ${c.expect}'s description when to use it, in the words a task like this uses.` : `Add ${c.expect} to its skills, or change the sample task.` });
     }
   }

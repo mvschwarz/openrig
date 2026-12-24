@@ -951,8 +951,10 @@ Each piece has an `order`, a `channel` (`guidance`: files its runtime loads befo
 context), a `kind`, a `title`, its `source` (`layer`, `path`, and `describe` in plain words), the file and lines it sits in,
 its `text` (bounded), `bytes`, `sha256` and `notes`. The seat's own guidance file is split into OpenRig's managed blocks,
 each named by the startup file it was written from, and the text written around them. The read is built from the seat's
-launch record and the files on disk now; a block whose source changed since the launch, and a launch-record file that isn't in
-the guidance file now, say so in `notes`. A seat with no launch record shows only what is on disk.
+launch record and the files on disk now; a launch-record file that isn't in the guidance file now says so in `notes`. Each block
+carries its standing (`block`) as a start decides it from OpenRig's write records: OpenRig's own text is refreshed from its source
+(a source that changed since the launch says so in `notes`), and a block a person edited since OpenRig wrote it is kept, so the
+seat reads that text. A seat with no launch record shows only what is on disk.
 
 For a Claude Code seat, the files the runtime loads by itself follow its documented order (code.claude.com/docs/en/memory):
 this machine's managed `CLAUDE.md`, the user's `~/.claude/CLAUDE.md` and their `~/.claude/rules` files, then from the highest folder
@@ -961,29 +963,32 @@ its folder's `.claude/CLAUDE.md`, `.claude/rules` files and `CLAUDE.local.md`. A
 touches a matching file, so it isn't listed; a rule is shown without its frontmatter, as Claude Code loads it, and a linked rule
 outside the seat's folder is noted as waiting for the one-time approval of external imports. Each `@path` a file imports is read right after it, up to four hops, as a piece of
 its own; one that isn't there is noted on the importing piece (`imports`, `found: false`), and the check reports it. For a Codex
-seat, the user's `~/.codex/AGENTS.md` and each folder's `AGENTS.md` above the seat's.
+seat, the user's `~/.codex/AGENTS.md` and each folder's `AGENTS.md` above the seat's. Codex 0.164 and later may get OpenRig's
+blocks with the launch (its developer instructions) rather than in `AGENTS.md`, and no launch record says which; when its `AGENTS.md`
+holds no blocks, they are shown from their sources and the check reports nothing missing.
 
 `POST /api/context/check` with `{"rig": "<rig id or name>"}` checks every seat of a rig, or `{"seat": "<session name>"}` one
 seat; `rig context check` prints it and exits 1 when it finds a gap. A finding is a `gap` or a `note` (a path from another
 machine's layout, worth a look but not broken here). It checks paths in the text (not in code fences, and not paths the text
 says to create), `rig context get|profile <ref>` refs against the context library as `rig context get` resolves them, skill
 names the text tells the seat to use, and routing evals: a seat's `ROUTING.yaml` in its topology folder lists sample tasks
-and the skill each should reach (`tasks: [{task, expect}]`); a case fails when the seat doesn't have the skill, the skill has
-no description, or another skill's description carries the task's words better. A managed block is checked as its source has
-it, since that is what the next start writes.
+and the skill each should reach (`tasks: [{task, expect}]`); a case is a gap when the seat doesn't have the skill or the skill has
+no description, and a note when another skill's description only carries the task's words better (a word count, not the model). A
+managed block a start rewrites is checked as its source has it, since that is what the next start writes; a block a start keeps is
+checked as it stands. A `rig context profile <ref>` also needs the pack to declare atoms.
 
 Where exactly one answer is right, a finding carries a `repair`: one line of one file, at the text's source (the seat's own
-guidance text outside OpenRig's blocks, or a block's startup file), never a file built into OpenRig, and never a `CLAUDE.md` or
+guidance text outside OpenRig's blocks or in a block a person edited, or a block's startup file), never a file built into OpenRig, and never a `CLAUDE.md` or
 `AGENTS.md` more than this agent reads (the user's own, or one in a folder above the seat's): those findings say what to decide. The daemon keeps each
 repair under `$OPENRIG_HOME/state/context-repairs/<id>.json`; the id stays the same for the same change.
-`GET /api/context/repairs/:id` reads one. `POST /api/context/repairs/:id/apply` (`rig context repair apply <id>`) is a person
-applying it from their own terminal: a call that names a seat (`X-OpenRig-Session`, which a seat's `rig` sends) gets HTTP 403
-`proposal_required`, since an agent proposes a repair rather than applying one. The header is how OpenRig names a caller, not
-authentication. Apply refuses a file outside the seat's context sources, a link, a line inside one of OpenRig's blocks, or a file that
+`GET /api/context/repairs/:id` reads one. `POST /api/context/repairs/:id/apply` (`rig context repair apply <id>`) applies it; the
+record names who asked (`by`: the seat in `X-OpenRig-Session`, which a seat's `rig` sends, or none from a person's own terminal).
+The header is how OpenRig names a caller, not authentication, so nothing is refused for it. Apply refuses a file outside the seat's
+context sources, a link, a line inside a block a start rewrites, or a file that
 changed since the check read it (HTTP 409 with `changed`), writes the line, and checks the seat again (`gone`). `takesEffect`
-says when the change reaches the agent: a block's source at its next start, which rewrites the block; its own guidance file for
+(and `effectAt`, `next-start` or `rig-up`, on the repair) says when the change reaches the agent: a block's source when a launch or restore (`rig up --existing`) rewrites the block, not an in-place restart; its own guidance file for
 certain at its next start, though its running session may be shown the change sooner. `POST /api/context/repairs/:id/undo`
-(`rig context repair undo <id>`) puts an applied repair's line back, under the same rules (a person's call, the same files), and
+(`rig context repair undo <id>`) puts an applied repair's line back, under the same rules (recording who asked, the same files), and
 checks again (`back`: the gap is found again). It finds the line where the repair wrote it, or, if other edits moved it, as the
 only line with that text; otherwise it refuses with HTTP 409 `line_moved` and names the line to put back by hand.
 

@@ -66,10 +66,13 @@ describe("/api/context", () => {
     expect(shown.status).toBe(200);
     expect(((await shown.json()) as { file: string }).file).toBe(guidance);
 
-    // An agent proposes a repair; it doesn't apply one (the default, when a seat's rig sends its own identity).
+    // An agent's call isn't refused (Build's read of #5439, C3): it applies, and the record names who asked; then it's undone the same way.
     const byAgent = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } });
-    expect(byAgent.status).toBe(403);
-    expect(await byAgent.json()).toMatchObject({ error: "proposal_required", message: expect.stringContaining(`rig context repair propose ${id} --to <person>`) });
+    expect(byAgent.status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: "dev2-qa@acme" } });
+    const undoneByAgent = await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } });
+    expect(undoneByAgent.status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ undone: { by: "dev2-qa@acme" } });
     expect(fs.readFileSync(guidance, "utf8")).not.toContain(`${root}/docs/team/playbook.md`);
 
     // A person at their own terminal: no seat behind the call.
@@ -78,9 +81,6 @@ describe("/api/context", () => {
     expect(await applied.json()).toMatchObject({ ok: true, gone: true });
     expect(fs.readFileSync(guidance, "utf8")).toContain(`${root}/docs/team/playbook.md`);
 
-    // Undo is a person's too.
-    expect((await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } })).status).toBe(403);
-    expect(fs.readFileSync(guidance, "utf8")).toContain(`${root}/docs/team/playbook.md`);
     const undone = await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "pat@external" } });
     expect(undone.status).toBe(200);
     expect(fs.readFileSync(guidance, "utf8")).not.toContain(`${root}/docs/team/playbook.md`);

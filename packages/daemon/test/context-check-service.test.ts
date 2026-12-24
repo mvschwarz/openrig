@@ -1,13 +1,15 @@
 // The daemon side of `rig context check`: a check over a real node and its launch record keeps each repair, and applying
 // one changes only the line it names, refuses a stale or out-of-bounds change, and checks the seat again.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { applyRepair, checkRig, checkSeat, readRepair, repairAsk, repairsDir, undoRepair } from "../src/domain/context-check-service.js";
+import { applyRepair, checkRig, checkSeat, libraryResolver, readRepair, repairAsk, repairsDir, undoRepair } from "../src/domain/context-check-service.js";
+import { decideManagedBlock, managedBlockRecords } from "../src/domain/managed-block-records.js";
+import { readSeatContext } from "../src/domain/seat-context.js";
 
 const block = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->`;
 function write(p: string, text: string) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; }
@@ -161,6 +163,65 @@ describe("checkSeat and applyRepair", () => {
     const inBlock = lines.findIndex((l) => l.startsWith("Read ")) + 1;
     fs.writeFileSync(file, JSON.stringify({ ...record, line: inBlock, before: lines[inBlock - 1] }));
     expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringMatching(/inside one of OpenRig's blocks/) });
+  });
+
+  it("C2: a block a person edited since OpenRig wrote it is read as kept, repaired where it stands, and stays the person's", () => {
+    // OpenRig wrote the rig's block from its source; then a person edited it in CLAUDE.md (a line of their own with a moved path).
+    const source = fs.readFileSync(culture, "utf8");
+    managedBlockRecords(db).set(guidance, "CULTURE.md", source);
+    const edited = `${source}\nAlso: ${home}/notes/today.md`;
+    fs.writeFileSync(guidance, fs.readFileSync(guidance, "utf8").replace(block("CULTURE.md", source), block("CULTURE.md", edited)));
+    const piece = readSeatContext(db, rigId, "dev1.impl")!.pieces.find((p) => p.kind === "managed-block" && p.source.path === culture)!;
+    expect(piece.block).toEqual({ standing: "edited", kept: true });
+    expect(piece.notes.join(" ")).not.toMatch(/source has changed/);
+
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const inBlock = check.findings.find((f) => f.repair?.file === guidance && f.repair.before.startsWith("Also: "))!;
+    expect(inBlock.repair).toMatchObject({ effectAt: "next-start" });
+    const applied = applyRepair(deps(), inBlock.repair!.id);
+    expect(applied).toMatchObject({ ok: true, gone: true });
+    if (!applied.ok) return;
+    expect(applied.takesEffect).toMatch(/reads the change for certain at its next start/);
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Also: ${home}/notes/archive/today.md`);
+    // A start still keeps it: the block is the person's edit, not OpenRig's text.
+    const body = readSeatContext(db, rigId, "dev1.impl")!.pieces.find((p) => p.kind === "managed-block" && p.source.path === culture)!;
+    expect(decideManagedBlock(fs.readFileSync(guidance, "utf8"), "CULTURE.md", source, managedBlockRecords(db), guidance, { unrecorded: "refresh" })).toMatchObject({ standing: "edited", write: false });
+    expect(body.block?.kept).toBe(true);
+    // The source's own dead path is still repaired in the source (the source isn't what this seat reads now, but it's what OpenRig writes next).
+  });
+
+  it("C1: a Codex seat with no recorded Codex version and no AGENTS.md is unknown, not a gap", () => {
+    const repo = new RigRepository(db);
+    const codexCwd = path.join(home, "work", "codex-seat");
+    fs.mkdirSync(codexCwd, { recursive: true });
+    const node = repo.addNode(rigId, "dev1.qa", { runtime: "codex", cwd: codexCwd });
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", JSON.stringify([{ path: "CULTURE.md", absolutePath: culture, ownerRoot: rigDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] }]), "[]", "codex");
+    const ctx = readSeatContext(db, rigId, "dev1.qa")!;
+    expect(ctx.missingGuidance).toBeUndefined();
+    expect(ctx.pieces.find((p) => p.kind === "managed-block")?.source.path).toBe(culture);
+    expect(checkSeat(deps(), rigId, "dev1.qa")!.findings.filter((f) => f.kind === "guidance")).toEqual([]);
+  });
+
+  it("N3: a rename that fails leaves no temporary file beside the person's file", () => {
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const id = check.findings.find((f) => f.repair?.file === culture)!.repair!.id;
+    const spy = vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("EXDEV: cross-device link not permitted"); });
+    try {
+      expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "write_failed" });
+    } finally { spy.mockRestore(); }
+    expect(fs.readdirSync(rigDir).filter((f) => f.includes(".context-repair-"))).toEqual([]);
+  });
+
+  it("N4: a `rig context profile` pointer needs a pack with atoms; `get` doesn't", () => {
+    const pack = path.join(root, "packs", "team");
+    write(path.join(pack, "manifest.yaml"), "name: team\nversion: 1.0.0\ntaxonomy: world\npurpose: x\nfiles:\n  - path: start.md\n    role: guide\n");
+    write(path.join(pack, "start.md"), "# start");
+    const entry = { sourcePath: pack, relativePath: "team", name: "team" };
+    const lib = { getByRef: (r: string) => (r === "team" ? entry : null), list: () => [entry], resolveFileWithinPack: () => null } as never;
+    const resolve = libraryResolver(lib);
+    expect(resolve("team", "get")).toEqual({ ok: true });
+    expect(resolve("team", "profile")).toMatchObject({ ok: false, message: expect.stringMatching(/declares no atoms/) });
   });
 
   it("checks every seat of a rig", () => {
