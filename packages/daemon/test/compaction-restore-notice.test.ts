@@ -167,6 +167,47 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
   } finally { db.close(); }
 });
 
+it("settling a human-owned notice omits the local path, and so does one whose recipient class is unknown", async () => {
+  const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-human");
+  const unknown = { sessionName: seatName, attemptId: "attempt-human", mapPath: "/maps/attempt-human/RESTORE-MAP.md",
+    doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30 };
+  const notePath = "/maps/attempt-human/RESTORED-20261121-0335.md";
+  const id = "qitem-compaction-uptake-attempt-human";
+  const humanFragment = { entityId: "maxim", class: "human" as const, displayName: "Maxim", address: "maxim@external",
+    connectorBindings: [], prefs: {} } as never;
+
+  // Human-owned: the destination resolves to a registered person.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [humanFragment] }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+      expect(note).toContain("restore note appeared");
+    } finally { db.close(); }
+  }
+
+  // Unknown recipient class: the human registry itself can't be read.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "owner@rig",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+    } finally { db.close(); }
+  }
+});
+
 it("a late restore note settles the open uptake notice once, and leaves closed or missing rows alone", async () => {
   const db = createAllMigrationsTestDb();
   try {

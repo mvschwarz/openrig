@@ -194,7 +194,11 @@ export async function settleRestoreUptakeNotice(queue: QueueRepository, settled:
   const item = queue.getById(qitemId);
   if (!item || !OPEN_NOTICE_STATES.includes(item.state)) return;
   const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
-  const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: the seat's restore note appeared beside its map (${settled.notePath}), so the uptake this notice asked about is confirmed. This settles the notice; it doesn't reopen anything.`;
+  // A human recipient's notice names no local path, as the other notices to a person don't (CWE-497): an unreadable
+  // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak.
+  const humans = queue.humanRegistry();
+  const toPerson = !humans.ok || resolveRegisteredHumanAddress(item.destinationSession, humans.entities) !== null;
+  const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: the seat's restore note appeared beside its map${toPerson ? "" : ` (${settled.notePath})`}, so the uptake this notice asked about is confirmed. This settles the notice; it doesn't reopen anything.`;
   try {
     queue.update({ qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",
       closureReason: "canceled", summary, resolution: note, transitionNote: note });

@@ -1139,7 +1139,7 @@ export class ClaudeCompactionEnforcer {
   private readonly stranded = new Map<string, CompactionRecord>();
   /** Attempts that reached `done`, until the seat's RESTORED note appears beside the map or the wait passes. `since` is the
    *  map's own time: only a note written after it counts. */
-  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true }>();
+  private readonly restoreUptake = new Map<string, { attemptId: string; mapPath: string; since: number; doneAt: number; notifying?: true; settling?: true }>();
   private readonly restoreUptakeWaitMs: number;
   private readonly onRestoreUptakeUnknown?: (unknown: RestoreUptakeUnknown) => Promise<void>;
   private readonly onRestoreUptakeSettled?: (settled: RestoreUptakeSettled) => Promise<void>;
@@ -1885,8 +1885,12 @@ export class ClaudeCompactionEnforcer {
       return { triggered: true };
     }
     if (pendingStage === "compliance_prompt") {
-      // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks in.
-      const mapPath = this.records.get(input.sessionName)?.record.mapPath ?? this.restoreMapFields(input.sessionName).attemptMapPath;
+      // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks
+      // in. The in-memory restoreCarry is gone by this stage (deleted once the restore request lands), so this reads
+      // the persisted carry the same way getOwedRestore does, not the stale fallback through restoreMapFields.
+      const record = this.records.get(input.sessionName)?.record;
+      const skipMap = record?.restoreCarry?.skipMap;
+      const mapPath = skipMap ? completedSkippedMap(skipMap) : record?.mapPath;
       const compliance = await this.sendRestoreStage(
         input.sessionName,
         buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
@@ -2994,16 +2998,25 @@ export class ClaudeCompactionEnforcer {
       });
     } catch { /* an unreadable folder holds no note */ }
     if (restored) {
-      this.restoreUptake.delete(session);
       // A note found after a notice recorded (or after its wait passed, so one may exist across a restart) settles that
       // open notice: the seat did take up the restore. Before the wait, or with no notice, the check simply ends.
       if (notePath !== null && (watch.notifying || this.now() - watch.doneAt >= this.restoreUptakeWaitMs)) {
+        // Keep the watch until the callback actually commits: deleting it first would leave a rejected callback with
+        // no retry until restart. `settling` guards a concurrent poll from firing the callback a second time while
+        // one is already in flight.
+        if (watch.settling) return;
+        watch.settling = true;
         const settled: RestoreUptakeSettled = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath, notePath };
-        void Promise.resolve().then(() => this.onRestoreUptakeSettled?.(settled)).catch(error => {
+        void Promise.resolve().then(() => this.onRestoreUptakeSettled?.(settled)).then(() => {
+          if (this.restoreUptake.get(session) === watch) this.restoreUptake.delete(session);
+        }).catch(error => {
+          delete watch.settling;
           console.warn("[compaction] restore uptake settle failed", { sessionName: session, attemptId: watch.attemptId,
             errorClass: error instanceof Error ? error.name : typeof error });
         });
+        return;
       }
+      this.restoreUptake.delete(session);
       return;
     }
     if (this.now() - watch.doneAt < this.restoreUptakeWaitMs || watch.notifying) return;

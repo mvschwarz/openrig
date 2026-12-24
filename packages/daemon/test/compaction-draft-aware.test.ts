@@ -269,6 +269,20 @@ it.each([{ skipMap: false, written: true }, { skipMap: true, written: false }, {
     }
   });
 
+it("under --skip-map with no map ever completed, the audit prompt makes no map-note promise watchRestoreUptake never checks", async () => {
+  const f = await fixture({ pane: "%1", mode: "off" });
+  expect(await f.e.triggerManualCompact(input, { operatorInitiated: true, skipMap: true })).toMatchObject({ triggered: true });
+  for (let i = 0; i < 3 && f.e.getOwedRestore(seat)?.stage !== "compliance_prompt"; i++) {
+    expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
+  }
+  expect(f.e.getOwedRestore(seat)!.stage).toBe("compliance_prompt");
+  expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
+  const compliancePaste = f.writes.find(w => w.includes("Now audit your compaction restore"))!;
+  expect(compliancePaste).toBeDefined();
+  expect(compliancePaste).not.toContain("the folder holding this attempt's RESTORE-MAP.md");
+  expect(compliancePaste).not.toContain("RESTORED-<UTC");
+});
+
 it.each([false, true])("empty composer still permits managed preparation and command (footer=%s)", async footer => {
   const f = await fixture({ pane: "%1", mode: "off", footer });
   expect(await f.e.triggerManualCompact(input, { operatorInitiated: true, skipMap: true })).toMatchObject({ triggered: true });

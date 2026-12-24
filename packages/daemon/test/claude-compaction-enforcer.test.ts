@@ -731,6 +731,32 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(f.settledNotice).toHaveBeenCalledTimes(1);
     });
 
+    it("retries settling on the next poll after a rejected callback, and a concurrent poll doesn't double-settle", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      f.settledNotice.mockRejectedValueOnce(new Error("queue write failed"));
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await f.poll(); await settled();
+        expect(f.settledNotice).toHaveBeenCalledTimes(1);
+        expect(warning).toHaveBeenCalledWith("[compaction] restore uptake settle failed", expect.objectContaining({ sessionName: seat, attemptId: f.attemptId }));
+        // A concurrent poll while the first callback was still in flight must not have fired a second settle attempt.
+        await f.poll(); await f.poll(); await settled();
+        expect(f.settledNotice).toHaveBeenCalledTimes(2);
+        expect(f.settledNotice).toHaveBeenLastCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+          notePath: join(dirname(f.mapPath), "RESTORED-20261121-0400.md") });
+        // Settled: a later poll fires neither callback again.
+        f.advance(60_000);
+        await f.poll(); await settled();
+        expect(f.unknown).toHaveBeenCalledTimes(1);
+        expect(f.settledNotice).toHaveBeenCalledTimes(2);
+      } finally { warning.mockRestore(); }
+    });
+
     it("settles a pre-restart notice when the note arrives after a restart", async () => {
       const home = mkdtempSync(join(tmpdir(), "compaction-uptake-late-restart-")); fixtureHomes.push(home);
       const f = await toDone({ openrigHome: home, daemonInstance: "before-restart" });
