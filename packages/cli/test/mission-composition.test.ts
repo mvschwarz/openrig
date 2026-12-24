@@ -5,6 +5,8 @@ import path from "node:path";
 import {
   applyMissionCompositionEdits,
   planMissionMembershipAdd,
+  planMissionMembershipRemove,
+  planMissionMembershipSetActive,
 } from "../src/lib/scope/mission-composition.js";
 
 let root: string;
@@ -53,5 +55,63 @@ describe("mission composition planning snapshots", () => {
     expect(read(first)).toBe(firstBefore);
     expect(read(second)).toBe(secondBefore);
     for (const dir of [first, second]) expect(fs.readdirSync(dir).some((name) => name.endsWith(".tmp"))).toBe(false);
+  });
+});
+
+describe("mission composition keeps authored entries", () => {
+  const authored = `kind: mission
+composition:
+  slices:
+    # Phase 1: agreed with the customer
+    - ref: slices/01-first/slice.yaml # owner: Bob
+      note: ask legal before the release and wait for the written answer, because the last one took two weeks to arrive
+      order: 10
+      active: true
+    # Phase 2: waits for the contract
+    - ref: slices/02-second/slice.yaml
+      order: 20 # leave room before this one
+`;
+  let dir: string;
+  beforeEach(() => {
+    dir = mission("authored");
+    fs.mkdirSync(path.join(dir, "slices", "03-third"));
+    fs.writeFileSync(path.join(dir, "slices", "03-third", "slice.yaml"), "kind: slice\n");
+    fs.writeFileSync(path.join(dir, "mission.yaml"), authored);
+  });
+
+  it("adds a member without touching the others", () => {
+    const added = "    - ref: slices/03-third/slice.yaml\n      order: 30\n      active: true\n";
+    expect(planMissionMembershipAdd(dir, "slices/03-third/slice.yaml")!.updated).toBe(authored + added);
+  });
+
+  it("puts a member with an earlier order between the others", () => {
+    const added = "    - ref: slices/03-third/slice.yaml\n      order: 15\n      active: true\n";
+    const at = authored.indexOf("    # Phase 2");
+    expect(planMissionMembershipAdd(dir, "slices/03-third/slice.yaml", 15)!.updated)
+      .toBe(authored.slice(0, at) + added + authored.slice(at));
+  });
+
+  it("changes only the active flag it was asked to change", () => {
+    expect(planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", false)!.updated)
+      .toBe(authored.replace("active: true", "active: false"));
+    expect(planMissionMembershipSetActive(dir, "slices/02-second/slice.yaml", false)!.updated)
+      .toBe(`${authored}      active: false\n`);
+  });
+
+  it("changes an active flag written as an alias", () => {
+    const manifest = "off: &off false\nkind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml\n      order: 10\n      active: *off\n";
+    fs.writeFileSync(path.join(dir, "mission.yaml"), manifest);
+    expect(planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", true)!.updated)
+      .toBe(manifest.replace("active: *off", "active: true"));
+  });
+
+  it("removes a member and keeps the others as written", () => {
+    expect(planMissionMembershipRemove(dir, "slices/02-second/slice.yaml")!.updated)
+      .toBe(authored.slice(0, authored.indexOf("    # Phase 2")));
+  });
+
+  it("writes the first member of an empty list as a block entry", () => {
+    expect(planMissionMembershipAdd(mission("empty"), "slices/01-first/slice.yaml")!.updated)
+      .toBe("kind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml\n      order: 10\n      active: true\n");
   });
 });

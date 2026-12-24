@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { parseDocument } from "yaml";
+import { isMap, isSeq, parseDocument } from "yaml";
 import { ScopeCliError } from "./types.js";
 import { pendingCompletedSliceRefs, markSliceRegistrationsVerified } from "./slice-claims.js";
 import {
@@ -207,8 +207,22 @@ function loadMissionComposition(missionPath: string): LoadedComposition | null {
 }
 
 function renderEdit(loaded: LoadedComposition, members: MissionSliceMembership[]): MissionCompositionEdit {
-  loaded.document.setIn(["composition", "slices"], members);
-  return { manifestPath: loaded.manifestPath, original: loaded.original, updated: String(loaded.document) };
+  const { document } = loaded;
+  const slices = document.getIn(["composition", "slices"]);
+  if (isSeq(slices)) {
+    // Authored comments and extra keys live on the existing nodes, so reuse them.
+    const authored = new Map(loaded.members.map((member, index) => [member.ref, { node: slices.items[index], active: member.active }]));
+    if (slices.items.length === 0) slices.flow = false;
+    slices.items = members.map((member) => {
+      const entry = authored.get(member.ref);
+      if (!entry || !isMap(entry.node)) return document.createNode(member);
+      if (entry.active !== member.active) entry.node.set("active", member.active);
+      return entry.node;
+    });
+  } else {
+    document.setIn(["composition", "slices"], members);
+  }
+  return { manifestPath: loaded.manifestPath, original: loaded.original, updated: document.toString({ lineWidth: 0 }) };
 }
 
 function assertSafeRelative(ref: string): void {
