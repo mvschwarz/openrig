@@ -76,6 +76,15 @@ describe("registerBundleProject", () => {
     expect(fs.readFileSync(path.join(projectsRoot, "openrig", "SPEC.md"), "utf-8")).toBe("# Contributing to OpenRig\n");
   });
 
+  it.each(['id: ""\n    root: ../code/myapp', 'id: myapp\n    root: ""'])("preserves an unrelated incomplete entry when registering: %s", (row) => {
+    fs.mkdirSync(workspace, { recursive: true });
+    const text = `projects:\n  - ${row}\n`;
+    fs.writeFileSync(catalogPath, text);
+
+    expect(register().status).toBe("registered");
+    expect(entries()[0]).toEqual(parseYaml(text).projects[0]);
+  });
+
   it("replaces the catalog in one step, leaving no temporary file beside it", () => {
     fs.mkdirSync(workspace, { recursive: true });
     fs.writeFileSync(catalogPath, USER_CATALOG);
@@ -90,6 +99,14 @@ describe("registerBundleProject", () => {
 
     expect(register().status).toBe("registered");
     expect(entries()[0]).toEqual({ id: "myapp", root: "." });
+  });
+
+  it("uses the default ID when the workspace manifest declares an empty ID", () => {
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "project.yaml"), 'id: ""\n');
+
+    expect(register().status).toBe("registered");
+    expect(readProjectCatalog(catalogPath)?.[0]).toEqual({ id: "default", root: "." });
   });
 
   it("with no catalog, a workspace project.yaml already using the bundle's id is a conflict and writes nothing", () => {
@@ -165,6 +182,19 @@ describe("registerBundleProject", () => {
 
     expect(register().status).toBe("already_registered");
     expect(fs.readFileSync(catalogPath, "utf-8")).toBe(after);
+  });
+
+  it("adds a second rig to the usable entry when an earlier incomplete entry has the same id", () => {
+    fs.mkdirSync(workspace, { recursive: true });
+    const original = 'projects:\n  - id: openrig\n    root: "" # keep this entry\n    rigs: [old]\n';
+    fs.writeFileSync(catalogPath, original);
+
+    expect(register().status).toBe("registered");
+    expect(register("openrig-dev-pi").status).toBe("associated");
+    expect(fs.readFileSync(catalogPath, "utf-8")).toBe(
+      original + "  - id: openrig\n    root: projects/openrig\n    rigs: [openrig-dev, openrig-dev-pi]\n",
+    );
+    expect(register("openrig-dev-pi").status).toBe("already_registered");
   });
 
   it("a second rig joins the existing entry by a one-line edit", () => {

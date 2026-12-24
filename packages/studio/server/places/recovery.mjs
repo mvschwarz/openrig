@@ -150,9 +150,10 @@ export function createConditionHistory({ now = Date.now, store = null } = {}) {
       dismissed.set(String(id), { cause: causeOf(e.card), at: now(), by: by ? String(by).slice(0, 120) : null }); keep();
       return { ok: true };
     },
-    /** @param {any[]} cards the conditions read now @param {string[]} [unknown] ids or id prefixes not read this time */
+    /** @param {any[]} cards the conditions read now @param {string[]} [unknown] not read this time: an id prefix ends with ":" (a whole
+     *  machine or kind), anything else is one card's exact id (one agent: lead@team never covers lead@team2; CodeRabbit 5031458556) */
     note(cards, unknown = []) {
-      const t = now(), ids = new Set(cards.map((c) => c.id)), unread = (/** @type {string} */ id) => unknown.some((u) => id.startsWith(u));
+      const t = now(), ids = new Set(cards.map((c) => c.id)), unread = (/** @type {string} */ id) => unknown.some((u) => (u.endsWith(":") ? id.startsWith(u) : id === u));
       // A prompt card's Since is when its wait began (Core's last activity, the time Agents counts its minutes from), not when Studio first
       // read it (a 12-minute wait showed "Since" the moment Needs you was opened). Never later than now.
       const began = (/** @type {any} */ c) => { const b = c?.kind === "prompt" ? Date.parse(String(c.last ?? "")) : NaN; return Number.isFinite(b) && b <= t ? b : t; };

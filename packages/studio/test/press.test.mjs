@@ -536,7 +536,7 @@ test("a Press author is named as people know it: the roster's name (the kernel's
   const agents = new Map([["advisor-lead@kernel", { id: "advisor-lead@kernel", name: "Advisor", app: "claude-code" }]]);
   assert.equal(authorName(agents, "advisor-lead@kernel"), "Advisor");
   assert.equal(authorName(agents, "lead@team"), "lead", "an author not on the roster: its short form, as before");
-  assert.equal(authorName(null, "advisor-lead@kernel"), "advisor-lead", "no roster read: as before");
+  assert.equal(authorName(null, "advisor-lead@kernel"), "Advisor", "no roster read: the kernel's member still reads by its name (kernel-team.mjs, from the address)");
   const d = { piece: { kind: "post", title: "Cedar review pack", author: "advisor-lead@kernel", at: "2026-12-15T10:21:00Z", date: "2026-12-15" } };
   assert.match(toHtml(postTpl(d, "", agents)), /<p class="press-byline"><b>Advisor<\/b>/);
   assert.doesNotMatch(toHtml(postTpl(d, "", agents)), /advisor-lead/);

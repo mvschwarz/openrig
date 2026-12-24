@@ -215,7 +215,7 @@ export function transcriptRoutes(): Hono {
     let sessionName = localSeatAddress(c.req.param("session"), db);
     const pattern = c.req.query("pattern");
 
-    if (!pattern) {
+    if (pattern === undefined) {
       return c.json({ error: "Missing required query parameter: pattern" }, 400);
     }
 

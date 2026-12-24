@@ -9,6 +9,8 @@ export const NWORDS = Object.freeze({
   onOpenrig: "Open on openrig.ai ↗",
   /** Under the message box, before sending: Core records a Studio send as the team's lead agent's. */
   sentAs: (/** @type {string} */ agent, /** @type {string} */ lead) => `${agent} sees this from ${lead}, your team's lead agent.`,
+  /** The same, on a machine whose binding's agent isn't a lead (no kernel, so no lead): who it comes from, no title. */
+  sentAsPlain: (/** @type {string} */ agent, /** @type {string} */ from) => `${agent} sees this from ${from}.`,
   // The team's lead is called something else on the network (another agent there had its name first): the name the person knows, then the
   // network's once.
   sentAsRenamed: (/** @type {string} */ agent, /** @type {string} */ here, /** @type {string} */ there, /** @type {string} */ network) =>

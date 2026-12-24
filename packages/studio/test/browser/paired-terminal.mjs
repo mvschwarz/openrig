@@ -20,6 +20,8 @@ window.harness = { run: async () => {
         ...(stale ? { readAt: "2026-12-04T12:00:00Z", why: "Last seen" } : {}),
       };
       if (path.endsWith("/terminal")) { infoReads++; return api(path); }
+      // This Studio's own Herdr answer, served so the paired page is checked against a real offer, not an absent one (#5292).
+      if (path === "/api/studio/terminal/herdr") return { herdr: "desktop" };
       return { ok: true, items: [] };
     },
   };
@@ -60,6 +62,10 @@ window.harness = { run: async () => {
     retry()?.click(); await flight;
     check("recovery opens one new socket in Watch", sockets.length === 1 && root.querySelector('[data-wm="watch"]')?.getAttribute("aria-pressed") === "true");
     check("open: the strip says Live", /Live$/.test(live()));
+    // A paired machine's terminal never offers the Herdr button, even where this Studio's own read says desktop: the button would
+    // act on THIS Studio (opening this computer's rigs), not on Peer (#5292).
+    await wait();
+    check("a paired machine's terminal shows no Herdr button", !root.querySelector(".v2a-termbar .herdr") && !root.textContent.includes("Open all terminals"));
     sockets.at(-1).end(4503);
     check("a real relay unavailable close keeps words and retry", root.textContent.includes("Peer isn't answering.") && !!retry());
     check("down: the strip drops LIVE, and the words show once (the overlay; the footer is empty)", !/Live/.test(live()) && times("Peer isn't answering.") === 1 && footer() === "");
