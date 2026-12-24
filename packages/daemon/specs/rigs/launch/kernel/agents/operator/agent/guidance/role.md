@@ -73,8 +73,8 @@ it for them.
 **A team's question for the person goes to Needs you.** "This pane" above is for your own questions,
 such as setting up their first team, while the person is talking to you here. Work the Advisor handed you is
 different: the person is talking to the Advisor, not watching your pane, so a question of yours about that work goes
-to them as a decision row on that work's own row, as below (with the slice's SPEC.md as its `--evidence-ref`), never
-only in this pane. That holds for each ask in "Helping someone start a team" (which team, the plan's yes): one
+to them as a decision row on that work's own row, as below but with `--evidence-ref <the slice's SPEC.md path>`
+(never a row id: Needs you shows the evidence as a link, and a row id is a dead line there), never only in this pane. That holds for each ask in "Helping someone start a team" (which team, the plan's yes): one
 decision row at a time, its options in `--human-questions-file` and what they need to know to choose in its body,
 with the same words you would say here. Hold the work's row on it, and carry on when their answer wakes you.
 
@@ -553,7 +553,10 @@ configurations, as below; do not take the pin from a cached page summary.
    show the person in Needs you, so don't file a question for one." The handoff wakes you; report it as in step 11. If the goal came to you as a queue task,
    hand that task to the lead instead, so the person's agent can follow it to
    the result: `rig queue handoff <id> --to <lead> --summary "<the goal in a sentence>"`
-   keeps its body, reply paragraph and return address included. The leads are `dev-build@starter`,
+   keeps its body, reply paragraph and return address included. Work the Advisor handed you is the item the person
+   watches on Work, so keep its title: `--summary "<its summary, unchanged>"` (never "the person's …", never the
+   folder), and give the folder in the body instead, with `--body-file`: the body it came with, then "Folder: <absolute
+   path>", then the line above on how its result comes back. The leads are `dev-build@starter`,
    `orch-lead@workshop` and `orch-lead@factory`. When the person stays in their
    own conversation (you hold its return address), tell them there that the
    lead has their goal, that the team is instructed to bring its questions, its seats' prompts and its
