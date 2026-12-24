@@ -1,5 +1,7 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
-import { isSessionAbsenceError, tmuxDiagnosticStart, tmuxReportedError } from "./tmux-diagnostics.js";
+import { isSessionAbsenceError, isTmuxDeadlineError, TMUX_DEADLINE_MARK, TMUX_NOT_ANSWERING_MARK, tmuxDiagnosticStart,
+  tmuxNotAnswering, tmuxReportedError } from "./tmux-diagnostics.js";
+import { tmuxAnswerCheckMs } from "./tmux-exec.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
@@ -75,6 +77,8 @@ export type ArgvExecFn = ((argv: string[], options?: {
   env?: Readonly<Record<string,string|undefined>>;
   /** A shorter deadline for this one call; the command is ended at it, as at the usual one. */
   timeoutMs?: number;
+  /** Ends the call's client before its deadline (with the deadline's signal) when aborted. */
+  signal?: AbortSignal;
 }) => Promise<string>) & {
   supportsEnvironment?: true;
 };
@@ -121,6 +125,11 @@ export function defaultTmuxFileOps(): TmuxFileOps {
     bufferName: () => `openrig_${process.pid}_${randomUUID().replace(/-/g, "")}`,
   };
 }
+
+/** What a quick check of the tmux server found (TmuxAdapter.answersWithin). */
+export type ServerAnswer = "answers" | "not_answering" | "unknown";
+/** How long a settled quick check's result stands for the callers after it. */
+const ANSWER_CHECK_REUSE_MS = 1_000;
 
 export type TmuxResult =
   | { ok: true; warnings?: string[]; stopPhase?: StopPhase;
@@ -1585,6 +1594,56 @@ export class TmuxAdapter {
   /** #3315: the epoch of this adapter's server record, read when a classified probe starts and handed back with its
    *  observation, so a probe that finishes after a newer loss or return can't overwrite it. */
   serverEpoch?: () => number;
+  /** The reachability record's reading of this adapter's server when it is not answering (or otherwise unreachable),
+   *  with when that began and why; null or absent while it answers. Wired with serverObserver. */
+  serverNotAnswering?: () => { since: string; cause?: string } | null;
+  /** The quick check in progress or just made (answersWithin): shared by every caller meanwhile. */
+  private answerCheck: { result: Promise<ServerAnswer>; settledAt: number | null } | null = null;
+
+  /**
+   * A quick check that this adapter's tmux server answers: `display-message -p` with a short deadline
+   * (tmuxAnswerCheckMs, 5 s). `answers`; `not_answering` when it got no answer in time; `unknown` for any other
+   * failure (no server, a spawn error) or where the call can't be bounded (no argv exec, Windows). The reachability
+   * record is told what the check showed, as it is told a classified probe's answer. Callers at the same time share one
+   * check, and its result stands for a second after it settles.
+   */
+  answersWithin(): Promise<ServerAnswer> {
+    const recent = this.answerCheck;
+    if (recent && (recent.settledAt === null || performance.now() - recent.settledAt < ANSWER_CHECK_REUSE_MS)) return recent.result;
+    const check: { result: Promise<ServerAnswer>; settledAt: number | null } = { result: Promise.resolve("unknown"), settledAt: null };
+    check.result = this.checkServerAnswers().finally(() => { check.settledAt = performance.now(); });
+    this.answerCheck = check;
+    return check.result;
+  }
+
+  private async checkServerAnswers(): Promise<ServerAnswer> {
+    if (!this.argvExec || this.isNativeWindows) return "unknown";
+    const startedIn = this.readServerEpoch();
+    const timeoutMs = tmuxAnswerCheckMs();
+    try {
+      await this.argvExec(["tmux", ...this.serverArgs, "display-message", "-p", "#{pid}"], { timeoutMs });
+    } catch (error) {
+      if (!isTmuxDeadlineError(error)) return "unknown";
+      this.noteServer({ reachable: false, cause: `tmux did not answer within ${timeoutMs / 1000} s` }, startedIn);
+      return "not_answering";
+    }
+    this.noteServer({ reachable: true }, startedIn);
+    return "answers";
+  }
+
+  /** The server's not-answering record, after a quick check confirms it still doesn't answer; null when it answers,
+   *  the check can't tell, or the record holds nothing. A send asks this before it types anything. */
+  async stillNotAnswering(): Promise<{ since: string; cause: string } | null> {
+    if (!this.serverNotAnswering?.()) return null;
+    if (await this.answersWithin() !== "not_answering") return null;
+    return this.notAnsweringRecord();
+  }
+
+  private notAnsweringRecord(): { since: string; cause: string } {
+    const held = this.serverNotAnswering?.();
+    return { since: held?.since ?? new Date().toISOString(), cause: held?.cause ?? "tmux did not answer" };
+  }
+
   private readServerEpoch(): number | undefined {
     try { return this.serverEpoch?.(); } catch { return undefined; }
   }
@@ -1815,8 +1874,47 @@ export class TmuxAdapter {
    */
   protected async run(argv: string[], legacy?: string, _scope?: string): Promise<string> {
     const targeted = this.serverArgs.length ? [argv[0]!, ...this.serverArgs, ...argv.slice(1)] : argv;
-    if (this.argvExec) return this.argvExec(targeted);
-    return this.exec(legacy ? this.onServer(legacy) : posixJoinArgv(targeted));
+    if (!this.argvExec) return this.exec(legacy ? this.onServer(legacy) : posixJoinArgv(targeted));
+    // While the server reads not answering, a call first asks the quick check: one that still gets no answer ends the
+    // call here, unsent, instead of each call waiting out its own 30 s deadline. A check that answers (or can't tell)
+    // lets it through, and an answer ends the not-answering reading.
+    if (this.serverNotAnswering?.() && await this.answersWithin() === "not_answering") {
+      const record = this.notAnsweringRecord();
+      throw Object.assign(new Error(`tmux is not answering (no answer since ${record.since}: ${record.cause}); nothing was sent to it.`),
+        { [TMUX_NOT_ANSWERING_MARK]: record });
+    }
+    // A call still waiting once a quick check would have answered starts one: if the server doesn't answer that
+    // either, the call's client is ended then (about 10 s in), not at its 30 s deadline, so a send that meets a freeze
+    // says "not delivered" while its caller still waits. A client ended so is ended as at its deadline, and a write it
+    // carried was fenced (execArgvCommand): it ran before then or never will.
+    const started = performance.now();
+    const controller = new AbortController();
+    const ended: { silent: { since: string; cause: string } | null } = { silent: null };
+    const watch = setTimeout(() => {
+      void this.answersWithin().then((answer) => {
+        if (answer !== "not_answering") return;
+        ended.silent = this.notAnsweringRecord();
+        controller.abort();
+      }, () => {});
+    }, tmuxAnswerCheckMs());
+    watch.unref?.();
+    try {
+      return await this.argvExec(targeted, { signal: controller.signal });
+    } catch (error) {
+      if (ended.silent) {
+        const seconds = Math.round((performance.now() - started) / 100) / 10;
+        throw Object.assign(new Error(`tmux did not answer this call, nor a quick check, so its client was ended after ${seconds} s; `
+          + "a write it carried ran before then or not at all.", { cause: error }),
+        { [TMUX_DEADLINE_MARK]: Math.round(performance.now() - started), [TMUX_NOT_ANSWERING_MARK]: ended.silent });
+      }
+      // A call ended at its deadline: the quick check says whether the server answers at all, and tells the record.
+      if (isTmuxDeadlineError(error) && !tmuxNotAnswering(error) && await this.answersWithin() === "not_answering") {
+        Object.assign(error as object, { [TMUX_NOT_ANSWERING_MARK]: this.notAnsweringRecord() });
+      }
+      throw error;
+    } finally {
+      clearTimeout(watch);
+    }
   }
 
   /** Environment-bearing commands travel in a private config, never a client's argv.
@@ -2531,6 +2629,8 @@ export class TmuxAdapter {
       if (policy) await policy.afterPaste();
       return { ok: true };
     } catch (err) {
+      // A paste refused while the server reads not answering never reached tmux (no client was started): not typed.
+      if (inputIssued && tmuxNotAnswering(err) && !isTmuxDeadlineError(err)) inputIssued = false;
       if (bufferLoaded) {
         // paste failed after load - `-d` never ran, so the buffer is still
         // resident. Best-effort delete to avoid leaking it.

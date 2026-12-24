@@ -8,6 +8,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { attachAgentActivity, attachTerminalActivityAndWork, getNodeInventory } from "../src/domain/node-inventory.js";
 import { formatSeatActivity } from "../../cli/src/lib/seat-activity.js";
+import { PsProjectionService } from "../src/domain/ps-projection.js";
 
 // What `rig ps` reads for a seat after its tmux server is gone (`tmux kill-server`), or can't be reached: the
 // reconciler's verdict, the inventory's status, and the activity a hook last reported.
@@ -231,5 +232,46 @@ describe("rig ps after the seat's tmux server is gone", () => {
     await new SeatIdentityReconciler({ db, tmux }).reconcileAll();
     expect(grants.standing(first.grantId)).toBe(ended ? "revoked" : "current");
     if (successor) expect(grants.standing(successor.grantId)).toBe("current");
+  });
+});
+
+// A tmux server that doesn't answer at all (stopped, or too busy to answer): the listing ended at its deadline and the
+// adapter's quick check got no answer either, so its error carries the not-answering record.
+describe("rig ps while the seat's tmux server doesn't answer", () => {
+  const notAnswering = () => Object.assign(new Error("tmux did not answer within 30 s and its client was ended"),
+    { tmuxDeadlineMs: 30_000, tmuxNotAnswering: { since: "2026-01-01T00:00:00.000Z", cause: "tmux did not answer within 5 s" } });
+  const silentServer = () => ({
+    listSessions: vi.fn(async () => { throw notAnswering(); }),
+    getPanePid: vi.fn(async () => null), getPaneCommand: vi.fn(async () => null),
+    probeSession: vi.fn(async () => { throw notAnswering(); }),
+  });
+
+  it("records not answering for every running seat at once, without a probe per seat, and reads not answering, not running", async () => {
+    const db = fixture();
+    const tmux = silentServer();
+    await new SeatIdentityReconciler({ db, tmux }).reconcileAll();
+    expect(tmux.probeSession).not.toHaveBeenCalled();
+    expect(new SeatIdentityStore(db).getForNode("worker")).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_not_answering" });
+    const { entry } = await activity(db, lastIdle);
+    expect(entry).toMatchObject({ sessionStatus: "running", lifecycleState: "not_answering" });
+    const [rig] = new PsProjectionService({ db }).getEntries();
+    expect(rig).toMatchObject({ status: "not_answering", lifecycleState: "not_answering", runningCount: 0 });
+    // Its last idle is what it said before the server stopped answering, not what it is now.
+    expect((await activity(db, lastIdle)).activity).toMatchObject({ state: "unknown" });
+  });
+
+  it("keeps a seat already confirmed stopped stopped, and reads running again once the server answers", async () => {
+    const db = fixture();
+    await new SeatIdentityReconciler({ db, tmux: noListing(noServer) }).reconcileAll();
+    await new SeatIdentityReconciler({ db, tmux: silentServer() }).reconcileAll();
+    expect(new SeatIdentityStore(db).getForNode("worker")?.reason).toBe("session_missing_tmux_unavailable");
+
+    const live = fixture("stub");
+    await new SeatIdentityReconciler({ db: live, tmux: silentServer() }).reconcileAll();
+    expect((await activity(live, lastIdle)).entry.lifecycleState).toBe("not_answering");
+    const answering = { listSessions: async () => [{ name: "worker@rig" }] as never, getPanePid: vi.fn(async () => 4242),
+      getPaneCommand: vi.fn(async () => "node"), probeSession: vi.fn(async () => ({ state: "present" as const })) };
+    await new SeatIdentityReconciler({ db: live, tmux: answering }).reconcileAll();
+    expect((await activity(live, lastIdle)).entry.lifecycleState).toBe("running");
   });
 });

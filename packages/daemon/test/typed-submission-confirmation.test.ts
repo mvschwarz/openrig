@@ -35,6 +35,8 @@ type Seat = {
   draft?: string;
   /** When a writable tmux client was last active (epoch ms), or null when none is attached. */
   clientActivity?: () => number | null;
+  /** How many of the next Enters fail as a killed tmux client's does (nothing submitted). */
+  failedEnters?: number;
 };
 
 describe("a typed message to a Claude seat counts as taken on Claude's own report (#14)", () => {
@@ -42,7 +44,8 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   beforeEach(() => { db = createFullTestDb(); });
   afterEach(() => { db.close(); });
 
-  function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null }: Seat = {}) {
+  function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null,
+    failedEnters = 0 }: Seat = {}) {
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig("my-rig");
     const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime });
@@ -51,7 +54,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     sessionRegistry.updateBinding(node.id, { tmuxSession: SEAT });
     const hook = (rawEvent: string) => eventBus.emit({ type: "agent.activity", rigId: rig.id, nodeId: node.id, sessionName: SEAT, runtime,
       activity: { state: "running", reason: rawEvent, evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), eventAt: new Date().toISOString(), rawEvent } } as never);
-    const state = { composer: draft, lost, pastes: 0, label: "" };
+    const state = { composer: draft, lost, pastes: 0, label: "", failedEnters };
     const submitted: string[] = [];
     const calls: string[] = [];
     // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
@@ -82,6 +85,11 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         expect(keys).toEqual(["Enter"]);
         await at.adapterCheck?.();
         try { beforeInput?.(); } catch (error) { return { ok: false as const, code: (error as { code?: string }).code, message: String((error as Error).message) }; }
+        if (state.failedEnters > 0) {
+          state.failedEnters--;
+          calls.push("enter-failed");
+          return { ok: false as const, code: "unknown", message: "tmux did not answer within 30 s and its client was ended" };
+        }
         calls.push("enter");
         at.enter?.();
         if (otherHook) hook("Notification");
@@ -298,6 +306,20 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.calls).toEqual(["paste:hello there", "enter", "enter"]);
     expect(s.submitted).toEqual(["hello there"]);
   });
+  // A paste whose Enter failed (its tmux client ended at the deadline), or whose own write was unconfirmed and landed
+  // anyway, is OpenRig's own text in the box: the next send submits it on its own first, never joined to the next ask.
+  it.each([
+    ["an Enter that failed", { failedEnters: 1 }],
+  ] as const)("after %s, the next send submits OpenRig's earlier message on its own first", async (_label, failure) => {
+    const s = seat(failure);
+    const first = await send(s, "check 1: reply pong1v4");
+    expect(first).toMatchObject({ ok: false });
+    expect(s.submitted).toEqual([]);
+    const second = await send(s, "check 2: reply pong2v4");
+    expect(s.submitted).toEqual(["check 1: reply pong1v4", "check 2: reply pong2v4"]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
   it("a lost Enter while submitting OpenRig's leftover uses the same confirmation and bounded retries", async () => {
     const s = seat({ lost: 4 });
     expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
@@ -617,6 +639,80 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
     expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  // A frozen tmux server (a stopped or starved one): the paste's client is ended at its deadline, but a paste that reached
+  // the server before then shows up in the box once it answers. While it doesn't answer, the adapter's quick check says
+  // so (stillNotAnswering), and the box can't be read. Before, each later send was pasted after the first, and one Enter
+  // sent them all as one message.
+  const freeze = (s: ReturnType<typeof seat>) => {
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn>; capturePaneContent: ReturnType<typeof vi.fn>;
+      stillNotAnswering?: () => Promise<{ since: string; cause: string } | null> };
+    const original = tmux.capturePaneContent.getMockImplementation()!;
+    const f = { frozen: false, queued: "", unreadable: false };
+    tmux.sendText.mockImplementationOnce(async (_target: string, text: string) => {
+      s.calls.push(`paste-timeout:${text.split("\n")[0]}`);
+      f.frozen = true; f.queued = text;
+      return { ok: false as const, code: "send_failed", inputIssued: true,
+        message: "tmux did not answer within 30 s and its client was ended; the write may still have happened." };
+    });
+    tmux.capturePaneContent.mockImplementation(async (target: string, lines?: number) => {
+      if (f.frozen) throw new Error("tmux did not answer within 30 s");
+      if (f.unreadable) return "a screen with no input box on it\n";
+      return original(target, lines);
+    });
+    tmux.stillNotAnswering = async () => f.frozen ? { since: "2026-12-24T06:00:00.000Z", cause: "tmux did not answer within 5 s" } : null;
+    return { f, thaw: (landed: boolean) => { f.frozen = false; if (landed) { s.state.composer += f.queued; s.state.pastes++; } } };
+  };
+
+  it.each(["claude-code", "codex"])("%s: while a timed-out paste may still land, nothing more is typed; once it lands it is sent alone", async (runtime) => {
+    const s = seat({ runtime });
+    const { thaw } = freeze(s);
+    const first = await send(s, "check 1: reply pong1", undefined, () => true);
+    expect(first).toMatchObject({ ok: false, reason: "send_failed", inputPhase: "attempted" });
+    const during = await send(s, "check 2: reply pong2", undefined, () => true);
+    expect(during).toMatchObject({ ok: false, reason: "tmux_unavailable", sent: false, inputPhase: "not_reached" });
+    expect(during.error).toContain("is not answering");
+    expect(during.error).toContain("Nothing was typed into 'dev-impl@my-rig'");
+    expect(s.calls.filter((c) => c.startsWith("paste"))).toEqual(["paste-timeout:check 1: reply pong1"]);
+    thaw(true);
+    const after = await send(s, "check 3: reply pong3", undefined, () => true);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, after })).toEqual(["check 1: reply pong1", "check 3: reply pong3"]);
+    expect(after).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  it.each(["claude-code", "codex"])("%s: a timed-out paste that never landed is dropped once the box reads clear; the next send goes alone", async (runtime) => {
+    const s = seat({ runtime });
+    const { thaw } = freeze(s);
+    await send(s, "check 4: reply pong4", undefined, () => true);
+    thaw(false);
+    const after = await send(s, "check 5: reply pong5", undefined, () => true);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, after })).toEqual(["check 5: reply pong5"]);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.ownPasteSubmitted).toBeUndefined();
+  });
+
+  it("a person's own draft after a timed-out paste that never landed still follows the draft rules", async () => {
+    const s = seat();
+    const { thaw } = freeze(s);
+    await send(s, "check 6: reply pong6", undefined, () => false);
+    thaw(false); s.state.composer = "I am typing";
+    const after = await send(s, "check 7: reply pong7", undefined, () => false);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(s.submitted).toEqual([]);
+  });
+
+  // Unknown, so deliver and report: a box that can't be read from a server that answers settles nothing, so the next
+  // message goes, and says it may have joined the earlier one, rather than being refused.
+  it("a timed-out paste whose box can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 8: reply pong8", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    const after = await send(s, "check 9: reply pong9", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(s.submitted).toEqual(["check 9: reply pong9"]);
+    expect(after.warning).toContain("OpenRig's earlier message to 'dev-impl@my-rig' may still be in its input box (its paste wasn't confirmed, and the box couldn't be read): this message may have joined it.");
   });
 
 });

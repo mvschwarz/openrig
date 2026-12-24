@@ -207,6 +207,9 @@ function lifecycleToAggregate(lifecycle: ReturnType<typeof deriveRigLifecycleSta
     case "degraded":
     case "attention_required":
       return "partial";
+    // Recorded running, but its tmux server doesn't answer: not known up or down.
+    case "not_answering":
+      return "unknown";
     case "recoverable":
     case "stopped":
       return "down";

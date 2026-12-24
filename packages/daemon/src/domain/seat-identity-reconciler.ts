@@ -14,7 +14,8 @@ import { decodeTime } from "ulid";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { probeShowsNoServer, type TmuxAdapter } from "../adapters/tmux.js";
-import type { SeatIdentityVerdict } from "./types.js";
+import { tmuxNotAnswering } from "../adapters/tmux-diagnostics.js";
+import { TMUX_NOT_ANSWERING_REASON, type SeatIdentityVerdict } from "./types.js";
 import { SeatIdentityStore, SelfHostIdentityStore, sameVerdictContent } from "./seat-identity-store.js";
 import { RESERVED_HOST_IDS, validateHostRegistry } from "./hosts/hosts-registry-reader.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
@@ -167,6 +168,8 @@ type TimedNativeProof = NativeProcessObservation & { observedAt: string };
 export function tmuxUnavailableIdentity(input: {
   nodeId: string; runtime: string | null; sessionName: string; registeredPane: string | null; observedAt: string;
   db?: Database.Database; retainStopped?: boolean;
+  /** The server didn't answer at all (TMUX_NOT_ANSWERING_REASON), rather than answering with an error. */
+  notAnswering?: boolean;
 }): SeatIdentityVerdict {
   const stopped = input.db && input.retainStopped !== false && nodeSessionConfirmedMissing(input.db, input.nodeId)
     ? new SeatIdentityStore(input.db).getForNode(input.nodeId) : null;
@@ -174,7 +177,7 @@ export function tmuxUnavailableIdentity(input: {
     return { ...stopped, reason: "session_missing_tmux_unavailable", observedAt: input.observedAt };
   }
   return { nodeId: input.nodeId, verdict: "tmux_unavailable",
-    evidenceSource: null, reason: "tmux_unavailable", sessionName: input.sessionName, observedAt: input.observedAt,
+    evidenceSource: null, reason: input.notAnswering ? TMUX_NOT_ANSWERING_REASON : "tmux_unavailable", sessionName: input.sessionName, observedAt: input.observedAt,
     evidence: { registeredPane: input.registeredPane, observedPid: null, observedCommand: null, matchedLayer: null } };
 }
 
@@ -354,14 +357,29 @@ export class SeatIdentityReconciler {
     // the DB, treat it as a transient tmux blip and record `tmux_unavailable`
     // for legacy runtimes. Codex remains non-green without native evidence.
     let liveSessions: Set<string> | null = null;
+    let notAnswering = false;
     try {
       const sessions = await this.tmux.listSessions();
       liveSessions = new Set(sessions.map((s) => s.name));
-    } catch {
+    } catch (error) {
       liveSessions = null;
+      // The adapter confirmed the server doesn't answer (the listing ended at its deadline and a quick check got no
+      // answer, or it refused the call while the server read not answering).
+      notAnswering = tmuxNotAnswering(error) !== null;
     }
     const observedAt = this.now().toISOString();
     if (generation !== this.generation) return;
+    if (notAnswering) {
+      // Each seat's own probe would wait out the same deadline and can't show absence from a server that doesn't
+      // answer, so every running seat records not answering at once. A seat already confirmed stopped stays stopped.
+      for (const seat of seats) {
+        if (!this.selectionIsCurrent(seat)) continue;
+        this.store.upsert(tmuxUnavailableIdentity({ nodeId: seat.node_id, runtime: seat.runtime, sessionName: seat.session_name,
+          registeredPane: seat.tmux_pane, observedAt, db: this.db, notAnswering: true }));
+      }
+      await this.refreshBackgroundEvidence(seats, null, occupantGenerations, generation);
+      return;
+    }
     if (liveSessions === null || liveSessions.size === 0) {
       // An empty listing can't tell a blip from a server that's gone, but each seat's own probe can: tmux saying no
       // server runs on the daemon's socket, or a live server without the session, is positive absence, as rig down

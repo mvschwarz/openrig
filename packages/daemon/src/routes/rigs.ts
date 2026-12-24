@@ -475,7 +475,7 @@ rigsRoutes.post("/:id/archive", async (c) => {
       ? "attention_required"
       : entry.lifecycleState
   ));
-  if ((lifecycleState === "running" || lifecycleState === "degraded") && !force) {
+  if ((lifecycleState === "running" || lifecycleState === "degraded" || lifecycleState === "not_answering") && !force) {
     return c.json({
       error: {
         fact: `Rig '${rig.rig.name}' is ${lifecycleState} (it has live sessions).`,

@@ -1,0 +1,212 @@
+// A tmux server that stops answering. (A) A paste or key write is fenced on its own client being alive, so a write
+// whose client ended at its deadline can't run when the server answers again. (C) The adapter's quick check: a call
+// that ended at its deadline, or any call while the server reads not answering, asks it first; what it shows goes to
+// the reachability record, which holds delivery, and the wiring's return probe keeps a server that answers nothing lost.
+// Fakes only here (a recording `tmux` script, an injected exec); frozen-tmux-server-native.test.ts runs a real server.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { migrate } from "../src/db/migrate.js";
+import { TmuxAdapter, type ArgvExecFn } from "../src/adapters/tmux.js";
+import { execArgvCommand, setTmuxExecTimeoutMs, tmuxAnswerCheckMs, TMUX_ANSWER_CHECK_MS, TMUX_EXEC_TIMEOUT_MS } from "../src/adapters/tmux-exec.js";
+import { isTmuxDeadlineError, tmuxNotAnswering } from "../src/adapters/tmux-diagnostics.js";
+import { getDefaultOpenRigPath } from "../src/openrig-compat.js";
+import { RigDeliveryDrainStore } from "../src/domain/rig-delivery-drain.js";
+import { wireTerminalReachability } from "../src/domain/terminal-server-seats.js";
+import type { TerminalServerObservation } from "../src/domain/terminal-server-reachability.js";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-not-answering-"));
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); setTmuxExecTimeoutMs(); });
+
+const fencePath = () => path.resolve(getDefaultOpenRigPath(path.join("run", "tmux-staging", "openrig-write-fence")));
+
+/** A `tmux` on PATH that records its arguments, one call per line, and answers "ok". */
+function recordingTmux(name: string): { calls: () => string[][] } {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, "calls");
+  fs.writeFileSync(path.join(dir, "tmux"), `#!/bin/sh\nfor a in "$@"; do printf '%s\\037' "$a"; done >> "${log}"\necho >> "${log}"\necho ok\n`, { mode: 0o755 });
+  vi.stubEnv("PATH", `${dir}:/usr/bin:/bin`);
+  return { calls: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "").split("\n").filter(Boolean)
+    .map((line) => line.split("\u001f").filter((arg, i, all) => i < all.length - 1 || arg !== "")) };
+}
+
+describe.skipIf(process.platform === "win32")("A: a paste or key write runs only while its client is alive", () => {
+  it("leads paste-buffer and send-keys with a client-read load-buffer of the fence file, after the server flags", async () => {
+    const tmux = recordingTmux("fenced");
+    await execArgvCommand(["tmux", "-L", "seats", "paste-buffer", "-t", "%3", "-b", "openrig_b1", "-d", "-r", "-p"]);
+    await execArgvCommand(["tmux", "-L", "seats", "send-keys", "-t", "%3", "Enter"]);
+    const [paste, keys] = tmux.calls();
+    for (const [call, write] of [[paste!, ["paste-buffer", "-t", "%3", "-b", "openrig_b1", "-d", "-r", "-p"]], [keys!, ["send-keys", "-t", "%3", "Enter"]]] as const) {
+      expect(call.slice(0, 2)).toEqual(["-L", "seats"]);
+      expect(call[2]).toBe("load-buffer");
+      expect(call[3]).toBe("-b");
+      expect(call[4]).toMatch(/^openrig_fence_\d+_[0-9a-f]{32}$/);
+      expect(call.slice(5, 11)).toEqual([fencePath(), ";", "delete-buffer", "-b", call[4], ";"]);
+      expect(call.slice(11)).toEqual(write);
+    }
+    // One buffer name per write, so two writes at once never share one.
+    expect(paste![4]).not.toBe(keys![4]);
+    expect(fs.statSync(fencePath()).mode & 0o777).toBe(0o600);
+  });
+
+  it("leaves every other command as it was", async () => {
+    const tmux = recordingTmux("unfenced");
+    await execArgvCommand(["tmux", "capture-pane", "-p", "-t", "%3"]);
+    await execArgvCommand(["tmux", "load-buffer", "-b", "b", "/tmp/file"]);
+    await execArgvCommand(["tmux", "display-message", "-p", "#{pid}"]);
+    expect(tmux.calls()).toEqual([["capture-pane", "-p", "-t", "%3"], ["load-buffer", "-b", "b", "/tmp/file"], ["display-message", "-p", "#{pid}"]]);
+  });
+
+  it("a fence file that can't be made leaves the write unfenced, as before, and never refuses it", async () => {
+    const tmux = recordingTmux("no-fence");
+    fs.rmSync(fencePath(), { force: true });
+    fs.mkdirSync(fencePath(), { recursive: true }); // a directory where the file should be: it can't be written
+    try {
+      expect(await execArgvCommand(["tmux", "send-keys", "-t", "%3", "Enter"])).toBe("ok\n");
+      expect(tmux.calls()).toEqual([["send-keys", "-t", "%3", "Enter"]]);
+    } finally { fs.rmSync(fencePath(), { recursive: true, force: true }); }
+  });
+});
+
+/** An error as execArgvCommand throws for a client it ended at its deadline. */
+const deadline = (ms = TMUX_EXEC_TIMEOUT_MS) => Object.assign(new Error(`tmux did not answer within ${ms / 1000} s and its client was ended`),
+  { killed: true, signal: "SIGKILL", tmuxDeadlineMs: ms });
+
+/** A TmuxAdapter on an injected argv exec: `answers` decides whether the quick check (display-message) answers. */
+function adapterOn(opts: { answers: () => boolean; call?: (argv: string[], options?: { signal?: AbortSignal }) => Promise<string> }) {
+  const calls: string[] = [];
+  const exec: ArgvExecFn = Object.assign(async (argv: string[], options?: { timeoutMs?: number; signal?: AbortSignal }) => {
+    const command = argv[1]!;
+    calls.push(options?.timeoutMs !== undefined ? `${command} (${options.timeoutMs} ms)` : command);
+    if (command === "display-message" && options?.timeoutMs !== undefined) {
+      if (!opts.answers()) throw deadline(options.timeoutMs);
+      return "4242\n";
+    }
+    return opts.call ? opts.call(argv, options) : "";
+  }, { supportsEnvironment: true as const });
+  const adapter = new TmuxAdapter(async () => { throw new Error("the shell transport isn't used here"); }, undefined, exec);
+  const observed: TerminalServerObservation[] = [];
+  let held: { since: string; cause?: string } | null = null;
+  adapter.serverObserver = (observation) => {
+    observed.push(observation);
+    held = observation.reachable ? null : held ?? { since: "2026-12-24T06:00:00.000Z", cause: observation.cause };
+  };
+  adapter.serverNotAnswering = () => held;
+  return { adapter, calls, observed, hold: (since = "2026-12-24T06:00:00.000Z") => { held = { since, cause: "tmux did not answer within 5 s" }; } };
+}
+
+describe("C: the adapter's quick check", () => {
+  it("the check waits 5 s, or a third of a shorter deadline a test set", () => {
+    expect(TMUX_ANSWER_CHECK_MS).toBe(5_000);
+    expect(tmuxAnswerCheckMs()).toBe(5_000);
+    setTmuxExecTimeoutMs(1_500);
+    expect(tmuxAnswerCheckMs()).toBe(500);
+  });
+
+  it("a call that ends at its deadline asks the check; no answer marks the error not answering and tells the record", async () => {
+    const t = adapterOn({ answers: () => false, call: async () => { throw deadline(); } });
+    const thrown = await t.adapter.probeSession("seat@rig").catch((e: unknown) => e);
+    expect(isTmuxDeadlineError(thrown)).toBe(true);
+    expect(tmuxNotAnswering(thrown)).toMatchObject({ cause: "tmux did not answer within 5 s" });
+    expect(t.observed).toContainEqual({ reachable: false, cause: "tmux did not answer within 5 s" });
+    expect(t.calls).toContain("display-message (5000 ms)");
+  });
+
+  it("while the server reads not answering, a call the check finds still silent is refused unsent, at once", async () => {
+    const ran: string[] = [];
+    const t = adapterOn({ answers: () => false, call: async (argv) => { ran.push(argv[1]!); return ""; } });
+    t.hold();
+    const thrown = await t.adapter.probeSession("seat@rig").catch((e: unknown) => e);
+    expect(tmuxNotAnswering(thrown)).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
+    expect(isTmuxDeadlineError(thrown)).toBe(false);
+    expect((thrown as Error).message).toMatch(/^tmux is not answering \(no answer since 2026-12-24T06:00:00.000Z: .*\); nothing was sent to it\.$/);
+    expect(ran).toEqual([]);
+    // Callers at the same time, and right after, share that one check.
+    await Promise.all([t.adapter.probeSession("a@rig").catch(() => {}), t.adapter.probeSession("b@rig").catch(() => {})]);
+    expect(t.calls.filter((c) => c.startsWith("display-message"))).toHaveLength(1);
+    expect(await t.adapter.stillNotAnswering()).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
+  });
+
+  it("a call still waiting when a quick check gets no answer either is ended then, not at its deadline", async () => {
+    setTmuxExecTimeoutMs(1_500); // the check waits 0.5 s, and starts once a call has waited that long
+    let ended = false;
+    const t = adapterOn({ answers: () => false, call: (_argv, options) => new Promise<string>((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => { ended = true; reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })); });
+    }) });
+    const started = performance.now();
+    const thrown = await t.adapter.probeSession("seat@rig").catch((e: unknown) => e) as Error;
+    expect(ended).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1_400);
+    expect(isTmuxDeadlineError(thrown)).toBe(true);
+    expect(tmuxNotAnswering(thrown)).toMatchObject({ cause: "tmux did not answer within 0.5 s" });
+    expect(thrown.message).toMatch(/^tmux did not answer this call, nor a quick check, so its client was ended after [\d.]+ s; a write it carried ran before then or not at all\.$/);
+    expect(t.observed).toContainEqual({ reachable: false, cause: "tmux did not answer within 0.5 s" });
+  });
+
+  it("a slow call whose server answers the quick check is left to finish", async () => {
+    setTmuxExecTimeoutMs(1_500);
+    const t = adapterOn({ answers: () => true, call: async (argv) => {
+      if (argv[1] === "has-session") await new Promise((resolve) => setTimeout(resolve, 900));
+      return "";
+    } });
+    expect(await t.adapter.probeSession("seat@rig")).toEqual({ state: "present" });
+    expect(t.calls).toContain("display-message (500 ms)");
+  });
+
+  it("a check that answers ends the not-answering reading and lets the call through", async () => {
+    const ran: string[] = [];
+    const t = adapterOn({ answers: () => true, call: async (argv) => { ran.push(argv[1]!); return ""; } });
+    t.hold();
+    expect(await t.adapter.probeSession("seat@rig")).toEqual({ state: "present" });
+    expect(ran).toEqual(["has-session"]);
+    expect(t.observed[0]).toEqual({ reachable: true });
+    expect(await t.adapter.stillNotAnswering()).toBeNull();
+  });
+
+  it("with no reading held, a call runs with no check at all, and the shell transport is never checked", async () => {
+    const t = adapterOn({ answers: () => false, call: async () => "" });
+    expect(await t.adapter.probeSession("seat@rig")).toEqual({ state: "present" });
+    expect(t.calls).toEqual(["has-session"]);
+    const shell = new TmuxAdapter(async () => "");
+    shell.serverNotAnswering = () => ({ since: "2026-12-24T06:00:00.000Z", cause: "tmux did not answer within 5 s" });
+    expect(await shell.answersWithin()).toBe("unknown");
+    expect(await shell.probeSession("seat@rig")).toEqual({ state: "present" });
+  });
+});
+
+describe("C: the reachability wiring keeps a server that answers nothing lost", () => {
+  it("holds delivery to its seats while the return probe gets no answer, and ends the hold when it answers", async () => {
+    {
+      const db = new Database(":memory:");
+      migrate(db, ALL_MIGRATIONS);
+      db.prepare("INSERT INTO rigs (id, name) VALUES ('rig','rig')").run();
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('n1','rig','worker','claude-code','/tmp')").run();
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('s1','n1','worker@rig','running','2026-01-01 00:00:00')").run();
+      db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('b1','n1','tmux','worker@rig','%1')").run();
+      let answers = false;
+      const t = adapterOn({ answers: () => answers, call: async (argv) => argv[1] === "has-session" ? "" : "" });
+      const drains = new RigDeliveryDrainStore(db);
+      const reach = wireTerminalReachability({ db, adapter: t.adapter, drains, socket: "/tmp/seats.sock", emit: () => {},
+        drainPendingWakeIntents: async () => ({}), retryPromptWakes: () => {}, probeIntervalMs: 50, probeMaxIntervalMs: 200 });
+      try {
+        // A call that ended at its deadline, then a check with no answer.
+        t.adapter.serverObserver!({ reachable: false, cause: "tmux did not answer within 5 s" });
+        expect(reach.unreachable("/tmp/seats.sock")).toMatchObject({ cause: "tmux did not answer within 5 s" });
+        expect(drains.heldByTerminalServer("worker@rig")).toBe(true);
+        // The return probes get no answer: the loss and the hold stay (an unreadable probe would have ended them).
+        await expect.poll(() => t.calls.filter((c) => c.startsWith("display-message")).length, { timeout: 5_000 }).toBeGreaterThan(1);
+        expect(reach.unreachable("/tmp/seats.sock")).not.toBeNull();
+        expect(reach.snapshot().servers[0]?.state).toBe("unreachable");
+        expect(drains.heldByTerminalServer("worker@rig")).toBe(true);
+        answers = true;
+        await expect.poll(() => reach.unreachable("/tmp/seats.sock"), { timeout: 5_000 }).toBeNull();
+        expect(drains.heldByTerminalServer("worker@rig")).toBe(false);
+      } finally { reach.stop(); db.close(); }
+    }
+  });
+});

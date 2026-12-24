@@ -1,3 +1,20 @@
+/** Set by the tmux exec on the error of a client it ended at its deadline: that deadline, in ms. */
+export const TMUX_DEADLINE_MARK = "tmuxDeadlineMs";
+/** Set by the tmux adapter on an error once a quick check confirmed the server doesn't answer: when, and why. */
+export const TMUX_NOT_ANSWERING_MARK = "tmuxNotAnswering";
+
+/** tmux didn't answer a client within its deadline, and the client was ended (the server may run its command later). */
+export function isTmuxDeadlineError(error: unknown): boolean {
+  return typeof (error as Record<string, unknown> | null)?.[TMUX_DEADLINE_MARK] === "number";
+}
+
+/** The server's not-answering record carried by an error: set when the adapter confirmed it (a deadline, then a quick
+ *  check that got no answer) or refused a call while the server wasn't answering. Null for any other error. */
+export function tmuxNotAnswering(error: unknown): { since: string; cause: string } | null {
+  const mark = (error as Record<string, unknown> | null)?.[TMUX_NOT_ANSWERING_MARK] as { since?: unknown; cause?: unknown } | undefined;
+  return mark && typeof mark.since === "string" && typeof mark.cause === "string" ? { since: mark.since, cause: mark.cause } : null;
+}
+
 /** Injected executors may retain exec's one-line command wrapper instead of stderr. */
 export function tmuxDiagnosticStart(message: string): string {
   return message.replace(/^Command failed:[^\r\n]*\r?\n/, "");

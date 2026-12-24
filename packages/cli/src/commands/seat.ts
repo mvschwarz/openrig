@@ -383,7 +383,9 @@ function printHuman(status: SeatStatusResponse): void {
       : last ? `${last.state} on ${last.qitemId} at ${last.at}` : "none recorded"}. Work sent to it waits until that program reads its queue.`);
   } else {
     console.log(`Session: ${status.standby_stopped ? "standby (wakes for queued work)" : status.session_status === "running" && status.lifecycle_state === "attention_required"
-      ? "needs attention (its session record is running; rig ps shows it as att)" : display(status.session_status, "unknown")}`);
+      ? "needs attention (its session record is running; rig ps shows it as att)"
+      : status.lifecycle_state === "not_answering" ? "not answering (its session record is running, but its tmux server gives no answer)"
+      : display(status.session_status, "unknown")}`);
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
