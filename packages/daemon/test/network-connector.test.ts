@@ -696,9 +696,29 @@ describe("network connector", () => {
       // Red before: "The answer went without chart.png: missing or unreadable.", though the hub kept it. The bytes can't be
       // matched now, so the note says what the hub lists and that this OpenRig couldn't check it.
       expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
-        + "but this OpenRig couldn't read chart.png again to check it's the file it sent: missing or unreadable.");
+        + "but this OpenRig couldn't check that it's the file it sent: missing or unreadable.");
       // The requester's answer is the first close's, with no line about the file.
       expect(hub.items.get("hub-l4")!.resolution).toBe("The chart is attached.");
+    });
+
+    it("a close whose answer was lost, with its file replaced by another image before the retry, says what the hub lists, not that it doesn't list it", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-l5", chart);
+      hub.loseCloseAnswer.add("hub-l5");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      // A different, valid PNG at the same path: it's read and is an image, but its sha256 isn't the hub's copy's.
+      png(root, "chart.png", 120);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l5")!;
+      expect(kept).toHaveLength(1);
+      // Red before: "The answer went without chart.png: the hub's copy of the answer doesn't list it.", though it does.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't check that it's the file it sent: chart.png here now has different bytes.");
+      expect(hub.items.get("hub-l5")!.resolution).toBe("The chart is attached.");
     });
 
     it("a file name with a line break is said on one line, and the close still counts as this OpenRig's", async () => {
