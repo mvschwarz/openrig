@@ -880,6 +880,15 @@ Codex 0.164.0 alone, on fresh launches without tools.
   `CODEX_HOME`, read its login and fetch managed policy, as a Codex start does.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
+- On that plain `-s workspace-write` launch, and on a launch whose `codex_permissions` approval is `on-request` (fresh,
+  resume, fork, restore and an in-place restart), managed launches also pass `-c approvals_reviewer="user"`, so approval
+  requests come to you. Codex 0.180.0 otherwise hands them to automatic review, where a model approves or denies them,
+  for an OpenAI session with Codex's `guardian_approval` feature on, approval `on-request` and the workspace-write
+  sandbox, and a conversation started that way keeps it when resumed. When a config file Codex loads for the seat
+  (system, user, the selected profile's file or `[profiles.<name>]` table, a project `.codex/config.toml` or the managed
+  config) sets `approvals_reviewer`, that choice stands and the flag isn't passed. The resume command OpenRig prints for
+  a stopped seat carries the flag too; it goes by the seat's settings alone, so remove the flag there to keep a reviewer
+  your config names. Codex 0.180.0 lists this `-c` key as deprecated and shows a notice about it at startup.
 - When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
   or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
   an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at

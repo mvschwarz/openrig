@@ -1,6 +1,7 @@
 import { readNamedSessionCommand } from "./session-pane-lookup.js";
 import { codexEnvelopeArgs, codexResumeEnvelopeArgs, type CodexPermissionEnvelope } from "../domain/codex-rebuild-permissions.js";
 import { codexMemberEnvelope, codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { codexRetiredUntrusted, codexReviewerArg, codexUntrustedRetiredRefusal, type CodexLaunchApproval } from "../domain/codex-approvals.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
 import nodePath from "node:path";
@@ -1955,6 +1956,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ? checkedFork!.codexVersionResult
       : await this.resolveLaunchCodexVersion(binding, home);
     const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+    // A seat's own approval, or the one a rebuild carries. Codex 0.149.0 and later refuse untrusted in any form, so the
+    // launch says so here instead of stopping at Codex's argument check.
+    const explicitApproval = memberChoice ? codexPermissions?.approval : envelope?.approvalPolicy;
+    if (explicitApproval === "untrusted" && codexRetiredUntrusted(codexVersionResult.value)) {
+      return { ok: false, error: codexUntrustedRetiredRefusal(codexVersionResult.value!.trim()) };
+    }
     if (opts.mode === "fork" && !useCheckedFork) {
       const refusal = this.forkProfileRefusal(binding, codexPermissions, codexVersionResult);
       if (refusal) return { ok: false, error: refusal };
@@ -1994,8 +2001,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // An in-place restart reads the same files: it keeps the running `-p` (a profile change is drift it refuses).
     const conversationPlugin = await this.conversationPluginOff(home, { cwd: binding.cwd, profile, launchWrapper: binding.launchWrapper }, codexVersionResult);
     warnings.push(...conversationPlugin.notes);
+    // The floor and on-request name the person as the approvals reviewer, unless the seat's Codex config names one.
+    const reviewerArg = this.approvalsReviewerArg(home, { cwd: binding.cwd, profile },
+      explicitApproval ?? (!memberChoice && !envelope && codexNetworkDefaultApplies(appliedLaunch) ? "floor" : undefined));
     const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding)
-      + conversationPlugin.arg;
+      + conversationPlugin.arg + reviewerArg;
 
     const seatKey = binding.nodeId || name;
     let commitRetainedAddDirs: (() => void) | undefined;
@@ -3039,6 +3049,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         return { ...layer, state: "read" as const, content: this.fs.readFile(path) };
       } catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message.split("\n")[0]! }; }
     });
+  }
+
+  /** The launch argument naming the person as the seat's Codex approvals reviewer (codexReviewerArg), from the config files
+   *  Codex loads for the seat, as conversationPluginOff reads them. Restore's resume path reaches it through
+   *  `CodexResumeOptions.approvalsReviewerArg`. */
+  approvalsReviewerArg(home: string | undefined, seat: { cwd: string; profile?: string }, approval: CodexLaunchApproval | undefined): string {
+    if (approval !== "floor" && approval !== "on-request") return "";
+    const profile = seat.profile?.trim() || undefined;
+    return codexReviewerArg(approval, this.visibleConfigLayers(nodePath.dirname(this.resolveCodexConfigPath(home)), seat.cwd, profile), profile);
   }
 
   /**
