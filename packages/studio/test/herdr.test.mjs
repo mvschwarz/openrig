@@ -74,7 +74,7 @@ test("a viewer the host didn't admit gets 403 on /team/ws and never reaches the 
 // On the owner's OWN computer, "Open all terminals" asks Core to open every rig in Herdr on this
 // desktop (POST /api/terminal/open-all, the terminal token). Only the local Studio, only a browser at a loopback name with nothing proxying it, only
 // while Core says Herdr is there and running.
-async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0, preview = null } = {}) {
+async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0, preview = null, ps = null } = {}) {
   const seen = [];
   const core = http.createServer(async (req, res) => {
     let body = ""; for await (const c of req) body += c;
@@ -87,7 +87,7 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
     res.writeHead(200, { "content-type": "application/json" });
     if (req.url.startsWith("/api/terminal/status")) { if (statusDelay) await new Promise((r) => setTimeout(r, statusDelay)); return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] })); }
     if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
-    if (req.url === "/api/ps") return res.end(JSON.stringify([{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
+    if (req.url === "/api/ps") return res.end(JSON.stringify(ps ?? [{ rigId: "rig-01", name: "team" }, { rigId: "rig-02", name: "research" }]));
     if (req.url === "/api/terminal/open") return res.end(JSON.stringify({ ok: true, provider: "herdr", opened: ["a", "b", "c"], absent: [{ seat: "d" }] }));
     res.end("{}");
   });
@@ -241,6 +241,10 @@ test("the layout route says what's wrong and asks Core nothing it shouldn't: a b
   const down = await desk(t, { preview: "fail" });
   const r = await down.layout("research");
   assert.equal(r.status, 503); assert.match(r.body.why, /couldn't be read just now/);
+  // An inventory that answers 200 without a list wasn't read: "couldn't be read", never "that isn't a rig here".
+  const odd = await desk(t, { ps: { error: "busy" } });
+  const o = await odd.layout("team");
+  assert.equal(o.status, 503); assert.match(o.body.why, /rigs couldn't be read just now/);
 });
 
 test("terminalLayout is bounded: odd nodes are blanks, a ratio outside (0,1) is 0.5, a labelled leaf past the page's panes is a blank", () => {

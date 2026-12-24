@@ -17,7 +17,7 @@ const has = (hay, needle) => hay.indexOf(needle) >= 0;
 
 /** Opens a socket through terminalUpgrade to a fake Core; `typing` decides. Writes `head` with the upgrade and `later` after it.
  *  Returns every byte Core received. */
-async function through({ path, typing, head = Buffer.alloc(0), later = [], between = async () => {}, available = async () => true }) {
+async function through({ path, typing, head = Buffer.alloc(0), later = [], between = async () => {}, available = async () => true, roster = null }) {
   return await new Promise((resolve, reject) => {
     const got = [];
     const srv = net.createServer((s) => { s.on("data", (d) => got.push(d)); });
@@ -25,7 +25,7 @@ async function through({ path, typing, head = Buffer.alloc(0), later = [], betwe
     srv.listen(0, "127.0.0.1", async () => {
       const cfg = { port: 1234, origins: ["http://127.0.0.1:1234"], terminalWs: true, owner: { name: "Fixture" }, daemon: `http://127.0.0.1:${srv.address().port}` };
       let first = true;
-      const upgrade = terminalUpgrade(cfg, async () => ({ list: [{ seat: "lead@lab", available: first ? (first = false, true) : await available() }] }), undefined,
+      const upgrade = terminalUpgrade(cfg, async () => (first ? (first = false, { list: [{ seat: "lead@lab", available: true }] }) : roster ? await roster() : { list: [{ seat: "lead@lab", available: await available() }] }), undefined,
         async (id, seat) => ({ ok: true, seat, machine: { id } }), typing, { recheckMs: 0, readMs: 60 });
       const client = new PassThrough();
       await upgrade({ url: path, headers: { host: "127.0.0.1:1234", origin: "http://127.0.0.1:1234", "sec-websocket-key": "abcdefghijklmnop" } }, client, head);
@@ -89,10 +89,21 @@ test("a roster read that fails or is slow keeps the last known state: a busy mac
   assert.ok(has(slow, KEYS), "a read that never answers doesn't hold the key past the bound");
 });
 
-test("a slow roster is read once at a time: keys that arrive while a read runs wait on that read, not new ones", async () => {
+test("a slow roster is read once at a time: keys during a stalled read all reach Core, in order, with one read", async () => {
   let reads = 0;
-  await through({ path: LOCAL, later: [TEXT, KEYS, TEXT, KEYS], available: () => { reads++; return new Promise(() => {}); } });
+  const f = (n) => frame({ type: "text", text: `K${n}` }), frames = [1, 2, 3, 4, 5].map(f);
+  const got = await through({ path: LOCAL, later: frames, available: () => { reads++; return new Promise(() => {}); } });
   assert.equal(reads, 1, "one read in flight, however many keys came");
+  const at = frames.map((x) => got.indexOf(x));
+  assert.ok(at.every((i) => i >= 0), "every key reached Core (the last known state is running)");
+  assert.deepEqual([...at].sort((a, b) => a - b), at, "in the order they were typed");
+});
+
+test("a roster that answers 'the rig couldn't be read' keeps the last known state; only a readable 'not available' stops keys", async () => {
+  const got = await through({ path: LOCAL, later: [TEXT, SCROLL], roster: async () => ({ why: "Core is busy", list: [] }) });
+  assert.ok(has(got, TEXT), "an unreadable answer doesn't drop a running agent's keys");
+  const rigUnread = await through({ path: LOCAL, later: [KEYS], roster: async () => ({ list: [], unread: [{ rig: "lab", why: "busy" }] }) });
+  assert.ok(has(rigUnread, KEYS), "nor does the seat's rig listed as unread");
 });
 
 test("after a quit is seen, a failed read keeps 'not running': keys stay out of the shell", async () => {

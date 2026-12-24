@@ -3076,8 +3076,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const one = url.searchParams.get("rig") ?? "";
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
         const ps = await daemon("/api/ps");
-        const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
-        if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
+        // A readable inventory is a 200 with a list; anything else is "couldn't be read", never "that isn't a rig here".
+        const listed = ps.status === 200 && Array.isArray(ps.body);
+        const rig = (listed ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
+        if (!rig) return json(res, listed ? 404 : 503, { ok: false, why: listed ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
         const v = await daemon(`/api/terminal/preview?${new URLSearchParams({ view: `rig:${rig.rigId}`, provider: "herdr" })}`);
         const grids = Array.isArray(v.body?.grids) ? v.body.grids : null, pages = Array.isArray(v.body?.composed?.pages) ? v.body.composed.pages : null;
         if (v.status !== 200 || !grids || !pages) return json(res, 503, { ok: false, why: "Core's layout for this rig couldn't be read just now." });
@@ -3657,17 +3659,23 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       if (!a || !a.available) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
       let seen = { at: Date.now(), running: true };
-      // One roster read at a time: a read still running past readMs is the one later keys wait on (each again for at most readMs),
-      // and its answer, when it comes, is the new known state.
-      let inflight = null;
+      // One roster read at a time, with one budget (readMs) for that read: keys that come while it's within budget wait on it; once it's
+      // past its budget, later keys take the last known state at once, and the read still updates it when it lands. An answer that
+      // says the seat's rig couldn't be read (the test the socket uses when it opens) is no answer: the last known state stands.
+      let inflight = null, deadline = 0;
       const running = async () => {
         if (Date.now() - seen.at < recheckMs) return seen.running;
-        inflight ??= Promise.resolve().then(() => roster(viewer, id)).then((r) => !!r?.list?.find((x) => x.seat === id)?.available, () => null)
-          .then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
+        if (inflight && Date.now() >= deadline) return seen.running;
+        if (!inflight) {
+          deadline = Date.now() + readMs;
+          inflight = Promise.resolve().then(() => roster(viewer, id)).then((r) => {
+            const a = r?.list?.find((x) => x.seat === id);
+            return !a && rosterReadWhy(r, id) ? null : !!a?.available;
+          }, () => null).then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
+        }
         let timer;
-        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), readMs); });
+        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), Math.max(0, deadline - Date.now())); });
         const now = await Promise.race([inflight, late]).finally(() => clearTimeout(timer));
-        // null: no answer in time, or the read failed. The last known state stands.
         return now === null ? seen.running : now;
       };
       filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
