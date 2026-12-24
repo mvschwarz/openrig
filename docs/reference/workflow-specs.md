@@ -225,7 +225,8 @@ the exact command to close it,
 `rig workflow project --instance <id> --current-packet <packet> --exit <handoff|waiting|done|failed>`. A
 `handoff` gives `review` to `dev-reviewer@my-rig`. A `failed` review creates a new `fix` packet. A `handoff`
 from review creates the `merge` packet for the builder, parked on `human@kernel`, and the run shows `waiting`.
-After the person resolves it, the builder merges and closes with `--exit done`; the run is `completed`.
+After the person resolves it, the builder reads the recorded decision, because resolving records who answered, not
+approval. It merges only if the person approved, then closes with `--exit done`; the run is `completed`.
 
 ## Dependency graphs: fan-out and join
 
