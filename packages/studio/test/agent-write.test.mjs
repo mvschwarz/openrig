@@ -126,6 +126,27 @@ test("annotations: a mark the stored board holds keeps its stored by, or its abs
   assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, "by" in r ? r.by : "(none)"]), [["old", "(none)"], ["theirs", "reviewer@team"], ["fresh", SEAT]]);
 });
 
+// The runtime replaces a scope's whole board, and an agent's list is only its own marks: written as it came, it would erase the person's.
+// So a seat replaces only the marks stored as its own; everything else stays as stored, where it was.
+test("annotations: a seat replaces only its own marks; a person's, another agent's and an older unnamed mark stay as stored", async (t) => {
+  const person = { id: "h1", source: "human", note: "a person's box" }, other = { id: "o1", source: "agent", by: "reviewer@team", note: "another agent's" };
+  const legacy = { id: "l1", source: "agent", note: "an agent mark from before by" };
+  const h = await host(t, { board: [person, { id: "a1", source: "agent", by: SEAT, note: "mine, first" }, other, { id: "a2", source: "agent", by: SEAT, note: "mine, dropped" }, legacy] });
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [
+    { id: "a1", source: "agent", note: "mine, changed" },
+    { id: "h1", source: "agent", note: "claims the person's" },
+    { id: "o1", source: "agent", by: SEAT, note: "claims another agent's" },
+    { id: "l1", source: "agent", note: "claims the unnamed one" },
+    { id: "a3", source: "agent", by: "someone-else@team", note: "new" },
+  ] } });
+  assert.deepEqual(h.seen.at(-1).body.records, [
+    person, { id: "a1", source: "agent", note: "mine, changed", by: SEAT }, other, legacy, { id: "a3", source: "agent", note: "new", by: SEAT },
+  ], "the others as stored and in place, this seat's own mark replaced, the one it left out removed, a new one added with the seat");
+  // An empty list removes only this seat's marks.
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [] } });
+  assert.deepEqual(h.seen.at(-1).body.records, [person, other, legacy]);
+});
+
 test("a write that isn't a JSON object, or is empty, is refused with the contract's { ok: false, error }", async (t) => {
   const h = await host(t);
   for (const raw of ["[1,2]", "not json", ""]) {

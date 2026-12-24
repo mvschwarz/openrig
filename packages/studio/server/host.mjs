@@ -2624,9 +2624,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const raw = await readBody(req, 256 * 1024);
       let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
       if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, error: `${verb} write is not a JSON object — send the app contract's request as one` });
-      // A mark names the agent that made it (the contract's optional `by`, set by a host that knows the caller): a mark NEW to the stored
-      // board gets this seat if it's an agent's; a mark the board already holds keeps its stored `by`, or its absence, whatever the caller
-      // sent. So a later save never moves a mark, an older mark included, onto the agent that happened to carry it.
+      // A seat writes only its own marks. The runtime replaces a scope's whole board, so the board is read first and the agent's list is
+      // applied to the marks that are this seat's (stored with `by` = this seat); every other stored mark (a person's, another agent's, an
+      // older agent mark with no `by`) stays exactly as stored, where it was. In the agent's list: a mark new to the board is added, with
+      // this seat as `by` if it's an agent's (a caller's own `by` is ignored; a person's new mark gets none, so it isn't this seat's to
+      // remove later); one of this seat's own marks is replaced and keeps `by`; one of this seat's marks the list leaves out is removed;
+      // and a mark naming an id the board holds for someone else is ignored (the stored one stays). So no later write moves a mark onto
+      // the agent that happened to carry it, and an agent's write never erases anyone else's.
       let records = {};
       if (verb === "annotations" && Array.isArray(b.records)) {
         const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
@@ -2634,13 +2638,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         let held = null;
         try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const j = g.ok ? await g.json() : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
         if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds." });
-        const byId = new Map(held.filter((/** @type {any} */ x) => x && typeof x.id === "string").map((/** @type {any} */ x) => [x.id, x]));
-        records = { records: b.records.map((/** @type {any} */ r) => {
-          if (!r || typeof r !== "object") return r;
-          const { by: _sent, ...rest } = r, had = typeof r.id === "string" ? byId.get(r.id) : undefined;
-          if (had) return "by" in had ? { ...rest, by: had.by } : rest;
-          return r.source === "agent" ? { ...rest, by: seat } : rest;
-        }) };
+        const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
+        const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
+        const byId = new Map(held.filter((x) => idOf(x) !== null).map((/** @type {any} */ x) => [x.id, x]));
+        /** This seat's held marks as the write gives them, by id; then the marks new to the board, in the write's order. */
+        const replaced = new Map(), added = [];
+        for (const r of b.records) {
+          if (!r || typeof r !== "object" || Array.isArray(r)) { added.push(r); continue; }
+          const { by: _sent, ...rest } = r, k = idOf(r), had = k !== null ? byId.get(k) : undefined;
+          if (had) { if (mine(had)) replaced.set(k, { ...rest, by: seat }); continue; }
+          added.push(r.source === "agent" ? { ...rest, by: seat } : rest);
+        }
+        records = { records: [
+          ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) || k === null ? [x] : replaced.has(k) ? [replaced.get(k)] : []; }),
+          ...added,
+        ] };
       }
       // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
       body = JSON.stringify({ ...b, ...records, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });

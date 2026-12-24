@@ -13,6 +13,13 @@
 //   markup()     is markup on; onMarkup(fn), onSurface(fn), onRefresh(fn): subscriptions, each returning its unsubscribe
 // If the layer can't load (no apps runtime here, or it fails to attach), attachAnnotations answers null and draws nothing: the Apps
 // place works as before without it.
+//
+// Two things the layer can't see for itself, done here through its own hooks:
+//   - Another side's marks. The layer reads its board when an app opens (onSurface). While an app is on screen and the page is
+//     visible, this module reads that board again every BOARD_POLL_MS and, when it differs from what the page holds, fires the same
+//     onSurface event, so the layer reloads it its own way. Never while the person is drawing or editing a mark (see quiet() below).
+//   - The app's area changing size (the chat opening beside it): marks tied to an element are re-measured with the layer's refresh()
+//     once the stage has stopped resizing for RESIZE_SETTLE_MS.
 
 /** Where the apps runtime serves the SDK's layer (it loads /annotations.css itself, next to it). A variable, so it's a runtime path. */
 const LAYER = "/annotations.js";
@@ -21,22 +28,83 @@ export const MWORDS = Object.freeze({ markup: "Mark up", markupTitle: "Draw on t
 /** The SDK's board key: the app's id, or its id, a NUL, then its declared context. NUL can't appear in either, so two never collide. */
 export const scopeKey = (/** @type {string | null} */ id, /** @type {string | null} */ context) => (id ? (context ? `${id}\u0000${context}` : id) : null);
 
+/** How often the open app's board is read again, so another side's marks (an agent's, another page's) show while the person watches. */
+export const BOARD_POLL_MS = 2000;
+/** How long the app's area must stop changing size before marks are re-measured (the chat opening or closing beside it). */
+export const RESIZE_SETTLE_MS = 150;
+
+const markId = (/** @type {any} */ r) => (r && typeof r === "object" && typeof r.id === "string" ? r.id : null);
+/** JSON with its keys sorted, so two marks with the same fields compare equal whatever order they were written in. */
+const canon = (/** @type {any} */ v) => JSON.stringify(v, (_k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
+const copy = (/** @type {unknown[]} */ list) => JSON.parse(JSON.stringify(list));
+/** The same marks, in any order: order is the board's to keep, and a reload only for a new order would throw away the person's undo. */
+export const sameMarks = (/** @type {unknown[]} */ a, /** @type {unknown[]} */ b) => {
+  if (a.length !== b.length) return false;
+  const x = a.map(canon).sort(), y = b.map(canon).sort();
+  return x.every((v, i) => v === y[i]);
+};
+
+/**
+ * A page's save, applied to the board as it is now: only what this page changed since it last read the board. A mark the page added or
+ * changed (by id) takes its place on the board, or is added at the end; a mark the page held and no longer does is removed; every other
+ * mark (an agent's, another page's, one this page never saw) stays as the board has it. Marks with no id are matched by nothing, so the
+ * board's are kept and the page's are ignored (the layer gives every mark an id).
+ * @param {unknown[]} board the stored board now @param {unknown[]} base what this page last read (or saved) @param {unknown[]} mine its list now
+ */
+export function mergeBoard(board, base, mine) {
+  const byId = (/** @type {unknown[]} */ list) => new Map(list.flatMap((r) => { const k = markId(r); return k === null ? [] : [/** @type {[string, unknown]} */ ([k, r])]; }));
+  const before = byId(base), now = byId(mine);
+  const changed = new Map([...now].filter(([k, r]) => !before.has(k) || canon(before.get(k)) !== canon(r)));
+  const placed = new Set(), out = [];
+  for (const r of board) {
+    const k = markId(r);
+    if (k !== null && before.has(k) && !now.has(k)) continue;
+    if (k !== null && changed.has(k)) { if (!placed.has(k)) { out.push(changed.get(k)); placed.add(k); } continue; }
+    out.push(r);
+  }
+  for (const [k, r] of changed) if (!placed.has(k)) out.push(r);
+  return out;
+}
+
 /**
  * The store the SDK shell injects, on this Studio's /api/annotations (forwarded to the apps runtime). Reads are fresh (never the
  * shared cache: a cached answer would bring back marks someone just removed); a save that isn't confirmed throws, so it never looks
  * like one that worked.
+ *
+ * The layer saves its whole list, and that list is only what this page has seen: written as it is, it would erase a mark an agent
+ * added since. So a save reads the board again and applies only this page's own changes to it (mergeBoard), and a save whose read
+ * fails throws rather than writing blind. The store keeps, per board, what this page holds (the list it last read or saved): the base
+ * for the next save, and what the open-board poll compares the stored board with. held(), busy() and read() are this module's; the
+ * layer uses load and save.
  * @param {import("../../types").PlaceCtx} ctx @param {AbortSignal} [signal]
  */
 export function annotationStore(ctx, signal) {
+  /** @type {Map<string, unknown[]>} */ const held = new Map();
+  let saving = 0;
+  /** The stored board, or null when it couldn't be read. */
+  const read = async (/** @type {string} */ scope, /** @type {AbortSignal} */ sig = signal) => {
+    const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(sig ? { signal: sig } : {}) });
+    return Array.isArray(r?.records) ? /** @type {unknown[]} */ (r.records) : null;
+  };
   return {
     load: async (/** @type {string} */ scope) => {
-      const r = await ctx.api(`/api/annotations?scope=${encodeURIComponent(scope)}`, { fresh: true, ...(signal ? { signal } : {}) });
-      return Array.isArray(r?.records) ? r.records : [];
+      const records = (await read(scope)) ?? [];
+      held.set(scope, copy(records));
+      return records;
     },
     save: async (/** @type {string} */ scope, /** @type {unknown[]} */ records) => {
-      const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, records } });
-      if (r?.ok !== true) throw new Error(r?.why || r?.error || "annotations save failed");
+      saving++;
+      try {
+        const board = await read(scope);
+        if (!board) throw new Error("annotations save failed: the board couldn't be read first");
+        const r = await ctx.api("/api/annotations", { method: "POST", body: { scope, records: mergeBoard(board, held.get(scope) ?? [], records) } });
+        if (r?.ok !== true) throw new Error(r?.why || r?.error || "annotations save failed");
+        held.set(scope, copy(records));
+      } finally { saving--; }
     },
+    held: (/** @type {string} */ scope) => held.get(scope) ?? null,
+    busy: () => saving > 0,
+    read,
   };
 }
 
@@ -67,7 +135,11 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   // What each app declared (its context and nested target), with the frame it was declared in: Apps draws a new frame when an app is
   // opened again, and a new document hasn't declared anything yet.
   /** @type {Map<string, { frame: HTMLIFrameElement | null, context: string | null, target: string | null }>} */ const declared = new Map();
-  let markupOn = false, shown = activeId(), shownFrame = shown ? frameOf(shown) : null, layer = null, button = null, gone = false;
+  let markupOn = false, shown = activeId(), shownFrame = shown ? frameOf(shown) : null, /** @type {any} */ layer = null, button = null, gone = false;
+  // The page's own timers (a window's, so a test page can bring its own clock).
+  const timers = win && typeof win.setTimeout === "function" ? win : globalThis;
+  const later = (/** @type {() => void} */ fn, /** @type {number} */ ms) => timers.setTimeout(fn, ms);
+  const cancel = (/** @type {any} */ t) => { if (t != null) timers.clearTimeout(t); };
   const said = (/** @type {string | null} */ id) => { const d = id ? declared.get(id) : null; return d && d.frame === frameOf(id) ? d : null; };
   const each = (/** @type {Set<Function>} */ set, ...args) => { for (const fn of [...set]) { try { fn(...args); } catch (err) { console.error(err); } } };
 
@@ -140,6 +212,80 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   // Read by an agent driving this page, as on the SDK's own shell (annotate, list, remove, refresh).
   if (win) /** @type {any} */ (win).studioAnnotations = layer;
 
+  // Is the person drawing or editing a mark? The layer doesn't expose its draft or drag, so this reads the overlay the layer draws in:
+  //   - a pointer pressed on the overlay and not yet released (drawing a shape, or dragging a mark): pointerdown on the overlay sets it,
+  //     pointerup or pointercancel anywhere on the page clears it;
+  //   - a press, a release, a key or typed input on the overlay, or a key anywhere on the page while markup is on (the layer's
+  //     shortcuts: delete, undo, a tool), since the last poll: a reload waits a whole poll after the person last touched a mark, so it
+  //     never lands between a release and the save that follows it;
+  //   - the keyboard focus in a text field inside the overlay (the note being typed);
+  //   - a save of this page's still on its way.
+  let pressed = false, stirred = false;
+  const press = () => { pressed = true; stirred = true; };
+  const release = () => { if (pressed) { pressed = false; stirred = true; } };
+  const stir = () => { stirred = true; };
+  const stirKey = () => { if (markupOn) stirred = true; };
+  const typing = () => {
+    const el = /** @type {any} */ (doc?.activeElement);
+    if (!el || !overlay.contains?.(el)) return false;
+    return el.isContentEditable === true || el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+  };
+  const quiet = () => !pressed && !stirred && !typing() && !store?.busy();
+  overlay.addEventListener?.("pointerdown", press, true);
+  overlay.addEventListener?.("keydown", stir, true);
+  overlay.addEventListener?.("input", stir, true);
+  win?.addEventListener?.("pointerup", release, true);
+  win?.addEventListener?.("pointercancel", release, true);
+  win?.addEventListener?.("keydown", stirKey, true);
+
+  // The open app's board, read again while it's on screen. One read at a time, one timer at a time; it runs only with a store (a
+  // runtime that persists marks), an app shown and the page visible, and stops when the page hides, the app changes or this goes.
+  let pollTimer = /** @type {any} */ (null), pollGen = 0, /** @type {AbortController | null} */ pollRead = null;
+  const visible = () => doc?.visibilityState !== "hidden";
+  const stopPoll = () => { pollGen++; cancel(pollTimer); pollTimer = null; pollRead?.abort(); pollRead = null; };
+  const schedulePoll = () => {
+    cancel(pollTimer); pollTimer = null;
+    if (gone || !store || !activeId() || !visible()) return;
+    const gen = pollGen;
+    pollTimer = later(() => { pollTimer = null; if (gen === pollGen) void pollOnce(gen); }, BOARD_POLL_MS);
+  };
+  const startPoll = () => { stopPoll(); schedulePoll(); };
+  const pollOnce = async (/** @type {number} */ gen) => {
+    const id = activeId(), scope = shell.scope();
+    if (gone || !store || !id || !scope || !visible()) return;
+    // Busy: no read this time; the next poll looks again.
+    if (!quiet()) { stirred = false; return schedulePoll(); }
+    const ac = new AbortController(); pollRead = ac;
+    /** @type {unknown[] | null} */ let board = null;
+    try { board = await store.read(scope, ac.signal); } catch { board = null; }
+    if (pollRead === ac) pollRead = null;
+    if (gen !== pollGen || gone) return;
+    const mine = store.held(scope);
+    // Reload only the board read for the app still shown, against what the page holds (nothing yet: the layer is still loading), and
+    // only if the person is still not drawing (the read took a moment).
+    if (board && mine && activeId() === id && shell.scope() === scope && quiet() && !sameMarks(board, mine)) each(surfaceListeners, id);
+    schedulePoll();
+  };
+  const onVisibility = () => { if (visible()) startPoll(); else stopPoll(); };
+  doc?.addEventListener?.("visibilitychange", onVisibility);
+  // While marking, Esc is the layer's (it puts the drawing tool down): marked handled before the shell's own Esc listener sees it, so
+  // it doesn't also close the conversation beside the app. The layer still gets it: this neither stops nor swallows the key.
+  const escapeForLayer = (/** @type {KeyboardEvent} */ e) => { if (markupOn && e.key === "Escape") e.preventDefault(); };
+  win?.addEventListener?.("keydown", escapeForLayer, true);
+
+  // The app's area resized (the chat opened or closed beside it, the window changed): re-measure once it has settled.
+  let settleTimer = /** @type {any} */ (null), /** @type {ResizeObserver | null} */ resized = null;
+  const RO = /** @type {any} */ (win)?.ResizeObserver ?? globalThis.ResizeObserver;
+  if (typeof RO === "function") {
+    try {
+      resized = new RO(() => {
+        cancel(settleTimer);
+        settleTimer = later(() => { settleTimer = null; if (!gone) { try { layer?.refresh?.(); } catch (err) { console.error(err); } } }, RESIZE_SETTLE_MS);
+      });
+      resized?.observe(stage);
+    } catch { resized = null; }
+  }
+
   // The Mark up button, in the slot Apps gives it. Drawn again if Apps hands a new slot; removed if it hands none.
   const unslot = onMarkupButton((el) => {
     if (gone) return;
@@ -162,6 +308,8 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (markupOn) setMarkup(false, shown);
       shown = id; shownFrame = frame;
       each(surfaceListeners, id);
+      // The poll follows the app on screen: the one left stops, the next one (if any) starts.
+      startPoll();
     },
     /**
      * An app's message to the shell. Call it only with messages from this Studio's own origin; when `source` is given, only the app shown
@@ -191,6 +339,16 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       if (gone) return;
       if (markupOn) tell(activeId(), { t: "markup", on: false });
       gone = true;
+      stopPoll(); cancel(settleTimer); settleTimer = null;
+      try { resized?.disconnect(); } catch { /* already gone */ }
+      doc?.removeEventListener?.("visibilitychange", onVisibility);
+      win?.removeEventListener?.("keydown", escapeForLayer, true);
+      overlay.removeEventListener?.("pointerdown", press, true);
+      overlay.removeEventListener?.("keydown", stir, true);
+      overlay.removeEventListener?.("input", stir, true);
+      win?.removeEventListener?.("pointerup", release, true);
+      win?.removeEventListener?.("pointercancel", release, true);
+      win?.removeEventListener?.("keydown", stirKey, true);
       try { layer?.detach?.(); } catch (err) { console.error(err); }
       if (win && /** @type {any} */ (win).studioAnnotations === layer) delete /** @type {any} */ (win).studioAnnotations;
       button?.remove(); button = null;
@@ -202,5 +360,6 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     },
   };
   signal?.addEventListener("abort", () => api.destroy(), { once: true });
+  startPoll();
   return api;
 }

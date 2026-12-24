@@ -96,6 +96,23 @@ describe("rig studio drive|focus|annotate", () => {
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);
   });
 
+  // An agent writes only its own marks, and anchors them to an element: a mark placed by x and y slips when the app's layout changes.
+  it("annotate's help says it replaces this agent's own marks, and its example anchors a mark to a selector", async () => {
+    const annotate = (await load()).studioCommand(fake().client).commands.find((c) => c.name() === "annotate");
+    let help = "";
+    annotate?.configureOutput({ writeOut: (s: string) => { help += s; } });
+    annotate?.outputHelp();
+    // The description is wrapped to the terminal's width: read it as one line.
+    const words = help.replace(/\s+/g, " ");
+    expect(words).toMatch(/replaces this agent's own marks in that scope/);
+    expect(words).not.toMatch(/replaces that scope's marks/);
+    const example = help.split("\n").find((line) => line.trim().startsWith("rig studio annotate ")) ?? "";
+    expect(example).not.toBe("");
+    const body = JSON.parse(example.slice(example.indexOf("'") + 1, example.lastIndexOf("'")));
+    expect(body.records[0]).toMatchObject({ selector: "#publish", status: "anchored" });
+    expect(body.records[0].anchor).toBeUndefined();
+  });
+
   it("says a refusal in Studio's words and fails", async () => {
     await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "drive", "quickstart", "{}");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);

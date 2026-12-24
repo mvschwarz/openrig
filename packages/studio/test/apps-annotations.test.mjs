@@ -40,10 +40,34 @@ test("with an apps runtime, GET /annotations.js and /annotations.css reach it an
 });
 
 // ---- a small page ----------------------------------------------------------------------------------------------------------------------------
+// Events on a fake node or window: listeners by type, and fire() to call them.
+const events = (o) => Object.assign(o, {
+  on: {},
+  addEventListener(t, fn) { (o.on[t] ??= []).push(fn); },
+  removeEventListener(t, fn) { o.on[t] = (o.on[t] ?? []).filter((f) => f !== fn); },
+  fire(t, e = {}) { for (const fn of [...(o.on[t] ?? [])]) fn(e); },
+});
+const flush = () => new Promise((r) => setImmediate(r));
+// The page has its own clock (the module uses the window's timers): advance(ms) runs what falls due, letting each read finish.
 function page() {
-  const win = { location: { origin: ORIGIN, href: `${ORIGIN}/apps/board` }, getComputedStyle: (el) => ({ position: el.computed ?? "static" }) };
-  const doc = { defaultView: win, links: [], createElement: (tag) => node(tag, doc), querySelector: (sel) => (sel === "link[data-studio-annotations]" ? doc.links[0] ?? null : null) };
-  return { win, doc };
+  const clock = { now: 0, seq: 0, timers: /** @type {{ id: number, at: number, fn: () => void }[]} */ ([]) };
+  const observers = [];
+  const win = events({ location: { origin: ORIGIN, href: `${ORIGIN}/apps/board` }, getComputedStyle: (el) => ({ position: el.computed ?? "static" }),
+    setTimeout(fn, ms) { const id = ++clock.seq; clock.timers.push({ id, at: clock.now + ms, fn }); return id; },
+    clearTimeout(id) { clock.timers = clock.timers.filter((t) => t.id !== id); },
+    ResizeObserver: class { constructor(cb) { this.cb = cb; this.targets = []; this.disconnected = false; observers.push(this); } observe(el) { this.targets.push(el); } disconnect() { this.disconnected = true; } } });
+  const doc = events({ defaultView: win, links: [], visibilityState: "visible", activeElement: null, createElement: (tag) => node(tag, doc), querySelector: (sel) => (sel === "link[data-studio-annotations]" ? doc.links[0] ?? null : null) });
+  const advance = async (ms) => {
+    const end = clock.now + ms;
+    for (;;) {
+      await flush();
+      const due = clock.timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      clock.timers = clock.timers.filter((t) => t !== due); clock.now = due.at; due.fn();
+    }
+    clock.now = end; await flush();
+  };
+  return { win, doc, clock, observers, advance };
 }
 function node(tag, doc) {
   const el = {
@@ -52,7 +76,9 @@ function node(tag, doc) {
     setAttribute(k, v) { el.attrs[k] = String(v); }, getAttribute(k) { return el.attrs[k] ?? null; },
     append(...kids) { for (const k of kids) { k.parentNode = el; el.children.push(k); } },
     remove() { if (el.parentNode) { el.parentNode.children = el.parentNode.children.filter((k) => k !== el); el.parentNode = null; } },
-    addEventListener(t, fn) { (el.on[t] ??= []).push(fn); }, click() { for (const fn of el.on.click ?? []) fn(); },
+    addEventListener(t, fn) { (el.on[t] ??= []).push(fn); }, removeEventListener(t, fn) { el.on[t] = (el.on[t] ?? []).filter((f) => f !== fn); },
+    fire(t, e = {}) { for (const fn of [...(el.on[t] ?? [])]) fn(e); }, click() { for (const fn of el.on.click ?? []) fn(); },
+    contains(other) { return other === el || el.children.some((k) => k.contains?.(other)); },
   };
   return el;
 }
@@ -62,40 +88,58 @@ function frame(src, inner = null) {
 }
 // The SDK layer's attach shape, recording what it was given and hears.
 function fakeLayer({ throws = false } = {}) {
-  const seen = { shell: null, opts: null, markups: [], surfaces: [], refreshes: 0, loads: [], detached: false };
+  const seen = { shell: null, opts: null, markups: [], surfaces: [], refreshes: 0, refreshCalls: 0, loads: [], detached: false };
+  // Like the SDK layer: a board is read when an app opens (onSurface), and only for a scope.
+  const load = (shell, opts) => { if (opts.store && shell.scope()) seen.loads.push(opts.store.load(shell.scope())); };
   return { seen, mod: { attach(shell, opts) {
     if (throws) throw new TypeError("annotations need a studioShell with overlay, active(), onMarkup(), and onSurface()");
     seen.shell = shell; seen.opts = opts;
     shell.onMarkup((on) => seen.markups.push(on));
-    shell.onSurface((id) => { seen.surfaces.push(id); if (opts.store) seen.loads.push(opts.store.load(shell.scope())); });
+    shell.onSurface((id) => { seen.surfaces.push(id); load(shell, opts); });
     shell.onRefresh?.(() => { seen.refreshes++; });
-    if (opts.store) seen.loads.push(opts.store.load(shell.scope()));
-    return { detach() { seen.detached = true; }, refresh() {} };
+    load(shell, opts);
+    return { detach() { seen.detached = true; }, refresh() { seen.refreshCalls++; } };
   } } };
 }
-function api({ capable = true, persistence = "file", saveOk = true } = {}) {
-  const calls = [];
+const M1 = { id: "m1", source: "agent", by: "builder@team", note: "Tighten this" };
+// The runtime's boards, per scope (a scope never written reads as M1 alone); a confirmed write replaces that board, as the runtime does.
+function api({ capable = true, persistence = "file", saveOk = true, readOk = true, boards = {}, holdWrites = false } = {}) {
+  const calls = [], held = new Map(Object.entries(boards));
+  // holdWrites: a write waits until release(), as one still on its way.
+  let release = () => {}; const gate = holdWrites ? new Promise((r) => { release = r; }) : null;
+  const copy = (v) => JSON.parse(JSON.stringify(v));
   const fn = async (p, init = {}) => {
     calls.push({ path: p, ...init });
     if (p === "/api/contract") return { ok: true, capabilities: capable ? ["annotations.read", "annotations.write"] : ["annotations.read"], annotations: { persistence, scopes: 0, writes: 0 } };
-    if (p.startsWith("/api/annotations?scope=")) return { ok: true, scope: decodeURIComponent(p.split("=")[1]), records: [{ id: "m1", source: "agent", by: "builder@team", note: "Tighten this" }] };
-    if (p === "/api/annotations") return saveOk ? { ok: true, scope: init.body.scope, records: init.body.records } : { ok: false, status: 400, why: "annotations write names no scope" };
+    if (p.startsWith("/api/annotations?scope=")) {
+      if (!readOk) return { ok: false, status: 502, why: "The apps runtime isn't answering." };
+      const scope = decodeURIComponent(p.split("=")[1]);
+      return { ok: true, scope, records: copy(held.has(scope) ? held.get(scope) : [M1]) };
+    }
+    if (p === "/api/annotations") {
+      if (!saveOk) return { ok: false, status: 400, why: "annotations write names no scope" };
+      if (gate) await gate;
+      held.set(init.body.scope, copy(init.body.records));
+      return { ok: true, scope: init.body.scope, records: init.body.records };
+    }
     return { ok: false, status: 404 };
   };
-  return { fn, calls };
+  const reads = () => calls.filter((c) => c.path.startsWith("/api/annotations?")).length;
+  const writes = () => calls.filter((c) => c.path === "/api/annotations");
+  return { fn, calls, reads, writes, release: () => release(), board: (scope) => held.get(scope), setBoard: (scope, records) => { held.set(scope, copy(records)); } };
 }
 async function setup(o = {}) {
-  const { win, doc } = page();
+  const { win, doc, clock, observers, advance } = page();
   const stage = node("div", doc), slot = node("span", doc);
   const frames = { board: frame(`${ORIGIN}/surfaces/board.html`, o.inner ?? null), notes: frame(`${ORIGIN}/surfaces/notes.html`), own: frame("https://shop.example.com/") };
-  let current = o.start ?? "board";
+  let current = o.start === undefined ? "board" : o.start;
   const layer = fakeLayer(o.layer), a = api(o.api), ac = new AbortController();
   let slotted = 0;
   const handle = await (await host()).attachAnnotations({
     stage, frameOf: (id) => frames[id] ?? null, activeId: () => current, ctx: /** @type {any} */ ({ api: a.fn }), signal: ac.signal,
     onMarkupButton: (cb) => { slotted++; cb(slot); }, importLayer: o.importLayer ?? (async () => layer.mod),
   });
-  return { handle, stage, slot, frames, layer, api: a, ac, doc, win, slotted: () => slotted, show: (id) => { current = id; } };
+  return { handle, stage, slot, frames, layer, api: a, ac, doc, win, clock, observers, advance, slotted: () => slotted, show: (id) => { current = id; } };
 }
 
 // ---- the module ---------------------------------------------------------------------------------------------------------------------------------
@@ -113,7 +157,7 @@ test("it loads the layer and gives it the shell: an overlay over the stage, the 
   assert.equal(s.win.studioAnnotations !== undefined, true, "the layer's handle, as on the SDK's own shell");
 });
 
-test("the store is this Studio's /api/annotations: a fresh scoped read, a whole-board write, and a refused write throws", async () => {
+test("the store is this Studio's /api/annotations: a fresh scoped read, a write of the board, and a refused write throws", async () => {
   const s = await setup();
   const records = await s.layer.seen.loads[0];
   assert.deepEqual(records, [{ id: "m1", source: "agent", by: "builder@team", note: "Tighten this" }], "records come back as stored, by and all");
@@ -123,7 +167,7 @@ test("the store is this Studio's /api/annotations: a fresh scoped read, a whole-
   const write = s.api.calls.find((c) => c.path === "/api/annotations");
   assert.equal(write.method, "POST"); assert.deepEqual(write.body, { scope: "board", records: [{ id: "m2", shape: "circle" }] });
   const { annotationStore } = await host();
-  const refused = annotationStore(/** @type {any} */ ({ api: api({ saveOk: false }).fn }));
+  const refused = annotationStore(/** @type {any} */ ({ api: api({ saveOk: false, boards: { "": [] } }).fn }));
   await assert.rejects(refused.save("", []), /names no scope/);
   // A NUL in the key goes over the wire encoded.
   const a = api(); await annotationStore(/** @type {any} */ ({ api: a.fn })).load("board\u0000page-2");
@@ -146,6 +190,18 @@ test("Mark up: a button in Apps' slot; pressing it turns markup on, tells the la
   assert.deepEqual(s.frames.board.posted, [[{ t: "markup", on: true }, ORIGIN]], "to the app's window, at this Studio's origin");
   b.click();
   assert.deepEqual(s.frames.board.posted.at(-1), [{ t: "markup", on: false }, ORIGIN]); assert.deepEqual(s.layer.seen.markups, [true, false]);
+});
+
+// While marking, Esc is the layer's (it puts the drawing tool down). The shell closes a drawer on an Esc nobody handled, so without this
+// the same key would also close the conversation beside the app. Marked handled only while markup is on; the key still reaches the layer.
+test("Esc while marking is marked handled, so the chat beside the app stays open; with markup off it isn't touched", async () => {
+  const s = await setup();
+  const key = () => { const e = { key: "Escape", defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }; s.win.fire("keydown", e); return e; };
+  assert.equal(key().defaultPrevented, false, "markup off: Esc is the shell's");
+  s.slot.children[0].click();
+  assert.equal(key().defaultPrevented, true, "markup on: Esc is the layer's");
+  s.handle.destroy();
+  assert.equal(key().defaultPrevented, false, "gone with the layer");
 });
 
 test("an app on another origin is never sent the markup message", async () => {
@@ -241,4 +297,175 @@ test("when the layer can't load or attach, there's no layer, no button and nothi
       assert.equal(s.stage.style.position, undefined);
     } finally { console.warn = warn; }
   }
+});
+
+// ---- another side's marks, while the app is open -------------------------------------------------------------------------------------------
+const AGENT = { id: "a1", source: "agent", by: "designer@team", note: "Say Publish" };
+
+test("an agent's mark shows on the open app without a reload: the board is read again every 2 s and the layer reloads it when it changed", async () => {
+  const { BOARD_POLL_MS } = await host();
+  assert.equal(BOARD_POLL_MS, 2000);
+  const s = await setup();
+  await s.layer.seen.loads[0];
+  const reads = s.api.reads();
+  await s.advance(2000);
+  assert.equal(s.api.reads(), reads + 1, "one fresh read of the open board");
+  assert.equal(s.api.calls.filter((c) => c.path.startsWith("/api/annotations?")).at(-1).fresh, true);
+  assert.deepEqual(s.layer.seen.surfaces, [], "the same board: nothing reloads, and the person's undo stays");
+  s.api.setBoard("board", [M1, AGENT]);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "a changed board goes through the layer's own reload (onSurface)");
+  assert.deepEqual(await s.layer.seen.loads.at(-1), [M1, AGENT], "and the layer reads the board with the agent's mark");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "once shown, it isn't reloaded again");
+  // The same marks in another order are the same board.
+  s.api.setBoard("board", [AGENT, M1]);
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"]);
+  s.handle.destroy();
+});
+
+test("never while the person is drawing or editing: a pressed pointer, activity since the last poll, or typing a note holds the reload", async () => {
+  const s = await setup(), overlay = s.layer.seen.shell.overlay;
+  await s.layer.seen.loads[0];
+  s.api.setBoard("board", [M1, AGENT]);
+  // Drawing: the pointer goes down on the overlay and stays down.
+  overlay.fire("pointerdown");
+  const reads = s.api.reads();
+  await s.advance(6000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "no reload while a pointer is pressed");
+  assert.equal(s.api.reads(), reads, "and no read either");
+  // Released: the save that follows a stroke gets a whole poll before any reload.
+  s.win.fire("pointerup");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "the poll right after the release waits");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "then the board reloads");
+  // Typing a note: the focus is in a text field inside the overlay.
+  const note = s.doc.createElement("input"); overlay.append(note); s.doc.activeElement = note;
+  s.api.setBoard("board", [M1]);
+  await s.advance(6000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "no reload while a note is being typed");
+  s.doc.activeElement = null;
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board"]);
+  // A key while markup is on (the layer's shortcuts) is activity too.
+  s.slot.children[0].click();
+  s.api.setBoard("board", [M1, AGENT]);
+  s.win.fire("keydown");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board"], "a shortcut just pressed holds this poll");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board", "board"]);
+  s.handle.destroy();
+});
+
+test("a save still on its way holds the reload; once it's confirmed, the merged board shows", async () => {
+  const s = await setup({ api: { holdWrites: true } }), store = s.layer.seen.opts.store;
+  await s.layer.seen.loads[0];
+  s.api.setBoard("board", [M1, AGENT]);
+  const saving = store.save("board", [M1, { id: "h1", source: "human", note: "mine" }]);
+  await s.advance(0);
+  assert.equal(s.api.writes().length, 1, "the write was sent and hasn't been answered");
+  const reads = s.api.reads();
+  await s.advance(6000);
+  assert.deepEqual(s.layer.seen.surfaces, [], "no reload while it's on its way");
+  assert.equal(s.api.reads(), reads, "and no poll read");
+  s.api.release(); await saving;
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "the board now holds the agent's mark the page never had: it reloads");
+  assert.deepEqual(await s.layer.seen.loads.at(-1), [M1, AGENT, { id: "h1", source: "human", note: "mine" }]);
+  s.handle.destroy();
+});
+
+test("the poll runs only while an app is on screen and the page is visible; it stops on hide, on switching apps and on destroy", async () => {
+  // Nothing on screen: no reads at all.
+  const none = await setup({ start: null });
+  await none.advance(10000);
+  assert.equal(none.api.reads(), 0, "no app shown: no board is read");
+  none.handle.destroy();
+
+  const s = await setup();
+  await s.layer.seen.loads[0];
+  let reads = s.api.reads();
+  // Hidden: the timer stops; nothing is read while the page can't be seen.
+  s.doc.visibilityState = "hidden"; s.doc.fire("visibilitychange");
+  await s.advance(10000);
+  assert.equal(s.api.reads(), reads, "hidden: no reads");
+  assert.equal(s.clock.timers.length, 0, "and no timer left");
+  s.doc.visibilityState = "visible"; s.doc.fire("visibilitychange");
+  await s.advance(2000);
+  assert.equal(s.api.reads(), reads + 1, "visible again: the poll picks up");
+  // Switching apps: the next app's board is the one read.
+  s.show("notes"); s.handle.setActive("notes");
+  await s.layer.seen.loads.at(-1);
+  reads = s.api.reads();
+  await s.advance(2000);
+  assert.equal(s.api.reads(), reads + 1);
+  assert.equal(s.api.calls.filter((c) => c.path.startsWith("/api/annotations?")).at(-1).path, "/api/annotations?scope=notes");
+  assert.equal(s.clock.timers.length, 1, "one timer, for the app on screen");
+  // Nothing shown any more.
+  s.show(null); s.handle.setActive(null);
+  reads = s.api.reads();
+  await s.advance(10000);
+  assert.equal(s.api.reads(), reads, "no app: the poll stops");
+  // Destroyed: no timer, no reads, no listeners left.
+  s.show("board"); s.handle.setActive("board");
+  assert.equal(s.clock.timers.length, 1);
+  s.handle.destroy();
+  assert.equal(s.clock.timers.length, 0, "destroy clears the timer");
+  reads = s.api.reads();
+  s.doc.fire("visibilitychange");
+  await s.advance(10000);
+  assert.equal(s.api.reads(), reads, "nothing is read after destroy, even on visibilitychange");
+  assert.deepEqual(s.doc.on.visibilitychange, [], "its listener is gone");
+});
+
+// ---- saves keep the other side's marks -----------------------------------------------------------------------------------------------------
+test("a page's save applies only what it changed since its last read: an agent's mark added meanwhile is kept, not erased", async () => {
+  const s = await setup({ api: { boards: { board: [AGENT] } } }), store = s.layer.seen.opts.store;
+  assert.deepEqual(await s.layer.seen.loads[0], [AGENT], "the page holds the agent's mark");
+  // Meanwhile another agent marks the app; the page never saw it.
+  const LATER = { id: "a2", source: "agent", by: "reviewer@team", note: "Too tight" };
+  s.api.setBoard("board", [AGENT, LATER]);
+  // The person draws a box: the layer saves its whole list.
+  const BOX = { id: "h1", source: "human", shape: "rect", note: "Bigger" };
+  await store.save("board", [AGENT, BOX]);
+  assert.deepEqual(s.api.board("board"), [AGENT, LATER, BOX], "the mark the page never saw stays; the person's box is added");
+  // The person deletes the agent's mark and moves their box: only those two change.
+  const MOVED = { ...BOX, anchor: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } };
+  await store.save("board", [MOVED]);
+  assert.deepEqual(s.api.board("board"), [LATER, MOVED]);
+  // An agent changes its mark; the page's save, which didn't touch it, leaves the agent's version.
+  const EDITED = { ...LATER, note: "Too tight on phones" };
+  s.api.setBoard("board", [EDITED, MOVED]);
+  await store.save("board", [MOVED, { id: "h2", source: "human", note: "and here" }]);
+  assert.deepEqual(s.api.board("board"), [EDITED, MOVED, { id: "h2", source: "human", note: "and here" }]);
+  s.handle.destroy();
+});
+
+test("a save whose board can't be read first throws and writes nothing", async () => {
+  const { annotationStore } = await host();
+  const a = api({ readOk: false }), store = annotationStore(/** @type {any} */ ({ api: a.fn }));
+  await assert.rejects(store.save("board", [{ id: "h1" }]), /couldn't be read/);
+  assert.deepEqual(a.writes(), [], "never a blind write over marks it couldn't see");
+});
+
+// ---- the app's area resizing ---------------------------------------------------------------------------------------------------------------
+test("when the app's area resizes (the chat opening beside it), marks are re-measured once it has settled", async () => {
+  const { RESIZE_SETTLE_MS } = await host();
+  assert.equal(RESIZE_SETTLE_MS, 150);
+  const s = await setup();
+  const ro = s.observers.find((o) => o.targets.includes(s.stage));
+  assert.ok(ro, "the stage's size is watched");
+  ro.cb([]); await s.advance(100); ro.cb([]); await s.advance(100); ro.cb([]);
+  assert.equal(s.layer.seen.refreshCalls, 0, "not while it's still changing");
+  await s.advance(150);
+  assert.equal(s.layer.seen.refreshCalls, 1, "once, after it stopped, through the layer's refresh()");
+  assert.deepEqual(s.layer.seen.surfaces, [], "re-measured, never reloaded");
+  ro.cb([]);
+  s.handle.destroy();
+  await s.advance(500);
+  assert.equal(s.layer.seen.refreshCalls, 1, "a pending re-measure is dropped on destroy");
+  assert.equal(ro.disconnected, true, "and the watch ends");
 });

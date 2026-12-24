@@ -2,7 +2,7 @@
 // its calls go straight to the SDK runtime, through Core's Studio as its page does, or through Core's agent path for an agent seat.
 // Core's Studio doesn't implement the contract: it runs the SDK's runtime as a loopback process and forwards to it, and adds the agent
 // path (POST|GET /api/studio/agent-write/<app>/<drive|focus|annotations>), which records the seat as `by`, sends a drive with no
-// surface to the app's own surface, and puts the seat on an agent's marks that name no one.
+// surface to the app's own surface, puts the seat on an agent's new marks, and lets a seat's write replace only that seat's own marks.
 //
 // Each cell is written ONCE, as data: the requests and the contract's answers. Every cell runs on every path against the same real
 // runtime; on the agent path the expectation is the contract's plus exactly Core's documented additions (coreAdds in the harness), and
@@ -63,6 +63,8 @@ const mark = (id, fields = {}) => ({
 });
 const board = (scope, records) => ({ status: 200, body: { ok: true, scope, records } });
 const scopeOf = (surface, context) => (context ? `${surface}\u0000${context}` : surface);
+/** On the agent path, the board after the seat writes m3 over a person's m1 and m2: theirs stay, in place, and m3 is added. */
+const KEPT_WITH_M3 = [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" }), mark("m3", { shape: "arrow" })];
 
 // ------------------------------------------------------------------------------------------------------------- three apps' own bodies
 
@@ -275,17 +277,19 @@ const CELLS = [
   {
     name: "annotations: a board is written and read back per scope; a write replaces the whole board; scopes stay apart",
     app: "quickstart",
+    // On the agent path a seat's write replaces only that seat's own marks (Core reads the board first). m1 and m2 are a person's marks,
+    // so they aren't the seat's (a person's mark gets no `by`): a later agent write adds m3 beside them, and an empty one leaves them.
     steps: [
       { verb: "annotations", body: { scope: "quickstart", records: [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })] }, expect: board("quickstart", [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })]) },
       { verb: "annotations", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })]) },
-      { verb: "annotations", body: { scope: "quickstart", records: [mark("m3", { shape: "arrow" })] }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
+      { verb: "annotations", body: { scope: "quickstart", records: [mark("m3", { shape: "arrow" })] }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]), onAgentPath: board("quickstart", KEPT_WITH_M3) },
       { verb: "annotations", body: { scope: scopeOf("quickstart", "page-2"), records: [mark("m4", { shape: "text" })] }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
       { verb: "annotations", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
       { verb: "annotations", query: { scope: scopeOf("quickstart", "page-2") }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
-      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
+      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]), onAgentPath: board("quickstart", KEPT_WITH_M3) },
       { verb: "annotations", via: "runtime", query: { scope: scopeOf("quickstart", "page-2") }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
-      { verb: "annotations", body: { scope: "quickstart", records: [] }, expect: board("quickstart", []) },
-      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", []) },
+      { verb: "annotations", body: { scope: "quickstart", records: [] }, expect: board("quickstart", []), onAgentPath: board("quickstart", KEPT_WITH_M3) },
+      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", []), onAgentPath: board("quickstart", KEPT_WITH_M3) },
     ],
   },
   {

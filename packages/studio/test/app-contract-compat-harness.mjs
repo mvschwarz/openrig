@@ -250,7 +250,9 @@ const resolve = (v, names) => {
 /** The expected answer on the agent path, from the contract's: exactly what Core's agent path adds, and nothing else.
  *  - every write records the seat as `by`: a drive op carries `by: <seat>` (the runtime keeps it, as it keeps any op field), and the
  *    focus record's `by` is the seat whatever the body said;
- *  - an agent mark (`source: "agent"`) with no `by` gets the seat; a mark with one keeps it, and a person's mark is untouched;
+ *  - a mark new to the board that's an agent's (`source: "agent"`) gets the seat, whatever `by` it carried; a person's carries none;
+ *  - a seat's write replaces only that seat's own marks: every other stored mark stays as stored. Each cell starts on an empty board, so
+ *    this shows only where a cell writes the same scope twice on the agent path, and that cell states its answer in onAgentPath;
  *  - a drive with no `surface` goes to the app's own surface (the cell states that answer itself, in onAgentPath, because a refusal
  *    becomes an acceptance);
  *  - annotations are written, not read, there: a GET answers 404 (read the board on the page path, or straight from the runtime).

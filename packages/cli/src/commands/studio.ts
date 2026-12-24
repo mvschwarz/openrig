@@ -19,6 +19,14 @@ export function contractBody(text: string): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
+/** annotate's help example: a mark on an element (a selector), which follows it when the layout changes; a mark placed only by x and y
+ *  ends up over something else as soon as the app resizes. */
+export const ANNOTATE_EXAMPLE = `
+Mark an element, not a position: name it with a selector and the mark stays on it when the app's layout changes.
+  rig studio annotate quickstart '{"scope":"quickstart","records":[{"id":"publish-label","selector":"#publish","shape":"rect","note":"Say Publish, not Submit","source":"agent","status":"anchored"}]}'
+Send the same id again to change that mark; leave one of your marks out to remove it. Marks a person or another agent made are kept.
+`;
+
 export function studioCommand(client?: () => Promise<StudioClient>): Command {
   const connect = client ?? (async () => { const { DaemonClient } = await import("../client.js"); return new DaemonClient() as StudioClient; });
   const run = async (app: string, verb: "drive" | "focus" | "annotations", body: string | undefined, query?: string) => {
@@ -77,9 +85,10 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
       } catch (error) { console.error((error as Error).message); process.exitCode = 1; }
     });
   studio.command("annotate")
-    .description("Write an app's marks for one scope, as the app contract's { scope, records }; it replaces that scope's marks")
+    .description("Write this agent's marks on an app for one scope, as the app contract's { scope, records }; it replaces this agent's own marks in that scope and leaves everyone else's")
     .argument("<app>", "The app's id")
     .argument("<body>", "The annotations body as JSON ({ scope, records }), or @file")
+    .addHelpText("after", ANNOTATE_EXAMPLE)
     .action((app: string, body: string) => run(app, "annotations", body));
   return studio;
 }
