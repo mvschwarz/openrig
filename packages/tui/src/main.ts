@@ -271,8 +271,13 @@ async function run(): Promise<void> {
     startDaemon: () => startTimeoutMs().then((timeout) => new Promise<string>((resolve, reject) => {
       runDaemonStart(cliExecutable, cliArgs(daemonStartArgs(client.baseUrl)), { cwd: helperCwd(), timeout }, (error, stdout, stderr) => {
         if (error) reject(new Error(`Daemon start did not confirm completion: ${stderr.trim() || stdout.trim() || error.message}`));
-        // A started daemon whose Studio isn't ready exits 0 and says why on stderr: the startup screen shows it under its own notice.
-        else resolve(stderr.trim());
+        // A started daemon whose Studio isn't ready exits 0 and says why on stderr: the startup screen shows it under its own notice,
+        // or the view does when the person left the startup screen while the daemon was starting.
+        else {
+          const studio = stderr.trim();
+          if (studio && !startup?.state.open) view.dispatch({ type: "notice", message: studio });
+          resolve(studio);
+        }
       });
     })),
     onChange: () => {
@@ -366,8 +371,8 @@ async function run(): Promise<void> {
       runDaemonStart("rig", ["daemon", "start"], { cwd: helperCwd(), timeout }, (err, _stdout, stderr) => {
         if (err) return reject(err);
         // Core is running and the restore goes on; why its Studio isn't ready stays visible: on the restore view while it's open, and
-        // as the notice after.
-        if (stderr.trim()) view.dispatch({ type: "notice", message: stderr.trim() });
+        // as the notice after. A clean start clears an earlier restore's reason.
+        view.dispatch({ type: "notice", message: stderr.trim() });
         resolve(stderr.trim());
       }),
     ))

@@ -132,6 +132,15 @@ it("a daemon that exited while Studio was still starting (its last read before t
   expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio is still starting. See the daemon log for its result; Core remains available."]);
 });
 
+it("a daemon whose liveness can't be read during the Studio wait is not called exited: the start stays 0", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "unknown" });
+  // ps failed: the boolean check reads that as not running; the three-state read says unknown.
+  await daemonCommand({ isProcessAlive: () => false, processLiveness: () => "unknown" } as never).parseAsync(["start"], { from: "user" });
+  expect(process.exitCode).toBeUndefined();
+  expect(vi.mocked(console.error).mock.calls.flat().join("\n")).not.toMatch(/exited/);
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio readiness could not be confirmed. See the daemon log for its result; Core remains available."]);
+});
+
 it("Studio stopping means the daemon is shutting down: the start fails, and never says Core remains available", async () => {
   vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "stopping" });
   alive = true;

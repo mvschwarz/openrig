@@ -352,8 +352,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         );
         const studioNotReady = studio.state !== "ready" && studio.state !== "not-configured";
         // A Studio that isn't ready can mean the daemon exited after it started (no /healthz answer, or the last "starting" read before
-        // it went): then the start failed after all.
-        const daemonExited = studioNotReady && !getDeps().isProcessAlive(state.pid);
+        // it went): then the start failed after all. A daemon whose liveness can't be read (ps fails) is unknown, never exited.
+        // Read only when Studio isn't ready, as before.
+        const liveness = () => { const d = getDeps(); return d.processLiveness ? d.processLiveness(state.pid) : d.isProcessAlive(state.pid) ? "alive" : "dead"; };
+        const daemonExited = studioNotReady && liveness() === "dead";
         // Studio reports "stopping" only while the daemon shuts down: it won't stay up, so that start failed too.
         const daemonStopping = !daemonExited && studio.state === "stopping";
         if (daemonExited) {
