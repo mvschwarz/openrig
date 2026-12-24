@@ -14,7 +14,7 @@ import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexConte
 const shipped = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core");
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
-function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void, onConfigRead?: () => void) {
+function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void, onConfigRead?: () => void, leaveOut?: string[]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-codex-hooks-")); roots.push(root);
   const plugin = path.join(root, "plugins/openrig-core"), home = path.join(root, "codex");
   fs.cpSync(shipped, plugin, { recursive: true }); fs.mkdirSync(home);
@@ -25,6 +25,7 @@ function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void
   const adapter = () => new CodexRuntimeAdapter({ tmux: {} as TmuxAdapter, codexHome: home,
     fsOps: { readFile: p => { if (p === file) onConfigRead?.(); return fs.readFileSync(p, "utf8"); }, writeFile: (p,c) => fs.writeFileSync(p,c), exists: fs.existsSync, mkdirp: p => fs.mkdirSync(p,{recursive:true}) },
     resolveCorePluginDir: () => plugin, codexSystemConfigDir: path.join(root, "etc"),
+    ...(leaveOut ? { resolveCoreLeaveOut: () => leaveOut } : {}),
     runCodexCli: async args => {
       calls.push(args);
       if (args[1] === "add") {
@@ -56,6 +57,24 @@ it("a fresh install has all six exact plugin hooks trusted before the first seat
   expect(Object.fromEntries(Object.entries(states).map(([key,value]:[string,any])=>[key,value.trusted_hash]))).toEqual(expected);
   expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(shipped))).toBe(true);
   expect(f.calls.map(a=>a.slice(0,2))).toEqual([["plugin","marketplace"],["plugin","add"]]);
+});
+// skills.core_leave_out keeps a skill out of the vendored copy (a machine that maintains its own digests skill, say). Every hook file in that copy is
+// still OpenRig's exact shipped one, so a fresh install trusts all six, and the content approval is for the copy Codex installed.
+it("with a skill left out by skills.core_leave_out, a fresh install still trusts all six exact hooks", async () => {
+  const f = fixture("", false, undefined, undefined, ["digests"]);
+  fs.rmSync(path.join(f.plugin, "skills/digests"), { recursive: true });
+  await f.adapter().ensureCodexCorePlugin();
+  const states = f.read().hooks?.state ?? {};
+  expect(Object.keys(states)).toHaveLength(6);
+  expect(fs.existsSync(path.join(f.cache, "skills/digests"))).toBe(false);
+  expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(f.cache))).toBe(true);
+});
+// A skill missing from the copy that no setting leaves out isn't this machine's choice: the copy isn't the shipped one, so no trust.
+it("a skill missing from the vendored copy without skills.core_leave_out gains no trust", async () => {
+  const f = fixture();
+  fs.rmSync(path.join(f.plugin, "skills/digests"), { recursive: true });
+  await f.adapter().ensureCodexCorePlugin();
+  expect(Object.keys(f.read().hooks?.state ?? {})).toHaveLength(0);
 });
 it("refocus keeps Codex's default budget and main's declaration hash", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(shipped, "hooks/codex.json"), "utf8"));

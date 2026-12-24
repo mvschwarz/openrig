@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { networkInterfaces } from "node:os";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
+import type Database from "better-sqlite3";
 
 /**
  * P21 sender-provenance chokepoint — the ONE shared route helper that generalizes P18's inline
@@ -47,16 +48,34 @@ export const ORIGIN_UNKNOWN_HEADER = "x-openrig-origin-unknown";
  * unqualified name, a pre-boot (null) self id, or a shape that is not member@rig@host is unchanged.
  * Case-sensitive, matching resolvesToLocalHost.
  *
- * Scope: this canonicalizes the SENDER only. The CLI cannot fix it at the source, because a slow or
+ * Scope: as written, it canonicalizes the SENDER. The CLI cannot fix it at the source, because a slow or
  * failed locality probe is precisely the case where the CLI knows least; the daemon knows its own id.
- * Destinations are deliberately untouched: a self-suffixed destination still refuses with the C4
- * teaching (destinationRigTeaching in queue-repository.ts) and is never auto-stripped here.
+ * Send, capture and transcript apply it to the seat they reach too, through localSeatAddress below.
  */
 export function canonicalSenderSession(session: string, selfId: string | null = getSelfHostId()): string {
   if (!selfId) return session;
   const parts = session.split("@");
   if (parts.length !== 3 || parts.some(p => !p) || parts[2] !== selfId) return session;
   return `${parts[0]}@${parts[1]}`;
+}
+
+/** The seat an address names on this machine, for send, capture and transcript.
+ *  `x@rig@L` with L this machine's id is `x@rig`, and so is `x@rig@L@N` when N is also a network this machine is
+ *  connected to, as an active binding records it. A sender that hasn't learned this machine's id sends the address
+ *  whole with --host. Any other address is kept as typed, with today's outcome: another location, or a network this
+ *  machine isn't on. */
+export function localSeatAddress(session: string, db: Database.Database | undefined, selfId: string | null = getSelfHostId()): string {
+  const parts = session.split("@");
+  if (parts.length !== 4) return canonicalSenderSession(session, selfId);
+  if (parts.some((p) => !p) || !db) return session;
+  const located = parts.slice(0, 3).join("@");
+  const local = canonicalSenderSession(located, selfId);
+  if (local === located) return session;
+  try {
+    return db.prepare("SELECT 1 FROM network_bindings WHERE state = 'active' AND network_id = ?").get(parts[3]) ? local : session;
+  } catch {
+    return session; // a database from before the network has no bindings
+  }
 }
 
 /** The trimmed, canonicalized transport identity (X-OpenRig-Session), or undefined when absent/blank. */
@@ -184,6 +203,10 @@ export function resolveActorWithDeferral(
 export const IDENTITY_PROVENANCE_HEADER = "x-openrig-provenance";
 /** Set by a forwarding daemon to mark "this arrived via a relay hop" (the actor was derived elsewhere). */
 export const RELAY_HEADER = "x-openrig-relay";
+/** The person a Studio names for a file save (`{"person":"<id>"}`, from its own verified sign-in). Forwarded unchanged
+ *  across a hop and handed to the local Studio Files service, which authors the version by it. Core can't verify it, so
+ *  wherever Core records it, it is a claim. */
+export const BY_HEADER = "x-openrig-by";
 /** #3269: set by a daemon that forwards a cross-host handoff's successor, to its own host id: it minted the successor's
  *  id, so the target records it as that item's sender whether or not the caller's identity was proven. */
 export const MINTED_BY_HEADER = "x-openrig-minted-by";
@@ -283,6 +306,11 @@ function fromLoopbackPeer(c: Context): boolean {
  *  local client, whatever its address. A forwarder that adds none can't be told apart here. */
 const FORWARDING_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via"];
 
+/** Whether a browser or client on this computer sent the request: a loopback TCP peer carrying no forwarding header. */
+export function fromThisComputer(c: Context): boolean {
+  return fromLoopbackPeer(c) && !FORWARDING_HEADERS.some((name) => c.req.header(name) !== undefined);
+}
+
 /**
  * Whether the request came straight from a client on this machine with no grant of its own: the CLI, or the stdio MCP
  * server it runs. Its TCP peer is loopback or one of this machine's own addresses (a daemon bound to its tailnet address is
@@ -327,7 +355,7 @@ export function resolveRecordedIdentity(
   identity: { provenance: Exclude<IdentityProvenance, "relay:v1"> },
 ): { identityProvenance: RecordedProvenance; identityPrincipal: string | null } {
   const provenance = resolveRecordedProvenance(c, identity);
-  const local = fromLoopbackPeer(c) && !FORWARDING_HEADERS.some((name) => c.req.header(name) !== undefined);
+  const local = fromThisComputer(c);
   const principal = provenance === "transport:v1" && local ? parseIdentityPrincipal(c.req.header(IDENTITY_PRINCIPAL_HEADER)) : null;
   return principal ? { identityProvenance: "principal:v1", identityPrincipal: principal } : { identityProvenance: provenance, identityPrincipal: null };
 }

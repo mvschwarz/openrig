@@ -96,6 +96,9 @@ edges: []
 }
 
 const policyLines = (warnings: string[]) => warnings.filter((warning) => warning.includes("permission_policy"));
+// These fixtures' Claude seats select no plugins, so a launch also says each one starts without OpenRig's operating skills
+// (the openrig-core plugin), among the member checks before the policy lines. rigspec-preflight.test.ts pins its text.
+const noCoreLine = (id: string) => expect.stringMatching(new RegExp(`^${id.replace(".", "\\.")}: this Claude Code seat starts without OpenRig's operating skills, `));
 // A team Claude Code or Codex seat with no policy gets its own line saying it launches with the team default; the absent
 // line above it stays as ruled.
 const teamDefaultLine = (id: string) => `${id}: no permission policy, so this seat launches at the floor with the team default's`
@@ -271,6 +274,7 @@ describe("Seam C permission-policy discovery", () => {
         // preflight advisories (collision) are the FLOOR (first); the restacked permission-policy
         // discovery warning is APPENDED after. Supersedes the 4.8 lineage's original policy-first order.
         'dev.impl: base/import collision in skills on "shared"',
+        noCoreLine("dev.impl"),
         'dev.impl: permission_policy ref="builtin:yolo" origin=builtin launch_posture=full_bypass',
         // OPR.0.7.0.13: this Claude seat's profile skill goes to its own storage, so the version limit is named.
         expect.stringMatching(/^dev-impl@[^:]+: team_skills_need_claude_2\.1\.280: /),
@@ -313,6 +317,7 @@ describe("Seam C permission-policy discovery", () => {
         // preflight advisories (collision) are the FLOOR (first); the restacked permission-policy
         // discovery warning is APPENDED after. Supersedes the 4.8 lineage's original policy-first order.
         'dev.impl: base/import collision in skills on "shared"',
+        noCoreLine("dev.impl"),
         'dev.impl: permission_policy ref="builtin:yolo" origin=builtin launch_posture=full_bypass',
         // OPR.0.7.0.13: this Claude seat's profile skill goes to its own storage, so the version limit is named.
         expect.stringMatching(/^dev-impl@[^:]+: team_skills_need_claude_2\.1\.280: /),
@@ -386,6 +391,8 @@ describe("Seam C permission-policy discovery", () => {
       expect(materialized.ok).toBe(true);
       if (!materialized.ok) return;
       expect(materialized.result.warnings).toEqual([
+        noCoreLine("dev.impl"),
+        noCoreLine("dev.override"),
         'dev.impl: permission_policy ref="policies/operator-full.md" origin=custom launch_posture=full_bypass',
         'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard"),
       ]);
@@ -529,6 +536,7 @@ describe("Seam C permission-policy discovery", () => {
 
       expect(inheritedResponse.status).toBe(201);
       expect(inheritedBody.result.warnings).toEqual([
+        noCoreLine("dev.late"),
         'dev.late: permission_policy ref="policies/operator-full.md" origin=custom launch_posture=full_bypass',
         "later launch warning",
       ]);
@@ -553,6 +561,7 @@ describe("Seam C permission-policy discovery", () => {
 
       expect(overrideResponse.status).toBe(201);
       expect(overrideBody.result.warnings).toEqual([
+        noCoreLine("dev.override"),
         'dev.override: permission_policy ref="builtin:standard" origin=builtin launch_posture=floor' + notApplied("builtin:standard"),
         "later launch warning",
       ]);

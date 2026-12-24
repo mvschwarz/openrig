@@ -53,6 +53,14 @@ function firstString(...values) {
 // its hook commands, and also the LSP, status line and MCP processes it starts. Neither Codex nor OpenRig sets it, so
 // it's evidence that a Claude Code process ran this, not proof. Only whether it is set is sent.
 // A Claude permission request's report keeps its fixed field list (below).
+// Claude Code's own permission_mode on the hook ("default" is the mode Claude labels Manual), so the daemon can say which
+// mode a seat actually runs in rather than what its launch asked for. Only a known mode name leaves the relay.
+const CLAUDE_PERMISSION_MODES = new Set(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
+function permissionModeField(runtime, providerPayload) {
+  const mode = runtime === "claude-code" ? providerPayload.permission_mode : undefined;
+  return typeof mode === "string" && CLAUDE_PERMISSION_MODES.has(mode) ? { permissionMode: mode } : {};
+}
+
 function conversationFields(providerPayload, env) {
   const sessionId = firstString(providerPayload.session_id, providerPayload.sessionId);
   const transcriptPathPresent = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
@@ -216,6 +224,7 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
     ...conversationFields(providerPayload, env),
     ...remoteControlFields(runtime, env),
+    ...permissionModeField(runtime, providerPayload),
   };
 }
 
@@ -342,12 +351,12 @@ function wallClock(partsAt, offsetAt) {
   };
 }
 
-// OPR.0.4.3.28 B1+B3 — resolve the ingest base URL + token without depending on
+// Resolve the ingest base URL + token without depending on
 // the operator seeding OPENRIG_URL/OPENRIG_ACTIVITY_HOOK_TOKEN into the shell:
 //   1. env OPENRIG_URL / token (unchanged fast path).
-//   2. B1: synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
+//   2. synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
 //      in a launched seat's env) when the URL is absent.
-//   3. B3: file-discovery — read {baseUrl, token} from
+//   3. file discovery — read {baseUrl, token} from
 //      OPENRIG_HOME/activity-endpoint.json (default ~/.openrig) for reconcile /
 //      restored seats whose frozen process env lacks the activity vars. The
 //      daemon writes this file at startup. Identity (session/node/runtime) still

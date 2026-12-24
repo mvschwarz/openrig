@@ -10,6 +10,8 @@
 // .openrig/context-packs/<name>/. NO new SQLite tables; library cache
 // is in-memory at the daemon scope.
 
+import { BUILT_IN_RUNTIMES, isCommunityHarnessName, isCommunityHarnessRuntime } from "../built-in-runtimes.js";
+
 export interface ContextPackManifestFile {
   /** Relative path within the pack directory. */
   path: string;
@@ -39,10 +41,19 @@ export const TAXONOMY_TEACHING =
 export const ATOM_REGIONS = ["identity", "ontology", "terrain", "actors", "laws", "history", "state", "affordances"] as const;
 export const ATOM_SITUATIONS = ["fresh", "handover", "post-compaction"] as const;
 export const ATOM_PURPOSES = ["depth", "width"] as const;
-export const ATOM_RUNTIMES = ["claude", "codex", "any"] as const;
+export const CONTEXT_PROFILE_RUNTIMES = ["claude", ...[...BUILT_IN_RUNTIMES].filter(runtime => runtime !== "claude-code")];
+export const ATOM_RUNTIMES = [...CONTEXT_PROFILE_RUNTIMES, "any"];
 export const ATOM_PRIORITIES = ["core", "recommended", "optional"] as const;
-export const CONTEXT_PROFILE_RUNTIMES = ["claude", "codex"] as const;
 export const CONTEXT_PROFILE_SOURCES = ["project", "mission", "seat", "slice"] as const;
+
+/** Manifests describe runtime names without depending on this host's installed presets. The profile request checks
+ * registration before composing; a community name never means Claude. `any` is an atom selector, not a target. */
+export function isContextProfileRuntime(value: unknown): value is string {
+  return typeof value === "string" && value !== "any" && (
+    (CONTEXT_PROFILE_RUNTIMES as readonly string[]).includes(value)
+    || (isCommunityHarnessName(value) && isCommunityHarnessRuntime(value))
+  );
+}
 
 /** An install ATOM (OPR.0.5.3.5 mini-req 1): an ADDRESS plus composition
  *  metadata, never a new file — fresh/handover/post-compaction all compose
@@ -64,7 +75,7 @@ export interface ContextPackAtom {
   situations: Array<(typeof ATOM_SITUATIONS)[number]>;
   purpose: (typeof ATOM_PURPOSES)[number];
   /** Mini-req 3: never assume identical compaction loss. Default "any". */
-  runtime: (typeof ATOM_RUNTIMES)[number];
+  runtime: string;
   /** Position within the base walk — absorption depends on sequence. */
   order: number;
   /** Dependency edges; a subset profile must close over them. Declared ids
@@ -98,7 +109,7 @@ export interface ContextPackProfilePhase {
 export interface ContextPackProfile {
   id: string;
   situations: Array<(typeof ATOM_SITUATIONS)[number]>;
-  runtimes: Array<(typeof CONTEXT_PROFILE_RUNTIMES)[number]>;
+  runtimes: string[];
   phases: ContextPackProfilePhase[];
 }
 

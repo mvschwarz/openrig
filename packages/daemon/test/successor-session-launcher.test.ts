@@ -11,6 +11,7 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxOptionDefaultsApplier } from "../src/domain/tmux-option-defaults.js";
 import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { claudePane, codexPane, type Pane } from "./fixtures/runtime-exit-pane.js";
+import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 
 describe("SuccessorSessionLauncher", () => {
   let db: Database.Database;
@@ -1007,6 +1008,48 @@ describe("SuccessorSessionLauncher", () => {
       expect(res.ok).toBe(true);
       const [, command] = respawnPane.mock.calls[0]!;
       expect(command).toBe("/bin/sh");
+    });
+  });
+
+  // After an account-home switch, a Claude seat whose plan said "no flag (Claude chooses)" came back with
+  // --permission-mode acceptEdits. The switch (and a handover) pass the seat's own-mode default to the launcher; the
+  // successor's launch binding has to carry it, or the adapter applies the floor's acceptEdits.
+  describe("a Claude seat's own-mode default", () => {
+    it("carries it on the binding for createSuccessor and stageSuccessor, so the successor launches with no permission flag", async () => {
+      const created = await launcher().createSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor", teamPermissionDefault: true, claudeNativeDefault: true },
+        departingSessionName: "dev-impl@rig",
+      });
+      expect(created.ok).toBe(true);
+      const first = launchHarness.mock.calls[0]?.[0];
+      expect(first).toMatchObject({ nodeId: "node-1", claudeNativeDefault: true });
+      expect(claudePostureFlag({}, first.launchPosture, first.permissionMode, first.claudeNativeDefault)).toBe("");
+
+      launchHarness.mockClear();
+      const staged = await launcher().stageSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor", teamPermissionDefault: true, claudeNativeDefault: true },
+        canonicalSession: "dev-impl@rig",
+        stagingSession: "openrig-switch-1",
+        occupantGeneration: "gen-1",
+        onPaneCreated: () => {},
+        staged: { prepare: async () => [] },
+      });
+      expect(staged.ok).toBe(true);
+      const second = launchHarness.mock.calls[0]?.[0];
+      expect(second).toMatchObject({ nodeId: "node-1", claudeNativeDefault: true });
+      expect(claudePostureFlag({}, second.launchPosture, second.permissionMode, second.claudeNativeDefault)).toBe("");
+    });
+
+    it("leaves a seat without it at the floor, as before", async () => {
+      const staged = await launcher().stageSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor" },
+        canonicalSession: "dev-impl@rig", stagingSession: "openrig-switch-1", occupantGeneration: "gen-1",
+        onPaneCreated: () => {}, staged: { prepare: async () => [] },
+      });
+      expect(staged.ok).toBe(true);
+      const binding = launchHarness.mock.calls[0]?.[0];
+      expect(binding.claudeNativeDefault).toBeUndefined();
+      expect(claudePostureFlag({}, binding.launchPosture, binding.permissionMode, binding.claudeNativeDefault)).toBe("--permission-mode acceptEdits");
     });
   });
 

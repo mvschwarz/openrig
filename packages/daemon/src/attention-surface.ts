@@ -22,6 +22,23 @@ export interface AttentionItem {
   dismiss?: { actorSession: string };
   /** The seat that asked, which the person can open to answer in their own words (the Feed card's Chat). */
   asker?: string;
+  /** `conversation`: a team's question to the person that is also in their own conversation with the team (their Claude
+   *  Code or Codex, with the openrig plugin). They answer it here or there, and the first answer settles it: the other
+   *  place then shows it answered. It's for whoever owns this OpenRig (`recipient` is null), so it's in every person's view.
+   *  A seat's permission prompt sent there has no `answer` here: it's answered in the conversation or the seat's terminal. */
+  askedIn?: "conversation";
+  /** On a conversation question that's been answered (read by opening it, `?item=`, once it's left the list): where it was
+   *  answered (`conversation`, `studio`, or `elsewhere` for a seat's or OpenRig's close), by whom, when, and the words. On a
+   *  seat's own permission prompt, also whose answer it is (`answeredAs`: the person's own, an agent's relay of it, an
+   *  agent's judgment of their words, or `words`: their own words from Needs you, passed to the conversation's agent to judge
+   *  and not decided yet), the words OpenRig got from the person (`said`), and the words an agent reports they
+   *  said (`reported`), as the prompt's own read keeps them apart. A seat's own permission prompt asked of a person carries
+   *  the same, once it's answered: `studio` for a person's answer, `elsewhere` for an agent's. With `answeredAs: "words"`,
+   *  `ended` says the prompt then ended before any agent decided on those words, and why (`answered_in_terminal`: it was
+   *  answered or cancelled in the seat's terminal), so the words decided nothing; and `notNotified` says those words were
+   *  queued for the conversation's agent but it wasn't notified (its held messages were full). */
+  answered?: { place: "conversation" | "studio" | "elsewhere"; by: string; at: string; words: string | null;
+    answeredAs?: "person" | "relayed" | "agent" | "words"; said?: string; reported?: string; ended?: string; notNotified?: true };
   /** The row's questions and the answers recorded so far, as the queue row holds them. */
   humanQuestions?: HumanQuestion[];
   humanAnswers?: HumanAnswers;

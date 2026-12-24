@@ -21,6 +21,7 @@ import { periodicReminderPolicy } from "../src/domain/policies/periodic-reminder
 import { seatMoveRequestReasonSchema } from "../src/db/migrations/213_seat_move_request_reason.js";
 import { retuneQueueWait } from "../src/domain/queue-wait-backoff.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { DECLARED_RETIRED_REASONS, RIG_DOWN_STOP_REASON } from "../src/domain/declared-watchdogs.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { withWatchdogReceipts } from "../src/domain/watchdog-delivery-receipts.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
@@ -1316,6 +1317,194 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(jobs.getById(job.jobId)!).toMatchObject({ targetSession: DEST, lastEvaluationAt, lastFireAt: lastEvaluationAt });
   });
 
+  it.each([
+    { name: "after its attached watchdog job stops", repark: false },
+    { name: "after re-parking on the same gate without a wake request once its attached watchdog job stops", repark: true },
+  ])("moves an event-only blocked row $name", async ({ repark }) => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: look\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    jobs.stop(job.jobId);
+    const stopped = jobs.getByIdOrThrow(job.jobId);
+    const wake = queue.getParkWakeStatus(parked);
+    expect(wake).toMatchObject({ kind: "watchdog", ref: job.jobId, live: false });
+    if (repark) {
+      queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+        transitionNote: "continuation: check CI again" } as never);
+      // No wake was requested on the re-park: the old arm still names the stopped job.
+      expect(queue.getParkWakeStatus(parked)).toEqual(wake);
+    }
+    const before = history(parked);
+    const continuation = queue.transitionLog.currentParkContinuation(parked);
+    expect(continuation).toBe(repark ? "check CI again" : "check CI");
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)).toMatchObject({
+      wake: { kind: "watchdog", ref: job.jobId, live: false }, action: { kind: "move", wake: "none" },
+    });
+    expect(plan.jobs).toEqual([expect.objectContaining({ jobId: job.jobId, action: { kind: "skip", reason: "job is stopped" } })]);
+    const jobsBefore = count("watchdog_jobs"), wakesBefore = count("queue_transition_wakes"), outboxBefore = count("outbox_entries");
+
+    const result = apply("move-stopped-attachment", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "moved", wake: "none" })]);
+    expect(result.jobOutcomes).toEqual([{ jobId: job.jobId, outcome: "skipped", reason: "job is stopped" }]);
+    expect(row(parked)).toMatchObject({ destination_session: DEST, state: "blocked", blocked_on: "external:ci" });
+    expect(queue.transitionLog.currentParkContinuation(parked)).toBe(continuation);
+    expect(history(parked).slice(0, -1)).toEqual(before);
+    expect(queue.getParkWakeStatus(parked)).toEqual(wake);
+    expect(jobs.getByIdOrThrow(job.jobId)).toEqual(stopped);
+    expect(stopped).toMatchObject({ state: "stopped", targetSession: SOURCE });
+    expect([count("watchdog_jobs"), count("queue_transition_wakes"), count("outbox_entries")]).toEqual([jobsBefore, wakesBefore, outboxBefore]);
+  });
+
+  it.each([
+    { when: "the preview", accepted: false },
+    { when: "the move was accepted", accepted: true },
+  ])("skips a row whose non-live attached watchdog becomes live after $when even when the job stays", async ({ accepted }) => {
+    // This job stays even while active, so only the row's re-read wake facts can catch the change.
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: external\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: "external:ci" });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    jobs.stop(job.jobId);
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)?.action).toEqual({ kind: "move", wake: "none" });
+    if (accepted) {
+      db.exec(`CREATE TRIGGER fail_stopped_attachment BEFORE UPDATE OF destination_session ON queue_items WHEN OLD.qitem_id = '${parked}'
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      expect(() => apply("move-resumed-attachment", { plan })).toThrow("injected failure");
+      db.exec("DROP TRIGGER fail_stopped_attachment");
+    }
+    expect(jobs.resumeStopped(job.jobId, "operator_stopped")).toBe(true);
+    expect(queue.getParkWakeStatus(parked)).toMatchObject({ kind: "watchdog", ref: job.jobId, live: true });
+    if (!accepted) {
+      expect(apply("move-resumed-attachment-strict", { plan, strict: true })).toMatchObject({ ok: false, code: "plan_changed",
+        drift: [{ qitemId: parked, change: "wake changed" }] });
+    }
+
+    const result = apply("move-resumed-attachment", { plan });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "skipped", reason: expect.stringContaining("wake changed") })]);
+    expect(result.jobOutcomes).toEqual([expect.objectContaining({ jobId: job.jobId, outcome: "skipped" })]);
+    expect(row(parked).destination_session).toBe(SOURCE);
+    expect(jobs.getByIdOrThrow(job.jobId)).toMatchObject({ state: "active", targetSession: SOURCE });
+  });
+
+  // #5094: not active is too broad a test for "this job will never wake the row again". A declared job `rig down`
+  // stopped resumes at the next `rig up`, and move-work doesn't need either rig running, so moving the row while the
+  // rig is down would strand that wake at the source: the row stays.
+  it("keeps an event-only blocked row whose attached watchdog job rig down stopped", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: look\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    jobs.stop(job.jobId, RIG_DOWN_STOP_REASON);
+    const stopped = jobs.getByIdOrThrow(job.jobId);
+    expect(stopped).toMatchObject({ state: "stopped", terminalReason: RIG_DOWN_STOP_REASON });
+    expect(queue.getParkWakeStatus(parked)).toMatchObject({ kind: "watchdog", ref: job.jobId, live: false });
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)).toMatchObject({
+      wake: { kind: "watchdog", ref: job.jobId, live: false },
+      action: { kind: "skip", reason: expect.stringContaining("stopped by rig down") },
+    });
+    expect(plan.jobs).toEqual([expect.objectContaining({ jobId: job.jobId,
+      action: { kind: "skip", reason: "job is stopped by rig down and resumes when its rig starts again" } })]);
+
+    const result = apply("move-rig-down-attachment", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "skipped",
+      reason: expect.stringContaining("stopped by rig down") })]);
+    expect(result.jobOutcomes).toEqual([{ jobId: job.jobId, outcome: "skipped",
+      reason: "job is stopped by rig down and resumes when its rig starts again" }]);
+    expect(row(parked)).toMatchObject({ destination_session: SOURCE, state: "blocked", blocked_on: "external:ci" });
+    expect(jobs.getByIdOrThrow(job.jobId)).toEqual(stopped);
+  });
+
+  // #5094: a job retired because its rig was archived or deleted, or its member removed, is revived on a later
+  // start, so its row stays where that wake will reach it too.
+  it.each(DECLARED_RETIRED_REASONS)("keeps an event-only blocked row whose attached watchdog job was retired (%s)", async (reason) => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: look\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    jobs.markTerminal(job.jobId, reason);
+    const retired = jobs.getByIdOrThrow(job.jobId);
+    expect(retired).toMatchObject({ state: "terminal", terminalReason: reason });
+    expect(queue.getParkWakeStatus(parked)).toMatchObject({ kind: "watchdog", ref: job.jobId, live: false });
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)).toMatchObject({
+      wake: { kind: "watchdog", ref: job.jobId, live: false },
+      action: { kind: "skip", reason: expect.stringContaining(`retired (${reason})`) },
+    });
+    expect(plan.jobs).toEqual([expect.objectContaining({ jobId: job.jobId,
+      action: { kind: "skip", reason: `job is retired (${reason}) and revives when its rig starts again` } })]);
+
+    const result = apply(`move-retired-attachment-${reason.replaceAll(" ", "-")}`, { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "skipped",
+      reason: expect.stringContaining(`retired (${reason})`) })]);
+    expect(row(parked)).toMatchObject({ destination_session: SOURCE, state: "blocked", blocked_on: "external:ci" });
+    expect(jobs.getByIdOrThrow(job.jobId)).toEqual(retired);
+  });
+
+  // #5094: a job that can't be found reads as unknown, not final, so the row keeps the skip it had before the
+  // stopped-job move: it isn't moved on a guess about a wake that may still come back.
+  it("keeps an event-only blocked row whose attached watchdog job can't be found", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: look\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    db.prepare("DELETE FROM watchdog_jobs WHERE job_id = ?").run(job.jobId);
+    expect(queue.getParkWakeStatus(parked)).toMatchObject({ kind: "watchdog", ref: job.jobId, live: false });
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)).toMatchObject({
+      wake: { kind: "watchdog", ref: job.jobId, live: false }, action: { kind: "skip" },
+    });
+    expect(plan.jobs).toEqual([]);
+
+    const result = apply("move-missing-attachment", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "skipped" })]);
+    expect(row(parked)).toMatchObject({ destination_session: SOURCE, state: "blocked", blocked_on: "external:ci" });
+  });
+
+  // #5094: a truly final end still frees the row — terminal for a reason no later start revives, as an operator's
+  // stop does in the tests above.
+  it("moves an event-only blocked row whose attached watchdog job is terminal for a final reason", async () => {
+    const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: look\n`,
+      targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
+    const parked = await create();
+    queue.update({ qitemId: parked, actorSession: SOURCE, state: "blocked", blockedOn: "external:ci",
+      transitionNote: "continuation: check CI", wakeWatchdogId: job.jobId } as never);
+    jobs.markTerminal(job.jobId, "superseded by a newer reminder");
+    const terminal = jobs.getByIdOrThrow(job.jobId);
+    expect(queue.getParkWakeStatus(parked)).toMatchObject({ kind: "watchdog", ref: job.jobId, live: false });
+    const plan = previewPlan();
+    expect(plan.members.find((member) => member.qitemId === parked)).toMatchObject({
+      wake: { kind: "watchdog", ref: job.jobId, live: false }, action: { kind: "move", wake: "none" },
+    });
+    expect(plan.jobs).toEqual([expect.objectContaining({ jobId: job.jobId, action: { kind: "skip", reason: "job is terminal" } })]);
+
+    const result = apply("move-terminal-attachment", { plan, strict: true });
+
+    if (!result.ok || result.dryRun) throw new Error("move refused");
+    expect(result.outcomes).toEqual([expect.objectContaining({ qitemId: parked, outcome: "moved", wake: "none" })]);
+    expect(result.jobOutcomes).toEqual([{ jobId: job.jobId, outcome: "skipped", reason: "job is terminal" }]);
+    expect(row(parked)).toMatchObject({ destination_session: DEST, state: "blocked", blocked_on: "external:ci" });
+    expect(jobs.getByIdOrThrow(job.jobId)).toEqual(terminal);
+  });
+
   it("keeps row and watchdog outcomes distinct when their stored member ids collide, including on retry", async () => {
     const job = jobs.register({ policy: "periodic-reminder", specYaml: `target: { session: ${SOURCE} }\nmessage: collision\n`,
       targetSession: SOURCE, intervalSeconds: 600, registeredBySession: SOURCE });
@@ -2300,6 +2489,15 @@ describe("#4420 rig seat move-work: a seat's open queue rows move to another sea
     expect(seatMoveMemberChange({ ...plannedEarlier, action: { kind: "skip", reason: earlierReason.replace(job.jobId, "job-other") } }, nowSkip)).toBe("planned action changed");
     const timerWake = { ...nowSkip.wake!, kind: "timer" };
     expect(seatMoveMemberChange({ ...plannedEarlier, wake: timerWake }, { ...nowSkip, wake: timerWake })).toBe("planned action changed");
+    // A fired non-repeating wake stays non-live when its stopped job is resumed, so the wake facts read unchanged
+    // while the row goes from moving on its event gate to skipping: that is still the wake changing (#5094).
+    const firedWake = { ...nowSkip.wake!, phase: "fired", live: false };
+    const plannedMove = { ...nowSkip, wake: firedWake, action: { kind: "move", wake: "none" } } as typeof nowSkip;
+    expect(seatMoveMemberChange(plannedMove, { ...nowSkip, wake: firedWake })).toBe("wake changed");
+    // The same resume when the job is eligible to move: the row now moves with its watchdog following instead of
+    // skipping, and that is still the wake changing, not a planned-action change.
+    expect(seatMoveMemberChange(plannedMove, { ...nowSkip, wake: firedWake, action: { kind: "move", wake: "watchdog_follows" } })).toBe("wake changed");
+    expect(seatMoveMemberChange(plannedMove, plannedMove)).toBeNull();
   });
 
   it("refuses an unknown seat, an apply without a move id, and a malformed plan before recording it", async () => {

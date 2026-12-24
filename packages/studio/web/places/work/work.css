@@ -1,0 +1,174 @@
+/* Work: the mission map and the slice page. */
+.loop{display:flex;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);overflow:hidden}
+.loop span{flex:1;padding:8px 12px;font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);box-shadow:inset -1px 0 0 var(--edge)}
+.loop span:last-child{box-shadow:none}
+.loop .dn{color:var(--muted)} .loop .nw{color:var(--ink);background:var(--featured)} .loop .na{opacity:.45}
+.gwrap{overflow-x:auto;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel)}
+.graph.wk{position:relative;padding:0;box-shadow:none;background:none}
+.graph.wk svg.edges{position:absolute;left:0;top:0;pointer-events:none;width:auto}
+.graph.wk svg.edges path{fill:none;stroke:var(--dim);stroke-width:1.5}
+.gnode{position:absolute;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px;border-radius:var(--r8);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge);text-align:left;color:var(--ink);font-size:14px;line-height:20px;text-decoration:none;overflow:hidden}
+.gnode:hover,.gnode:focus-visible{box-shadow:inset 0 0 0 1px var(--muted)}
+.gnode.ny{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+.gnode.dn{opacity:.72}
+/* A proposal is dashed, with no fill; so is the edge into it */
+.gnode.propd{background:transparent;box-shadow:none;border:1px dashed var(--dim)}
+.edges path.propd{stroke-dasharray:4 4}
+.gnode b{font-weight:500}
+.gnode>*{max-width:100%;min-width:0;overflow-wrap:anywhere}
+.gnode .chip{white-space:normal}
+.intent{font-size:16px;line-height:24px;color:var(--muted);max-width:54ch;margin:4px 0 0}
+.nextl{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;font-size:14px;line-height:20px}
+/* The item page's ending, with the whole answer it was closed with. */
+.qend{display:flex;flex-direction:column;gap:8px} .qend .qbody p{color:var(--ink)}
+.h3s{font:500 16px/24px var(--sans);margin:12px 0 0}
+.reqt td{vertical-align:top}
+.reqt .rid{font:400 12px/24px var(--mono);letter-spacing:1px;color:var(--dim);flex:none}
+.reqt .sub{display:block}
+.chg{display:block;margin-top:4px;font-size:13px;line-height:20px;color:var(--muted)}
+.chg .lab{display:block}
+.outl{margin:4px 0 0;padding-left:20px;font-size:14px;line-height:24px;color:var(--muted)}
+.wk-raw{white-space:pre-wrap;font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);color:var(--muted);margin:8px 0 0}   /* the page's own font */
+@media (max-width:720px){.reqt thead{display:none}.reqt tr{display:block;box-shadow:inset 0 -1px 0 var(--edge)}.reqt td{display:block;box-shadow:none;padding:8px 16px}.reqt td+td{padding-top:0}}
+/* The release train and space cards (mockup projectView) */
+.reltrain{display:flex;flex-wrap:wrap;align-items:stretch;gap:8px;margin-top:8px}
+.relcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-top:8px}
+.rel{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px;border-radius:var(--r8);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge);color:var(--ink);font-size:14px;line-height:20px;text-decoration:none;min-width:0;max-width:280px}
+.relcards .rel{max-width:none}
+.rel:hover,.rel:focus-visible{box-shadow:inset 0 0 0 1px var(--muted)}
+.rel b{font-weight:500}
+.rel.now{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+.rel.propd{background:transparent;box-shadow:none;border:1px dashed var(--dim)}
+.relarw{align-self:center;color:var(--dim)}
+.relgrp{display:flex;flex-direction:column;gap:4px}
+@media (max-width:560px){.rel{max-width:none;width:100%}.relarw{display:none}}
+.loop .you{color:var(--ink)}   /* Publish · you decide */
+
+/* Keep every release phase readable on a phone without changing the slice strips. */
+@media (max-width:560px){.loop[aria-label="Where this release is"]{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.loop[aria-label="Where this release is"]>span{min-width:0}}
+
+/* How the work runs: Core's execution view, the TUI's projection; structure only. */
+.wk-exec{margin:8px 0 16px}
+.wk-xfacts{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
+.wk-xfacts .lab{display:inline-block;min-width:72px}
+.wk-wave{margin:10px 0}
+.wk-xcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-top:6px}
+.wk-xcard{border:1px solid var(--line);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:2px}
+.wk-xcard.held{box-shadow:inset 0 0 0 1px var(--wait)}
+.wk-xprob{color:var(--wait)}
+
+/* The slice page: where it is, who's on it and when it moved under the title; the intent in four
+   lines with Show all; a glance strip (plan, proven, open, waits on); Plan, Delivered, Now; files as cards that open beside the page. */
+.wk-smeta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:6px 0 0;color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.wk-smeta .chip{margin:0;font-family:var(--or-sans);font-size:var(--or-meta-size);letter-spacing:0;text-transform:none}
+.wk-dotsep{color:var(--or-placeholder)}
+.wk-warnw{color:var(--or-wait)}
+.wk-intent{margin:14px 0 4px;max-width:760px}
+.wk-intent .intent{margin:0}
+.wk-intent[data-clamped] .intent{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:4}
+.wk-more-btn{margin-top:4px;padding:0;border:0;background:none;color:var(--or-muted);font:inherit;font-size:var(--or-meta-size);cursor:pointer}
+.wk-more-btn:hover{color:var(--or-text)}
+.wk-glance{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;margin:16px 0 8px;border-radius:var(--or-radius-card,8px);overflow:hidden;background:var(--or-line);box-shadow:inset 0 0 0 1px var(--or-line)}
+.wk-glance > div{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 14px;background:var(--or-panel)}
+.wk-glance b{color:var(--or-text);font-weight:500;font-size:var(--or-label-size);line-height:var(--or-label-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-glance .sub{margin:0}
+.wk-glance-n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-bar{display:block;height:4px;margin-top:6px;border-radius:2px;background:var(--or-line)}
+.wk-bar > i{display:block;height:100%;border-radius:2px;background:var(--or-ok)}
+@media (max-width:760px){.wk-glance{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.wk-plan li{margin:2px 0}
+.wk-now{white-space:pre-wrap;max-width:760px}
+.wk-fcards{display:flex;flex-wrap:wrap;gap:8px}
+.wk-fcard{display:flex;flex-direction:column;gap:2px;min-width:180px;padding:10px 14px;border-radius:var(--or-radius-card,8px);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text);text-decoration:none}
+.wk-fcard:hover{background:var(--or-side-selected)}
+.wk-fcard b{font-weight:500}
+.wk-sdone{margin-top:12px}
+.wk-intent .intent{max-width:none}
+.wk-ipd .reqt td:last-child{white-space:nowrap}
+
+/* How the work runs, designed: the glance's three cells (Progress with its bar, Now, Next), then each wave's cards, a
+   card's left edge in its state's tone. Structure and words follow Core's execution view (the TUI's reduction). */
+.wk-xglance{grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) minmax(0,1fr)}
+.wk-xnow{display:flex;flex-direction:column;gap:2px}
+.wk-xnow .lnk{font-weight:500}
+.wk-xcard{position:relative;border:0;box-shadow:inset 0 0 0 1px var(--or-line);border-radius:var(--or-radius-card,8px);padding:10px 12px 10px 14px;background:var(--or-panel)}
+.wk-xcard::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 2px 2px 0;background:var(--or-line)}
+.wk-xcard.ok::before{background:var(--or-ok)}
+.wk-xcard.wait::before{background:var(--or-wait)}
+.wk-xcard.done{opacity:.7}
+.wk-xcard.held{box-shadow:inset 0 0 0 1px var(--or-line)}
+.wk-xname .lnk{color:var(--or-text);font-weight:500;text-decoration:none}
+.wk-xname .lnk:hover{text-decoration:underline;text-underline-offset:3px}
+.wk-xstate{margin:2px 0;color:var(--or-text-2)}
+.wk-whead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;margin-top:16px}
+.wk-wmodel{flex-basis:100%;max-width:760px}
+@media (max-width:760px){.wk-xglance{grid-template-columns:minmax(0,1fr)}}
+.wk-whead > b::first-letter{text-transform:uppercase}
+
+/* A mission's slice table at every width (at a laptop's width six columns crushed every cell): the slice's name, its intent in two
+   lines and its next step in the first cell; where it is, owner, proof and last moved as short columns that never wrap a word; on a narrow
+   page the owner and last moved give way. */
+.wk-slicesw{container-type:inline-size}
+.wk-slices{table-layout:fixed}
+.wk-slices td{vertical-align:top}
+.wk-slices th:not(:first-child),.wk-slices td:not(:first-child){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wk-slices .wk-c-where{width:110px} .wk-slices .wk-c-owner{width:150px} .wk-slices .wk-c-proof{width:92px} .wk-slices .wk-c-moved{width:104px}
+.wk-slices td.wk-c-where.bad{color:var(--or-danger)} .wk-slices td.wk-c-where.ok{color:var(--or-ok)} .wk-slices td.wk-c-where.wait{color:var(--or-wait)}
+.wk-sname{color:var(--or-text);font-weight:500;text-decoration:none}
+.wk-sname:hover{text-decoration:underline;text-underline-offset:3px}
+.wk-sintent{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;margin-top:2px}
+.wk-snext{display:block;margin-top:4px;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.wk-snext .lab{margin-right:4px}
+@container (max-width:620px){.wk-slices .wk-c-owner,.wk-slices .wk-c-moved{display:none}}
+
+/* After walking both pages at the real width: one-line crumbs and states, the next step on one quiet line, the slice's work
+   table sized for a laptop, related work and all files folded behind their counts. */
+.wk-crumb{display:flex;align-items:center;gap:6px;min-width:0;white-space:nowrap}
+.wk-crumb > *{min-width:0}
+.wk-crumb span{overflow:hidden;text-overflow:ellipsis}
+.wk-xglance b + .sub{margin-top:0}
+.wk-xnow{display:flex;flex-direction:column;gap:0;margin-top:4px;min-width:0}
+.wk-xnow > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-xstate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-snext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-snextl{color:var(--or-text-2);text-decoration:none}
+.wk-snextl:hover{color:var(--or-text);text-decoration:underline;text-underline-offset:3px}
+.wk-swork .wk-table{table-layout:fixed}
+.wk-swork .wk-table th:nth-child(2){width:20%} .wk-swork .wk-table th:nth-child(3){width:140px} .wk-swork .wk-table th:nth-child(4){width:84px}
+.wk-swork .wk-who{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wk-related{margin-top:24px}
+.wk-related > summary,.wk-allfiles > summary{cursor:pointer}
+.wk-allfiles{margin-top:10px}
+.wk-flist{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:2px 16px;margin:8px 0 0;padding:0;list-style:none}
+.wk-flist a{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wk-swork .wk-who > .v2-who > :last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.wk-xnow > span{min-width:0;max-width:100%;display:block}
+
+/* The step board: How the work runs as the process, left to right (Planned, Building, In review, In QA, Proven), each slice in
+   the column its records put it in. A card's left edge is its state's tone (stuck red, waiting amber, working green, paused quiet). On a
+   narrow page the steps stack, and an empty step gives way. */
+.wk-exec{container-type:inline-size}
+.wk-board{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-top:14px}
+.wk-bcol{display:flex;flex-direction:column;gap:6px;min-width:0;padding:8px;border-radius:var(--or-radius-card,8px);background:color-mix(in srgb,var(--or-panel) 60%,transparent);box-shadow:inset 0 0 0 1px var(--or-line)}
+.wk-bhead{display:flex;align-items:baseline;justify-content:space-between;padding:2px 4px 4px}
+.wk-bcount{color:var(--or-placeholder);font-variant-numeric:tabular-nums}
+.wk-bcol.empty .wk-bhead{opacity:.6}
+.wk-bnone{flex:1;min-height:24px}
+.wk-bcard{position:relative;display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 10px 8px 12px;border-radius:var(--or-radius-control,6px);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.wk-bcard::before{content:"";position:absolute;left:0;top:6px;bottom:6px;width:3px;border-radius:0 2px 2px 0;background:transparent}
+.wk-bcard.bad::before{background:var(--or-danger)} .wk-bcard.wait::before{background:var(--or-wait)} .wk-bcard.ok::before{background:var(--or-ok)}
+.wk-bcard.quiet::before{background:var(--or-line)}
+.wk-bname .lnk{color:var(--or-text);font-weight:500;text-decoration:none;display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:3}
+.wk-bname .lnk:hover{text-decoration:underline;text-underline-offset:3px}
+.wk-bstate{overflow-wrap:anywhere;color:var(--or-text-2);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.wk-bmeta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0}
+@container (max-width:760px){
+  .wk-board{grid-template-columns:minmax(0,1fr)}
+  .wk-bcol.empty{display:none}
+  .wk-bcol{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));align-items:start}
+  .wk-bhead{grid-column:1 / -1}
+}
+/* The overview's projects that couldn't be read, each with its reason and where its copies are. */
+.wk-unreadprojects{display:flex;flex-direction:column;gap:4px;margin-top:var(--or-space-3)}
+.wk-unreadprojects p{margin:0}
+.wk-unreadplaces{margin:0 0 4px;padding-left:20px;color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}

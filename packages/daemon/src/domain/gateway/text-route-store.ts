@@ -1,4 +1,4 @@
-// The daemon's own records for urgent text routes: reply codes and verification (migration 232).
+// The daemon's own records for urgent text routes: reply codes and verification (migration 239).
 //
 // A reply code is how a plain phone conversation names the question it answers. Every text the daemon sends for a
 // decision carries one, unique for that person and never reused, so a code maps to exactly one delivered version of one

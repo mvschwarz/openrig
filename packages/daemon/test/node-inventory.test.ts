@@ -749,6 +749,36 @@ describe("Node Inventory Projection", () => {
       }
     });
 
+    it("a rig's stopped seats share one fresh-occupant relation read per inventory build", () => {
+      seedPodAwareRig(db);
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd, pod_id) VALUES ('node-3', 'rig-1', 'dev.qa', 'claude-code', '/project', 'pod-1')").run();
+      const data = {
+        rig: { id: "rig-1", name: "test-rig", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
+        nodes: [{ id: "node-1", logicalId: "dev.impl", runtime: "claude-code" }, { id: "node-3", logicalId: "dev.qa", runtime: "claude-code" }],
+        edges: [], sessions: [], checkpoints: {},
+        activeOccupantsByNode: { "node-1": { kind: "absent" }, "node-3": { kind: "absent" } },
+      };
+      db.prepare("INSERT INTO snapshots (id, rig_id, kind, status, data) VALUES ('snap-down', 'rig-1', 'auto-periodic', 'complete', ?)").run(JSON.stringify(data));
+      seedSession(db, "node-1", "dev-impl@test-rig", { id: "sess-impl", status: "exited", resumeType: "claude_id", resumeToken: "impl-conversation" });
+      seedSession(db, "node-3", "dev-qa@test-rig", { id: "sess-qa", status: "exited", resumeType: "claude_id", resumeToken: "qa-conversation" });
+      // The rig-wide fresh-launch read (readFreshOccupantRelations), told apart from the ready-fence read by its shape.
+      const original = db.prepare;
+      let relationReads = 0;
+      db.prepare = function(sql: string) {
+        if (sql.includes("SELECT e.payload AS payload FROM nodes n")) relationReads++;
+        return original.call(this, sql);
+      } as typeof db.prepare;
+      try {
+        for (const entries of [getNodeInventory(db, "rig-1"), getNodeInventoryForAllRigs(db).get("rig-1") ?? []]) {
+          expect(entries.find((e) => e.logicalId === "dev.impl")?.lifecycleState).toBe("recoverable");
+          expect(entries.find((e) => e.logicalId === "dev.qa")?.lifecycleState).toBe("recoverable");
+        }
+        expect(relationReads).toBe(2); // one read per build, shared by both stopped seats
+      } finally {
+        db.prepare = original;
+      }
+    });
+
     it("detached session + snapshot exists but resume token is null for this node -> lifecycleState=detached", () => {
       seedPodAwareRig(db);
       seedSession(db, "node-1", "dev-impl@test-rig", { status: "detached" });

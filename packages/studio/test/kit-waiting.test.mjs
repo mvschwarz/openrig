@@ -1,0 +1,45 @@
+// The kit's one way to say a view is waiting on a read, so nobody takes it for broken and leaves the page:
+// a calm mark at once, what it waits on after a few seconds, that it's still waiting
+// after longer, a failed read with one Retry. Pure strings; the reveals are CSS delays; reduced motion holds the dots still.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { waiting, waitFailed, WAIT, WAIT_WORDS } from "../web/kit/waiting.mjs";
+
+test("waiting(): the mark at once, what it waits on, then that it's still waiting; a live status, escaped words", () => {
+  const h = waiting("Reading your Mac mini…");
+  assert.match(h, /^<div class="or-wait" role="status" aria-live="polite"><span class="or-wait-mark" aria-hidden="true"><i><\/i><i><\/i><i><\/i><\/span>/);
+  assert.match(h, /<span class="or-wait-what">Reading your Mac mini…<\/span><span class="or-wait-long">Still waiting\. It may be slow, or out of reach right now\.<\/span><\/div>$/);
+  assert.match(waiting("<b>x</b>"), /&lt;b&gt;x&lt;\/b&gt;/, "the caller's words are text, never markup");
+  assert.match(waiting("Reading…", { long: "Still reading the network." }), /or-wait-long">Still reading the network\.</);
+});
+
+test("waitFailed(): why, and one Retry carrying the caller's data attribute (never anything else)", () => {
+  assert.equal(waitFailed("Your Mac mini couldn't be reached.", { attr: "data-retry-read", value: "m1" }),
+    '<div class="or-wait" data-failed role="alert"><span class="or-wait-why">Your Mac mini couldn&#39;t be reached.</span><button class="or-btn small" type="button" data-retry-read="m1">Retry</button></div>');
+  assert.match(waitFailed("x", { attr: "onclick" }), /<button class="or-btn small" type="button" data-retry="">/, "only a data-* attribute");
+  assert.equal(WAIT_WORDS.retry, "Retry");
+});
+
+test("the CSS reveals at WAIT's delays, holds the dots still for reduced motion, and the kit release carries it", () => {
+  const css = fs.readFileSync(new URL("../web/kit/components.css", import.meta.url), "utf8");
+  assert.equal(WAIT.slowMs, 2500); assert.equal(WAIT.longMs, 15000);
+  assert.match(css, /\.or-wait-what \{ animation-delay: 2\.5s; \}/);
+  assert.match(css, /\.or-wait-long \{ flex-basis: 100%; visibility: hidden; animation-delay: 15s; \}/,
+    "the long line is out of the accessibility tree until it shows, so a screen reader never hears it early");
+  assert.match(css, /@keyframes or-wait-show \{ to \{ opacity: 1; visibility: visible; \} \}/, "the same reveal makes it visible, and heard, at 15 s");
+  assert.doesNotMatch(css, /\.or-wait-what \{[^}]*visibility/, "the what-words stay readable from the first moment");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\n  \.or-wait-mark i \{ animation: none; opacity: \.5; \}/);
+  const rel = JSON.parse(fs.readFileSync(new URL("../web/kit/release.json", import.meta.url), "utf8"));
+  assert.ok(JSON.stringify(rel).includes("waiting.mjs"), "waiting.mjs is in the release manifest");
+});
+
+test("the slow places use it: Work, Agents (the list, a machine's group, a conversation, another machine's), Needs you, Files, Accounts", () => {
+  const read = (p) => fs.readFileSync(new URL(`../web/places/${p}`, import.meta.url), "utf8");
+  assert.match(read("work/index.mjs"), /waiting\("Reading the work on your machines…"\)/);
+  assert.match(read("agents/machines.mjs"), /trusted\(waiting\(MWORDS\.reading\(m\.name \|\| "this machine"\)\)\)/, "a machine's group names the machine");
+  assert.match(read("agents/views.mjs"), /trusted\(waiting\(VWORDS\.reading\)\)/);
+  assert.match(read("agents/index.mjs"), /trusted\(waiting\(api\.reading \?\? `Reading \$\{a\.name\}'s conversation…`\)\)/);
+  assert.match(read("agents/machine-seat.mjs"), /reading: `Reading \$\{who\.agent\}'s conversation on \$\{who\.machineName \?\? who\.machine\}…`/, "another machine's: named");
+  for (const p of ["needs/index.mjs", "files/index.mjs", "accounts/index.mjs"]) assert.match(read(p), /trusted\(waiting\(/, p);
+});

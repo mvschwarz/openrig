@@ -215,7 +215,10 @@ it("exhausts one occurrence but delivers the next normal recurring cycle under a
   const old = f.outbox.listForSender("watchdog@system")[0]!;
   expect(old.deliveryState).toBe("failed");
   expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
-  expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("next regular cycle");
+  // A scheduled duty: past its regular tries it stays owed until its next regular occurrence is due.
+  expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("stays owed until");
+  // No tick ran during the rest of its day: when the next one runs the day has ended, so the old occurrence ends with
+  // nothing sent, and the next regular occurrence is delivered under a new identity.
   result = delivered; later(3599); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(4);
   later(1); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(5);
   const entries = f.outbox.listForSender("watchdog@system");

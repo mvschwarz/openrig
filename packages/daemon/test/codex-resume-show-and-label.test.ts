@@ -1359,8 +1359,10 @@ describe("Issue #2989 — node-inventory & getNodeDetail Codex show-and-label pr
 
     const matchEntry = byLogicalId.get("dev.known-match")!;
     const matchDetail = getNodeDetail(db, rig.id, "dev.known-match")!;
+    // #5016: an envelope with no writable roots of its own prints the resume form Codex 0.178.0 and later accept, with
+    // writable_roots left out as the managed resume leaves it out (printing [] would replace the saved folders).
     expect(matchEntry.resumeCommand).toBe(
-      `codex -s workspace-write -a untrusted -c 'sandbox_workspace_write.writable_roots=[]' -c 'sandbox_workspace_write.network_access=true' -c 'sandbox_workspace_write.exclude_tmpdir_env_var=true' -c 'sandbox_workspace_write.exclude_slash_tmp=false' ${UPDATE_OFF} resume 'tok-j01-match'`,
+      `codex -s workspace-write -a untrusted -c 'sandbox_workspace_write.network_access=true' -c 'sandbox_workspace_write.exclude_tmpdir_env_var=true' -c 'sandbox_workspace_write.exclude_slash_tmp=false' ${UPDATE_OFF} resume 'tok-j01-match'`,
     );
     expect(matchEntry.resumeCommandLabel).toBe(expectedWorkspaceOptionsLabel);
     expect(matchDetail.resumeCommandLabel).toBe(expectedWorkspaceOptionsLabel);

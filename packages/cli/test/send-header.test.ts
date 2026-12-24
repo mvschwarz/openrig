@@ -61,7 +61,8 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
     "a forwarded person %s gets a queue hint retaining the origin host",
     (sender) => {
       const body = "Original body\nkept verbatim.";
-      expect(resolveQueueHostDestination(sender)).toEqual({ ok: true, destination: sender.slice(0, sender.lastIndexOf("@")), hostId: "host-origin" });
+      // The origin host came from the address, so it's a location, not a --host choice (hostExplicit false).
+      expect(resolveQueueHostDestination(sender)).toEqual({ ok: true, destination: sender.slice(0, sender.lastIndexOf("@")), hostId: "host-origin", hostExplicit: false });
       const out = wrapSendBody(sender, "driver@receiver", body);
       expect(out).toContain("From: " + sender + "\nTo: driver@receiver\n");
       expect(out.split("\n---\n")[1]).toBe(body);

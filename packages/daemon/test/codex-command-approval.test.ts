@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { currentCodexCommandApproval, isCodexCommandApprovalEvidence } from "../src/domain/codex-command-approval.js";
 import { classifyPaneActivity } from "../src/domain/session-transport.js";
-import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
+import { SeatStructuralActivityService, type StructuralObservation } from "../src/domain/seat-structural-activity-service.js";
+import { hookOrPaneActivity } from "../src/domain/node-inventory.js";
+import type { AgentActivity } from "../src/domain/types.js";
 
 // Codex 0.171.0's command approval as a Codex starter seat drew it in the 0.7.26 re-walk, from the person's own captures.
 const APPROVAL = readFileSync(new URL("./fixtures/codex-command-approval-0.171.0.txt", import.meta.url), "utf8");
@@ -74,5 +76,32 @@ describe("Codex's command approval (the 0.7.26 re-walk's silent sandbox prompt)"
     const claude = await structural.pollSeat("other@starter",
       new Map([["other@starter", { text: APPROVAL, capturedAt: at, pane: { id: "%6", pid: 4200 } }]]), "claude-code", null, at);
     expect(claude?.reason).not.toBe("permission_prompt");
+  });
+});
+
+describe("a Codex seat with hooks: the served activity names the command (a card showed no command)", () => {
+  // Codex's PermissionRequest hook reads unknown; once a pane read confirms the prompt, the daemon records this hook,
+  // which outranks the pane reading and names only its own event.
+  const confirmed = (eventAt: string): AgentActivity => ({ state: "needs_input", reason: "permission_prompt",
+    evidenceSource: "runtime_hook", sampledAt: eventAt, eventAt, evidence: "PermissionPromptConfirmed",
+    rawEvent: "PermissionPromptConfirmed", rawSubtype: null, runtime: "codex", fallback: false, stale: false, generation: "g1" });
+  const pane = (observedAt: string, text = APPROVAL): StructuralObservation => ({
+    ...classifyPaneActivity(text, { runtime: "codex" }), observedAt, captureStartedAt: observedAt } as StructuralObservation);
+  const CONFIRMED_AT = "2026-12-08T12:10:03.000Z";
+
+  it("a pane reading taken after the confirmation lends the hook its command", () => {
+    expect(hookOrPaneActivity(confirmed(CONFIRMED_AT), pane("2026-12-08T12:10:05.000Z"), false, "codex")).toEqual({
+      source: "hook",
+      activity: { ...confirmed(CONFIRMED_AT), evidence: `Would you like to run the following command? ${CLAIM}` },
+    });
+  });
+
+  it.each([
+    ["an earlier pane reading (it may be an earlier prompt)", pane("2026-12-08T12:10:01.000Z"), "codex"],
+    ["a later reading that isn't the approval", pane("2026-12-08T12:10:05.000Z", ANSWERED), "codex"],
+    ["another runtime's seat", pane("2026-12-08T12:10:05.000Z"), "claude-code"],
+    ["no pane reading", null, "codex"],
+  ])("keeps the hook as it is with %s", (_name, structural, runtime) => {
+    expect(hookOrPaneActivity(confirmed(CONFIRMED_AT), structural, false, runtime)).toEqual({ source: "hook", activity: confirmed(CONFIRMED_AT) });
   });
 });

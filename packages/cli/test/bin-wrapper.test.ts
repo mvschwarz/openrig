@@ -30,10 +30,11 @@ describe("bin-wrapper", () => {
     });
     fs.writeFileSync(wrapper, outputText);
     const report = `import { getCompileCacheDir } from "node:module";
-export async function runProgram() { console.log(JSON.stringify({ enabled: !!getCompileCacheDir(), dir: getCompileCacheDir() ?? null })); }
+export function reportCache() { console.log(JSON.stringify({ enabled: !!getCompileCacheDir(), dir: getCompileCacheDir() ?? null })); }
 `;
-    fs.writeFileSync(path.join(dist, "index.js"), report + "export function createProgram() { return {}; }\n");
-    fs.writeFileSync(path.join(dist, "lazy-program.js"), report + "export async function createLazyProgram() { return {}; }\n");
+    fs.writeFileSync(path.join(dist, "index.js"), report + "export { reportCache as runProgram }; export function createProgram() { return {}; }\n");
+    fs.writeFileSync(path.join(dist, "lazy-program.js"), report + "export { reportCache as runProgram }; export async function createLazyProgram() { return {}; }\n");
+    fs.writeFileSync(path.join(dist, "root-help.js"), report + "export { reportCache as outputRootHelp };\n");
     return wrapper;
   }
 
@@ -47,7 +48,7 @@ export async function runProgram() { console.log(JSON.stringify({ enabled: !!get
 
   it.skipIf(!module.getCompileCacheDir || !module.enableCompileCache).each([
     { args: [], interactive: false, explicitCache: false, expected: false },
-    { args: ["--version"], interactive: false, explicitCache: false, expected: true },
+    { args: ["queue"], interactive: false, explicitCache: false, expected: true },
     { args: [], interactive: false, explicitCache: true, expected: true },
     { args: [], interactive: true, explicitCache: false, expected: true },
   ])("compile cache for args=$args, interactive=$interactive, explicitCache=$explicitCache", ({ args, interactive, explicitCache, expected }) => {
@@ -69,7 +70,7 @@ export async function runProgram() { console.log(JSON.stringify({ enabled: !!get
     const wrapper = stageWrapper(tempDir);
     const home = path.join(tempDir, "home");
     fs.mkdirSync(home);
-    const result = spawnSync(process.execPath, [wrapper, "--version"], { env: cacheEnv(tempDir, home), encoding: "utf8", timeout: 5000 });
+    const result = spawnSync(process.execPath, [wrapper, "queue"], { env: cacheEnv(tempDir, home), encoding: "utf8", timeout: 5000 });
     expect(result.status, result.stderr).toBe(0);
     const cache = path.join(home, "run", "compile-cache");
     const { dir } = JSON.parse(result.stdout) as { dir: string | null };
@@ -82,7 +83,7 @@ export async function runProgram() { console.log(JSON.stringify({ enabled: !!get
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-bin-cache-"));
     const wrapper = stageWrapper(tempDir);
     const home = path.join(tempDir, "not-yet");
-    const result = spawnSync(process.execPath, [wrapper, "--version"], { env: cacheEnv(tempDir, home), encoding: "utf8", timeout: 5000 });
+    const result = spawnSync(process.execPath, [wrapper, "queue"], { env: cacheEnv(tempDir, home), encoding: "utf8", timeout: 5000 });
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ enabled: false, dir: null });
     expect(fs.existsSync(home)).toBe(false);

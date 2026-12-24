@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Conversation: the live-update case</title>
+<link rel="stylesheet" href="/web/kit/tokens.css"><link rel="stylesheet" href="/web/kit/components.css"><link rel="stylesheet" href="/web/shell/studio.css">
+<style>#host { height: 360px; display: flex; flex-direction: column; } #host .conv-b { flex: 1; overflow: auto; }</style></head>
+<body><div id="host"></div>
+<!-- The hardest live-update case for the Agents conversation, driven by test/browser/conversation-live.mjs's
+     window.harness (a browser or Playwright calls it). Nothing here talks to a daemon: the ctx is fake. -->
+<script type="module" src="./conversation-live.mjs"></script>
+</body></html>

@@ -43,6 +43,8 @@ export interface GuardedDeliverySummary {
 /** Historical attempts contain outcomes, never executable options or callbacks. */
 interface Receipt { inputRoute?: "typed"; ids: string[]; result?: SendResult; expectedIdentity?: import("./expected-conversation.js").ExpectedConversation;
   expectedActivity?: unknown;
+  /** The delivery ID's first-bind message digest (outbox bindExpectedIdentity), kept through this path's receipts. */
+  inputDigest?: string;
   watchdog?: { nextAction?: string } }
 type Deliver = (session: string, text: string, opts: SendOpts) => Promise<SendResult>;
 /** Applicability needs the intended queue row and recipient, not a saved delivery receipt. */
@@ -106,6 +108,17 @@ export class DraftAwareDelivery {
     return { id: receipt.ids[0]!, state, reason, ...(inputRead ? { inputRead } : {}) };
   }
 
+  /** A delivery ID's first-bind message digest names its input across a relay's re-stamped envelope, so a held send that's
+   *  retried later is still the same input. This path replaces the row's receipt, so each write keeps the digest. */
+  private keptDigest(id: string): { inputDigest?: string } {
+    const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null } | undefined;
+    if (!row?.guard_delivery) return {};
+    try {
+      const digest = (JSON.parse(row.guard_delivery) as { inputDigest?: unknown }).inputDigest;
+      return typeof digest === "string" ? { inputDigest: digest } : {};
+    } catch { return {}; }
+  }
+
   /** The existing per-seat lease serializes requests. Each current request gets an attempt, not an old result. */
   async send(session: string, text: string, opts: SendOpts, ids: string[], checkInput = true): Promise<SendResult> {
     if (!ids.length || new Set(ids).size !== ids.length) throw new DeliveryGuardError("invalid_delivery_ids", "Distinct delivery IDs are required.");
@@ -136,7 +149,7 @@ export class DraftAwareDelivery {
               auditPointer: opts.auditPointer, identityProvenance: opts.identityProvenance, identityPrincipal: opts.identityPrincipal, ...(opts.urgent ? { urgency: "urgent" } : {}) },
             target, !!opts.committedOutboxIds, { coalesce: false, sameSend: receipt.ids });
           this.db.prepare("UPDATE outbox_entries SET delivery_state='sending',guard_delivery=? WHERE outbox_id=?")
-            .run(JSON.stringify(receipt), id);
+            .run(JSON.stringify({ ...receipt, ...this.keptDigest(id) }), id);
         }
       })();
       recorded = true;
@@ -173,7 +186,7 @@ export class DraftAwareDelivery {
                 return false;
               }
               if (!this.outbox.reopenHeld(id) || !this.outbox.claimForDelivery(id)) throw new Error("held record moved on");
-              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify(receipt), id);
+              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, ...this.keptDigest(id) }), id);
               return true;
             })();
             if (claimedRow) claimed.push(id);
@@ -228,7 +241,7 @@ export class DraftAwareDelivery {
           this.db.transaction(() => {
             for (const id of claimed) {
               this.outbox.finalizeDelivery(id, state);
-              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result }), id);
+              this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result, ...this.keptDigest(id) }), id);
             }
           })();
         } catch { /* Left 'sending'; recover() settles it as uncertain, never as replayable. */ }
@@ -265,7 +278,8 @@ export class DraftAwareDelivery {
     // Whatever became of this delivery's own text, its record says it submitted OpenRig's earlier paste.
     if (this.guard.submittedOwnLeftover(session)) result = { ...result, ownPasteSubmitted: true,
       warning: [result.warning, "OpenRig first submitted its own earlier paste, left unsubmitted in this seat's input."].filter(Boolean).join(" ") };
-    if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined) result = { ...result,
+    // A claimed checked send's ID does deduplicate (one effect), as an activity-bound one does.
+    if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined && !opts.deliveryClaimed) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };
     const state = noWrite ? "retained" : result.sent === false ? "failed" : result.ok && (result.verified || !opts.verify) ? "delivered" : "indeterminate";
     const superseded: string[] = [];
@@ -282,7 +296,7 @@ export class DraftAwareDelivery {
                 .run(DRAFT_HELD_ELIGIBLE_TAG, id, DRAFT_HELD_ELIGIBLE_TAG);
               superseded.push(...this.outbox.supersedeDraftHeld(id));
             }
-            this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result }), id);
+            this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?").run(JSON.stringify({ ...receipt, result, ...this.keptDigest(id) }), id);
           }
           // Settled as held: only now does it take its sender's place (#2430); a delivered attempt never absorbs held ones. A queue wake
           // that no longer applies is not held at all, and the others fold among themselves (#4419).

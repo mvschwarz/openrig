@@ -1135,6 +1135,7 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
         && body.livenessSeconds > 0 && body.livenessSeconds <= 3600 ? body.livenessSeconds : null,
     resetsAt: limitResetsAt(body),
     sessionId: stringOrNull(body.sessionId),
+    permissionMode: stringOrNull(body.permissionMode),
   });
 
   if (!result.ok) {
@@ -1274,7 +1275,8 @@ function permissionContext(c: Context, installTokenAccepted: boolean): Permissio
     ownerOf: (nodeId) => rigRepo.getNodePermissionsTo(nodeId),
     currentGeneration: (nodeId) => registry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     stream: c.get("streamStore" as never) as StreamStore | undefined,
-    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping });
+    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping,
+    studioUrl: c.get("studioUrl" as never) as (() => string | undefined) | undefined });
   return { store, grant: principal.grant, registry, permissions };
 }
 

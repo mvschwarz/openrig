@@ -198,7 +198,7 @@ export function parseQueueFile(sharedDocsRoot: string, queueFile: string): Queue
   const session = deriveSessionName(owner, rig);
   const entries: QueueEntry[] = [];
   const entryPattern = new RegExp(
-    String.raw`(?:^|\n)---\nid:\s*(\S+)\n([\s\S]*?)\n---\n([\s\S]*?)(?=\n---\nid:\s*\S+\n|$)`,
+    String.raw`(?:^|\n)---\nid:\s*(\S+)\n([\s\S]*?)\n---(?=\n|$)([\s\S]*?)(?=\n---\nid:\s*\S+\n|$)`,
     "g",
   );
 
@@ -206,7 +206,8 @@ export function parseQueueFile(sharedDocsRoot: string, queueFile: string): Queue
     const id = match[1]!;
     const meta = parseMetadata(match[2] ?? "");
     meta["id"] = id;
-    const body = match[3] ?? "";
+    // Leave the newline after the closing delimiter available to start the next entry.
+    const body = (match[3] ?? "").replace(/^\n/, "");
     const queueState = normalizeState(meta["state"] ?? "unknown");
     const title = body.match(/^###\s+(.+)$/m)?.[1]?.trim() ?? id;
     entries.push({

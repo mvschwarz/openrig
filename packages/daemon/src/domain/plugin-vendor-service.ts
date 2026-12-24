@@ -31,6 +31,8 @@ export interface PluginVendorFs {
   mkdirp(path: string): void;
   listFiles(dir: string): string[];
   rmrf?(path: string): void;
+  /** Move a folder (same filesystem). Optional: without it a left-out skill's folder stays, and the log says so. */
+  rename?(from: string, to: string): void;
   /** Source file permission bits (for mode-preserving vendor staging). Optional: no-op if absent. */
   statMode?(path: string): number;
   /** Apply permission bits to a file (for mode-preserving vendor staging). Optional: no-op if absent. */
@@ -45,6 +47,13 @@ export interface PluginVendorServiceDeps {
 }
 
 const PLUGIN_MANIFESTS = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] as const;
+/** A skill folder name: what `skills.core_leave_out` may name, so nothing outside a copy's skills/ is ever moved. */
+const SKILL_NAME = /^[a-z0-9][a-z0-9-]*$/;
+/** The skills `skills.core_leave_out` names, as one list both the vendored copy and Codex's hook trust read: skill folder
+ *  names only, so nothing outside a copy's skills/ is ever left out or skipped. */
+export function coreLeaveOutSkills(raw: unknown): string[] {
+  return String(raw ?? "").split(",").map((id) => id.trim()).filter((id) => SKILL_NAME.test(id));
+}
 const GLOBAL_VENDOR_VERSION = ".openrig-vendor-version";
 
 function parseNumericVersion(raw: string, source: string): number[] {
@@ -111,8 +120,45 @@ export class PluginVendorService {
    * only when the bundled manifest version is strictly newer. Equal versions
    * reconcile mode only on byte-identical files.
    * No-op when the vendored asset doesn't exist (e.g. plugin not bundled).
+   *
+   * `leaveOutSkills` (the `skills.core_leave_out` setting): skills this machine keeps out of its copy, for example a
+   * `digests` its own installer provides, so a seat sees one. A copy never writes them, and on every call, whatever the
+   * versions, a listed skill's folder already in the copy is moved aside (leaveOut). Only plain skill names act.
    */
-  async ensureVendored(pluginName: string): Promise<void> {
+  async ensureVendored(pluginName: string, leaveOutSkills: readonly string[] = []): Promise<void> {
+    const leftOut = new Set(leaveOutSkills.map((id) => id.trim()).filter((id) => SKILL_NAME.test(id)));
+    await this.vendor(pluginName, leftOut);
+    if (leftOut.size > 0) this.leaveOut(nodePath.join(this.userPluginsDir, pluginName), leftOut);
+  }
+
+  /**
+   * Move each listed skill's folder out of a vendored copy into <home>/backups/managed-refresh/<uuid>/skills/<id>: kept,
+   * not deleted. Only a copy with version authority (a manifest) is Core's to change. A move that fails leaves that folder
+   * and says so.
+   */
+  private leaveOut(targetDir: string, leftOut: ReadonlySet<string>): void {
+    if (!PLUGIN_MANIFESTS.some((rel) => this.fs.exists(nodePath.join(targetDir, rel)))) return;
+    const present = [...leftOut].filter((id) => this.fs.exists(nodePath.join(targetDir, "skills", id)));
+    if (present.length === 0) return;
+    if (!this.fs.rename) {
+      this.logger(`[plugin-vendor] can't leave out ${present.join(", ")} here (no move available); left in place`);
+      return;
+    }
+    const backupDir = nodePath.join(nodePath.dirname(this.userPluginsDir), "backups", "managed-refresh", randomUUID(), "skills");
+    for (const id of present) {
+      const from = nodePath.join(targetDir, "skills", id);
+      const to = nodePath.join(backupDir, id);
+      try {
+        this.fs.mkdirp(backupDir);
+        this.fs.rename(from, to);
+        this.logger(`[plugin-vendor] left out skill '${id}' (skills.core_leave_out): moved ${from} to ${to}`);
+      } catch (error) {
+        this.logger(`[plugin-vendor] couldn't leave out skill '${id}' (${(error as Error).message}); it stays at ${from}`);
+      }
+    }
+  }
+
+  private async vendor(pluginName: string, leftOut: ReadonlySet<string>): Promise<void> {
     const sourceDir = nodePath.join(this.vendoredAssetsDir, pluginName);
     const targetDir = nodePath.join(this.userPluginsDir, pluginName);
 
@@ -153,7 +199,9 @@ export class PluginVendorService {
       }
     }
 
-    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir).map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
+    const updates: Array<[string, FileContent]> = this.fs.listFiles(sourceDir)
+      .filter((rel) => { const [top, skill] = rel.split(/[\\/]/); return !(top === "skills" && skill !== undefined && leftOut.has(skill)); })
+      .map(rel => [rel, platformPluginFile(pluginName, rel, this.read(nodePath.join(sourceDir, rel)))]);
     if (!this.preserveBeforeRefresh(targetDir, updates)) return;
     this.fs.mkdirp(targetDir);
 
@@ -322,6 +370,7 @@ export function nodePluginVendorFs(): PluginVendorFs {
       w(dir, "");
       return r;
     },
+    rename: (from, to) => fs.renameSync(from, to),
     statMode: (p) => fs.statSync(p).mode,
     chmod: (p, m) => fs.chmodSync(p, m),
   };

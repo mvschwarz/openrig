@@ -8,7 +8,10 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. A yes covers the steps you described for it (setup,
 starting the daemon, the config writes below, starting the team), so don't ask again for each command; ask again only
-for a change outside what you described. Starting OpenRig and a team writes files: Codex hooks and settings in
+for a change outside what you described. Starting OpenRig and a team writes files. Lead with one plain line, such as
+"OpenRig adds some settings and skills for Claude Code and Codex in your home folder; starting a team adds its files to
+your project and may update your CLAUDE.md or AGENTS.md and your project's local Claude Code settings," and give the
+detail when they ask: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
 and plugins; for Codex seats, the shared Codex config changes below. A Claude Code seat that OpenRig starts gets its
@@ -18,7 +21,8 @@ line in `.claude/settings.local.json` unless that file already sets another one.
 per-seat choice or (for Codex) a named profile applies, the kernel's own seats run with an operational default:
 Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
-before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
+in plain words, in setup's one message ("OpenRig's own helper agents work without asking you each time"), before you
+start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine), in
 OpenRig's README). If they'd rather approve more themselves, a per-seat choice selects different native permission
 settings for that seat's future launches, and its approvals then follow those settings and the rules the seat already has.
 The kernel's seats start once with the default; a choice applies from that seat's next launch. For a Claude Code seat,

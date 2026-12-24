@@ -125,12 +125,17 @@ export const SETTINGS_VALID_KEYS = [
   "skills.root",
   // OPR.0.7.0.13 (router): the person's recorded yes to OpenRig's one-line seat-skills bootstrap in AGENTS.md / CLAUDE.md.
   "skills.router_line.enabled",
+  // openrig-core skills this machine leaves out of its vendored plugin copy (plugin-vendor-service.ts).
+  "skills.core_leave_out",
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
+  // The local Studio Files service's unix socket: the allowlisted roots it serves are saved and versioned through it
+  // (routes/files.ts). Read once at daemon start; empty (the default) leaves every root Core's own. Lockstep with the CLI twin.
+  "files.studio_socket",
   "progress.scan_roots",
   "ui.preview.refresh_interval_seconds",
   "ui.preview.max_pins",
@@ -138,6 +143,9 @@ export const SETTINGS_VALID_KEYS = [
   "ui.timezone",
   // The web UI pages and assets are off unless this is true (read at daemon start).
   "ui.enabled",
+  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
+  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  "studio.environment_file",
   // TUI topology: whether a remote rig's seats may be read through this daemon (off by default).
   "ui.topology_remote_seats",
   // OPR.0.4.0.1 — global cap on simultaneously-live terminals (default 2).
@@ -327,17 +335,20 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "specs.builtins_visible": { primary: "OPENRIG_SPECS_BUILTINS_VISIBLE" },
   "skills.root": { primary: "OPENRIG_SKILLS_ROOT" },
   "skills.router_line.enabled": { primary: "OPENRIG_SKILLS_ROUTER_LINE_ENABLED" },
+  "skills.core_leave_out": { primary: "OPENRIG_SKILLS_CORE_LEAVE_OUT" },
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
   "health.context_pressure.warning_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_WARNING_PERCENT" },
   "health.context_pressure.critical_percent": { primary: "OPENRIG_HEALTH_CONTEXT_PRESSURE_CRITICAL_PERCENT" },
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
+  "files.studio_socket": { primary: "OPENRIG_FILES_STUDIO_SOCKET" },
   "progress.scan_roots": { primary: "OPENRIG_PROGRESS_SCAN_ROOTS" },
   "ui.preview.refresh_interval_seconds": { primary: "OPENRIG_UI_PREVIEW_REFRESH_INTERVAL_SECONDS" },
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
@@ -463,17 +474,20 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "specs.builtins_visible": ["specs", "builtinsVisible"],
   "skills.root": ["skills", "root"],
   "skills.router_line.enabled": ["skills", "routerLine", "enabled"],
+  "skills.core_leave_out": ["skills", "coreLeaveOut"],
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
+  "files.studio_socket": ["files", "studioSocket"],
   "progress.scan_roots": ["progress", "scanRoots"],
   "ui.preview.refresh_interval_seconds": ["ui", "preview", "refreshIntervalSeconds"],
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
@@ -857,17 +871,20 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "specs.builtins_visible": return true;
     case "skills.root": return DEFAULT_SKILLS_ROOT;
     case "skills.router_line.enabled": return false;
+    case "skills.core_leave_out": return "";
     case "onboarding.default_pack.enabled": return true;
     case "launch.non_interruptive": return false;
     case "launch.codex_login_shell": return false;
     case "health.context_pressure.warning_percent": return 95;
     case "health.context_pressure.critical_percent": return 99;
+    case "files.studio_socket": return ""; // unset: no Studio Files service; every root is Core's own
     // Preview Terminal v0 (PL-018) defaults — match cli/src/config-store.ts.
     case "ui.preview.refresh_interval_seconds": return 3;
     case "ui.preview.max_pins": return 4;
     case "ui.preview.default_lines": return 50;
     case "ui.timezone": return "America/Los_Angeles";
-    case "ui.enabled": return false;
+    case "ui.enabled": return true;
+    case "studio.environment_file": return "";
     case "ui.topology_remote_seats": return false;
     case "recovery.auto_drive_provider_prompts": return false;
     case "recovery.provider_auth_env_allowlist": return "";
@@ -1048,6 +1065,15 @@ function seatScaleRigListConstraint(raw: string): void {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
+  "studio.environment_file": (raw) => {
+    // A sign-in door's settings file: an absolute path, or "" for none (the ordinary local Studio). Set, Studio stays off.
+    if (raw.trim() && !path.isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
+  },
+  "skills.core_leave_out": (raw) => {
+    // Skill folder names, because the daemon moves those folders out of its vendored openrig-core copy.
+    const bad = raw.split(",").map((id) => id.trim()).filter((id) => id && !/^[a-z0-9][a-z0-9-]*$/.test(id));
+    if (bad.length) throw new Error(`Invalid value for skills.core_leave_out: comma-separated openrig-core skill names (e.g. digests), or "" for none; not a skill name: ${bad.join(", ")}`);
+  },
   "retention.recaps_keep": (raw, value) => {
     if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
       throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
@@ -1327,6 +1353,11 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "decisions.template_dir": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");
+    }
+  }),
+  "files.studio_socket": described({ format: "absolute-path-or-empty" }, (_raw, value) => {
+    if (typeof value !== "string" || (value !== "" && (!path.isAbsolute(value) || value.includes("\0")))) {
+      throw new Error("Invalid files.studio_socket: use the absolute path of the Studio Files service's socket, or an empty string for none");
     }
   }),
   // rig acp serve's receiver when --to isn't given: a team seat, member@rig, or empty for none.

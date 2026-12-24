@@ -5,6 +5,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI_DIR="$REPO_ROOT/packages/cli"
 DAEMON_DIR="$REPO_ROOT/packages/daemon"
 UI_DIR="$REPO_ROOT/packages/ui"
+STUDIO_DIR="$REPO_ROOT/packages/studio"
 TUI_DIR="$REPO_ROOT/packages/tui"
 WORK_RULES_DIR="$REPO_ROOT/packages/work-rules"
 SUBSTANCE_SURFACE_ROOTS=()
@@ -15,7 +16,7 @@ echo ""
 
 # 1. Clean previous build artifacts
 echo "[1/6] Cleaning previous artifacts..."
-rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui" "$CLI_DIR/work-rules"
+rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui" "$CLI_DIR/work-rules" "$CLI_DIR/studio"
 
 # 2. Build daemon
 echo "[2/6] Building work rules and daemon..."
@@ -23,8 +24,9 @@ echo "[2/6] Building work rules and daemon..."
 (cd "$DAEMON_DIR" && npm run build)
 
 # 3. Build UI
-echo "[3/6] Building UI..."
+echo "[3/6] Building UI and Studio..."
 (cd "$UI_DIR" && npm run build)
+(cd "$STUDIO_DIR" && npm run build)
 
 # 4. Build TUI
 echo "[4/6] Building TUI..."
@@ -101,6 +103,24 @@ fi
 # Codex installs the openrig plugin from its own root, made here from the shared folder (the script says why, and when
 # the root goes away).
 node "$REPO_ROOT/scripts/build-codex-plugin.mjs" "$DAEMON_DIR/assets/plugins/openrig" "$CLI_DIR/daemon/assets/plugins/openrig-codex"
+
+# Studio: its UI (packages/studio, without its tests) at studio/, with this build's commit in server/ui-commit.txt, and its
+# release folder at daemon/assets/studio, generated from the exact-pinned public @openrig/studio and @openrig/studio-apps
+# packages. Core finds the UI, the SDK and the release through daemon/assets/studio/payload.json.
+node --input-type=module -e '
+  import { cp } from "node:fs/promises";
+  import { relative, sep } from "node:path";
+  const [from, to] = process.argv.slice(1);
+  const left = new Set(["test", "e2e", "node_modules"]);
+  await cp(from, to, {
+    recursive: true,
+    verbatimSymlinks: true,
+    filter: (source) => !left.has(relative(from, source).split(sep)[0]),
+  });
+' "$STUDIO_DIR" "$CLI_DIR/studio"
+printf '%s\n' "$STAMP_COMMIT" > "$CLI_DIR/studio/server/ui-commit.txt"
+node "$REPO_ROOT/scripts/build-studio-release.mjs" --out "$CLI_DIR/daemon/assets/studio" --core-version "$STAMP_SEMVER"
+SUBSTANCE_SURFACE_ROOTS+=("studio")
 
 if [ -d "$DAEMON_DIR/specs" ]; then
   # OPR.0.5.6.12 LP-7 — the specs tree is copied wholesale into the npm
@@ -180,6 +200,7 @@ echo "Daemon specs:    $(find "$CLI_DIR/daemon/specs" -type f 2>/dev/null | wc -
 echo "Daemon policies: $(find "$CLI_DIR/daemon/policies" -type f 2>/dev/null | wc -l | tr -d ' ') files"
 echo "Daemon docs:     $(find "$CLI_DIR/daemon/docs" -type f 2>/dev/null | wc -l | tr -d ' ') files"
 echo "UI dist:         $(find "$CLI_DIR/ui/dist" -type f | wc -l | tr -d ' ') files"
+echo "Studio UI:       $(find "$CLI_DIR/studio" -type f | wc -l | tr -d ' ') files"
 echo "TUI dist:        $(find "$CLI_DIR/tui/dist" -type f | wc -l | tr -d ' ') files"
 echo ""
 echo "Next: npm run pack:release -- <directory> packs the CLI and the ACP launcher at one version, with their hashes."

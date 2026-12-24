@@ -1553,7 +1553,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     // The switch's own reads of its question, while it waits: the open-question read and the question's state. Its first look
     // after the question exists sees it; every read after that fails.
     const unreadable = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
-      const openRead = sql.includes("SELECT qitem_id, destination_session, tags FROM queue_items");
+      const openRead = sql.includes("destination_session, tags FROM queue_items");   // the open-question read, whatever else it selects
       if (askRead && waiting() && (openRead || sql.includes("SELECT state FROM queue_items WHERE qitem_id"))) {
         throw new Error("database is locked");
       }
@@ -1823,6 +1823,18 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(handover).toMatch(/predecessor screen tail/);
     expect(handover).toMatch(/The seat's open queue work \(1 rows/);
     expect(handover).toMatch(new RegExp(`rig seat set-runtime dev-impl@seat-rig --confirm ${openSwitch()!.id} --note`));
+  });
+
+  it("waits for the departing process recap before preparing a runtime-switch packet", async () => {
+    const svc = service({ predecessorRecapResolver: async () => {
+      await Promise.resolve();
+      return { recap: [{ role: "assistant", content: "verified departing record" }], recordPath: "/fixture/departing.jsonl" };
+    } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "better fit" })).toMatchObject({ ok: true });
+    const packet = typed.find(t => t.target.startsWith("openrig-switch-"))!.text;
+    expect(packet).toContain("verified departing record");
+    expect(packet).toContain("/fixture/departing.jsonl");
   });
 
   it("resolves the authored recap from the bound session folder when the logical ID is dotted (#2579)", async () => {

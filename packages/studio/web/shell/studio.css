@@ -1,0 +1,1083 @@
+/* OpenRig Studio: the shell's stylesheet. Source: the approved design, its styles carried over as they are, with the phone bar's button-only selectors widened to links. Then this Studio's page
+   mode (the app is the page, not a framed mockup), then the browser-pass fixes. Places use these classes; they don't
+   restyle the chrome. */
+
+/* Layout: one clickable Studio app inside a device frame (Desktop or Phone), a screen picker above it, and the design notes
+   for the open screen below. The app is shaped like a code editor (Cursor, T3 Code): an activity bar, a side bar that
+   changes with the activity (the network explorer, request views, Steering's attention layers, files), a tabbed main area,
+   a terminal panel at the bottom, a chat panel on the right and a status bar. It responds to the FRAME's width (container
+   queries), so the Phone view and a real phone match. Colours, type, spacing, corners and links follow the
+   openrig.ai design spec (dark only, as openrig.ai is). */
+/* The tokens come from the OpenRig UI kit (web/kit/tokens.css, loaded first by index.html). The short names below are the ones Studio's
+   code uses, each pointing at its kit token; only the colours the kit has no token for are Studio's own. */
+:root{
+  --bg:var(--or-base); --panel:var(--or-panel); --ink:var(--or-text); --muted:var(--or-muted); --dim:var(--or-dim); --edge:var(--or-line);
+  --accent:var(--or-signal); --on-accent:var(--or-on-signal); --accent-edge:var(--or-accent-edge);
+  --ok:var(--or-ok); --wait:var(--or-wait); --bad:var(--or-danger);
+  --sans:var(--or-sans); --mono:var(--or-mono); --serif:var(--or-serif); --r8:var(--or-radius-card); --r4:var(--or-radius-control); --raised:var(--or-raised);
+  --featured:#1d1c16; --route:#735538; --prop:#8fb7ff; --prop-s:#17202e; --term:#0c0d0b; --term-ink:#cfd3c6;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+p,li{text-wrap:pretty}
+html,body{background:var(--bg);color:var(--ink)}
+body{font:400 16px/24px var(--sans);-webkit-font-smoothing:antialiased}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0;padding:0;text-align:inherit}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.page{max-width:1400px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:0 48px}
+
+.ctx{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:16px;padding-block:24px 16px}
+.ctx h1{font:500 32px/36px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+.ctx p{margin:8px 0 0;color:var(--muted);font-size:16px;line-height:24px;max-width:min(720px,60ch);text-wrap:pretty}
+.seg{display:inline-flex;box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:4px;gap:4px;flex:none}
+.seg button{min-height:32px;padding:0 12px;border-radius:var(--r4);font-size:14px;line-height:24px;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--raised);color:var(--ink);box-shadow:inset 0 0 0 1px var(--edge)}
+
+
+
+.stage{display:flex;justify-content:center}
+.dev{container-type:inline-size;container-name:st;width:100%;height:800px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge),0 0 0 6px #0b0c0a;overflow:hidden;position:relative;background:var(--bg)}
+.dev.phone{width:390px;max-width:100%;height:820px}
+
+/* ===== The app shell ===== */
+.app{display:grid;grid-template-columns:64px 256px minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr) 28px;height:100%;position:relative}
+
+
+.side{grid-row:1;background:var(--panel);box-shadow:inset -1px 0 0 var(--edge);display:flex;flex-direction:column;min-height:0;min-width:0}
+.side-h{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 12px 8px 16px;min-height:48px}
+.side-h .lab{color:var(--muted)}
+.side-b{overflow:auto;min-height:0;flex:1;padding:0 8px 12px}
+.center{grid-row:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.tabsbar{display:flex;align-items:stretch;min-height:40px;box-shadow:inset 0 -1px 0 var(--edge);background:var(--bg);overflow-x:auto;flex:none}
+
+
+.tabsbar .fill{flex:1}
+.tabsbar .tools{display:flex;align-items:center;gap:8px;padding:0 12px;flex:none}
+.edit{flex:1;overflow:auto;min-height:0;position:relative}
+.pad{padding:24px 28px 32px}
+.bottom{flex:none;box-shadow:inset 0 1px 0 var(--edge);background:var(--bg);display:flex;flex-direction:column;min-height:0}
+.bottom.min{height:36px}
+.bottom.open{height:260px}
+.bottom.big{height:420px}
+.bp-h{display:flex;align-items:center;gap:4px;min-height:36px;padding:0 8px 0 12px;box-shadow:inset 0 -1px 0 var(--edge);flex:none}
+.bp-h .lab{margin-right:8px}
+.ptab{min-height:28px;padding:0 12px;border-radius:var(--r4);font-size:13px;line-height:20px;color:var(--dim);display:inline-flex;align-items:center;gap:8px}
+.ptab[aria-selected="true"]{color:var(--ink);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge)}
+.bp-h .r{margin-left:auto;display:flex;gap:8px;align-items:center}
+.bp-b{flex:1;min-height:0;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
+.term{font:400 12px/20px var(--mono);color:var(--term-ink);background:var(--term);padding:12px 16px;white-space:pre-wrap;overflow:auto;min-width:0;box-shadow:inset -1px 0 0 var(--edge);display:flex;flex-direction:column}
+.term .tt{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);margin-bottom:8px;display:flex;justify-content:space-between;gap:8px}
+.term .in{margin-top:auto;padding-top:8px;color:var(--accent)}
+.chatp{grid-row:1;width:360px;background:var(--panel);box-shadow:inset 1px 0 0 var(--edge);display:flex;flex-direction:column;min-height:0}
+.chatp[hidden]{display:none}
+
+
+
+/* Shared pieces */
+.btn{min-height:36px;padding:0 16px;border-radius:var(--r4);font-weight:600;font-size:14px;line-height:24px;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap}
+.btn.pri{background:var(--accent);color:var(--on-accent)}
+.btn.sec{box-shadow:inset 0 0 0 1px var(--ink);color:var(--ink)}
+.btn.ghost{box-shadow:inset 0 0 0 1px var(--edge);color:var(--ink);font-weight:500}
+.btn.sm{min-height:32px;padding:0 12px;font-size:14px;line-height:20px}
+.ic{width:28px;height:28px;border-radius:var(--r4);display:inline-flex;align-items:center;justify-content:center;color:var(--dim);font-size:14px}
+.ic:hover{background:var(--raised);color:var(--ink)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block;background:var(--dim)}
+.dot.ok{background:var(--ok)} .dot.wait{background:var(--wait)} .dot.bad{background:var(--bad)} .dot.hot{background:var(--wait)} .dot.off{background:none;box-shadow:inset 0 0 0 1px var(--dim)}
+h2.t{font:500 23px/28px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+h3.s{font:500 16px/24px var(--sans);margin:0;display:flex;align-items:center;gap:8px}
+.lab{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+.muted{color:var(--muted)} .small{font-size:14px;line-height:24px}
+.sub{display:block;color:var(--dim);font-size:13px;line-height:20px}
+.chip{display:inline-flex;align-items:center;gap:8px;font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;padding:4px 8px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);color:var(--muted);white-space:nowrap}
+.chip.hot{color:var(--wait);box-shadow:inset 0 0 0 1px #5a4a26}
+.chip.ok{color:var(--ok)} .chip.wait{color:var(--wait)}
+.prop{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--prop);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--prop) 45%,transparent);background:var(--prop-s);border-radius:var(--r4);padding:4px 8px;white-space:nowrap}
+.pi{display:inline-flex;width:18px;height:18px;flex:none;align-items:center;justify-content:center;color:var(--ink)}
+.pi.unk{color:var(--muted)}
+.pi svg,.pi img{width:18px;height:18px;display:block}
+.pi .m{width:18px;height:auto}
+.pi.txt{font:600 12px/20px var(--sans);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);color:var(--muted)}
+.lnk{color:var(--ink);font-weight:500;font-size:14px;line-height:24px;text-decoration:none;display:inline-flex;gap:8px;align-items:center}
+.lnk:hover{color:#fff}
+.find{min-height:32px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);border:0;padding:0 12px;font-size:13px;width:100%}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 16px;font-size:14px;line-height:24px;margin:0}
+.kv dt{color:var(--dim)} .kv dd{margin:0;min-width:0}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row.sb{justify-content:space-between}
+
+/* Explorer (the network page's, extended) */
+.tree{font-size:14px;line-height:24px}
+.tg{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);padding:16px 8px 8px;display:flex;justify-content:space-between}
+.tn{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;border-radius:var(--r4);color:var(--muted);width:100%;text-align:left}
+.tn:hover{background:var(--raised);color:var(--ink)}
+.tn[aria-current="true"]{background:var(--raised);color:var(--ink);box-shadow:inset 0 0 0 1px var(--edge)}
+.tn .c{margin-left:auto;font:400 12px/16px var(--mono);color:var(--dim)}
+.tn .c.hot{color:var(--wait)}
+.tn .tw{font:400 12px/16px var(--mono);color:var(--dim);width:10px}
+.i1{padding-left:24px} .i2{padding-left:40px}
+/* The Missions and Services headings open their overviews; a service line has its glyph, name and dot. */
+a.tg{border-radius:var(--r4)} a.tg:hover,a.tg[aria-current="true"]{background:var(--raised);color:var(--ink)}
+.tn .gl{width:14px;flex:none;text-align:center;color:var(--dim);font:400 12px/1 var(--mono)} .tn .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .tn.pj{font-size:13px;color:var(--dim);min-height:28px}
+.tn b{font-weight:500}
+
+/* Tables */
+.tblw{overflow-x:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:14px;line-height:24px}
+.tbl th{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);text-align:left;padding:12px 16px;box-shadow:inset 0 -1px 0 var(--edge);white-space:nowrap}
+.tbl td{padding:12px 16px;box-shadow:inset 0 -1px 0 var(--edge);vertical-align:middle}
+.tbl tbody tr{cursor:pointer}
+.tbl tbody tr:hover td{background:var(--raised)}
+.tbl tr.grp td{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);background:var(--bg);cursor:default;padding:16px 16px 8px}
+/* A machine's name is a name: never upper-cased or spaced like a label (one name per thing). */
+.tg.nm>span:first-child,.tbl tr.grp[data-group^="machine:"] td b{text-transform:none;letter-spacing:0;font-family:var(--sans);font-weight:600}
+.tbl tr.grp[data-group^="machine:"] td b{font-size:14px;color:var(--ink)}
+.tbl tr.sel td{background:var(--raised)}
+.who{display:flex;align-items:center;gap:12px;min-width:0}
+.who b{font-weight:600}
+.ra{display:inline-flex;gap:4px;opacity:.0}
+.tbl tr:hover .ra,.tbl tr.sel .ra{opacity:1}
+.card{background:var(--panel);border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge)}
+.summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);margin:16px 0 20px}
+.summary div{padding:12px 16px;box-shadow:inset -1px 0 0 var(--edge);display:flex;flex-direction:column;gap:4px}
+.summary div:last-child{box-shadow:none}
+.summary .n{font:400 28px/36px var(--sans);letter-spacing:-1px;font-variant-numeric:tabular-nums}
+.summary .n.hot{color:var(--wait)}
+.graph{border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);padding:8px}
+.graph svg{display:block;width:100%;height:auto}
+
+/* Agent page */
+.ahead{padding:20px 28px 0;display:flex;flex-direction:column;gap:16px;box-shadow:inset 0 -1px 0 var(--edge)}
+.ahead .big{display:flex;align-items:center;gap:12px}
+.ahead .big .pi{width:32px;height:32px}
+.ahead .big .pi svg,.ahead .big .pi img{width:32px;height:32px}
+.ahead .big .pi .m{width:32px}
+/* A tab label never wraps, and on a phone the row scrolls sideways ("What it knows" added a tab). */
+.subtabs{display:flex;gap:4px;margin-bottom:-1px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+.st2{min-height:36px;padding:0 12px;font-size:14px;line-height:24px;color:var(--dim);box-shadow:inset 0 -2px 0 transparent;white-space:nowrap;flex:none}
+.st2[aria-selected="true"]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink)}
+.bigterm{margin:20px 28px 24px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--term);font:400 13px/20px var(--mono);color:var(--term-ink);padding:16px 20px;white-space:pre-wrap;min-height:360px;display:flex;flex-direction:column}
+.bigterm .tv{overflow:auto;white-space:normal;line-height:normal}
+.bigterm .herdr a{font-weight:400;font-size:14px;line-height:24px}   /* the same weight as Watch/Type beside it */   /* xterm sizes itself to the agent's pane; past the smallest font it scrolls sideways */
+.bigterm .in{margin-top:auto;display:flex;gap:8px;align-items:center;padding-top:12px;box-shadow:inset 0 1px 0 #262822}
+
+/* Board */
+.ask{display:flex;gap:8px;align-items:center;min-height:44px;padding:0 8px 0 16px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);color:var(--dim);font-size:16px;line-height:24px}
+.ask span.ph{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ask .to{font:400 12px/16px var(--mono);color:var(--muted);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:4px 8px;white-space:nowrap}
+.board{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(150px,1fr);gap:12px;overflow-x:auto;padding-bottom:8px;margin-top:20px}
+.col{display:flex;flex-direction:column;gap:8px;min-width:0}
+.col-h{display:flex;justify-content:space-between;align-items:center;padding:4px 4px 8px;box-shadow:inset 0 -1px 0 var(--edge)}
+.tk{background:var(--panel);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);padding:12px 12px;display:flex;flex-direction:column;gap:8px;text-align:left;width:100%}
+.tk:hover{background:var(--raised)}
+.tk.ny{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+.tk b{font-weight:500;font-size:14px;line-height:20px}
+.tk .ft{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.avs{display:flex;gap:4px}
+.ref{font:400 12px/16px var(--mono);letter-spacing:1px;color:var(--dim);white-space:nowrap;flex:none}
+
+/* Ticket */
+.tkt{display:grid;grid-template-columns:minmax(0,1fr) 272px;min-height:100%}
+.tkt-main{padding:24px 28px 32px;display:flex;flex-direction:column;gap:20px;min-width:0}
+.tkt-side{box-shadow:inset 1px 0 0 var(--edge);padding:24px 20px;display:flex;flex-direction:column;gap:20px}
+
+
+
+.msg{display:flex;flex-direction:column;gap:8px;max-width:min(620px,100%)}
+.show-p{display:none}   /* shown only where .hide-p hides (the phone layouts below) */
+.msg.me{align-self:flex-end}
+.bub{padding:12px 16px;border-radius:var(--r4);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge);font-size:16px;line-height:24px}
+.msg.me .bub{background:var(--raised)}
+.thread{display:flex;flex-direction:column;gap:16px}
+.ev{display:flex;gap:12px;align-items:center;font-size:13px;line-height:20px;color:var(--dim)}
+.ev::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--edge);flex:none;margin-left:4px}
+
+/* Steering (kept: attention layers, filters, approval buttons) */
+.feed{display:flex;flex-direction:column;gap:12px;max-width:900px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.stt{border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);padding:8px 12px;display:flex;flex-direction:column;text-align:left}
+.stt[aria-pressed="true"]{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+.stt .n{font:400 21px/28px var(--sans);font-variant-numeric:tabular-nums}
+.ask-card{border-radius:var(--r8);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge)}
+.ask-card.open{box-shadow:inset 0 0 0 1px var(--accent-edge);background:var(--featured)}
+.ask-card .hd{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:16px 16px;cursor:pointer}
+.ask-card .hd b{font-weight:500;font-size:16px;line-height:24px;display:block}
+.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:4px}
+.ask-card .bd{padding:0 16px 16px;display:flex;flex-direction:column;gap:16px}
+.why{font-size:16px;line-height:24px;color:var(--muted);max-width:54ch;margin:0}
+.opts{display:flex;flex-direction:column;gap:8px}
+.opt{display:flex;gap:12px;align-items:flex-start;padding:12px 16px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);font-size:16px;line-height:24px;width:100%}
+.opt b{font-weight:600}
+.opt .rec{color:var(--ink);font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;margin-left:8px}
+.opt[aria-pressed="true"]{box-shadow:inset 0 0 0 1px var(--ink)}
+.radio{width:16px;height:16px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--muted);flex:none;margin-top:4px;position:relative}
+.opt[aria-pressed="true"] .radio::after{content:"";position:absolute;inset:4px;border-radius:50%;background:var(--ink)}
+.own{min-height:44px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);padding:12px 12px;color:var(--dim);font-size:16px;line-height:24px}
+
+/* Chat panel */
+.chat-h{padding:12px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;box-shadow:inset 0 -1px 0 var(--edge);min-height:48px}
+.agsel{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);font-size:14px;line-height:20px}
+.agsel .cv{color:var(--dim);font-size:12px}
+.chat-log{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+.chat-log .ctxl{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:4px 8px;align-self:flex-start}
+.st8{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);align-self:flex-end}
+.composer{padding:12px 12px 12px;box-shadow:inset 0 1px 0 var(--edge);display:flex;flex-direction:column;gap:8px}
+.composer .box{display:flex;gap:8px;align-items:flex-end}
+.composer textarea{flex:1;min-height:44px;max-height:120px;resize:none;border:0;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);padding:12px 12px;font-size:14px;line-height:24px}
+
+/* Command palette */
+.scrim{position:absolute;inset:0;background:rgba(8,9,7,.6);z-index:20;display:flex;justify-content:center;align-items:flex-start;padding-top:72px}
+
+
+
+
+/* Files */
+.doc{max-width:min(680px,100%)}
+.doc h2{font:500 32px/36px var(--sans);letter-spacing:-1px;margin:0 0 24px;text-wrap:balance}
+.doc h3{font:500 21px/28px var(--sans);letter-spacing:-1px;margin:28px 0 12px}
+.doc p,.doc li{font-size:17px;line-height:28px;max-width:54ch;text-wrap:pretty}
+.doc p{margin:0 0 20px} .doc ul{margin:0 0 20px;padding-left:20px}
+.doc code{font:400 14px/20px var(--mono);background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:1px 8px}
+
+/* Notes under the frame */
+.notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;padding-block:32px 0}
+.notes section{display:flex;flex-direction:column;gap:8px}
+.notes h4{margin:0;font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+.notes ul{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:8px}
+.notes li{font-size:16px;line-height:24px;color:var(--muted);max-width:54ch;text-wrap:pretty}
+.notes li b{color:var(--ink);font-weight:500}
+.legend{display:flex;gap:12px;flex-wrap:wrap;align-items:center;color:var(--dim);font-size:13px;line-height:20px;padding-block:16px 0}
+
+/* ===== Tablet: the chat panel overlays, the side bar narrows ===== */
+@container st (max-width: 1180px) and (min-width: 761px){
+  .app{grid-template-columns:64px 224px minmax(0,1fr) auto}
+  .chatp{position:absolute;right:0;top:0;bottom:28px;z-index:8;box-shadow:inset 1px 0 0 var(--edge),-16px 0 32px rgba(0,0,0,.4)}
+  .tkt{grid-template-columns:minmax(0,1fr)}
+  .tkt-side{box-shadow:inset 0 1px 0 var(--edge)}
+  .hide-t{display:none}
+}
+/* ===== Phone: one pane at a time, a bottom tab bar ===== */
+@container st (max-width: 760px){
+  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:56px minmax(0,1fr) 64px}
+  
+  .side{display:none}
+  .app.side-on .side{display:flex;grid-row:2;box-shadow:none}
+  .app.side-on .center{display:none}
+  .center{grid-row:2}
+  
+  
+  
+  
+  .tabsbar,.bottom{display:none}
+  .chatp{position:absolute;inset:56px 0 64px 0;width:auto;z-index:8;box-shadow:none}
+  .pad{padding:16px}
+  .summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .summary div:nth-child(1),.summary div:nth-child(2){box-shadow:inset -1px 0 0 var(--edge),inset 0 -1px 0 var(--edge)}
+  .hide-p{display:none}
+  .show-p{display:block}
+  .ra{display:none}
+  .ahead{padding:16px 16px 0}
+  .bigterm{margin:16px;min-height:300px}
+  .board{grid-auto-flow:row;grid-auto-columns:auto;grid-template-columns:minmax(0,1fr)}
+  .tkt{grid-template-columns:minmax(0,1fr)}
+  .tkt-main{padding:16px}
+  .tkt-side{box-shadow:inset 0 1px 0 var(--edge);padding:16px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  
+  .doc p,.doc li{font-size:16px;line-height:24px}
+  .scrim{padding-top:16px}
+}
+@media (max-width: 900px){ .notes{grid-template-columns:minmax(0,1fr)} }
+@media (prefers-reduced-motion: reduce){ *{scroll-behavior:auto} }
+
+/* ===== One place per job ===== */
+.lim{padding:8px 12px 12px 36px;display:flex;flex-direction:column;gap:8px}
+.ck{display:flex;gap:8px;align-items:center;font-size:14px;line-height:20px;color:var(--muted)}
+.ck .bx{width:16px;height:16px;border-radius:var(--r4);background:var(--ink);color:var(--bg);font-size:12px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.vside{width:256px;flex:none;background:var(--panel);box-shadow:inset -1px 0 0 var(--edge);overflow:auto;padding:12px 8px}
+.vmain{flex:1;min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column}
+.vh3{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 12px 12px 16px;box-shadow:inset 0 -1px 0 var(--edge);min-height:52px}
+.vb3{flex:1;overflow:auto;min-height:0;display:flex;flex-direction:column}
+.convw{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center}
+.convw .inner{width:100%;max-width:820px;flex:1;min-height:0;display:flex;flex-direction:column}
+.conv-b{flex:1;overflow:auto;min-height:0;padding:24px 24px 16px;display:flex;flex-direction:column;gap:16px;position:relative}
+/* A thread contains its absolutely positioned descendants (each external link's hidden "(opens in a new tab)", .vh): without a positioned
+   ancestor here they were laid out against .vmain and gave it a long blank scroll of its own beside the thread's. */
+.conv-b .msg{max-width:min(640px,100%)}
+.reqref{display:flex;align-items:center;gap:12px;padding:12px 16px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);max-width:min(640px,100%);text-align:left;width:100%}
+.reqref b{font-weight:500;font-size:14px;line-height:20px}
+.reqref .grow{flex:1;min-width:0}
+.away{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-radius:var(--r8);background:var(--featured);box-shadow:inset 0 0 0 1px var(--accent-edge);max-width:min(640px,100%)}
+.away b{font-weight:500}
+
+.ev3{display:flex;gap:12px;align-items:center;font-size:13px;line-height:20px;color:var(--dim)}
+.ev3::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--edge);flex:none;margin-left:4px}
+.track{display:inline-flex;align-items:center;gap:8px;font-size:13px;line-height:20px;color:var(--muted);cursor:pointer}
+.track .bx{width:16px;height:16px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--muted);display:inline-flex;align-items:center;justify-content:center;font-size:12px;color:var(--on-accent)}
+.track[aria-checked="true"] .bx{background:var(--ink);color:var(--bg);box-shadow:none}
+.wsbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.wsb{min-height:32px;padding:0 12px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);font-size:14px;line-height:24px;color:var(--muted);display:inline-flex;gap:8px;align-items:center}
+.wsb .n{font:400 12px/16px var(--mono);color:var(--dim)}
+.wsb[aria-pressed="true"]{color:var(--ink);background:var(--raised);box-shadow:inset 0 0 0 1px var(--accent-edge)}
+.media{border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);background:var(--bg);display:flex;align-items:center;gap:12px;padding:12px;max-width:420px}
+.media .th{width:120px;height:68px;border-radius:var(--r4);background:linear-gradient(135deg,#2a2c26,#1a1b18);display:flex;align-items:center;justify-content:center;color:var(--ink);font-size:20px;flex:none;box-shadow:inset 0 0 0 1px var(--edge)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0;flex:1;min-height:0}
+.split > div{min-width:0;min-height:0;overflow:auto}
+.split > div + div{box-shadow:inset 1px 0 0 var(--edge);display:flex;flex-direction:column}
+.wl{display:flex;flex-direction:column;gap:12px;padding:24px 28px 32px;max-width:960px}
+.wr{border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel)}
+.wr .hd{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;cursor:pointer}
+.wr .hd b{font-weight:500}
+.wr .sl{display:flex;justify-content:space-between;gap:8px;font-size:13px;line-height:20px;color:var(--muted);padding:8px 16px 8px 28px;box-shadow:inset 0 1px 0 #262822}
+@container st (max-width: 1180px) and (min-width: 761px){
+  .vside{width:224px}
+}
+@container st (max-width: 760px){
+  .split{grid-template-columns:minmax(0,1fr)}
+  .split > div:first-child{display:none}
+  .wl{padding:16px}
+  .conv-b{padding:16px}
+  .hide-p{display:none}
+  .show-p{display:block}
+  .pad{padding:16px}
+  .vside .sidehead{display:none}
+  .colopen{display:none} .vmain.colpad{padding-left:0}
+}
+
+.pinsec .tn .c.hot{color:var(--wait)}
+.udot{width:6px;height:6px;border-radius:50%;background:var(--ink);flex:none}
+.pinbtn{min-height:28px;padding:0 12px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);font-size:13px;line-height:20px;color:var(--muted)}
+.pinbtn[aria-pressed="true"]{color:var(--ink);box-shadow:inset 0 0 0 1px var(--accent-edge)}
+.vmain .agentview{display:flex;flex-direction:column;flex:1;min-height:0}
+.ahead2{padding:16px 24px 0;box-shadow:inset 0 -1px 0 var(--edge);display:flex;flex-direction:column;gap:12px}
+.note2{font-size:13px;line-height:20px;color:var(--dim);padding:8px 24px;box-shadow:inset 0 -1px 0 var(--edge)}
+.pinned-card{padding:16px 24px 0;max-width:820px;width:100%}
+.vside .sidehead{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:0 0 4px 8px;min-height:32px}
+.vside .sidehead .lab{color:var(--muted)}
+.vside .sidehead + .tree > .tg:first-child{padding-top:8px}
+.vmain{position:relative}
+.vmain.colpad{padding-left:28px}
+.colopen{position:absolute;left:4px;top:12px;z-index:2}
+
+.ref2{font:400 12px/16px var(--mono);color:var(--dim);white-space:nowrap}
+.tn .ref2{margin-left:auto}
+.qtbl td{vertical-align:top}
+.crumb2{font-size:13px;line-height:20px;color:var(--dim);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.crumb2 button{color:var(--muted)}
+.loop{display:flex;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);overflow:hidden}
+.loop span{flex:1;padding:8px 12px;font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);box-shadow:inset -1px 0 0 var(--edge)}
+.loop span:last-child{box-shadow:none}
+.loop .dn{color:var(--muted)} .loop .nw{color:var(--ink);background:var(--featured)}
+.hist{display:flex;flex-direction:column;gap:8px}
+@container st (max-width: 1180px){ .wideonly{display:none} }
+.refbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 8px 8px 12px;border-radius:var(--r4);background:var(--featured);box-shadow:inset 0 0 0 1px var(--accent-edge);font-size:13px;line-height:20px}
+.refbar b{font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 140px}
+.about{font:400 12px/16px var(--mono);letter-spacing:1px;color:var(--ink);align-self:flex-end}
+.tagline{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.tagx{font:400 12px/16px var(--mono);color:var(--muted);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:0 8px;white-space:nowrap}
+.blk{font:400 12px/16px var(--mono);color:var(--wait);white-space:nowrap}
+.ask-card .qa{display:flex;gap:8px;align-items:center;flex:0 0 auto;max-width:60%;flex-wrap:wrap;justify-content:flex-end}   /* every option shows (Needs you): the bar keeps its options' width up to 60%, so the title keeps room to read and short options never squeeze */
+.ask-card .qa .btn{flex:0 0 auto;white-space:normal;height:auto;max-width:100%;text-align:left;overflow-wrap:break-word}   /* a long option wraps inside the bar at every width; break-word, not anywhere: anywhere let a label shrink to one letter a line */
+.ask-card .qa .btn .rec{white-space:nowrap;flex:none}   /* the Recommended tag never breaks ("Recom / mended") */
+
+.tn .wid{font:400 12px/16px var(--mono);color:var(--dim);margin-left:8px}
+@container st (max-width: 760px){ .ask-card .hd{flex-direction:column} .ask-card .qa{justify-content:flex-start;max-width:none} }
+.gi{display:inline-flex;width:13px;height:13px;flex:none;color:var(--dim)}
+.gi svg{width:13px;height:13px;display:block}
+.tagx{display:inline-flex;align-items:center;gap:4px}
+button.tagx{cursor:pointer} button.tagx:hover{color:var(--ink);box-shadow:inset 0 0 0 1px var(--muted)} button.tagx:hover .gi{color:var(--ink)}
+.refc{font:500 12px/16px var(--mono);letter-spacing:1px;color:var(--ink);white-space:nowrap}
+.qid{font:400 12px/16px var(--mono);color:var(--muted);background:var(--bg);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r4);padding:4px 8px;word-break:break-all}
+.qbody{border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);padding:16px 20px;position:relative}
+.qbody.clip{max-height:196px;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
+.qbody h4{font:500 16px/24px var(--sans);margin:0 0 8px} .qbody p,.qbody li{font-size:16px;line-height:24px;color:var(--muted);margin:0 0 12px;max-width:54ch}
+.qbody ol{margin:0 0 12px;padding-left:20px} .qbody b{color:var(--ink);font-weight:500}
+.tn .gi{margin-right:-4px}
+.ask-card .hd{border-radius:var(--r8)} .ask-card:not(.open) .hd:hover{background:var(--raised)}
+.ttl{display:flex;gap:8px;align-items:flex-start}
+.chev{display:inline-flex;width:16px;height:24px;align-items:center;justify-content:center;color:var(--muted);flex:none;transition:transform .15s}
+.chev svg{width:12px;height:12px;display:block} .ask-card.open .chev{transform:rotate(90deg)}
+.prevw{display:block;color:var(--dim);font-size:14px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:4px 0 0 24px}
+.ask-card .hd .tagline{margin-left:24px}
+@media (prefers-reduced-motion: reduce){ .chev{transition:none} }
+.brief{max-width:780px;padding:28px 32px 48px;display:flex;flex-direction:column;gap:20px}
+.mast{display:flex;flex-direction:column;gap:4px;padding-bottom:16px;box-shadow:inset 0 -1px 0 var(--edge)}
+.mast h2{font:500 32px/36px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+.needline{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:12px 16px;border-radius:var(--r8);background:var(--featured);box-shadow:inset 0 0 0 1px var(--accent-edge)}
+.needline b{font-weight:500}
+.needline .btn{white-space:normal;text-align:left;justify-content:flex-start;max-width:100%;min-width:0;padding-block:4px}
+@container st (max-width: 760px){ .brief{padding:24px 24px 40px} .needline .btn{width:100%} }
+.refl{font:500 12px/16px var(--mono);letter-spacing:1px;color:var(--ink);cursor:pointer;white-space:nowrap}
+.sec:not(.btn){display:flex;flex-direction:column;gap:8px;padding-top:4px}
+.sec:not(.btn) + .sec:not(.btn){padding-top:20px;box-shadow:inset 0 1px 0 var(--edge)}   /* sections only: a secondary button (btn sec) is not a section */
+.sec h3{font:500 21px/28px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+.sec p{margin:0;font-size:16px;line-height:28px;color:var(--muted);max-width:54ch}
+.sec p b{color:var(--ink);font-weight:500}
+.lnkin{color:var(--ink);text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.asks{display:flex;flex-wrap:wrap;gap:8px}
+.welcome .bigcta{align-self:flex-start;min-height:48px;padding:0 20px;font-size:16px}
+.appcol{flex:1;min-height:0;display:flex;flex-direction:column}
+.appcol .fprev{border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);min-height:260px;display:flex;align-items:center;justify-content:center;color:var(--dim);flex-direction:column;gap:8px}
+
+/* ===== Studio as the page (not a framed mockup) ===== */
+html,body{margin:0;height:100%}
+.dev{height:100dvh;border-radius:0;box-shadow:none}
+.dev.phone{width:100%;height:100dvh}
+.empty{padding:24px;color:var(--muted)}
+
+/* ===== Browser-pass fixes: links in button geometry, honest hidden, header truncation, phone fit ===== */
+a{color:inherit;text-decoration:none}
+[hidden]{display:none!important}
+/* Links use the approved button geometry without giving up link navigation. */
+.st2{display:inline-flex;align-items:center;justify-content:center}
+.doc a{text-decoration:underline;color:var(--ink)}
+@container st (max-width:760px){.vmain.colpad{padding-left:0}.ahead2{padding-inline:16px}}
+
+/* Markdown stays within its viewer, including long code and wide GFM tables on a phone. */
+.markdown { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+/* A file's front matter: quiet details above the document, never a heading. */
+.markdown .md-meta { margin: 0 0 16px; padding: 8px 12px; font: 400 12px/18px var(--mono); color: var(--dim); background: var(--raised); border-radius: var(--r4); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Item, conversation and quick-view headings stay quieter than the surrounding place title. Full Files documents keep their scale. */
+:is(.why,.bub,.qbody,.st-viewer) .markdown :is(h1,h2){font:500 18px/28px var(--sans);letter-spacing:normal}
+:is(.why,.bub,.qbody,.st-viewer) .markdown :is(h3,h4,h5,h6){font:500 16px/24px var(--sans);letter-spacing:normal}
+.markdown pre { max-width: 100%; overflow-x: auto; white-space: pre; }
+.md-table { max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; margin: 16px 0; }
+.md-table table { border-collapse: collapse; width: max-content; min-width: 100%; }
+.md-table th, .md-table td { border-bottom: 0; box-shadow: inset 0 -1px 0 var(--edge); padding: 8px 12px; text-align: left; vertical-align: top; max-width: 54ch; }
+.md-table:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ===== OpenRig ring mark: ink on transparent, the network page's ring at a quarter of its width ===== */
+.pi .ring-sm{display:block;width:12px;height:12px;border-radius:50%;box-shadow:inset 0 0 0 3px var(--ink)}
+
+.lab.lab2{text-transform:none;letter-spacing:0;font-family:var(--sans,inherit)}
+.msg.other .bub{border-left:2px solid var(--edge);padding-left:8px;color:var(--muted)}
+details.orig summary{cursor:pointer;font-size:12px;color:var(--dim)}
+details.orig pre{white-space:pre-wrap;font-size:12px}
+
+/* Search filters use the hidden attribute even on rows/headings whose normal layout sets display. */
+.tn[hidden],.rigg[hidden],#afind-none[hidden]{display:none}
+
+/* ---- Sign-ins (web/places/accounts/index.mjs). The parts are the kit's (.or-card and
+   .urgent, .or-logo, .or-status and .or-dot, .or-btn, .or-act and .or-acts, .or-notice.confirm, .or-tree, .or-input); this is the page's own
+   layout: a card per service, its mark | its name, what it is and the body | its state and actions at the right. ---- */
+.acct{max-width:960px}
+.acct-cards{display:flex;flex-direction:column;gap:var(--or-space-3);container:acct / inline-size}
+/* 1.18.0 grammar: the card names the service and what it's for (the identity), then says its state once, quietly; the mark sits on the
+   card's surface (never a ringed box inside the ringed card). */
+.acct-card{display:grid;grid-template-columns:36px minmax(0,1fr) auto;grid-template-areas:"logo title state" "logo body acts";gap:var(--or-space-2) var(--or-space-4);align-items:start;padding:var(--or-space-4)}
+.acct-card > .acct-logo.or-logo{background:var(--or-raised);box-shadow:none}
+.acct-card > .acct-logo{grid-area:logo}
+.acct-head{display:contents}
+.acct-title{grid-area:title;display:flex;flex-direction:column;align-items:flex-start;gap:var(--or-space-1);min-width:0}
+.acct-title h2{margin:0;color:var(--or-text);font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.acct-what{min-width:0;color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* The state word takes its dot's colour, as the boards draw it (no kit class for that yet). */
+.acct-state{grid-area:state;justify-self:end;font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.acct-meta.ok{color:var(--or-ok)} .acct-meta.wait{color:var(--or-wait)} .acct-meta.bad{color:var(--or-danger)}
+.acct-body{grid-area:body;display:flex;flex-direction:column;align-items:flex-start;gap:var(--or-space-2);min-width:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);overflow-wrap:anywhere;text-wrap:pretty}
+.acct-body > *{max-width:100%}
+/* Sign-ins, your other machines: one list under the cards, a section's gap below them. The machines' sections read as one panel (one ring,
+   a row line between them), each closed one a quiet 44px row (the name, then its state muted) with the kit's chevron; an open one holds
+   its lines on the rhythm. A machine that couldn't be read keeps its heading in the same row shape. */
+.acct-fleet{display:flex;flex-direction:column;margin-top:var(--or-space-6)}
+.acct-fleet > .or-notice{margin:0 0 var(--or-space-3)}
+.acct-fleet > .acct-machine{margin:0;border-radius:0;box-shadow:inset 1px 0 0 var(--or-line),inset -1px 0 0 var(--or-line),inset 0 -1px 0 var(--or-line)}
+.acct-fleet > .acct-machine:first-child,.acct-fleet > :not(.acct-machine) + .acct-machine{border-top-left-radius:var(--or-radius-card);border-top-right-radius:var(--or-radius-card);box-shadow:inset 0 0 0 1px var(--or-line)}
+.acct-fleet > .acct-machine:last-child{border-bottom-left-radius:var(--or-radius-card);border-bottom-right-radius:var(--or-radius-card)}
+.acct-machine > summary{display:flex;align-items:center;gap:var(--or-space-2);min-height:44px;padding:var(--or-space-2) var(--or-space-4);list-style:none;cursor:pointer;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans);border-radius:inherit}
+.acct-machine > summary::-webkit-details-marker{display:none}
+.acct-machine > summary::marker{content:""}
+.acct-machine > summary::before{content:"";flex:none;box-sizing:border-box;width:6px;height:6px;margin:5px;color:var(--or-muted);border-top:1.5px solid currentColor;border-right:1.5px solid currentColor;transform:translateX(-1px) rotate(45deg);transition:transform 80ms ease}
+.acct-machine[open] > summary::before{transform:translateY(-1px) rotate(135deg)}
+.acct-machine > summary > b{font-weight:500;min-width:0;overflow-wrap:anywhere}
+.acct-machine > summary > .muted{color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.acct-machine > summary:hover{background:var(--or-raised)}
+.acct-machine > summary:focus-visible{outline:var(--or-focus);outline-offset:-2px}
+.acct-machine[open] > :not(summary){margin:0 var(--or-space-4) var(--or-space-3) calc(var(--or-space-4) + 24px)}
+.acct-machine[open] > :last-child{margin-bottom:var(--or-space-4)}
+.acct-machine > .wk-h3{margin:0;padding:var(--or-space-3) var(--or-space-4) 0 calc(var(--or-space-4) + 24px);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}   /* the names share one column, chevron or not */
+.acct-machine > .wk-h3 ~ p{margin:0;padding:0 var(--or-space-4) var(--or-space-3) calc(var(--or-space-4) + 24px);color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+@media (prefers-reduced-motion:reduce){.acct-machine > summary::before{transition:none}}
+.acct-body p{margin:0}
+.acct-acts{grid-area:acts;justify-self:end;justify-content:flex-end;max-width:320px}
+.acct-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;align-self:stretch}
+.acct-row .or-input{flex:1 1 200px;width:auto}
+.acct-steps{align-self:stretch}
+.acct-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;align-self:stretch;border-radius:var(--or-radius-control);box-shadow:var(--or-edge)}
+.acct-list li{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;min-width:0;padding:8px 12px;box-shadow:var(--or-edge-bottom);overflow-wrap:anywhere}
+.acct-list li:last-child{box-shadow:none}
+.acct-list .or-actions{gap:12px}
+.acct-confirm{flex-basis:100%;align-self:stretch;margin:0}
+.acct-confirm p{margin:0 0 8px}
+.acct-code{font:13px/20px var(--mono);padding:2px 8px;border-radius:4px;background:var(--raised);overflow-wrap:anywhere}
+.acct-rule{display:block;white-space:pre-wrap;margin:8px 0 0;padding:8px}
+.acct-say.bad{color:var(--or-danger)}
+.acct-body .or-notice{align-self:stretch;margin:0}
+.acct-steps .acct-code{white-space:nowrap}   /* a one-time code reads whole, never split across lines */
+/* A narrow card (a phone, or ~760-1000px with the sidebar showing): by the card's own width, not the screen's, the phone layout
+   (the phone layout's card): the mark, name and state on one row; the body and actions full width under it.
+   760, not 640: a 696px card (a 1000px screen) still left Claude's body 276px beside three actions; at 912px it has 492px. */
+@container acct (max-width:760px){
+  .acct-card{grid-template-areas:"logo title state" "what what what" "body body body" "acts acts acts";padding:14px}
+  .acct-title{display:contents}
+  .acct-title h2{grid-area:title;align-self:center}
+  .acct-card > .acct-head > .acct-state{align-self:center}
+  .acct-what{grid-area:what}
+  .acct-acts{justify-self:start;justify-content:flex-start;max-width:none}
+}
+
+/* The Watch hint (web/places/agents/watch-hint.mjs): inside the terminal box, over its foot, never covering the whole screen. */
+.twatch{position:absolute;left:12px;right:12px;bottom:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:8px 12px;border-radius:var(--r8);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 4px 16px rgba(0,0,0,.35);font-size:14px;line-height:20px}
+.twatch[hidden]{display:none}
+
+/* ---- The one Studio shell (Studio lives in the <openrig-shell>). The shell is a page-flow frame; Studio is an app
+   whose views (terminals, the Agents wall, conversations) fill the window, so the frame is fitted to the viewport through its parts and the
+   sidebar and the page scroll inside it. Tokens: the kit's (--or-*), which the shell reads. ---- */
+#studio.dev{height:100dvh;overflow:hidden;border-radius:0;box-shadow:none;width:100%}
+#studio > openrig-shell{display:flex;flex-direction:column;height:100%;--ors-side:var(--or-sidebar);--ors-wrap:100%;--ors-gutter:16px;--ors-head:var(--or-topbar)}
+#studio > openrig-shell::part(header){flex:none;padding-inline:16px}
+#studio > openrig-shell::part(frame){flex:1;min-height:0;align-items:stretch;padding-top:0;padding-bottom:0;gap:0;padding-inline:0}
+#studio > openrig-shell:not([narrow])::part(tools){padding:12px 4px;box-shadow:inset -1px 0 0 var(--edge)}
+#studio > openrig-shell::part(side){min-height:0;overflow:auto;padding:0;gap:0;background:var(--panel)}
+#studio > openrig-shell::part(main){min-height:0;display:flex;flex-direction:column;overflow:hidden}
+#studio > openrig-shell > .vside{width:auto;overflow:visible;box-shadow:none;background:none;display:block}
+#studio > openrig-shell > .vmain{flex:1;min-width:0;min-height:0;overflow:auto;display:flex;flex-direction:column}
+#studio > openrig-shell[narrow]::part(frame){padding-bottom:calc(72px + env(safe-area-inset-bottom, 0px))}   /* the shell's bar: 56px items + its padding */
+#studio > openrig-shell[narrow] > .vside .sidehead{display:none}
+#studio > openrig-shell[narrow] .colopen{display:none}
+/* The account menu (the kit's <or-menu>), the chooser's dots and footer. */
+.ors-actions{display:inline-flex;align-items:center;gap:16px}
+.ors-help{color:var(--dim);text-decoration:none;font-size:14px}
+.ors-help:hover{color:var(--ink)}
+openrig-shell[narrow] .ors-wide-only{display:none}
+openrig-shell:not([narrow]) .ors-narrow-only{display:none}
+.st-acct > summary{list-style:none;cursor:pointer;border-radius:50%}
+.st-acct .or-menu-panel{right:0;left:auto;min-width:240px}
+.st-acct [role=menuitem] small{display:block;color:var(--dim);font-size:12px;line-height:16px}
+.st-msg:empty{display:none}
+[slot=places] small{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap}
+[slot=places].m{padding-left:24px}
+[slot=places][aria-disabled=true]{cursor:default;opacity:.75}
+.ors-foot{margin:8px;color:var(--dim);font-size:13px;line-height:20px}
+/* The drawer: the kit's, beside the page; its body scrolls. */
+#viewer .or-drawer.st-viewer{width:440px;max-width:100%}
+#viewer .vb3{overflow:auto;min-height:0}
+/* Phone (the shell's narrow state): the switcher keeps the header (Ask, a desk shortcut, stays off as before); the folded sidebar takes no
+   room until the menu button opens it; the page takes the rest above the shell's bottom bar. */
+#studio > openrig-shell[narrow]::part(frame){grid-template-rows:auto minmax(0,1fr)}
+#studio > openrig-shell[narrow]:not([rail-open])::part(side){display:none}   /* Studio sets no place-label, so there's no band to keep */
+#studio > openrig-shell[narrow][rail-open]::part(side){max-height:60dvh}
+/* A section's badge in the tool strip and the bottom bar (the shell styles the item; Studio only adds its count). */
+[slot=tools]{position:relative}
+[slot=tools] .g{display:flex;align-items:center;height:20px}
+/* A wide screen's tool strip is icons only, 44px (at 72px with labels it read 1.7-2x a normal strip). The label is still the
+   link's name, shown beside the icon on hover or keyboard focus: fixed, so the strip's own scrolling doesn't clip it (app.mjs sets
+   --tip-x/--tip-y from the link). A phone's bottom bar keeps its labels. */
+#studio > openrig-shell:not([narrow]){--or-toolstrip:44px}
+#studio > openrig-shell:not([narrow])::part(tools){padding:8px 4px;z-index:20}   /* above the sidebar, so a label shown beside an icon is on top */
+#studio > openrig-shell:not([narrow]) > [slot=tools]{min-height:36px;padding:8px 0}
+#studio > openrig-shell:not([narrow]) > [slot=tools] .t{position:fixed;left:var(--tip-x,-999px);top:var(--tip-y,0);z-index:60;transform:translateY(-50%);padding:4px 8px;border-radius:var(--r4);background:var(--raised);box-shadow:inset 0 0 0 1px var(--edge),0 6px 16px rgba(0,0,0,.35);color:var(--ink);font:500 var(--or-meta-size)/var(--or-meta-lh) var(--sans);white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .12s ease .15s}
+#studio > openrig-shell:not([narrow]) > [slot=tools]:hover .t,#studio > openrig-shell:not([narrow]) > [slot=tools]:focus-visible .t{opacity:1}
+@media (prefers-reduced-motion: reduce){ #studio > openrig-shell > [slot=tools] .t{transition:none} }
+[slot=tools] .badge{position:absolute;top:4px;right:4px;min-width:16px;height:16px;border-radius:var(--r4);background:var(--wait);color:var(--on-accent);font:600 12px/16px var(--sans);text-align:center;padding:0 4px}
+#studio > openrig-shell:not([narrow]) > [slot=tools] .badge{top:1px;right:1px}   /* on the 36px icon-only item */
+/* At desk width the beside drawer starts under the header, so the switcher and the account menu stay reachable while it's open. */
+@media (min-width: 768px){ #studio #viewer > .or-drawer{top:var(--or-topbar);height:auto;bottom:0} }
+/* Phone: the switcher's list is laid against the screen, not the switcher's left edge (which sits after the menu and the mark, so a 280px
+   list ran off the right). */
+#studio > openrig-shell[narrow]::part(places){position:fixed;left:16px;right:16px;top:calc(var(--or-topbar) + 4px);width:auto;max-width:none}
+
+/* ---- Agents (web/places/agents/views.mjs). The parts are the kit's (.or-tree,
+   .or-tabs.segmented, .or-chip-row, .or-agent-card, .or-table, .or-metric, .or-crumbs, .or-search); this is only the page's own layout,
+   on the kit's tokens. ---- */
+.v2-side{display:flex;flex-direction:column;gap:8px;padding:4px 4px 12px}
+/* An open row's count and dot give way to the rows it shows; a closed one keeps them. */
+.v2-tree .or-tree-row:has(> .or-tree-toggle[aria-expanded="true"]) > .or-tree-item > :is(.or-tree-count, .or-dot){display:none}
+/* A machine its primary reaches: a tree row that isn't a link (view only), greyed when stale. */
+.v2-far > .or-tree-item{cursor:default}
+.v2-far:hover{background-color:transparent}
+.v2-far.stale{color:var(--or-placeholder)}
+.v2-far.stale :is(.or-tree-sub,.or-tree-icon){color:inherit}
+.v2-mark{display:inline-flex;width:13px;height:13px}
+.v2-mark > svg{width:100%;height:100%}
+.v2-none{margin:12px 4px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.or-tree-head .v2-headlink{color:inherit;text-decoration:none;border-radius:var(--or-radius-control)}
+.or-tree-head .v2-headlink:hover,.or-tree-head .v2-headlink[aria-current="page"]{color:var(--or-text)}
+.v2-page{display:flex;flex-direction:column;gap:var(--or-space-4);padding:var(--or-space-6);min-width:0}
+openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
+.v2-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px}
+.v2-headtext{min-width:0;display:flex;flex-direction:column;gap:4px}
+.v2-kicker{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* "Needs a look" is a section head like any other (the grammar: one shape), its name in the waiting colour. */
+.v2-kicker.v2-look{color:var(--or-wait);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2-kicker.v2-look > span{margin-left:var(--or-space-2);color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2-title{display:flex;align-items:center;gap:8px;margin:0;color:var(--or-text);font:500 var(--or-title-size)/var(--or-title-lh) var(--or-sans)}
+.v2-title .or-tree-icon{width:auto;margin:0}
+.v2-title .or-tree-icon > svg{width:18px;height:18px}
+.v2-titlesub{color:var(--or-muted);font-weight:400}
+.v2-sub{margin:0;max-width:54ch;color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans);text-wrap:pretty}   /* a page lede holds the 54ch measure */
+.v2-dim{color:var(--or-muted)}
+.v2-switches{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.v2-state.working{color:var(--or-ok)} .v2-state.waiting{color:var(--or-wait)} .v2-state.stuck{color:var(--or-danger)} .v2-state.idle,.v2-state.offline{color:var(--or-muted)}
+.v2-section{display:flex;flex-direction:column;gap:var(--or-space-3)}
+.v2-section + .v2-section{margin-top:var(--or-space-4)}
+/* The quiet Offline group at the end: a closed disclosure with a section head; open, its sub then the cards. */
+.v2-quiet > details > summary{display:flex;align-items:baseline;gap:var(--or-space-2);list-style:none;cursor:pointer;border-radius:var(--or-radius-control)}
+.v2-quiet > details > summary::-webkit-details-marker{display:none}
+.v2-quiet > details > summary::before{content:"";flex:none;align-self:center;width:6px;height:6px;margin-right:var(--or-space-1);border-right:1.5px solid var(--or-muted);border-bottom:1.5px solid var(--or-muted);transform:rotate(-45deg);transition:transform .15s}
+.v2-quiet > details[open] > summary::before{transform:rotate(45deg)}
+.v2-quiet > details > summary .v2-sech{color:var(--or-text-2)}
+.v2-quiet > details > summary:hover .v2-sech{color:var(--or-text)}
+.v2-quiet > details > summary:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.v2-quiet > details > .v2-sub{margin:var(--or-space-2) 0 var(--or-space-3);color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+@media (prefers-reduced-motion: reduce){ .v2-quiet > details > summary::before{transition:none} }   /* sections 32 apart (the page's 16 gap + 16) */
+.v2-sec{display:flex;align-items:baseline;gap:var(--or-space-2);min-width:0}
+openrig-shell[narrow] .v2-sec{flex-wrap:wrap;row-gap:0}
+openrig-shell[narrow] .v2-sech{min-width:0;white-space:normal;overflow-wrap:anywhere}
+.v2-sech{margin:0;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans);white-space:nowrap}
+.v2-sech b{font-weight:500}
+.v2-sech .v2-dim{font-weight:400}
+.v2-secmeta{min-width:0;overflow:hidden;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);text-overflow:ellipsis;white-space:nowrap}
+/* A section head's "Open its page" / "Show all N" is navigation, not the view's action: plain, so the one orange stays on the action
+   (a card's Answer; one orange per view). */
+.v2-showall{margin-left:auto;color:var(--or-text-2);text-decoration:none;white-space:nowrap;font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2-showall:hover,.v2-showall:focus-visible{color:var(--or-text);text-decoration:underline;text-underline-offset:3px}
+/* On a phone the cards are always one column, so the card-size switch changes nothing there: it goes, and the agents come up the screen. */
+openrig-shell[narrow] .or-tabs.segmented:has(> [data-v2="smaller"]){display:none}
+.v2-who{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.v2-table .v2-pod{color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-mono);white-space:nowrap}
+.v2-table .v2-where,.v2-table .v2-doing{color:var(--or-text-2)}
+.v2-table .v2-doing{max-width:0;width:36%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2-table .v2-where{max-width:0;width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* rig · location on one line */
+.v2-panel{display:flex;flex-direction:column;gap:var(--or-space-2);padding:var(--or-space-4);border-radius:var(--or-radius-lg);background:var(--or-panel);box-shadow:var(--or-card-edge)}
+.v2-panel .or-table{border-radius:0;box-shadow:none}   /* never a ring inside a ring (the kit's rule for .or-card/.or-panel) */
+.v2-panel .or-table tbody tr:first-child td{box-shadow:inset 0 1px 0 var(--or-row-line),var(--or-edge-bottom)}
+.v2-panel .or-table tbody tr:only-child td{box-shadow:inset 0 1px 0 var(--or-row-line)}
+.v2-panel .or-table :is(td,th):first-child{padding-left:0} .v2-panel .or-table :is(td,th):last-child{padding-right:0}
+.v2-panelh{margin:0;color:var(--or-text);font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.v2-metrics{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.v2-tileline{margin:0;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+/* Graph: the kit's .or-graph (1.9.0). Studio's chips, heads and '+ N more' are links (the address says what's open). */
+.v2-graph{max-height:calc(100vh - 240px);min-height:320px}
+.or-graph-loc-head > b > a,.or-graph-rig-head,.or-graph-pod-label{color:inherit;text-decoration:none}
+.or-graph-loc-head > b > a:hover,.or-graph-rig-head:hover > b,.or-graph-pod-label:hover{text-decoration:underline;text-underline-offset:3px}
+a.or-graph-more{display:inline-flex;align-items:center;text-decoration:none}
+/* Phone: no sidebar, so a level starts with one level of collapsed rows (drillTpl) and a breadcrumb back up. */
+.v2-drill{display:none}
+openrig-shell:not([narrow]) .v2-phone-only{display:none}
+openrig-shell[narrow] .v2-desk-only{display:none}
+openrig-shell[narrow] .v2-drill{display:flex}
+openrig-shell[narrow] .v2-drill .or-tree-row{height:44px}
+.v2-drill .v2-chev{display:inline-flex;margin-left:8px;color:var(--or-placeholder)}
+openrig-shell[narrow] .v2-page{padding:12px 16px 24px}
+openrig-shell[narrow] .v2-table :is(.v2-where,.v2-doing,.v2-pod){display:none}
+/* 390 px (the table measured 398 px in its scroll box, its State column clipped): at phone width the two columns left fit
+   the screen; a long name or state wraps instead of pushing State out of view. */
+openrig-shell[narrow] .v2-table{table-layout:fixed;width:100%}
+openrig-shell[narrow] .v2-table :is(td,th){overflow-wrap:anywhere}
+openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
+/* ---- An agent's page (web/places/agents/index.mjs, agent-page.mjs, agent-work.mjs, knows.mjs).
+   The parts are the kit's (.or-crumbs, .or-chip.mono, .or-dot, .or-tabs and .segmented, .or-table, .or-split, .or-kv, .or-notice.band,
+   .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */
+.vmain .agentview.v2a{display:flex;flex-direction:column;flex:1;min-height:0}
+.v2a-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px;padding:4px 28px 8px}
+openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:none}
+.v2a-headtext{min-width:0;flex:1 1 360px;display:flex;flex-direction:column;gap:4px}
+.v2a-crumbs{margin-bottom:4px}
+.v2a-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0;color:var(--or-text);font:600 var(--or-title-size)/var(--or-title-lh) var(--or-sans);letter-spacing:var(--or-title-track)}
+.v2a-mark{display:inline-flex;flex:none}
+.v2a-mark .pi,.v2a-mark .pi svg,.v2a-mark .pi img{width:22px;height:22px}
+.v2a-name{min-width:0;overflow-wrap:anywhere}
+.v2a-chipslot{display:inline-flex}
+.v2a-chip{gap:6px}
+/* The header's state reads as the card's state line (a dot and words at the meta size), never the name's size beside it. */
+.v2a-short{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);letter-spacing:0}
+.v2a-sub{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* A network agent's address (pod-seat@rig@location): muted monospace, byte-exact, broken anywhere so a long one never widens the page.
+   The head's line under the title, a card's line under the name, and after a name in Work's drawer and Needs you. */
+.or-address{color:var(--or-muted);font:400 var(--or-tag-size,12px)/var(--or-tag-lh,18px) var(--or-mono);overflow-wrap:anywhere}
+.v2a-address{margin:2px 0 0}
+.or-agent-card-address{grid-column:1/-1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2a-now{margin:0;color:var(--or-text-2);font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2a-now:empty{display:none}
+.v2a-note{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2a-note > p{margin:0}
+/* The one command to open an agent on its own machine, with its Copy button (a copy button, never a wall of text). */
+.v2a-step{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.v2a-step > p{margin:0}
+.v2a-cmd{display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:var(--or-card-edge)}
+.v2a-cmd > code{flex:1;min-width:0;color:var(--or-text);white-space:pre-wrap;overflow-wrap:anywhere}
+.v2a-cmd > .or-btn{flex:none}
+.v2a-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}
+.v2a-acts{display:contents}
+.v2a-pin{gap:6px}
+.v2a-said{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2a-tabs{padding:0 28px;flex:none}
+.v2a-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto}
+.v2a-pane{display:flex;flex-direction:column;gap:16px;padding:20px 28px 32px;min-width:0}
+.v2a-muted{color:var(--or-muted)}
+.v2a-none{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2a-hint{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2a-go{color:var(--or-signal);text-decoration:none;white-space:nowrap}
+.v2a-go:hover{color:var(--or-signal-hover)}
+.v2a-kicker{color:var(--or-wait);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.v2a-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+/* Conversation: your messages as right bubbles; the agent's "<name> · <time>" then plain text; a day line; the composer at the bottom. */
+.v2a-thread{padding:16px 28px;gap:20px}
+.v2a-thread .msg{max-width:min(860px,100%)}
+.v2a-thread .msg.me{max-width:min(560px,85%)}
+.v2a-thread .msg.me .bub{border-radius:var(--or-radius-bubble);background:var(--or-raised);box-shadow:none;padding:8px 12px}
+.v2a-thread .v2a-said-by .bub{padding:0;background:none;box-shadow:none;color:var(--or-text-agent)}
+.v2a-thread .v2a-said-by{gap:4px}
+.v2a-lab{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.v2a-lab b{color:var(--or-text);font-weight:600}
+.v2a-day{align-self:center;margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* Conversation continuity: the earlier session, folded above the thread, and the boundary line. */
+.v2a-earlier:empty{display:none}
+.v2a-earlier{display:flex;flex-direction:column;gap:8px;padding:12px 24px 0}
+.v2a-earlier-msgs{display:flex;flex-direction:column;gap:12px;max-height:40vh;overflow:auto;opacity:.85}
+.v2a-boundary{text-align:center;padding:4px 0 8px;border-bottom:1px solid var(--or-line, var(--line))}
+.v2a-ask{display:flex;flex-direction:column;gap:8px;max-width:min(860px,100%);background:var(--or-amber-surface);box-shadow:inset 0 0 0 1px var(--or-amber-ring);border-radius:var(--or-radius-card);padding:14px 16px}
+/* Answered here: it stays where it came up, quiet (no amber: it asks nothing now). */
+.v2a-ask.done{background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.v2a-askhead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.v2a-asktitle{color:var(--or-text);font:600 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.v2a-askbody{margin:0;color:var(--or-text-2)}
+/* A permission ask's command: mono at the meta size, clamped to three lines until Show all. */
+.v2a-askcmd{display:block;margin:0;color:var(--or-text);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.v2a-askcmd.v2a-clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.v2a-askall{align-self:flex-start}
+.v2a-askacts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:4px}
+.v2a-through{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);margin-left:4px}
+.v2a-asksaid{margin:0;color:var(--or-text-2)}
+.v2a-asklink{align-self:flex-start;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);text-decoration:none}
+.v2a-asklink:hover{color:var(--or-text)}
+.v2a-composer{flex:none;padding:12px 28px 16px;box-shadow:inset 0 1px 0 var(--or-line)}
+.v2a-composer .box{align-items:center}
+.v2a-composer textarea{min-height:44px;background:var(--or-panel)}
+/* Terminal: the frame, the LIVE line, Watch | Type, the terminal, the footer. */
+.v2a-term{margin:20px 28px 24px}
+.v2a-termbar{gap:12px;margin-bottom:12px}
+.v2a-live{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-muted);font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}   /* sentence case */
+.v2a-seg{flex:none}
+/* The working folder keeps its case (mono, the text colour) and gives way first; "started …" in the sans line. */
+.v2a-livedir{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--or-text);font-family:var(--or-mono)}
+.v2a-livestart{flex:none;font-family:var(--or-sans);letter-spacing:0;text-transform:none}
+.v2a-term .in .v2a-watching{color:var(--or-muted);font-family:var(--or-sans)}
+.v2a-term .in .v2a-typing{color:var(--or-signal);font-family:var(--or-sans)}
+/* Work: the summary and In flight | Needs you | Done on one row; the notice; the table. */
+.v2a-workhead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
+.v2a-sum{margin:0;color:var(--or-muted)}
+.v2a-notice{margin:0}
+.v2a-notice p{display:flex;align-items:center;gap:8px}
+/* Inside the shell, .or-table td is 38px tall, which also holds a stacked phone row's cells and overlaps them. */
+.v2a-prog.warn{color:var(--or-wait)}
+.v2a-prog.on{color:var(--or-text-2)}
+/* What it knows: the groups, search and order on one row; the list and its detail. */
+.v2a-lede{margin:0;color:var(--or-text-2)}
+.v2a-kbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.v2a-ksplit{--or-split-list:460px}
+.v2a-khead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+.v2a-khead .v2a-kicker{color:var(--or-muted)}
+.v2a-ktitle{margin:0 0 8px;color:var(--or-text);font:600 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans)}
+.v2a-kbody{margin:0;color:var(--or-text-2)}
+.v2a-kdoc{overflow-wrap:anywhere;color:var(--or-text-2)}
+.v2a-kdoc :is(h1,h2,h3){margin:12px 0 4px;color:var(--or-text);font:600 var(--or-label-size)/var(--or-label-lh) var(--or-sans);letter-spacing:0}
+.v2a-kdoc > :first-child{margin-top:0}
+.v2a-back{margin-bottom:8px}
+/* About: two columns of label and value, each row on a line; then the actions, Remove apart. */
+.v2a-cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 32px;align-items:start}
+[data-about-card] .or-status{white-space:normal}   /* About's state words wrap in the kit's lined facts */
+.v2a-runs{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
+.v2a-aboutacts{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
+.v2a-remove{margin-left:16px}
+.v2a-confirm{margin:0;max-width:560px}
+/* Phone: "‹ Agents › rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header actions. */
+.v2a-break{flex-basis:100%;height:0}
+openrig-shell[narrow] .v2a-desk-only{display:none}
+openrig-shell[narrow] .v2a-head{padding:12px 16px 4px}
+openrig-shell[narrow] .v2a-title{font-size:var(--or-subhead-size);line-height:var(--or-subhead-lh);gap:6px 8px}
+openrig-shell[narrow] :is(.v2a-sub,.v2a-now,.v2a-actions){display:none}
+openrig-shell[narrow] .v2a-tabs{padding:0 16px}
+openrig-shell[narrow] :is(.v2a-thread,.v2a-pane){padding:12px 16px 20px}
+openrig-shell[narrow] .v2a-composer{padding:8px 12px}
+/* On a phone the agent page fills the screen between the header and the tab bar (the phone board: the composer at the foot). Sized by its
+   content, a short conversation left the view under SHORT_PX, so it read as a short laptop window (data-short) and dropped the crumbs and
+   the line under the name, and the composer sat mid-screen. The frame's own padding is 16 above and 16 + the 64px bar below. */
+openrig-shell[narrow] .agentview.v2a{min-height:calc(100dvh - var(--or-topbar,52px) - 64px - 32px - env(safe-area-inset-bottom,0px))}
+openrig-shell[narrow] .v2a-term{margin:12px 16px 16px}
+openrig-shell[narrow] .v2a-cols{grid-template-columns:minmax(0,1fr)}
+openrig-shell[narrow] .v2a-remove{margin-left:0}
+/* A short page (a laptop's browser window at 300-520 px; index.mjs marks it data-short as it measures the page): the header keeps the
+   name, its state and the tabs, and the terminal's frame tightens, so its prompt row stays in view (checked at every box height).
+   After the rules it narrows. (Not a size container: on a phone the page's height comes from its content.) */
+.agentview.v2a[data-short] :is(.v2a-crumbs,.v2a-sub,.v2a-now,.v2a-note:not([data-stopped]):not([data-signin-hint]):not([data-kept-draft-view]),.v2a-break,.v2a-short){display:none}
+.agentview.v2a[data-short] .v2a-head{padding-bottom:4px}
+.agentview.v2a[data-short] .v2a-term{margin:8px 16px;padding:8px 12px;min-height:0}
+.agentview.v2a[data-short] .v2a-termbar{margin-bottom:4px}
+.agentview.v2a[data-short] .v2a-term .in{padding-top:4px}
+/* The account menu: who, the links, Viewing as, Your mode, Sign out. */
+.st-acct .or-menu-panel{width:300px;max-width:calc(100vw - 24px);background:var(--or-popover);box-shadow:0 0 0 1px var(--or-selected-ring),0 14px 40px var(--or-scrim)}
+.st-mhead{display:flex;align-items:center;gap:8px;padding:8px 8px 12px}
+.st-mgrow{flex:1;min-width:0;display:flex;flex-direction:column}
+.st-mwho{color:var(--or-text);font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans);overflow-wrap:anywhere}
+.st-mnet{color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+.st-acct [role=menuitem]{display:flex;align-items:center;gap:8px}
+.st-mend,.st-mcheck{display:inline-flex;margin-left:auto;color:var(--or-muted)}
+.st-mcheck{color:var(--or-signal)}
+.st-mlab{display:block;padding:8px 8px 4px;color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.st-mmode{padding:2px 8px 8px}
+.st-mmode small{font-size:var(--or-tag-size)}
+.st-mnote{margin:0;padding:4px 8px 8px;color:var(--or-muted);font:400 var(--or-micro-size)/var(--or-micro-lh) var(--or-sans)}
+/* Files: one browser. The kit's crumbs, table and tree; only the row's name link and the file view are laid out here. */
+.fl-page{max-width:1040px}
+.fl-crumbs{margin-bottom:-6px}
+.fl-table .fl-name{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--or-text);text-decoration:none;overflow-wrap:anywhere}
+.fl-table .fl-name:hover span{text-decoration:underline;text-underline-offset:3px}
+.fl-table .fl-name:focus-visible{outline:var(--or-focus);outline-offset:2px;border-radius:var(--or-radius-control)}
+.fl-ic{display:inline-flex;flex:none;width:14px;height:14px;color:var(--or-muted)}
+.fl-ic > svg{width:14px;height:14px}
+.fl-view{min-width:0;padding:20px 24px;border-radius:var(--or-radius-lg);background:var(--or-panel);box-shadow:var(--or-card-edge)}
+.fl-view > .doc{max-width:none}
+openrig-shell[narrow] .fl-table .fl-changed{display:none}
+/* People: a card per person. The kit's panel, avatar and chip; the location and agent links are a local ring chip
+   (a link chip with an icon). */
+.pp-page{max-width:1040px}
+.pp-page > .v2-head > .v2-headtext{flex:1 1 360px;max-width:640px}
+.pp-notes{display:flex;flex-direction:column;gap:var(--or-space-1);max-width:640px}.pp-notes > p{margin:0}.pp-notes a{color:var(--or-text);text-decoration:none;font-weight:500;white-space:nowrap}.pp-notes a:hover{text-decoration:underline}   /* People's status lines as one notice */
+/* The person card and the help line are the kit's (.or-person-*, .or-help-line), one card with the network's People. */
+.pp-none{padding:4px 5px}
+/* ---- Apps (web/places/apps/index.mjs). The parts are the kit's (.or-search, .or-tree, .or-card, .or-crumbs,
+   .or-btn, the kit's in-text link, and 1.13.0's .or-card.link with its thumb and body, and .or-btn[aria-pressed]); this is the page's own
+   layout: the card grid, a card's mark, an app open's head and its framed area. ---- */
+.ap-fold .or-tree-toggle{pointer-events:none}
+.ap-fold[aria-expanded="false"] .or-tree-toggle::before{transform:translateX(-1px) rotate(45deg)}
+.ap-new .or-tree-icon,.ap-new .or-tree-meta{color:var(--or-signal)}
+.ap-recheck{align-self:flex-start;margin:0 5px}
+.ap-tree .gl,.ap-title .gl{display:inline-flex;align-items:center;justify-content:center}
+.ap-page{max-width:1200px}
+.ap-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.ap-thumb{font:500 28px/32px var(--or-sans)}
+.ap-thumb .gl{display:inline-flex;width:28px;height:28px;align-items:center;justify-content:center}
+.ap-thumb .ap-initial{color:var(--or-muted);font-weight:400}
+.ap-section + .ap-section{margin-top:8px}
+.ap-section .ap-cat{display:none}   /* the heading says it */
+.ap-cardhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
+.ap-name{margin:0;min-width:0;font:500 var(--or-list-title-size)/var(--or-list-title-lh) var(--or-sans);overflow-wrap:anywhere}
+.ap-cat{flex:none;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-desc{margin:0;color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:8px;box-shadow:inset 0 1px 0 var(--or-line);
+  color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-kept{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ap-go{flex:none;color:var(--or-signal)}
+.ap-url{font-family:var(--or-mono);font-size:var(--or-tag-size)}
+/* An opened app takes the whole main area (on a laptop-height window the app was a short card scrolled inside): one thin row with its name and actions, then the app's frame to the bottom of the window, no card and no padding. The
+   main area (.vmain) is a flex column of the window's height, so the frame's flex:1 is exactly the height left under the row. */
+.ap-open{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;min-height:0;gap:0;padding:0}   /* the main area's flex item (its wrappers are display:contents) */
+#studio > openrig-shell:has(.ap-open)::part(main){padding:0}   /* the shell's own gutter goes too while an app is open: edge to edge */
+.ap-head{display:flex;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:12px;min-height:40px;padding:4px 16px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ap-headtext{display:flex;flex-direction:row;align-items:center;gap:8px;min-width:0;flex:1 1 auto;overflow:hidden;white-space:nowrap}
+.ap-head .or-crumbs li:nth-child(2){display:none}   /* "Apps ›" is the way back; the folder is in the title's hover */
+.ap-head .or-crumbs{flex:none}   /* a long summary gives way first (one line, ellipsis); "Apps" and the name stay whole */
+.ap-title{display:flex;align-items:center;gap:6px;margin:0;min-width:0;flex:0 0 auto;max-width:40%;color:var(--or-text);font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-title #apptitle{overflow:hidden;text-overflow:ellipsis}
+.ap-mark:empty{display:none}
+.ap-mark{display:inline-flex;color:var(--or-muted);font-size:16px}
+.ap-sub{margin:0;min-width:0;flex:1 1 0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-part:not(:empty) ~ .ap-part:not(:empty)::before{content:" · "}
+.ap-about{position:relative;z-index:2}   /* a card's About link sits above the card's own whole-card link */
+.ap-actions,.ap-appacts{display:flex;flex-wrap:nowrap;align-items:center;gap:8px}
+.ap-actions{flex:none}
+.ap-appacts:empty{display:none}
+.ap-actions .or-btn{gap:6px}
+.ap-note{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.ap-open > .ap-note{padding:4px 16px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.ap-frame{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden}   /* the height left under the row, to the window's bottom */
+.ap-empty{padding:24px}
+/* No apps yet, or an app that can't show here: a small block centred in the space, not a lone line in the corner (the kit's empty-state shape) */
+.ap-none,.ap-frame > .ap-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:32px;text-align:center}
+.ap-none{min-height:min(50vh,420px)}
+.ap-frame > .ap-empty{flex:1 1 auto}   /* the app area is already the whole height left */
+.ap-none > .v2-sub,.ap-frame > .ap-empty{max-width:44ch;margin:0 auto;color:var(--or-muted);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.ap-msg{color:var(--or-muted);font-size:var(--or-meta-size)}
+.ap-msg:empty{display:none}
+.ap-open .ap-recheck{margin:4px 16px}
+.ap-open > .ap-msg:not(:empty){padding:4px 16px}
+openrig-shell[narrow] .ap-head{padding:4px 12px;gap:8px}
+openrig-shell[narrow] .ap-sub,openrig-shell[narrow] .ap-head .or-crumbs{display:none}   /* on a phone: the name and its actions only */
+.ap-more{display:inline-block}   /* "…": Archive lives here at every width, so it isn't one stray click away in the row */
+.ap-actions #archbtn{display:none}   /* the menu item runs it */
+.ap-more [data-app-talk-menu]{display:none}   /* Talk to is in the row on a wider screen */
+openrig-shell[narrow] .ap-more [data-app-talk-menu]{display:block}
+.ap-more > .or-menu > summary{min-width:32px;height:32px}
+openrig-shell[narrow] .ap-actions .or-btn:not([data-app-newtab]){display:none}   /* on a phone: the name, Open in a new tab and "…" */
+openrig-shell[narrow] .ap-more{display:inline-block}
+/* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
+#studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
+openrig-shell[narrow] .ap-open{flex:none;height:calc(100dvh - var(--or-topbar) - 72px - env(safe-area-inset-bottom, 0px))}
+openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
+/* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
+   numbers). At 390 it ran 11 px past the page and was cut off. */
+.or-metric.v2-older .or-metric-figure { white-space: normal; }
+/* An Agents filter chip at 0: shown, greyed, not pickable. */
+.v2-chips .or-chip.v2-chip-zero, .v2-chips .or-chip:disabled { opacity: .45; cursor: default; }
+/* A location's Rigs at phone width: each rig stacks (its name, then its counts, then its state) instead of
+   a strip that scrolls sideways. By the panel's own width, so a narrow column on a wide screen stacks too. */
+.v2-rigs { container-type: inline-size; }
+@container (max-width: 480px) {
+  .v2-rigs .or-table-wrap { overflow: visible; }
+  .v2-rigs table, .v2-rigs tbody, .v2-rigs tr, .v2-rigs td { display: block; width: auto; }
+  .v2-rigs tr { padding: 8px 0; }
+  .v2-rigs tr + tr { border-top: 1px solid var(--or-line, rgba(255,255,255,.08)); }
+  .v2-rigs td { padding: 2px 0; white-space: normal; border: 0; }
+}
+/* "← Back to <piece> · <day>" above a page opened from the Press (web/shell/back.mjs). */
+.press-back{margin:12px 24px 0;font-size:14px;line-height:20px}
+@media (max-width:640px){.press-back{margin:8px 16px 0}}
+
+/* The work-in-progress line until launch (shell/wip.mjs): quiet, the muted text on a thin band, never a warning colour; short at phone width. */
+.wip-line{position:relative;margin:0;padding:4px 40px;text-align:center;color:var(--or-muted);box-shadow:inset 0 -1px 0 var(--or-line);font-size:var(--or-micro-size);line-height:var(--or-micro-lh)}
+.wip-short{display:none}
+@media (max-width:599px){.wip-long{display:none}.wip-short{display:inline}}
+.wip-hide{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:0;padding:0 6px;color:var(--or-muted);font:inherit;font-size:1.25em;line-height:1;cursor:pointer}
+.wip-hide:is(:hover,:focus-visible){color:var(--or-text)}
+
+/* Inventory and service names are text, with no action on this Studio. */
+.or-tree-item[data-view-only] { cursor: default; }
+
+/* A view-only card has no covering link; keep its one route visible at every size. */
+.or-agent-cards.small .or-agent-card[data-view-only] .or-agent-card-links { display: flex; }
+
+.or-agent-card[data-view-only] [data-open-studio] { white-space: normal; overflow-wrap: anywhere; }
+.or-agent-card[data-view-only]:hover .or-agent-card-name { text-decoration: none; }
+/* Work: the product's term taught under MISSIONS (open the first time, folded after). */
+.wk-teach,.v2-teach{margin:2px 0 8px;font-size:var(--or-font-sm, 12px);color:var(--or-text-muted)}
+.wk-teach summary,.v2-teach summary{cursor:pointer;list-style:none}
+.wk-teach summary::-webkit-details-marker,.v2-teach summary::-webkit-details-marker{display:none}
+.wk-teach p,.v2-teach p{margin:4px 0 0}
+.v2-kernel{margin:0 0 12px}
+
+/* Agents: an agent's "What it's for" line under its card's name (its bundle's summary, as Core reports it). Studio's own, beside the kit's card. */
+.or-agent-card-for{grid-column:1 / -1;min-width:0;color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+
+/* Add a location: three choice cards, each wholly a link, saying what a click does. */
+.ad-wrap{display:flex;flex-direction:column;gap:var(--or-space-3);container:ad / inline-size}
+.ad-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--or-space-3)}
+.ad-card{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0;text-align:left;padding:var(--or-space-4);border-radius:var(--or-radius-card,8px);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease,background-color .15s ease}
+.ad-card:has(a.or-row-link):hover{background:var(--or-raised,var(--or-panel));box-shadow:inset 0 0 0 1px var(--or-muted)}
+.ad-card:has(a.or-row-link:focus-visible){outline:var(--or-focus);outline-offset:2px}
+.ad-card a.or-row-link{color:var(--or-text);text-decoration:none}
+.ad-card a.or-row-link::after{content:"";position:absolute;inset:0;border-radius:inherit}   /* the whole card is the link */
+.ad-card a.or-row-link:focus-visible{outline:none}
+.ad-card b{font-weight:600}
+.ad-card .sub{margin:0;color:var(--or-text-2)}
+.ad-ic{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;margin-bottom:6px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text)}
+.ad-act{margin-top:auto;padding-top:var(--or-space-3);color:var(--or-signal);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.ad-act .or-wait{margin:0}
+.ad-dis{background:none;box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
+.ad-dis b,.ad-dis .ad-ic{color:var(--or-muted)}
+.ad-dis .sub{color:var(--or-muted)}
+.ad-act.ad-off{color:var(--or-muted)}
+/* Narrow (a laptop's pane): one card a row, laid across: icon, name over its line, the action at the end. */
+@container ad (max-width: 720px){ .ad-cards{grid-template-columns:minmax(0,1fr)} .ad-card{display:grid;grid-template-columns:36px minmax(0,1fr) auto;grid-template-areas:"ic name act" "ic what act";column-gap:var(--or-space-3);row-gap:2px;align-items:center}
+  .ad-card .ad-ic{grid-area:ic;margin:0} .ad-card > b,.ad-card > a.or-row-link{grid-area:name} .ad-card .sub{grid-area:what} .ad-card .ad-act{grid-area:act;margin:0;padding:0;text-align:right;white-space:nowrap} }
+@media (prefers-reduced-motion: reduce){ .ad-card{transition:none} }
+/* The shell's waiting mark beside a slow page or sidebar (app.mjs untilDrawn): the kit's mark, placed where the page will draw. */
+.shell-wait{padding-top:var(--or-space-6)}
+.shell-wait.side{padding:var(--or-space-4)}
+/* The boot screen (index.html): the kit's waiting mark, centred, until the shell draws (a small line in the corner read as stuck). */
+.boot-wait{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--or-space-3);color:var(--or-muted)}
+.boot-wait .boot-what{font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+/* All agents' top: title and its one line on the left; the first action and the switches together on the
+   right, compact; each location's head is its name over its line, its link at the end. */
+.v2-switches .or-tabs.segmented > :is(a,button){padding:4px 12px;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.v2-firstbtn{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.v2-section > .v2-sec{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name link" "meta link";align-items:center;column-gap:var(--or-space-3);row-gap:0}
+.v2-section > .v2-sec > .v2-sech{grid-area:name;overflow:hidden;text-overflow:ellipsis}
+.v2-section > .v2-sec > .v2-secmeta{grid-area:meta}
+.v2-section > .v2-sec > .v2-showall{grid-area:link}
+/* Agents' Graph as a network diagram on a canvas (places/agents/graph-canvas.mjs): drag to move, ⌘ scroll to zoom. */
+.gc-canvas{position:relative;height:calc(100dvh - 300px);min-height:420px;overflow:hidden;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);
+  background-image:radial-gradient(color-mix(in srgb,var(--or-text) 9%,transparent) 1px,transparent 1px);background-size:20px 20px;cursor:grab;touch-action:none;outline:none}
+.gc-canvas.dragging{cursor:grabbing}
+.gc-canvas:focus-visible{box-shadow:inset 0 0 0 2px var(--or-signal)}
+.gc-stage{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+.gc-content{position:relative}
+.gc-region{position:absolute;border-radius:12px;background:color-mix(in srgb,var(--or-panel) 70%,transparent);box-shadow:inset 0 0 0 1px var(--or-line)}
+.gc-rhead{display:flex;align-items:baseline;gap:8px;padding:12px 24px;white-space:nowrap;color:var(--or-text)}
+.gc-rhead a{color:inherit;text-decoration:none}
+.gc-rhead a:hover{text-decoration:underline;text-underline-offset:3px}
+.gc-sub,.gc-meta{color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.gc-rhead .gc-meta{margin-left:auto}
+.gc-none{color:var(--or-placeholder)}
+.gc-icon{display:inline-flex;align-self:center;color:var(--or-muted)}
+.gc-rig{position:absolute;border-radius:10px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line),0 4px 16px rgba(0,0,0,.18)}
+.gc-rig.selected{box-shadow:inset 0 0 0 2px var(--or-signal),0 4px 16px rgba(0,0,0,.18)}
+.gc-righead{display:flex;align-items:center;gap:8px;height:34px;padding:0 12px;color:var(--or-text);text-decoration:none;white-space:nowrap}
+.gc-righead b{font-weight:600}
+.gc-righead .gc-meta{margin-left:auto}
+.gc-seltag{color:var(--or-signal);font-size:var(--or-meta-size)}
+.gc-edges{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+.gc-edges path{fill:none;stroke:color-mix(in srgb,var(--or-text) 42%,transparent);stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.gc-pod{position:absolute;color:var(--or-muted);font:500 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.08em;text-transform:uppercase;text-decoration:none;white-space:nowrap}
+.gc-pod:hover{color:var(--or-text)}
+.gc-node{position:absolute;box-sizing:border-box;display:flex;align-items:center;gap:8px;height:30px;padding:0 12px 0 8px;border-radius:8px;background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);
+  color:var(--or-text);text-decoration:none;font-size:var(--or-meta-size);line-height:var(--or-meta-lh);white-space:nowrap;z-index:1}
+a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-raised,var(--or-panel))}
+.gc-node .gc-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.gc-node .gc-mark{display:inline-flex;flex:none}
+.gc-node .or-dot{flex:none}
+.gc-node.lead{box-shadow:inset 0 0 0 1.5px var(--or-signal);font-weight:600}
+.gc-node.needs{box-shadow:inset 0 0 0 1px var(--or-wait)}
+.gc-node.stuck{box-shadow:inset 0 0 0 1px var(--or-danger)}
+.gc-leadtag{flex:none;color:var(--or-signal);font:500 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.06em;text-transform:uppercase}
+.gc-more{position:absolute;color:var(--or-muted);font-size:var(--or-meta-size);text-decoration:none;padding-left:16px}
+.gc-more:hover{color:var(--or-text)}
+.gc-ctl{position:absolute;z-index:5;display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;background:color-mix(in srgb,var(--or-panel) 92%,transparent);box-shadow:inset 0 0 0 1px var(--or-line);cursor:default}
+.gc-zoom{right:12px;bottom:12px}
+.gc-zoom button{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--or-text-2);cursor:pointer}
+.gc-zoom button:hover{background:var(--or-raised,var(--or-panel));color:var(--or-text)}
+.gc-zoom output{min-width:44px;text-align:center;color:var(--or-muted);font-size:var(--or-meta-size)}
+.gc-legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;margin-top:var(--or-space-2);color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.gc-legend > span{display:inline-flex;align-items:center;gap:6px}
+.gc-leadkey{width:14px;height:10px;border-radius:3px;box-shadow:inset 0 0 0 1.5px var(--or-signal)}
+.gc-hint{color:var(--or-placeholder)}
+@container (max-width: 640px){ .gc-hint{display:none} }
+/* An agent's page: its messages carry its mark and read at a comfortable measure; a run of them groups under one name;
+   the header says its state as a dot and words, not a mono tag. */
+.v2a-thread .v2a-lab{display:flex;align-items:center;gap:8px}
+.v2a-av{display:inline-flex;align-items:center;justify-content:center;flex:none;width:20px;height:20px}
+.v2a-av svg{width:18px;height:18px}
+.v2a-thread .v2a-said-by > .bub,.v2a-thread .v2a-said-by > [data-show-all],.v2a-thread .v2a-said-by > .lab{padding-left:28px}
+.v2a-thread .v2a-said-by > .bub{max-width:72ch}
+.v2a-thread .v2a-cont{margin-top:-12px}
+.v2a-head .v2a-chip.v2a-chip{font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);text-transform:none;letter-spacing:0;background:none;box-shadow:none;padding-left:0;padding-right:0;color:var(--or-text-2)}
+.v2a-composer .box{gap:8px}
+/* Apps with none yet: what lands here and the one way to get one, centred in the page's measure. */
+.ap-empty{display:flex;flex-direction:column;align-items:flex-start;gap:8px;max-width:520px;margin-top:var(--or-space-6);padding:var(--or-space-5);border-radius:var(--or-radius-card,8px);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.ap-empty-ic{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:var(--or-radius-card,8px);background:var(--or-bg);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text-2)}
+.ap-empty-t{margin:4px 0 0;font:600 var(--or-body-size)/var(--or-body-lh) var(--or-sans);color:var(--or-text)}
+.ap-empty .v2-sub{margin:0}
+.ap-empty .or-btn{margin-top:4px}
+/* An agent's page, header and chat box. The header that sits over tabs draws no rule of its own (the
+   tabs draw one), with room under it; the state is a dot and words, never a mono tag; the name over its line. */
+.agentview > .ahead2:has(+ .v2a-tabs){box-shadow:none;padding:16px 28px 12px;gap:8px}
+.agentview > .ahead2 .who{gap:12px;align-items:center}
+.agentview > .ahead2 .who > span:last-child{display:flex;flex-direction:column;gap:2px;min-width:0}
+[data-machine-chip] .v2a-chip.v2a-chip{font-family:var(--or-sans);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);text-transform:none;letter-spacing:0;background:none;box-shadow:none;padding-left:0;padding-right:0;color:var(--or-text-2)}
+.v2a-tabs{margin-top:4px}
+/* The chat box: one rounded box, the words on top, its bar inside (the request option, how to send, Send); a quiet ring on focus, never a
+   thick one around the textarea alone. */
+.v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease}
+.v2a-composer .box.v2a-cbox:focus-within{box-shadow:inset 0 0 0 1px var(--or-muted),0 0 0 3px color-mix(in srgb,var(--or-signal) 18%,transparent)}
+.v2a-composer .v2a-cbox textarea{flex:none;width:100%;min-height:44px;max-height:240px;field-sizing:content;padding:12px 16px 4px;border:0;border-radius:12px 12px 0 0;background:none;box-shadow:none;resize:none;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2a-composer .v2a-cbox textarea:focus,.v2a-composer .v2a-cbox textarea:focus-visible{outline:none;box-shadow:none}
+.v2a-cbar{display:flex;align-items:center;gap:12px;padding:4px 8px 8px 16px}
+.v2a-chint{margin-left:auto;min-width:0;text-align:right;color:var(--or-placeholder);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.v2a-asreq{display:inline-flex;flex:none;white-space:nowrap;align-items:center;gap:6px;color:var(--or-text-2);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);cursor:pointer}
+openrig-shell[narrow] .v2a-chint{display:none}
+.v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
+@media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }

@@ -1,0 +1,37 @@
+/* Work › Missions and Services */
+.intent{color:var(--ink);font-size:16px;line-height:24px;margin:6px 0 0;max-width:70ch}
+.foot{color:var(--dim);font-size:13px;line-height:20px;margin:8px 0 0}
+.wfacts{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:13px;line-height:20px;color:var(--muted);margin-top:8px}
+.wfacts b{color:var(--ink);font-weight:500}
+.wsum{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--edge);border-radius:var(--r8);overflow:hidden;box-shadow:inset 0 0 0 1px var(--edge);margin-top:12px}
+.wsum>div{background:var(--panel);padding:12px 16px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.wsum b{font:400 24px/30px var(--sans)} .wsum b.small{font-size:18px} .wsum b.hot{color:var(--wait)} .wsum b.bad{color:var(--bad)} .wsum b.old{color:var(--wait)}
+.wsvc td{vertical-align:top}
+.wsvc td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.wsvc .old{color:var(--wait)}
+.wsvc .nmcell{display:flex;align-items:center;gap:8px;font-weight:500;flex-wrap:wrap}
+.wsvc .what{display:block;color:var(--muted);font-size:13px;line-height:19px;margin-top:2px;max-width:46ch;font-weight:400}
+.wsvc tr.grp td{font:400 12px/16px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--dim);background:var(--bg);padding:8px 16px;cursor:default}
+.wsvc tbody tr[data-href]:hover td{background:var(--raised)}
+.wsvc tbody tr:not([data-href]){cursor:default}
+.wasks{display:flex;flex-direction:column;gap:8px}
+.wask{display:flex;align-items:flex-start;gap:12px;padding:12px 16px;border-radius:var(--r8);background:var(--panel);box-shadow:inset 3px 0 0 var(--ink),inset 0 0 0 1px var(--edge);color:var(--ink)}
+.wask.stuck{box-shadow:inset 3px 0 0 var(--bad),inset 0 0 0 1px var(--edge)}
+.wask .grow{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.chip.bad{color:var(--bad)}
+.wdocs{display:flex;flex-wrap:wrap;gap:8px}
+.wdoc{display:flex;flex-direction:column;gap:2px;padding:10px 14px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);background:var(--panel);min-width:150px;color:var(--ink)}
+.wdoc:hover{background:var(--raised)}
+.wdoc b{font-weight:500;font-size:14px}
+/* Phone (at 390 px): the summary is 2 by 2 and each table row is a labelled block; nothing scrolls sideways. */
+@media (max-width:720px){
+  .wsum{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wsvc,.wsvc tbody,.wsvc tr,.wsvc td{display:block;width:100%}
+  .wsvc thead{display:none}
+  .wsvc tr{padding:10px 14px;box-shadow:inset 0 -1px 0 var(--edge)}
+  .wsvc td{box-shadow:none;padding:2px 0}
+  .wsvc td[data-l]:not([data-l="Service"]):not([data-l="Area"]):not([data-l="Item"]):not([data-l="What"])::before{content:attr(data-l) " · ";color:var(--dim);font:400 12px/16px var(--mono)}
+  .wsvc tr.grp{padding:8px 14px}
+  .wsvc .what{max-width:none}
+  .wdoc{flex:1 1 140px;min-width:0}
+}

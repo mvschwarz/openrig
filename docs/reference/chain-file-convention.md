@@ -39,6 +39,9 @@ instance):
 <topology.root>/rigs/<rig>/seats/<seat>/<NAME>.md # seat altitude
 ```
 
+`<seat>` is the part of the seat's session name before `@`, for example `advisor-lead` for `advisor-lead@kernel`, not
+its logical id (`advisor.lead`). `rig context recap-write` maps a logical or member id to this folder.
+
 The engine creates the instance root, rig directory, and each declared pod
 directory when it materializes topology, even when no authored chain default
 exists. Pod context remains optional: use that altitude only for knowledge

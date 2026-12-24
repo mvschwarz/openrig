@@ -9,6 +9,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { createDaemon } from "../src/startup.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { codexFramedComposer } from "./fixtures/codex-framed-composer.js";
 
 // transport.verify_input_box: a verified Claude Code or Codex send reports on input-box evidence. The mock
 // tmux serves real frames (fixtures/input-box) by phase: before the paste, between paste and Enter, and after
@@ -246,6 +247,18 @@ describe("SessionTransport with transport.verify_input_box", () => {
     expect(["delivered", "rendered-unconfirmed"]).toContain(result.outcome);
     if (result.verified === false) expect(result.outcome).toBe("rendered-unconfirmed");
   }
+
+  it("confirms a send through Codex's rule-framed composer (#5213)", async () => {
+    seedCanonicalRig("codex");
+    const text = "fix the failing test\nand report";
+    const { result, log } = await run({ frames: {
+      prePaste: codexFramedComposer(),
+      afterPaste: codexFramedComposer(text),
+      afterEnter: codexFramedComposer().replace("  Worked for 5m 15s • 7:12 PM", "• Working (0s • esc to interrupt)"),
+    } }, text, true);
+    expectOnePasteOneEnter(result, log);
+    expect(result).toMatchObject({ ok: true, verified: true, outcome: "delivered" });
+  });
 
   // Off is today's main with the same mock and frames; null means the after-Enter frame stands in for a box
   // state, so today's transcript verdict on it proves nothing and is not asserted.

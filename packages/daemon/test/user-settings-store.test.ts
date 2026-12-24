@@ -186,14 +186,20 @@ describe("SettingsStore (User Settings v0)", () => {
       "specs.builtins_visible",
       "skills.root",
       "skills.router_line.enabled",
+      "skills.core_leave_out",
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
-      "files.allowlist", "progress.scan_roots",
+      "files.allowlist",
+      // The local Studio Files service's socket (the roots it serves are saved through it).
+      "files.studio_socket",
+      "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      // Require sign-in: the managed Studio's environment file.
+      "studio.environment_file",
       "ui.topology_remote_seats",
       // OPR.0.4.0.1 — global live-terminal cap.
       "ui.terminal.max_live_terminals",

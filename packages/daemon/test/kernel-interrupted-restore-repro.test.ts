@@ -5,13 +5,13 @@ import { bootKernelIfNeeded, type KernelBootDeps } from "../src/domain/kernel-bo
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
-import { heldRestore, kernelRuntimeFixture, name, token } from "./helpers/held-kernel-restore.js";
+import { external, heldRestore, kernelRuntimeFixture, name, released, token } from "./helpers/held-kernel-restore.js";
 import { createTestApp } from "./helpers/test-app.js";
 
 const advisor = "advisor-agent@kernel";
 
-async function snapshotAtInterruption({ afterLaunchFailure = false, afterAdvisorReady = false } = {}) {
-  const first = await heldRestore({ at: "create", sibling: true,
+async function snapshotAtInterruption({ afterLaunchFailure = false, afterAdvisorReady = false, others = {} as { external?: boolean; released?: boolean } } = {}) {
+  const first = await heldRestore({ at: "create", sibling: true, ...others,
     heldSeat: afterLaunchFailure || afterAdvisorReady ? name : advisor,
     ...(afterLaunchFailure ? { launchFails: advisor } : {}) });
   try {
@@ -139,7 +139,10 @@ async function observeNextBoot({ image, rigId, snapshotId, terminals }: SavedKer
       const attempts = db.prepare(
         "SELECT type, json_extract(payload, '$.snapshotId') AS snapshotId FROM events WHERE rig_id = ? AND type IN ('restore.started', 'restore.completed') ORDER BY seq",
       ).all(rigId);
-      return { before, attempts, state, detail, log, restore, outcome, live: [...live], nextInterruption };
+      const after = app.sessionRegistry.getSessionsForRig(rigId).map(session => ({
+        name: session.sessionName, status: session.status, binding: app.sessionRegistry.getBindingForNode(session.nodeId)?.tmuxSession ?? null,
+      }));
+      return { before, after, attempts, state, detail, log, restore, outcome, live: [...live], nextInterruption };
     } finally {
       fixture.release();
       tracker.stop();
@@ -166,6 +169,41 @@ describe("a second daemon start after kernel recovery is interrupted", () => {
     expect(result.attempts).toEqual([
       { type: "restore.started", snapshotId }, { type: "restore.started", snapshotId }, { type: "restore.completed", snapshotId },
     ]);
+  });
+
+  it.each([
+    ["an external CLI seat is attached", { external: true }],
+    ["one seat was unclaimed", { released: true }],
+    ["an external CLI seat is attached and one seat was unclaimed", { external: true, released: true }],
+  ])("continues an interrupted automatic attempt while %s, and leaves that seat alone", async (_label, others) => {
+    const result = await observeNextBoot(await snapshotAtInterruption({ others }));
+    const untouched = [
+      ...("external" in others ? [{ name: external, status: "running", binding: null }] : []),
+      ...("released" in others ? [{ name: released, status: "detached", binding: null }] : []),
+    ];
+    expect(result.before).toHaveLength(2 + untouched.length);
+    expect(result.before).toEqual(expect.arrayContaining([{ name: advisor, status: "superseded", binding: null }, ...untouched]));
+    expect(result.restore).toHaveBeenCalledOnce();
+    expect(result.outcome).toEqual({ errors: [] });
+    expect(result.live.toSorted()).toEqual([advisor, name]);
+    expect(result.after).toEqual(expect.arrayContaining(untouched));
+  });
+
+  it("continues when both seats were cleared before the interruption and an external CLI seat still runs", async () => {
+    // Nothing the restore owns is bound any more; the external seat alone must not make the kernel read live.
+    const saved = await snapshotAtInterruption({ others: { external: true } });
+    const db = new Database(saved.image);
+    const app = createTestApp(db);
+    const seat = app.sessionRegistry.getSessionsForRig(saved.rigId).find(session => session.sessionName === name)!;
+    const attemptId = (db.prepare("SELECT MAX(seq) AS seq FROM events WHERE type = 'restore.started'").get() as { seq: number }).seq;
+    app.sessionRegistry.markSuperseded(seat.id);
+    app.sessionRegistry.clearBinding(seat.nodeId);
+    app.eventBus.emit({ type: "restore.kernel_seat_cleared", rigId: saved.rigId, nodeId: seat.nodeId, attemptId });
+    const image = db.serialize();
+    db.close();
+    const result = await observeNextBoot({ ...saved, image });
+    expect(result.outcome).toEqual({ errors: [] });
+    expect(result.live.toSorted()).toEqual([advisor, name]);
   });
 
   it("keeps an explicitly stopped kernel down", async () => {

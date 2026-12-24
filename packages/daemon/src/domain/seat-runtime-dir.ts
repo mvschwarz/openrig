@@ -5,7 +5,7 @@ import path from "node:path";
  *  and libdbus look for the session bus at $XDG_RUNTIME_DIR/bus, or autolaunch one, only when DBUS_SESSION_BUS_ADDRESS
  *  is unset, so this address comes with it: a seat doesn't find the person's session bus (the keyring, notifications)
  *  on its own. It's default hygiene, not isolation. A seat that sets an address still reaches that bus, and
- *  `systemctl --user` reaches the service manager through its own socket in the runtime directory, like any tool there.
+ *  the user manager's socket is reachable even when a particular `systemctl --user` call needs the bus.
  *  An unknown transport, so all three refuse it before opening a socket (an empty value is unset to libdbus). */
 export const NO_SESSION_BUS = "disabled:";
 

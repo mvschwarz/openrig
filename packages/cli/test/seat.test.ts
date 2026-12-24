@@ -163,8 +163,8 @@ describe("seat typing guard commands", () => {
       line: "Own permission prompts asked of (with openrig-core loaded): its work's return route, else no one" },
     { name: "a Claude Code seat with --deny", data: { runtime: "claude-code", runner: false, permissions_to: "deny" },
       line: "Own permission prompts asked of (with openrig-core loaded): no one: they stay in the terminal (--deny)" },
-    { name: "a Claude Code seat with a chosen person", data: { runtime: "claude-code", runner: false, permissions_to: "mike@external" },
-      line: "Own permission prompts asked of (with openrig-core loaded): mike@external" },
+    { name: "a Claude Code seat with a chosen person", data: { runtime: "claude-code", runner: false, permissions_to: "ada@external" },
+      line: "Own permission prompts asked of (with openrig-core loaded): ada@external" },
     { name: "a runner with no one chosen", data: { runtime: "codex", runner: true, permissions_to: null },
       line: "Runner permission requests answered by: the default person" },
     { name: "a runner with --deny", data: { runtime: "codex", runner: true, permissions_to: "deny" },
@@ -675,6 +675,18 @@ describe("rig seat status", () => {
     expect(output).toContain("  Unknown: Whether the harness applies this is unverified until a launch.");
     expect(output).toContain('    rig seat set-permissions dev-impl@seat-rig --mode <mode> --reason "<why>"');
     expect(output).not.toContain("Permission mode for future launches");
+  });
+
+  it("prints the mode Claude's hooks reported alongside the planned account, as Manual for Claude's default", async () => {
+    const account = { summary: "Next launch: no permission flag, so Claude chooses its mode.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
+    for (const [mode, shown] of [["auto", "Auto"], ["default", "Manual"]] as const) {
+      const deps = makeDeps({ status: 200, data: { ...STATUS, permissions: { selectionState: "inherit", desired: null, lastLaunchArguments: { value: "" }, nativeEffect: "unverified", account,
+        claudeModeNow: { mode, observedAt: "2026-01-01T12:00:00.000Z" } } } }, []);
+      const { logs } = await captureLogs(async () => {
+        await makeCommand(deps).parseAsync(["node", "rig", "seat", "status", "dev-impl@seat-rig"]);
+      });
+      expect(logs.join("\n")).toContain(`Claude's mode now: ${shown} (reported by its hooks`);
+    }
   });
 
   it("prints the saved auto mode block against the last launch's, with its notes and warnings", async () => {

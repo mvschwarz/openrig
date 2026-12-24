@@ -83,6 +83,15 @@ describe("rig heartbeat", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the task after an entry with no body", () => {
+    writeQueue(root, "alpha", "dev", "impl", queue([
+      "---", "id: previous", "state: done", "---",
+      entry({ id: "current", state: "in-progress", body: "Work started" }),
+    ]));
+    const report = analyzeHeartbeat({ sharedDocsRoot: root, now: NOW });
+    expect(report.items.map(item => item.id)).toEqual(["current"]);
+  });
+
   it.each(["\n", "\r\n"])("reports durable queue entries with line ending %j", async (newline) => {
     const content = queue([entry({ id: "waiting", state: "in-progress", title: "Authored task", body: "**State transitions:**\n- 2026-04-24T08:00:00Z - in-progress (accepted)" })]).replace(/\n/g, newline);
     const file = writeQueue(root, "alpha", "dev", "impl", content);

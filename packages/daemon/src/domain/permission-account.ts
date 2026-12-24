@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { isNewTeamAutoDefault, NativePermissionStore, noAutoModeFallback, type StoredNativePermissionSelection } from "./native-permission-store.js";
 import { claudePostureFlag, codexPostureArg, planModelAliasNotice, yoloEnabled } from "../adapters/yolo-mode.js";
 import { codexMemberLaunch } from "./codex-member-permissions.js";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, teamRosterEditRules } from "../adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, teamClaudeAllow, teamRosterEditRules } from "../adapters/kernel-authority.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { RigRepository } from "./rig-repository.js";
 import { readReceivingAgentSetting } from "./queue-owner.js";
@@ -54,6 +54,9 @@ function policyRefs(db: Database.Database, nodeId: string): { member: string | n
 
 /** `restore`: plan the seat's restore instead of its next fresh launch. Restore starts from the policy posture it re-reads
  *  from the seat's saved provenance (RestoreOrchestrator.resolveRestorePosture), not the cached one a fresh launch uses. */
+/** A seat on Claude's own mode (native-permission-store): what its next launch does, and where the live mode is read. */
+const CLAUDE_OWN_MODE_PLAN = "no permission flag, so Claude chooses its mode: a defaultMode in the person's settings, else Auto where it's available, else Manual (the seat's hooks report the mode it runs in)";
+
 export function planPermissionAccount(db: Database.Database, nodeId: string, seat: string, runtime: string | null,
   env: NodeJS.ProcessEnv = process.env, restore?: { launchPosture: NonNullable<NodeBinding["launchPosture"]> }): PermissionAccount {
   const controls = [
@@ -97,7 +100,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
   const profile = runtime === "codex" ? refs.profile : null;
   // A Codex seat's envelope replaces the posture decision with its own flags, as the launch does.
   const envelope = runtime === "codex" ? planned.codexPermissions : undefined;
-  const nativeArgument = runtime === "claude-code" ? claudePostureFlag(env, posture, mode)
+  const nativeArgument = runtime === "claude-code" ? claudePostureFlag(env, posture, mode, planned.claudeNativeDefault)
     : envelope ? `${profile ? ` -p ${profile}` : ""}${codexMemberLaunch(envelope).args}`.trim()
     : codexPostureArg(profile ? ` -p ${profile}` : "", env, posture).trim();
   const openRigAdds: PermissionAccount["openRigAdds"] = { claudeAllow: [], claudeAsk: [], notes: [] };
@@ -114,7 +117,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
     // The team's roster file under workspace.root, as the launch adds it (teamRosterEditRules).
     let workspaceRoot: string | null = null;
     try { const value = new SettingsStore().resolveOne("workspace.root").value; workspaceRoot = typeof value === "string" ? value : null; } catch { /* unread: not listed */ }
-    openRigAdds.claudeAllow = [...TEAM_CLAUDE_ALLOW, ...teamRosterEditRules({ teamPermissionDefault: true }, workspaceRoot)];
+    openRigAdds.claudeAllow = [...teamClaudeAllow(), ...teamRosterEditRules({ teamPermissionDefault: true }, workspaceRoot)];
     openRigAdds.claudeAsk = [...TEAM_CLAUDE_ASK];
     openRigAdds.notes.push("A hook asks before the listed lifecycle commands.");
     // The hook reads the same setting through the seat's own rig, at each decide-permission command.
@@ -215,7 +218,7 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
   return {
     basis: "planned", runtime, source, nativeArgument, overrides, openRigAdds, unknown, controls, advisories: planNote ? [planNote] : [],
     ...(explicit ? { explicit: { mode: explicit.mode, actor: explicit.actor, reason: explicit.reason, updatedAt: explicit.updatedAt } } : {}),
-    summary: `${restore ? "On restore" : "Next launch"}: ${nativeArgument}, from ${where[source]}${notes}${adds}.`,
+    summary: `${restore ? "On restore" : "Next launch"}: ${nativeArgument === "" ? CLAUDE_OWN_MODE_PLAN : nativeArgument}, from ${where[source]}${notes}${adds}.`,
   };
 }
 

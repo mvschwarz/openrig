@@ -1,9 +1,10 @@
-import { listProjects, selectedProject, projectReadResponse, projectMission, workSource, insideProject } from "../domain/workspace/project-read.js";
+import { listProjects, selectedProject, projectReadResponse, projectMission, workSource, insideProject, type ProjectRead } from "../domain/workspace/project-read.js";
 // SCOPES VIEW (sealed plan d64d2f5c) — the store-direct read routes behind the scopes TUI.
 // GET /api/scopes?mission=X          -> mission slice summaries (cards/counts/locks)
 // GET /api/scopes?counts=1           -> each slice's own node file only (id/name/status/stage/locks): no readiness, proof or narrative
 // GET /api/scopes/slice?mission=&slice= -> the full detail (intent/mini-reqs/contract+drops)
 // GET /api/scopes/narrative?mission=&slice= -> PROGRESS.md RAW for the `n` DISPLAY only
+// &selection=1 on the mission, list and slice reads -> Core's resolved SDLC selection on the mission and each slice row
 // Data path: README frontmatter locks + proof/ C1 drops — never PROGRESS.md for counts.
 import { Hono } from "hono";
 import { proofSourceObservation } from "../domain/proof/source-watch.js";
@@ -14,6 +15,9 @@ import type { SliceIndexer } from "../domain/slices/slice-indexer.js";
 import { projectSliceHeader, projectSliceScope, type ScopeFsDeps, type SliceScopeDetail } from "../domain/scope/scope-view-projection.js";
 import { aggregateFleetScopes, type LocalScopesCounts } from "../domain/hosts/fleet-scopes.js";
 import { loadHostRegistry } from "../domain/hosts/hosts-registry-reader.js";
+import { resolveProjectRoot } from "../domain/proof/judgments.js";
+import { readSdlcSelection, type SdlcSelectionRead } from "../domain/workflow-guidance.js";
+import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 
 const realFs: ScopeFsDeps = {
   readBytes: p => { try { return fs.readFileSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; } },
@@ -50,6 +54,24 @@ function countsRow(sliceName: string, sliceDir: string, selected: ReturnType<typ
   }
 }
 
+/** The authored SDLC selection for a mission, or one of its slices, through the resolver workflow guidance uses. The chain is
+ *  the selected project's own project.yaml (never an ancestor's; without a selected project, the nearest one above the
+ *  mission, as readiness finds it), then mission.yaml, then the slice's slice.yaml. A manifest absent at its level declares
+ *  nothing there. Read-only: no workflow, queue or file state. */
+function selectionRead(library: ContextPackLibraryService | undefined, selected: ProjectRead | null, missionDir: string, sliceDir?: string): SdlcSelectionRead {
+  const gaps: string[] = [], contextRefs: string[] = [];
+  let projectRoot = selected?.root;
+  if (!projectRoot) {
+    try { projectRoot = resolveProjectRoot(missionDir); } catch { gaps.push(`Project unresolved: no project.yaml at or above ${missionDir}`); }
+  }
+  const present = (file: string) => { try { fs.lstatSync(file); return true; } catch { return false; } };
+  for (const file of [projectRoot && path.join(projectRoot, "project.yaml"), path.join(missionDir, "mission.yaml"), sliceDir && path.join(sliceDir, "slice.yaml")]) {
+    if (!file || !present(file)) continue;
+    try { if (selected) insideProject(selected.root, file); contextRefs.push(file); } catch (err) { gaps.push((err as Error).message); }
+  }
+  return readSdlcSelection({ contextRefs, library, gaps });
+}
+
 export function scopesRoutes(): Hono {
   const app = new Hono();
   app.get("/projects", c => { try { return c.json(listProjects(c)); } catch (err) { return projectReadResponse(err); } });
@@ -64,6 +86,9 @@ export function scopesRoutes(): Hono {
     const wantDetail = c.req.query("detail") === "1";
     // A list that needs only names and statuses (Studio's Projects list) skips readiness and proof pairing, the bulk of the work.
     const wantCounts = !wantDetail && c.req.query("counts") === "1";
+    // Opt-in, so the plain and counts reads stay as cheap as before.
+    const wantSelection = c.req.query("selection") === "1";
+    const library = c.get("contextPackLibrary" as never) as ContextPackLibraryService | undefined;
     const readPolicy = createProofPolicyRead();
     // A selected catalog project's own root bounds readiness, as in `rig proof` (never an ancestor's project.yaml).
     const bound = selected?.root;
@@ -89,9 +114,12 @@ export function scopesRoutes(): Hono {
       if (selected) projectMission(selected, name);
       const dir = path.join(r.root, name);
       const dirs = realFs.listDir(path.join(dir, "slices")).filter(s => realFs.isDirectory(path.join(dir, "slices", s)));
-      if (wantCounts) return { mission: name, slices: dirs.map(s => countsFor(name, s)).filter((s): s is NonNullable<typeof s> => s !== null) };
-      const slices = dirs.map(s => detailFor(name, s)).filter((s): s is NonNullable<typeof s> => s !== null);
-      return { mission: name, slices: wantDetail ? slices : slices.map(({ intent, miniRequirements, proofContract, progressPath, specShaShort, prdExists, narrative, ...summary }) => summary), readiness: readMissionReadiness(dir, readPolicy, bound) };
+      const own = wantSelection ? { selection: selectionRead(library, selected, dir) } : {};
+      // A row that failed its own read still carries the selection: missing data never erases what is readable.
+      const withSelection = <T extends object>(row: T | null, s: string) => row && wantSelection ? { ...row, selection: selectionRead(library, selected, dir, path.join(dir, "slices", s)) } : row;
+      if (wantCounts) return { mission: name, ...own, slices: dirs.map(s => withSelection(countsFor(name, s), s)).filter((s): s is NonNullable<typeof s> => s !== null) };
+      const slices = dirs.map(s => withSelection(detailFor(name, s), s)).filter((s): s is NonNullable<typeof s> => s !== null);
+      return { mission: name, ...own, slices: wantDetail ? slices : slices.map(({ intent, miniRequirements, proofContract, progressPath, specShaShort, prdExists, narrative, ...summary }) => summary), readiness: readMissionReadiness(dir, readPolicy, bound) };
     };
     if (mission) {
       if (!realFs.isDirectory(path.join(r.root, mission))) return c.json({ error: "mission_not_found", mission }, 404);
@@ -121,7 +149,10 @@ export function scopesRoutes(): Hono {
     if (!mission || !slice) return c.json({ error: "missing_params", hint: "?mission=&slice=" }, 400);
     if (selected && slice) workSource(selected.root, path.join(r.root, mission!, "slices", slice));
     const detail = projectSliceScope(realFs, path.join(r.root, mission, "slices", slice), undefined, selected?.root);
-    return detail ? c.json(detail) : c.json({ error: "slice_not_found", mission, slice }, 404);
+    if (!detail) return c.json({ error: "slice_not_found", mission, slice }, 404);
+    if (c.req.query("selection") !== "1") return c.json(detail);
+    const library = c.get("contextPackLibrary" as never) as ContextPackLibraryService | undefined;
+    return c.json({ ...detail, selection: selectionRead(library, selected, path.join(r.root, mission), path.join(r.root, mission, "slices", slice)) });
   });
 
   app.get("/narrative", (c) => {

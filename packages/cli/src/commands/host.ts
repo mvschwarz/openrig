@@ -615,7 +615,7 @@ function entryKind(e: RegistryEntry): string {
 function transportCell(h: HostEntry): string {
   const queue = [
     ...(h.queue_delivery === "pull" ? ["queue: pull"] : []),
-    ...(h.transport === "ssh" && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
+    ...((h.transport === "ssh" || h.transport === "http") && h.queue_pull ? [`pulls queue${h.queue_pull_as ? ` as ${h.queue_pull_as}` : ""}`] : []),
   ];
   return queue.length > 0 ? `${h.transport} (${queue.join(", ")})` : h.transport;
 }
@@ -671,8 +671,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--bearer-file <path>", "File PATH holding the bearer token — http transport (optional pointer, never a value; at most one bearer flag)")
     .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line (an access gateway's service token, for example) — http transport. Keep it 0600; its values are sent to this host's URL only, and a redirect isn't followed")
     .option("--queue-delivery <mode>", "pull: this host's queue rows are staged here for it to pull, never pushed. With no --transport, adds a pull receiver (no address)")
-    .option("--queue-pull", "ssh transport: rig queue pull on this machine pulls the queue rows that host staged for it")
-    .option("--queue-pull-as <name>", "ssh transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
+    .option("--queue-pull", "ssh or http transport: rig queue pull on this machine pulls the queue rows that host staged for it (over http, with the entry's bearer: that host's operator token, which pairing gives)")
+    .option("--queue-pull-as <name>", "ssh or http transport, with --queue-pull: the receiver name to pull as on that host (default: this host's self id)")
     .option("--notes <text>", "Free-form operator note")
     .option("--json", "JSON output")
     .addHelpText("after", rewritesRegistry)
@@ -829,9 +829,9 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
     .option("--url <url>", "Remote daemon base URL — http transport")
     .option("--headers-file <path>", "File PATH of extra request headers for this host only, one Name: value per line — http transport (empty string clears the value)")
     .option("--queue-delivery <mode>", "pull: stage this host's queue rows here for it to pull (ssh or http transport; empty string clears the value)")
-    .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport)")
+    .option("--queue-pull", "Pull the queue rows that host stages for this one (ssh transport, or http with that host's operator token as the bearer)")
     .option("--no-queue-pull", "Stop pulling from that host (clears queue_pull; clear --queue-pull-as with it)")
-    .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh transport, with queue_pull; empty string clears the value)")
+    .option("--queue-pull-as <name>", "Receiver name to pull as on that host (ssh or http transport, with queue_pull; empty string clears the value)")
     .option("--notes <text>", "Free-form operator note (empty string clears the value)")
     .option("--typing-off <seats>", "Seats on that machine (member@rig, comma-separated) whose input this machine's daemon doesn't relay: watching, capture and queue work still pass; the daemon reads it for each frame and send, so no restart — http or reverse transport (empty string clears the value)")
     .option("--json", "JSON output")

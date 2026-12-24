@@ -8,6 +8,7 @@
     "packages/work-rules",
     "packages/daemon",
     "packages/ui",
+    "packages/studio",
     "packages/cli",
     "packages/tui"
   ],
@@ -17,6 +18,7 @@
     "test:repo": "npm run build -w packages/work-rules && npm run build -w packages/daemon && node --test --test-concurrency=1 scripts/*.test.mjs && node --import tsx scripts/check-first-run-references.mjs && node scripts/check-docs-guard.mjs && node scripts/mirror-skills.mjs --check && node scripts/generate-context-packs.mjs --check",
     "test:workspaces": "npm run test -w packages/work-rules -w packages/daemon -w packages/cli -w packages/tui",
     "test:ui": "npm run test -w packages/ui",
+    "test:studio": "npm run test -w packages/studio",
     "typecheck:prep": "npm run build -w packages/work-rules && npm run build -w packages/daemon",
     "lint": "npm run typecheck:prep && tsc --noEmit --project packages/work-rules/tsconfig.json && tsc --noEmit --project packages/daemon/tsconfig.json && tsc --noEmit --project packages/ui/tsconfig.json && tsc --noEmit --project packages/cli/tsconfig.json && tsc --noEmit --project packages/tui/tsconfig.json",
     "build:package": "node scripts/run-package-build.mjs",

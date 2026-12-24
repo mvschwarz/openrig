@@ -278,12 +278,19 @@ describe("rig whoami --json: bounded peers (output.compact, output.whoami_peers)
   // A connected seat finds `rig network` from whoami: the compact JSON keeps the binding, and the text names it.
   it("keeps a seat's network binding in compact JSON and names it in the text", async () => {
     vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1");
-    const networkBinding = { id: "netb-00000000000000000002", hubSeat: "alex@team", hubUrl: "https://hub.example/mcp (query hidden)" };
+    // The seat's address on the network, with the connection and network the hub gave it.
+    const networkBinding = { id: "netb-00000000000000000002", hubSeat: "dev-impl@big@host-1a2b3c4d", connection: "con_alex", network: "net7f3a9c",
+      hubUrl: "https://hub.example/mcp (query hidden)" };
     const bound = response(SMALL_PEERS);
     served = { ...bound, identity: { ...bound.identity, networkBinding } };
     expect(JSON.parse(await run("--json")).identity.networkBinding).toEqual(networkBinding);
+    expect(await run()).toContain("Network:    as dev-impl@big@host-1a2b3c4d on net7f3a9c at https://hub.example/mcp (query hidden) (experimental and unsupported).");
+    expect(await run()).not.toContain("waiting for the hub's ids");
     expect(await run()).toContain("rig network request <peer> --id <request-id> --body-file <file> uses your own connection.");
     expect(await run()).toContain("Binding netb-00000000000000000002 remains available for explicit selection.");
+    // A binding the hub hasn't given its ids yet says so where the seat reads it.
+    served = { ...bound, identity: { ...bound.identity, networkBinding: { ...networkBinding, connection: null, network: null } } };
+    expect(await run()).toContain("Network:    as dev-impl@big@host-1a2b3c4d (waiting for the hub's ids) at https://hub.example/mcp (query hidden)");
     served = response(SMALL_PEERS);
     expect(JSON.parse(await run("--json")).identity).not.toHaveProperty("networkBinding");
     expect(await run()).not.toContain("Network:");

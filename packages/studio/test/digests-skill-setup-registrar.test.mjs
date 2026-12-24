@@ -1,0 +1,88 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const script = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs", import.meta.url));
+const lead = "workshop-lead@team";
+function fixture(t, jobs = []) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "press-registrar-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const data = path.join(dir, "jobs.json"), rig = path.join(dir, "rig");
+  fs.writeFileSync(data, JSON.stringify(jobs));
+  fs.writeFileSync(rig, `#!${process.execPath}
+import fs from "node:fs";
+const a = process.argv.slice(2), file = process.env.TEST_JOBS;
+const jobs = JSON.parse(fs.readFileSync(file, "utf8")), val = k => a[a.indexOf(k) + 1];
+let out;
+if (a[0] === "whoami") out = {identity: {sessionName: "${lead}", podNamespace: "workshop"}};
+else if (a[0] === "ps") out = [{logicalId: "workshop.lead", canonicalSessionName: "${lead}"}];
+else if (a[0] === "watchdog" && a[1] === "list") out = jobs;
+else if (a[0] === "watchdog" && a[1] === "register") {
+  out = {jobId: "new-" + jobs.length, policy: val("--policy"), state: "active",
+    targetSession: val("--target-session"), registeredBySession: process.env.OPENRIG_SESSION_NAME || val("--registered-by"),
+    registeredByGeneration: process.env.OPENRIG_SESSION_NAME === "${lead}" ? "lead-generation" : null,
+    callerNodeContext: [process.env.OPENRIG_NODE_ID, process.env.RIGGED_NODE_ID, process.env.OPENRIG_OCCUPANT_GENERATION].filter(Boolean),
+    intervalSeconds: Number(val("--interval-seconds")), registeredAt: new Date().toISOString(),
+    specYaml: fs.readFileSync(val("--spec"), "utf8")};
+  jobs.push(out); fs.writeFileSync(file, JSON.stringify(jobs));
+} else if (a[0] === "watchdog" && a[1] === "update") {
+  out = jobs.find(j => j.jobId === a[2]); if (!out) throw Error("Unknown job");
+  out.intervalSeconds = Number(val("--interval-seconds"));
+  if (a.includes("--spec")) out.specYaml = fs.readFileSync(val("--spec"), "utf8");
+  fs.writeFileSync(file, JSON.stringify(jobs));
+} else throw Error("Unexpected command " + a.join(" "));
+console.log(JSON.stringify(out));
+`, { mode: 0o700 });
+  // A .mjs entry makes the adapter independent of the caller's package type.
+  fs.renameSync(rig, rig + ".mjs");
+  const config = path.join(dir, "studio.json"); fs.writeFileSync(config, "{}");
+  return {
+    jobs: () => JSON.parse(fs.readFileSync(data, "utf8")),
+    setup: (...args) => execFileSync(process.execPath, [script, "setup", "--studio", dir,
+      "--config", config, "--spec-dir", path.join(dir, "specs"), "--folder", path.join(dir, "editions"),
+      "--register", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, OPENRIG_SESSION_NAME: lead, OPENRIG_NODE_ID: "lead-node", RIGGED_NODE_ID: "lead-node", OPENRIG_OCCUPANT_GENERATION: "lead-generation", RIG_BIN: rig + ".mjs", TEST_JOBS: data } }),
+  };
+}
+
+test("setup can register the post and front page for an installer, without changing their target", t => {
+  const f = fixture(t);
+  f.setup("--pod", "workshop", "--registered-by", "openrig-studio");
+  f.setup("--front-page", "--tz", "UTC", "--registered-by", "openrig-studio");
+  assert.equal(f.jobs().length, 2);
+  for (const j of f.jobs()) {
+    assert.equal(j.registeredBySession, "openrig-studio");
+    assert.equal(j.registeredByGeneration, null);
+    assert.deepEqual(j.callerNodeContext, [], "the registering subprocess carries no retiring occupant context");
+    assert.equal(j.targetSession, lead, "whoami still selects the writer, never the registrar");
+  }
+});
+
+test("setup without a registrar keeps the registering person's identity", t => {
+  const f = fixture(t);
+  f.setup("--front-page", "--tz", "UTC");
+  assert.equal(f.jobs()[0].registeredBySession, lead);
+});
+
+test("stopped handover duties are replaced once; a live duty and its registrar survive reruns and a zone change", t => {
+  const stopped = (jobId, command) => ({ jobId, policy: "periodic-reminder", state: "stopped",
+    targetSession: lead, registeredBySession: lead, registeredByGeneration: "old-generation",
+    terminalReason: "registering generation retired (seat handover)", specYaml: command });
+  const f = fixture(t, [stopped("old-post", "digests.mjs draft post --pod workshop"),
+    stopped("old-front", "digests.mjs draft front-page --tz UTC")]);
+  const post = () => f.setup("--pod", "workshop", "--registered-by", "openrig-studio");
+  const front = tz => f.setup("--front-page", "--tz", tz, "--registered-by", "openrig-studio");
+  post(); front("UTC");
+  const ids = f.jobs().filter(j => j.state === "active").map(j => j.jobId);
+  assert.equal(ids.length, 2);
+  post(); front("UTC"); front("America/Los_Angeles");
+  const jobs = f.jobs(), active = jobs.filter(j => j.state === "active");
+  assert.deepEqual(active.map(j => j.jobId), ids);
+  assert.equal(jobs.length, 4, "kept history plus one live post and front page");
+  assert.ok(active.every(j => j.registeredBySession === "openrig-studio"));
+  assert.match(active.find(j => j.specYaml.includes("draft front-page")).specYaml, /--tz America\/Los_Angeles/);
+});

@@ -58,6 +58,11 @@ export interface HttpHostEntry {
   headers_carried?: readonly string[];
   /** #3269: this host's queue rows are staged on this side for it to pull, never pushed to `url`. */
   queue_delivery?: "pull";
+  /** #3269: `rig queue pull` fetches this side's rows from that host over `url`, with this entry's bearer (a paired
+   *  machine's operator token) and headers. MIRRORS the CLI twin (host-registry.ts). */
+  queue_pull?: true;
+  /** #3269: the receiver name this side pulls as on that host (default: this host's self id). Needs queue_pull. */
+  queue_pull_as?: string;
   /** typing_off: seats on that machine whose input this daemon's relay doesn't send (`member@rig`). See typingOffList. */
   typing_off?: string[];
   notes?: string;
@@ -126,8 +131,42 @@ const KNOWN_TRANSPORTS = new Set(["ssh", "http"]);
 /** #3269: the address keys a pull receiver refuses: it is never called, so an address belongs on an ssh or http entry. */
 const PULL_RECEIVER_ADDRESS_FIELDS = ["target", "url", "user", "bearer_env", "bearer_file"] as const;
 
-/** #3269: the pull runs over ssh, so only an ssh entry may opt into pulling from its host. */
-const SSH_ONLY_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+/** #3269: the pull runs over ssh, or over http with the entry's bearer (a paired machine's operator token), so only an
+ *  ssh or http entry may opt into pulling from its host. MIRRORS the CLI twin (host-registry.ts). */
+const PULL_SOURCE_QUEUE_FIELDS = ["queue_pull", "queue_pull_as"] as const;
+
+/** #3269: an ssh or http entry's queue_pull and queue_pull_as, checked alike. MIRRORS the CLI twin (host-registry.ts). */
+function queuePullFields(entry: Record<string, unknown>, prefix: string):
+  { ok: true; fields: { queue_pull?: true; queue_pull_as?: string } } | { ok: false; error: string } {
+  // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
+  const queuePull = entry["queue_pull"];
+  if (queuePull !== undefined && typeof queuePull !== "boolean") {
+    return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
+  }
+  // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
+  const queuePullAs = entry["queue_pull_as"];
+  if (queuePullAs !== undefined) {
+    if (queuePull !== true) {
+      return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
+    }
+    if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
+      return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
+    }
+    if (RESERVED_HOST_IDS.has(queuePullAs)) {
+      return {
+        ok: false,
+        error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
+      };
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
+      return {
+        ok: false,
+        error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
+      };
+    }
+  }
+  return { ok: true, fields: { ...(queuePull === true ? { queue_pull: true as const } : {}), ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}) } };
+}
 
 export function defaultHostRegistryPath(): string {
   return getDefaultOpenRigPath("hosts.yaml");
@@ -306,10 +345,10 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         }
       }
     }
-    if (transport !== "ssh") {
-      for (const key of SSH_ONLY_QUEUE_FIELDS) {
+    if (transport !== "ssh" && transport !== "http") {
+      for (const key of PULL_SOURCE_QUEUE_FIELDS) {
         if (entry[key] !== undefined) {
-          return { ok: false, error: `${prefix}.${key}: only an ssh entry can pull queue rows from its host (the pull runs over ssh)` };
+          return { ok: false, error: `${prefix}.${key}: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)` };
         }
       }
     }
@@ -329,33 +368,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       if (user !== undefined && (typeof user !== "string" || user.trim() === "")) {
         return { ok: false, error: `${prefix}.user: optional, but if present must be a non-empty string` };
       }
-      // `queue_pull: false` says the same as no key, so it is dropped rather than written back.
-      const queuePull = entry["queue_pull"];
-      if (queuePull !== undefined && typeof queuePull !== "boolean") {
-        return { ok: false, error: `${prefix}.queue_pull: optional, but if present must be true or false` };
-      }
-      // queue_pull_as names this host on the sender, so it earns the same rules as a host id.
-      const queuePullAs = entry["queue_pull_as"];
-      if (queuePullAs !== undefined) {
-        if (queuePull !== true) {
-          return { ok: false, error: `${prefix}.queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)` };
-        }
-        if (typeof queuePullAs !== "string" || queuePullAs.trim() === "") {
-          return { ok: false, error: `${prefix}.queue_pull_as: optional, but if present must be a non-empty string` };
-        }
-        if (RESERVED_HOST_IDS.has(queuePullAs)) {
-          return {
-            ok: false,
-            error: `${prefix}.queue_pull_as: '${queuePullAs}' is a reserved host id (reserved set: ${[...RESERVED_HOST_IDS].sort().join(", ")}). It names this host as a pull receiver, so it can never be one of these.`,
-          };
-        }
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(queuePullAs)) {
-          return {
-            ok: false,
-            error: `${prefix}.queue_pull_as: '${queuePullAs}' is not a valid host id. Allowed: letters, digits, dot, underscore, dash (starting with a letter or digit).`,
-          };
-        }
-      }
+      const pull = queuePullFields(entry, prefix);
+      if (!pull.ok) return pull;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -363,8 +377,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         target,
         ...(user !== undefined ? { user: user as string } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
-        ...(queuePull === true ? { queue_pull: true as const } : {}),
-        ...(queuePullAs !== undefined ? { queue_pull_as: queuePullAs as string } : {}),
+        ...pull.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     } else if (transport === "http") {
@@ -394,6 +407,8 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
       }
       const typingOff = typingOffList(entry, prefix);
       if (!typingOff.ok) return typingOff;
+      const pull = queuePullFields(entry, prefix);
+      if (!pull.ok) return pull;
       validated.push({
         id,
         ...(hostId !== undefined ? { hostId: hostId as string } : {}),
@@ -404,6 +419,7 @@ export function validateHostRegistry(parsed: unknown, sourcePath: string): HostR
         ...(headersFile !== undefined ? { headers_file: headersFile as string } : {}),
         ...(typingOff.value ? { typing_off: typingOff.value } : {}),
         ...(queueDelivery !== undefined ? { queue_delivery: "pull" as const } : {}),
+        ...pull.fields,
         ...(notes !== undefined ? { notes: notes as string } : {}),
       });
     }

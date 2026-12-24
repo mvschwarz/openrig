@@ -74,6 +74,8 @@ interface SeatStatusResponse {
     selectionState: "explicit" | "automatic" | "inherit" | "unknown";
     desired: { mode: string } | null;
     lastLaunchArguments: { value: string | null; approvalPolicy?: string } | null;
+    /** The mode Claude itself last reported from this occupant's hooks ("default" is Manual). */
+    claudeModeNow?: { mode: string; observedAt: string | null };
     nativeEffect: "unverified";
     claudeAutoMode?: {
       saved: { state: "recorded"; block: Record<string, unknown> } | { state: "none" } | { state: "unavailable"; error: string };
@@ -454,10 +456,13 @@ function printHuman(status: SeatStatusResponse): void {
       if (source === "system_default") return "OpenRig default";
       return source;
     };
+    // A seat on Claude's own mode launches with no permission flag.
+    const modeName = (mode: string): string => mode === "claude_default"
+      ? "Claude's own (a defaultMode in the person's settings, else Auto where available, else Manual)" : mode;
     const modeStr = p.desired?.mode && p.selectionState !== "automatic"
       ? `${p.desired.mode} (explicit)`
       : p.effective
-      ? `${p.effective.effectiveMode} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""}${p.selectionState === "automatic" ? "; automatic default recorded" : ""})`
+      ? `${modeName(p.effective.effectiveMode)} (${formatSource(p.effective.source)}${p.effective.fallbackReason ? `; ${p.effective.fallbackReason}` : ""}${p.selectionState === "automatic" ? "; automatic default recorded" : ""})`
       : p.selectionState;
     console.log(`Permission mode for future launches: ${modeStr}`);
     console.log(`Last launch arguments: ${p.lastLaunchArguments?.value ?? "unknown"}${p.lastLaunchArguments?.approvalPolicy ? `; approval=${p.lastLaunchArguments.approvalPolicy}` : ""}`);
@@ -465,6 +470,10 @@ function printHuman(status: SeatStatusResponse): void {
     if (p.error) console.log(`Permission selection unavailable: ${p.error}`);
     if (p.claudeAutoMode) printClaudeAutoMode(p.claudeAutoMode);
   }
+  // What Claude itself last reported from this occupant's hooks, with or without a planned account (every managed seat has one);
+  // "default" is the mode Claude labels Manual.
+  const modeNow = status.permissions?.claudeModeNow;
+  if (modeNow) console.log(`Claude's mode now: ${modeNow.mode === "default" ? "Manual" : modeNow.mode === "auto" ? "Auto" : modeNow.mode} (reported by its hooks${modeNow.observedAt ? ` at ${modeNow.observedAt}` : ""})`);
   if (status.terminalPolicy) {
     const p = status.terminalPolicy;
     console.log(`Terminal interaction (${p.state}; managed checks): ${p.label ?? "unknown"}${p.source ? ` [${p.source}]` : ""}`);
@@ -1527,7 +1536,7 @@ Examples:
   cmd
     .command("set-permissions-to")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .option("--to <person>", "The registered person who answers this seat's runner permission requests instead of the default person, such as mike@external")
+    .option("--to <person>", "The registered person who answers this seat's runner permission requests instead of the default person, such as ada@external")
     .option("--clear", "Remove the override: a runner's requests go to the default person again, and a Claude Code seat's own prompts to its work's return route, else to no one")
     .option("--deny", "Opt in to refusing every runner permission request on this seat; on a Claude Code seat, ask no one and leave its prompt in the terminal")
     .requiredOption("--reason <text>", "Audit reason recorded on the node.permissions_to_changed event")
@@ -1552,7 +1561,7 @@ Only a registered person can be chosen (rig gateway human list). A seat address 
 refused. --clear removes the override. --deny is the opt-in for a seat whose requests
 should all be refused. See docs/reference/harness-runner-contract.md, section 7.
 Examples:
-  rig seat set-permissions-to dev-runner@my-rig --to mike@external --reason "Mike approves tool calls"
+  rig seat set-permissions-to dev-runner@my-rig --to ada@external --reason "Ada approves tool calls"
   rig seat set-permissions-to dev-runner@my-rig --deny --reason "high-stakes repo: refuse every request"
   rig seat set-permissions-to dev-runner@my-rig --clear --reason "back to the default person" --json`)
     .action(async (seat: string, opts: { to?: string; clear?: boolean; deny?: boolean; reason: string; operator?: string; json?: boolean }) => {

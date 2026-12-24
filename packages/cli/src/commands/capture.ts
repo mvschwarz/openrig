@@ -1,13 +1,14 @@
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { DaemonClient, terminalAuthHeaders } from "../client.js";
-import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
+import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, fetchSelfHostId } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
-import { resolveCrossHostTarget } from "../cross-host-target.js";
+import { loadCrossHostNetworkView, resolveCrossHostTarget } from "../cross-host-target.js";
+import { resolveLocalDaemonUrl } from "./send.js";
 import { runRemoteHttpOp } from "../remote-host-ops.js";
 
 export interface CaptureDeps extends StatusDeps {
@@ -219,9 +220,12 @@ Supported notes:
   - --host captures on a remote host declared in ~/.openrig/hosts.yaml. The host
     entry's transport decides the path: ssh hosts via single-hop ssh; http hosts
     (e.g. pair-registered) CLI-direct to the remote daemon's capture route. The
-    remote is authoritative on what it can capture either way. A session of the
-    form agent@rig@host is sugar for --host when the suffix is a REGISTERED
-    host id (explicit --host > sugar > persisted selection).`)
+    remote is authoritative on what it can capture either way. A session
+    pod-seat@rig@location names the seat at a machine, as rig send reads it:
+    this machine, the registered host whose machine id the location is, else
+    the host with that name (and the result says which machine that is).
+    --host names a registered host directly (explicit --host > the address >
+    persisted selection).`)
     .action(async (session: string | undefined, opts: CaptureOpts) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
@@ -244,7 +248,13 @@ Supported notes:
       // match a REGISTERED host id, else passthrough + loud-failure hint.
       let crossHostHint: string | undefined;
       if (session !== undefined) {
-        const targetResolution = resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader);
+        // A host-qualified target reads this machine's self-host id (as send does) and, only when its location
+        // or its network part needs them, its network bindings, from the local daemon. A plain target reads neither.
+        const qualified = session.split("@").length > 2;
+        const localDaemonUrl = qualified ? await resolveLocalDaemonUrl(deps) : undefined;
+        const selfHostId = localDaemonUrl ? await fetchSelfHostId(deps.lifecycleDeps, localDaemonUrl) : undefined;
+        const targetResolution = await resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId, undefined,
+          localDaemonUrl ? () => loadCrossHostNetworkView(deps.clientFactory(localDaemonUrl)) : undefined, "Reached");
         if (!targetResolution.ok) {
           console.error(targetResolution.error);
           process.exitCode = 1;
@@ -253,7 +263,9 @@ Supported notes:
         session = targetResolution.target;
         crossHostHint = targetResolution.hint;
         if (targetResolution.warning) console.error(targetResolution.warning);
-        opts.host = explicitHost ?? targetResolution.sugarHost ?? opts.host;
+        if (targetResolution.notice) console.error(targetResolution.notice);
+        // A target qualified with this machine's own id is captured here, whatever host is selected.
+        opts.host = targetResolution.localHost ? undefined : explicitHost ?? targetResolution.sugarHost ?? opts.host;
       }
 
       // --- Cross-host short-circuit (CLI-side; ssh shell-out or the MH-4 http branch; daemon untouched) ---

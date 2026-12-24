@@ -27,6 +27,7 @@ import { VELLUM_CARD } from "./vellum.js";
 import { useFleet } from "../../hooks/useFleet.js";
 import type { FleetHostRollup, FleetNeedsYouItem } from "../../hooks/useFleet.js";
 import { useSelectHost } from "../../hooks/useHosts.js";
+import { appPath } from "@/lib/app-path";
 
 function readSearchParam(key: string): string | null {
   if (typeof window === "undefined") return null;
@@ -63,7 +64,7 @@ function useOpenHost() {
   return (hostId: string) => {
     selectHost.mutate(
       { hostId },
-      { onSuccess: () => window.location.assign("/project?from=fleet") },
+      { onSuccess: () => window.location.assign(appPath("/project?from=fleet")) },
     );
   };
 }

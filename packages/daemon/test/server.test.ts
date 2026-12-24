@@ -164,31 +164,34 @@ describe("Hono server (production app)", () => {
     db.close();
   });
 
-  it("serves index.html for root and SPA deep links when a UI bundle exists", async () => {
+  // The classic UI is served at /classic/ to this computer only; the daemon root sends this computer on to it with no Studio.
+  const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1", localPort: 7433 } } };
+
+  it("serves the classic UI's index.html for /classic/ and its SPA deep links when a UI bundle exists", async () => {
     const db = createFullTestDb();
     const uiDistDir = createTempUiDist();
     const app = createAppWithUiDist(db, uiDistDir);
 
-    const rootRes = await app.request("/");
+    const rootRes = await app.request("/classic/", {}, LOCAL);
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers.get("content-type")).toContain("text/html");
     expect(await rootRes.text()).toBe(UI_INDEX_HTML);
 
-    const deepLinkRes = await app.request("/specs");
+    const deepLinkRes = await app.request("/classic/specs", {}, LOCAL);
     expect(deepLinkRes.status).toBe(200);
     expect(deepLinkRes.headers.get("content-type")).toContain("text/html");
     expect(await deepLinkRes.text()).toBe(UI_INDEX_HTML);
 
-    const dottedLogicalIdRes = await app.request("/rigs/rig-1/nodes/dev.impl");
+    const dottedLogicalIdRes = await app.request("/classic/rigs/rig-1/nodes/dev.impl", {}, LOCAL);
     expect(dottedLogicalIdRes.status).toBe(200);
     expect(dottedLogicalIdRes.headers.get("content-type")).toContain("text/html");
     expect(await dottedLogicalIdRes.text()).toBe(UI_INDEX_HTML);
 
+    // Paths that only look like the API or health go to the UI, not to their JSON answers.
     for (const lookalikePath of ["/api", "/apiX", "/healthz-adjacent"]) {
-      const lookalikeRes = await app.request(lookalikePath);
-      expect(lookalikeRes.status, lookalikePath).toBe(200);
-      expect(lookalikeRes.headers.get("content-type"), lookalikePath).toContain("text/html");
-      expect(await lookalikeRes.text(), lookalikePath).toBe(UI_INDEX_HTML);
+      const lookalikeRes = await app.request(lookalikePath, {}, LOCAL);
+      expect(lookalikeRes.status, lookalikePath).toBe(302);
+      expect(lookalikeRes.headers.get("location"), lookalikePath).toBe(`/classic${lookalikePath}`);
     }
 
     fs.rmSync(uiDistDir, { recursive: true, force: true });
@@ -200,7 +203,7 @@ describe("Hono server (production app)", () => {
     const uiDistDir = createTempUiDist();
     const app = createAppWithUiDist(db, uiDistDir);
 
-    const res = await app.request("/assets/app.js");
+    const res = await app.request("/classic/assets/app.js", {}, LOCAL);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/javascript");
     expect(await res.text()).toContain("console.log('rig');");

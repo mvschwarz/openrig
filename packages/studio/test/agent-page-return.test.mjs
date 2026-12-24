@@ -1,0 +1,54 @@
+// An agent page opened while the agent is stopped follows it back: after a machine restart the page said "isn't running"
+// for minutes after the lead ran again, until a reload. It now re-reads while the page shows it stopped, and draws afresh once Core says it runs.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { followReturn } from "../web/places/agents/agent-page.mjs";
+
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const visible = { document: { visibilityState: "visible" } };
+function ctxWith(states) {
+  let i = 0; const reads = [];
+  return { reads, api: async (p, o) => { reads.push([p, o?.fresh]); const st = states[Math.min(i++, states.length - 1)]; return { agents: [{ id: "lead@team", state: st }] }; } };
+}
+
+test("a stopped agent's page re-reads its roster and draws afresh once Core says it runs again", async () => {
+  const ctx = ctxWith(["exited", "exited", "running"]), ac = new AbortController(); let back = 0;
+  followReturn({ id: "lead@team", state: "exited" }, ctx, ac.signal, () => back++, { everyMs: 5, win: visible });
+  await tick(60); ac.abort();
+  assert.equal(back, 1, "drawn afresh once");
+  assert.equal(ctx.reads.length, 3, "and it stops reading then");
+  assert.deepEqual(ctx.reads[0], ["/api/studio/agents", true], "a fresh read, never a kept answer");
+});
+
+test("a running agent's page doesn't follow; a hidden page doesn't read; leaving the page stops it", async () => {
+  const run = ctxWith(["running"]);
+  followReturn({ id: "lead@team", state: "running" }, run, new AbortController().signal, () => {}, { everyMs: 5, win: visible });
+  await tick(30); assert.equal(run.reads.length, 0);
+  const hidden = ctxWith(["running"]), ac = new AbortController(); let back = 0;
+  followReturn({ id: "lead@team", state: "stopped" }, hidden, ac.signal, () => back++, { everyMs: 5, win: { document: { visibilityState: "hidden" } } });
+  await tick(30); ac.abort(); assert.equal(hidden.reads.length, 0); assert.equal(back, 0);
+  const gone = ctxWith(["exited"]), ac2 = new AbortController();
+  followReturn({ id: "lead@team", state: "exited" }, gone, ac2.signal, () => {}, { everyMs: 5, win: visible });
+  await tick(20); ac2.abort(); const n = gone.reads.length; await tick(30);
+  assert.equal(gone.reads.length, n, "nothing after the page is left");
+});
+
+test("the redraw waits while the person types; an agent gone from three complete rosters stops being asked for", async () => {
+  const ctx = ctxWith(["running"]), ac = new AbortController(); let back = 0, typing = true;
+  followReturn({ id: "lead@team", state: "exited" }, ctx, ac.signal, () => back++, { everyMs: 5, win: visible, busy: () => typing });
+  await tick(30); assert.equal(back, 0, "not under the person's hands");
+  const reads = ctx.reads.length; typing = false; await tick(30); ac.abort();
+  assert.equal(back, 1, "drawn once they stop");
+  assert.equal(ctx.reads.length, reads, "no more reads while waiting: it already knows");
+  const gone = { reads: [], api: async (p) => { gone.reads.push(p); return { agents: [{ id: "other@team", state: "running" }] }; } }, ac2 = new AbortController();
+  followReturn({ id: "lead@team", state: "exited" }, gone, ac2.signal, () => {}, { everyMs: 5, win: visible });
+  await tick(80); ac2.abort();
+  assert.equal(gone.reads.length, 3, "three absences, then it stops");
+});
+
+test("a failed restart that exposes a Core sign-in requirement redraws to its sign-in action, even if still stopped",async()=>{
+ const ac=new AbortController();let redraws=0,typing=true;
+ const ctx={api:async()=>({agents:[{id:'lead@team',state:'exited',about:{signinNeeded:'claude'}}]})};
+ followReturn({id:'lead@team',state:'exited',about:{signinNeeded:null}},ctx,ac.signal,()=>redraws++,{everyMs:5,win:visible,busy:()=>typing});
+ await tick(20);assert.equal(redraws,0);typing=false;await tick(25);ac.abort();assert.equal(redraws,1);
+});

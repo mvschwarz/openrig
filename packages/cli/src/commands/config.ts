@@ -117,17 +117,24 @@ Keys:
   specs.builtins_visible show built-ins in spec inventory (default true)
   skills.root            versioned skill catalog (default $OPENRIG_HOME/skills)
   skills.router_line.enabled  the person's yes to the seat-skills line (one line plus OpenRig's markers) in AGENTS.md / CLAUDE.md (default false)
+  skills.core_leave_out  openrig-core skills this machine leaves out of its plugin copy, e.g. digests when another copy is
+                         installed (default none; applied at each daemon start; a skill taken off the list returns with the
+                         next openrig-core version, or at once after removing $OPENRIG_HOME/plugins/openrig-core and restarting)
   onboarding.default_pack.enabled  deliver the two-part fresh-seat mental-model pack (default on)
   health.context_pressure.*        context-pressure warning/critical percentages (defaults 95/99)
   files.allowlist        name:/abs/path,name:/abs/path
+  files.studio_socket    absolute path of this machine's Studio Files socket: the roots Studio serves are saved and
+                         versioned through it (default empty: Core saves every root; restart the daemon)
   progress.scan_roots    name:/abs/path,name:/abs/path
   ui.timezone            IANA timezone for the TUI's times, the Feed's included (default America/Los_Angeles; reopen TUI after changing)
-  ui.enabled             serve the web UI and its terminal WebSocket (default off; restart the daemon)
+  ui.enabled             serve the web UI: the Studio when this install ships it (default on; restart the daemon)
   ui.topology_remote_seats  TUI topology: read a remote rig's seats through this daemon inside a reachable
                          http-transport host, instead of the rig ps pointer (default off; reopen the TUI after changing)
   ui.preview.*           refresh_interval_seconds, max_pins, default_lines
   ui.terminal.max_live_terminals
                          cap on simultaneously-live web-client terminals (effective default 2)
+  studio.environment_file  a sign-in door's settings file for Studio; this release has no sign-in door, so a set value
+                         keeps Studio off (with the reason); "" (default) serves the ordinary local Studio
   recovery.*             auto_drive_provider_prompts, provider_auth_env_allowlist
   agents.*               advisor_session, operator_session
   feed.subscriptions.*   action_required, approvals, shipped, progress, audit_log

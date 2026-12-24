@@ -152,6 +152,15 @@ export function startupOwnCollapsedPaste(pane: string | null, expected: string, 
   return label !== null && Number(label[1] ?? 0) === expected.split("\n").length - 1;
 }
 
+/** Whether the composer holds nothing but Claude's collapsed label for a paste, whatever count the label shows. Claude Code
+ *  2.1.330 kept a fresh seat's first startup paste as "[Pasted text #1 +163 lines]" with a count that didn't match the
+ *  newlines OpenRig sent, its Enter lost, so the exact-count check above didn't own it and nothing pressed Enter again.
+ *  Startup owns such a label only right after its own paste, with nothing typed since. */
+export function startupLonePasteLabel(pane: string | null, runtime: string | null = null): boolean {
+  const { body } = composerRegion(pane, runtime);
+  return body !== null && COLLAPSED_PASTE.test(body);
+}
+
 // A fresh Claude's first input, as startup sends it; a runtime switch's handover to a Claude successor uses the same rules.
 // Expanded startup text can put the current input marker above 50 scrollback lines.
 export const STARTUP_SUBMIT_CAPTURE_LINES = 200;
@@ -195,13 +204,15 @@ export async function waitForClaudeInputBox(readScreen: ReadPane, sleep: Sleep):
  * Remaining ambiguity: a person who clears a collapsed paste with the same line count inside the window reads
  * as submitted.
  */
-export async function settleOwnStartupPaste(read: ReadPane, pane: string, text: string, runtime: string | null, sleep: Sleep): Promise<{
+export async function settleOwnStartupPaste(read: ReadPane, pane: string, text: string, runtime: string | null, sleep: Sleep,
+  ownsLoneLabel = false): Promise<{
   pane: string; state: ReturnType<typeof inspectStartupStagedText>; looks: number;
 }> {
   let state = inspectStartupStagedText(pane, text, runtime);
   let looks = 0;
+  const ownLabel = (p: string) => startupOwnCollapsedPaste(p, text, runtime) || (ownsLoneLabel && startupLonePasteLabel(p, runtime));
   while (state === "unverified" && looks < STARTUP_SUBMIT_SETTLE_LOOKS
-    && (startupOwnCollapsedPaste(pane, text, runtime) || startupNoInputLine(pane, runtime))) {
+    && (ownLabel(pane) || startupNoInputLine(pane, runtime))) {
     await sleep(200);
     // A failed re-look adds nothing; the last usable observation stands.
     const next = await read().catch(() => null);
