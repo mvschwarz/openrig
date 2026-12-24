@@ -477,6 +477,11 @@ describe("network connector", () => {
         ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: missing or unreadable.",
           `missing.png didn't go: it couldn't be read on host-1a2b3c4d. The answer went without it.`],
         ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
+        // Named .png, but text: told by its first bytes, as rig_artifact_read tells them, and never sent. Red before: it went
+        // in the close's attachments, for the hub to refuse.
+        ["hub-g8", (writeFileSync(join(root, "notes.png"), "These are notes, not a picture."), join(root, "notes.png")),
+          "The answer went without notes.png: its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name).",
+          "notes.png didn't go: its contents aren't a PNG, JPEG, GIF or WebP image. The answer went without it."],
       ];
       // All taken in one pass and closed before the next, so that one pass reports every result.
       for (const [hubId] of cases) hub.add(hubId);
@@ -521,7 +526,9 @@ describe("network connector", () => {
       expect(hub.closeFiles.has("hub-h1")).toBe(true);
       expect(hub.closeFiles.get("hub-h1")).toBeUndefined();
       expect(lastNote(local!.qitemId)!.transitionNote).toBe("The answer went without chart.png: this network's hub doesn't take files with answers.");
-      expect(hub.items.get("hub-h1")!.resolution).toBe("Done.\n\nchart.png didn't go: this network doesn't take files with answers yet. The answer went without it.");
+      // The requester's answer is the seat's own: that seat was told files don't go on this hub, so no line about one is added.
+      // Red before: it ended with "chart.png didn't go: this network doesn't take files with answers yet."
+      expect(hub.items.get("hub-h1")!.resolution).toBe("Done.");
       hub.takesFiles = true;
       deps.filesAllowlist = () => [];
       const none = await answer(b.id, "hub-h2", png(root, "chart2.png"));
@@ -671,6 +678,27 @@ describe("network connector", () => {
       expect(hub.closes).toBe(1);
       const kept = hub.files.get("hub-l1")!;
       expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${kept[0]!.id}).`);
+    });
+
+    it("a close whose answer was lost, with its file gone before the retry, says what the hub lists rather than that the file didn't go", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-l4", chart);
+      hub.loseCloseAnswer.add("hub-l4");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      rmSync(chart);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l4")!;
+      expect(kept).toHaveLength(1);
+      // Red before: "The answer went without chart.png: missing or unreadable.", though the hub kept it. The bytes can't be
+      // matched now, so the note says what the hub lists and that this OpenRig couldn't check it.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't read chart.png again to check it's the file it sent: missing or unreadable.");
+      // The requester's answer is the first close's, with no line about the file.
+      expect(hub.items.get("hub-l4")!.resolution).toBe("The chart is attached.");
     });
 
     it("a file name with a line break is said on one line, and the close still counts as this OpenRig's", async () => {
