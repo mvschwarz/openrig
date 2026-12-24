@@ -5,6 +5,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { runWakeLadderTick, queueRecoveryOwnsWake, WAKE_SUSPEND_OVERRIDE_ENV } from "../src/domain/queue-wake-ladder.js";
 import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
+import { resolvePickupThresholdMinutes } from "../src/domain/queue-pickup.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -165,6 +166,11 @@ describe("waiting face names the next action the existing ladder can actually ta
     const note = view(id).nextBackstop.note ?? "";
     expect(note).toContain("worker@rig keeps its claim on it");
     expect(note).not.toMatch(/unclaimed|foldedWakes/);
+    // The sweep's unclaimed rule skips a claimed row; its stalled-pickup rule is the backstop, on the pickup threshold from
+    // the row's last meaningful change.
+    const from = lastMeaningfulTransition(db, id)!.at;
+    expect(view(id).nextBackstop).toMatchObject({ mechanism: "queue-stuck-sweep:pickup (activity checked at detection)",
+      dueAt: new Date(Date.parse(from) + resolvePickupThresholdMinutes() * 60_000).toISOString() });
   });
 
   it("does not let a retained nudge claim ownership of a claimed parked-owner row (#344 follow-up)", async () => {

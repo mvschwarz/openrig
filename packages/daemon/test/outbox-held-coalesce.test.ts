@@ -287,6 +287,24 @@ describe("#5196: a queue wake folded into a later one stays listed while its tas
     }
   });
 
+  it("names a task only while its newest wake at the seat is the folded one: a later wake of it, delivered, takes it off the list", async () => {
+    const { db, outbox, make, hold } = setup();
+    try {
+      const a = await make(), b = await make();
+      hold(a); hold(b); // the same sender's later wake folds a's into itself (#2430)
+      expect(outbox.heldForNode("seat-a", 100).foldedWakes?.map((f) => f.qitemId)).toEqual([a]);
+      // a is woken again, and that wake is typed into the seat: a's newest wake there isn't the folded one any more.
+      db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+        VALUES (?, 'lead@rig', 'seat-a@rig', 'wake again', ?, 'delivered', ?)`).run(`wake-intent-${a}-again`, a, new Date(Date.now() + 1000).toISOString());
+      const page = outbox.heldForNode("seat-a", 100);
+      expect(page.foldedWakes).toBeUndefined();
+      expect(page.foldedTotal).toBeUndefined();
+      expect(page.items.map((item) => item.outboxId)).toEqual([`wake-intent-${b}`]); // b's held message still lists
+    } finally {
+      db.close();
+    }
+  });
+
   it("a claimed row whose wake isn't held keeps its claim in the words, with no unclaimed wait or foldedWakes pointer", () => {
     for (const at of [{ state: "folded", into: "wake-intent-x" }, { state: "retired" }, { state: "none" }, { state: "unknown", error: "locked" }] as const) {
       const words = unheldWakeWords(at, "qitem-a", "seat-a@rig", true) ?? "";

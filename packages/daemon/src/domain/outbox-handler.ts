@@ -929,21 +929,22 @@ export class OutboxHandler {
 
   /** #5196: queue wakes at this seat folded into a later held message from the same sender (#2430) whose rows are still
    *  pending, unclaimed and waiting on the seat the wake was for. The held message they were folded into names only its own
-   *  row, and it may since have been read or retired, so each row is named here once, by its newest wake (the state
-   *  rowWakeAtSeat reads), paged with the held messages' own limit and offset. `foldedTotal` and `foldedTruncated` describe
-   *  this list; `total` and `truncated` stay the held messages' (the quota's). Read-only: these aren't held, take no quota
-   *  and are never delivered. A list that can't be read says so in `foldedWakesError`, never an empty list. */
+   *  row, and it may since have been read or retired, so each row is named here once, while its newest wake at its seat, of
+   *  any state, is the folded one: a later wake of it that was delivered or is under way takes it off the list. Paged with
+   *  the held messages' own limit and offset. `foldedTotal` and `foldedTruncated` describe this list; `total` and
+   *  `truncated` stay the held messages' (the quota's). Read-only: these aren't held, take no quota and are never
+   *  delivered. A list that can't be read says so in `foldedWakesError`, never an empty list. */
   private foldedOpenWakes(nodeId: string, limit: number, offset: number): { foldedWakes?: Array<{ outboxId: string; qitemId: string;
     foldedInto: string; read: string }>; foldedTotal?: number; foldedTruncated?: boolean; foldedWakesError?: string } {
-    // From the pending, unclaimed rows (the row's wakes by its indexed audit pointer), each row's newest wake at its own seat.
+    // From the pending, unclaimed rows (the row's wakes by its indexed audit pointer), every wake at the row's own seat is
+    // ranked first; only then must the newest be folded, and bound to this seat. A row with a wake still held isn't listed.
     const latest = `WITH latest AS (
-        SELECT e.outbox_id, e.audit_pointer, e.delivery_state, e.retired_by, e.retirement_reason, e.ts_dispatched, e.rowid AS rid,
+        SELECT e.outbox_id, e.audit_pointer, e.delivery_state, e.retired_by, e.retirement_reason, e.guard_binding, e.ts_dispatched, e.rowid AS rid,
           ROW_NUMBER() OVER (PARTITION BY e.audit_pointer ORDER BY e.ts_dispatched DESC, e.rowid DESC) AS rn
         FROM queue_items q JOIN outbox_entries e ON e.audit_pointer = q.qitem_id AND e.destination_session = q.destination_session
-        WHERE q.state = 'pending' AND q.claimed_at IS NULL AND substr(e.outbox_id, 1, ?) IN (?, ?)
-          AND e.delivery_state IN ('retained', 'retired') AND json_extract(e.guard_binding, '$.nodeId') = ?)
+        WHERE q.state = 'pending' AND q.claimed_at IS NULL AND substr(e.outbox_id, 1, ?) IN (?, ?))
       SELECT outbox_id, audit_pointer, retirement_reason FROM latest l
-      WHERE rn = 1 AND delivery_state = 'retired' AND retired_by = ? AND substr(retirement_reason, 1, ?) = ?
+      WHERE rn = 1 AND delivery_state = 'retired' AND json_extract(guard_binding, '$.nodeId') = ? AND retired_by = ? AND substr(retirement_reason, 1, ?) = ?
         AND NOT EXISTS (SELECT 1 FROM latest h WHERE h.audit_pointer = l.audit_pointer AND h.delivery_state = 'retained')`;
     const args = [ROW_WAKE_PREFIX_LENGTH, WAKE_INTENT_PREFIX, GUARD_NUDGE_PREFIX, nodeId, COALESCE_ACTOR, COALESCED_INTO.length, COALESCED_INTO];
     try {

@@ -105,7 +105,7 @@ import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
-import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
+import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, resolvePickupThresholdMinutes, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
@@ -10612,7 +10612,14 @@ export class QueueRepository {
         const claimed = Boolean((inHand ?? this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as
           { claimed_at: string | null } | undefined)?.claimed_at);
         const unheld = unheldWakeWords(rowWakeAtSeat(this.db, qitemId, view.owner), qitemId, view.owner, claimed);
-        if (unheld) {
+        if (unheld && claimed) {
+          // #5196: its wake isn't held any more, and the sweep's unclaimed rule skips a claimed row: its stalled-pickup rule
+          // is the backstop, on the pickup threshold from the row's last meaningful change, as for work in progress.
+          const from = view.lastMeaningfulChange?.at;
+          view.nextBackstop = { ...view.nextBackstop, mechanism: "queue-stuck-sweep:pickup (activity checked at detection)",
+            dueAt: from ? new Date(Date.parse(from) + resolvePickupThresholdMinutes() * 60_000).toISOString() : null,
+            note: `Nothing was typed into ${view.owner}: ${unheld}.` };
+        } else if (unheld) {
           // #5196: its wake isn't held any more, so the ordinary backstop above stands; say what became of the wake.
           view.nextBackstop = { ...view.nextBackstop, note: `Nothing was typed into ${view.owner}: ${unheld}.` };
         } else {
