@@ -254,16 +254,18 @@ export const FOUND_MS = 5 * 60_000;
 const foundMissions = new Map();   // key -> { at, value }
 /** Tests: forget the kept mission folders. */
 export const forgetFoundMissions = () => foundMissions.clear();
-export async function findMission(roots, mission, project = "") {
-  const key = JSON.stringify([roots ?? {}, mission, project]), kept = foundMissions.get(key);
+/** catalogId: the id the catalog registers the project's name under (catalogIdOf: the name itself, unless it's one project's alias). A
+ *  folder whose project.yaml records that id is the project's too, as its page finds it (projectMissions). */
+export async function findMission(roots, mission, project = "", catalogId = project) {
+  const key = JSON.stringify([roots ?? {}, mission, project, catalogId]), kept = foundMissions.get(key);
   if (kept && Date.now() - kept.at < FOUND_MS) return kept.value;
-  const value = await findMissionNow(roots, mission, project);
+  const value = await findMissionNow(roots, mission, project, catalogId);
   // Only a paired machine's folder is kept: there the scan crosses to the machine; on this machine's disk it's cheap, and a renamed or
   // moved folder should read at once.
   if (value?.dir && machinePathOf(value.dir.real)) { if (foundMissions.size > 500) foundMissions.clear(); foundMissions.set(key, { at: Date.now(), value }); }
   return value;
 }
-async function findMissionNow(roots, mission, project = "") {
+async function findMissionNow(roots, mission, project = "", catalogId = project) {
   const hits = [];
   // A requested project keeps only hits in that project (below), so the recorded-id scan reads only that project's mission folders: on a
   // fleet primary every read crosses to the machine, and reading every mission of every project (163 reads in one other root
@@ -274,7 +276,7 @@ async function findMissionNow(roots, mission, project = "") {
     const parent = nodePath.dirname(folder), pd = nodePath.basename(parent) === "missions" ? nodePath.dirname(parent) : parent;
     if (!projectOk.has(pd)) projectOk.set(pd, readText(roots, nodePath.join(pd, "project.yaml")).then((r) => {
       const id = metadataId(r.text, "openrig.project/v0alpha1");
-      return id ? id === project : [project, "project"].includes(nodePath.basename(pd));
+      return id ? id === project || id === catalogId : [project, "project"].includes(nodePath.basename(pd));
     }));
     return projectOk.get(pd);
   };
@@ -312,14 +314,14 @@ async function findMissionNow(roots, mission, project = "") {
   for (const [k, h] of hits.entries()) {
     const projectDir = dirOf(h);
     const id = metadataId(records[k].text, "openrig.project/v0alpha1");
-    if (id) { if (id === project) matched.push(h); continue; } // a conflicting recorded id always wins over a path
+    if (id) { if (id === project || id === catalogId) matched.push(h); continue; } // a conflicting recorded id always wins over a path
     if ([project, "project"].includes(nodePath.basename(projectDir))) unverified.push(h);
   }
   if (matched.length) return matched.length === 1 ? { dir: matched[0] } : { ambiguous: matched.length };
   return unverified.length === 1 ? { dir: unverified[0], projectUnverified: true } : unverified.length ? { ambiguous: unverified.length } : { missing: true };
 }
-/** The mission a slice folder belongs to, when the route names only the slice. */
-async function findSliceMission(roots, slice, project = "") {
+/** The mission a slice folder belongs to, when the route names only the slice. catalogId as findMission's. */
+async function findSliceMission(roots, slice, project = "", catalogId = project) {
   // A slice is named by its folder or by its recorded SPEC id (Home's links carry only the id). Never a prefix guess.
   const hits = new Set();
   // Every mission is checked at once, not one after another (on a paired machine each read crosses to it); hits keep their order.
@@ -327,7 +329,7 @@ async function findSliceMission(roots, slice, project = "") {
     const projectDir = nodePath.basename(md) === "missions" ? nodePath.dirname(md) : md;
     if (project) {
       const id = metadataId((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text, "openrig.project/v0alpha1");
-      if (id ? id !== project : ![project, "project"].includes(nodePath.basename(projectDir))) return false;
+      if (id ? id !== project && id !== catalogId : ![project, "project"].includes(nodePath.basename(projectDir))) return false;
     }
     const declared = readMissionYaml((await readText(roots, nodePath.join(md, m, "mission.yaml"))).text);
     let hit = false;
@@ -766,9 +768,9 @@ async function docsAt(roots, real, names) {
 // without its diagram or the slice table's stage and proof. A read that machine's Core doesn't relay is refused there.
 const viaHost = (daemon, machine) => (/** @type {string} */ p, ...rest) => typeof p === "string" && /^\/api\/(queue|scopes|views)(\/|\?|$)/.test(p)
   ? throttle(machine, () => daemon(`${p}${p.includes("?") ? "&" : "?"}host=${encodeURIComponent(machine)}`, ...rest)) : daemon(p, ...rest);
-async function planOf(c, daemon, roots, { mission, slice, project, dir = null, canonicalSlice = false, listOnly = false }) {
+async function planOf(c, daemon, roots, { mission, slice, project, catalogId = project, dir = null, canonicalSlice = false, listOnly = false }) {
   const itemReads = new Map();   // one read per cited item (evidence items, agreed citations)
-  const found = dir ? { dir } : await findMission(roots, mission, project);
+  const found = dir ? { dir } : await findMission(roots, mission, project, catalogId);
   if (found.ambiguous) return { ok: false, why: `Mission ${mission} is in more than one folder, so its plan can't be shown.` };
   if (!found.dir) return { ok: false, notFound: true, why: "Studio can't read this mission's folder, so its plan can't be shown." };
   const mdir = found.dir;
@@ -1589,13 +1591,13 @@ export async function handle(req, res, args) {
     const missionsOnly = url.searchParams.get("missions") === "1" && project && !mission && !slice;
     if ((mission && !DIR.test(mission)) || (slice && !DIR.test(slice)) || (project && !DIR.test(project)) || (!mission && !slice && !missionsOnly)) return json(res, 404, { ok: false, why: "There's nothing at this address." });
     if (!Object.keys(roots ?? {}).length) return json(res, 200, { ok: false, noRoots: true, why: unreadWhy() ?? "Studio can't read any project folders here, so plans can't be shown.", ...unreadOut() });
+    const own = Object.keys(cfg?.roots ?? {}).length > 0;
     if (missionsOnly) {
       // served=1 (the sidebar's read): the last good answer at once, refreshed behind. A page's own read (the overview, the project page,
       // the library following its first pass) is read now, so what it shows is current; "now" joins the same project's read already on
       // its way (the sidebar's, opened together with the overview), never a second read beside it, and never an answer already back.
       // (Separate reads from the overview and the sidebar would share one machine's six read slots, and some would end
       // "couldn't be read".)
-      const own = Object.keys(cfg?.roots ?? {}).length > 0;
       const key = JSON.stringify([project, roots, c?.person?.entityId ?? viewer?.entityId ?? ""]),
         read = async () => projectMissions(c, daemon, roots, project, { own, config: own ? await studioConfigFile(cfg) : null });
       const served = url.searchParams.get("served") === "1", join = url.searchParams.get("join") === "1";
@@ -1615,13 +1617,16 @@ export async function handle(req, res, args) {
       try { return json(res, 200, withUnread(await asked)); }
       catch { return json(res, 503, { ok: false, why: "The project's missions couldn't be read." }); }
     }
+    // A project page opened by an alias lists the missions of the folder that records the project's id (projectMissions), and its rows
+    // link by the alias: each mission, service and slice is found by either name, as there.
+    const catalogId = own && project ? catalogIdOf(project) : project;
     if (!mission) {
-      const found = await findSliceMission(roots, slice, project);
+      const found = await findSliceMission(roots, slice, project, catalogId);
       if (found.candidates) return json(res, 200, { ok: false, candidates: found.candidates, why: `Slice ${slice} is in more than one mission, so its plan can't be shown.` });
       mission = found.mission ?? ""; dir = found.dir ?? null;
     }
     if (!mission) return json(res, 200, { ok: false, notFound: true, why: "Studio can't read this slice's folder, so its plan can't be shown." });
-    try { return json(res, 200, withUnread(await planOf(c, daemon, roots, { mission, slice, project, dir, canonicalSlice: url.searchParams.get("folder") === "1" }))); }
+    try { return json(res, 200, withUnread(await planOf(c, daemon, roots, { mission, slice, project, catalogId, dir, canonicalSlice: url.searchParams.get("folder") === "1" }))); }
     catch { return json(res, 503, { ok: false, why: "The plan couldn't be read." }); }
   }
 

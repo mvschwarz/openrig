@@ -145,6 +145,27 @@ test("an alias's page lists the project's missions once its folder is in a Files
   assert.equal((await missions(cfg, daemon, "shared")).notFound, true, "two projects share the alias: neither's folder is its");
 });
 
+// That page's rows link by the name it was opened under, so a mission or service on it, and their slices, open by that name too (the same
+// folder, found the same way). An alias two projects share still opens nothing.
+test("a mission or service listed on an alias's page opens by that name, its slices too; a shared alias opens none", async () => {
+  const work = tmp(), lib = path.join(work, "acme");
+  library(lib, "acme");
+  put(path.join(lib, "missions", "upkeep", "SPEC.md"), "---\nid: upkeep\nworkshape: service\n---\n\n# Upkeep\n");
+  put(path.join(lib, "missions", "upkeep", "slices", "backups", "SPEC.md"), "---\nid: upkeep.1\n---\n# Backups\n");
+  const { daemon } = core([{ id: "acme", aliases: ["acme-old", "shared"], root: lib }, { id: "other", aliases: ["shared"], root: path.join(work, "other") }]);
+  const cfg = cfgOf(work), open = (/** @type {string} */ id, /** @type {string} */ q) => get(cfg, daemon, "/plan", `project=${id}&${q}`);
+  for (const id of ["acme", "acme-old"]) {
+    assert.deepEqual((await missions(cfg, daemon, id)).missions.map((/** @type {any} */ m) => [m.id, m.workshape]), [["tidy", "sdlc"], ["upkeep", "service"]], id);
+    for (const q of ["mission=tidy", "mission=upkeep", "mission=tidy&slice=shelves&folder=1", "mission=upkeep&slice=upkeep.1", "slice=tidy.1"]) {
+      const plan = await open(id, q);
+      assert.equal(plan.ok, true, `${id} ${q}: ${plan.why}`);
+      assert.equal(plan.mission.project, "acme", `${id} ${q}: the folder that records acme`);
+    }
+    assert.equal((await open(id, "slice=tidy.1")).slice?.key, "shelves", id);
+  }
+  for (const q of ["mission=tidy", "slice=tidy.1"]) assert.equal((await open("shared", q)).notFound, true, `shared ${q}: two projects share the alias`);
+});
+
 test("a project past the catalog's first 200 entries still reads as outside the Files roots, never 'no project folder'", async () => {
   const work = tmp(), elsewhere = tmp();
   const many = Array.from({ length: CATALOG_MAX }, (_, i) => ({ id: `p${i}`, root: path.join(elsewhere, `p${i}`) }));
