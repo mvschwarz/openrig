@@ -13,18 +13,22 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
   // The default timing wraps the globals (never passes setTimeout itself: in a browser page it is a window method, and a
   // call detached from its receiver is an illegal invocation — Node's plain function hides that).
   const t = timing ?? { now: () => Date.now(), delay: (fn, ms) => setTimeout(fn, ms), clear: (j) => clearTimeout(j) };
-  let armed = false, mounted = 0, lastRead = 0, pending = null, pollTimer = null, lastActive = 0;
+  let armed = false, mounted = 0, lastRead = 0, pending = null, pollTimer = null, lastActive = t.now(), readSeq = 0;
   const subs = new Set();
+  const starts = new Set();
 
   const running = () => armed || mounted > 0;
   const readAll = async () => {
     lastRead = t.now();
+    for (const fn of [...starts]) { try { fn(); } catch { /* one subscriber's fault stays its own */ } }
+    const seq = ++readSeq;   // only the newest read's completion is broadcast: an older one landing late is dropped, never delivered
     let d; try { d = await read(); } catch { d = null; }
+    if (seq !== readSeq) return d;
     if (d != null) for (const fn of [...subs]) { try { fn(d); } catch { /* one subscriber's fault stays its own */ } }
     onBadge?.();
     return d;
   };
-  const soon = (ms) => { if (pending || !running()) return; pending = t.delay(() => { pending = null; if (running()) void readAll(); }, Math.max(ms, minMs - (t.now() - lastRead))); };
+  const soon = (ms) => { if (pending || !running()) return; pending = t.delay(() => { pending = null; if (running() && (armed || doc?.visibilityState !== "hidden")) void readAll(); }, Math.max(ms, minMs - (t.now() - lastRead))); };
   const poll = () => { if (pollTimer || !running()) return; pollTimer = t.delay(() => { pollTimer = null; if (!running()) return;
     // While the person is away from Studio the poll slows to the idle floor, as the place's own always did; a hidden tab with
     // alerts on keeps the active cadence at best effort.
@@ -49,8 +53,11 @@ export function needsWatch({ live, read, onBadge, minMs = NEEDS_EVENT_MIN_MS, po
     arm(on) { armed = !!on; if (armed) { poll(); } else if (!running()) { t.clear(pollTimer ?? null); pollTimer = null; } },
     /** A read's other consumers. @param {(d: any) => void} fn */
     add(fn) { subs.add(fn); return () => subs.delete(fn); },
+    /** A read's start, before the fetch: a consumer captures the state the read begins under (stale-read guards, the viewer
+     *  a response answers for) so a completion landing after that state changed can be judged against it. @param {() => void} fn */
+    onStart(fn) { starts.add(fn); return () => starts.delete(fn); },
     /** The viewer changed hands (or was chosen from nobody): the alert side resets its baseline from the next read. */
     readAll: () => void readAll(),
-    stop() { offLive?.(); for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.removeEventListener?.(ev, onActive); doc?.removeEventListener?.("visibilitychange", onVis); subs.clear(); t.clear(pending ?? null); t.clear(pollTimer ?? null); },
+    stop() { offLive?.(); for (const ev of ["pointerdown", "keydown", "wheel"]) doc?.removeEventListener?.(ev, onActive); doc?.removeEventListener?.("visibilitychange", onVis); subs.clear(); starts.clear(); t.clear(pending ?? null); t.clear(pollTimer ?? null); },
   };
 }

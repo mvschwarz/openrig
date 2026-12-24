@@ -1395,9 +1395,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // This view's default url is exactly the watch's read: the shared read is applied straight, never fetched in parallel.
       // A layered or widened view keeps its own read, on the watch's trigger — never its own timer.
       const sameRead = url === "/api/places/needs/items";
-      const offSub = shared.add((d) => { if (signal.aborted) return; if (sameRead) { void applyRead(d).then(() => readWorking()); } else { void reread(); void readWorking(); } });
+      let start;   // the guards the shared read began under: a write during the fetch is one the response must not land over
+      const offStart = shared.onStart?.(() => { start = { seq: ++readSeq, mark: writeMark }; });
+      const offSub = shared.add((d) => { if (signal.aborted) return; if (sameRead) { void applyRead(d, start?.seq, start?.mark).then(() => readWorking()); } else { void reread(); void readWorking(); } });
       const offMount = shared.mount();
-      signal.addEventListener("abort", () => { offSub(); offMount(); }, { once: true });
+      signal.addEventListener("abort", () => { offSub(); offMount(); offStart?.(); }, { once: true });
     } else {
     let pollTimer = /** @type {any} */ (null);
     // No reads (each refresh costs every other machine 220-250 ms) while the tab is hidden, one read when it

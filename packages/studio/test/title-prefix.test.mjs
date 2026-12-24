@@ -3,7 +3,7 @@
 // title is — a number or a symbol only, never "you": with nobody chosen, nothing claims the count is the viewer's.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { titleAndIcon, titlePrefixFor } from "../web/shell/title.mjs";
+import { titleAndIcon, titlePrefixFor, titleSync } from "../web/shell/title.mjs";
 
 test("an exact count prefixes the title and sets the icon to that number", () => {
   assert.deepEqual(titleAndIcon(3, "OpenRig Studio"), { title: "(3) OpenRig Studio", icon: { act: "set", n: 3 } });
@@ -39,4 +39,27 @@ test("a viewer change resets to the plain title whatever the value was (the rese
 
 test("only our own prefix shape is ever stripped: a title that merely starts with parentheses keeps its words", () => {
   assert.equal(titleAndIcon(null, "(just words) OpenRig Studio").title, "(just words) OpenRig Studio");
+});
+
+test("a refresh that settles after a newer publication commits nothing", async () => {
+  const win = { document: { title: "OpenRig Studio" }, navigator: { setAppBadge: () => Promise.resolve(), clearAppBadge: () => Promise.resolve() }, localStorage: { getItem: () => "0", setItem: () => {} } };
+  let gate; const gated = new Promise((r) => { gate = r; });
+  const t = titleSync({ read: () => gated, live: null, win });
+  const late = t.refresh();    // a badge read is out
+  t.apply(5);                  // the strip publishes a newer count meanwhile
+  gate(9);
+  await late;
+  assert.equal(win.document.title, "(5) OpenRig Studio", "the stale read's 9 never lands");
+});
+
+test("a rejected badge-permission ask refuses with the why, never a hanging promise", async () => {
+  const win = { document: { title: "OpenRig Studio" },
+    navigator: { setAppBadge: () => Promise.reject(Object.assign(new Error("no badge"), { name: "NotAllowedError" })), clearAppBadge: () => Promise.resolve() },
+    localStorage: { getItem: () => "0", setItem: () => {} },
+    Notification: { requestPermission: () => Promise.reject(new Error("no dialog")) } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  const r = await t.setIconOn(true);
+  assert.equal(r.ok, false);
+  assert.match(r.why, /said no/);
+  assert.equal(t.isOn(), false);
 });

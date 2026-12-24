@@ -39,6 +39,17 @@ export interface PlaceCtx {
   sideless?(on: boolean): void;
   /** Draws the sidebar again in place; undefined once the route's signal has aborted. */
   refreshSidebar?(): Promise<unknown> | undefined;
+  /** The shell's shared Needs-you watch (web/shell/needs-watch.mjs), where this Studio provides one. */
+  readonly needsWatch?: {
+    /** A read's other consumers. */
+    add(fn: (d: any) => void): () => void;
+    /** A read's start, before the fetch: a consumer captures the state the read begins under. */
+    onStart?(fn: () => void): () => void;
+    mount(): () => void;
+    arm(on: boolean): void;
+    readAll(): void;
+    stop(): void;
+  };
 }
 
 /** A place's parsed route: its own keys (agent, tab, view, item, open, …). */

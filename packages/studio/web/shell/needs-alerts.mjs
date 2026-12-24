@@ -13,13 +13,13 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   const doc = win.document, nav = win.navigator;
   // The page's own localStorage unless a stand-in is handed in: the person's choice and their seen set must survive the
   // page (the whole point of the baseline and the per-person key). Access itself can throw in the most private modes — every
-  // use below is guarded, and the no-op fallback keeps such a page working with this page's memory only.
+  // use below is guarded, and an in-memory fallback keeps such a page working with this page's memory only (the seen set still dedupes within the page).
   let ls = store ?? null;
   if (!ls) { try { ls = win.localStorage ?? null; } catch { /* as private a mode as it gets: this page's memory only */ } }
-  if (!ls) ls = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  if (!ls) { const memory = new Map(); ls = { getItem: (k) => memory.get(k) ?? null, setItem: (k, v) => { memory.set(k, String(v)); }, removeItem: (k) => { memory.delete(k); } }; }
   const supported = typeof win.Notification === "function" && win.isSecureContext !== false;
   const flag = (v) => { try { ls.setItem(ALERTS_ON, v); } catch { /* private mode: this page's choice only */ } };
-  let on = false, why = "";
+  let on = false, why = "", setOnSeq = 0;
   try { on = ls.getItem(ALERTS_ON) === "1"; } catch { /* as above */ }
   // A choice kept from before is only as good as the platform now: an unsupported browser, or a permission denied since the
   // choice was made, puts it back off with the why — in memory and in storage, the same as a refusal at turn-on, so neither
@@ -47,7 +47,9 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // One read's check-and-add, atomic across this browser's tabs where Web Locks exist; the notification's tag collapses any
   // duplicate a lock-less browser still lets through, named in the PR.
   const check = async (d) => {
+    if (!on) return;   // the watch keeps reading while Needs is mounted: only the opt-in decides what is stored or delivered
     const v = viewer(), changed = v !== lastViewer;
+    if (readViewer !== undefined && readViewer !== v) return;   // a person change happened mid-read: the response is the previous person's, and the next read judges the change itself
     const run = () => {
       // No coalescing here: a missing stored set must reach alertable as null — that null IS the baseline signal
       // ("nothing stored for this person yet"), and `?? new Map()` would silently erase it.
@@ -64,6 +66,8 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     const quiet = isOnNeeds() && doc?.visibilityState === "visible" && (doc?.hasFocus?.() ?? false);
     if (!quiet) for (const k of r.alerts) { const item = (Array.isArray(d?.items) ? d.items : []).find((x) => keyOf(x) === k); notify(k, item); }
   };
+  let readViewer;   // the viewer the in-flight read started under: a response answers for the person it was read for
+  const offStart = watch.onStart?.(() => { readViewer = viewer(); });
   const offWatch = watch.add((d) => void check(d));
   watch.arm(on);
 
@@ -71,6 +75,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     supported, isOn: () => on, why: () => why,
     /** The switch: the one place a permission may be asked. Denied, unsupported or not a secure context: off, with the why. */
     setOn: async (v) => {
+      const seq = ++setOnSeq; const stale = () => seq !== setOnSeq;   // a later choice supersedes an in-flight permission ask
       if (!v) { on = false; flag("0"); why = ""; watch.arm(false); return { ok: true }; }
       if (!supported) { why = "This browser doesn't support desktop alerts here."; return { ok: false, why }; }
       const p = win.Notification.permission;
@@ -79,21 +84,23 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
         // The ask itself can reject (a platform that fails the dialog rather than answering it): caught here, the switch
         // reports off with the reason instead of leaving a checked box over a rejected promise.
         let asked; try { asked = await win.Notification.requestPermission(); } catch { asked = "denied"; }
+        if (stale()) return { ok: false, why: "" };   // the choice changed while the ask was out: its answer commits nothing
         if (asked !== "granted") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
       }
+      if (stale()) return { ok: false, why: "" };
       on = true; why = ""; flag("1");
       clearSeen(viewer());   // turning alerts on starts from a baseline, never replays the backlog
       watch.arm(true);
       // The baseline read is awaited, not fired and forgotten: "on" must mean the baseline is established (or the read
       // answered and failed, keeping nothing stored) — a check racing a subscriber's read made the first item's alert
       // depend on microtask order.
-      try { const d = await read(); if (d != null) await check(d); } catch { /* the turn-on read is best effort */ }
+      try { readViewer = viewer(); const d = await read(); if (d != null) await check(d); } catch { /* the turn-on read is best effort */ }
       return { ok: true };
     },
     /** The viewed person changed hands: the next read is their baseline, not the last one's continuation — even over a
      *  set they stored earlier. Forcing lastViewer unknown makes the next check's own changed flag do it; clearing the
      *  stored set would not be enough (a stored set would otherwise read as "continuing"). */
     reset() { lastViewer = undefined; },
-    stop() { offWatch(); },
+    stop() { offWatch(); offStart?.(); },
   };
 }

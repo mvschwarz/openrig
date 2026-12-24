@@ -134,3 +134,48 @@ test("turning alerts off stops the watch's poll; the badge hook runs with each r
   t.advance(120_000);
   assert.equal(reads.n, 1, "the poll stopped with the alerts");
 });
+
+test("no input yet, the first poll's idle span counts from construction, not from the epoch", async () => {
+  let now = 1_700_000_000_000;
+  const idle = [];
+  const t = { now: () => now, delay: (fn, ms) => ({ fn, at: now + ms }), clear: () => {} };
+  const w = needsWatch({ live: { listen: () => () => {} }, read: async () => ({ known: true, items: [] }), pollMs: (x) => { idle.push(x); return 30_000; }, timing: t,
+    doc: { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} } });
+  w.arm(true);
+  assert.ok(idle.length >= 1, "arming schedules the first poll");
+  assert.ok(idle[0] < 1_000, `the idle span starts at construction (${idle[0]})`);
+});
+
+test("only the newest read's completion is broadcast: an older read landing late is dropped", async () => {
+  const t = fakeTiming();
+  const listeners = [];
+  let gate; const gated = new Promise((r) => { gate = r; });
+  let calls = 0;
+  const got = [];
+  const w = needsWatch({ live: { listen: (fn) => { listeners.push(fn); return () => {}; } },
+    read: () => { calls++; return calls === 1 ? gated : Promise.resolve({ known: true, items: [], tag: "newest" }); },
+    pollMs: () => 3_600_000, timing: t, doc: { visibilityState: "visible", addEventListener: () => {}, removeEventListener: () => {} } });
+  const un = w.add((d) => got.push(d));
+  w.arm(true);                                  // the poll's first fire is an hour out
+  const move = () => listeners.forEach((fn) => fn({ events: [{ type: "queue.created", destinationSession: "rosa@external" }] }));
+  move(); t.advance(10_000); await flush();     // read 1 starts and is held at the gate
+  move(); t.advance(60_000); await flush();     // read 2 starts and completes
+  assert.equal(got.length, 1, "the newest read's completion was broadcast");
+  assert.equal(got[0].tag, "newest");
+  gate({ known: true, items: [], tag: "oldest" });   // read 1 finally lands
+  await flush();
+  assert.equal(got.length, 1, "the superseded read's late landing is dropped, never delivered");
+  un();
+});
+
+test("mounted with alerts off, hidden: a live event reads nothing (the place's own pause, kept)", async () => {
+  const doc = { visibilityState: "hidden", addEventListener: () => {}, removeEventListener: () => {} };
+  const { t, w, reads, move } = setup({ doc });
+  const un = w.mount();
+  move(); t.advance(10_000); await flush();
+  assert.equal(reads.n, 0, "hidden with alerts off: a live event reads nothing");
+  doc.visibilityState = "visible";
+  move(); t.advance(10_000); await flush();
+  assert.equal(reads.n, 1, "visible again, the event reads");
+  un();
+});

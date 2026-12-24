@@ -221,3 +221,67 @@ test("turning it off stops the watch and clears the choice", async () => {
   assert.deepEqual(armed, [false, true, false], "construction off, turn-on, turn-off");
   assert.equal(a.isOn(), false);
 });
+
+test("storage unavailable: an in-memory seen set still dedupes within the page", async () => {
+  const { a, feed, notifs } = setup({ winLocalStorage: false, passStore: false });
+  await a.setOn(true);
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the new item alerts once");
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the in-memory set dedupes: no second alert for the same item");
+});
+
+test("alerts off while Needs stays mounted: the watch keeps reading, but nothing is stored or delivered", async () => {
+  const { feed, notifs, store } = setup({});
+  feed({ known: true, items: [{ id: "q1", layer: "current" }] });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "off: no notification");
+  assert.equal([...store.keys()].filter((k) => k.includes("seen")).length, 0, "off: the seen set is not written either");
+});
+
+test("a read that started before a person change lands after it: the response is skipped, not mislabeled", async () => {
+  let viewer = "a";
+  const starts = [], subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map();
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: (fn) => { starts.push(fn); return () => {}; } },
+    read: async () => ({ known: true, items: [{ id: "q1", layer: "current" }] }),
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  await a.setOn(true);                        // the baseline under a
+  starts.forEach((fn) => fn());               // a read begins under a
+  viewer = "b";                              // the person changes while the read is out
+  a.reset();
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q9", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the previous person's response neither alerts nor baselines");
+  starts.forEach((fn) => fn());               // the next read begins under b
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q9", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "b's first read is their baseline (silent)");
+  starts.forEach((fn) => fn());
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q10", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a new item under b alerts");
+});
+
+test("an enable that settles after a later off stays off (a stale permission answer commits nothing)", async () => {
+  let releaseAsk; const askGate = new Promise((r) => { releaseAsk = r; });
+  const { a, armed } = setup({ permission: "default", request: () => askGate });
+  const enabling = a.setOn(true);   // the ask is out
+  const off = await a.setOn(false); // a later off: the latest choice governs
+  assert.equal(off.ok, true);
+  releaseAsk("granted");            // the ask resolves granted anyway
+  const r = await enabling;
+  assert.equal(r.ok, false);
+  assert.equal(r.why, "");
+  assert.equal(a.isOn(), false, "the off stands");
+  assert.ok(!armed.includes(true), "the stale enable never re-arms");
+});

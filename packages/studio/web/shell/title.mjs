@@ -34,14 +34,14 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
   const doc = win.document, nav = win.navigator;
   const flag = (v) => { try { win.localStorage?.setItem(ICON_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false; try { on = win.localStorage?.getItem(ICON_ON) === "1"; } catch { /* as above */ }
-  let value = undefined, lastRead = 0, pending = null;
+  let value = undefined, lastRead = 0, pending = null, gen = 0;
   const supported = typeof nav?.setAppBadge === "function" && typeof nav?.clearAppBadge === "function";
 
   // apply() re-applies the last read (the switch turning on); apply(undefined) is a reset (a viewer change emptied the
   // badges) and must clear, never fall back to the stale value.
   const apply = (...a) => {
     const v = a.length ? a[0] : value;
-    value = v;
+    value = v; gen++;   // every publication bumps the generation: an in-flight refresh answers to the newest one
     const { title, icon } = titleAndIcon(v, doc?.title);
     if (doc) doc.title = title;
     if (!on || !supported) return;   // off (or nowhere to put it): the title alone, and no badge calls at all
@@ -50,7 +50,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
     // "keep": an unread count never zeroes the icon's last badge
   };
 
-  const refresh = async () => { lastRead = Date.now(); try { apply(await read()); } catch { apply("?"); } };
+  const refresh = async () => { lastRead = Date.now(); const g = gen; try { const n = await read(); if (g === gen) apply(n); } catch { if (g === gen) apply("?"); } };
   // A burst of live events makes one fetch, not one per event: a pending read absorbs them, and the floor keeps
   // a busy fleet at the place's own pace.
   const soon = (ms) => { if (pending) return; pending = setTimeout(() => { pending = null; void refresh(); }, Math.max(ms, minMs - (Date.now() - lastRead))); pending?.unref?.(); };
@@ -77,7 +77,8 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
       const set = () => nav.setAppBadge();
       try { await set(); } catch (/** @type {any} */ e) {
         if (e?.name === "NotAllowedError" && typeof win.Notification?.requestPermission === "function") {
-          if (await win.Notification.requestPermission() !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
+          let asked; try { asked = await win.Notification.requestPermission(); } catch { asked = "denied"; }
+          if (asked !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
           try { await set(); } catch { return refuse("The browser refused the app-icon badge."); }
         } else return refuse("The browser refused the app-icon badge.");
       }
