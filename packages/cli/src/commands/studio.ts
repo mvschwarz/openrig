@@ -6,8 +6,8 @@ import { readFileSync } from "node:fs";
 // seat as `by`.
 
 interface StudioClient {
-  get<T>(path: string): Promise<{ status: number; data: T }>;
-  post<T>(path: string, body?: unknown): Promise<{ status: number; data: T }>;
+  get<T>(path: string, options?: { headers?: Record<string, string> }): Promise<{ status: number; data: T }>;
+  post<T>(path: string, body?: unknown, options?: { headers?: Record<string, string> }): Promise<{ status: number; data: T }>;
 }
 
 /** A body given inline as JSON, or read from a file with @path. */
@@ -27,7 +27,12 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     catch (error) { console.error((error as Error).message); process.exitCode = 1; return; }
     const path = `/api/studio/apps/${encodeURIComponent(app)}/${verb}${query ? `?${query}` : ""}`;
     let res: { status: number; data: unknown };
-    try { res = payload === undefined ? await (await connect()).get(path) : await (await connect()).post(path, payload); }
+    try {
+      // The daemon's route sits behind the operator bearer, as Mission Control's writes do.
+      const { operatorAuthHeaders } = await import("../client.js");
+      const options = { headers: operatorAuthHeaders() };
+      res = payload === undefined ? await (await connect()).get(path, options) : await (await connect()).post(path, payload, options);
+    }
     catch (error) { console.error(`This machine's OpenRig didn't answer: ${(error as Error).message}`); process.exitCode = 1; return; }
     // Studio's own refusals say `why`; the app contract's say `error` ("<what> — <what to do>").
     const data = res.data as { ok?: boolean; why?: string; error?: string; message?: string } | null;

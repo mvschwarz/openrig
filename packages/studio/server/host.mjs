@@ -2608,20 +2608,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
     if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
     const target = new URL(AGENT_VERB_PATH[verb], cfg.sdkRuntime);
+    // Drive goes to the surface the app's page polls: its own id, except the project app (catalog id local-preview), whose page is its
+    // registered surface (surface with its own address, else its frame's /surfaces/<surface>.html).
+    const surface = app !== "local-preview" ? app : (() => {
+      const e = (registeredApps(cfg) ?? cfg.apps ?? []).find((a) => a?.id === app);
+      return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
+    })();
     let body;
     if (req.method === "POST") {
       let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
       if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
       // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface: app } : {}), by: seat });
+      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
-      if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", app);
+      if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
     }
     let r; try {
       r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
     } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-    const text = await r.text().catch(() => "");
+    let text; try { text = await r.text(); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
     res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
     return res.end(text.slice(0, 1024 * 1024));
   };

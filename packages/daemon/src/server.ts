@@ -964,6 +964,11 @@ export function createApp(deps: AppDeps): Hono {
   // live and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
   app.on(["GET", "POST"], "/api/studio/apps/:app/:verb",
     authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      // A browser page never acts as an agent, even one at this daemon's own address: browsers send an Origin or Sec-Fetch-Site
+      // (a same-origin GET too); the CLI's request carries neither.
+      if (c.req.header("origin") !== undefined || c.req.header("sec-fetch-site") !== undefined) {
+        return c.json({ ok: false, why: "Run rig studio from an agent's seat: a browser page can't act as an agent." }, 403);
+      }
       const { app: appId, verb } = c.req.param();
       if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations"].includes(verb)) {
         return c.json({ ok: false, why: "Use an app's id and drive, focus or annotations." }, 400);

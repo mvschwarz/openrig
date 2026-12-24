@@ -64,6 +64,24 @@ describe("rig studio drive|focus|annotate", () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  // The daemon's route sits behind the operator bearer: a command that sent none was refused with 401 on any daemon that has one.
+  it("sends the operator bearer with every verb, read or write", async () => {
+    const before = process.env.OPENRIG_AUTH_BEARER_TOKEN;
+    process.env.OPENRIG_AUTH_BEARER_TOKEN = "t-operator";
+    try {
+      const seen: Array<unknown> = [];
+      const client = async () => ({
+        get: async <T>(_p: string, options?: unknown) => { seen.push(options); return { status: 200, data: { ok: true } as T }; },
+        post: async <T>(_p: string, _b?: unknown, options?: unknown) => { seen.push(options); return { status: 200, data: { ok: true } as T }; },
+      });
+      await run(client as Client, "drive", "quickstart", '{"say":"hi"}');
+      await run(client as Client, "focus", "quickstart");
+      expect(seen).toEqual([{ headers: { Authorization: "Bearer t-operator" } }, { headers: { Authorization: "Bearer t-operator" } }]);
+    } finally {
+      if (before === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN; else process.env.OPENRIG_AUTH_BEARER_TOKEN = before;
+    }
+  });
+
   it("says a refusal in Studio's words and fails", async () => {
     await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "drive", "quickstart", "{}");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);

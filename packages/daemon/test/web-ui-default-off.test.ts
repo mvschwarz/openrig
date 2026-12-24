@@ -132,6 +132,14 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/delete", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
     expect((await app.request("http://127.0.0.1/api/studio/apps/..%2Fx/drive", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
     expect(seen).toHaveLength(2);
+    // A browser page never acts as an agent here, even one at this daemon's own address: an Origin, or the fetch-site header every
+    // browser request carries (a same-origin GET included), is refused before anything reaches Studio.
+    // The daemon's own address (Host and Origin agree, the web UI on): the browser boundary lets that page through, so the route refuses it.
+    const browser = await app.request(drive, { method: "POST", headers: { ...auth, Host: "127.0.0.1", Origin: "http://127.0.0.1" }, body: "{}" });
+    expect([browser.status, (await browser.json()).why]).toEqual([403, "Run rig studio from an agent's seat: a browser page can't act as an agent."]);
+    const sameSite = await app.request("http://127.0.0.1/api/studio/apps/quickstart/focus", { headers: { ...auth, "Sec-Fetch-Site": "same-origin" } });
+    expect([sameSite.status, (await sameSite.json()).why]).toEqual([403, "Run rig studio from an agent's seat: a browser page can't act as an agent."]);
+    expect(seen).toHaveLength(2);
     // Studio not running: said so.
     deps.studioEntry = { state: "starting" };
     expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);

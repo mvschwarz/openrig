@@ -11,11 +11,13 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT] } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
       seen.push({ method: req.method, url: req.url, origin: req.headers.origin, body: body ? JSON.parse(body) : null });
+      // cut: the runtime sends its 200 headers, then the connection drops before the body is done.
+      if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
     });
   });
@@ -29,7 +31,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT] } = {}) {
   };
   const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: true, appsRoot: null,
     roots: {}, origins: [], dataDir: null, studioDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, daemonKey,
-    apps: [{ id: "quickstart", frame: "/surfaces/quickstart.html" }] };
+    apps };
   const h = await createHost(cfg, { fetchImpl }); const s = http.createServer(h);
   await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
   const send = async (path, { method = "POST", body, key = KEY, seat = SEAT, origin } = {}) => {
@@ -85,6 +87,27 @@ test("refused: no key or the wrong one, a browser's Origin, a seat that isn't li
   assert.deepEqual(h.seen, [], "nothing refused reaches the runtime");
   const keyless = await host(t, { daemonKey: "" });
   assert.equal((await keyless.send(drive, { body: {}, key: "" })).status, 403, "a Studio given no key takes no agent's request");
+});
+
+// The project app's catalog id is local-preview, but its page polls drive under its own surface (environments.local.surface): a drive
+// with no surface goes there, whether the preview has its own address (surface) or only its frame (/surfaces/<surface>.html).
+test("the project app's drive with no surface goes to its own surface, not its catalog id", async (t) => {
+  const framed = await host(t, { apps: [{ id: "local-preview", frame: "/surfaces/board.html" }] });
+  await framed.send("/api/studio/agent-write/local-preview/drive", { body: { say: "hi" } });
+  assert.equal(framed.seen.at(-1).body.surface, "board", "the frame's surface");
+  await framed.send("/api/studio/agent-write/local-preview/drive", { method: "GET" });
+  assert.equal(new URL(framed.seen.at(-1).url, "http://x").searchParams.get("surface"), "board", "a read polls the same surface");
+  await framed.send("/api/studio/agent-write/local-preview/drive", { body: { surface: "other" } });
+  assert.equal(framed.seen.at(-1).body.surface, "other", "a surface the request names stays");
+  const own = await host(t, { apps: [{ id: "local-preview", frame: "/x", own: true, surface: "site" }] });
+  await own.send("/api/studio/agent-write/local-preview/drive", { body: {} });
+  assert.equal(own.seen.at(-1).body.surface, "site", "a preview with its own address: its registered surface");
+});
+
+test("a runtime answer cut off after its headers is a failure, not an empty success", async (t) => {
+  const h = await host(t, { cut: true });
+  const r = await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
+  assert.deepEqual([r.status, r.body], [502, { ok: false, why: "The apps runtime didn't finish its answer." }]);
 });
 
 test("a browser page's own app calls are unchanged: an agent claim on that path is still refused", async (t) => {
