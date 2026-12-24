@@ -6468,6 +6468,33 @@ describe("network connector", () => {
       expect(hub.items.get("hub-deposit")).toMatchObject({ state: "done", resolution: "Booked; deposit of 150 paid." });
       expect(memberRuns("hub-deposit")).toHaveLength(1);
       expect(hub.creates).toBe(1);
+      // The question retried after the work finished: the work no longer waits on it, so nothing is promised back. Red before:
+      // the retry still said its answer returns the work to the member pending.
+      const late = await ask();
+      expect(late.state).toBe("sent");
+      expect(late.message).not.toContain("pending, to claim again");
+      expect(late.message).toContain(`${work.qitemId} isn't waiting on this question now, so this question won't return ${work.qitemId} to ${MEMBER}.`);
+      expect(late.workWaiting).toBe(false);
+    });
+
+    it("a refused question to its requester doesn't promise the work back, first time or on a retry", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-caterer", "Book a caterer", "Book a caterer; ask me before signing.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-caterer")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("refused", "This network doesn't take questions to that requester.", "requester_unreachable") : null;
+      const ask = () => originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-sign", body: "May I sign?" });
+      for (const refused of [await ask(), await ask()]) {
+        expect(refused.state).toBe("refused");
+        // Red before: the refusal said its answer returns the work to the member pending, though no answer is coming.
+        expect(refused.message).not.toContain("pending, to claim again");
+        expect(refused.message).toContain(`${work.qitemId} isn't waiting on this question now, so this question won't return ${work.qitemId} to ${MEMBER}.`);
+        expect(refused.workWaiting).toBe(false);
+      }
+      expect(memberRepo.getById("q-sign")!.state).toBe("failed");
+      expect(memberRepo.getById(work.qitemId)!.blockedOn).not.toBe("q-sign");
     });
 
     it("control: a seat's question to its requester still gets its separate waiting row", async () => {

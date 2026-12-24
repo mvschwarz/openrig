@@ -40,6 +40,8 @@ export interface NetworkRequestResult {
   hubQitemId: string;
   /** The ordinary seat-owned continuation, when this request created one. */
   continuationQitemId?: string;
+  /** For a question to the requester: whether the work it's about still waits on it, so that its answer returns that work. */
+  workWaiting?: boolean;
   peer: string;
   state: NetworkRequestState;
   message: string;
@@ -558,15 +560,22 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
     const work = receipt.requester_local_qitem_id;
+    // A question to the requester returns its work only while that work still waits on it. A refused one has put the work
+    // back as it was, and an answer or a close here has already released it, so neither is promised back.
+    const asked = work ? deps.queueRepo.getById(work) : null;
+    const workWaiting = state !== "refused" && asked?.state === "blocked" && asked.blockedOn === receipt.local_qitem_id;
     const hint = !wait && work && bindingMember(receipt.node_id) !== null
-      ? ` ${work} waits on this question: its answer returns ${work} to ${bindingMember(receipt.node_id)} pending, to claim again and finish. No separate waiting task is recorded.`
+      ? workWaiting
+        ? ` ${work} waits on this question: its answer returns ${work} to ${bindingMember(receipt.node_id)} pending, to claim again and finish. No separate waiting task is recorded.`
+        : ` ${work} isn't waiting on this question now, so this question won't return ${work} to ${bindingMember(receipt.node_id)}. Read this request's outcome, and ${work} itself, before going on. No separate waiting task is recorded.`
       : !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
       : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
         ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
-    return { ...result(receipt, state, message + relisted + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}) };
+    return { ...result(receipt, state, message + relisted + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}),
+      ...(work ? { workWaiting } : {}) };
   };
   // The recipient a caller chose by its connection (Studio does, from an earlier team read). A retry that names none is the
   // same request; one that names another connection than the request was pinned to isn't.

@@ -483,6 +483,31 @@ describe("MCP network request through the existing daemon route", () => {
       const read = await call("rig_queue_show", { qitemId: "q-hall" });
       expect(read.error).toBe(false);
       expect(read.data.item).toMatchObject({ state: "done", resolution: "The smaller one." });
+      // The question retried once the work is back with the member: it no longer waits on the question, so nothing is
+      // promised back. Red before: the retry said the work returns to the member pending.
+      const late = await call("rig_network_request", { requesterOf: WORK, requestId: "q-hall", body: "Which hall do you prefer?" });
+      expect(late.error, late.text).toBe(false);
+      expect(late.data.state).toBe("sent");
+      expect(late.data.followUp).not.toContain("returns to you pending");
+      expect(late.data.followUp).toContain(`${WORK} isn't waiting on this question now, so this question won't return it to you.`);
+      expect(late.data.workWaiting).toBe(false);
+      expect(creates).toBe(1);
+    });
+
+    it("a refused question to the requester doesn't promise the work back", async () => {
+      const { call } = await memberGrant();
+      hubRefusal = new HubError("refused", "This network doesn't take questions to that requester.", "requester_unreachable");
+      const refused = await call("rig_network_request", { requesterOf: WORK, requestId: "q-refused", body: "Which hall do you prefer?" });
+      expect(refused.error).toBe(true);
+      const answer = JSON.parse(refused.text) as { state: string; message: string; followUp: string; workWaiting?: boolean };
+      expect(answer.state).toBe("refused");
+      // Red before: the daemon's words said the work returns to the member pending, though no answer is coming.
+      expect(answer.message).not.toContain("pending, to claim again");
+      expect(answer.followUp).not.toContain("returns to you pending");
+      expect(answer.followUp).toContain(`${WORK} isn't waiting on this question now, so this question won't return it to you.`);
+      expect(answer.workWaiting).toBe(false);
+      expect(queue.getById("q-refused")?.state).toBe("failed");
+      expect(queue.getById(WORK)?.blockedOn).not.toBe("q-refused");
     });
 
     it("takes exactly one of peer or requesterOf, and sends nothing otherwise", async () => {

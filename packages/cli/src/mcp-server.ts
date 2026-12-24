@@ -2264,8 +2264,10 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
           + (typeof data.continuationQitemId === "string"
             ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
-            : requesterOf !== undefined && data.state !== "refused"
+            : requesterOf !== undefined && data.workWaiting === true
               ? `No separate waiting task is recorded: ${requesterOf} itself waits on this question. When the question closes, ${requesterOf} returns to you pending: claim it again, read the answer with rig_queue_show and qitemId equal to localQitemId, and finish ${requesterOf}, not a new item. `
+            : requesterOf !== undefined
+              ? `No separate waiting task is recorded, and ${requesterOf} isn't waiting on this question now, so this question won't return it to you. Read ${requesterOf} with rig_queue_show too before going on with it. `
               : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
           + "Existing delivery rules apply; an external MCP client must check again, with no promised wake.";
         return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",
