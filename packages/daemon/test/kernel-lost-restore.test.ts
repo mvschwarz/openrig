@@ -128,6 +128,77 @@ describe("daemon start with an existing kernel rig", () => {
     expect(existsSync(join(h.specsDir, "kernel"))).toBe(false);
   });
 
+  it("restores a kernel a reboot left down when one of its seats is an external CLI that is still attached", async () => {
+    // Reconcile never touches a seat joined with `rig attach` as an external CLI, so its session still reads running
+    // after a reboot. It isn't the daemon's to bring back, and it doesn't make the kernel live.
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await h.daemonStart(restore);
+    expect(h.statuses()).toEqual(["detached", "detached", "running"]);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(h.rig.id);
+    // The stubbed restore returns at once without launching anything, so the tracker reads its seats: the external one
+    // runs and the two the restore owns aren't back.
+    expect(tracker.getStatus().kernelState).toBe("partial_ready");
+    expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
+  });
+
+  it("a kernel with only external CLI seats still reports ready", async () => {
+    const h = host();
+    for (const { node, name } of h.nodes) h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: name });
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    expect((await h.daemonStart(restore)).getStatus().kernelState).toBe("ready");
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("a kernel stopped with `rig down kernel` reads stopped, not live, while its external CLI seat still runs", async () => {
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    // A tmux seat with its own seat running stays live whatever the external one does.
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry)).toMatchObject({ kind: "live" });
+    // The tmux seats were stopped on purpose: stopped, not live because the external seat still runs.
+    await h.down();
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry, await h.reconcile())).toEqual({ kind: "stopped" });
+  });
+
+  it("a live external CLI seat alone never brings back tmux seats that were stopped or already down", async () => {
+    const withExternal = () => {
+      const h = host();
+      const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+      h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+      h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+      return h;
+    };
+    // Stopped on purpose with `rig down kernel`, then a daemon start: they stay stopped.
+    const stopped = withExternal();
+    await stopped.down();
+    const restoreStopped = vi.fn(async () => ({ errors: [] }));
+    expect((await stopped.daemonStart(restoreStopped)).getStatus().kernelState).not.toBe("booting");
+    expect(restoreStopped).not.toHaveBeenCalled();
+    expect(stopped.statuses().at(-1)).toBe("running");
+
+    // Already down before this start (an earlier --no-kernel start found them gone): this start detaches nothing of the
+    // daemon's, so nothing is restored, whatever the external seat does.
+    const stale = withExternal();
+    stale.reboot();
+    process.env.OPENRIG_NO_KERNEL = "1";
+    await stale.daemonStart();
+    delete process.env.OPENRIG_NO_KERNEL;
+    const restoreStale = vi.fn(async () => ({ errors: [] }));
+    await stale.daemonStart(restoreStale);
+    expect(restoreStale).not.toHaveBeenCalled();
+    expect(classifyManagedKernel(stale.rigRepo, stale.sessionRegistry, await stale.reconcile())).toEqual({ kind: "stale" });
+    expect(stale.statuses()).toEqual(["detached", "detached", "running"]);
+    expect(stale.bootstrap.bootstrap).not.toHaveBeenCalled();
+  });
+
   it("doesn't bring back a kernel that was already down before this start, or its old conversations", async () => {
     const h = host();
     h.reboot();
@@ -490,6 +561,27 @@ describe("existing-kernel boundaries", () => {
     const tracker = await h.daemonStart(restore);
     tracker.stop();
     expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("an unclaimed seat neither hides a running external CLI seat nor keeps a lost seat down", async () => {
+    const withExternal = async (release: number) => {
+      const h = host(true);
+      const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod" });
+      h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+      h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+      const { rigLifecycleService } = createTestApp(h.db, { tmux: h.tmux });
+      for (const { name } of h.nodes.slice(0, release)) expect((await rigLifecycleService.unclaimSession(name)).ok).toBe(true);
+      return h;
+    };
+    // Every tmux seat unclaimed: what is left of the kernel is the external seat, and it runs.
+    const external = await withExternal(2);
+    expect(classifyManagedKernel(external.rigRepo, external.sessionRegistry)).toMatchObject({ kind: "live" });
+    // One unclaimed, the other lost to a reboot: the lost one comes back.
+    const lost = await withExternal(1);
+    lost.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    (await lost.daemonStart(restore)).stop();
+    expect(restore).toHaveBeenCalledOnce();
   });
 
   it("a missing kernel seat does not project full readiness", async () => {
