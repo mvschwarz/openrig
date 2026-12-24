@@ -885,6 +885,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     if (!i) { if (!systemRow(r)) unreadableRows++; return null; }
     i.gates = tagValues(r.tags, "gate"); i.slices = tagValues(r.tags, "slice"); i.missions = tagValues(r.tags, "mission");
     const st = waitingOf?.has(r.qitemId) ? stuckOf({ ...r, waiting: waitingOf.get(r.qitemId) }) : judge.of(r); if (st) i.stuck = st;
+    const pk = pickupOf(r); if (pk) i.pickup = pk;   // Core's evidence for it, as on the other item paths (#5293)
     // A row with no project tag is marked, so a lead can see which rows need one.
     if (!tagValues(r.tags, "project").length) i.noProject = true;
     if (!Object.hasOwn(STATE_WORDS, i.state)) i.unknownState = true;

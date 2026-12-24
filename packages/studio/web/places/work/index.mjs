@@ -168,9 +168,10 @@ export const ITEM_AGAIN_MS = 15_000, ITEM_AGAIN_MAX_MS = 60_000;
 export const ITEM_EVENT_MS = 1_000;
 export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any, everyMs?: number, maxMs?: number, busy?: () => boolean, roster?: any, feed?: any }} */ { win = globalThis, everyMs = ITEM_AGAIN_MS, maxMs = ITEM_AGAIN_MAX_MS, busy = () => false, roster = null, feed = liveClient(win) } = {}) {
   if (!i?.open || signal?.aborted || typeof signal?.addEventListener !== "function") return;   // no page signal: nothing that could stop it
-  // Core's pickup state and grace too (#5293): a background command starting or ending changes the page's words. Not the evidence text,
-  // whose minutes move on every read.
-  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null, x?.title ?? null, x?.pickup?.state ?? null, x?.pickup?.grace ?? null]);
+  // Core's pickup state and grace too (#5293): a background command starting or ending changes the page's words. The evidence text
+  // counts with its numbers masked: its minutes move on every read, but a change in what it says redraws.
+  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null, x?.title ?? null, x?.pickup?.state ?? null, x?.pickup?.grace ?? null,
+    (x?.pickup?.evidence ?? "").replace(/\d+/g, "#")]);
   const assignee = i.assignee?.kind === "agent" ? i.assignee.address : null;
   const agentSig = (r) => { const row = rowOf(i, agentsOf(r)); return JSON.stringify(row.held); };
   const was = sig(i), wasAgent = agentSig(roster); let wait = everyMs, timer = /** @type {any} */ (null), dueAt = 0, moved = false, reading = false;

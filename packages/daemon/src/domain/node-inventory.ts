@@ -25,6 +25,7 @@ import type { AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { LISTENING_GRACE_MS } from "./queue-inbox-wait.js";
+import { lastInboxCheckInAt } from "./queue-waiting.js";
 import { deriveDisplayActivity, type ArbitratedSeatState, type EvidenceRungId } from "./activity-taxonomy.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { probeSessionActivity, mapPaneState } from "./session-transport.js";
@@ -1988,19 +1989,10 @@ export function attachTerminalActivityAndWork(
   const assignedByDest = deps.assignedByDest ?? readAssignedWorkBySession(deps.db);
   const now = deps.now ?? new Date();
   // #5293: when a seat with a live background shell last read its own queue, while that's inside the listening window, with
-  // the window's end, so a kept copy can't show it past the window. A read, never what the shell is. Read once, and only
-  // when a seat has a shell.
-  let checkIns: Map<string, string> | null | undefined;
+  // the window's end, so a kept copy can't show it past the window. A read, never what the shell is. Read only when a seat
+  // has a shell, under the seat's name and its current addresses, since the list route records the sender's spelling.
   const queueCheckOf = (session: string): { at: string; until: string } | undefined => {
-    if (checkIns === undefined) {
-      try {
-        checkIns = new Map((deps.db.prepare("SELECT session, checked_at FROM queue_inbox_checkins").all() as Array<{ session: string; checked_at: string }>)
-          .map((row) => [row.session, row.checked_at]));
-      } catch {
-        checkIns = null;
-      }
-    }
-    const at = checkIns?.get(session);
+    const at = lastInboxCheckInAt(deps.db, session);
     const t = at ? Date.parse(at) : Number.NaN;
     if (!at || !Number.isFinite(t) || now.getTime() - t > LISTENING_GRACE_MS) return undefined;
     return { at, until: new Date(t + LISTENING_GRACE_MS).toISOString() };

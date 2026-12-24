@@ -74,7 +74,8 @@ test("a real job beside a queue read gets the same words, and nothing says which
   // Core can't tell a test run plus a queue list from a queue wait, so Studio can't either: the label stays, the read is said as a read.
   const row = buildModel({ hereName: "Bench", agents: [agent({ background: checkedNow(15_000) })] }).rows[0];
   assert.equal(row.words, BG_WORDS.state);
-  assert.match(row.stateTitle ?? "", new RegExp(`^${BG_WORDS.why.replace(/[.]/g, "\\.")} Queue checked 1[56] seconds ago\\.$`));
+  // The hover is the why, then the queue line, compared as text: no pattern, so nothing in it needs escaping.
+  assert.ok([15, 16].some((s) => row.stateTitle === `${BG_WORDS.why} Queue checked ${s} seconds ago.`), row.stateTitle);
 });
 
 test("the queue check expires while the shell is still live: the label stays; the queue line goes, even from a kept read", () => {
@@ -150,6 +151,19 @@ test("the agent pages draw the note in their own slot and redraw it with the sta
   assert.match(paired, /if \(!Object\.hasOwn\(now, "background"\)\) delete a\.background;/, "a paired agent's ended shell is taken off on its fresh read");
 });
 
+test("the agent page's note follows its asks: an open ask makes the state Needs you, and the note goes", async () => {
+  const fs = await import("node:fs");
+  const page = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(page, /idleNow = \(\) => headState\(a, asks\)\.kind === "idle"/, "the note asks the same question as the chip, with its asks");
+  assert.match(page, /needs\.then\(\(d\) => \{[^\n]*asks = asksFrom\(d\); chip\(\); drawBackground\(\); \}\);/, "redrawn when Needs you first answers");
+  assert.match(page, /asks = asksFrom\(d\); chip\(\); onAsks\(d\); drawBackground\(\);/, "and on every later read of it");
+  // And what that question answers: the same agent is Idle with no ask, and isn't once it asks something.
+  const { headState } = await import("../web/places/agents/agent-page.mjs");
+  const a = agent({ background: {} });
+  assert.equal(headState(a, new Map()).kind, "idle");
+  assert.notEqual(headState(a, new Map([[a.id, { at: "2026-12-23T11:50:00.000Z" }]])).kind, "idle");
+});
+
 test("Work: Core's pickup evidence rides on the item, and a row working on the background-shell grace says why", () => {
   const ev = "owner idle at prompt with a live background shell; no queue change for 12 min (grace 60 min)";
   assert.deepEqual(pickupOf({ pickup: { state: "working", grace: "background-shell", evidence: ev } }), { state: "working", grace: "background-shell", evidence: ev });
@@ -160,4 +174,89 @@ test("Work: Core's pickup evidence rides on the item, and a row working on the b
   assert.deepEqual(progressOf(item), { words: `In progress · ${WKWORDS.background}`, tone: "", bar: null });
   assert.equal(progressOf({ open: true, state: "in-progress" }).words, "In progress", "control: no grace, as before");
   assert.equal(progressOf(item, { paused: true }).words, "In progress · paused at a prompt", "a prompt it's paused at says more");
+});
+
+// A paired machine's agent page, mounted as agent-usage-limit.test.mjs mounts it: its note and chip drawn into slots.
+const { toHtml } = await import("./browser/tpl-string.mjs");
+const flushAll = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+const slot = () => { const s = { html: "" }; s._$litPart$ = { _$AI: (v) => { s.html = toHtml(v); }, _$AN: () => {} }; return s; };
+const farAgent = () => ({ seat: "build@team", name: "Builder", app: "claude-code", rig: "team", pod: "dev", state: "running", activity: "idle", lastActivity: "2026-12-23T11:30:00.000Z", background: {} });
+async function mountPaired(t, api) {
+  const { machineAgent, forgetMachines } = await import("../web/places/agents/machines.mjs");
+  forgetMachines();   // this page's kept machine reads, from earlier tests
+  const note = slot(), chip = slot();
+  const el = { innerHTML: "", dataset: {}, addEventListener() {}, querySelector: (q) => (q === "[data-background-slot]" ? note : q === "[data-machine-chip]" ? chip : null) };
+  el.ownerDocument = { createElement: () => ({ style: {}, parentNode: null, _$litPart$: { _$AI: (v) => { el.innerHTML = toHtml(v); }, _$AN: () => {} } }) };
+  el.replaceChildren = (root) => { if (root) root.parentNode = el; };
+  const ctx = { workspace: "Bench", href: () => "/x", go() {}, has: () => false, api };
+  const ui = { APP: { "claude-code": "Claude Code" }, stateWord: () => "", missing: (s) => s, terminal: null, conversation: () => {}, tabsLabel: "Agent" };
+  const ac = new AbortController(); t.after(() => ac.abort());
+  await machineAgent(el, { agent: "m:box2:build@team", tab: "about" }, ctx, ac.signal, ui);
+  await flushAll();
+  return { noteSays: () => note.html.includes(BG_WORDS.why), chipSays: () => chip.html.includes(BG_WORDS.state) };
+}
+
+test("a paired agent's page: an ask that arrives makes the state Needs you, and the note goes", async (t) => {
+  const list = { ok: true, machine: { id: "box2", name: "Box two" }, agents: [farAgent()] };
+  let answerNeeds = (/** @type {any} */ _d) => {};
+  const needs = new Promise((r) => { answerNeeds = r; });
+  const page = await mountPaired(t, async (p) => (String(p).startsWith("/api/places/machines/box2/agents") ? list : String(p).startsWith("/api/places/needs/items") ? needs : { items: [] }));
+  assert.ok(page.noteSays(), "idle with a background command, before Needs you answers: the note");
+  answerNeeds({ items: [{ machine: "box2", from: { kind: "agent", address: "build@team" }, updatedAt: "2026-12-23T11:50:00.000Z", title: "Which branch?" }] });
+  await flushAll();
+  assert.ok(!page.chipSays(), "the chip reads Needs you");
+  assert.ok(!page.noteSays(), "and the note goes with it");
+});
+
+test("a paired agent's page keeps the background command only while a live read shows it: a kept copy, a read without it, or a failed read takes it off", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const live = () => ({ ok: true, machine: { id: "box2", name: "Box two" }, agents: [farAgent()] });
+  let answer = /** @type {any} */ (live()), fail = false;
+  const page = await mountPaired(t, async (p) => {
+    if (String(p).startsWith("/api/places/machines/box2/agents")) { if (fail) throw new Error("unreachable"); return answer; }
+    return { items: [] };
+  });
+  const read = async (/** @type {any} */ next) => { answer = next; t.mock.timers.tick(10_000); await flushAll(); };
+  assert.ok(page.noteSays() && page.chipSays(), "a live read with the shell: the note and the chip say it");
+  // The machine can't be read now: the host answers its kept copy (readAt), which still carries the old shell.
+  await read({ ...live(), readAt: "2026-12-23T11:58:00.000Z", why: "Box two can't be reached right now." });
+  assert.ok(!page.noteSays(), "a kept copy can't vouch for it: no note");
+  assert.ok(!page.chipSays(), "and the chip stops saying it");
+  await read(live());
+  assert.ok(page.noteSays() && page.chipSays(), "control: the next live read with the shell puts both back");
+  await read({ ok: true, machine: { id: "box2", name: "Box two" }, agents: [] });
+  assert.ok(!page.noteSays() && !page.chipSays(), "a read without this agent (even the kept copy has expired): neither says it");
+  await read(live());
+  assert.ok(page.noteSays(), "back again");
+  fail = true; t.mock.timers.tick(10_000); await flushAll();
+  assert.ok(!page.noteSays() && !page.chipSays(), "a failed read: neither says it");
+});
+
+test("a slice page's items carry Core's pickup evidence, as the other item paths do", async (t) => {
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const { handle } = await import("../server/places/work.mjs");
+  const { _closeStores, _resetAgents } = await import("../server/places/lib/context.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bg-slice-"));
+  t.after(() => { _closeStores(); _resetAgents(); fs.rmSync(root, { recursive: true, force: true }); });
+  const files = { "alpha/project.yaml": "schema: openrig.project/v0alpha1\nmetadata:\n  id: alpha\n",
+    "alpha/missions/photos/mission.yaml": "schema: openrig.mission/v0alpha1\nmetadata:\n  id: M.1\ncomposition:\n  slices:\n    - ref: slices/a/slice.yaml\n",
+    "alpha/missions/photos/slices/a/SPEC.md": "---\nid: S.1\n---\n# Photos\n## Requirements\n- R1 Keep the photo.\n",
+    "alpha/missions/photos/slices/a/slice.yaml": "execution:\n  depends_on: []\n" };
+  for (const [p, s] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), s); }
+  const ev = "owner idle at prompt with a live background shell; no queue change for 12 min (grace 60 min)";
+  const tags = ["project:alpha", "mission:M.1", "slice:S.1"];
+  const rows = [{ qitemId: "qitem-bg-shell", summary: "Invented work under a background shell", state: "in-progress", tags, destinationSession: "impl@invented", tsUpdated: "2026-12-23T11:48:00Z",
+    pickup: { state: "working", grace: "background-shell", evidence: ev } },
+  { qitemId: "qitem-bg-none", summary: "Invented work with no pickup record", state: "pending", tags, destinationSession: "impl@invented", tsUpdated: "2026-12-23T11:48:00Z" }];
+  const cfg = { daemon: "http://invented", dataDir: path.join(root, ".data"), daemonId: "invented-bg-slice", roots: { work: root } };
+  let body;
+  await handle({ method: "GET", url: "http://x/api/places/work/plan?mission=photos&slice=a" }, {}, { path: "/plan", viewer: { owner: true, entityId: "maya" }, cfg,
+    json: (_r, _s, b) => { body = b; return true; },
+    daemon: async (p) => { const u = new URL(p, "http://fake"); if (u.pathname !== "/api/queue/list") return { status: 200, body: [] };
+      let r = rows; for (const tag of u.searchParams.getAll("tag")) r = r.filter((x) => x.tags.includes(tag)); return { status: 200, body: r }; } });
+  assert.equal(body?.ok, true, body?.why);
+  const byId = new Map((body.slice.items ?? []).map((i) => [i.id, i]));
+  assert.deepEqual(byId.get("qitem-bg-shell")?.pickup, { state: "working", grace: "background-shell", evidence: ev }, "the slice page's item has Core's evidence");
+  assert.equal(progressOf(byId.get("qitem-bg-shell")).words, `In progress · ${WKWORDS.background}`, "so its line says why it reads in progress");
+  assert.ok(byId.has("qitem-bg-none") && !Object.hasOwn(byId.get("qitem-bg-none"), "pickup"), "control: a row Core sent no pickup for has none");
 });

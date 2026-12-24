@@ -352,7 +352,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const drawLimit = followLimit(a, (line) => { if (limitSlot) render(line && !a.about?.signinNeeded ? html`<p class="v2a-note" role="status" data-limit>${line}</p>` : nothing, limitSlot); }, signal);
     // Idle with a background command still running (#5293): why the chip says no more, and its last queue check while Core's window holds
     // (followBackground keeps the seconds current and takes the line off when the window ends). Only while the state is Idle.
-    const bgSlot = el.querySelector("[data-background-slot]"), idleNow = () => headState(a).kind === "idle";
+    const bgSlot = el.querySelector("[data-background-slot]"), idleNow = () => headState(a, asks).kind === "idle";
     const drawBackground = followBackground(a, (note) => { if (bgSlot) render(note ? html`<div class="v2a-note" role="status" data-background><p>${note.why}</p>${
       note.queue ? html`<p class="sub" data-queue-check>${note.queue}</p>` : nothing}</div>` : nothing, bgSlot); }, signal, idleNow);
     // The header's sign-in line goes once Accounts reads that provider as signed in (the Conversation's own line reads the same answer), and
@@ -381,14 +381,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
     const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
     chip();
-    needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); });
+    needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); drawBackground(); });
     // An inline answer or Later changes Needs you without leaving this page. Read its current result: an answer may leave another
     // question open, so neither deleting the ask locally nor keeping the original snapshot says the truth.
     let askRead = 0, onAsks = (/** @type {any} */ _d) => {};
     const refreshAsks = async () => {
       const read = ++askRead, d = await ctx.api("/api/places/needs/items", { signal, fresh: true }).catch(() => null);
       if (signal.aborted || read !== askRead || d?.ok === false || !Array.isArray(d?.items)) return;
-      asks = asksFrom(d); chip(); onAsks(d);
+      asks = asksFrom(d); chip(); onAsks(d); drawBackground();
     };
     // Its asks follow live (a card stayed "Asking you" after Allow once, and a new prompt's card waited for a reload): read again when
     // Core's state moves (onState below) and on Needs you's own clock while the page is visible (10 s in use, 30 s idle). The host serves

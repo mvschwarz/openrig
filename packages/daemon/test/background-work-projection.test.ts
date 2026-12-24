@@ -79,6 +79,24 @@ describe("#5293 the background shell in the node inventory", () => {
     expect(st).not.toHaveProperty("backgroundWork");
   });
 
+  it("a check-in recorded under another current address of the seat is the seat's own", () => {
+    // An attached seat's physical session name differs from its logical address, and the list route records whichever
+    // spelling the reader sent.
+    const db = createFullTestDb(); dbs.push(db);
+    db.prepare("INSERT INTO rigs (id,name) VALUES ('rig','rig')").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker','rig','dev.worker','claude-code','/tmp')").run();
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,startup_status,created_at) VALUES ('session','worker','worker-term','running','ready','2026-01-01 00:00:00')").run();
+    db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('b','worker','worker-term','%1')").run();
+    const [entry] = getNodeInventory(db, "rig");
+    const other = entry!.canonicalSessionName === "worker-term" ? "dev-worker@rig" : "worker-term";
+    expect(other).not.toBe(entry!.canonicalSessionName);
+    checkIn(db, "2026-12-23T11:59:20.000Z", other);
+    const [out] = attachTerminalActivityAndWork([entry!], { db, now: NOW,
+      seatActivity: { getSeatActivity: () => null, getSeatStateBySession: () => arbitrated({ backgroundWork: SHELL }) } as never });
+    expect(out!.activityState).toMatchObject({ backgroundWork: SHELL,
+      queueCheck: { at: "2026-12-23T11:59:20.000Z", until: "2026-12-23T12:01:20.000Z" } });
+  });
+
   it("another seat's check-in isn't this seat's", () => {
     const db = fixture(); checkIn(db, "2026-12-23T11:59:50.000Z", "other@rig");
     expect(project(db, arbitrated({ backgroundWork: SHELL }))).not.toHaveProperty("queueCheck");

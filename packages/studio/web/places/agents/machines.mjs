@@ -277,18 +277,23 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const bgSlot = el.querySelector("[data-background-slot]");
   const drawBackground = followBackground(a, (note) => { if (bgSlot) render(note ? html`<div class="v2a-note" role="status" data-background style="padding:0 24px"><p>${note.why}</p>${
     note.queue ? html`<p class="sub" data-queue-check>${note.queue}</p>` : nothing}</div>` : nothing, bgSlot); }, signal, () => stateNow().kind === "idle");
-  Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); }).catch(() => {});
+  Promise.resolve(ctx.api("/api/places/needs/items", { signal })).then((d) => { if (signal.aborted) return; asks = new Map([...asksFrom(d)].map(([k, v]) => [k, v?.at ?? ""])); chip(); drawBackground(); }).catch(() => {});
   // A stop the Terminal hears changes what the note may say (limitLine says nothing for a stop), so both follow it.
   el.addEventListener("agent-state", () => { chip(); drawLimit(); drawBackground(); }, { signal });
   // Its state (the chip and the usage-limit note) is read again, fresh, every PAIRED_STATE_MS while the page is visible, on every tab, as a
   // local agent's follows its seat (the chip kept 'Idle' through a 45 s task, a stop or start showed only after a reload, and a limit with no
   // stated reset stayed after the agent resumed).
   const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
-    const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
+    if (signal.aborted) return;
+    const now = d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
     // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
     // So is a background command that ended (#5293).
-    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; if (!Object.hasOwn(now, "background")) delete a.background; Object.assign(a, now); chip(); drawLimit(); drawBackground(); }
-  }).catch(() => {});
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; if (!Object.hasOwn(now, "background")) delete a.background; Object.assign(a, now); drawLimit(); }
+    // A kept copy (readAt: the machine can't be read now) or a read without this agent can't vouch for a background command, so neither
+    // the chip nor the note keeps claiming one this page can no longer see.
+    if (!now || d?.readAt) delete a.background;
+    chip(); drawBackground();
+  }).catch(() => { if (signal.aborted) return; delete a.background; chip(); drawBackground(); });
   const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
   signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
   // Watch by default, Type on choice, as a local terminal; no size poll (its pane size isn't known here, and the view says so).
