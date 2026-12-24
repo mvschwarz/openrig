@@ -68,6 +68,18 @@ describe("rig skill loadout --seat", () => {
     expect(logs).toContain(lineLine);
   });
 
+  it("#3245: says the router is a file to read when the seat loads no plugin", async () => {
+    process.env["OPENRIG_SESSION_NAME"] = "dev-impl@team";
+    const router = { id: "openrig-seat-router", path: "/s/r/SKILL.md", written: true };
+    const { deps } = makeDeps({ status: 200, data: { ...inspection, router: { ...router, readAsFile: true }, bootstrapLine: null } });
+    await skillCommand(deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+    const line = "            a file to read, not an installed skill: launch.claude_sideload is off, so this seat loads no plugin";
+    expect(logs).toContain(line);
+    logs.length = 0;
+    await skillCommand(makeDeps({ status: 200, data: { ...inspection, router, bootstrapLine: null } }).deps).parseAsync(["node", "rig", "loadout", "--seat", "self"]);
+    expect(logs).not.toContain(line);
+  });
+
   describe("a skill file OpenRig couldn't index is named with the parser's reason, never silently missing", () => {
     const bad = { path: "/s/skills/tour-guide/SKILL.md", reason: "frontmatter YAML parse error: Nested mappings are not allowed in compact mappings at line 2, column 14" };
     const unread = { path: "/s/skills/locked/SKILL.md", reason: "SKILL.md read error: EACCES: permission denied" };
