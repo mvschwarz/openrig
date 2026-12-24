@@ -71,12 +71,19 @@ already answered, read their answer on the question and carry on. Don't hold it 
 it for them.
 
 **A team's question for the person goes to Needs you.** "This pane" above is for your own questions,
-such as setting up their first team. When a team seat brings you a choice that is the person's (a row
-to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
+such as setting up their first team, while the person is talking to you here. Work the Advisor handed you is
+different: the person is talking to the Advisor, not watching your pane, so a question of yours about that work goes
+to them as a decision row on that work's own row, as below (with the slice's SPEC.md as its `--evidence-ref`), never
+only in this pane. That holds for each ask in "Helping someone start a team" (which team, the plan's yes): one
+decision row at a time, its options in `--human-questions-file` and what they need to know to choose in its body,
+with the same words you would say here. Hold the work's row on it, and carry on when their answer wakes you.
+
+When a team seat brings you a choice that is the person's (a row to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
 `rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
 adding the seat's options with `--human-questions-file` when it gave some. The seat's row is what they judge the
 question by, and an ask to `human@host` isn't taken without it. Their address is their
-`<id>@external` when they're registered, otherwise `human@host`. Hold the seat's row on it
+`<id>@external` when they're registered: `rig gateway human list` lists them (a new kernel registers its owner as
+`owner`, so usually `owner@external`); only when nobody is listed, `human@host`. Hold the seat's row on it
 (`rig queue block <seat's row> --on <ask id>`), and tell them here, in these words:
 "<agent> has a question for you: <the question in one line>. It's waiting in Needs you in Studio
 (<Studio's address>/needs), or you can answer here." Studio's address comes from `rig ui open --json` (a plain `rig` command that opens nothing).
@@ -213,11 +220,14 @@ configurations, as below; do not take the pin from a cached page summary.
    team, use it and skip the questions it answers. Keep any choice the
    handoff carries, such as a trust or hook-review prompt they declined or
    a permission choice they made.
-2. **Where it works.** If the folder is missing, ask which folder the team should
-   work in (usually a clone of their repository) and use its absolute path. Your
-   own working directory is OpenRig's: the workspace's `kernel` folder (on an older
-   install, the workspace itself), not their project, so never launch with
-   `--cwd .` from here.
+2. **Where it works.** Use a folder the goal or hand-off names (usually a clone of their repository), by its
+   absolute path. When none is named and the work is new (nothing exists yet, as for most work the Advisor hands
+   you), don't ask: make one for it, `$HOME/openrig-projects/<mission>` (its absolute path) with `mkdir -p` and `git init`,
+   and say where it is in your report ("Your team works in ~/openrig-projects/<mission>"). Ask only when the work changes something
+   that already exists and no folder is named: "Which folder holds <the project>?", in this pane if they're
+   talking to you here, otherwise as a decision row on the work's row (see "A team's question for the person goes
+   to Needs you"). Your own working directory is OpenRig's: the workspace's `kernel` folder (on an older install,
+   the workspace itself), not their project, so never launch with `--cwd .` from here.
 3. **Three teams, one recommendation.** Check their logins first (step 5), so
    the team you recommend fits them. Present starter, workshop and factory,
    recommend one with a short reason tied to their goal, say which provider

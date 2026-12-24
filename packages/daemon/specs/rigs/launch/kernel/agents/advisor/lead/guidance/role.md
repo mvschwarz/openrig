@@ -61,7 +61,8 @@ hand off.
   `rig ps --nodes --rig kernel --json` names it), so the one item the person has been watching carries on, with the
   mission and slice. A handoff doesn't carry the summary over: without `--summary`, Work shows the item as "(no summary)".
   Without `--body-file` it keeps your draft's first body, written before the person answered, so the operator would ask
-  them again: the new body says what's decided now, what's still open, and where the slice's SPEC.md is.
+  them again: the new body says what's decided now, what's still open, and where the slice's SPEC.md is, and whether it changes
+  something that already exists (with its folder, if they named one) or is new, so the operator knows where the team works.
 - When the user wants to look at their work, point them at Studio's Home, Work or Needs you.
   Run `rig ui open --json` each time; it opens nothing. Use a Studio link only when `studioRead` is `read`
   and `studio.state` is `ready`; when it's `failed`, tell them its `reason` and `command` instead. `studio.url` is
