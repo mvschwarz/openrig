@@ -530,6 +530,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             ? Object.entries(rawFps as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string")
             : [];
           const primaryFp = fps.find(([rowId]) => rowId === primary)?.[1] ?? null;
+          const targets: Array<[string, string | null]> = fps.length > 0
+            ? (fps.some(([rowId]) => rowId === primary) ? fps : [[primary, primaryFp], ...fps])
+            : [[primary, primaryFp]];
           const phase = typeof n["deliveryInputPhase"] === "string" ? n["deliveryInputPhase"] : null;
           const attemptAtMs = historyRecordedAt(e.historyId) ?? Date.parse(e.evaluatedAt);
           const attemptAtIso = Number.isFinite(attemptAtMs) ? new Date(attemptAtMs).toISOString() : e.evaluatedAt;
@@ -558,21 +561,27 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           }
           if (e.deliveryStatus === "retained") {
             const heldReason = String(n["retainedReason"] ?? "retained");
-            appendOnce(primary, `${DEPENDENCY_WAIT_HELD_PREFIX} ${key}; ${genPart}${primaryFp ? `wait ${primaryFp}; ` : ""}at ${attemptAtIso}; reason: ${heldReason}`);
+            for (const [rowId, fp] of targets) {
+              appendOnce(rowId, `${DEPENDENCY_WAIT_HELD_PREFIX} ${key}; ${genPart}${fp ? `wait ${fp}; ` : ""}at ${attemptAtIso}; reason: ${heldReason}`);
+            }
             return;
           }
           const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
           if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) return;
           if (isRefusedInteractive(reason)) {
             // Skip prompt-refusal recovery on healthy held rows; pace retries by owner_min_interval_s.
-            appendOnce(primary, `${DEPENDENCY_WAIT_HELD_PREFIX} ${key}; ${genPart}${primaryFp ? `wait ${primaryFp}; ` : ""}at ${attemptAtIso}; reason: destination at interactive prompt`);
+            for (const [rowId, fp] of targets) {
+              appendOnce(rowId, `${DEPENDENCY_WAIT_HELD_PREFIX} ${key}; ${genPart}${fp ? `wait ${fp}; ` : ""}at ${attemptAtIso}; reason: destination at interactive prompt`);
+            }
             return;
           }
           const typedNoInput = phase === "not_reached" && n["deliveryCode"] === "retained_quota_full";
           const terminal = phase === "not_reached" && n["deliveryCode"] === "terminal_seat";
           const retEnc = typeof n["encodedRetentionState"] === "string" ? `retention-state ${n["encodedRetentionState"]}; ` : "";
           const admission = typedNoInput ? QUOTA_NO_INPUT : terminal ? TERMINAL_NO_INPUT : "; detail:";
-          appendOnce(primary, `${DEPENDENCY_WAIT_FAILED_PREFIX} ${key}; ${genPart}${retEnc}${primaryFp ? `wait ${primaryFp}; ` : ""}at ${attemptAtIso}${admission} ${reason}`);
+          for (const [rowId, fp] of targets) {
+            appendOnce(rowId, `${DEPENDENCY_WAIT_FAILED_PREFIX} ${key}; ${genPart}${retEnc}${fp ? `wait ${fp}; ` : ""}at ${attemptAtIso}${admission} ${reason}`);
+          }
         };
 
         const latestRows = new Set<string>();

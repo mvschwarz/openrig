@@ -1213,4 +1213,90 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(mixed.deliveries[0]!.message).toContain(waitingId);
     expect(mixed.deliveries[0]!.message).toContain("no actionable work; this held task is waiting on another open task");
   });
+
+  it.each([
+    {
+      label: "retained",
+      prefix: DEPENDENCY_WAIT_HELD_PREFIX,
+      firstDelivery: () => ({ status: "retained" as const, error: "busy" }),
+    },
+    {
+      label: "interactive-refusal",
+      prefix: DEPENDENCY_WAIT_HELD_PREFIX,
+      firstDelivery: () => ({
+        status: "failed" as const,
+        inputPhase: "not_reached" as const,
+        error: `Refused: '${OWNER}' is at an interactive prompt`,
+      }),
+    },
+    {
+      label: "pre-input-failure",
+      prefix: DEPENDENCY_WAIT_FAILED_PREFIX,
+      firstDelivery: () => ({
+        status: "failed" as const,
+        inputPhase: "not_reached" as const,
+        error: "pane temporarily unavailable",
+      }),
+    },
+  ])("preserves retry pacing on every covered wait after primary closes and history evicts ($label)", async ({ prefix, firstDelivery }) => {
+    const h = make({ contextYaml: "  owner_min_interval_s: 600\n" });
+    const w1 = await createBlockedOnTask(h.repo, {
+      waitingSummary: "Wait A",
+      continuation: "finish A",
+    });
+    const w2 = await createBlockedOnTask(h.repo, {
+      waitingSummary: "Wait B",
+      depOwner: PEER,
+      continuation: "finish B",
+    });
+    const [primaryId, secondaryId] = [w1.waitingId, w2.waitingId].sort();
+
+    let attempts = 0;
+    h.setDeliver(async (req) => {
+      attempts += 1;
+      if (attempts === 1) return firstDelivery();
+      h.deliveries.push(req);
+      return { status: "ok", fact: { fact: "accepted" } };
+    });
+
+    // Attempt 1 covers both waits and lands in the retriable non-delivered branch.
+    await h.tick();
+    expect(attempts).toBe(1);
+
+    // Reconcile on the next scan inside owner_min_interval_s: both waits receive the paced attempt note.
+    h.advance(60_000);
+    expect((await h.tick()).outcome.action).toBe("skip");
+    expect(attempts).toBe(1);
+    for (const id of [primaryId!, secondaryId!]) {
+      expect(h.repo.listTransitions(id).some((t) => t.transitionNote?.startsWith(prefix))).toBe(true);
+    }
+
+    // Complete primary wait and push >25 newer history rows so the original attempt is evicted from recent(25).
+    h.repo.update({ qitemId: primaryId!, actorSession: OWNER, state: "done", closureReason: "no-follow-on" });
+    for (let i = 0; i < 30; i++) {
+      h.advance(1_000);
+      h.history.record({
+        jobId: h.jobId,
+        evaluatedAt: new Date(Date.now()).toISOString(),
+        outcome: "skipped",
+        skipReason: `evict-${i}`,
+        evaluationNotes: { filler: i },
+      });
+    }
+    expect(h.history.listForJob(h.jobId, 25).every((e) => e.deliveryStatus === null)).toBe(true);
+
+    // Still within owner_min_interval_s (600s from attempt 1): secondary wait must stay paced from its own transition note.
+    h.advance(60_000);
+    expect((await h.tick()).outcome.action).toBe("skip");
+    expect(attempts).toBe(1);
+
+    // Once owner_min_interval_s elapses, secondary wait retries and delivers cleanly.
+    h.advance(500_000);
+    const retry = await h.tick();
+    expect(retry.outcome.action).toBe("send");
+    expect(attempts).toBe(2);
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]!.message).toContain(secondaryId!);
+    expect(h.deliveries[0]!.message).not.toContain(primaryId!);
+  });
 });
