@@ -256,8 +256,10 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
   const known = ctx?.availability === "known";
   const sessionMissing = node.identityVerdict?.reason === "session_missing"
     || node.identityVerdict?.reason === "session_missing_tmux_unavailable";
-  const identityDownranked = node.identityVerdict?.verdict === "mismatch"
-    || (node.identityVerdict?.verdict === "pane_missing" && !sessionMissing);
+  // As the daemon's lifecycle does (deriveNodeLifecycleState), a mismatched or missing pane down-ranks only a running
+  // session: a detached seat keeps its last identity observation, and that seat is down, not in need of attention.
+  const identityDownranked = node.sessionStatus === "running" && (node.identityVerdict?.verdict === "mismatch"
+    || (node.identityVerdict?.verdict === "pane_missing" && !sessionMissing));
   return {
     needsAttention: node.needsAttention ?? null,
     arbitratedNeedsInput: node.arbitratedNeedsInput ?? null,
