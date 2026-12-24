@@ -123,6 +123,25 @@ describe("scope approve sends the resolved missions root (#995)", () => {
     expect(posted[0]!.body.scopePath).toBe("release-0.5.0");
   });
 
+  it("lists no other catalogued project for a mission approved by its absolute path", async () => {
+    // A catalog beside the other workspace, so the configured root's command lists it as another project.
+    const catalog = path.join(path.dirname(otherWs.workRoot), "workspace.yaml");
+    fs.writeFileSync(catalog, "schema: openrig.workspace/v0alpha1\nprojects:\n  - id: other\n    root: work\n", "utf8");
+    vi.stubEnv("OPENRIG_WORKSPACE_CATALOG_PATH", catalog);
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...parts: unknown[]) => { lines.push(parts.map(String).join(" ")); });
+    try {
+      await run(["mission", "approve", path.join(otherWs.missionsRoot, "release-0.5.0"), "--scope", "delivery"]);
+      expect(lines.join("\n")).not.toContain("Also catalogued");
+      // By name, on the configured root, the other project is listed as before.
+      lines.length = 0;
+      await run(["mission", "approve", "release-0.5.0", "--scope", "delivery"]);
+      expect(lines.join("\n")).toContain("Also catalogued, not used here: project other");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("sends the configured root when no workspace is named", async () => {
     const r = await run(["mission", "approve", "release-0.5.0", "--scope", "delivery"]);
 

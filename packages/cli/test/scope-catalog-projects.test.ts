@@ -245,6 +245,16 @@ describe("rig scope with a mission in another catalogued project", () => {
     expect(full.stderr).not.toContain("Also catalogued");
   });
 
+  it("lists no other project when slice ls --mission or audit --mission is given a mission's absolute path", async () => {
+    const abs = path.join(habits, "missions", "habit-tracker");
+    const ls = await run(["slice", "ls", "--mission", abs]);
+    expect(ls.exitCode, ls.stderr).toBe(0);
+    expect(ls.stderr).not.toContain("Also catalogued");
+    // audit reads --mission under the selected root, so an absolute one isn't found there; it still lists no other project.
+    const audit = await run(["audit", "--mission", abs]);
+    expect(audit.stderr).not.toContain("Also catalogued");
+  });
+
   it("creates a mission where mission show then finds it, when the named workspace is a project folder called missions", async () => {
     const plans = path.join(root, "missions");
     writeFile(path.join(plans, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: plans\nmissions:\n  root: work\n");

@@ -343,7 +343,8 @@ function buildSliceLsCommand(): Command {
       }
       const withQueue = Boolean(opts.withQueue) || derivedFilter !== null;
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace,
+          quietOtherProjects: typeof opts.mission === "string" && path.isAbsolute(opts.mission) });
         const missions = opts.mission
           ? [findMission(missionsRoot, opts.mission)]
           : listMissions(missionsRoot);
@@ -1777,7 +1778,8 @@ function buildAuditCommand(): Command {
       const out = makeStdout();
       const json = Boolean(opts.json);
       try {
-        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace });
+        const missionsRoot = resolveMissionsRoot({ override: getOpts(command).workspace,
+          quietOtherProjects: typeof opts.mission === "string" && path.isAbsolute(opts.mission) });
         const { classifyScopeItem, SLICE_DIRECTORY_NAME } = await import("../lib/scope/scope-audit.js");
         const missionName = opts.mission as string;
 
@@ -2807,7 +2809,7 @@ function buildApproveCommand(tier: "slice" | "mission"): Command {
         const missionsRoot = resolveMissionsRoot({
           override: getOpts(command).workspace,
           strictOverride: true,
-          ...(tier === "slice" ? { targetPath: target } : {}),
+          ...(tier === "slice" ? { targetPath: target } : { quietOtherProjects: path.isAbsolute(target) }),
         });
         let scopeAbsPath: string;
         if (tier === "slice") {
