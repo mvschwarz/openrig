@@ -106,7 +106,9 @@ describe("web UI default off (ui.enabled)", () => {
 
   // An agent's app request (rig studio drive|focus|annotate): behind the owner's bearer, as the seat its transport header names, carried
   // to Studio's agent-write path with the key Studio was given, and Studio's answer handed back as it came.
-  it("carries an agent's drive, focus and annotations to Studio with the daemon's key and the seat, behind the bearer", async () => {
+  // Gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
+  // so the seat its transport header names is the caller, on a daemon with an operator token too.
+  it("carries an agent's drive, focus and annotations to Studio with the daemon's key and the seat, with no operator bearer", async () => {
     const seen: Array<{ method?: string; url?: string; key?: string | string[]; seat?: string | string[]; body: string }> = [];
     const studio = http.createServer((req, res) => {
       let body = ""; req.on("data", (c: Buffer) => { body += c.toString(); });
@@ -120,7 +122,10 @@ describe("web UI default off (ui.enabled)", () => {
     const app = createApp(deps);
     const auth = { Authorization: `Bearer ${TOKEN}`, "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" };
     const drive = "http://127.0.0.1/api/studio/apps/quickstart/drive";
-    expect((await app.request(drive, { method: "POST", body: "{}" })).status).toBe(401);
+    // This daemon has an operator token, and the seat sends none: its request reaches Studio, as its queue writes do.
+    const seatOnly = await app.request(drive, { method: "POST", headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" }, body: "{}" });
+    expect(seatOnly.status).toBe(200);
+    seen.length = 0;
     const r = await app.request(drive, { method: "POST", headers: auth, body: JSON.stringify({ open: { team: "cafe" } }) });
     expect([r.status, await r.json()]).toEqual([200, { ok: true, gen: 3 }]);
     expect(seen).toEqual([{ method: "POST", url: "/api/studio/agent-write/quickstart/drive", key: "k-daemon", seat: "dev-impl@team", body: '{"open":{"team":"cafe"}}' }]);

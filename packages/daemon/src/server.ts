@@ -959,11 +959,11 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.route("/api/rigs", rigsRoutes);
-  // An agent drives, focuses and annotates this machine's apps (rig studio drive|focus|annotate): behind this daemon's bearer, as the seat
-  // its transport header names, carried to Studio's agent-write path with the key Studio was given at start. Studio checks the seat is
-  // live and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
-  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb",
-    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+  // An agent drives, focuses and annotates this machine's apps (rig studio drive|focus|annotate), as the seat its transport header names,
+  // gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
+  // so this takes none. It's carried to Studio's agent-write path with the key Studio was given at start; Studio checks the seat is live
+  // and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
+  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb", async c => {
       // A browser page never acts as an agent, even one at this daemon's own address: browsers send an Origin or Sec-Fetch-Site
       // (a same-origin GET too); the CLI's request carries neither.
       if (c.req.header("origin") !== undefined || c.req.header("sec-fetch-site") !== undefined) {
