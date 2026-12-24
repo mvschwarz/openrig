@@ -268,7 +268,8 @@ Enabling capture again requires a separately authorized daemon start with a new
 destination; enabling the local provider experiment does not enable capture.
 The file is exclusively created with mode 0600. An existing file is refused,
 never overwritten, appended, rotated or deleted. A restart requires a new selected
-destination. Private-file creation currently requires POSIX ownership support.
+destination. On native Windows, the parent directory must be owned by and open only to the
+current user, and the file is created with a current-user-only access list in place of mode 0600.
 
 The hot path only performs bounded synchronous enqueue work; it never awaits disk
 or drain completion. Slow sinks leave one drain pending; concurrent drains do not
