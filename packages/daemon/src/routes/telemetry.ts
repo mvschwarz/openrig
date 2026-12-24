@@ -8,12 +8,15 @@ import { queryUsageSeries, computeTopBurn, computeCostView } from "../domain/usa
 import { readTelemetryPage, TelemetryInputError, type TelemetrySource, type TelemetryStream } from "../domain/finite-telemetry.js";
 import { timeBoundAdvisory } from "../domain/time-bound-advisory.js";
 import { SQL_LIMIT_BOUND } from "./query-limit.js";
+import { readRigOverhead, OverheadInputError, TranscriptTurnCache } from "../domain/coordination-overhead-reader.js";
 
 export interface TelemetryRouteDeps {
   db: () => Database;
   /** injectable clock so tests and VM seeds are deterministic */
   nowIso?: () => string;
   source?: TelemetrySource;
+  /** One cache per daemon, so a live view re-reads only what each transcript appended. */
+  overheadCache?: TranscriptTurnCache;
 }
 
 export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
@@ -33,6 +36,25 @@ export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
       }
     });
   }
+
+  // Coordination overhead for one rig, from the native transcripts Core records for its seats: counts only, no text.
+  const overheadCache = deps.overheadCache ?? new TranscriptTurnCache();
+  app.get("/overhead", (c) => {
+    const rig = c.req.query("rig");
+    if (!rig) return c.json({ code: "overhead_invalid_request", error: "rig is required (a rig name or id)" }, 400);
+    const bucketsRaw = c.req.query("buckets");
+    try {
+      const out = readRigOverhead(deps.db(), rig, overheadCache, {
+        since: c.req.query("since"), until: c.req.query("until"), now,
+        buckets: bucketsRaw === undefined ? undefined : Number(bucketsRaw),
+      });
+      if (!out) return c.json({ code: "overhead_rig_not_found", error: `no rig "${rig}"` }, 404);
+      return c.json(out);
+    } catch (error) {
+      if (error instanceof OverheadInputError) return c.json({ code: "overhead_invalid_request", error: error.message }, 400);
+      return c.json({ code: "overhead_read_unavailable", error: "Coordination overhead could not be read." }, 503);
+    }
+  });
 
   app.get("/usage/series", (c) => {
     const seat = c.req.query("seat") || undefined;

@@ -31,6 +31,32 @@ interface Page {
         gapCount: number;
     };
 }
+interface OverheadShares { total: number; P: number; C: number; O: number; H: number; overhead: number }
+interface OverheadReading {
+    rig: { name: string };
+    window: { since: string; until: string | null };
+    observedAt: string;
+    team: { shares: OverheadShares | null; seatsMeasured: number; seatsRough: number; tally: { calls: Record<string, number> } };
+    seats: Array<{ logicalId: string; runtime: string | null; status: string; reason: string | null; rough: boolean; shares: OverheadShares | null; tally: { calls: Record<string, number> } | null }>;
+    coverage: { seats: number; measured: number; noCalls: number; unknown: number };
+}
+const pct = (x: number) => `${Math.round(x * 100)}%`;
+const callsOf = (t: { calls: Record<string, number> } | null) => (t ? Object.values(t.calls).reduce((a, b) => a + b, 0) : 0);
+/** The human reading: the team's share, then one line per seat; a seat that couldn't be measured says why, never 0%. */
+export function overheadLines(r: OverheadReading): string[] {
+    const out = [`${r.rig.name}: coordination overhead since ${r.window.since}${r.window.until ? ` until ${r.window.until}` : ""} (read ${r.observedAt})`];
+    const t = r.team.shares;
+    out.push(t ? `team ${pct(t.overhead)} of model cost on coordination (C ${pct(t.C)}, O ${pct(t.O)}; P ${pct(t.P)}, H ${pct(t.H)}) over ${callsOf(r.team.tally)} calls, ${r.team.seatsMeasured} seat(s)${r.team.seatsRough ? `, ${r.team.seatsRough} Codex (rough)` : ""}`
+        : "team: not measurable yet (no model calls read in this window)");
+    for (const s of r.seats) {
+        if (s.shares)
+            out.push(`  ${s.logicalId}: ${pct(s.shares.overhead)} (C ${pct(s.shares.C)}, O ${pct(s.shares.O)}, P ${pct(s.shares.P)}, H ${pct(s.shares.H)}) ${callsOf(s.tally)} calls${s.rough ? ", rough" : ""}`);
+        else
+            out.push(`  ${s.logicalId}: ${s.status === "no_calls" ? "no model calls in this window" : `not measurable (${s.reason ?? "unknown"})`}`);
+    }
+    out.push(`coverage: ${r.coverage.measured} measured, ${r.coverage.noCalls} without calls, ${r.coverage.unknown} unknown, of ${r.coverage.seats}`);
+    return out;
+}
 /** Thin, single-page consumer: a printed cursor is never automatically followed. */
 export function telemetryCommand(depsOverride?: StatusDeps): Command {
     const command = new Command("telemetry").description("Read one bounded page of retained metadata, with explicit history gaps");
@@ -82,6 +108,34 @@ export function telemetryCommand(depsOverride?: StatusDeps): Command {
         .option("--start <mode>", "latest (default) or retained, for a new window")
         .option("--qitem <id>", "Filter the bounded source page by exact queue item ID")
         .action((opts: ReadOptions) => read("queue-transitions", opts));
+    command.command("overhead")
+        .description("Coordination overhead for one rig: the share of its seats' model spend that went on coordinating, from their transcripts (counts only)")
+        .requiredOption("--rig <name>", "Rig name or immutable rig ID")
+        .option("--since <iso>", "Window start, ISO UTC (default: when the rig started)")
+        .option("--until <iso>", "Window end, ISO UTC (default: now)")
+        .option("--buckets <n>", "Also split the window into n buckets for the team's share over time (1-96)")
+        .option("--json", "Return the complete reading: per seat, team, coverage and method")
+        .action(async (opts: { rig: string; since?: string; until?: string; buckets?: string; json?: boolean }) => {
+        const deps = depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
+        const daemon = await getDaemonStatus(deps.lifecycleDeps);
+        if (!daemonStatusGuard(daemon, { json: opts.json }))
+            return;
+        const params = new URLSearchParams({ rig: opts.rig });
+        for (const [key, value] of Object.entries({ since: opts.since, until: opts.until, buckets: opts.buckets })) {
+            if (value !== undefined)
+                params.set(key, value);
+        }
+        const response = await deps.clientFactory(getDaemonUrl(daemon)).get<OverheadReading & { error?: string }>(`/api/telemetry/overhead?${params.toString()}`);
+        if (opts.json)
+            console.log(JSON.stringify(response.data, null, 2));
+        else if (response.status >= 400)
+            console.error(response.data.error ?? "Coordination overhead unavailable");
+        else
+            for (const line of overheadLines(response.data))
+                console.log(line);
+        if (response.status >= 400)
+            process.exitCode = response.status >= 500 ? 2 : 1;
+    });
     paging(command.command("tenures").argument("<node-id>").description("Newest retained occupant tenures for one immutable node (default 32)"))
         .action((node: string, opts: ReadOptions) => read(`nodes/${encodeURIComponent(node)}/tenures`, opts));
     return command;
