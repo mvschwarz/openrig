@@ -28,6 +28,7 @@ import { termConnection, frameFor } from "./term-socket.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
+import { toldView } from "./told.mjs";   // the What it was told tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
@@ -91,7 +92,9 @@ const pi = appIcon;
 export const stateWord = (a) => ({ running: "Running", starting: "Starting", detached: "Detached", exited: "Exited", working: "Working", waiting: "Waiting", idle: "Idle", stopped: "Stopped" }[a.state] ?? "Unknown");
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
-const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
+// "What it was told", what reached it when it last started and where each piece came from (told.mjs; Studio's own: the kit's list is
+// the network's too, which shows no local tabs).
+const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["told", "What it was told", null], ["about", "About", null]];
 // Conversation always shows (it never silently disappears): without one, it says why (CONV_WHY).
 export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap]).map(([id, lab]) => [id, lab]);
 /** The tab a page opens on: the first that has something to show (Conversation only when there is one; else Terminal, then the rest). */
@@ -288,19 +291,21 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (segments.length > 1) return null;
     const agent = segments[0] ?? "";
     // Add a location's own step: tab=computer is the Connect a computer you run flow (views.mjs addLocationView).
-    const tab = ["conv", "term", "work", "knows", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
+    const tab = ["conv", "term", "work", "knows", "told", "about"].includes(params.tab) || (agent === "add-machine" && params.tab === "computer") ? params.tab : "conv";
     // The Agents page's own scope, view and card size (views.mjs agentsLink). The old Wall and Everything addresses still open: as
     // Cards and as Table.
     const legacy = agent === "wall" ? "cards" : agent === "everything" ? "table" : "";
     const view = legacy || (["cards", "table", "graph"].includes(params.view) ? params.view : "");
     // restart=1: Needs you's "Restart <agent>" opens a stopped agent's page with its Restart confirm already open.
     return { agent: legacy ? "" : agent, tab, about: params.about ?? "", folder: params.folder ?? "", kind: params.kind ?? "", ref: params.ref ?? "", title: params.title ?? "", restart: params.restart === "1" ? "1" : "",
+      // check=1: a repair's receipt in Needs you opens What it was told with the check run, so the person sees the gap count drop.
+      check: params.check === "1" ? "1" : "",
       in: legacy ? "" : params.in ?? "", view, size: ["smaller", "default", "larger"].includes(params.size) ? params.size : "" };
   },
   // about=<queue item id> asks about an item; folder=<root>:<path> asks about a proposed Work slice (or, with kind=release, a proposed
   // release) by its folder.
   // A network agent's link carries its address, never Studio's own id for it (netHref).
-  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "" })}` : ""; },
+  href(r = {}) { return r.agent ? `/${encodeURIComponent(netHref(r.agent))}${qs({ tab: r.tab && r.tab !== "conv" ? r.tab : "", about: r.about, folder: r.folder, kind: r.folder && r.kind === "release" ? "release" : "", ref: r.ref, title: r.title, restart: r.restart === "1" ? "1" : "", check: r.tab === "told" && r.check === "1" ? "1" : "" })}` : ""; },
 
   // One sidebar for every Agents address: the kit's tree (views.mjs), with what's open ringed.
   sidebar(el, route, ctx, signal) { return agentsSidebar(el, route, ctx, signal); },
@@ -447,6 +452,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (tab === "conv") { const ia = inlineAsks(a, ctx, signal, needs, settled); onAsks = ia.update; return conversation(body, a, route, ctx, signal, { canSend, asks: ia }); }
     if (tab === "term") return terminal(body, a, ctx, signal, needs);
     if (tab === "knows") return knowsTab(body, a, ctx, signal);
+    if (tab === "told") return toldView(body, a, ctx, signal, { check: route.check === "1" });
     return workTab(body, a, ctx, signal, needs);
   },
 });

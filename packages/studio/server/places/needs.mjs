@@ -3,7 +3,7 @@
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -1296,7 +1296,31 @@ const judgedWords = (/** @type {any} */ card) => card === undefined || card?.ans
  *  asked); notNotified: that agent wasn't notified (its held messages were full). row: Core's row as it is now, for a runner's permission
  *  request Core handed to its receiving agent (passedOn: it went to that agent to decide or judge). reply: the person's own words on a
  *  team's ordinary question, one of their replies (Your replies), kept once per operation; a failure to keep it changes nothing. */
-async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotified, reply, operationId }) {
+/** A context repair card's outcome after the answer, as Core recorded it on the repair (Core applies an Accept while it records the
+ *  answer): fixed, changed but still found, or not applied with Core's reason. Null for any other card, a card on another machine, or an
+ *  answer that applied nothing (Not now). */
+export async function repairReceipt(daemon, row, machine) {
+  const tag = !machine && Array.isArray(row?.tags) ? row.tags.find((t) => typeof t === "string" && /^context-repair:[0-9a-f]{16}$/.test(t)) : null;
+  if (!tag || typeof daemon !== "function") return null;
+  // Only an Accept applies anything; Not now (or an answer this read can't see as Accept) gets no receipt.
+  const picked = row?.humanAnswers?.repair ?? row?.ask?.answers?.repair ?? null;
+  if (picked !== null && picked !== "accept") return null;
+  const id = tag.slice("context-repair:".length);
+  // The apply runs as Core records the answer; a short second look covers a read that lands just before its record is written.
+  for (let i = 0; i < 3; i++) {
+    const r = await daemon(`/api/context/repairs/${id}`).catch(() => null);
+    const rep = r?.status === 200 ? r.body : null;
+    if (!rep) return null;
+    const seat = typeof rep.session === "string" ? rep.session : null;
+    const base = { id, seat, file: typeof rep.file === "string" ? rep.file.split("/").at(-1) : null, line: rep.line ?? null, after: typeof rep.after === "string" ? rep.after.trim() : null };
+    if (rep.applied && Date.now() - Date.parse(rep.applied.at ?? "") < 60_000) return { ...base, outcome: rep.applied.gone ? "fixed" : "changed" };
+    // A refusal from an earlier card for the same repair isn't this answer's: only a fresh one counts.
+    if (rep.refused?.message && Date.now() - Date.parse(rep.refused.at ?? "") < 60_000) return { ...base, outcome: "refused", why: rep.refused.message, ...(typeof rep.refused.code === "string" ? { code: rep.refused.code } : {}) };
+    if (i < 2) await new Promise((ok) => setTimeout(ok, 150));
+  }
+  return null;
+}
+async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotified, reply, operationId, daemon }) {
   const passedTo = !machine && !judging && Array.isArray(row?.tags) && row.tags.includes("runner-permission")
     && (row.state === "handed-off" || (row.state === "done" && row.closureReason === "handed_off_to"))
     && typeof row.handedOffTo === "string" && row.handedOffTo ? row.handedOffTo : null;
@@ -1310,7 +1334,10 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
       return { data: { ...d, byPerson }, result: null };
     }).catch(() => null);
   }
-  return { sentTo: judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null,
+  const repair = await repairReceipt(daemon, row ?? it, machine);
+  // OpenRig's own asks (a context repair) aren't "sent" anywhere a person knows: the receipt says what happened instead.
+  const to = judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null;
+  return { sentTo: to === OPENRIG_SENDER ? null : to, ...(repair ? { repair } : {}),
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
 async function answer(c, body, { daemon, json, res }) {
@@ -1350,7 +1377,7 @@ async function answer(c, body, { daemon, json, res }) {
     const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords))
       && (by?.kind === "you" || by?.address === c.actor || by?.address === personAddress(c.person));
     const mine = !!machine && landedMine;
-    const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId }) : null;
+    const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId, daemon }) : null;
     const asker = mine && typeof now.row?.sourceSession === "string" ? now.row.sourceSession : null;
     const next = asker ? await continuation(daemon, machine, asker, id, []) : null;
     if (mine) await keepRemoteDecided(c, { machine, id, title: it.title ?? null, from: asker, words: rec.text, held: [], by: typeof by?.address === "string" ? by.address : c.actor }).catch(() => null);
@@ -1374,7 +1401,7 @@ async function answer(c, body, { daemon, json, res }) {
     const judgeable = isConvo && !machine && typeof text === "string" && !!text.trim() && Array.isArray(row?.tags) && row.tags.includes("runner-permission");
     const seen = judgeable ? card ?? await openedAttention(c, daemon, id).catch(() => undefined) : null;
     const judging = judgeable && judgedWords(seen);
-    const receipt = await landedReceipt(c, { id, it: item ?? it, row, convo: isConvo, machine, judging, notNotified: judging && seen?.answered?.notNotified === true, reply: replyWords, operationId });
+    const receipt = await landedReceipt(c, { id, it: item ?? it, row, convo: isConvo, machine, judging, notNotified: judging && seen?.answered?.notNotified === true, reply: replyWords, operationId, daemon });
     return json(res, 200, { ok: true, outcome: "already", item, ...receipt });
   };
   // A question from the person's own conversation that's closed: answered (where, when, the words, from Core's own item), or ended
@@ -1483,7 +1510,8 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
+  // A context repair's answer is no Decision (recordFromAnswer says why), Accept or Not now: nothing is saved, and nothing is said about saving.
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !it?.contextRepair ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
@@ -1491,7 +1519,7 @@ async function answer(c, body, { daemon, json, res }) {
   if (machine && outcome === "recorded" && afterItem?.open === false) await keepRemoteDecided(c, { machine, id, title: it.title ?? null,
     from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
-  const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId });
+  const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId, daemon });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });

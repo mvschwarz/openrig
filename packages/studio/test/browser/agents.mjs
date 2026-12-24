@@ -119,7 +119,7 @@ window.harness.run = async () => {
   await place.main(main(), { agent: "checker@team", tab: "about" }, ctx, ctrl.signal);
   // The kit's tabs, links to their own addresses (aria-current="page").
   const tabs = $$("#main nav.or-tabs.v2a-tabs a");
-  check("an agent's tabs follow its capabilities", tabs.map((t) => t.textContent).join("|") === "Conversation|Work|What it knows|About",   // 'What it knows' shows for every local agent
+  check("an agent's tabs follow its capabilities", tabs.map((t) => t.textContent).join("|") === "Conversation|Work|What it knows|What it was told|About",   // "What it knows" and "What it was told" show for every local agent
  tabs.map((t) => t.textContent).join("|"));
   check("the About tab is selected and draws its rows", tabs.find((t) => t.getAttribute("aria-current") === "page")?.textContent === "About" && $$("#main .or-kv.lined dt").length > 3);
   // About: two columns of label and value (who it is; its state), only the rows Studio knows; no explainer; no folder link without one.

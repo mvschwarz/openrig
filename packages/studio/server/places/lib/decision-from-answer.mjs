@@ -1,4 +1,6 @@
-// A person's Decide in Needs you becomes a decision record (every completed Decide).
+// A person's Decide in Needs you becomes a decision record (every completed Decide), with one exception: a context repair card
+// (item.contextRepair, Core's context-repair:<id> tag). Its Accept is an action with its own record and undo, not a team decision,
+// and a saved Decision went to the team's agents, who acted on it again; Not now decides nothing either. So neither is saved.
 // Called by Needs you's answer after Core recorded the answer and the item is closed. Only the person's own answer writes one: a delegated
 // agent decision isn't the person's answer. Another machine's item isn't recorded yet: Core's `act`, which keeps a record
 // from retention, needs the source row on this machine (a named v1 gap).
@@ -11,7 +13,7 @@ import { savedTitle, subjectOf, decisionText } from "../../../web/places/needs/d
 /** The record for an answered item. `choices` {questionId: optionId} or `text` (a typed answer); `edit` the person's edits from the card
  *  ({ title?, kind?, reason? }). Returns writeRecord's answer, or { ok: false, why } without writing. */
 export async function recordFromAnswer(daemon, { it, choices, text, edit, person, name, actor, now = Date.now() }) {
-  if (!it?.id || it.ask?.intent === "update") return { ok: false, why: "not a decision" };
+  if (!it?.id || it.ask?.intent === "update" || it.contextRepair) return { ok: false, why: "not a decision" };
   const qs = it.ask?.questions ?? [];
   // A multi-question ask answered over several requests records every answer, in question order: Core's recorded answers
   // (the item's ask.answers, read before this one) plus this request's choices.

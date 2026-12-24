@@ -257,6 +257,8 @@ export function dropConnectorFooter(body, id) {
 const NET_TO = /^(?:(?:Answered|Failed|Canceled|Refused): )?To (\S+@\S+) via network hub(?:: ([\s\S]*))?$/;
 const OUT_HEAD = /^To \S+ through the network hub [^\n]*\(hub item [^)\n]*\)\.\n\n?/;
 const OUT_FOOT = /\n*---\nWhen the hub item closes, OpenRig closes this item with its answer and says who gave it\. Read it with rig queue show \S+\.\s*$/;
+/** OpenRig's own sender address (Core's OPENRIG_SENDER, pane-envelope.ts): the rows and asks OpenRig itself files. */
+export const OPENRIG_SENDER = "daemon@kernel";
 export const outboundRow = (row) => row?.destinationSession === "daemon@kernel" && Array.isArray(row?.tags) && row.tags.includes("network-direction:outbound");
 /** The connection Core's row records for its network agent: the requester's on an incoming item, the pinned recipient's on a request
  *  this Studio sent; null on a row from before Core tagged it. */
@@ -462,6 +464,9 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     answersRead: Array.isArray(row.answers),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
+    // A context repair OpenRig asks about (Core's context-repair:<id> tag): an action with its own record and undo, so its Accept is
+    // no team Decision, and only its options mean anything.
+    ...(tags.some((t) => /^context-repair:[0-9a-f]{16}$/.test(t)) ? { contextRepair: tags.find((t) => /^context-repair:[0-9a-f]{16}$/.test(t)).slice(15) } : {}),
     layer: layer(row.qitemId, row),
   };
 }
