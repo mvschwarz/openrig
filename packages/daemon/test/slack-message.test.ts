@@ -27,6 +27,9 @@ describe("a question or option marked irreversible", () => {
         ] }],
       }, { sourceLabel: "test" });
       expect(message.text).toContain("*Sign the lease?* (can't be undone)");
+      // In a DM the buttons are live: the marked choice is said in the question's section, where the person clicks.
+      const sections = JSON.stringify(message.blocks.filter((b) => (b as { type?: string }).type === "section"));
+      if (!mode.sharedChannel) expect(sections).toContain(`\\"Sign it\\" can't be undone.`);
       expect(message.text.split("\n")).toContain("• Sign it (can't be undone)");
       expect(message.text.split("\n")).toContain("• Not yet");
     }

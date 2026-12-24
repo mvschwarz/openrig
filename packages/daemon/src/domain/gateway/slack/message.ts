@@ -179,7 +179,10 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
   for (const q of questions) {
     const question = bounded(irreversibleLabel(`*${inert(q.question)}*`, q.irreversible), SLACK_SECTION_CAP, "question");
     const options = q.options.map((o) => `• ${irreversibleLabel(recommendationLabel(inert(o.label), o.recommended), o.irreversible)}`);
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
+    // With live buttons, a marked choice is said in the question's section, where the person clicks: never on the button itself
+    // (a label may already be at Slack's 75-character button limit).
+    const marked = buttons && !resolved ? q.options.filter((o) => o.irreversible).map((o) => `"${inert(o.label)}" ${IRREVERSIBLE_WORDS}.`) : [];
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded([question, ...marked].join("\n"), SLACK_SECTION_CAP, "question") } });
     lines.push(question, ...options);
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.
     if (!buttons || resolved) {
