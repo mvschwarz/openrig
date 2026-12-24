@@ -252,12 +252,12 @@ test("the installed Studio SDK's own release code accepts the output", { skip },
   }
 });
 
-// The shipped inputs, not a fixture: Studio first shipped in 0.8.0, and 0.8.1, 0.8.2 and 0.8.3 are published too, so a later release keeps each
-// as a supported upgrade source. Without one the packaged SDK's planRelease refuses that workspace ("No supported upgrade edge from 0.8.0").
-test("the shipped release inputs keep the upgrade edges from 0.8.0, 0.8.1, 0.8.2 and 0.8.3, the published Studio releases", () => {
+// The shipped inputs, not a fixture: Studio first shipped in 0.8.0, and 0.8.1, 0.8.2, 0.8.3 and 0.8.4 are published too, so a later release keeps
+// each as a supported upgrade source. Without one the packaged SDK's planRelease refuses that workspace ("No supported upgrade edge from 0.8.0").
+test("the shipped release inputs keep the upgrade edges from 0.8.0, 0.8.1, 0.8.2, 0.8.3 and 0.8.4, the published Studio releases", () => {
   const inputs = JSON.parse(fs.readFileSync(new URL("./studio-release-inputs.json", import.meta.url), "utf8"));
   assert.ok(Array.isArray(inputs.release.upgradeFrom), "upgradeFrom is a list");
-  for (const from of ["0.8.0", "0.8.1", "0.8.2", "0.8.3"]) {
+  for (const from of ["0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.8.4"]) {
     assert.ok(inputs.release.upgradeFrom.includes(from), `upgradeFrom ${JSON.stringify(inputs.release.upgradeFrom)} must name ${from}`);
   }
 });
