@@ -4,6 +4,9 @@ import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { resumeTypeForRuntime } from "./resume-token-validation.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { classifyColdStartStop } from "./seat-cold-start.js";
+import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
+import { readRestorePoolState } from "./seat-pool-slots.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
@@ -27,14 +30,15 @@ export interface CurrentStateRehydrateEligibility {
 export function assessSnapshotCurrentOccupants(
   db: Database.Database,
   rig: RigWithRelations,
-  snapshot: { data: Pick<SnapshotData, "activeOccupantsByNode" | "activeSessionIdByNode"> & {
+  snapshot: { data: Pick<SnapshotData, "activeOccupantsByNode" | "activeSessionIdByNode"> & Partial<Pick<SnapshotData, "nodes" | "topologyRoster">> & {
     sessions: Array<Pick<Session, "id" | "nodeId" | "resumeType" | "resumeToken"> & { status: string | null }>;
   } },
   preserveStoppedInitial = false,
-): { matches: boolean; stoppedNodeIds: Set<string> } {
+): { matches: boolean; stoppedNodeIds: Set<string>; keptDownNodeIds: Set<string> } {
   const stoppedNodeIds = new Set<string>();
-  const mismatch = () => ({ matches: false, stoppedNodeIds: new Set<string>() });
-  if (rig.nodes.length === 0) return { matches: true, stoppedNodeIds };
+  const keptDownNodeIds = new Set<string>();
+  const mismatch = () => ({ matches: false, stoppedNodeIds: new Set<string>(), keptDownNodeIds: new Set<string>() });
+  if (rig.nodes.length === 0) return { matches: true, stoppedNodeIds, keptDownNodeIds };
   const rows = db.prepare(
     `SELECT s.*, s.node_id AS nodeId,
             s.resume_type AS resumeType, s.resume_token AS resumeToken
@@ -59,6 +63,12 @@ export function assessSnapshotCurrentOccupants(
     if (current.kind === "none" && !preserveStoppedInitial) continue;
     if (current.kind === "ambiguous") return mismatch();
     const captured = resolveActiveSnapshotSession(snapshot.data, node.id);
+    // A rig-wide stop uses the same session flag as a seat stop. Read the
+    // latest exact-session attribution, as cold start already does: missing
+    // attribution (including interrupted stops) cannot prove a seat stop.
+    const stop = preserveStoppedInitial ? classifyColdStartStop(db, node.id) : undefined;
+    const seatStop = stop?.kind === "intentional" && stop.reason !== null
+      && !(stop.operator === "rig-teardown" && stop.reason === "rig_down");
     const stoppedHistoryMatches = (session: typeof rows[number]) => {
       const history = snapshot.data.sessions.filter(s => s.nodeId === node.id && s.id === session.id);
       return captured.kind === "none" && snapshot.data.activeOccupantsByNode?.[node.id]?.kind === "absent"
@@ -72,11 +82,14 @@ export function assessSnapshotCurrentOccupants(
       // occupant. The newest session and newest initial tenure own the stop,
       // including after restore. An older row's flag cannot hold its successor.
       const newest = rows.find(row => row.nodeId === node.id);
-      const tenure = preserveStoppedInitial && node.runtime && node.runtime !== "terminal" && newest
+      const tenure = preserveStoppedInitial && newest
         ? db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined
         : undefined;
       if (tenure?.kind === "initial" && newest && stoppedHistoryMatches(newest)) {
-        stoppedNodeIds.add(node.id);
+        // Keep the existing decision for an unresumed agent when this is not
+        // a proved individual stop (or the whole rig is explicitly restarted).
+        if (node.runtime && node.runtime !== "terminal") stoppedNodeIds.add(node.id);
+        if (seatStop) keptDownNodeIds.add(node.id);
       }
       continue;
     }
@@ -86,6 +99,7 @@ export function assessSnapshotCurrentOccupants(
     if (stoppedHistoryMatches(current.session) && recorded[node.id] === current.session.id
       && (db.prepare("SELECT kind FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(node.id) as { kind: string } | undefined)?.kind === "fresh") {
       stoppedNodeIds.add(node.id);
+      if (seatStop) keptDownNodeIds.add(node.id);
       continue;
     }
     if (
@@ -97,7 +111,22 @@ export function assessSnapshotCurrentOccupants(
       return mismatch();
     }
   }
-  return { matches: true, stoppedNodeIds };
+  // Explicit whole-rig recovery must be able to start a wholly stopped rig.
+  // This hold only preserves individual stops while other seats are restored;
+  // it cannot hold every current seat this restore would try to start. Seats kept
+  // down by the existing before-first-start or pool policy aren't candidates.
+  if (preserveStoppedInitial && keptDownNodeIds.size > 0) {
+    const intended = resolveSnapshotRestoreTopology({
+      nodes: snapshot.data.nodes ?? rig.nodes,
+      topologyRoster: snapshot.data.topologyRoster,
+    }).intendedNodes;
+    const { drainedByLogicalId } = readRestorePoolState(db, rig.nodes);
+    const roster = new Set(intended.map(node => node.logicalId));
+    const startable = rig.nodes.filter(node => roster.has(node.logicalId)
+      && !stopBeforeStart(db, node.id) && !drainedByLogicalId.has(node.logicalId));
+    if (startable.length > 0 && startable.every(node => keptDownNodeIds.has(node.id))) keptDownNodeIds.clear();
+  }
+  return { matches: true, stoppedNodeIds, keptDownNodeIds };
 }
 
 /** What an explicit relaunch of one seat (`rig launch <rig> <seat>`, automatic snapshot selection) resumes when the
@@ -189,7 +218,7 @@ export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigW
 }
 
 export function stoppedSnapshotReason(logicalId: string, rigName: string): string {
-  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat in a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat, run: rig launch ${rigName} ${logicalId}. For a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
 }
 
 /**
