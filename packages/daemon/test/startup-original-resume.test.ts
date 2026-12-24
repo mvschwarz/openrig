@@ -10,6 +10,7 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { deriveSessionName } from "../src/domain/session-name.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 const live = vi.hoisted(() => ({ original: false, reason: "The exact current native identity is unavailable", code: undefined as string | undefined, afterResolve: undefined as (() => void) | undefined }));
 vi.mock("../src/domain/expected-conversation.js", async original => ({
   ...await original<typeof import("../src/domain/expected-conversation.js")>(),
@@ -19,6 +20,12 @@ vi.mock("../src/domain/expected-conversation.js", async original => ({
     return { assertCurrent() {}, generation: "fixture-generation", pane: "%1" };
   }),
 }));
+// The process table a test sets for proving the seat's recorded process ended; the real one otherwise.
+const census = vi.hoisted(() => ({ rows: null as Array<Record<string, unknown>> | null }));
+vi.mock("../src/domain/process-table.js", async original => {
+  const actual = await original<typeof import("../src/domain/process-table.js")>();
+  return { ...actual, readProcessTableCensusNow: vi.fn(async () => census.rows ? { rows: census.rows, permissionHiddenPids: [] } : actual.readProcessTableCensusNow()) };
+});
 
 // Real SQLite, snapshot/history selection, selected native path and ownership checks;
 // runtime launch and current-native observation are scripted, with no provider/account operation.
@@ -30,6 +37,7 @@ describe("opt-in original conversation resume", () => {
   let paneProcesses: Array<Record<string, unknown>>;
   beforeEach(() => {
     live.original = false; live.afterResolve = undefined; live.reason = "The exact current native identity is unavailable"; live.code = undefined;
+    census.rows = null;
     db = createFullTestDb();
     paneProcesses = [
       { pid: 1234, ppid: 1, command: "zsh" },
@@ -504,10 +512,17 @@ describe("opt-in original conversation resume", () => {
 
   describe("with no terminal server running, as after a reboot before anything has started it", () => {
     const noServer = (cause: string) => { setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "transport_unavailable" as const, cause })); };
-    // A reboot ends the seat's terminal; the daemon's boot reconcile then detaches its session and keeps its binding.
-    const rebooted = (f: ReturnType<typeof fixture>) => {
+    // A reboot ends the seat's terminal and its process; the daemon's boot reconcile then detaches its session and keeps
+    // its binding. The identity sweep recorded the seat's process before (`ended`: it's gone now). `running`: it still
+    // runs, as under a server that only lost its socket. `unrecorded`: no process of the seat was ever recorded.
+    const rebooted = (f: ReturnType<typeof fixture>, seen: "ended" | "running" | "unrecorded" = "ended") => {
       db.prepare("UPDATE sessions SET status='detached' WHERE id=?").run(f.source.id);
       setup.sessionRegistry.updateBinding(f.node.id, { tmuxSession: f.source.sessionName, tmuxPane: "%1" });
+      if (seen !== "unrecorded") new SeatIdentityStore(db).upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 6161, observedPanePid: 6160, observedCommand: "claude", matchedLayer: 1 },
+        sessionName: f.source.sessionName, observedAt: new Date().toISOString() });
+      census.rows = seen === "running"
+        ? [{ pid: 6160, ppid: 1, executableName: "zsh", startedAt: "Sat Jan  1 12:00:00 2000", command: "zsh" }] : [];
     };
     const reviewed = async (f: ReturnType<typeof fixture>) => {
       const r = await request(f.path + `?snapshotId=${f.refs.snapshotId}&historySessionId=${f.refs.historySessionId}`);
@@ -543,6 +558,25 @@ describe("opt-in original conversation resume", () => {
         .toEqual({ node_id: f.node.id, session_name: f.source.sessionName, status: "running" });
       expect(db.prepare("SELECT * FROM snapshots WHERE id=?").get(f.snapshot.id)).toEqual(snapshotBefore);
       expect(JSON.stringify(out)).not.toContain(token);
+    });
+
+    it.each([
+      ["its recorded process still runs, as under a server that lost only its socket", "running"],
+      ["no process of it was ever recorded", "unrecorded"],
+    ] as const)("starts nothing when the socket is gone but %s, and says whether it has a terminal isn't known", async (_label, seen) => {
+      const f = fixture(); rebooted(f, seen); noServer("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+      const { status, body } = await reviewed(f);
+      expect(status).toBe(200);
+      const before = seatRecords(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      const r = await request(f.path, apply(f, body.revision)); const out = await r.json() as Record<string, any>;
+      expect(r.status).toBe(409);
+      expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
+      expect(seatRecords(f)).toEqual(before);
+      expect(out).toMatchObject({ ok: false, partial: true, code: "transport_unavailable",
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+      expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.source.sessionName });
+      expect(body.currentConversation).toMatchObject({ state: "unknown" });
     });
 
     it("leaves a terminal server it can't read unknown: nothing starts or changes, and the refusal doesn't suggest an occupant", async () => {

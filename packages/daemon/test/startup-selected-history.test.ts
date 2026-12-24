@@ -4,11 +4,18 @@ import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { defaultProbeRuntimes } from "../src/domain/kernel-boot.js";
 import { writeFileSync } from "node:fs";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 
 vi.mock("../src/domain/kernel-boot.js", async original => ({
   ...await original<typeof import("../src/domain/kernel-boot.js")>(),
   defaultProbeRuntimes: vi.fn(async () => ({ codex: "ok", claudeCode: "ok" })),
 }));
+// The process table a test sets for proving the seat's recorded process ended; the real one otherwise.
+const census = vi.hoisted(() => ({ rows: null as Array<Record<string, unknown>> | null }));
+vi.mock("../src/domain/process-table.js", async original => {
+  const actual = await original<typeof import("../src/domain/process-table.js")>();
+  return { ...actual, readProcessTableCensusNow: vi.fn(async () => census.rows ? { rows: census.rows, permissionHiddenPids: [] } : actual.readProcessTableCensusNow()) };
+});
 
 const tokenA = "native-history-A-private";
 const tokenB = "native-history-B-private";
@@ -17,6 +24,7 @@ describe("selected-history startup", () => {
   let db: ReturnType<typeof createFullTestDb>;
   let setup: ReturnType<typeof createTestApp>;
   beforeEach(() => {
+    census.rows = null;
     db = createFullTestDb();
     setup = createTestApp(db, { appDeps: { terminalBearerToken: "terminal-test-token" } });
     setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "absent" as const }));
@@ -420,7 +428,13 @@ describe("selected-history startup", () => {
       setup.tmuxAdapter.listPanes = vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]);
       setup.tmuxAdapter.getPanePid = vi.fn(async () => 1234);
       setup.tmuxAdapter.getPaneCommand = vi.fn(async () => "claude");
-      return fixture(false, "claude-code");
+      const f = fixture(false, "claude-code");
+      // The identity sweep recorded the seat's process before the reboot; the process table now has none of its pids.
+      new SeatIdentityStore(db).upsert({ nodeId: f.node.id, verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 6161, observedPanePid: 6160, observedCommand: "claude", matchedLayer: 1 },
+        sessionName: f.active.sessionName, observedAt: new Date().toISOString() });
+      census.rows = [];
+      return f;
     };
     const noServer = (cause: string) => { setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "transport_unavailable" as const, cause })); };
 

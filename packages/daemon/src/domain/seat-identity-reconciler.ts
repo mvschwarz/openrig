@@ -287,16 +287,17 @@ export class SeatIdentityReconciler {
       codexEvidence ? 1 : 0, seat.resume_token ?? null, seat.resume_rotated_from ?? null, seat.resume_rotated_process ?? null));
   }
 
-  /** Nodes whose latest session `rig unclaim` released (detached, origin claimed). Unclaim leaves the process running,
-   *  so the node's last recorded process stays on record: a fresh launch reads it before reopening a tmux server, and
-   *  must not start a second occupant beside a process that still runs. An older schema without `origin` keeps none. */
-  private releasedSeats(): string[] {
+  /** Nodes whose latest session is detached: `rig unclaim` released it (its process keeps running), or the boot reconcile
+   *  detached it after a host restart. The node's last recorded process stays on record: a fresh launch, or a resume of a
+   *  saved conversation, reads it before launching where no tmux server answers, and must not start a second occupant
+   *  beside a process that still runs, nor take a seat for gone when nothing of it was kept. */
+  private detachedSeats(): string[] {
     try {
       return (this.db.prepare(`
         SELECT n.id as node_id FROM nodes n
         JOIN sessions s ON s.node_id = n.id
           AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.id DESC LIMIT 1)
-        WHERE s.status = 'detached' AND s.origin = 'claimed'
+        WHERE s.status = 'detached'
       `).all() as Array<{ node_id: string }>).map((r) => r.node_id);
     } catch {
       return [];
@@ -322,8 +323,8 @@ export class SeatIdentityReconciler {
     const seats = this.runningSeats();
     const registry = new SessionRegistry(this.db);
     const occupantGenerations = new Map(seats.map(seat => [seat.node_id, registry.currentOccupantTenure(seat.node_id)?.generationUuid ?? null]));
-    const released = this.releasedSeats();
-    const activeNodes = new Set([...seats.map(seat => seat.node_id), ...released]);
+    const detached = this.detachedSeats();
+    const activeNodes = new Set([...seats.map(seat => seat.node_id), ...detached]);
     this.backgroundEvidence.retain(activeNodes);
     for (const nodeId of this.backgroundMatches.keys()) if (!activeNodes.has(nodeId)) this.backgroundMatches.delete(nodeId);
     // Capture exact issuance before any observation awaits. A delayed verdict cannot revoke a successor.
@@ -345,8 +346,8 @@ export class SeatIdentityReconciler {
         ? { grantId: grant.grantId, shellExitConfirmed: !bootstrapRuntime || bootstrapComplete }
         : null];
     }));
-    // Prune verdicts for nodes no longer running (keep the table bounded), except a released seat's.
-    this.store.pruneExcept([...seats.map((s) => s.node_id), ...released]);
+    // Prune verdicts for nodes no longer running (keep the table bounded), except a detached seat's.
+    this.store.pruneExcept([...seats.map((s) => s.node_id), ...detached]);
     if (seats.length === 0) return;
 
     // One tmux availability probe per poll. If tmux is entirely unreachable
