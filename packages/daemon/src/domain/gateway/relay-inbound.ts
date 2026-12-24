@@ -26,7 +26,7 @@ import {
   type RelayReplyRefToken,
 } from "./relay-outbound.js";
 import { DispatchBuffer } from "./dispatch-buffer.js";
-import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
+import { connectorHasTextRoute, correlateTextReply, landTextWords, TEXT_PROVENANCE, textInboundQitemId, type TextReplyCandidate, type TextReplyCorrelation } from "./text-route-inbound.js";
 import { stripLeadingReplyCode, TextRouteStore } from "./text-route-store.js";
 import { readTextRoutesFile } from "./text-routes.js";
 import { SeenStore, nodeStateFs, type StateFsOps } from "./slack/state-store.js";
@@ -697,12 +697,19 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
         ? { status: 200, body: { ok: true, deduplicated: true } }
         : { status: 409, body: { error: "event_conflict", message: "eventId was already used for a different reply" } };
     }
-    let landed: { qitemId: string; destination: string };
+    // Words this event already landed: a replay gets their row back as it was made, and nothing is worked out again. Where
+    // uncorrelated words go depends on the open asks, so an ask answered since (or the row handed on) would move it; the
+    // create would then refuse the row's id, and the bridge would send the event again at every poll. The same holds
+    // for the retry the 503 below asks for when the seen mark failed after the row was made.
+    let landed: { qitemId: string; destination: string; deduplicated: boolean };
     try {
-      landed = await landTextWords({ repo: deps.queueRepo, home: deps.home, connectorRef, eventId: envelope.eventId,
-        entityId: sender.entityId, actorSession: sender.address, entities, senderHandle: envelope.sender.handle, text: envelope.text,
-        sentAt: envelope.sentAt ?? null, receivedAt: new Date().toISOString(), why: detail.why,
-        ...(detail.stale ? { stale: detail.stale } : {}), ...(detail.candidates ? { candidates: detail.candidates } : {}) });
+      const stored = deps.queueRepo.getById(textInboundQitemId(connectorRef, envelope.eventId));
+      landed = stored ? { qitemId: stored.qitemId, destination: stored.destinationSession, deduplicated: true } : {
+        ...await landTextWords({ repo: deps.queueRepo, home: deps.home, connectorRef, eventId: envelope.eventId,
+          entityId: sender.entityId, actorSession: sender.address, entities, senderHandle: envelope.sender.handle, text: envelope.text,
+          sentAt: envelope.sentAt ?? null, receivedAt: new Date().toISOString(), why: detail.why,
+          ...(detail.stale ? { stale: detail.stale } : {}), ...(detail.candidates ? { candidates: detail.candidates } : {}) }),
+        deduplicated: false };
     } catch (error) {
       return { status: 500, body: { error: "internal_error", message: `The text's words could not be landed: ${error instanceof Error ? error.message : String(error)}` } };
     }
@@ -711,7 +718,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
     } catch {
       return { status: 503, body: { error: "seen_store_unavailable", seenPath, message: `Words landed as ${landed.qitemId}, but the seen-store mark failed (${seenPath}); retry safely with the same eventId` } };
     }
-    return { status: 200, body: { ok: true, landed: detail.stale ? "stale" : "uncorrelated", deduplicated: existing === landedTag, qitemId: landed.qitemId, destination: landed.destination } };
+    return { status: 200, body: { ok: true, landed: detail.stale ? "stale" : "uncorrelated", deduplicated: landed.deduplicated, qitemId: landed.qitemId, destination: landed.destination } };
   };
 
   return {

@@ -550,6 +550,16 @@ describe("urgent text route beside the primary channel: whole capability through
       // Failure: 2099, read from phone-text2's receipt by a prefix match on the connector.
       expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
     });
+
+    it("readiness: a route whose record can't be read is indeterminate, with the reason, never awaiting-join", async () => {
+      const f = await setupPat();
+      const unreadable = vi.spyOn(TextRouteStore.prototype, "verification").mockImplementation(() => { throw new Error("database is locked"); });
+      const unknown = await readiness(f);
+      unreadable.mockRestore();
+      // Failure: awaiting-join, which says the person hasn't joined when nobody knows.
+      expect(unknown).toMatchObject({ status: 200, body: { textRoute: { configured: true, state: "indeterminate", problem: expect.stringContaining("database is locked") } } });
+      expect(await readiness(f)).toMatchObject({ body: { textRoute: { state: "verified" } } });
+    });
   });
 
   describe("an exact reply: the message leads with the code", () => {
@@ -890,6 +900,46 @@ describe("urgent text route beside the primary channel: whole capability through
       const again = await sendText(f, { eventId: "evt-p16-stale", text: `${code} yes` });
       expect(again.status).toBe(200);
       expect(landedRows(f)).toHaveLength(1);
+    });
+
+    it("P16 (moved on): a re-posted words event whose one open ask was answered since is de-duplicated and names the row it made", async () => {
+      const f = await setupPat({ beforeBoot: () => configureInboundSeat(READER) });
+      const ask = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      const { code } = textOf(f, ask.qitemId);
+      const first = await sendText(f, { eventId: "evt-p16-moved", text: "on my way, give me ten minutes" });
+      expect(first).toMatchObject({ status: 200, body: { ok: true, landed: "uncorrelated", deduplicated: false, destination: ASKER } });
+      // The ask is answered, so words with no code would now go to the reader. Then the bridge posts the event again.
+      expect(await sendText(f, { eventId: "evt-p16-moved-answer", text: `${code} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId, verb: "answer" } });
+      const again = await sendText(f, { eventId: "evt-p16-moved", text: "on my way, give me ten minutes" });
+      // Failure: a 500 (the replay worked out the reader as the destination and the create refused the row's id), which
+      // the bridge sends again at every poll for ever.
+      expect(again).toMatchObject({ status: 200, body: { ok: true, landed: "uncorrelated", deduplicated: true, qitemId: first.body.qitemId, destination: ASKER } });
+      expect(landedRows(f).map((r) => [r.qitemId, r.destinationSession])).toEqual([[first.body.qitemId, ASKER]]);
+    });
+
+    it("P16 (mark failed): words whose seen mark failed after they landed get the same row on the retry the 503 asks for, after their one open ask was answered", async () => {
+      const f = await setupPat({ beforeBoot: () => configureInboundSeat(READER) });
+      const ask = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      const { code } = textOf(f, ask.qitemId);
+      const mark = SeenStore.prototype.mark;
+      const failing = vi.spyOn(SeenStore.prototype, "mark").mockImplementation(function (this: SeenStore, id: string, status: string) {
+        if (status.startsWith("landed:")) throw new Error("disk full");
+        return mark.call(this, id, status);
+      });
+      const first = await sendText(f, { eventId: "evt-p16-mark", text: "on my way" });
+      failing.mockRestore();
+      expect(first).toMatchObject({ status: 503, body: { error: "seen_store_unavailable" } });
+      const rows = landedRows(f);
+      expect(rows.map((r) => r.destinationSession)).toEqual([ASKER]);
+      expect(await sendText(f, { eventId: "evt-p16-mark-answer", text: `${code} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId, verb: "answer" } });
+      // Failure: a 500, as above: the row exists, but with no seen mark the retry worked out a new destination.
+      expect(await sendText(f, { eventId: "evt-p16-mark", text: "on my way" }))
+        .toMatchObject({ status: 200, body: { ok: true, landed: "uncorrelated", deduplicated: true, qitemId: rows[0]!.qitemId, destination: ASKER } });
+      expect(landedRows(f)).toHaveLength(1);
+      // Its seen mark is written now: other words under the event id are the usual conflict.
+      expect(await sendText(f, { eventId: "evt-p16-mark", text: "different words" })).toMatchObject({ status: 409, body: { error: "event_conflict" } });
     });
   });
 

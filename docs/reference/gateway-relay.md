@@ -309,7 +309,7 @@ A text route is a relay binding, so everything in sections 1-6 applies to it. Wh
 - **The phone number never reaches OpenRig.** The bridge keeps it, mapped to the alias, in its own private config. Rows, receipts, logs and commands carry only the alias.
 - **It sends nothing until it's verified, in both directions.**
   1. The bridge sees the person text a one-time join phrase from their phone, and calls `POST /api/gateway/relay/text-route/joined` with the relay's inbound bearer and `{ "handle": "<alias>" }`.
-  2. The daemon records the join and returns a test text with a reply code (`{ joined, deliveryId, replyCode, text }`). The bridge sends it to that phone. A repeated join before the reply gets the same test text; a verified route answers `{ alreadyVerified: true }`.
+  2. The daemon records the join and returns a test text with a reply code (`{ joined, deliveryId, replyCode, text }`). The bridge sends it to that phone. A repeated join before the reply gets the same test text. A verified route answers `{ alreadyVerified: true }` and sends no test text, so a join from a new phone isn't verified again: texting the phrase, shown to the person only in Slack or the TUI, proves the phone.
   3. The person's reply that starts with the code verifies the route.
 - **Which items text.** The delivery rules still decide once per item per person. A text goes only when that decision is to interrupt now, or when a deferred interrupt fires, and the item matches the route's filter. Quiet hours, focus, away and off apply to texts exactly as they apply to Slack mentions. An update, a quiet-hours release and a digest never text.
 - **Each text is its own delivery.** It has its own `deliveryId` (`text:<notificationKey>#<connectorRef>`) and its own `notificationKey` (`<notificationKey>#text:<connectorRef>`). So its acceptance never reads as the Slack post, or the other way round, and a replay of one never re-sends the other. Its reply code is stored before it's buffered, and a replay keeps the same code.
@@ -334,7 +334,7 @@ A `503` means the daemon couldn't read its store just then: the reply wasn't tak
 
 ### Readiness
 
-`rig gateway human show <id>` prints the route and its state: `not-configured`, `paused`, `not-ready` (with the reason), `awaiting-join`, `awaiting-reply` or `verified`. It also prints when it was joined and verified, the last text, and the last time the bridge accepted one. Accepted by the bridge is custody, never arrival or reading. Whether the bridge is reachable isn't measured. The route's readiness is a report only: it never holds up the primary channel.
+`rig gateway human show <id>` prints the route and its state: `not-configured`, `paused`, `not-ready` (with the reason), `awaiting-join`, `awaiting-reply`, `verified`, or `indeterminate` (with the reason) when the daemon couldn't read the route's record. It also prints when it was joined and verified, the last text, and the last time the bridge accepted one. Accepted by the bridge is custody, never arrival or reading. Whether the bridge is reachable isn't measured. The route's readiness is a report only: it never holds up the primary channel.
 
 ### Limits
 

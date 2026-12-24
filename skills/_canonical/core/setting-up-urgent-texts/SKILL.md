@@ -87,6 +87,7 @@ Until the route is verified, nothing else is texted to them.
 | The whole question in the text, not a one-line summary | `rig gateway human set <id> text-route.content full` (back: `summary`). Only on their own choice: a text message is less private than Slack. |
 | A pause | `rig gateway human set <id> text-route.paused true` (resume: `false`) |
 | No texts at all | `rig gateway human set <id> text-route none` |
+| Texts on a new phone | Step 6 again, with the same alias: they text the new phrase from the new phone. The route stays verified, so no test text comes. |
 
 Their quiet hours and availability apply to texts exactly as they do to Slack.
 
@@ -105,7 +106,8 @@ Tell them this once:
 ## When something isn't working
 
 - `rig gateway human show <id>` names the text route's state: `not-configured`, `paused`, `not-ready` (with the reason),
-  `awaiting-join`, `awaiting-reply` or `verified`, and when the last text was handed to the bridge.
+  `awaiting-join`, `awaiting-reply`, `verified`, or `indeterminate` (OpenRig couldn't read the route's record; the reason
+  says why), and when the last text was handed to the bridge.
 - The bridge's own log is in its `stateDir`. It never writes a full phone number, only the last two digits.
 - "Handed to the bridge" and "accepted by the bridge" mean the router took the text. They don't prove it reached the
   phone, or that the person read it.

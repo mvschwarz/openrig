@@ -10,7 +10,8 @@ import { TextRouteStore } from "./text-route-store.js";
 
 export interface TextRouteReadiness {
   configured: boolean;
-  /** Why the route can't send (no route file entry is `configured: false` with no problem). */
+  /** Why the route can't send (no route file entry is `configured: false` with no problem), or, when `indeterminate`,
+   *  why the route's record couldn't be read. */
   problem?: string;
   route?: TextRoute;
   relayProfileReady?: boolean;
@@ -24,7 +25,8 @@ export interface TextRouteReadiness {
   lastAcceptedAt: string | null;
   /** Never measured: the daemon does no network I/O to the bridge except to deliver. */
   bridgeReachable: "not measured";
-  state: "not-configured" | "paused" | "not-ready" | "awaiting-join" | "awaiting-reply" | "verified";
+  /** `indeterminate`: the route's record (its join, verification and texts) couldn't be read, so whether texts go isn't known. */
+  state: "not-configured" | "paused" | "not-ready" | "awaiting-join" | "awaiting-reply" | "verified" | "indeterminate";
 }
 
 export function textRouteReadiness(home: string, db: Database.Database | undefined, person: HumanFragment, entities: readonly HumanFragment[]): TextRouteReadiness {
@@ -39,6 +41,7 @@ export function textRouteReadiness(home: string, db: Database.Database | undefin
   let verification = { joinedAt: null as string | null, verifiedAt: null as string | null };
   let lastTextAt: string | null = null;
   let lastAcceptedAt: string | null = null;
+  let unread: string | undefined = db ? undefined : "no database was available to read";
   if (db) {
     try {
       const store = new TextRouteStore(db);
@@ -51,11 +54,15 @@ export function textRouteReadiness(home: string, db: Database.Database | undefin
         AND instr(transition_note || ' ', ?) > 0
         AND qitem_id IN (SELECT qitem_id FROM text_reply_codes WHERE entity_id = ? AND connector_ref = ? AND qitem_id IS NOT NULL)`)
         .get(`#text:${route.connectorRef} `, person.entityId, route.connectorRef) as { at: string | null }).at;
-    } catch { /* an older database without the text route tables reports nothing recorded */ }
+    } catch (error) {
+      unread = error instanceof Error ? error.message : String(error);
+    }
   }
   const problem = bindingProblem ?? (profile?.ready === false || !profile ? `relay profile '${route.connectorRef}' isn't ready (rig gateway connections)` : undefined);
-  const state: TextRouteReadiness["state"] = route.paused ? "paused" : problem ? "not-ready"
+  // A record that couldn't be read is unknown, never "not joined yet".
+  const state: TextRouteReadiness["state"] = route.paused ? "paused" : problem ? "not-ready" : unread !== undefined ? "indeterminate"
     : !verification.joinedAt ? "awaiting-join" : !verification.verifiedAt ? "awaiting-reply" : "verified";
+  const shown = problem ?? (unread !== undefined ? `the route's record couldn't be read (${unread})` : undefined);
   return { ...base, ...verification, lastTextAt, lastAcceptedAt, configured: true, route, relayProfileReady: profile?.ready ?? false,
-    ...(problem ? { problem } : {}), state };
+    ...(shown ? { problem: shown } : {}), state };
 }
