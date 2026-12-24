@@ -547,6 +547,11 @@ describe("MCP Server", () => {
         const result = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "Check the build.", returnRoute: "auto" } });
         expect(result.isError, seat).toBeFalsy();
         expect(creates.at(-1), seat).toMatchObject({ returnRoute: sent });
+        // An omitted route asks the daemon for the seat as its last choice, only where auto went as self.
+        await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "Check the build." } });
+        expect(creates.at(-1), seat).not.toHaveProperty("returnRoute");
+        if (sent === "self") expect(creates.at(-1), seat).toMatchObject({ returnRouteFallback: "self" });
+        else expect(creates.at(-1), seat).not.toHaveProperty("returnRouteFallback");
         await cleanup();
       }
     } finally {

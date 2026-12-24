@@ -741,6 +741,42 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(seatless.sourceSession).toBe(seatless.returnRoute);
   });
 
+  // The same front door's omitted route: a named route comes first, then a route the work the seat holds carries, then the
+  // seat, as the last choice. A keyed conversation and a seatless front door keep theirs.
+  it("gives a front door with a seat and no conversation key its seat for an omitted route too, after a route the work it holds carries", async () => {
+    const seat = "claude-app@team";
+    process.env.OPENRIG_SESSION_NAME = seat;
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const create = async (mcp: Awaited<ReturnType<typeof conversationServer>>, args: Record<string, unknown>) => {
+      const created = await mcp.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Report alpha or beta", ...args } });
+      expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+      return { row: repo.getById(createdId(created))!, data: created.structuredContent as Record<string, unknown> };
+    };
+    const front = await conversationServer(null, { frontDoor: true });
+    for (const args of [{}, { returnRoute: "auto" }]) {
+      const { row, data } = await create(front, args);
+      expect(row).toMatchObject({ sourceSession: seat, returnRoute: seat, returnRouteBasis: "caller" });
+      expect(data.returnRouteWhy).toContain(`this front door's seat, ${seat}`);
+    }
+    expect((await create(front, { returnRoute: "dev-qa@team" })).row).toMatchObject({ returnRoute: "dev-qa@team", returnRouteBasis: "named" });
+    // Work the seat holds carries a route: an omitted route keeps that one, and the result says so.
+    const held = await repo.create({ sourceSession: "lead@team", destinationSession: seat, body: "Carry this goal",
+      returnRoute: "lead-conversation@team", returnRouteBasis: "named" });
+    expect((await front.callTool({ name: "rig_queue_claim", arguments: { qitemId: held.qitemId } })).isError).toBeFalsy();
+    const inherited = await create(front, {});
+    expect(inherited.row).toMatchObject({ returnRoute: "lead-conversation@team", returnRouteBasis: "inherited" });
+    expect(inherited.data.returnRouteWhy).toContain("keeps lead-conversation@team");
+    // A keyed conversation's omitted route is still its issued address, and a seatless front door's is still none.
+    const keyed = await create(await conversationServer("claude:conversation-1:4242", { frontDoor: true }), {});
+    expect(keyed.row).toMatchObject({ sourceSession: seat, returnRouteBasis: "issued" });
+    expect(keyed.row.returnRoute).toMatch(/^conversation-[0-9a-f]{12}@kernel$/);
+    expect(keyed.data).not.toHaveProperty("returnRouteWhy");
+    delete process.env.OPENRIG_SESSION_NAME;
+    const seatless = await create(await conversationServer(null, { frontDoor: true }), {});
+    expect(seatless.row.returnRoute ?? null).toBeNull();
+    expect(seatless.data).not.toHaveProperty("returnRouteWhy");
+  });
+
   it("keeps today's refusal for any other item, for another server's issued address, and for a server that isn't a conversation", async () => {
     delete process.env.OPENRIG_SESSION_NAME;
     const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });

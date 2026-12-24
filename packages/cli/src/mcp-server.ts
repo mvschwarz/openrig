@@ -2295,7 +2295,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
         lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
-        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address, and on a front door with a seat and no such key, auto does too."),
+        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address. On a front door with a seat and no such key, auto takes this seat's address too, and so does an omitted route unless the work this seat holds carries a route, which it keeps; the result's returnRouteWhy says which."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
@@ -2429,12 +2429,14 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       const asked = returnRoute ?? (key ? "auto" : undefined);
       // A front door (--front-door, as Claude Desktop's chat runs it) with a seat and no conversation key: nothing would read
       // an address issued for it, since no hooks run there and this server acts as its seat. So auto takes the seat's own
-      // address, where this front door lists the team's questions each turn. A seat that isn't an agent's queue address
-      // (member@rig) keeps auto.
+      // address, where this front door lists the team's questions each turn, and an omitted route asks the daemon for it
+      // as the last choice, after a route the work the seat holds carries. A seat that isn't an agent's queue address
+      // (member@rig) keeps auto, and an omitted route stays as it was.
       const seat = seatOf();
-      const route = asked?.trim() === "auto" && !key && options.frontDoor === true && !access && !target.remote && !inManagedSeat()
+      const frontDoorSeat = !key && options.frontDoor === true && !access && !target.remote && !inManagedSeat()
         && !!seat && !/\s/.test(seat) && seat.split("@").length === 2 && parseSessionName(seat).kind === "canonical" && !isHumanSeatSessionRef(seat)
-        && (await client.senderIdentity()).session === seat ? "self" : asked;
+        && (await client.senderIdentity()).session === seat;
+      const route = asked?.trim() === "auto" && frontDoorSeat ? "self" : asked;
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
       const sentTags = callerTags(tags, !!access?.external);
@@ -2442,7 +2444,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const res = await hostPost(target, "/api/queue/create", {
           qitemId: id, destinationSession: destination, body: taskNote ? `${taskNote}\n\n${lineage?.body ?? body}` : lineage?.body ?? body,
           ...(note && route !== "auto" ? { sourceSession: unknownSender } : {}), summary, priority, tier,
-          ...(route !== undefined ? { returnRoute: route } : {}),
+          ...(route !== undefined ? { returnRoute: route } : frontDoorSeat ? { returnRouteFallback: "self" } : {}),
           tags: key && route === "auto" ? [...(sentTags ?? []), conversationKeyTag(key)] : sentTags,
           ...(alert ? { humanAlert: true } : {}),
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
@@ -2499,6 +2501,16 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             code: "qitem_already_exists",
             message: `qitemId ${id} named an existing row (state: ${typeof row.state === "string" ? row.state : "unknown"}); this call created nothing and scheduled no new wake.`,
           }] };
+        }
+        // On a front door with a seat and no conversation key, the result says where the team's questions about this work go, and why.
+        if (frontDoorSeat && result.status < 400 && result.data && typeof result.data === "object" && !Array.isArray(result.data)) {
+          const row = result.data as Record<string, unknown>;
+          const why = row.returnRoute === seat && row.returnRouteBasis === "caller"
+            ? `The team's questions about this work come to this front door's seat, ${seat}, where rig_queue_list with owned lists them: this app has no conversation OpenRig can reach on its own.`
+            : row.returnRouteBasis === "inherited" && typeof row.returnRoute === "string"
+              ? `This work keeps ${row.returnRoute}, the return route of the work ${seat} holds, so the team's questions about it go there.`
+              : undefined;
+          if (why) result.data = { ...row, returnRouteWhy: why };
         }
         return mapResult(result, undefined, { structured: true });
       } catch (err) {

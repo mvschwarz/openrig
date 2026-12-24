@@ -1528,6 +1528,8 @@ export function queueRoutes(opts: {
       returnRoute?: string;
       /** How a route carried from another host was established there. */
       returnRouteBasis?: string;
+      /** `self`: the caller's own address as the route, only when the create names none and inherits none. */
+      returnRouteFallback?: string;
     }>().catch(() => ({} as never));
     // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
     // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
@@ -1814,6 +1816,14 @@ export function queueRoutes(opts: {
       if (requestedRoute === undefined && !route) {
         const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
+      }
+      // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
+      // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
+      // items). Anything else leaves the create with no route, as before; the fallback never refuses.
+      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && isRouteAddress(sourceSession)) {
+        let person = true;
+        try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
+        if (!person) route = { address: sourceSession, basis: "caller" };
       }
       // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
       // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
