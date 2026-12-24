@@ -1,9 +1,9 @@
 import { Command } from "commander";
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ConfigStore } from "../config-store.js";
 import { formatDaemonHostForUrl } from "../client.js";
-import { realDeps } from "./daemon.js";
+import { currentStartupInstall, realDeps } from "./daemon.js";
 import { getDefaultOpenRigPath, getPreferredOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import {
   DESTROY_CONFIRM_TOKEN,
@@ -17,7 +17,7 @@ import {
   type DestroyRuntimeConfig,
   type DestroyScope,
 } from "../destroy-helpers.js";
-import { stopDaemon } from "../daemon-lifecycle.js";
+import { stopDaemon, type StopReport } from "../daemon-lifecycle.js";
 import { readRecordedTmuxServerArgs } from "../tmux-attachment.js";
 
 export interface DestroyCommandDeps {
@@ -72,7 +72,19 @@ function resolveRuntimeConfig(configStore: Pick<ConfigStore, "resolve">): Resolv
 function realDestroyDeps(): DestroyDeps {
   const lifecycleDeps = realDeps();
   return {
-    stopDaemon: async () => { await stopDaemon(lifecycleDeps); },
+    stopDaemon: async () => {
+      const report: StopReport = {};
+      await stopDaemon(lifecycleDeps, report);
+      return report.warning;
+    },
+    // The registration `rig daemon startup on` made for this home, with `rig daemon startup off`'s own steps (no new daemon).
+    retireStartup: async (stateRoot: string) => {
+      const install = await currentStartupInstall();
+      if (install.home !== resolve(stateRoot)) return undefined;
+      const { realStartupProbeDeps } = await import("../daemon-startup.js");
+      const { realStartupFiles, retireStartupRegistration } = await import("../daemon-startup-control.js");
+      return retireStartupRegistration({ probe: realStartupProbeDeps(install), files: realStartupFiles(), xdgConfigHome: process.env["XDG_CONFIG_HOME"] });
+    },
     inspectListener: async (host: string, port: number): Promise<ListenerInspection> => {
       try {
         const res = await fetch(`http://${formatDaemonHostForUrl(host)}:${port}/healthz`);
@@ -161,6 +173,11 @@ function printResult(result: Awaited<ReturnType<typeof executeDestroy>>): void {
     console.log("  backup: nothing to move");
   }
   console.log(result.stateRecreated ? `  fresh state root: ${result.stateRoot}` : "  fresh state root: not created (state left untouched)");
+  for (const line of result.startup?.lines ?? []) console.log(`  starts at login: ${line}`);
+  if (result.startup?.remaining.length) {
+    console.log("  starts at login, still to do (run these as this user, from a login session):");
+    for (const command of result.startup.remaining) console.log(`    ${command}`);
+  }
   for (const warning of result.warnings) {
     console.log(`  warning: ${warning}`);
   }

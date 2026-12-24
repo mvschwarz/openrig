@@ -123,7 +123,7 @@ it("still nobody signed in: says Core's reason and fails", async () => {
 it("a daemon older than this rig, with no such request: says to restart it", async () => {
   boot = { status: 404, body: { error: "not found" } };
   await start();
-  expect(errors).toEqual([`${ALREADY_RUNNING()}. Its team didn't start because no coding agent was signed in, and this daemon is older than this rig, so it can't start the team while it runs. Restart it: rig daemon stop, then rig daemon start.`]);
+  expect(errors).toEqual([`${ALREADY_RUNNING()}. Its team didn't start because no coding agent was signed in, and this daemon is older than this rig, so it can't start the team while it runs. Restart it with: rig daemon restart`]);
   expect(process.exitCode).toBe(1);
 });
 

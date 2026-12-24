@@ -13,7 +13,7 @@ import { daemonFetch } from "../daemon-transport.js";
 import { personRegistrationOffer } from "../person-registration-offer.js";
 import { daemonExposure, daemonListenerBearerWarning, daemonListenerLines, interfacesWhenLocal } from "../daemon-listener-diagnostics.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
-import { networkInterfaces } from "node:os";
+import os, { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
@@ -23,6 +23,8 @@ import {
   type RunningDaemonKernelStart,
   waitForStudioReady,
   stopDaemon,
+  restartDaemon,
+  type StopReport,
   getDaemonStatus,
   pendingStartEndpoint,
   readLogs,
@@ -35,7 +37,10 @@ import {
   statusGuardMessage,
   bearerChecksPhrase,
   statusBearerChecks,
+  buildDaemonEnv,
+  getDaemonPath,
 } from "../daemon-lifecycle.js";
+import type { StartupInstall } from "../daemon-startup.js";
 
 interface ProcessAliveDeps {
   signalCheck: (pid: number) => boolean;
@@ -213,7 +218,42 @@ export function realDeps(): LifecycleDeps {
     finishStartReservation,
     databaseHeldBy,
     writesOutputTo,
+    startupRegistration: async () => {
+      const { readStartupRegistration, realStartupProbeDeps } = await import("../daemon-startup.js");
+      return readStartupRegistration(realStartupProbeDeps(await currentStartupInstall()));
+    },
+    // Once `rig daemon startup on` registered this home's daemon, start, stop and restart go through the OS manager.
+    daemonManager: async () => {
+      const { realStartupProbeDeps } = await import("../daemon-startup.js");
+      const { lookupDaemonManager } = await import("../daemon-startup-control.js");
+      return lookupDaemonManager(realStartupProbeDeps(await currentStartupInstall()));
+    },
   };
+}
+
+/** What `rig daemon start` with no flags would run for this home: its node and daemon entry, and the environment
+ *  buildDaemonEnv gives that start's child from this home's config (daemon.port, the bind intent, db.path, transcripts).
+ *  A relative db.path names the file it opens from this directory, as a start from here would; the OS manager starts the
+ *  daemon from another one. */
+export async function currentStartupInstall(): Promise<StartupInstall> {
+  const { ConfigStore } = await import("../config-store.js");
+  const { startupInstall } = await import("../daemon-startup.js");
+  const configStore = new ConfigStore();
+  const config = configStore.resolve();
+  const intent = resolveBindIntent({
+    flagHost: undefined,
+    envBindHost: process.env["OPENRIG_BIND_HOST"],
+    fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined,
+  });
+  const daemonEnv = buildDaemonEnv(process.env as Record<string, string>, {
+    port: config.daemon.port, host: intent.host, db: databaseFlagPath(config.db.path),
+    transcriptsEnabled: config.transcripts.enabled, transcriptsPath: config.transcripts.path,
+  });
+  return startupInstall({ daemonEnv, node: process.execPath, entry: path.join(getDaemonPath(), "dist/index.js"), home: OPENRIG_DIR });
+}
+
+function currentUser(): string | undefined {
+  try { return os.userInfo().username; } catch { return process.env["USER"]; }
 }
 
 /** --wait-for-kernel's timeout: --wait-for-kernel-ms, else 60 s. */
@@ -281,7 +321,7 @@ function reportKernelStart(alreadyRunning: string, outcome: RunningDaemonKernelS
   }
   if (outcome.kind === "failed") {
     console.error(outcome.status === 404
-      ? `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and this daemon is older than this rig, so it can't start the team while it runs. Restart it: rig daemon stop, then rig daemon start.`
+      ? `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and this daemon is older than this rig, so it can't start the team while it runs. Restart it with: rig daemon restart`
       : `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and asking it to start the team now failed${outcome.status ? ` (HTTP ${outcome.status})` : ""}${outcome.message ? `: ${outcome.message}` : ""}.`);
     process.exitCode = 1;
     return false;
@@ -313,6 +353,21 @@ function reportKernelStart(alreadyRunning: string, outcome: RunningDaemonKernelS
   if (waiting) return true;
   if (state !== "ready" && state !== "partial_ready") process.exitCode = 1;
   return false;
+}
+
+/** The flags of a `rig daemon start` that ask for another daemon than the OS manager's would be: a port, bind host or
+ *  database other than this home's config (which a registration that matches runs), or --allow-db-conflict. Such a start
+ *  runs the daemon by hand. The same values the manager's daemon has (the TUI's start names its port) go through it. */
+export function flagsTheManagerCantCarry(
+  flags: { port?: number; host?: string; db?: string; allowDbConflict?: boolean },
+  config: { port: number; host: string | undefined; db: string },
+): string[] {
+  return [
+    flags.port !== undefined && flags.port !== config.port && "--port",
+    flags.host !== undefined && flags.host !== config.host && "--host",
+    flags.db !== undefined && flags.db !== config.db && "--db",
+    flags.allowDbConflict && "--allow-db-conflict",
+  ].filter((flag): flag is string => typeof flag === "string");
 }
 
 export function daemonCommand(depsOverride?: LifecycleDeps): Command {
@@ -403,6 +458,12 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
 
         // V0.3.1 slice 05 — Commander's --no-kernel inverts to opts.kernel === false.
         const skipKernel = opts.kernel === false;
+        // The OS manager starts the daemon with the settings `rig daemon startup on` recorded, which are this home's config
+        // when it matches. A flag that asks for other ones runs the daemon by hand for this start, as before, and says so.
+        const byHandFlags = flagsTheManagerCantCarry({
+          port: opts.port !== undefined ? effectivePort : undefined, host: opts.host, db: opts.db !== undefined ? databaseFlagPath(opts.db) : undefined,
+          allowDbConflict: opts.allowDbConflict,
+        }, { port: config.daemon.port, host: resolveBindIntent({ flagHost: undefined, envBindHost: process.env["OPENRIG_BIND_HOST"], fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined }).host, db: databaseFlagPath(config.db.path) });
         let state: Awaited<ReturnType<typeof startDaemon>>;
         try {
           state = await startDaemon(
@@ -426,6 +487,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
               skipKernelBoot: skipKernel,
               allowDbConflict: opts.allowDbConflict,
               readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
+              ...(byHandFlags.length ? { byHand: true } : {}),
             },
             getDeps(),
           );
@@ -459,9 +521,22 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(state.bearerChecks
             ? `  Bearer checks, as that start recorded them: ${bearerChecksPhrase(state.bearerChecks)}.`
             : "  Bearer checks: unknown (that start recorded none).");
+        } else if (state.managedBy) {
+          console.log(`Daemon started by the ${state.managedBy} on port ${state.port} (pid ${state.pid}); it starts again after a crash and at login.`);
+          console.log(state.bearerChecks
+            ? `Bearer checks, from the environment rig daemon startup on recorded: ${bearerChecksPhrase(state.bearerChecks)}.`
+            : "Bearer checks: unknown (the daemon's record names none).");
+          // The manager's own starts, at login and after a crash, boot the kernel too; this start doesn't make a second owner.
+          if (skipKernel) console.error(`--no-kernel isn't something the ${state.managedBy} carries: the daemon it starts boots its kernel, as it does at login and after a crash. To start one without it: rig daemon startup off, then rig daemon start --no-kernel.`);
         } else {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
           console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
+          if (byHandFlags.length) {
+            const lookup = await getDeps().daemonManager?.().catch(() => undefined);
+            if (lookup && lookup.state !== "none" && lookup.manager) {
+              console.error(`This home's daemon is registered with the ${lookup.manager.describe} (rig daemon startup on), which can't carry ${byHandFlags.join(", ")}, so this start ran it by hand: it won't come back after a crash. rig daemon restart hands it back to the manager.`);
+            }
+          }
         }
         // Either way a daemon is running: say whether its Studio is ready, and why not when it isn't.
         const studio = await waitForStudioReady(
@@ -498,12 +573,16 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
 
   cmd
     .command("stop")
-    .description("Stop the daemon (10s shutdown budget; 12s process wait; incomplete drain exits nonzero)")
-    .addHelpText("after", "\nSends at most one SIGTERM to a live target and verifies the original PID and listener. Repeated signals join shutdown.\nFor a recorded target, missing/stale receipts and incomplete drains exit nonzero, including retries.\nTarget state is retained until a matching clean receipt; status reads preserve unverified state.\nNo target is a distinct no-op, never clean-drain certification; unbound incomplete evidence stays unverified.\nInspect OPENRIG_HOME/daemon-shutdown.json and daemon.log for the phase and outcome.\nThe bound covers asynchronous shutdown; an event-loop wedge still requires operator recovery.\nWith no recorded target, the child of a start that ended pending is signalled only when its reservation still names it\n(same boot, launcher gone, same process, its endpoint checked) and its listener names it or does not answer in time.\n")
+    .description("Stop the daemon (10s shutdown budget; 12s process wait; incomplete drain exits nonzero); through the OS manager when it runs the daemon")
+    .addHelpText("after", "\nSends at most one SIGTERM to a live target and verifies the original PID and listener. Repeated signals join shutdown.\nFor a recorded target, missing/stale receipts and incomplete drains exit nonzero, including retries.\nTarget state is retained until a matching clean receipt; status reads preserve unverified state.\nNo target is a distinct no-op, never clean-drain certification; unbound incomplete evidence stays unverified.\nInspect OPENRIG_HOME/daemon-shutdown.json and daemon.log for the phase and outcome.\nThe bound covers asynchronous shutdown; an event-loop wedge still requires operator recovery.\nWith no recorded target, the child of a start that ended pending is signalled only when its reservation still names it\n(same boot, launcher gone, same process, its endpoint checked) and its listener names it or does not answer in time.\nA daemon that the OS manager runs (rig daemon startup on) is stopped through it, so the manager doesn't start it again:\nsystemctl --user stop, or launchctl bootout (the agent stays registered for the next login).\n")
     .action(async () => {
       try {
-        const outcome = await stopDaemon(getDeps());
-        console.log(outcome === "stopped" ? "Daemon stopped" : "No daemon target recorded; listener refused. Nothing to stop; prior drain not certified.");
+        const report: StopReport = {};
+        const outcome = await stopDaemon(getDeps(), report);
+        console.log(outcome === "stopped"
+          ? (report.through ? `Daemon stopped through the ${report.through}; ${report.afterStop}.` : "Daemon stopped")
+          : "No daemon target recorded; listener refused. Nothing to stop; prior drain not certified.");
+        if (report.warning) console.error(`Warning: ${report.warning}`);
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 1;
@@ -512,9 +591,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
 
   cmd
     .command("status")
-    .description("Show daemon status")
+    .description("Show daemon status, and whether OpenRig starts at login on this machine")
     .action(async () => {
-      const status = await getDaemonStatus(getDeps());
+      const deps = getDeps();
+      const status = await getDaemonStatus(deps);
       const pidSuffix = status.pid !== undefined ? ` (pid ${status.pid})` : "";
       switch (status.state) {
         case "running":
@@ -590,6 +670,89 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log("  Re-check with: rig daemon status  ·  direct: curl the daemon /healthz");
           }
           break;
+      }
+      // Whatever the daemon's state: whether a launchd agent or systemd user unit starts this install at login.
+      if (deps.startupRegistration) {
+        const { startupStatusLines } = await import("../daemon-startup.js");
+        try {
+          const pid = status.state === "running" ? status.pid : undefined;
+          for (const line of startupStatusLines(await deps.startupRegistration(), currentUser(), { pid })) console.log(line);
+        } catch (error) {
+          console.log(`Starts at login: unknown (it couldn't be read: ${error instanceof Error ? error.message : String(error)}). This isn't evidence that it isn't set up.`);
+        }
+      }
+    });
+
+  cmd
+    .command("restart")
+    .description("Restart the daemon: through the OS manager when it runs the daemon (rig daemon startup on), else stop then start. Seats keep running")
+    .addHelpText("after", "\nUnder systemd: systemctl --user restart <unit>; under launchd: launchctl kickstart -k gui/<uid>/<label>.\nThe manager's daemon starts with the environment rig daemon startup on recorded, not this shell's; run\nrig daemon startup on again to record this shell's. With no manager: rig daemon stop (its checks and shutdown receipt),\nthen rig daemon start with no flags, which goes through the manager when one is on. A daemon that isn't running is started.\n")
+    .action(async () => {
+      try {
+        const { configStartOptions } = await import("../daemon-auto-start.js");
+        const restarted = await restartDaemon(await configStartOptions(), getDeps());
+        const { started } = restarted;
+        const through = started.managedBy ? ` by the ${started.managedBy}` : "";
+        if (restarted.how === "start") console.log(`The daemon wasn't running; started it${through} on port ${started.port} (pid ${started.pid}).`);
+        else if (restarted.how === "manager") {
+          console.log(`Daemon restarted${through}: pid ${restarted.previousPid} stopped, pid ${started.pid} now runs on port ${started.port}; the seats keep running.`);
+          if (restarted.drain && !restarted.drain.clean) console.error(`The daemon it replaced didn't record a clean shutdown: ${restarted.drain.why}.`);
+        } else {
+          const stopped = restarted.stop?.through ? ` through the ${restarted.stop.through}` : "";
+          console.log(`Daemon restarted: ${restarted.previousPid ? `pid ${restarted.previousPid} ` : ""}stopped${stopped}, pid ${started.pid} started${through} on port ${started.port}; the seats keep running.`);
+          if (restarted.stop?.warning) console.error(`Warning: ${restarted.stop.warning}`);
+        }
+        if (started.managedBy && restarted.how !== "manager" && !restarted.stop?.through) console.log(`The ${started.managedBy} runs it from now on: it starts again after a crash and at login.`);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+    });
+
+  cmd
+    .command("startup")
+    .description("Start this home's daemon at login with the OS manager (on), hand it back (off), or print the file (--print)")
+    .argument("[action]", "on: register this home's daemon with the OS manager and hand it the running daemon; off: unregister it and run the daemon as rig daemon start does")
+    .option("--print", "Print the launchd agent (macOS) or systemd user unit (Linux) for this install and home; nothing is written or loaded")
+    .addHelpText("after", "\non writes the systemd user unit (Linux) or launchd agent (macOS) that --print prints, records the rest of this\nshell's environment (secrets included, never printed) in OPENRIG_HOME/daemon-startup.env with mode 0600, stops a\ndaemon started by hand (seats keep running), and starts it through the manager. From then on rig daemon start, stop\nand restart, and the starts rig up, rig start and rig context make, go through the manager. Run on again to record a\nnew environment or to match a new install (a new node path, a changed port). off unloads and removes it; a daemon the\nmanager ran is started again as rig daemon start does. rig daemon status says whether it's on and whether it matches.\n--print: the file goes to stdout, so it can be saved with >; where to save it and how to load it go to stderr.\n")
+    .action(async (action: string | undefined, opts: { print?: boolean }) => {
+      if (action !== undefined && action !== "on" && action !== "off") {
+        console.error(`rig daemon startup takes on, off or --print, not "${action}".`);
+        process.exitCode = 1;
+        return;
+      }
+      if (action === undefined && !opts.print) {
+        console.error("Run rig daemon startup on to start this home's daemon at login with the OS manager (a systemd user unit on Linux, a launchd agent on macOS), rig daemon startup off to hand it back, or rig daemon startup --print to print the file. rig daemon status says whether OpenRig starts at login now.");
+        process.exitCode = 1;
+        return;
+      }
+      try {
+        const install = await currentStartupInstall();
+        // --print writes, loads, stops and removes nothing, with on or off too: it prints the file, and says what didn't run.
+        if (action === undefined || opts.print) {
+          const { renderStartupFile } = await import("../daemon-startup.js");
+          const file = renderStartupFile(install, {
+            platform: process.platform, userHome: os.homedir(), uid: process.getuid?.(), user: currentUser(),
+            xdgConfigHome: process.env["XDG_CONFIG_HOME"], homeExists: fs.existsSync(install.home),
+          });
+          process.stdout.write(file.content);
+          for (const line of file.guidance) console.error(line);
+          if (action !== undefined) console.error(`--print only prints, so rig daemon startup ${action} didn't run: nothing was written, loaded, stopped or removed. To ${action === "on" ? "register it and hand it the daemon" : "unregister it and hand the daemon back to rig daemon start"}, run rig daemon startup ${action}.`);
+          return;
+        }
+        const { realStartupProbeDeps } = await import("../daemon-startup.js");
+        const { realStartupFiles, turnStartupOff, turnStartupOn } = await import("../daemon-startup-control.js");
+        const { configStartOptions } = await import("../daemon-auto-start.js");
+        const control = {
+          probe: realStartupProbeDeps(install), lifecycle: getDeps(), startOptions: await configStartOptions(),
+          files: realStartupFiles(), xdgConfigHome: process.env["XDG_CONFIG_HOME"], now: () => new Date(),
+          out: (line: string) => console.log(line), err: (line: string) => console.error(line),
+        };
+        const done = action === "on" ? await turnStartupOn(control) : await turnStartupOff(control);
+        if (!done) process.exitCode = 1;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
       }
     });
 

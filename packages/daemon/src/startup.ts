@@ -137,7 +137,8 @@ import { attachDraftHeldReoffer } from "./domain/draft-held-reoffer.js";
 import { deriveSelfHostIdSource, SeatIdentityReconciler, reconcileSelfHostIdentity } from "./domain/seat-identity-reconciler.js";
 import { SeatIdentityStore, SelfHostIdentityStore } from "./domain/seat-identity-store.js";
 import { DaemonLifecycleStore } from "./domain/daemon-lifecycle-store.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { homeInstanceId } from "./home-instance-id.js";
 import { setSelfHostId, setSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { UpCommandRouter } from "./domain/up-command-router.js";
 import { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
@@ -2777,7 +2778,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const herdrAppHcEnv = hcEnv();
     const herdrApp = await createHerdrAppProviders({
       herdrAppDir,
-      daemonInstance: createHash("sha256").update(nodePath.resolve(OPENRIG_HOME)).digest("hex").slice(0, 12),
+      daemonInstance: homeInstanceId(OPENRIG_HOME),
       hcEnv: herdrAppHcEnv,
       hc: createHcRunner({ env: herdrAppHcEnv }),
       defaultAppHome: () => resolveHerdrAppHome(process.env),

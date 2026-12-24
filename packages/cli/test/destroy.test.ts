@@ -392,6 +392,69 @@ describe("destroy helpers", () => {
   });
 });
 
+describe("destroy retires this home's start-at-login registration before the state goes", () => {
+  const plan = (stateRoot: string, backup = false) => ({
+    scope: "state" as const, backup, stateRoot, daemonHost: "127.0.0.1", daemonPort: 7433, managedTmuxSessions: [],
+    targets: [{ path: stateRoot, kind: "state_root" as const, ...(backup ? { backupPath: `${stateRoot}.backup` } : {}) }], warnings: [],
+  });
+
+  it("after the daemon stops and the port clears, before anything is removed or moved, for this state root", async () => {
+    const retireStartup = vi.fn(async () => ({ lines: ["Removed the systemd user unit openrig-daemon-abc.service that started this home's daemon at login, and its private environment file."], remaining: [] }));
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup });
+    const result = await executeDestroy(plan("/home/you/.openrig", true), deps);
+    expect(retireStartup).toHaveBeenCalledWith("/home/you/.openrig");
+    const order = (fn: unknown) => vi.mocked(fn as () => unknown).mock.invocationCallOrder[0]!;
+    expect(order(deps.stopDaemon)).toBeLessThan(order(retireStartup));
+    expect(order(retireStartup)).toBeLessThan(order(deps.renamePath));
+    expect(order(retireStartup)).toBeLessThan(order(deps.mkdirp));
+    expect(result.startup).toEqual({ lines: ["Removed the systemd user unit openrig-daemon-abc.service that started this home's daemon at login, and its private environment file."], remaining: [] });
+  });
+
+  it("never stops the destroy: a retirement that throws is named, with the command that finishes it, and the state still goes", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: vi.fn(async () => { throw new Error("config unreadable"); }) });
+    const result = await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(deps.removePath).toHaveBeenCalledWith("/home/you/.openrig");
+    expect(result.stateRecreated).toBe(true);
+    expect(result.startup).toEqual({ lines: ["This home's start-at-login registration couldn't be checked or removed: config unreadable"], remaining: ["rig daemon startup off"] });
+  });
+
+  it("a port that doesn't clear leaves the state, and so the registration, as they are", async () => {
+    const retireStartup = vi.fn(async () => ({ lines: [], remaining: [] }));
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup, inspectListener: vi.fn(async () => ({ kind: "openrig" as const })) });
+    await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(retireStartup).not.toHaveBeenCalled();
+  });
+
+  it("the stop's warning (a manager stop that fell back to SIGTERM) is one of destroy's warnings", async () => {
+    const deps = makeDestroyDeps({ stopDaemon: vi.fn(async () => "Whether an OS manager runs this daemon couldn't be read (no bus), so it was sent SIGTERM here.") });
+    const result = await executeDestroy(plan("/home/you/.openrig"), deps);
+    expect(result.warnings).toContain("Whether an OS manager runs this daemon couldn't be read (no bus), so it was sent SIGTERM here.");
+  });
+
+  it("rig destroy prints what it did about the registration and the exact commands left", async () => {
+    const destroyDeps = makeDestroyDeps({
+      exists: vi.fn(() => false),
+      retireStartup: vi.fn(async () => ({
+        lines: ["The systemd user unit openrig-daemon-abc.service that starts this home's daemon couldn't be unregistered: the systemd user manager can't be reached from this shell."],
+        remaining: ["systemctl --user disable openrig-daemon-abc.service", "systemctl --user daemon-reload"],
+      })),
+    });
+    const program = new Command();
+    program.exitOverride();
+    program.addCommand(destroyCommand({
+      configStore: { resolve: () => ({ daemon: { port: 7433, host: "127.0.0.1" }, db: { path: "/tmp/db" }, transcripts: { enabled: true, path: "/tmp/tx" } }) },
+      destroyDeps,
+    }));
+    const { logs, exitCode } = await captureLogs(async () => {
+      await program.parseAsync(["node", "rig", "destroy", "--state", "--yes", "--confirm", DESTROY_CONFIRM_TOKEN]);
+    });
+    expect(exitCode).toBeUndefined();
+    const output = logs.join("\n");
+    expect(output).toContain("  starts at login: The systemd user unit openrig-daemon-abc.service that starts this home's daemon couldn't be unregistered: the systemd user manager can't be reached from this shell.");
+    expect(output).toContain("  starts at login, still to do (run these as this user, from a login session):\n    systemctl --user disable openrig-daemon-abc.service\n    systemctl --user daemon-reload");
+  });
+});
+
 describe("destroy command", () => {
   it("requires exactly one destroy scope", async () => {
     const program = new Command();

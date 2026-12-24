@@ -1277,10 +1277,123 @@ same). **r** reads actual state again; **d** expands details.
 
 ## Run the daemon under a supervisor
 
-A supervisor such as systemd or launchd keeps the daemon running. It runs the
-daemon entry itself, in the foreground, as in the samples below. Both expect the
-process they start to keep running, while `rig daemon start` returns once the
-daemon is ready and leaves it detached. These are the facts a supervisor needs.
+`rig daemon startup on` makes the OS manager the one owner of this home's daemon:
+a systemd user unit on Linux, a launchd agent on macOS. The manager starts the
+daemon at login (on Linux, at boot too, with linger) and starts it again after a
+crash. `rig daemon startup off` hands it back to `rig daemon start`.
+`rig daemon status` says whether it's on.
+
+### Turn it on
+
+```bash
+rig daemon startup on
+```
+
+- **The daemon that runs now is stopped first,** through whatever started it. One
+  you started by hand is stopped as `rig daemon stop` stops it, with its shutdown
+  receipt. The tmux server and its seats keep running.
+- **It writes the unit or agent** that `rig daemon startup --print` prints
+  (`~/.config/systemd/user/openrig-daemon-<id>.service`, or
+  `~/Library/LaunchAgents/dev.openrig.daemon.<id>.plist`), and a private file,
+  `$OPENRIG_HOME/daemon-startup.env` (mode 0600), with the rest of this shell's
+  environment (below). Then it enables and loads it, and waits for the daemon to
+  answer, as `rig daemon start` waits.
+- **On Linux it says whether linger is on,** with `loginctl enable-linger <user>`
+  when it's off. Without linger, the unit starts when you log in and stops when you
+  log out.
+- **Run it again** and it says so when nothing changed. When the install changed
+  (a new `node` path, a changed `daemon.port`) or this shell's environment did, it
+  writes the files again and restarts the daemon through the manager.
+- **It turns off a registration under the fixed names earlier versions of this page
+  used** (`openrig-daemon.service`, `local.openrig.daemon`) when it runs this home's
+  daemon, so two don't both start it at login. Its file stays, for you to delete.
+- **When the manager can't be reached from this shell** (no systemd user manager, or
+  no desktop session on a Mac reached over SSH), it says so and changes nothing.
+  When it can't write or load the files, it puts back what was there, reads it back,
+  and says what it couldn't put back. Then it starts the daemon by hand again, so you
+  still have one, and names a registration still there beside it.
+- **`--print` with `on` or `off`** prints the file and changes nothing.
+
+### The daemon's environment
+
+`rig daemon start` gives the daemon this shell's environment, and seats start from
+the daemon's: the agents' API keys, `GH_TOKEN`, a custom `PATH`, the bearer tokens.
+A daemon the manager starts has the environment `rig daemon startup on` recorded,
+not the environment of the shell you run a later command in.
+
+- **What it records:** what `rig daemon start` from this shell would give the daemon.
+  The unit or agent sets the daemon's own settings: `OPENRIG_HOME`, the port,
+  database, bind host and transcript settings from this home's config, `PATH`,
+  `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `TMUX_TMPDIR` and the locale. A relative
+  `db.path` is written as the file it names from the folder you run it in, since the
+  manager starts the daemon in your home folder. Everything else,
+  secrets included, goes in the private file and is never printed. systemd reads it
+  with `EnvironmentFile=`. The launchd agent runs `/bin/sh`, which reads the file and
+  then runs `node` in its own place, so launchd's job is the daemon itself.
+- **What it leaves out, by name:** what belongs to the terminal, login or shell it
+  runs in. That's `TERM`, `TMUX_PANE` and a terminal's own variables; `SSH_AUTH_SOCK`,
+  `SSH_CONNECTION`, `DISPLAY`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`;
+  `PWD` and `SHLVL`; what a service manager sets for its own processes; and the seat
+  or agent session the command runs in. `OPENRIG_NO_KERNEL` and
+  `OPENRIG_ALLOW_DB_CONFLICT` are left out too: they're one start's choices
+  (`--no-kernel`, `--allow-db-conflict`), and a daemon the manager starts at login
+  boots its kernel and checks its database as a plain `rig daemon start` does. The
+  manager gives the daemon its own runtime
+  folder and session bus, and `SSH_AUTH_SOCK` where the desktop or the user manager
+  has one. `TMUX` is kept as its server's socket only: with `terminal.tmux_server` at
+  its default, `inherit`, it says which tmux server holds the seats.
+- **To change it,** run `rig daemon startup on` again from the shell the daemon should
+  have. `rig daemon status` says when this shell's environment differs from the one
+  recorded, naming the variables, never their values. A restart through the manager
+  keeps the recorded environment. `rig config set` says the same for the settings
+  the unit or agent records (`daemon.port`, `daemon.host`, `db.path` and
+  `transcripts.*`).
+
+### Once it's on
+
+- **Every start goes through the manager:** `rig daemon start`, and the starts
+  `rig up`, `rig start`, `rig context` and the TUI make (`systemctl --user start`;
+  `launchctl kickstart`, or `bootstrap` when the agent isn't loaded). A `--port`,
+  `--host` or `--db` other than this home's config, or `--allow-db-conflict`, asks
+  for another daemon than the manager's, so it runs the daemon by hand for that
+  start, and says so. `--no-kernel` goes through the manager, which boots the kernel
+  as it does at login and after a crash, and says so.
+- **`rig daemon stop` goes through it,** so the manager doesn't start the daemon again
+  behind your back: `systemctl --user stop`, or `launchctl bootout`, after which the
+  agent stays in LaunchAgents and loads again at the next login. The stop checks the
+  daemon's shutdown receipt as before.
+- **`rig daemon restart`** is `systemctl --user restart` or
+  `launchctl kickstart -k`, and waits for the new daemon. With no manager running the
+  daemon, it's `rig daemon stop` then `rig daemon start`. The seats keep running.
+- **A daemon started by hand beside the registration** is stopped and restarted
+  directly, as before. `rig daemon status` names it, and `rig daemon restart` hands it
+  to the manager.
+- **A registration that doesn't match this install, or can't be read:** a start runs
+  the daemon by hand, as before, and says why. `rig daemon startup on` updates it.
+
+### Turn it off
+
+```bash
+rig daemon startup off
+```
+
+It unloads and removes the unit or agent and the private file. A daemon the manager
+ran is stopped through it and started again as `rig daemon start` starts it, with
+this shell's environment, so it keeps running; it no longer comes back after a crash
+or at login. A daemon started by hand keeps running as it is. Seats keep running
+throughout.
+
+- **When this shell can't confirm the manager's daemon answers** (a sandbox that
+  blocks the check), it's still stopped through the manager, judged by its PID, and
+  started again by hand. When that stop can't be confirmed, nothing is removed, and
+  it says so.
+- **When a step fails,** it says which registration is still there, beside the
+  daemon it starts by hand.
+- **`rig destroy`** does the same removal, starting no daemon, before it removes this
+  home's state, so no daemon starts for the destroyed home at the next login. When
+  the manager can't be reached, it removes the files and prints the commands left.
+
+### What the manager relies on
 
 - **The daemon records itself.** Run as the entry with no `rig daemon start`
   around it, the daemon checks the port of every listener it opens (the Tailscale
@@ -1288,121 +1401,121 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   listener is up, it writes `daemon.json`, as `rig daemon start` does for the
   daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
   supervised daemon as they read any other. After a clean stop, it removes that
-  record if it still matches its own publication. A stop whose terminal-view cleanup
-  fails reports `failed`, not a clean stop, and writes no clean mark. After a failed shutdown the
-  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
-- **Don't also run `rig daemon start` against a supervised daemon.** While the
-  supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
-  A daemon it starts while the supervised one is down holds the port, so the
-  supervisor's next start exits 69 (below). Restart through the supervisor:
-  `systemctl --user restart openrig-daemon`, or
-  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
-  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
-  `rig context` starting one) gets that shell's environment, bearer tokens
-  included, not the unit's. `rig daemon status` says which bearer checks the
-  running daemon started with, the addresses it listens on, and whether one is
-  exposed without a bearer check or on a public address.
-- **Give the daemon its environment in the unit.** As the entry, it reads
-  `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
-  `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
-  `db.path` from the config file, so set them when yours differ. Set
-  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
-  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
-  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
-  `EnvironmentVariables`. systemd reads an environment file at each start, so a
-  restart picks up an edit to it. A change to the unit itself, such as a new
-  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
-  restart. launchd reads the plist only when it loads the job, and
-  `launchctl kickstart -k` restarts the job it already loaded, so after editing
-  the plist reload the job instead:
-  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
-  (the sample's `RunAtLoad` starts it). A supervisor
-  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
-  your agents' CLIs, since seats start from the daemon's environment and `rig`
-  runs with the `node` it finds there. For a global npm install, `rig` is in
-  `$(npm prefix -g)/bin`.
-- **Keep seats running across a daemon restart.** The daemon's own stop leaves
-  the tmux server and its seats running. systemd's default,
-  `KillMode=control-group`, kills every process the unit started when the unit
-  stops or its daemon crashes, seats included. So the sample sets
-  `KillMode=process`. systemd calls that "not recommended", because what it leaves
-  running is outside its management: end seats with `rig down` before you stop the
-  unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
-  for the same reason.
-- **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
+  record if it still matches its own publication. A stop whose terminal-view
+  cleanup fails reports `failed`, not a clean stop, and writes no clean mark. After
+  a failed shutdown the record stays, as `rig daemon stop` keeps it, so `rig status`
+  still reads it.
+- **Seats keep running across a daemon restart.** The daemon's own stop leaves the
+  tmux server and its seats running. Under systemd, the daemon starts that tmux
+  server in a transient user scope of its own (`systemd-run --user --scope`),
+  outside the unit, so the unit's stop, its restart or a crash doesn't end the
+  seats. A tmux server a daemon you started by hand already runs stays where it is,
+  and the manager's daemon uses it. The unit sets `KillMode=mixed`: a stop sends
+  SIGTERM to the daemon alone, as `rig daemon stop` does, and then ends whatever else
+  is left in the unit. When the scope can't be made, the daemon log says
+  `Seat terminal server not in a systemd user scope` with the reason, the server
+  runs inside the unit, and the unit's stop ends the seats; `KillMode=process` would
+  keep them, with what systemd calls "not recommended". launchd has no such scope:
+  when the job exits it ends the job's process group, which the tmux server shares,
+  so the agent sets `AbandonProcessGroup`. End seats with `rig down` when you mean to
+  end them.
+- **It restarts on a failure, not on exit 69 or a clean stop.** A daemon whose port
   another process holds, on any of its listeners, writes one
-  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
-  before it opens its database. One whose listener
-  can't bind for another reason writes the same line and exits 69 too. That needs
-  a look before another start, so the systemd sample sets
-  `RestartPreventExitStatus=69`. `rig daemon stop` or a
-  SIGTERM ends with a clean exit 0, which `Restart=on-failure` doesn't restart.
-  launchd has no exit-status exception: with `KeepAlive` → `SuccessfulExit` false,
-  it starts a daemon that exited 69 again after `ThrottleInterval` (10 seconds by
-  default). Each try on a held port stops at that check, before the database
-  opens. Unload the job
-  (`launchctl bootout gui/$(id -u)/local.openrig.daemon`) while you find what
-  holds the port.
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69, before it
+  opens its database. One whose listener can't bind for another reason writes the
+  same line and exits 69 too. That needs a look before another start, so the unit
+  sets `Restart=on-failure` with `RestartPreventExitStatus=69`. A clean stop exits 0,
+  which `Restart=on-failure` doesn't restart. launchd has no exit-status exception:
+  with `KeepAlive` → `SuccessfulExit` false, it starts again a job that exited with
+  anything but 0, every `ThrottleInterval` (10 seconds by default). So the agent
+  names launchd in its environment (`OPENRIG_DAEMON_SUPERVISOR=launchd`), and under
+  it the daemon ends a failed bind with exit 0 instead, after the same line and one
+  that gives the `launchctl kickstart` that starts it again. A crash, or any other
+  failure, still ends with another status, and launchd starts it again. A stop that
+  runs past its 10-second budget exits 1, which both managers would restart; a stop
+  through the manager isn't, since the manager doesn't restart what it stopped.
+- **The tailnet listener comes when Tailscale does.** With the default bind (loopback
+  and the tailnet), a daemon that started before its Tailscale address was there (a
+  unit at boot, before Tailscale) listens on loopback and adds the tailnet listener
+  once the address appears, checked every 30 seconds. A systemd user unit can't wait
+  for the system's network (`network-online.target` is a system unit). A
+  `daemon.host` or `OPENRIG_BIND_HOST` set to an address that isn't there yet still
+  fails to bind, with exit 69.
 
-A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
-names your `node` (`command -v node`) and the daemon entry inside the installed
-CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
-The entry takes no arguments; its environment sets it up. If its arguments include
-`--help` or `--version`, it answers and exits 0, starting no daemon. Any other
-argument is ignored with a warning on stderr, and the daemon starts from its
-environment as it would without it.
+### Print the unit or agent for this install
 
-```ini
-[Unit]
-Description=OpenRig daemon
+`rig daemon startup --print` prints the systemd user unit (Linux) or launchd agent
+(macOS) that `on` writes, without the private file, for a person or an agent who
+sets it up by hand. It writes and loads nothing: the file goes to stdout, and where
+to save it and how to load it go to stderr, with paths quoted for the shell. The
+name is per home (`openrig-daemon-<id>.service`, `dev.openrig.daemon.<id>`, from a
+hash of `OPENRIG_HOME`), so two homes get two registrations. It carries only the
+daemon's own settings listed above, so no secret. On stderr it names, never by
+value, the variables a `rig daemon start` from this shell would also give the daemon
+that the file leaves out (what `rig daemon start` passes, after it drops the
+terminal and session variables it never passes): proxy, CA and provider settings
+first (`*_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `ANTHROPIC_*`,
+`OPENAI_*`, `CLAUDE_CODE_*`, `AWS_*` and the like), then names that look like
+secrets (`…TOKEN`, `…KEY`, `…SECRET`, `…PASSWORD`, `…CREDENTIALS`), then the rest.
+Only a fixed set of the terminal's and login's own (`HOME`, `SHELL`, `TERM`, `PWD`,
+`SSH_*` and the like) is counted apart, so a name nobody thought of still shows.
+Give such a variable to the manager yourself, or use `rig daemon startup on`.
 
-[Service]
-Type=exec
-ExecStart=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Restart=on-failure
-RestartPreventExitStatus=69
-KillMode=process
-StandardOutput=append:%h/.openrig/daemon.log
-StandardError=append:%h/.openrig/daemon.log
+On Linux:
 
-[Install]
-WantedBy=default.target
+```bash
+rig daemon stop    # a daemon you started yourself holds the port
+mkdir -p ~/.config/systemd/user
+rig daemon startup --print > ~/.config/systemd/user/openrig-daemon-<id>.service
+systemctl --user daemon-reload
+systemctl --user enable --now openrig-daemon-<id>.service
+loginctl enable-linger "$USER"    # start it at boot, and keep it running after you log out
 ```
 
-Enable it with `systemctl --user enable --now openrig-daemon`. Run
-`loginctl enable-linger "$USER"` once, so it keeps running while you aren't
-logged in. The log's folder must exist first (`mkdir -p ~/.openrig`): systemd
-can't open a file in a missing folder, so the start fails with status 209 and
-`Restart=on-failure` repeats it. `Type=exec` reports the unit started once the
-daemon process runs, not once it answers: `rig status --json` says when it's up.
+The unit is `Type=exec`, and it appends the daemon's output to
+`$OPENRIG_HOME/daemon.log`, which `rig daemon logs` reads. That folder must exist:
+systemd can't open a file in a missing folder, so the start fails with status 209;
+the printed steps make it first when it doesn't exist yet. `Type=exec` reports the
+unit started once the daemon process runs, not once it answers; `rig daemon start`
+and `on` wait until it answers.
 
-A launchd agent, `~/Library/LaunchAgents/local.openrig.daemon.plist`, loaded with
-`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
-launchd doesn't expand `~`, so write the paths out:
+On macOS:
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>local.openrig.daemon</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/opt/homebrew/bin/node</string>
-    <string>/opt/homebrew/lib/node_modules/@openrig/cli/daemon/dist/index.js</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>AbandonProcessGroup</key><true/>
-  <key>StandardOutPath</key><string>/Users/you/.openrig/daemon.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/.openrig/daemon.log</string>
-</dict>
-</plist>
+```bash
+rig daemon stop
+mkdir -p ~/Library/LaunchAgents
+rig daemon startup --print > ~/Library/LaunchAgents/dev.openrig.daemon.<id>.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.openrig.daemon.<id>.plist
 ```
+
+The agent starts when it's loaded and at each login to the Mac's desktop, not at
+boot. It sets `RunAtLoad`, `KeepAlive` (`SuccessfulExit` false, `Crashed` true),
+`AbandonProcessGroup`, `WorkingDirectory` (your home folder, as a systemd user unit
+has) and the log paths. It sets `ProcessType` to `Interactive`: with no
+`ProcessType`, launchd throttles the job's CPU and I/O, and the seats are its
+children. A unit or agent set up from `--print` is this home's registration as much
+as one `on` wrote: starts, stops and restarts go through it once it matches.
+
+### What status says
+
+`rig daemon status` says `Starts at login: yes`, names the unit or agent and its
+file, and says whether it matches this install. "Matches" means it runs this
+install's daemon: the same `node` and daemon entry (by real path), home, port,
+database and bind host. It doesn't check that every other setting is the same.
+After a Node upgrade or a move that changes either path, or a change to
+`daemon.port`, `daemon.host` or `db.path`, it says `no` and what differs; run
+`rig daemon startup on` to update it. It says whether the manager runs the daemon
+now, names a daemon started by hand beside it, and says whether this shell's
+environment differs from the one `on` recorded. On Linux it says whether linger is
+on. A unit enabled only until the machine restarts
+(`systemctl --user enable --runtime`) reads no at boot, linger or not. On macOS, an
+agent whose own file sets `Disabled` reads no unless `launchctl enable` overrides
+it. An `EnvironmentFile=` other than the one `on` writes can't be read, and systemd
+gives it precedence, so with one the home, port and database read unknown. A probe
+that fails, or whose answer can't be read, reads `unknown`, not `no`. It also reads
+the fixed names earlier versions of this page used, `openrig-daemon.service` and
+`local.openrig.daemon`, as this home's when they run this home's daemon, and as
+unknown when the home they run can't be read.
 
 For anything that watches the daemon, and for a script that starts it with
 `rig daemon start`:

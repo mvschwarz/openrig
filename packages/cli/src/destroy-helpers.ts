@@ -42,6 +42,9 @@ export interface DestroyResult {
   tmuxKilled: number;
   tmuxMissing: number;
   warnings: string[];
+  /** What happened to this home's start-at-login registration (`rig daemon startup on`), when there was one to retire: what
+   *  was done, and the exact commands that finish what couldn't be. */
+  startup?: { lines: string[]; remaining: string[] };
 }
 
 export interface ListenerInspection {
@@ -51,7 +54,12 @@ export interface ListenerInspection {
 }
 
 export interface DestroyDeps {
-  stopDaemon: () => Promise<void>;
+  /** Resolves with a warning the stop's report carried (it was signalled although an OS manager runs it, or may). */
+  stopDaemon: () => Promise<string | void>;
+  /** Unregisters this home's daemon from the OS manager and removes its private environment file, so nothing starts a
+   *  daemon for the destroyed home at the next login (the unit or agent lives outside the state root, which destroy
+   *  recreates). Undefined when the state root isn't the home a registration is for. Absent: nothing to retire. */
+  retireStartup?: (stateRoot: string) => Promise<{ lines: string[]; remaining: string[] } | undefined>;
   inspectListener: (host: string, port: number) => Promise<ListenerInspection>;
   findListeningPid: (port: number) => number | null;
   killProcess: (pid: number) => void;
@@ -189,7 +197,8 @@ export async function executeDestroy(plan: DestroyPlan, deps: DestroyDeps): Prom
   let stateRecreated = false;
 
   try {
-    await deps.stopDaemon();
+    const warning = await deps.stopDaemon();
+    if (warning) warnings.push(warning);
   } catch (err) {
     warnings.push(`stopDaemon failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -240,6 +249,17 @@ export async function executeDestroy(plan: DestroyPlan, deps: DestroyDeps): Prom
     };
   }
 
+  // Before the state goes: a registration left behind would start a daemon for this home at the next login, in the state
+  // root recreated below. Its retirement never stops the destroy; what's left is named.
+  let startup: DestroyResult["startup"];
+  if (deps.retireStartup) {
+    try {
+      startup = await deps.retireStartup(plan.stateRoot);
+    } catch (err) {
+      startup = { lines: [`This home's start-at-login registration couldn't be checked or removed: ${err instanceof Error ? err.message : String(err)}`], remaining: ["rig daemon startup off"] };
+    }
+  }
+
   let tmuxKilled = 0;
   let tmuxMissing = 0;
   if (plan.scope === "all") {
@@ -273,6 +293,7 @@ export async function executeDestroy(plan: DestroyPlan, deps: DestroyDeps): Prom
     tmuxKilled,
     tmuxMissing,
     warnings,
+    ...(startup && (startup.lines.length || startup.remaining.length) ? { startup } : {}),
   };
 }
 
