@@ -355,6 +355,20 @@ export function studioEntryLocation(requestUrl: string, uiUrl: string): string |
 /** Core's record of the first-party apps it has offered this Studio, beside its other runtime files. */
 const FIRST_PARTY_RECORD = "first-party-apps.json";
 
+/** Replace a file whole, so a reader (or a crash) never sees half of it: written beside its real target with the target's own mode,
+ *  then renamed onto it. A symlinked file stays a link (the file it points to is replaced), and an owner's 0600 stays 0600. */
+async function replaceFile(file: string, text: string): Promise<void> {
+  let target = file, mode = 0o644;
+  try { target = await fs.realpath(file); mode = (await fs.stat(target)).mode & 0o7777; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const tmp = `${target}.core-${process.pid}.tmp`;
+  try {
+    await fs.writeFile(tmp, text, { mode });
+    await fs.chmod(tmp, mode); // writeFile's mode is masked by the umask
+    await fs.rename(tmp, target);
+  } catch (error) { await fs.rm(tmp, { force: true }); throw error; }
+}
+
 /** Offer this Studio the first-party apps added since it was created, once each (offerFirstPartyApps). studio.json is the person's: only
  *  its apps and profileKeep change, and only when an app is added; the file is replaced whole so a reader never sees half of it. A read
  *  or write that fails leaves the Studio as it was and is said in the log: the apps can be offered on a later start. */
@@ -371,12 +385,8 @@ export async function applyFirstPartyApps(studioDir: string, studioJson: string,
     const installed = new Set<string>();
     for (const id of ADDED_STUDIO_APPS) if (await exists(path.join(root, "apps", id, "app.json"))) installed.add(id);
     const next = offerFirstPartyApps(config, offered, (id) => installed.has(id));
-    if (next.added.length) {
-      const tmp = `${studioJson}.core-${process.pid}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify({ ...config, apps: next.apps, profileKeep: next.profileKeep }, null, 2) + "\n");
-      await fs.rename(tmp, studioJson);
-    }
-    if (!isDeepStrictEqual(next.offered, offered)) await fs.writeFile(recordFile, JSON.stringify({ offered: next.offered }) + "\n");
+    if (next.added.length) await replaceFile(studioJson, JSON.stringify({ ...config, apps: next.apps, profileKeep: next.profileKeep }, null, 2) + "\n");
+    if (!isDeepStrictEqual(next.offered, offered)) await replaceFile(recordFile, JSON.stringify({ offered: next.offered }) + "\n");
     return { added: next.added };
   } catch (error) {
     console.warn(`[studio] couldn't offer new first-party apps this time: ${(error as Error).message}`);

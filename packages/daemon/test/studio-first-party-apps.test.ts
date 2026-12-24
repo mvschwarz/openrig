@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync, chmodSync, statSync, symlinkSync, lstatSync, readdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ADDED_STUDIO_APPS, BASE_STUDIO_APPS, localStudioInitialConfig, offerFirstPartyApps } from "../src/domain/studio-local-composition.js";
@@ -107,5 +107,35 @@ describe("applyFirstPartyApps — on a Studio's files", () => {
     expect((await applyFirstPartyApps(s.dir, s.studioJson, s.appsRoot, s.runtimeDir)).added).toEqual([]);
     for (const id of ADDED_STUDIO_APPS) { mkdirSync(join(s.appsRoot, "apps", id), { recursive: true }); writeFileSync(join(s.appsRoot, "apps", id, "app.json"), "{}"); }
     expect((await applyFirstPartyApps(s.dir, s.studioJson, s.appsRoot, s.runtimeDir)).added).toEqual([...ADDED_STUDIO_APPS]);
+  });
+
+  it("an owner's 0600 studio.json stays 0600, and the offer record keeps its mode too", async () => {
+    const s = studio({ apps: ["files"], profileKeep: ["files"] });
+    chmodSync(s.studioJson, 0o600);
+    writeFileSync(join(s.runtimeDir, "first-party-apps.json"), JSON.stringify({ offered: ["files"] }) + "\n", { mode: 0o600 });
+    chmodSync(join(s.runtimeDir, "first-party-apps.json"), 0o600);
+    await applyFirstPartyApps(s.dir, s.studioJson, s.appsRoot, s.runtimeDir);
+    expect(s.read().apps).toEqual(["files", ...ADDED_STUDIO_APPS]);
+    expect(statSync(s.studioJson).mode & 0o777).toBe(0o600);
+    expect(statSync(join(s.runtimeDir, "first-party-apps.json")).mode & 0o777).toBe(0o600);
+  });
+
+  it("a symlinked studio.json stays a link: the file it points to is the one replaced", async () => {
+    const s = studio({ apps: ["files"], profileKeep: ["files"] });
+    const real = join(s.dir, "real-studio.json");
+    renameSync(s.studioJson, real);
+    symlinkSync(real, s.studioJson);
+    await applyFirstPartyApps(s.dir, s.studioJson, s.appsRoot, s.runtimeDir);
+    expect(lstatSync(s.studioJson).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(real, "utf8")).apps).toEqual(["files", ...ADDED_STUDIO_APPS]);
+  });
+
+  it("the offer record is replaced whole: no half-written file and no temp file left behind", async () => {
+    const s = studio({ apps: ["files"], profileKeep: ["files"] });
+    await applyFirstPartyApps(s.dir, s.studioJson, s.appsRoot, s.runtimeDir);
+    const rec = JSON.parse(readFileSync(join(s.runtimeDir, "first-party-apps.json"), "utf8"));
+    expect(rec.offered).toEqual(expect.arrayContaining([...ADDED_STUDIO_APPS]));
+    expect(readdirSync(s.runtimeDir).filter((f) => f.includes(".tmp"))).toEqual([]);
+    expect(readdirSync(s.dir).filter((f) => f.includes(".tmp"))).toEqual([]);
   });
 });
