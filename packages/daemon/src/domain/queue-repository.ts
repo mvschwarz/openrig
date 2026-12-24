@@ -8051,6 +8051,21 @@ export class QueueRepository {
     };
   }
 
+  /** getById for many rows at once: one select and one listing projection for all of them, so a caller that would read
+   *  rows one by one doesn't pay the projection's reads once per row. Each value is what getById returns for that id;
+   *  an id with no row is left out. */
+  getByIds(qitemIds: readonly string[], opts?: { waiting?: boolean }): Map<string, QueueItem> {
+    const items = new Map<string, QueueItem>();
+    if (qitemIds.length === 0) return items;
+    const rows = this.db
+      .prepare("SELECT * FROM queue_items WHERE qitem_id IN (SELECT value FROM json_each(?))")
+      .all(JSON.stringify([...new Set(qitemIds)])) as QueueItemRow[];
+    for (const item of this.projectRows(rows, opts?.waiting !== false)) {
+      items.set(item.qitemId, { ...item, ...(item.replyTo ? { replyToFallback: this.replyToFallbackFor(item.qitemId) } : {}) });
+    }
+    return items;
+  }
+
   /** #96 — the thread choice the daemon recorded before this replyTo update's first post;
    *  null = not yet chosen. Only an in-process daemon write counts: any HTTP write carries an
    *  identity provenance (and its actor is caller-asserted), so a note from there could forge
