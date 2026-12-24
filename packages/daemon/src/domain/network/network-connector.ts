@@ -632,8 +632,10 @@ type AnswerFile = { name: string; data: string; sha256: string } | { name: strin
  *  rather than sent for the hub to refuse. Null when the close named none, including a row closed before the close's own
  *  selection was kept. Nothing else is read. */
 function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): AnswerFile | null {
-  const ref = end.closeEvidenceRef?.trim();
-  if (!ref) return null;
+  // The reference as the close stored it, as Slack's read of an item's evidence takes it: trimmed, "chart.png " would name another
+  // file. Only an empty one names none.
+  const ref = end.closeEvidenceRef;
+  if (!ref?.trim()) return null;
   const name = path.basename(ref) || ref;
   if (!path.isAbsolute(ref)) return { name, skipped: "it isn't an absolute path to a file on this machine", reader: null };
   // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
@@ -651,7 +653,8 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
     // The reader's size skip reads "<n> bytes is over the <cap>-byte attachment cap" (slack-delivery.ts); the requester
     // hears the size in MB, rounded up so it never reads as within the cap.
     const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
-    return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)" : read.skipped,
+    return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)"
+      : read.skipped === "missing or unreadable" ? "it's missing or can't be read" : read.skipped,
       reader: outside ? didntGo(said, `it isn't in a folder shared on ${where}`)
         : size ? didntGo(said, `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with an answer up to 2 MB`)
         : unreadable };
@@ -659,7 +662,7 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
   const bytes = Buffer.from(read.bytes);
   if (!imageTypeOf(bytes)) {
     return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",
-      reader: didntGo(said, "its contents aren't a PNG, JPEG, GIF or WebP image") };
+      reader: didntGo(said, "it's named like an image, but it isn't a PNG, JPEG, GIF or WebP image") };
   }
   return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
 }
@@ -668,6 +671,11 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
  *  not. `takesFiles` null: the hub's tool list couldn't be read. Null on a hub that doesn't take files, for a reference
  *  that couldn't go anyway (a link, a document): that seat was never told a file could go. */
 function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string | null {
+  // The hub's own copy decides first: a retry after a lost answer that can't read the tool list now still finds, by its bytes, the
+  // file the first close sent.
+  const sha = "data" in file ? file.sha256 : null;
+  const kept = sha ? shown.attachments?.find((attachment) => attachment.sha256 === sha) : undefined;
+  if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
   if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
   if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
   // A retry after a lost answer can find the file gone or changed (unreadable, no longer an image, or other bytes) while the hub
@@ -676,8 +684,6 @@ function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: Hub
   const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
   const unchecked = (why: string) => `The hub lists ${file.name} with the answer (${listed!.mimeType}, ${listed!.size} bytes, ${listed!.id}), but this OpenRig couldn't check that it's the file it sent: ${why}.`;
   if ("skipped" in file) return listed ? unchecked(file.skipped) : `The answer went without ${file.name}: ${file.skipped}.`;
-  const kept = shown.attachments?.find((attachment) => attachment.sha256 === file.sha256);
-  if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
   // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
   const why = refused.find((entry) => entry.name === file.name) ?? refused[0];
   if (why?.message) return why.message.slice(0, 500);
@@ -706,12 +712,15 @@ function oneLine(name: string): string {
   return name.replace(/\s+/g, " ");
 }
 
-/** Whether the hub item's resolution is the answer this OpenRig sent: exactly this pass's own, or its words alone or
- *  followed by one line about its file. That line can differ between a close whose answer was lost and its retry (the hub's
- *  tool list read on one pass and not the other), and the close is still ours. */
-function sentResolution(shown: string | null | undefined, words: string, sent: string): boolean {
+/** Whether the hub item's resolution is the answer this OpenRig sent: exactly this pass's own, or its words alone or, when the
+ *  close named a file, followed by one line of ours about that file ("<name> didn't go: … The answer went without it."). That
+ *  line can differ between a close whose answer was lost and its retry (the hub's tool list read on one pass and not the other),
+ *  and the close is still ours. Any other line after the words is someone else's answer. */
+function sentResolution(shown: string | null | undefined, words: string, sent: string, fileName: string | null): boolean {
   if (shown === sent || shown === words) return true;
-  return !!shown?.startsWith(`${words}\n\n`) && !shown.slice(words.length + 2).includes("\n");
+  if (!fileName || !shown?.startsWith(`${words}\n\n`)) return false;
+  const line = shown.slice(words.length + 2);
+  return !line.includes("\n") && line.startsWith(`${oneLine(fileName)} didn't go: `) && line.endsWith(" The answer went without it.");
 }
 
 /** The hub items a binding's result never reached because someone else closed them first, for status. */
@@ -853,6 +862,10 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // else, gets no write, so another actor's failure or cancel never becomes our done.
       let shown = await hub.show(receipt.hub_qitem_id);
       if (!HUB_CLOSED.has(shown.state)) {
+        // The local close may have been reopened or changed while this pass waited on the hub: only the close as it stands now is
+        // sent, with its own file, at the next pass.
+        const current = deps.queueRepo.getById(end.qitemId);
+        if (!current || current.state !== end.state || closingWords(deps.queueRepo, current) !== words || current.closeEvidenceRef !== end.closeEvidenceRef) continue;
         try {
           const closed = await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution, note: `Closed on the connected OpenRig.${pickedUp}`,
             ...(takesFiles && file && "data" in file ? { attachments: [{ name: file.name, data: file.data }] } : {}) });
@@ -869,7 +882,7 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
-      if (shown.state !== state || !sentResolution(shown.resolution, words, resolution) || (shown.closureReason ?? null) !== closureReason) {
+      if (shown.state !== state || !sentResolution(shown.resolution, words, resolution, file ? file.name : null) || (shown.closureReason ?? null) !== closureReason) {
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;

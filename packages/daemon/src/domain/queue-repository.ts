@@ -6605,8 +6605,12 @@ export class QueueRepository {
     // sends only this, so an evidence_ref an earlier update left (a wait on a person, say) never goes on its own.
     if (this.hasCloseEvidenceColumns) {
       const selected = CLOSE_EVIDENCE_STATES.has(input.state) && hasValidEvidenceRef;
+      // The file goes out with a network answer only from where the closing writer itself may read: for an absolute path, its own
+      // roots, never the union a repeated reference keeps for the item's evidence (namedEvidenceRoots). A relative name stays with
+      // the root it was read from.
+      const closeRoots = selected && isAbsolute(input.evidenceRef!) ? input.evidenceRefRoots ?? null : namedRoots;
       this.db.prepare("UPDATE queue_items SET close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
-        .run(selected ? input.evidenceRef! : null, selected && namedRoots ? JSON.stringify([...namedRoots]) : null, input.qitemId);
+        .run(selected ? input.evidenceRef! : null, selected && closeRoots ? JSON.stringify([...closeRoots]) : null, input.qitemId);
     }
 
     const transition = this.transitionLog.append({
