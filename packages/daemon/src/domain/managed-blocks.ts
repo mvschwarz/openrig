@@ -274,12 +274,14 @@ export interface ManagedBlockRemoval { changed: boolean; keptEdited: string[] }
 /**
  * Remove OpenRig's managed blocks from a guidance file. A block named in `writtenBodies` is removed only while its body is
  * still what OpenRig writes there; an edited one is kept, in place, and named in `keptEdited`. Blocks with no known body
- * are removed as before.
+ * are removed as before, unless `isEdited` says a person edited one since OpenRig wrote it (its write record): that one is
+ * kept and named too, as a start keeps it (decideManagedBlock).
  */
 export function removeManagedBlocksFromFile(
   fs: ManagedBlockCleanupFsOps,
   targetPath: string,
   writtenBodies: Readonly<Record<string, string>> = {},
+  isEdited?: (blockId: string, body: string) => boolean,
 ): ManagedBlockRemoval {
   if (!fs.exists(targetPath)) {
     return { changed: false, keptEdited: [] };
@@ -296,6 +298,17 @@ export function removeManagedBlocksFromFile(
       kept.push(whole);
       return `\u0000openrig-kept-${kept.length - 1}\u0000`;
     });
+  }
+  if (isEdited) {
+    const ids = [...new Set([...working.matchAll(/<!-- BEGIN OpenRig MANAGED BLOCK: (.+?) -->/g)].map((m) => m[1]!))].filter((id) => !(id in writtenBodies));
+    for (const id of ids) {
+      working = working.replace(managedBlockPattern(id), (whole: string, inner: string) => {
+        if (!isEdited(id, inner)) return whole;
+        if (!keptEdited.includes(id)) keptEdited.push(id);
+        kept.push(whole);
+        return `\u0000openrig-kept-${kept.length - 1}\u0000`;
+      });
+    }
   }
   // OpenRig's blocks and the newlines its writer adds come out exactly, so an unchanged file gets its bytes back; a file in
   // any other shape is cleaned and its blank lines normalized, as before.

@@ -21,6 +21,7 @@ import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { managedBlockText, mergeManagedBlock } from "../src/domain/managed-blocks.js";
+import { managedBlockRecords } from "../src/domain/managed-block-records.js";
 import { SEAT_SKILLS_BOOTSTRAP_LINE, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
@@ -823,6 +824,34 @@ describe("RigTeardownOrchestrator", () => {
         expect(result.keptGuidance, kind).toEqual([`${guidance}: openrig-seat-skills.md`]);
       }
     }
+  });
+
+  // a walk on a Linux test machine, 12-24: a person edited the CULTURE.md block in CLAUDE.md; check and repair work on it there because starts
+  // keep it (decideManagedBlock), but down took it out and up wrote the source's text back, so the edit and its repair were gone.
+  // Down keeps a block its write record says a person edited, and names it; a block that is still what OpenRig wrote goes.
+  it("keeps a block a person edited since OpenRig wrote it (its write record) and reports it; OpenRig's own blocks go", async () => {
+    const writer = { exists: (p: string) => fs.existsSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c) };
+    const records = managedBlockRecords(db);
+    const cwd = fs.mkdtempSync(path.join(tmpDir, "edited-"));
+    const guidance = path.join(cwd, "CLAUDE.md");
+    const personal = "# Personal instructions\n";
+    fs.writeFileSync(guidance, personal);
+    for (const [id, body] of [["CULTURE.md", "culture text"], ["openrig-start.md", "start text"]] as const) {
+      mergeManagedBlock(writer, guidance, id, body);
+      records.set(guidance, id, body);
+    }
+    fs.writeFileSync(guidance, fs.readFileSync(guidance, "utf-8").replace("culture text", "culture text\nBen's note: read ~/proj/guides/STYLE.md first."));
+    const rig = rigRepo.createRig("edited-block");
+    const node = rigRepo.addNode(rig.id, "dev", { runtime: "claude-code", cwd });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, "dev@edited-block").id, "running");
+
+    const result = await buildTeardown().teardown(rig.id);
+
+    const after = fs.readFileSync(guidance, "utf-8");
+    expect(after).toContain("<!-- BEGIN OpenRig MANAGED BLOCK: CULTURE.md -->\nculture text\nBen's note: read ~/proj/guides/STYLE.md first.\n");
+    expect(after).not.toContain("start text");
+    expect(after.startsWith(personal)).toBe(true);
+    expect(result.keptGuidance).toEqual([`${guidance}: CULTURE.md`]);
   });
 
   // Down takes out exactly what the writer added: a person's file is byte for byte what it was before the line went in,
