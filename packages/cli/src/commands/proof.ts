@@ -74,13 +74,21 @@ const BINARY_EXTENSIONS = new Set([
 
 export interface C1Header {
   slice: string;
-  candidate_sha: string;
+  /** A proof of code names the candidate it judges (the join key) and its money line. A proof without candidate_sha
+   *  has no code subject (a native run of a product, research) and needs neither. */
+  candidate_sha?: string;
   artifact_type: string;
   verdict: string;
-  money_evidence: string;
+  money_evidence?: string;
   /** D2 optional attestation fields — advise-never-block. */
   evidences?: string[];
   self_check?: string;
+  /** What a proof with no code subject records instead: the client and version it observed, the files it rests on,
+   *  and what it does not cover. Optional on any proof. */
+  observed_client?: string;
+  observed_version?: string;
+  evidence_files?: string[];
+  not_covered?: string;
 }
 
 export interface C1ValidationResult {
@@ -89,12 +97,16 @@ export interface C1ValidationResult {
   invalid: Array<{ field: string; value: string; allowed: readonly string[] }>;
 }
 
-/** Validate the five required C1 fields + closed sets. Pure. */
+const filled = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+
+/** Validate the required C1 fields + closed sets. Pure. Every proof needs slice, artifact_type and verdict; a proof of
+ *  code (one that names a candidate_sha) also needs money_evidence. */
 export function validateC1Header(header: Partial<C1Header>): C1ValidationResult {
   const missing: string[] = [];
+  const code = filled(header.candidate_sha);
   for (const field of ["slice", "candidate_sha", "artifact_type", "verdict", "money_evidence"] as const) {
-    const value = header[field];
-    if (typeof value !== "string" || value.trim().length === 0) missing.push(field);
+    if (!code && (field === "candidate_sha" || field === "money_evidence")) continue;
+    if (!filled(header[field])) missing.push(field);
   }
   const invalid: C1ValidationResult["invalid"] = [];
   if (header.artifact_type && !(C1_ARTIFACT_TYPES as readonly string[]).includes(header.artifact_type)) {
@@ -237,8 +249,12 @@ checkboxes do not accept an item under the selected proof policy.
     .option("--mission <name>", "Hint mission when slice-path is just NN-slug")
     .requiredOption("--artifact-type <type>", `C1 artifact_type, one of: ${C1_ARTIFACT_TYPES.join(" | ")}`)
     .requiredOption("--verdict <verdict>", `C1 verdict, one of: ${C1_VERDICTS.join(" | ")}`)
-    .requiredOption("--candidate-sha <sha>", "C1 candidate_sha — the join key (convention C2): the proven candidate tip this artifact judges")
-    .requiredOption("--money-evidence <line>", "C1 money_evidence — the one line of money evidence")
+    .option("--candidate-sha <sha>", "C1 candidate_sha — the join key (convention C2): the proven candidate tip this artifact judges. Leave it out when the proof has no code subject")
+    .option("--money-evidence <line>", "C1 money_evidence — the one line of money evidence (needed with --candidate-sha)")
+    .option("--observed-client <name>", "The client whose native run this proof observed (for a proof with no code subject)")
+    .option("--observed-version <version>", "The version of that client")
+    .option("--evidence-files <paths>", "Comma-separated files this proof rests on (logs, transcripts, captures), recorded as given")
+    .option("--not-covered <text>", "What this proof does not cover")
     .option("--slice-id <dot-id>", "C1 slice dot-ID (defaults to the slice frontmatter id)")
     .option("--file <path>", "Artifact body from a file (mutually exclusive with --body)")
     .option("--body <text>", "Artifact body inline (mutually exclusive with --file)")
@@ -252,8 +268,12 @@ checkboxes do not accept an item under the selected proof policy.
       mission?: string;
       artifactType: string;
       verdict: string;
-      candidateSha: string;
-      moneyEvidence: string;
+      candidateSha?: string;
+      moneyEvidence?: string;
+      observedClient?: string;
+      observedVersion?: string;
+      evidenceFiles?: string;
+      notCovered?: string;
       sliceId?: string;
       file?: string;
       body?: string;
@@ -346,19 +366,31 @@ checkboxes do not accept an item under the selected proof policy.
           body = `${body.trimEnd()}\n\n## Media\n\n${mediaLines.join("\n")}\n`;
         }
 
-        // Author the C1 header from flags + slice identity.
+        // Author the C1 header from flags + slice identity. A field left out is not written.
         const header: Partial<C1Header> = {
           slice: opts.sliceId ?? (typeof slice.id === "string" ? slice.id : undefined),
-          candidate_sha: opts.candidateSha,
+          ...(filled(opts.candidateSha) ? { candidate_sha: opts.candidateSha } : {}),
           artifact_type: opts.artifactType,
           verdict: opts.verdict,
-          money_evidence: opts.moneyEvidence,
+          ...(filled(opts.moneyEvidence) ? { money_evidence: opts.moneyEvidence } : {}),
         };
         const evidences = opts.evidences
           ? opts.evidences.split(",").map((s) => s.trim()).filter(Boolean)
           : undefined;
         if (evidences && evidences.length > 0) header.evidences = evidences;
         if (opts.selfCheck) header.self_check = opts.selfCheck;
+        if (filled(opts.observedClient)) header.observed_client = opts.observedClient;
+        if (filled(opts.observedVersion)) header.observed_version = opts.observedVersion;
+        const evidenceFiles = (opts.evidenceFiles ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        if (evidenceFiles.length > 0) header.evidence_files = evidenceFiles;
+        if (filled(opts.notCovered)) header.not_covered = opts.notCovered;
+        if (!header.candidate_sha && !header.observed_client) {
+          advisories.push(
+            "ADVISORY (advise-never-block): this proof names no code it judges (--candidate-sha) and no client it observed (--observed-client). " +
+            "If it judges code, drop it again with --candidate-sha <sha>: views that join proof to a commit leave a proof without one out of that join. " +
+            "If it records a native run of a product, add --observed-client and --observed-version.",
+          );
+        }
 
         // Validate the closed sets AT DROP TIME (while the evidence is
         // in-hand) — the one REJECTING validation this path performs.

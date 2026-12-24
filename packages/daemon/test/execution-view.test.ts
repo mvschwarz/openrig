@@ -683,6 +683,25 @@ describe("execution view — S27 (OPR.0.5.6.27)", () => {
     expect((((await show()).q4_ladder as Record<string, unknown>[]).find(s => s.slice_id === "OPR.9.9.31")!.reviewed as Record<string, unknown>).value).toBe("INDETERMINATE");
   });
 
+  it("leaves a review drop with no candidate_sha out of the commit join as a proof with no code subject, not as malformed", async () => {
+    fs.rmSync(rigsRoot, { recursive: true });
+    const proof = path.join(missionsRoot, MISSION, "slices", "31-alpha", "proof");
+    fs.mkdirSync(proof);
+    const code = path.join(proof, "rev1-r1.md");
+    fs.writeFileSync(code, `---\nslice: OPR.9.9.31\nartifact_type: rev1-r1\nverdict: CLEAR\ncandidate_sha: ${candidateSha}\n---\nLocal review.\n`);
+    const observed = path.join(proof, "rev1-r2-observed.md");
+    fs.writeFileSync(observed, "---\nslice: OPR.9.9.31\nartifact_type: rev1-r2\nverdict: BLOCKING\nobserved_client: Example CLI\nobserved_version: 2.1.3\n---\nA native run, no code subject.\n");
+    const reviewed = ((await show()).q4_ladder as Record<string, unknown>[]).find(s => s.slice_id === "OPR.9.9.31")!.reviewed as Record<string, unknown>;
+    // The join on the built commit is unchanged: only the code leg counts toward it.
+    expect(reviewed.value).toBe(true);
+    expect((reviewed.legs as Record<string, unknown>[]).map(leg => leg.path)).toEqual([code]);
+    const excluded = reviewed.excluded as Array<{ path: string; reason: string }>;
+    expect(excluded).toHaveLength(1);
+    expect(excluded[0]!.path).toBe(observed);
+    expect(excluded[0]!.reason).toContain("no code subject");
+    expect(excluded[0]!.reason).not.toContain("malformed");
+  });
+
   it("marks project daemon adoption inapplicable without using Git absence as its basis", async () => {
     for (const row of db.prepare("SELECT qitem_id, tags FROM queue_items").all() as {qitem_id: string; tags: string}[]) {
       db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify([...JSON.parse(row.tags), "project:demo"]), row.qitem_id);

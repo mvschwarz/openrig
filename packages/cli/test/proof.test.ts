@@ -31,7 +31,27 @@ describe("validateC1Header (pure)", () => {
   it("names every missing field", () => {
     const r = validateC1Header({ artifact_type: "qa" });
     expect(r.ok).toBe(false);
-    expect(r.missing).toEqual(["slice", "candidate_sha", "verdict", "money_evidence"]);
+    expect(r.missing).toEqual(["slice", "verdict"]);
+    expect(validateC1Header({ artifact_type: "qa", candidate_sha: "abc1234" }).missing)
+      .toEqual(["slice", "verdict", "money_evidence"]);
+  });
+
+  it("a proof with no candidate_sha has no code subject: slice, artifact_type and verdict are enough", () => {
+    const observed = {
+      slice: "OPR.0.4.4.19",
+      artifact_type: "qa",
+      verdict: "PASS",
+      observed_client: "Example CLI",
+      observed_version: "2.1.3",
+    };
+    expect(validateC1Header(observed)).toEqual({ ok: true, missing: [], invalid: [] });
+    expect(validateC1Header({ slice: "OPR.0.4.4.19", artifact_type: "qa", verdict: "PASS" }).ok).toBe(true);
+  });
+
+  it("a proof of code still needs money_evidence beside its candidate_sha", () => {
+    const r = validateC1Header({ ...valid, money_evidence: undefined });
+    expect(r.ok).toBe(false);
+    expect(r.missing).toEqual(["money_evidence"]);
   });
 
   it("rejects out-of-set artifact_type/verdict naming the allowed values (BR-4 closed sets)", () => {
@@ -233,6 +253,72 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(process.exitCode).toBe(1);
     expect(errs.join("\n")).toContain("closed set");
     expect(fs.existsSync(path.join(sliceDir, "proof"))).toBe(false);
+  });
+
+  // A slice whose subject is a native run of a product has no code of its own, so it has no candidate
+  // sha to give. Its proof leaves out --candidate-sha and --money-evidence and records what it observed.
+  const observedArgs = (extra: string[] = []) => [
+    "add", "19-signal-layer", "--mission", "release-x",
+    "--artifact-type", "qa", "--verdict", "PASS",
+    "--body", "observation notes",
+    "--name", "qa-observed.md",
+    ...extra,
+  ];
+
+  it("a proof with no code subject drops without --candidate-sha and --money-evidence and records what it observed", async () => {
+    await run(observedArgs([
+      "--observed-client", "Example CLI",
+      "--observed-version", "2.1.3",
+      "--evidence-files", "run-log.txt, transcript.md",
+      "--not-covered", "Windows hosts; the hosted service",
+      "--json",
+    ]));
+    expect(process.exitCode).toBeUndefined();
+    const target = path.join(sliceDir, "proof", "qa-observed.md");
+    const parsed = YAML.parse(fs.readFileSync(target, "utf8").split("---")[1]!) as Record<string, unknown>;
+    expect(parsed).toEqual({
+      slice: "OPR.X.19",
+      artifact_type: "qa",
+      verdict: "PASS",
+      observed_client: "Example CLI",
+      observed_version: "2.1.3",
+      evidence_files: ["run-log.txt", "transcript.md"],
+      not_covered: "Windows hosts; the hosted service",
+    });
+    const echo = JSON.parse(logs.join("\n")) as { header: Record<string, unknown>; advisories: string[] };
+    expect(echo.header).toEqual(parsed);
+    expect(echo.advisories.join("\n")).not.toContain("--candidate-sha");
+  });
+
+  it("a proof naming neither a code subject nor an observed client still drops, with an advisory (exit 0)", async () => {
+    await run(observedArgs());
+    expect(process.exitCode).toBeUndefined();
+    const content = fs.readFileSync(path.join(sliceDir, "proof", "qa-observed.md"), "utf8");
+    const parsed = YAML.parse(content.split("---")[1]!) as Record<string, unknown>;
+    expect(parsed).not.toHaveProperty("candidate_sha");
+    expect(parsed).not.toHaveProperty("money_evidence");
+    const said = errs.join("\n");
+    expect(said).toContain("ADVISORY");
+    expect(said).toContain("--candidate-sha");
+    expect(said).toContain("--observed-client");
+  });
+
+  it("a proof of code without --money-evidence is refused as before; nothing written", async () => {
+    await run([
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", "CLEAR",
+      "--candidate-sha", "abc1234", "--body", "b",
+    ]);
+    expect(process.exitCode).toBe(1);
+    expect(errs.join("\n")).toContain("money_evidence");
+    expect(fs.existsSync(path.join(sliceDir, "proof"))).toBe(false);
+  });
+
+  it("a proof of code writes the same C1 header as before, in the same order", async () => {
+    await run(baseArgs());
+    const parsed = YAML.parse(fs.readFileSync(path.join(sliceDir, "proof", "qa-clear.md"), "utf8").split("---")[1]!) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toEqual(["slice", "candidate_sha", "artifact_type", "verdict", "money_evidence"]);
+    expect(errs.join("\n")).not.toContain("--observed-client");
   });
 
   it("D2: evidences + self_check are parsed and echoed; unknown refs warn (never reject)", async () => {

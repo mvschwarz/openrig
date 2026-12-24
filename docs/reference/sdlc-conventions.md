@@ -503,15 +503,29 @@ rig proof add <slice> \
   --self-check "I looked at the captures; they show the claim"
 ```
 
-The C1 header's five required fields: `slice`, `candidate_sha`,
-`artifact_type`, `verdict`, `money_evidence`. Two **ratified closed sets**
-(extending either is a convention change, not a local edit):
+The C1 header's required fields: `slice`, `artifact_type` and `verdict` on
+every proof, plus `candidate_sha` and `money_evidence` on a proof of code.
+Two **ratified closed sets** (extending either is a convention change, not a
+local edit):
 
 - `artifact_type`: `guard | qa | rev1-r1 | rev1-r2 | adjudication`
 - `verdict`: `CLEAR | BLOCKING | CONCERNING | PASS | NOT-CLEAR`
 
 `candidate_sha` is the join key: the proven candidate tip this artifact
-judges. `--evidences` names which proof-contract deliverable(s) the drop
+judges. A proof with no code subject, such as a native run of a product or a
+research finding, leaves out `--candidate-sha` and `--money-evidence` and
+records what it has instead: `--observed-client` and `--observed-version`
+(the client and version it observed), `--evidence-files` (the files it rests
+on) and `--not-covered` (what it does not cover), written as
+`observed_client`, `observed_version`, `evidence_files` and `not_covered`.
+Readers treat a proof without `candidate_sha` as having no code subject: it
+pairs with the proof contract through `--evidences` like any proof. Where the
+slice also has proofs of code, the views that join proof to a commit (the
+review gate verdicts, the execution view's `reviewed` rung) leave it out of
+that join, which stays as it was. When none of a slice's proofs names a
+candidate, its gate verdicts come from those proofs and the commit it was
+proven at reads `unknown`. A drop that names neither a candidate nor an
+observed client succeeds with an advisory. `--evidences` names which proof-contract deliverable(s) the drop
 covers (item text or 1-based index) — that reference populates the
 planned↔delivered pairing. `--self-check` is the agent's recorded assertion
 that it LOOKED at the evidence. `--media` names the curated media files

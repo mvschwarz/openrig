@@ -553,6 +553,38 @@ describe("FR-7 — mission composition (the ledger keeps recorded-verdict green)
   });
 });
 
+describe("a proof with no candidate_sha has no code subject", () => {
+  const promised = extractProofContract(baseInputs().prd);
+  const observed = (over: Partial<ProofArtifact> & { artifactType: ProofArtifact["artifactType"] }) =>
+    artifact({ candidateSha: null, ...over });
+
+  it("parses a proof header without candidate_sha or money_evidence and keeps its verdict", () => {
+    const a = parseC1Header("---\nslice: s-20\nartifact_type: qa\nverdict: PASS\nobserved_client: Example CLI\nobserved_version: 2.1.3\nevidences:\n  - 1\nself_check: watched the run\n---\nbody", "proof/qa.md", NOW);
+    expect(a).toMatchObject({ candidateSha: null, moneyEvidence: null, artifactType: "qa", verdict: "PASS", evidences: ["1"], selfCheck: "watched the run" });
+  });
+
+  it("a slice whose proofs all have no code subject: gate verdicts, green and delivered pairing read them", () => {
+    const arts = (["guard", "qa", "rev1-r1", "rev1-r2"] as const).map((role) =>
+      observed({ artifactType: role, verdict: role === "qa" ? "PASS" : "CLEAR", ...(role === "qa" ? { evidences: ["1"], selfCheck: "watched the run" } : {}) }));
+    expect(deriveCandidateSha(arts)).toBeNull();
+    expect(deriveGateCells(arts, null).map((c) => c.state)).toEqual(["passing", "passing", "passing", "passing"]);
+    expect(composeRecordedGreenForSlice(arts)).toEqual({ green: true, regime: 1 });
+    expect(composeDelivered(promised, arts).items[0]!.verified).toBe("verified");
+  });
+
+  it("beside proofs of code, it never displaces the candidate or the verdicts joined to it", () => {
+    const code = fullGate();
+    const later = observed({ artifactType: "qa", verdict: "NOT-CLEAR", evidences: ["1"], selfCheck: "native run failed", droppedAt: "2026-07-04T09:30:00.000Z", relPath: "proof/qa-observed.md" });
+    const arts = [...code, later];
+    expect(deriveCandidateSha(arts)).toBe("cand1234");
+    expect(deriveGateCells(arts, "cand1234").find((c) => c.role === "qa")).toMatchObject({ state: "passing", source: "proof/qa.md" });
+    // Its media and note still reach the item it covers; it is not dropped.
+    const item = composeDelivered(promised, [...code.map((a) => a.artifactType === "qa" ? { ...a, evidences: ["1"], selfCheck: "watched it" } : a), { ...later, mediaRefs: ["run.png"] }]).items[0]!;
+    expect(item.proof).toEqual([{ kind: "image", src: "proof/run.png", caption: "run.png" }]);
+    expect(item.verified).toBe("verified");
+  });
+});
+
 describe("candidate derivation", () => {
   it("takes the candidate_sha of the latest-dropped gate artifact, ignoring adjudications", () => {
     const arts = [
