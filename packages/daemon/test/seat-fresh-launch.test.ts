@@ -1506,6 +1506,63 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(killed).toEqual([seat.sessionName]);
     });
 
+    it("bounds startup-file probe reads without losing auto-hint classification or post-open read errors", async () => {
+      const seat = startupSeat();
+      const target = seat.files[0]!;
+      fs.writeFileSync(target.absolutePath, "x".repeat(65_536));
+      const readFileSpy = vi.spyOn(fs, "readFileSync");
+      const readSyncSpy = vi.spyOn(fs, "readSync");
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true,
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "readable" }]) } });
+        expect(readFileSpy.mock.calls.some((call) => call[0] === target.absolutePath || typeof call[0] === "number")).toBe(false);
+        expect(readSyncSpy).toHaveBeenCalled();
+        for (const call of readSyncSpy.mock.calls) {
+          expect(call[3]).toBeLessThanOrEqual(64);
+        }
+      } finally {
+        readFileSpy.mockRestore();
+        readSyncSpy.mockRestore();
+      }
+
+      // Post-open read failure (EIO) still classifies as unknown (advisory) without leaking the underlying error.
+      const readSyncErr = vi.spyOn(fs, "readSync").mockImplementationOnce(() => {
+        throw Object.assign(new Error("PRIVATE_EIO_DETAIL"), { code: "EIO" });
+      });
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ ok: true, complete: false, launchable: null,
+          startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_EIO_DETAIL");
+      } finally {
+        readSyncErr.mockRestore();
+      }
+
+      // Community-harness `auto` file starting with `# SKILL` is still skipped as skill_install via bounded prefix.
+      const presets = path.dirname(target.absolutePath);
+      fs.writeFileSync(path.join(presets, "agy.yaml"), "format: 1\nname: agy\ncommand: agy\nmaintainer: example\nfirst_input: true\n");
+      const skillPath = path.join(presets, "skill-auto.txt");
+      fs.writeFileSync(skillPath, `# SKILL\n${"y".repeat(65_536)}`);
+      seat.files[0] = { ...seat.files[0]!, path: "skill-auto.txt", absolutePath: skillPath, required: true, appliesOn: ["fresh_start"], deliveryHint: "auto" };
+      seat.files.splice(1);
+      seat.save();
+      db.prepare("UPDATE nodes SET runtime='agy' WHERE id=?").run(seat.node.id);
+      db.prepare("UPDATE node_startup_context SET runtime='agy' WHERE node_id=?").run(seat.node.id);
+      runtimeAdapters["agy"] = new CommunityHarnessRuntimeAdapter("agy", { presetsDir: () => presets, tmux: {
+        hasSession: async () => true, getPaneCommand: async () => "agy", sendShellCommand: async () => ({ ok: true }),
+      } });
+      const commReadFileSpy = vi.spyOn(fs, "readFileSync");
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true, startup: { fileChecks: [] } });
+        // Only the small preset YAML may be read via readFileSync, never the 64 KiB startup file.
+        expect(commReadFileSpy.mock.calls.some((call) => call[0] === skillPath || typeof call[0] === "number")).toBe(false);
+      } finally {
+        commReadFileSpy.mockRestore();
+      }
+    });
+
   });
 
   it.each([false, true])("previews fresh launch without changing target, siblings or startup state (live=%s)", async live => {

@@ -2165,8 +2165,17 @@ export class SeatLifecycleService {
         const stat = fs.fstatSync(fd);
         if (stat.isDirectory()) throw Object.assign(new Error("Startup input is a directory"), { code: "EISDIR" });
         if (!stat.isFile()) throw new Error("Startup input is not a regular file");
-        const content = fs.readFileSync(fd, "utf8");
-        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, content, file.orientation) !== "send_text") continue;
+        // Bound the probe read so large startup files never stall the event loop, while still proving readability
+        // after open and supplying the prefix resolveConcreteHint inspects (`# SKILL`).
+        const probe = Buffer.allocUnsafe(64);
+        let bytesRead = 0;
+        while (bytesRead < probe.length) {
+          const n = fs.readSync(fd, probe, bytesRead, probe.length - bytesRead, bytesRead);
+          if (n === 0) break;
+          bytesRead += n;
+        }
+        const prefix = probe.subarray(0, bytesRead).toString("utf8");
+        if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, prefix, file.orientation) !== "send_text") continue;
         checks.push({ path: file.path, status: "readable" });
       } catch (error) {
         // Partition legacy auto files as delivery does when its safe read fails.
