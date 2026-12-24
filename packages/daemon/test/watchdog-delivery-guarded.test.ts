@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
+import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import stringWidth from "string-width";
@@ -252,17 +252,22 @@ describe("watchdog reminders reach the recipient despite earlier delivery record
 
 
 /** Production queue/policy/engine/delivery/transport; only terminal input is inert and recorded. */
-async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "false" | "throw") {
+async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "false" | "throw",
+  readGeneration = () => resolveGuardTarget(f.db, seat)?.occupant ?? null) {
   const s = scheduled(f);
   const row = await s.repo.create({ sourceSession: seat, destinationSession: seat, body: "Current owned work", nudge: false });
   s.repo.claim({ qitemId: row.qitemId, destinationSession: seat });
+  const rows = [row];
   const policy = makeParkedOwnerConsumerPolicy({
     diagnoseRig: () => ({ seats: [{ sessionName: seat, parked: true,
       activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
-      obligations: { items: [{ qitemId: row.qitemId, state: "in-progress", summary: null }], held: [] } }] }),
-    history: s.history, occupantGeneration: () => "g1",
+      obligations: { items: rows.map(r => ({ qitemId: r.qitemId,
+        state: s.repo.getById(r.qitemId, { waiting: false })!.state, summary: null })), held: [] } }] }),
+    history: s.history, occupantGeneration: readGeneration,
     hasPendingPostCompactStage: session => f.hooks.pendingStage?.(session) ?? false,
     rows: {
+      recoveryOwnsWake: id => queueRecoveryOwnsWake(f.db, s.repo.getById(id, { waiting: false })),
+      recoveryOwnedAmong: ids => queueRecoveryOwnedAmong(f.db, ids, id => s.repo.getById(id, { waiting: false })),
       listTransitions: id => s.repo.listTransitions(id),
       appendNote: (id, note) => {
         if (noteFailure === "throw") throw new Error("receipt write unavailable");
@@ -278,9 +283,9 @@ async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "fals
     registeredBySession: seat, specYaml: "interval_seconds: 120\n" });
   let at = Date.now();
   const engine = new WatchdogPolicyEngine({ jobsRepo: s.jobs, historyLog: s.history, eventBus: new EventBus(f.db),
-    deliver: f.deliver, additionalPolicies: [policy], now: () => new Date(at) });
+    deliver: f.deliver, additionalPolicies: [policy], now: () => new Date(at), resolveTargetGeneration: readGeneration });
   const tick = () => { at += 120_000; return engine.evaluate(s.jobs.getByIdOrThrow(job.jobId)); };
-  return { ...s, row, job, policy, tick };
+  return { ...s, row, rows, job, policy, tick };
 }
 
 function compactionFor(f: ReturnType<typeof fixture>) {
@@ -302,16 +307,121 @@ function compactionFor(f: ReturnType<typeof fixture>) {
 }
 
 describe("current parked-owner reminders", () => {
-  it.each(["reserved", "failed", "unconfirmed"])("parked current input survives an old %s episode record", async state => {
+  const replaceOccupant = (f: ReturnType<typeof fixture>) => {
+    f.db.exec("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('gb','a',2,'g2','fresh')");
+  };
+
+  it.each([
+    { identity: "successor", count: 1 }, { identity: "unreadable", count: 1 },
+    { identity: "successor", count: 2 }, { identity: "unreadable", count: 2 },
+  ] as const)("retries a $identity recipient's $count rows without transferring wake custody", async ({ identity, count }) => {
+    const f = fixture();
+    await f.enable();
+    let readable = true;
+    const s = await parkedReminder(f, undefined, () => readable ? resolveGuardTarget(f.db, seat)?.occupant ?? null : null);
+    if (count === 2) s.rows.push(await s.repo.create({ sourceSession: seat, destinationSession: seat,
+      body: "Other current work", nudge: false }));
+    let selected!: () => void, release!: () => void;
+    const selection = new Promise<void>(resolve => { selected = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const evaluate = s.policy.evaluate.bind(s.policy);
+    vi.spyOn(s.policy, "evaluate").mockImplementationOnce(async job => {
+      const outcome = await evaluate(job);
+      expect(outcome).toMatchObject({ action: "send", notes: { occupantGeneration: "g1" } });
+      selected();
+      await gate;
+      return outcome;
+    });
+    const attempt = s.tick();
+    await Promise.race([selection, attempt.then(() => { throw new Error("evaluation ended before the selection barrier"); })]);
+    if (identity === "successor") replaceOccupant(f);
+    else readable = false;
+    release();
+
+    const first = await attempt;
+    expect(first.delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    expect(first.history).toMatchObject({ outcome: "failed", deliveryStatus: "failed",
+      evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
+    expect(f.pastes).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+
+    // A fresh evaluation can select and account for the actual current occupant.
+    readable = true;
+    const current = identity === "successor" ? "g2" : "g1";
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+    for (const row of s.rows) {
+      expect(f.submissions[0]).toContain(row.qitemId);
+      expect(queueRecoveryOwnsWake(f.db, s.repo.getById(row.qitemId, { waiting: false }))).toBe(false);
+      expect(s.repo.getById(row.qitemId, { waiting: false })?.lastNudgeResult ?? "").not.toMatch(/^failed:/);
+      expect(s.repo.listTransitions(row.qitemId).some(t => t.transitionNote?.startsWith("parked-owner wake delivery failed:"))).toBe(false);
+    }
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, current)).toMatchObject({ deliveryStatus: "ok",
+      evaluationNotes: { occupantGeneration: current } });
+    if (identity === "successor") expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+  });
+
+  it("rechecks a known generation at the last pre-paste step", async () => {
+    const f = fixture();
+    await f.enable();
+    let readable = true;
+    const s = await parkedReminder(f, undefined, () => readable ? "g1" : null);
+    f.hooks.stage = async () => { readable = false; };
+    expect((await s.tick()).delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    expect(f.pastes).toEqual([]);
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+  });
+
+  it.each(["known", "unknown"] as const)("delivers an unchanged %s selection without inventing an identity", async identity => {
+    const f = fixture();
+    await f.enable();
+    const s = await parkedReminder(f, undefined, () => identity === "known" ? "g1" : null);
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+    const notes = s.history.listForJob(s.job.jobId, 1)[0]!.evaluationNotes;
+    if (identity === "known") expect(notes).toMatchObject({ occupantGeneration: "g1" });
+    else expect(notes).not.toHaveProperty("occupantGeneration");
+  });
+
+  it("does not relabel input already pasted to the sampled occupant as having no effect", async () => {
+    const f = fixture();
+    await f.enable();
+    const s = await parkedReminder(f);
+    f.hooks.paste = async () => { replaceOccupant(f); };
+    const result = await s.tick();
+    expect(f.pastes).toHaveLength(1);
+    expect(result.delivery).toMatchObject({ sent: true });
+    expect(result.delivery?.inputPhase).not.toBe("not_reached");
+    expect(result.delivery?.recipientUnresolved).not.toBe(true);
+    expect(result.history).toMatchObject({ evaluationNotes: { occupantGeneration: "g1" } });
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g2")).toBeNull();
+  });
+
+  it.each(["reserved", "failed", "unconfirmed", "written-unresolved"])("keeps an old %s episode with its production recovery owner", async state => {
     const f = fixture();
     const s = await parkedReminder(f);
     // A previous process reserved this exact obligation; the current physical request is new.
     const prior = await s.policy.evaluate({ target: { session: makeRigAnchor("test") }, jobId: s.job.jobId } as never);
     expect(prior.action).toBe("send");
     if (state !== "reserved") s.history.record({ jobId: s.job.jobId, evaluatedAt: new Date().toISOString(), outcome: "sent",
-      deliveryStatus: state === "delivered" ? "ok" : "failed", deliveryTargetSession: seat,
-      evaluationNotes: { ...prior.notes, deliveryReason: state === "unconfirmed" ? "Text write result unconfirmed" : "transport failed" } });
-    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+      deliveryStatus: "failed", deliveryTargetSession: seat,
+      evaluationNotes: { ...prior.notes, deliveryReason: state === "unconfirmed" ? "Text write result unconfirmed" : "transport failed",
+        ...(state === "written-unresolved" ? { deliveryInputPhase: "written", deliveryRecipientUnresolved: true } : {}) } });
+    const nudge = vi.spyOn(s.repo, "recordNudgeAttempt");
+    const result = await s.tick();
+    if (state === "written-unresolved") {
+      // The marker alone cannot erase written-input evidence or its existing indeterminate attempt reporting.
+      expect(s.repo.listTransitions(s.row.qitemId).some(t => t.transitionNote?.startsWith("parked-owner wake delivery failed:"))).toBe(true);
+      expect(nudge).toHaveBeenCalledWith(s.row.qitemId, expect.stringMatching(/^indeterminate:/));
+    } else if (state !== "reserved") {
+      // Ordinary failures have no typed proof that admission stopped before input; the wake ladder still owns them.
+      expect(result.delivery).toBeNull();
+      expect(f.submissions).toEqual([]);
+      expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(true);
+      return;
+    }
+    expect(result.delivery).toMatchObject({ status: "ok" });
     expect(f.submissions).toHaveLength(1);
     expect(f.submissions[0]).toContain(s.row.qitemId);
     expect(f.submissions[0]).toMatch(/may repeat/i);
@@ -459,7 +569,8 @@ describe("blocked parked-owner no-input recovery on the real repository", () => 
       isTerminalSeat: session => isBoundTerminalSeat(f.db, session), occupantGeneration: () => "g1",
     });
     const job = jobs.register({ policy: PARKED_OWNER_POLICY_NAME, targetSession: makeRigAnchor("test"), intervalSeconds: 60, registeredBySession: seat, specYaml: "{}" });
-    const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(f.db), deliver: f.deliver, additionalPolicies: [policy] });
+    const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(f.db), deliver: f.deliver,
+      additionalPolicies: [policy], resolveTargetGeneration: session => resolveGuardTarget(f.db, session)?.occupant ?? null });
     await engine.evaluate(job);
     await engine.evaluate(jobs.getByIdOrThrow(job.jobId));
     let writes = repo.listTransitions(row.qitemId).length;
@@ -526,7 +637,8 @@ describe("blocked parked-owner no-input recovery on the real repository", () => 
       isTerminalSeat: session => isBoundTerminalSeat(f.db, session), occupantGeneration: () => "g1",
     });
     const job = jobs.register({ policy: PARKED_OWNER_POLICY_NAME, targetSession: makeRigAnchor("test"), intervalSeconds: 60, registeredBySession: seat, specYaml: "{}" });
-    const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(f.db), deliver: f.deliver, additionalPolicies: [policy] });
+    const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: history, eventBus: new EventBus(f.db), deliver: f.deliver,
+      additionalPolicies: [policy], resolveTargetGeneration: session => resolveGuardTarget(f.db, session)?.occupant ?? null });
     await engine.evaluate(job);
     await engine.evaluate(jobs.getByIdOrThrow(job.jobId));
     expect(repo.getById(row.qitemId)!.lastNudgeResult).toMatch(kind === "quota" ? /^failed:.*retained_quota_full/ : /^failed:terminal-seat:/);

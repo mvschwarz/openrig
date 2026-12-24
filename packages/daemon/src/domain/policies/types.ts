@@ -70,7 +70,8 @@ export interface PolicyJob {
 export type PolicyEvaluation =
   | {
       action: "send";
-      target: { session: string };
+      /** A sampled occupant, when known: this attempt must not be admitted to a successor at the same session. */
+      target: { session: string; occupantGeneration?: string };
       message: string;
       notes?: Record<string, unknown>;
       /**

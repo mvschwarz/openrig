@@ -207,6 +207,8 @@ interface WatchdogPolicyEngineDeps {
    * target has been handed over to a different generation since the job was armed. Absent → gate off
    * (jobs fire unchanged). A null return = UNKNOWN → fail-open (deliver): the protective act is
    * SKIPPING, so an unknown target-generation must never skip a legitimate wake (note-2 inversion).
+   * Also rechecks a policy's sampled target.occupantGeneration at input: a known selection must still match;
+   * unreadable identity leaves that attempt unsent so a fresh evaluation can select the current occupant.
    */
   resolveTargetGeneration?: (sessionName: string) => string | null;
   /** Whether an unarchived node still carries this name, even without a recorded tenure. When resolveTargetGeneration is
@@ -940,9 +942,13 @@ export class WatchdogPolicyEngine {
       this.jobsRepo.recordThresholdFire(job.jobId, occupantGeneration, evaluatedAt);
     }
     const deliverySchedule = this.jobsRepo.deliverySchedule(job.jobId);
-    const refreshTarget = this.dispatchRecheckApplies(job) ? () => {
+    const sampledGeneration = dispatchOutcome.target.occupantGeneration;
+    const refreshTarget = this.dispatchRecheckApplies(job) || sampledGeneration !== undefined ? () => {
       const session = this.dispatchTarget(job, dispatchOutcome.target.session);
-      return session && this.deliveryDeferred?.(job.jobId, session) ? null : session;
+      if (!session || this.deliveryDeferred?.(job.jobId, session)) return null;
+      // The delivery adapter calls this again under the seat lease, at the last pre-paste step. Notes and input
+      // therefore refer to the same sampled occupant; a fresh evaluation, never this attempt, can select a successor.
+      return sampledGeneration === undefined || this.resolveTargetGeneration?.(session) === sampledGeneration ? session : null;
     } : undefined;
     const source: WatchdogDeliverySource = { jobId: job.jobId, policy: job.policy, occurrenceId, ...(queueRowOccurrenceId ? { queueRowOccurrenceId } : {}) };
     if (refreshTarget) Object.defineProperty(source, "resolveTarget", { value: refreshTarget, enumerable: false });
@@ -1187,8 +1193,9 @@ export class WatchdogPolicyEngine {
     // Where a send returned, the history says what its result showed in the shared words, beside the status, with
     // render-verified only when the screen showed it; no fact or flag claims no delivery or verification. Banking a
     // receipt still follows `status` alone.
-    const deliveryNotes = delivery.inputPhase === undefined && delivery.code === undefined && delivery.fact === undefined ? notes
+    const deliveryNotes = delivery.inputPhase === undefined && delivery.code === undefined && delivery.fact === undefined && !delivery.recipientUnresolved ? notes
       : { ...(notes ?? {}), ...(delivery.inputPhase === undefined ? {} : { deliveryInputPhase: delivery.inputPhase }),
+        ...(delivery.recipientUnresolved ? { deliveryRecipientUnresolved: true } : {}),
         ...(delivery.code === undefined ? {} : { deliveryCode: delivery.code }),
         ...(delivery.queuedQitemId === undefined ? {} : { queuedQitemId: delivery.queuedQitemId }),
         ...(delivery.fact === undefined ? {} : { deliveryFact: delivery.fact.fact, ...(delivery.fact.renderVerified ? { deliveryRenderVerified: true } : {}) }) };

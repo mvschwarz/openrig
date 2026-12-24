@@ -18,7 +18,9 @@ describe("(i-c) wiring pin — startup injects the real target-generation resolv
   );
 
   it("passes resolveTargetGeneration to the WatchdogPolicyEngine, wired to the live occupant-generation", () => {
-    expect(src).toMatch(/resolveTargetGeneration:\s*\(s\)\s*=>\s*\{\s*const target = resolveGuardTarget\(db,\s*s\);\s*return target \? target\.occupant \?\? null : resolveExternalCliOccupant\(db,\s*s\);\s*\}/);
+    expect(src).toMatch(/const resolveWatchdogTargetGeneration = \(sessionName: string\) => \{\s*const target = resolveGuardTarget\(db, sessionName\);\s*return target \? target\.occupant \?\? null : resolveExternalCliOccupant\(db, sessionName\);\s*\}/);
+    expect(src).toMatch(/resolveTargetGeneration:\s*resolveWatchdogTargetGeneration/);
+    expect(src).toMatch(/occupantGeneration:\s*resolveWatchdogTargetGeneration/);
     // Without it a context watch on an ambiguous name ends for good instead of measuring again once it resolves.
     expect(src).toMatch(/targetNameCarried:\s*\(s\)\s*=>\s*sessionRegistry\.carriesSessionName\(s\)/);
   });
