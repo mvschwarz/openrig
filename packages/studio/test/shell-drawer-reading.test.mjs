@@ -18,7 +18,23 @@ test("a plain click outside the drawer closes it; a link, button or field inside
   assert.equal(closesDrawer(el(["or-drawer"])), false, "inside the drawer");
   for (const c of ["a[href]", "button", "input", "summary", "[role=\"button\"]"]) assert.equal(closesDrawer(el([c])), false, c);
   assert.equal(closesDrawer(null), false);
-  assert.match(app, /if \(!parse\(\)\.peek \|\| e\.defaultPrevented \|\| e\.button !== 0 \|\| !closesDrawer\(e\.target\)\) return;\s*go\(withPeek\(null\), \{ replace: true \}\);/);
+  assert.match(app, /const peek = parse\(\)\.peek;\s*if \(!peek \|\| sideBySide\(peek\) \|\| e\.defaultPrevented \|\| e\.button !== 0 \|\| !closesDrawer\(e\.target\)\) return;\s*go\(withPeek\(null\), \{ replace: true \}\);/);
+});
+
+test("a side-by-side view (an agent's chat beside an app) isn't closed by a click on the page: only its ✕ or Esc closes it", async () => {
+  const line = app.match(/const sideBySide = [^\n]+/)?.[0];
+  assert.ok(line, "the shell knows a side-by-side kind");
+  const apps = (await import("../web/places/apps/index.mjs")).default, other = { peekKinds: ["decision"] };
+  const R = { peekPlace: (k) => (apps.peekKinds.includes(k) ? apps : k === "decision" ? other : null) };
+  const sideBySide = new Function("R", `${line}; return sideBySide;`)(R);
+  assert.equal(sideBySide({ kind: "app-agent", ref: "keeper@team" }), true, "the chat beside an app: drawing a mark or clicking its header leaves it open");
+  assert.equal(sideBySide({ kind: "app-about", ref: "board" }), false, "an app's About is a reading: a click outside closes it, as before");
+  assert.equal(sideBySide({ kind: "decision", ref: "d1" }), false);
+  assert.equal(sideBySide({ file: { root: "work", path: "a.md" } }), false);
+  assert.equal(sideBySide(null), false);
+  // Esc (from the page, and from inside the drawer) and ✕ still close it.
+  assert.match(app, /if \(e\.key === "Escape" && parse\(\)\.peek && !e\.defaultPrevented && !e\.target\?\.closest\?\.\("or-drawer"\)\) \{ e\.preventDefault\(\); go\(withPeek\(null\), \{ replace: true \}\); \}/);
+  assert.match(app, /if \(t\.id === "vx"\) \{ go\(withPeek\(null\), \{ replace: true \}\); return; \}/);
 });
 
 test("the same reading already open stays as it is across a redraw: no second opening, read again only if its read didn't finish", () => {

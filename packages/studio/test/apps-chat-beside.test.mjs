@@ -70,7 +70,9 @@ test("the place draws the app-agent peek: the choice in the drawer, or the agent
 test("Talk to <keeper> (the row and the phone's menu) opens the conversation beside the app, not the Agents page", async (t) => {
   const p = page([BOARD]); t.after(() => p.done());
   await p.open("board");
-  assert.match(p.el.innerHTML, /<a class="or-btn small" href="\/apps\/board\?peek=app-agent:keeper@team" data-app-talk>Talk to keeper<\/a>/);
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false">Talk to keeper<\/button>/);
+  p.part("[data-app-talk]").onclick();
+  assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "keeper@team" }], "the row's button opens it beside the app");
   assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/board\?peek=app-agent:keeper@team" data-app-talk-menu>Talk to keeper<\/a>/);
   assert.doesNotMatch(p.el.innerHTML, /href="\/agents\/keeper@team"/);
 });
@@ -96,4 +98,55 @@ test("at desktop width the app gives the drawer its room (a split, not an overla
   const css = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
   assert.match(css, /@media \(min-width: 768px\)\{ #studio > openrig-shell:has\(> #viewer\[open\]\[data-peek\^="app-agent:"\]\) \.ap-open\{margin-right:440px\} \}/);
   assert.match(css, /#viewer \.ap-chat\{flex:1;min-height:0;display:flex;flex-direction:column\}/);
+});
+
+test("Talk to <keeper> is pressed while that conversation is open, and pressing it again closes it", async (t) => {
+  const p = page([BOARD]); t.after(() => p.done());
+  await p.open("board", { peek: "app-agent:keeper@team" });
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="true">Talk to keeper<\/button>/, "opened at its address: pressed");
+  const talk = p.part("[data-app-talk]");
+  talk.onclick();
+  assert.deepEqual(p.went.at(-1), ["/apps/board", true], "pressed again: the app alone, as the drawer's ✕ leaves it");
+  assert.equal(p.peeks.length, 0);
+  p.drawer(null);
+  assert.equal(talk.getAttribute("aria-pressed"), "false", "the drawer closed (its ✕, Esc, or this button): not pressed");
+  talk.onclick();
+  assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "keeper@team" }], "not pressed: it opens the conversation");
+  p.drawer("app-agent:keeper@team");
+  assert.equal(talk.getAttribute("aria-pressed"), "true", "the drawer opened on the keeper's conversation (this button or the app's open-agent)");
+  p.drawer("app-agent:lead@team");
+  assert.equal(talk.getAttribute("aria-pressed"), "false", "another agent's conversation, or the About page: not the keeper's");
+  p.drawer("app-about:board");
+  assert.equal(talk.getAttribute("aria-pressed"), "false");
+  await p.open("board");
+  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false"/, "opened without it: not pressed");
+  const css = fs.readFileSync(new URL("../web/kit/components.css", import.meta.url), "utf8");
+  assert.match(css, /\.or-btn\[aria-pressed="true"\], \.or-btn\[aria-pressed="true"\]:hover \{/, "the kit's pressed button");
+});
+
+test("the conversation sits beside the app, not over it: the sidebar folds for the app's room, and a click on the app leaves it open", () => {
+  assert.deepEqual(place.sideBySide, ["app-agent"], "only the conversation; an app's About is a reading a click outside closes");
+  const css = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  // No drop shadow over the app's edge (the kit's beside drawer has one), and the drawer's head on the app's 40px header bar.
+  assert.match(css, /@media \(min-width: 768px\)\{\n\s+#studio #viewer\[data-peek\^="app-agent:"\] > \.or-drawer\{box-shadow:inset 1px 0 0 var\(--or-line\);padding-top:0\}\n\s+#studio #viewer\[data-peek\^="app-agent:"\] \.vh3\{min-height:40px;padding-block:0\}/);
+  assert.match(css, /\.ap-head\{[^}]*min-height:40px/, "the app's header bar it lines up with");
+  // The app's width beside it at 1440 and 1280: the window less the 44px tool strip, the folded sidebar's 28px for », and the 440px drawer.
+  const strip = Number(/#studio > openrig-shell:not\(\[narrow\]\)\{--or-toolstrip:(\d+)px\}/.exec(css)?.[1]), pad = Number(/\.vmain\.colpad\{padding-left:(\d+)px\}/.exec(css)?.[1]);
+  const drawer = Number(/#viewer \.or-drawer\.st-viewer\{width:(\d+)px/.exec(css)?.[1]);
+  assert.deepEqual([1440, 1280].map((w) => w - strip - pad - drawer), [928, 768]);
+});
+
+test("on a phone the conversation's way back reads \u2039 <app name> in place of the small \u2715", async (t) => {
+  const p = page([BOARD], { agents: ROSTER }); t.after(() => p.done());
+  await p.open("board", { peek: "app-agent:keeper@team" });
+  assert.equal(await A.appNameHere?.(p.ctx, new AbortController().signal), "Board", "the open app's name, from the page's own list");
+  const el = { _$litPart$: { _$AI: () => {} } };
+  const head = await place.peek(el, { kind: "app-agent", ref: "ghost@nowhere" }, { ...p.ctx, peek: () => {} }, new AbortController().signal);
+  assert.equal(head?.back, "Board", "the drawer's head names the app it goes back to");
+  await p.open("");
+  assert.equal(await A.appNameHere(p.ctx, new AbortController().signal), "", "on the Apps page there's no app to name");
+  const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8"), css = fs.readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(app, /<button class="or-drawer-back vback" type="button" data-drawer-close>\u2039 \$\{esc\(h\.back\)\}<\/button>/, "the kit's drawer back, closing through the drawer's own close");
+  assert.match(css, /@media \(max-width: 767px\)\{\n\s+#viewer \.vh3 > \.vback\{display:inline-flex;min-height:40px\}[\s\S]*?#viewer \.vh3:has\(> \.vback\) #vx\{display:none\}/, "a phone: the way back in place of \u2715");
+  assert.match(css, /#viewer \.vh3 > \.vback\{display:none;flex:none;margin:0\}/, "wider, the \u2715 as before");
 });

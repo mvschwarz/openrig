@@ -261,6 +261,15 @@ export async function chatOf(ref, ctx, signal) {
     : html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNone}</p>` };
 }
 
+/** The open app's name, for the way back from its conversation on a phone ("‹ <name>"): the app this address opens (/apps/<key>), from the
+ *  same list the page read. "" on the Apps page itself, or when the list can't be read (the drawer's ✕ is still there). */
+export async function appNameHere(ctx, signal) {
+  const key = /^\/apps\/([^/]+)/.exec(globalThis.location?.pathname ?? "")?.[1]; if (!key) return "";
+  const { apps } = await list(ctx, signal);
+  let k = key; try { k = decodeURIComponent(key); } catch { /* a malformed address names no app */ }
+  return signal?.aborted ? "" : String(appFor(apps, k)?.name ?? "");
+}
+
 /** What a card says under the name: the summary; the product app's own note when its summary only repeats its group. */
 const cardLine = (a) => (a.note && (!a.sub || a.sub === folderOf(a) || a.sub === "Local preview") ? a.note : a.sub === folderOf(a) ? "" : a.sub ?? "");
 /** The card's big mark: the app's icon or glyph; otherwise its name's first letter (drawn, not data). */
@@ -299,16 +308,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
   // Talk to <keeper> (and an app's own open-agent): that agent's conversation in the same drawer, beside the app, so the person talks to it
   // while it changes the app (?peek=app-agent:<agent id>). It's the Agents page's own Conversation, not a second chat. The drawer leaves
   // the page as it is, so the app's frame keeps running; at desktop width the app gives the drawer its room (studio.css), and on a phone the
-  // drawer is a sheet whose Close goes back to the app.
+  // drawer is a sheet whose way back reads "‹ <app name>".
+  // The conversation is side by side with the app, not over it (sideBySide): the sidebar folds for the app's room while it's open, and only
+  // its ✕ or Esc closes it, so drawing a mark on the app or clicking its header leaves it open.
   peekKinds: ["app-about", "app-agent"],
+  sideBySide: ["app-agent"],
   async peek(el, target, ctx, signal) {
     if (target?.kind === "app-agent") {
-      const v = await chatOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;
-      if (!v.agent) { render(v.tpl, el); return v.head; }
+      const [v, back] = await Promise.all([chatOf(String(target?.ref ?? ""), ctx, signal), appNameHere(ctx, signal)]); if (!v || signal.aborted) return null;
+      const head = back ? { ...v.head, back } : v.head;
+      if (!v.agent) { render(v.tpl, el); return head; }
       const agents = await import("../agents/index.mjs"); if (signal.aborted) return null;
       const box = el.ownerDocument.createElement("div"); box.className = "ap-chat"; box.dataset.appChat = v.agent.id; el.replaceChildren(box);
       await agents.conversation(box, v.agent, {}, ctx, signal, { canSend: v.canSend });   // its first read; a failure is the drawer's to say
-      return signal.aborted ? null : v.head;
+      return signal.aborted ? null : head;
     }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;
     render(v.tpl, el);
@@ -382,8 +395,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
     const by = a.by ? short(a.by) : "";
-    // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running.
+    // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running. The row's button is
+    // pressed while that conversation is open, and pressing it again closes it (as its ✕ does); the phone's menu item opens it (the sheet
+    // then covers the menu, and its own way back closes it).
     const talkHref = by ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: a.by } }) : "";
+    const talkKey = by ? `app-agent:${a.by}` : "";
+    let talking = !!talkKey && new URL(location.href).searchParams.get("peek") === talkKey;
     // An app that asks to open in its own tab (the contract's popout) has no frame here: its page says so, with the way to open it.
     const popout = a.popout === true ? String(a.url || a.frame || "") : "";
     // The place this draw opens the app at: one its own open-surface asked for (wantPlace), for this app only.
@@ -395,7 +412,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     fresh(el, html`<div class="ap-open" data-staged=${st ? "" : nothing}><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
       by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      by ? html`<a class="or-btn small" href=${talkHref} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}${
+      by ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(by)}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
@@ -417,6 +434,15 @@ export default /** @satisfies {import("../../types").Place} */ ({
     } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = a.frame; } });
     el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
+    const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
+    if (talk) {
+      const press = (/** @type {boolean} */ on) => { talking = on; talk.setAttribute("aria-pressed", String(on)); };
+      talk.onclick = () => (talking ? ctx.go(ctx.href({ app: route.app }), { replace: true }) : ctx.peek?.({ kind: "app-agent", ref: a.by }));
+      // The drawer says when it opens (on which reading) and closes, whichever way it was opened or closed (this button, ✕, Esc, an app's open-agent).
+      const viewer = (/** @type {any} */ e) => e?.target?.id === "viewer";
+      globalThis.window?.addEventListener?.("or-drawer-open", (/** @type {any} */ e) => { if (viewer(e)) press(e.target.dataset?.peek === talkKey); }, { signal });
+      globalThis.window?.addEventListener?.("or-drawer-close", (/** @type {any} */ e) => { if (viewer(e)) press(false); }, { signal });
+    }
     const btn = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn")), msg = el.querySelector("#archmsg");
     // No white flash while an app loads: until its page arrives the frame is transparent over the theme's background (a loading page has
     // the normal colour scheme, and a dark frame around it would paint it an opaque white). Once loaded, the frame takes the page's dark

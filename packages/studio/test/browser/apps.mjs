@@ -135,8 +135,21 @@ window.harness.run = async () => {
     && main.querySelector(".v2-head .v2-sub")?.textContent.endsWith("· 12 apps in 2 groups"), [...main.querySelectorAll(".ap-section")].map((x) => x.textContent.slice(0, 30)).join(" | "));
   main = fresh("main"); await apps.main(main, { app: "kept" }, ctxOf(placeList), sig());
   check("an app open: Apps › its group, its name, Kept by and Talk to <keeper> (its conversation beside the app)", [...main.querySelectorAll(".or-crumbs li")].map((l) => l.textContent).join(" > ") === "Apps > web" && main.querySelector(".or-crumbs a")?.getAttribute("href") === "/apps/"
-    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("a[data-app-talk]")?.getAttribute("href") === "/apps/kept?peek=app-agent:rosa@team"
-    && main.querySelector("a[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+    && main.querySelector("#apptitle")?.textContent === "Kept one" && main.querySelector(".ap-sub")?.textContent === "Kept by its agent.Kept by rosa" && main.querySelector("button[data-app-talk]")?.getAttribute("aria-pressed") === "false"
+    && main.querySelector("a[data-app-talk-menu]")?.getAttribute("href") === "/apps/kept?peek=app-agent:rosa@team"
+    && main.querySelector("button[data-app-talk]")?.textContent === "Talk to rosa" && !main.querySelector("a[data-app-newtab]"), clean(main).slice(0, 500));
+  // Talk to is pressed while its conversation is open in the drawer (the kit's pressed button), and pressing it again closes it.
+  {
+    const talk = main.querySelector("button[data-app-talk]"), viewer = document.createElement("div"); viewer.id = "viewer"; document.body.append(viewer);
+    const off = talk ? getComputedStyle(talk).backgroundColor : "";
+    viewer.dataset.peek = "app-agent:rosa@team"; viewer.dispatchEvent(new CustomEvent("or-drawer-open", { bubbles: true }));
+    await wait(200);   // the kit's buttons ease their colours (80 ms)
+    const on = talk?.getAttribute("aria-pressed"), ring = talk ? getComputedStyle(talk).backgroundColor : "";
+    const before = H.went.length; talk?.click(); const went = H.went.slice(before);
+    viewer.dispatchEvent(new CustomEvent("or-drawer-close", { bubbles: true })); viewer.remove();
+    check("Talk to: pressed while its conversation is open, and pressing it again closes it", on === "true" && ring !== off && JSON.stringify(went) === JSON.stringify([["/apps/kept", true]])
+      && talk?.getAttribute("aria-pressed") === "false", `${on} ${off} -> ${ring} ${JSON.stringify(went)} ${talk?.getAttribute("aria-pressed")}`);
+  }
   // A long summary beside About, Talk to and Archive: the summary gives way (one line, an ellipsis); "Apps" and the name stay whole.
   main = fresh("main"); main.style.width = "900px";
   const wordy = { id: "wordy", name: "Writing", folder: "media", readme: true, by: "rosa@team", archived: false,

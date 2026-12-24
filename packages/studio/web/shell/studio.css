@@ -936,6 +936,19 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 #viewer .ap-chat .v2a-composer{padding:8px 0 0}
 .ap-chatpick{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
 @media (min-width: 768px){ #studio > openrig-shell:has(> #viewer[open][data-peek^="app-agent:"]) .ap-open{margin-right:440px} }
+/* Side by side, not a popup: no drop shadow over the app's edge (only the line between them), and the drawer's head on the app's 40px
+   header bar. The sidebar folds for the app's room meanwhile (app.mjs sideBySide): 928px of app at 1440, 768px at 1280. */
+@media (min-width: 768px){
+  #studio #viewer[data-peek^="app-agent:"] > .or-drawer{box-shadow:inset 1px 0 0 var(--or-line);padding-top:0}
+  #studio #viewer[data-peek^="app-agent:"] .vh3{min-height:40px;padding-block:0}
+}
+/* The drawer's way back on a phone, where it's a sheet over the app: "‹ <app name>" (the head's back) in place of the small ✕. */
+#viewer .vh3 > .vback{display:none;flex:none;margin:0}
+@media (max-width: 767px){
+  #viewer .vh3 > .vback{display:inline-flex;min-height:40px}
+  #viewer .vh3 > .vback + .vhk{flex:1 1 auto;min-width:0}
+  #viewer .vh3:has(> .vback) #vx{display:none}
+}
 /* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
    numbers). At 390 it ran 11 px past the page and was cut off. */
 .or-metric.v2-older .or-metric-figure { white-space: normal; }

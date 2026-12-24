@@ -19,7 +19,7 @@ import { WORDS, PRODUCT, toolsHtml, placesHtml, accountHtml, helpHtml, peopleHtm
 
 const app = document.getElementById("studio");
 // info comes from the host (server-side identity); me is null until and unless the host says who is signed in.
-const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
+const S = { col: false, sideless: false, held: null, routeKey: "", info: { workspace: "", lead: null, me: null }, badges: {}, ctrl: null, read: null, badgesAt: -Infinity };
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
@@ -79,8 +79,8 @@ export function go(to, { replace = false } = {}) {
   // Only the reading changed (a card opened in the drawer, or the drawer closed): the page stays as it is; only the drawer is drawn.
   // The same address again is a page asking to be drawn again (a terminal's Type or Watch, a Reconnect, a retry), so it is.
   if (S.page && S.page === pageOf(location.href) && location.pathname + location.search !== was) { drawDrawer(shell(), n.peek); return; }
-  // Switching to another place opens its sidebar (design, "Default").
-  if (n.place.id !== cur.place.id) S.col = false;
+  // Switching to another place opens its sidebar (design, "Default"); a fold held for a side-by-side view stays with the place it was on.
+  if (n.place.id !== cur.place.id) { S.col = false; S.held = null; }
   render();
   if (!n.peek) app.querySelector(".vmain")?.focus({ preventScroll: true });
 }
@@ -244,12 +244,16 @@ function drawStrip() {
 // A kind's place returns its head from peek() ({ kind, name, filesHref?, fullHref? }).
 // A place's link is used only when it's this app's own path (/...) or https: never another scheme.
 const safeHref = (u) => (typeof u === "string" && (/^\/(?!\/)/.test(u) || /^https:\/\//.test(u)) ? u : "");
-const viewerHead = (h) => `<b class="vhk" id="viewer-title" style="font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h.kind ? `<span class="lab" style="margin-right:6px">${esc(h.kind)}</span>` : ""}${esc(h.name ?? "")}</b>`
+// A place's head may name what the drawer goes back to (back: an app's name): on a phone, where the drawer is a sheet over that page, the way
+// back reads "‹ <name>" in place of the small ✕ (the kit's own close, data-drawer-close).
+const viewerHead = (h) => (typeof h.back === "string" && h.back ? `<button class="or-drawer-back vback" type="button" data-drawer-close>‹ ${esc(h.back)}</button>` : "")
+  + `<b class="vhk" id="viewer-title" style="font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h.kind ? `<span class="lab" style="margin-right:6px">${esc(h.kind)}</span>` : ""}${esc(h.name ?? "")}</b>`
   + `<span class="row">${safeHref(h.filesHref) ? `<a class="btn ghost sm" href="${esc(safeHref(h.filesHref))}">Open in Files</a>` : safeHref(h.fullHref) ? `<a class="btn ghost sm" href="${esc(safeHref(h.fullHref))}">Open full</a>` : ""}<button class="ic" type="button" id="vx" aria-label="Close the viewer">✕</button></span>`;
 /** The reading drawer for this address's peek (or none), drawn on its own: opening or closing a reading changes only the address's peek,
  *  so it never redraws the page or reads the sidebar again (closing the drawer reloaded the sidebar). Its reads have their own
  *  abort, so a page redraw doesn't stop a reading half way. @param {any} sh @param {any} peek */
 function drawDrawer(sh, peek) {
+  col.fold(sideBySide(peek));   // a side-by-side view (an agent's chat beside an app) has the sidebar's room while it's open
   // The same reading, open or still being read, is left alone: a page redraw (the cache's background refresh comes every few seconds) never
   // stops a slow file's read half way, so it can't stay empty.
   const k = peekKey(peek), cur = sh.querySelector(":scope > or-drawer");
@@ -282,6 +286,9 @@ function drawDrawer(sh, peek) {
 }
 /** The page an address shows, without the reading open beside it (its peek). @param {string} href */
 const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); u.searchParams.sort(); return u.pathname + u.search; };
+/** A side-by-side view: a kind its place lists in sideBySide (an agent's chat beside an app). It sits beside the page, not over it: the
+ *  sidebar folds for its room while it's open, and only its ✕ or Esc closes it, never a click on the page. @param {any} peek */
+const sideBySide = (peek) => !!peek?.kind && !peek.file && !!R.peekPlace(peek.kind)?.sideBySide?.includes?.(peek.kind);
 /** One reading's identity: the same file, or the same kind and ref, is the same reading. @param {any} peek */
 const peekKey = (peek) => (!peek ? "" : peek.file ? `file:${peek.file.root}:${peek.file.path}` : `${peek.kind}:${peek.ref ?? ""}`);
 function drawerHtml(peek) {
@@ -439,10 +446,12 @@ function toggleSidebar(trigger) {
 }
 // The drawer closed itself (✕, Esc, its Close): the address leaves the peek, as ✕ always did.
 // A plain click anywhere outside the reading drawer closes it, as its ✕ and Esc do. A link, a button or a field does its own
-// thing (another card opens its own reading in the drawer; a link goes where it goes), so a click on one is left alone.
+// thing (another card opens its own reading in the drawer; a link goes where it goes), so a click on one is left alone. A side-by-side view
+// (sideBySide: an agent's chat beside an app) isn't a popover: drawing a mark on the app or clicking its header leaves it open.
 export const closesDrawer = (/** @type {any} */ t) => !!t?.closest && !t.closest("or-drawer") && !t.closest('a[href], button, input, select, textarea, summary, label, [role="button"], [contenteditable]');
 document.addEventListener("click", (e) => {
-  if (!parse().peek || e.defaultPrevented || e.button !== 0 || !closesDrawer(e.target)) return;
+  const peek = parse().peek;
+  if (!peek || sideBySide(peek) || e.defaultPrevented || e.button !== 0 || !closesDrawer(e.target)) return;
   go(withPeek(null), { replace: true });
 });
 document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.target?.id === "viewer" && parse().peek) go(withPeek(null), { replace: true }); });

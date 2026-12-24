@@ -31,6 +31,8 @@ function node(doc, tag) {
     },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
     addEventListener() {}, closest: () => null,
+    // Attributes set by hand after the page is drawn (a pressed button): kept here, read back by getAttribute.
+    attrs: {}, setAttribute(k, v) { n.attrs[k] = String(v); }, getAttribute(k) { return n.attrs[k] ?? null; },
   };
   return n;
 }
@@ -64,7 +66,7 @@ export function page(list, { agents = null, lead = "lead@team", annotations = { 
       return parts.get(sel);
     },
   };
-  const listeners = new Set(), went = [], peeks = [], opened = [], store = new Map();
+  const listeners = new Set(), others = new Map(), went = [], peeks = [], opened = [], store = new Map();
   const ctx = {
     api: async (u) => (u === "/api/studio/apps" ? { apps: list, archive: { state: "available" } } : u === "/api/studio/agents" ? agents ?? { ok: false, why: "no roster" } : { ok: false }),
     href: (r) => (r.agent !== undefined ? `/agents/${r.agent}` : `/apps${r.app ? `/${r.app}` : ""}`) + (r.peek ? `?peek=${r.peek.kind}:${r.peek.ref}` : ""),
@@ -72,7 +74,16 @@ export function page(list, { agents = null, lead = "lead@team", annotations = { 
     store: { get: (k, d = null) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) }, refreshSidebar() {},
   };
   const saved = { window: globalThis.window, location: globalThis.location, open: globalThis.open, navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator") };
-  globalThis.window = { addEventListener: (t, fn) => { if (t === "message") listeners.add(fn); }, removeEventListener: (t, fn) => { if (t === "message") listeners.delete(fn); } };
+  // Window events: frame messages, and the rest by type (the drawer's or-drawer-open and or-drawer-close bubble up to it); a listener added
+  // with a signal goes when it aborts.
+  globalThis.window = {
+    addEventListener: (t, fn, o) => {
+      if (t === "message") { listeners.add(fn); return; }
+      if (!others.has(t)) others.set(t, new Set()); others.get(t).add(fn);
+      o?.signal?.addEventListener("abort", () => others.get(t)?.delete(fn), { once: true });
+    },
+    removeEventListener: (t, fn) => { if (t === "message") listeners.delete(fn); else others.get(t)?.delete(fn); },
+  };
   globalThis.location = { origin: ORIGIN, pathname: "/apps", search: "", href: `${ORIGIN}/apps` };
   globalThis.open = (u, name, features) => { opened.push([u, name, features]); return null; };
   let active = false;   // navigator.userActivation.isActive: a click just happened
@@ -100,6 +111,8 @@ export function page(list, { agents = null, lead = "lead@team", annotations = { 
     },
     /** Go to another place: Apps' draw is stopped there. */
     leave(path = "/home") { at(path); ctrl?.abort(); ctrl = null; },
+    /** The shell's drawer opened on a reading (peek, e.g. "app-agent:keeper@team") or closed (peek null), as its event reaches the window. */
+    drawer(peek) { const target = { id: "viewer", dataset: peek ? { peek } : {} }; for (const fn of [...(others.get(peek ? "or-drawer-open" : "or-drawer-close") ?? [])]) fn({ target }); },
     /** A frame's message, as the window gets it. */
     send(source, data, origin = ORIGIN) { for (const fn of [...listeners]) fn({ origin, source, data }); },
     done() {

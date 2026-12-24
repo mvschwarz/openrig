@@ -109,3 +109,34 @@ test("the shell's wiring: each render gives its route ctx.sideless, the toggles 
   const types = fs.readFileSync(new URL("../web/types.d.ts", import.meta.url), "utf8");
   assert.match(types, /sideless\?\(on: boolean\): void;/);
 });
+
+// An agent's chat beside an app (a side-by-side view): the sidebar folds for the app's room while it's open, and the person's own choice
+// comes back as it was when it closes.
+test("a side-by-side view folds the column while it's open and gives the person's choice back when it closes", () => {
+  for (const was of [false, true]) {
+    const S = { col: was, sideless: false, held: null }, p = parts(), c = column(S, p.get);
+    routeOn(S, c, p);
+    assert.equal(typeof c.fold, "function", "the column folds for a side-by-side view");
+    c.fold(true);
+    assert.equal(p.sh.has("sidebar-collapsed"), true, "folded while the chat is open");
+    assert.equal(p.open.hidden, false, "» is there to show it meanwhile"); assert.equal(p.main.classList.has("colpad"), true);
+    c.fold(true);   // a redraw while it's open asks again
+    c.fold(false);
+    assert.equal(S.col, was, "the person's own choice, as it was"); assert.equal(p.sh.has("sidebar-collapsed"), was);
+    assert.equal(S.held, null);
+    c.fold(false);
+    assert.equal(S.col, was, "closing again changes nothing");
+  }
+  // Shown with » while the chat is open: closing it still gives back the choice from before it opened.
+  const S = { col: false, sideless: false, held: null }, p = parts(), c = column(S, p.get);
+  routeOn(S, c, p); c.fold(true);
+  assert.equal(c.toggle(), true); assert.equal(p.sh.has("sidebar-collapsed"), false, "» shows it while the chat is open");
+  c.fold(false);
+  assert.equal(S.col, false); assert.equal(p.sh.has("sidebar-collapsed"), false);
+});
+
+test("the shell's wiring: the drawer folds the column for a side-by-side kind, and another place drops a held fold", () => {
+  const app = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(app, /function drawDrawer\(sh, peek\) \{\n\s+col\.fold\(sideBySide\(peek\)\);/, "every drawer draw, opened, changed or closed");
+  assert.match(app, /if \(n\.place\.id !== cur\.place\.id\) \{ S\.col = false; S\.held = null; \}/, "another place opens its sidebar, never Apps' held fold");
+});
