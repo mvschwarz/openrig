@@ -330,7 +330,7 @@ reports taking it (for a seat whose hooks don't report, when its input box no
 longer shows the message). A Codex seat needs a recognized empty input box;
 an unreadable or changed box remains unconfirmed. If OpenRig's own text is still in the box, it
 presses Enter again, at most twice, and --verify's check can send one more
-guarded Enter. When OpenRig can't confirm, a send reads "Typed
+guarded Enter (not when the seat reported taking it). When OpenRig can't confirm, a send reads "Typed
 into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
 exits 0. Look with rig capture before any resend. By default a send is
 REFUSED only on POSITIVE evidence the target
@@ -340,7 +340,8 @@ determined (unknown / missing / stale telemetry) the send PROCEEDS with an
 advisory note — telemetry is advisory, not authority over whether agents can
 communicate. Use --wait-for-idle to send only after explicit idle evidence. Use
 --verify to confirm the message appeared in the pane only; it is not agent
-acknowledgement. Local and HTTP sends wait up to 60 s for the response, plus any
+acknowledgement, except that a send the seat reported taking (above) skips its
+screen check. Local and HTTP sends wait up to 60 s for the response, plus any
 --wait-for-idle duration. A timeout or missing pane text does not prove the
 message was not delivered: a busy agent can hold input off-screen. Reconcile
 with the recipient before resending or filing the same work as a queue item.
@@ -646,7 +647,7 @@ different hosts is an error).`)
       // return alone when --verify asked for consumption.
       let effect: EffectCheck | undefined;
       if (opts.verify && res.status < 400) {
-        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract);
+        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract, res.data["submission"], res.data["verified"]);
       }
 
       if (opts.json) {
@@ -703,7 +704,11 @@ different hosts is an error).`)
           console.log(`Verified: ${verified ? "yes" : "no"}`);
           const outcome = res.data["outcome"] as string | undefined;
           if (outcome === "delivered") {
-            console.log("Delivery: delivered (message landed; render confirmed)");
+            // The agent's own report settled it, so --verify skipped its screen check (the Note below says so). Whether the
+            // daemon checked the screen or the input box depends on its settings, so the line names only the report.
+            console.log(effect.checked && effect.state === "agent-reported"
+              ? "Delivery: delivered (the agent reported taking it)"
+              : "Delivery: delivered (message landed; render confirmed)");
           } else if (outcome === "rendered-unconfirmed") {
             console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
           }
@@ -721,10 +726,14 @@ different hosts is an error).`)
  * the same effect truth. Runs the staged detector; a positive residual takes
  * the ONE guarded submit (types nothing, cannot double-deliver) and one
  * recheck, then stops. Pure classification: no printing here.
+ * `agent-reported`: the daemon's result already carries the agent's own report that it took the message
+ * (`submission: "reported"`), so neither the detector nor the guarded submit ran.
+ * `reason`: the daemon's reason for a guarded submit it didn't press (`submit-refused`).
  */
 type EffectCheck =
-  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-unconfirmed"; detail?: string }
+  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-unconfirmed"; detail?: string; reason?: string }
   | { checked: true; state: "no-staged-residual" }
+  | { checked: true; state: "agent-reported" }
   | { checked: false; why: string };
 
 /**
@@ -761,6 +770,8 @@ async function classifyDeliveryEffect(
   waitForIdleMs?: number,
   promptInteraction?: unknown,
   dangerouslyInteract = false,
+  submission?: unknown,
+  daemonVerified?: unknown,
 ): Promise<EffectCheck> {
   // A prompt answer can consume itself and advance to another menu. Never
   // let generic residual matching turn observational verification into a key.
@@ -771,6 +782,12 @@ async function classifyDeliveryEffect(
       ? promptInteraction : "not reported by the daemon";
     return { checked: false, why: `explicit interaction (${disposition}); consumption unverified; no automatic submit retry` };
   }
+  // The agent's own report that it took this message (#14: Claude's UserPromptSubmit hook; Codex's report once its box
+  // reads empty) outranks a screen read taken after it. A box still redrawing, or this detector's looser match than the
+  // daemon's, would only turn a taken message into a refused Enter, so no screen check and no extra Enter.
+  // Unless the daemon's own configured check (transport.verify_input_box) still said verified: false: a report doesn't
+  // overrule that negative, so the staged check and its guarded Enter run as for any unconfirmed send.
+  if (submission === "reported" && daemonVerified !== false) return { checked: true, state: "agent-reported" };
   const probe = await detectStagedAtPrompt(client, session, identity);
   if (probe.state === "unchecked") return { checked: false, why: probe.why };
   if (probe.state === "not-staged") return { checked: true, state: "no-staged-residual" };
@@ -790,7 +807,8 @@ async function classifyDeliveryEffect(
     const reason = enter.data?.["reason"];
     const unconfirmed = phase === "attempted" || phase === "written"
       || (phase !== "not_reached" && enter.data?.["sent"] !== false && (reason === "submit_failed" || enter.status >= 500));
-    return { checked: true, state: "staged", remedy: unconfirmed ? "submit-unconfirmed" : "submit-refused", detail: (enter.data?.["error"] as string | undefined) ?? `HTTP ${enter.status}` };
+    return { checked: true, state: "staged", remedy: unconfirmed ? "submit-unconfirmed" : "submit-refused", detail: (enter.data?.["error"] as string | undefined) ?? `HTTP ${enter.status}`,
+      ...(!unconfirmed && typeof reason === "string" ? { reason } : {}) };
   }
   const recheck = await detectStagedAtPrompt(client, session, identity);
   if (recheck.state === "unchecked") return { checked: true, state: "staged", remedy: "submit-unconfirmed", detail: recheck.why };
@@ -806,11 +824,19 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
     return [`Note: the pane-effect check could not run (${effect.why}); the verdict above is transport-level only.`];
   }
   if (effect.state === "no-staged-residual") return [];
+  if (effect.state === "agent-reported") return [
+    `Note: ${session} reported that it took the message, so --verify skipped its own screen check and extra Enter.`,
+  ];
   if (effect.remedy === "submit-unconfirmed") return [
     `Delivery: submission unconfirmed — the text was staged before one guarded Enter attempt, but the result could not be confirmed (${effect.detail}). Inspect with: rig capture ${session}`,
   ];
+  // The send's own Enter went through; only this extra one wasn't pressed. The daemon's "Nothing was submitted" refers to
+  // the extra Enter, so it never heads this line: the message itself may well have been taken.
   if (effect.remedy === "submit-refused") return [
-    `Delivery: unconfirmed — the guarded Enter was refused (${effect.detail}); the earlier staged observation may have changed. Inspect with: rig capture ${session}`,
+    `Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter${effect.reason === "staged_mismatch"
+      ? ", because when it looked again it couldn't find the message in the input box"
+      // Only the reason: the daemon's own text for a refused extra Enter ends "No text was sent.", which is about that Enter, not the message.
+      : `: the daemon refused that extra Enter (${effect.reason ?? "no reason given"})`}. Check with: rig capture ${session}`,
   ];
   const out = ["Delivery: staged, not consumed (checked: post-send pane capture; observed: the sent text is still at the prompt — typed, never submitted)"];
   if (effect.remedy === "submitted-cleared") {
@@ -1110,7 +1136,10 @@ async function runHttpHostSend(
     console.log(`Verified: ${verified ? "yes" : "no"}`);
     const outcome = data["outcome"] as string | undefined;
     if (outcome === "delivered") {
-      console.log("Delivery: delivered (message landed; render confirmed)");
+      // The remote daemon's own word: a send its agent reported taking says so, as the local line does.
+      console.log(data["submission"] === "reported"
+        ? "Delivery: delivered (the agent reported taking it)"
+        : "Delivery: delivered (message landed; render confirmed)");
     } else if (outcome === "rendered-unconfirmed") {
       console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
     }
@@ -1249,9 +1278,9 @@ async function runFanOutSend(params: {
   let effects: Array<{ sessionName: string; effect: EffectCheck }> | undefined;
   if (opts.verify && res.status < 400) {
     effects = [];
-    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
+    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown; submission?: unknown; verified?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
     for (const r of okRecipients) {
-      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract) });
+      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract, r.submission, r.verified) });
     }
   }
   const effectBySeat = new Map((effects ?? []).map((e) => [e.sessionName, e.effect]));
@@ -1321,6 +1350,8 @@ async function runFanOutSend(params: {
     } else {
       const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)` : "";
       console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent`) + detail);
+      // The same note a single send prints for a recipient whose own report settled it, so its "sent" isn't read as screen-checked.
+      if (ec?.checked && ec.state === "agent-reported") for (const line of effectHumanLines(ec, r.sessionName)) console.log(line);
       if (r.envelopeOmitted) console.log(exactTextNote(r.sessionName));
       if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }

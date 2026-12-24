@@ -133,6 +133,19 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   const runtime = input.runtime!;
   const name = RUNTIME_NAME[runtime] ?? runtime;
   if (input.pin === null) return { state: "not_identified", detail: `${name}'s terminal (its tmux session and server) couldn't be read, so it wasn't sent its own exit.` };
+  const changed = (): RuntimeExitOutcome => ({ state: "terminal_changed",
+    detail: `${name}'s pane is no longer in the tmux session and server it was first read in (the server may have been replaced), so nothing more was sent to it.` });
+  // A replaced server, seen before the pane is inspected: whatever runs in the pane now is the new server's, so nothing is
+  // sent. A pane only moved to another session on the same server goes on to its inspection, which reports the move's own
+  // failure (the pin's read would also mark it changed, and that holds back the caller's pane-level stop).
+  if (input.pin && tmux.paneTerminal) {
+    const now = await tmux.paneTerminal(input.pane);
+    const was = input.pin.terminal.server;
+    if (now && (now.server.pid !== was.pid || now.server.start !== was.start)) {
+      await input.pin.read(input.pane);
+      return changed();
+    }
+  }
   const read = { target: input.pane, tmux: { getPanePid: (target: string) => tmux.getPanePid(target) }, listProcesses };
   const verified = runtime === "claude-code" ? await verifyClaudePaneRuntime(read) : await verifyCodexPaneProcess(read);
   if (!verified?.process.startedAt) {
@@ -154,8 +167,6 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   // A signal the check refused, in words: the adapter's own message names only the process.
   const notSent = (result: { message: string }) => lastFailure() === "terminal_unread"
     ? "its terminal (tmux session and server) couldn't be read just before it" : sentence(result.message);
-  const changed = (): RuntimeExitOutcome => ({ state: "terminal_changed",
-    detail: `${name}'s pane is no longer in the tmux session and server it was first read in (the server may have been replaced), so nothing more was sent to it.` });
   const started = Date.now();
   const seconds = () => `${((Date.now() - started) / 1000).toFixed(1)} s`;
 
