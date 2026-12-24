@@ -15,6 +15,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { pairedNameOf } from "../../web/places/agents/names.mjs";   // one name per machine, as the Agents tree shows it
+import { kernelMember, KERNEL_RIG } from "../../web/places/agents/kernel-team.mjs";   // the kernel's members by name, as on this computer
 import { promptCommandOf, promptProgramOf } from "./lib/prompt-command.mjs";
 const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
@@ -173,6 +174,9 @@ export function serviceOf(n, machineId) {
   if (!n || typeof n !== "object" || n.nodeKind !== "infrastructure") return null;
   const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
   const [name, rig] = seat.split("@");
+  // The kernel's shared terminal (operator.human) is the person's own window into the kernel, not a service: this computer's tree doesn't
+  // show it, so another machine's doesn't either.
+  if ((str(n.rigName) ?? rig) === KERNEL_RIG && n.logicalId === "operator.human") return null;
   return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig,
     pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0], state: nodeState(n) };
 }
@@ -187,11 +191,13 @@ export function addressKey(url) {
 export function agentOf(n, machineId) {
   if (!n || typeof n !== "object" || n.nodeKind === "infrastructure") return null;
   const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
-  const [name, rig] = seat.split("@");
+  const [seatName, seatRig] = seat.split("@"), rig = str(n.rigName) ?? seatRig;
+  // The kernel's own members carry their pod's name ("Advisor", "Operator"), as on this computer (host.mjs); the seat's name stays as seatName.
+  const kernel = kernelMember(rig, n.logicalId), name = kernel?.name ?? seatName;
   // A seat whose session isn't running there (stopped, exited, detached) keeps Core's last startup state (a sign-in it waited on, say), but
   // nothing waits on it now: no sign-in or startup prompt is reported for it, so Sign-ins and Needs you don't count it.
   const st = nodeState(n), startup = st === "stopped" || st === "exited" || st === "detached" ? null : startupOf(n);
-  return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
+  return { id: `m:${machineId}:${seat}`, seat, name, ...(kernel ? { seatName } : {}), rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
     state: st, model: str(n.model, 80), role: str(n.role, 80),
     // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.
     attach: stepText(n.tmuxAttachCommand, 300),

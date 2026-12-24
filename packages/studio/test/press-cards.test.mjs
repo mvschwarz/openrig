@@ -110,6 +110,13 @@ test("bad or missing marks: only the stories the checker accepts become cards; w
     assert.equal(cardsHtml(/** @type {any} */ (x), { date: "2026-12-03", author: "a@b" }), null, String(x));
 });
 
+test("the header line names the kernel's members by their names, as the roster does; anyone else by the seat", () => {
+  const html = page(`<article data-story data-title="T" data-summary="S">x</article>`);
+  assert.match(cardsHtml(html, { date: "2026-12-03", author: "operator-agent@kernel" }), /<p>1 story, pulled from Operator's front page<\/p>/);
+  assert.match(cardsHtml(html, { date: "2026-12-03", author: "advisor-lead@kernel" }), /pulled from Advisor's front page/);
+  assert.match(cardsHtml(html, { date: "2026-12-03", author: "operator-agent@harbor" }), /pulled from operator-agent's front page/, "only the kernel's own");
+});
+
 test("a story inside a story (or a brief inside one) is shown in that card, not again; a second lead stays a plain card", () => {
   const html = page(`<article data-story data-lead data-title="Outer" data-summary="o"><p>outer</p>
       <article data-story data-title="Inner" data-summary="i"><p>inner</p></article><p data-brief>brief in a story</p><p>after</p></article>

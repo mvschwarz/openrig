@@ -12,6 +12,7 @@
 import { html, render, nothing } from "../../shell/tpl.mjs";
 import { qs } from "../../shell/html.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
+import { kernelMember, kernelNameOf, KERNEL_RIG } from "../agents/kernel-team.mjs";
 
 export const SWORDS = Object.freeze({
   title: "Workstreams",
@@ -70,7 +71,12 @@ export function idAndCode(name, codes = []) {
 /** A comma-separated field as a list. @param {string} v */
 export const listOf = (v) => [...new Set(String(v ?? "").split(",").map((x) => x.trim()).filter(Boolean))];
 
-const nameOf = (/** @type {Map<string, any>} */ agents, /** @type {string} */ seat) => agents.get(seat)?.name || String(seat).split("@")[0];
+// A lead by its roster name; the kernel's members by their names ("Advisor", "Operator": kernel-team.mjs) however the lead was written (its
+// seat, advisor-lead@kernel; its logical id, advisor.lead@kernel, or advisor.lead alone); anyone else by the part before the @.
+const nameOf = (/** @type {Map<string, any>} */ agents, /** @type {string} */ seat) => {
+  const [who, rig] = String(seat).split("@");
+  return agents.get(seat)?.name || kernelNameOf(seat) || kernelMember(rig ?? KERNEL_RIG, who)?.name || who;
+};
 const crumbs = (/** @type {any[]} */ parts) => html`<nav class="or-crumbs press-crumbs" aria-label="Breadcrumb"><ol>${parts.map((c, i) =>
   html`<li>${c.link && i < parts.length - 1 ? html`<a href=${c.link}>${c.label}</a>` : html`<span aria-current=${i === parts.length - 1 ? "page" : nothing}>${c.label}</span>`}</li>`)}</ol></nav>`;
 

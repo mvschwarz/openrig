@@ -3,7 +3,7 @@
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, agentNameOf } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -99,9 +99,9 @@ export async function remoteAsks(c, daemon, agg = null) {
     const p = personAt(c, to), it = c.as(p).item(row); if (!it) continue;
     forOf(it, p);
     // The 'holds up' count is home-only for now (it would take a read on that machine per asker on every list).
-    // Home's roster doesn't know another machine's agents, so its seat reads as its name, as home's own agents do.
-    if (it.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.from.address ?? "")) it.from = { ...it.from, kind: "agent", name: it.from.address.split("@")[0] };
-    if (it.assignee?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.assignee.address ?? "")) it.assignee = { ...it.assignee, kind: "agent", name: it.assignee.address.split("@")[0] };
+    // Home's roster doesn't know another machine's agents, so its seat reads as its name (a kernel member's by its name), as home's own agents do.
+    if (it.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.from.address ?? "")) it.from = { ...it.from, kind: "agent", name: agentNameOf(it.from.address) };
+    if (it.assignee?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(it.assignee.address ?? "")) it.assignee = { ...it.assignee, kind: "agent", name: agentNameOf(it.assignee.address) };
     Object.assign(it, { machine: row.hostId, machineName: nameOf(row.hostId), revision: remoteRevision(row), holdsUp: 0, holdsUpBounded: false, asker: null, parked: to !== row.destinationSession, stream: c.stream(it.workstream) });
     items.push(it);
   }
@@ -829,7 +829,7 @@ export async function handle(req, res, args) {
         if (!machine) { const one = await daemon(`/api/queue/${encodeURIComponent(id)}`).catch(() => null); row = one?.status === 200 && one.body?.qitemId === id && one.body.destinationSession === me ? one.body : null; }
         row ??= { qitemId: id, summary: v.title || "(no summary)", state: "done", destinationSession: me, sourceSession: typeof v.from === "string" ? v.from : null, tags: [], tsUpdated: v.at ?? null };
         const i = c.item(row); if (!i) return null;
-        if (machine && i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: i.from.address.split("@")[0] };
+        if (machine && i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: agentNameOf(i.from.address) };
         return { ...i, ...(machine ? { machine, machineName: machineNames.get(machine) ?? UNNAMED_MACHINE } : {}), layer: "withdrawn", readOnly: true, stream: c.stream(i.workstream) };
       }));
       items = items.concat(closedItems.filter(Boolean));
@@ -1265,7 +1265,7 @@ async function remoteDecidedItems(c, daemon, since, cfg = null) {
         : { qitemId: v.id, summary: v.title || "(no summary)", state: "done", destinationSession: me, sourceSession: typeof v.from === "string" ? v.from : null,
           tags: [], tsUpdated: v.at ?? null, humanIntent: "decision", answers: typeof v.words === "string" && v.words ? [{ text: v.words, at: v.at ?? null, by: SEAT_ADDR.test(v.by ?? "") ? v.by : me }] : [] };
       const i = c.item(row); if (!i) continue;
-      if (i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: i.from.address.split("@")[0] };
+      if (i.from?.kind === "unknown" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(i.from.address ?? "")) i.from = { ...i.from, kind: "agent", name: agentNameOf(i.from.address) };
       const held = Array.isArray(v.held) ? v.held.filter((h) => typeof h === "string" && ID.test(h)) : [];
       out[at] = { ...i, machine: v.machine, machineName: names.get(v.machine) ?? UNNAMED_MACHINE, stream: c.stream(i.workstream), ...(one.row ? {} : { unreadNow: true }),
         ...(typeof v.from === "string" ? { workAt: { machine: v.machine, seat: v.from, item: held[0] ?? null } } : {}) };

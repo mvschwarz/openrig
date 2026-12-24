@@ -26,12 +26,19 @@ test("the list: what a workstream is, New, the ask line, and each workstream's l
   const h = toHtml(listTpl([OPS, { id: "growth", name: "Growth", code: "GRO" }], latest, { agents, lead: "advisor-lead@kernel", ctx }));
   assert.match(h, new RegExp(SWORDS.what.slice(0, 40)));
   assert.match(h, /href="\/home\/workstreams\?new=1"[^>]*>New workstream/);
-  assert.match(h, /data-ws-ask="advisor-lead@kernel"[^>]*>Or ask advisor-lead to set one up/);
+  assert.match(h, /data-ws-ask="advisor-lead@kernel"[^>]*>Or ask Advisor to set one up/, "the kernel's Advisor by its name; the address stays the address");
   assert.match(h, /href="\/home\/workstreams\/kitchen-ops">Kitchen operations/);
   assert.match(h, /Lead Ops lead · Rigs ops · Missions test-capacity/);
   assert.match(h, /Latest journal: <a href="\/home\/2026-12-17\/journals\/kitchen-ops">Thu 17 Dec · Two machines back/);
   assert.match(h, /No lead yet, so no journal is written · Only work tagged with it/);
   assert.match(toHtml(listTpl([], new Map(), { agents })), /No workstreams yet\./);
+});
+
+test("a kernel lead reads by its name however it was written (its seat, its logical id with or without the rig); anyone else by the seat", () => {
+  const leads = ["operator-agent@kernel", "operator.agent@kernel", "operator.agent", "advisor.lead@kernel", "builder@ops", "operator.agent@ops"];
+  const h = toHtml(listTpl(leads.map((coordinator, i) => ({ id: `s${i}`, name: `S${i}`, code: `S${i}`, coordinator })), new Map(), { agents: new Map(), ctx }));
+  assert.deepEqual([...h.matchAll(/Lead ([^·<]+?) ·/g)].map((m) => m[1]), ["Operator", "Operator", "Operator", "Advisor", "builder", "operator.agent"]);
+  assert.match(toHtml(oneTpl({ ...OPS, coordinator: "operator.agent@kernel" }, { journals: [], posts: [], agents: new Map(), ctx })), /<dd>Operator<\/dd>/);
 });
 
 test("one workstream: its lead (to their conversation), what it covers, Edit, its work in Work, its journals and posts", () => {

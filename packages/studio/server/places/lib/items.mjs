@@ -5,6 +5,7 @@
 
 import { proposalOf } from "./decision-record.mjs";
 import { shownAddress } from "../../../web/places/agents/address.mjs";
+import { kernelNameOf } from "../../../web/places/agents/kernel-team.mjs";
 
 export const STATE_WORDS = Object.freeze({
   pending: "Waiting to start", "in-progress": "In progress", blocked: "Blocked", done: "Done", "handed-off": "Delegated",
@@ -44,6 +45,11 @@ export function addressIdentity(a) {
   const at = a.indexOf("@");
   return at > 0 && at < a.length - 1 ? a.slice(0, at) : null;
 }
+/** An agent's name from its address: the kernel's members by their names ("Advisor", "Operator", as kernel-team.mjs and the roster
+ *  name them), anyone else by its seat, the address's first part. The address stays the address.
+ *  @param {string} a */
+export const agentNameOf = (a) => kernelNameOf(a) || String(a ?? "").split("@")[0];
+
 /**
  * Who an address is, for this viewer. person: { entityId } of the person this Studio is for, or null (not chosen yet); agents: a Set of
  * member@rig sessions the daemon lists (null = couldn't be read). Returns { kind: "you"|"person"|"agent"|"unknown", address }.
@@ -60,7 +66,7 @@ export function classify(address, { person = null, agents = null, personAddresse
   // The host's people list falls back to the id itself as a name (humans(): name = entityId); that's no name, so it reads
   // "Someone", never the bare customer id.
   if (a.endsWith("@external")) { const p = people.find((x) => `${x.id}@external` === a); return { kind: "person", address: a, name: p?.name && p.name !== p.id ? p.name : null }; }
-  if (agents && agents.has(a)) return { kind: "agent", address: a, name: a.split("@")[0], rig: a.split("@")[1] ?? "" };
+  if (agents && agents.has(a)) return { kind: "agent", address: a, name: agentNameOf(a), rig: a.split("@")[1] ?? "" };
   if (ISSUED.test(a)) return { kind: "conversation", address: a, runtime: null };
   return { kind: "unknown", address: a };
 }

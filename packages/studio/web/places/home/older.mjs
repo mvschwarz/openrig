@@ -5,10 +5,12 @@
 // it lives, resolved live by the server (server/places/home.mjs); one that's gone says so.
 import { html, nothing } from "../../shell/tpl.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
+import { kernelNameOf } from "../agents/kernel-team.mjs";
 
 const shortDay = (/** @type {string} */ d) => { const t = Date.parse(`${d}T12:00:00Z`); return Number.isFinite(t) ? new Date(t).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : d; };
 const plural = (/** @type {number} */ n, /** @type {string} */ one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-const lname = (/** @type {any} */ a) => String(a ?? "").split("@")[0];
+// The kernel's members by their names ("Advisor", "Operator": kernel-team.mjs), anyone else by the pod-seat of its address.
+const lname = (/** @type {any} */ a) => kernelNameOf(a) || String(a ?? "").split("@")[0];
 /** The reader's local time of an ISO moment, with its day named when that local day isn't `day` (never a time that reads
  *  as the wrong evening). @param {string | null | undefined} iso @param {string | null} [day] */
 export const clockOf = (iso, day = null) => { const t = Date.parse(iso ?? ""); if (!Number.isFinite(t)) return ""; const w = new Date(t);

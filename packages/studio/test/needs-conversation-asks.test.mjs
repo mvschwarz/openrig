@@ -536,7 +536,7 @@ test("whose answer it was (answeredAs, Core's captured shapes): the person's own
   for (const x of [mine, relayed, judged]) assert.doesNotMatch(conversationAnsweredLine(x) + JSON.stringify(x.answeredIn.decider ?? null), /conversation-0123456789ab|@perm-rig/);
   // A named seat that decided is named from its address even when this Studio doesn't list it.
   const bySeat = card({ answers: { permission: 'deny' }, answered: { ...CAPTURED.agent.answered, by: 'operator-agent@kernel' } });
-  assert.equal(conversationAnsweredLine(bySeat, ''), 'operator-agent decided for you: Deny, from your words “only the docs branch”');
+  assert.equal(conversationAnsweredLine(bySeat, ''), 'Operator decided for you: Deny, from your words “only the docs branch”');
   // A conversation question with no answeredAs (any Core before this, or not a prompt) reads exactly as before.
   const plain = answeredOf({ place: 'conversation', by: CONV, at: '2026-01-05T10:00:00.000Z', words: 'Not yet' }, { door: false });
   assert.deepEqual(plain, { place: 'conversation', at: '2026-01-05T10:00:00.000Z', words: 'Not yet', by: null });
@@ -653,8 +653,8 @@ test("words on a prompt asked of the person: the reply names the receiving agent
   assert.equal(r.body.sentTo, OPERATOR, 'the receiving agent has the words');
   assert.equal(r.body.passedOn, true);
   const { sentToLine } = await import('../web/places/needs/index.mjs');
-  assert.equal(sentToLine({ sentTo: r.body.sentTo, passedOn: true, judge: true }), ' Sent to operator-agent to judge.');
-  assert.equal(sentToLine({ sentTo: OPERATOR, passedOn: true }), ' Sent to operator-agent to decide.', 'a pick passed on to decide');
+  assert.equal(sentToLine({ sentTo: r.body.sentTo, passedOn: true, judge: true }), ' Sent to Operator to judge.');
+  assert.equal(sentToLine({ sentTo: OPERATOR, passedOn: true }), ' Sent to Operator to decide.', 'a pick passed on to decide');
 });
 
 // A team's ordinary question (not a permission prompt) answered in the person's own words: the card showed only "Answered in your words."
@@ -804,7 +804,7 @@ test("control: after an answer in the person's own words, the sidebar reads Your
 
 // The retry's 409 carries the first send's receipt; ctx.api (web/shell/api.mjs) kept only a fixed list of a refused answer's fields and
 // dropped it, so the card said "Answered" with no "Sent to … to judge." line. Through the real api(), as the page meets it.
-test("control: through the page's own api(), a retried answer's 409 receipt reaches the card: 'Sent to operator-agent to judge.'", async () => {
+test("control: through the page's own api(), a retried answer's 409 receipt reaches the card: 'Sent to Operator to judge.'", async () => {
   const words = 'Yes, but only inside docs/';
   const d = personDaemon([personPrompt()], {}), cfg = cfgOf();
   const items = (await call('items', d, cfg)).body.items;
@@ -824,7 +824,7 @@ test("control: through the page's own api(), a retried answer's 409 receipt reac
     await needsPlace.main(e, { stream: 'all', layer: 'current', open: P }, ctx, new AbortController().signal);
     await e.listeners.click({ target: { closest: (q) => (String(q).includes('data-decide') || q === '[data-decide]' || String(q).includes('button') ? { disabled: false, dataset: { decide: P } } : null) } });
     for (let n = 0; n < 20; n++) await new Promise((res) => setImmediate(res));
-    assert.match(e.innerHTML, /Sent to operator-agent to judge\./, 'the card says where the words went');
+    assert.match(e.innerHTML, /Sent to Operator to judge\./, 'the card says where the words went');
   } finally {
     globalThis.fetch = realFetch;
     for (const [k, v] of Object.entries(prev)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;

@@ -10,6 +10,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The skill's starter front pages (templates/): the default page a writer fills, or sets aside for its own. */
 export const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "templates");
+/** The kernel's own members by their names, as Studio shows them everywhere (it mirrors Studio's web/places/agents/kernel-team.mjs, which
+ *  this script can't import before Studio is found): "written by Operator", never its seat. Anyone else is named by its seat. */
+const KERNEL_NAMES = Object.freeze({ "advisor-lead": "Advisor", "operator-agent": "Operator", "queue-worker": "Queue worker" });
+/** A writer's name on the page: a kernel member's name, else the seat part of its address. @param {unknown} author */
+export const writerName = (author) => { const [seat, rig] = String(author ?? "").split("@"); return (rig === "kernel" && Object.hasOwn(KERNEL_NAMES, seat) ? KERNEL_NAMES[seat] : seat) ?? ""; };
 /** The starter page for a day, with the draft's header, band and dateline (the day and its writer) in: busy or quiet. null when the
  *  template can't be read. */
 export function startPage({ quiet, header, bandWords, date = null, author = null, figures = "" }) {
@@ -17,7 +22,7 @@ export function startPage({ quiet, header, bandWords, date = null, author = null
   const esc = (/** @type {string} */ x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   // A function replacer: a "$&" or "$'" in the header or band is put in as written.
   const day = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Intl.DateTimeFormat("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(`${date}T12:00:00Z`)) : "";
-  const by = author ? String(author).split("@")[0] : "";
+  const by = author ? writerName(author) : "";
   const dateline = [day, by ? `written by ${by}` : ""].filter(Boolean).join(" · ");
   return t.replace("<!--header-->", () => header).replace("<!--band-->", () => esc(bandWords)).replace("<!--dateline-->", () => esc(dateline))
     .replace("<!--figures-->", () => figures);

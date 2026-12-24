@@ -379,7 +379,7 @@ export const threadDelay = (th, now = Date.now()) => { const age = now - (th?.si
 export const ownerOf = (i) => { if (i?.machine) return null; const from = i?.asker ?? i?.from; return i?.assignee?.kind === "agent" ? i.assignee : from?.kind === "agent" ? from : null; };
 // Who Ask talks to in the card: home's owning agent, else this Studio's lead, who can answer
 // or pull in whoever knows. Another machine's card keeps the route (through the lead's conversation), so it gets no in-card thread.
-export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: lead.split("@")[0], address: lead } : null);
+export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: agentName({ address: lead }), address: lead } : null);
 export function threadOf(messages, item) {
   const list = Array.isArray(messages) ? messages : [];
   // There's no correlated reply, so an agent's message belongs to the question just before it: once we ask the same agent about another
@@ -417,7 +417,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
 }
 // The path on the card (the server's walk of the queue's own record; no line when it isn't known).
-const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? w.address.split("@")[0] : whoWords(w));
+const pathName = (w, named = pageNamed) => nameIn(w, named, w?.kind === "unknown" && w.address ? agentName({ address: w.address }) : whoWords(w));
 // The opened card has the count; the closed card says the path alone, in the same quiet style.
 export const pathLine = (p, count = true, named = pageNamed) => (!p?.through?.length ? nothing
   : html`<span class="sub path">Came up through ${p.bounded ? "… → " : ""}${p.through.map((/** @type {any} */ w) => pathName(w, named)).join(" → ")}${count && p.settled ? ` · ${p.settled} already settled below you` : ""}</span>`);
@@ -455,7 +455,7 @@ const savedLine = (n, ctx) => (n.decision?.id && ctx?.href ? html`<a class="lnk"
   : n.decisionWhy ? html`<span class="sub">${n.decisionWhy}</span>` : nothing);
 // Where the answer went: a person's own conversation by the card's words ("your conversation with Claude Code"), never its issued id.
 const sentToWords = (n, named = pageNamed) => (n.sentWho?.kind === "conversation" && n.sentWho.address === n.sentTo ? whoWords(n.sentWho)
-  : nameIn({ kind: "unknown", address: n.sentTo }, named, n.sentTo.split("@")[0]));
+  : nameIn({ kind: "unknown", address: n.sentTo }, named, agentName({ address: n.sentTo })));
 /** The decided card's " Sent to …." line: where the answer went; the person's own words Core sent on to judge went to the agent they were
  *  talking to (toConversation). @param {any} n */
 export const sentToLine = (n) => (n.sentTo && n.passedOn ? ` ${DECIDED_WORDS.passedOn(sentToWords(n), !!n.judge)}` : n.sentTo ? ` Sent to ${sentToWords(n)}.` : n.toConversation ? ` ${n.notNotified ? DECIDED_WORDS.toConversationNotNotified : DECIDED_WORDS.toConversation}` : "");
@@ -514,7 +514,7 @@ export const workAtLink = (/** @type {any} */ i) => html`${i?.machine && i.unrea
 /** The answered card's next lines for another machine's ask (the server's `next`), with one link to the work on that machine. */
 export function nextLines(/** @type {any} */ x) {
   if (!x || typeof x !== "object" || typeof x.machine !== "string" || typeof x.asker !== "string") return nothing;
-  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = nameIn({ kind: "unknown", address: x.asker }, pageNamed, x.asker.split("@")[0]);   // apart from a namesake on the page
+  const m = typeof x.machineName === "string" && x.machineName ? x.machineName : x.machine, agent = nameIn({ kind: "unknown", address: x.asker }, pageNamed, agentName({ address: x.asker }));   // apart from a namesake on the page
   if (x.older) return html`<span class="sub" data-next>${NEXT_WORDS.older(m)}</span>`;
   if (x.unreadable) return html`<span class="sub" data-next>${NEXT_WORDS.unreadable(m)}</span>`;
   const held = Array.isArray(x.held) ? x.held.filter((h) => h && typeof h.id === "string") : [];
@@ -834,7 +834,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // machine too). With conversations, another machine's agent is asked through the lead; only home's own agents are asked in the card.
     // With an owning agent, Ask opens the thread inside this card; without one it leaves for the lead's conversation, as before.
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
-    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
+    : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? agentName({ address: ctx.lead }) : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
     !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
@@ -931,7 +931,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // "Not linked" only beside a named workstream (or while chosen): alone, on a fresh team, it groups nothing.
         d.none && (busy.length || r.stream === "none") ? ws("none", NWORDS.notLinked, d.none) : nothing}${
         quiet ? html`<p class="v2-none nd-quiet">${NWORDS.quiet(quiet)}</p>` : nothing}${
-        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${String(ctx.lead).split("@")[0]}…</a>` : nothing}</nav></div>`, root);
+        ctx.lead ? html`<a class="nd-newws" href=${ctx.href({ agent: ctx.lead })}>+ New workstream: ask ${agentName({ address: String(ctx.lead) })}…</a>` : nothing}</nav></div>`, root);
     };
     draw();
   },
