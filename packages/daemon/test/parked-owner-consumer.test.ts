@@ -986,6 +986,18 @@ describe("#1933: the first reminder waits a grace after the seat starts waiting"
         .evaluate(makeJob({ intervalSeconds: 120, scanIntervalSeconds: 30 }));
       expect(ev.action).toBe("send");
     });
+
+    it("a sub-second, zero or negative scan interval reads one tick a second of history: enough for the ceiling, and no more", async () => {
+      // The scheduler evaluates a job at most once per 1000 ms tick (watchdog-scheduler.ts), so 902 rows span the ceiling.
+      // Read by the interval as given, 0.001 s asked for 900,002 rows each evaluation, and zero or negative for 25.
+      for (const scan of [0.001, 0, -5]) expect(waitingGraceHistoryRows(scan)).toBe(902);
+      expect(waitingGraceHistoryRows(30)).toBe(32);
+      // Due every tick, its skips are a second apart; 25 of them never reached the ceiling.
+      const history = skips(CEILING_MS + 60_000, 1_000, SEAT, 1_000);
+      const ev = await makeParkedOwnerConsumerPolicy({ ...makeDeps([waitingFor(60_000)], new RowStore(), history), now: () => NOW } as ParkedOwnerConsumerDeps)
+        .evaluate(makeJob({ intervalSeconds: 120, scanIntervalSeconds: 0 }));
+      expect(ev.action).toBe("send");
+    });
   });
 
   it("the grace reaches the consumer from the shipped diagnosis: the arbitrated state's last change is the start of the wait", async () => {

@@ -144,11 +144,14 @@ export function waitingGraceRunStart(recent: readonly WatchdogHistoryEntry[], se
   }
   return start;
 }
+/** The scheduler evaluates a job at most once per tick of this length (watchdog-scheduler.ts), whatever its interval. */
+const SCHEDULER_TICK_MS = 1000;
 /** How many of the job's history rows the waiting grace reads: one is recorded per tick, so enough to span the ceiling
- *  at the job's interval, and never fewer than the 25 its other readers use. */
+ *  at the job's interval, and never fewer than the 25 its other readers use. An interval shorter than the scheduler's
+ *  tick, zero or negative (a scan interval only has to be finite) records one row a tick, so it's read as the tick. */
 export function waitingGraceHistoryRows(intervalSeconds: number): number {
-  const tickMs = intervalSeconds * 1000;
-  return Number.isFinite(tickMs) && tickMs > 0 ? Math.max(25, Math.ceil(PARKED_OWNER_WAITING_GRACE_CEILING_MS / tickMs) + 2) : 25;
+  const tickMs = Math.max(SCHEDULER_TICK_MS, Number.isFinite(intervalSeconds) ? intervalSeconds * 1000 : 0);
+  return Math.max(25, Math.ceil(PARKED_OWNER_WAITING_GRACE_CEILING_MS / tickMs) + 2);
 }
 /** How long a delivered reminder's rows may stay pending and unclaimed, with the seat idle and nothing changed, before
  *  someone who can act is told. */
