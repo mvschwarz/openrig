@@ -676,13 +676,14 @@ function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: Hub
   const sha = "data" in file ? file.sha256 : null;
   const kept = sha ? shown.attachments?.find((attachment) => attachment.sha256 === sha) : undefined;
   if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
-  if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
-  if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
   // A retry after a lost answer can find the file gone or changed (unreadable, no longer an image, or other bytes) while the hub
   // kept what the first close sent. Those bytes can't be matched now, so the seat hears what the hub lists under that name and
-  // that it wasn't checked, never that the file didn't go.
+  // that it wasn't checked, never that the file didn't go: whatever the hub's tool list reads on the retry.
   const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
   const unchecked = (why: string) => `The hub lists ${file.name} with the answer (${listed!.mimeType}, ${listed!.size} bytes, ${listed!.id}), but this OpenRig couldn't check that it's the file it sent: ${why}.`;
+  if (listed && takesFiles !== true) return unchecked("skipped" in file ? file.skipped : `${file.name} here now has different bytes`);
+  if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
+  if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
   if ("skipped" in file) return listed ? unchecked(file.skipped) : `The answer went without ${file.name}: ${file.skipped}.`;
   // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
   const why = refused.find((entry) => entry.name === file.name) ?? refused[0];
@@ -843,6 +844,9 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // The computer the requester's line names: the network's name for this one, the place in the participant's address
       // (`pod-seat@rig@place`). A folder is shared on a computer, so no agent's address goes in that line.
       const machine = binding.hubSeat.split("@").at(-1) || binding.hubSeat;
+      // The close this pass reads, taken before its file is: a reopen and a new close, even with the same words and path, is a
+      // later close, whose file may have changed. A note added after the close isn't one.
+      const closedBy = deps.queueRepo.closingTransition(end.qitemId, end.state)?.transitionId ?? null;
       const file = answerFile(deps, end, machine);
       // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
       // and update still work, so the answer then goes without the file; it never stops this or any other result.
@@ -865,7 +869,8 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         // The local close may have been reopened or changed while this pass waited on the hub: only the close as it stands now is
         // sent, with its own file, at the next pass.
         const current = deps.queueRepo.getById(end.qitemId);
-        if (!current || current.state !== end.state || closingWords(deps.queueRepo, current) !== words || current.closeEvidenceRef !== end.closeEvidenceRef) continue;
+        if (!current || current.state !== end.state || closingWords(deps.queueRepo, current) !== words || current.closeEvidenceRef !== end.closeEvidenceRef
+          || (deps.queueRepo.closingTransition(current.qitemId, current.state)?.transitionId ?? null) !== closedBy) continue;
         try {
           const closed = await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution, note: `Closed on the connected OpenRig.${pickedUp}`,
             ...(takesFiles && file && "data" in file ? { attachments: [{ name: file.name, data: file.data }] } : {}) });

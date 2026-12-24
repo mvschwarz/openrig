@@ -734,6 +734,22 @@ describe("network connector", () => {
       expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${hub.files.get("hub-l6")![0]!.id}).`);
     });
 
+    it("a lost close's retry that can't read the hub's tool list, with its file replaced by another image, says what the hub lists", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-l7", png(root, "chart.png", 100));
+      hub.loseCloseAnswer.add("hub-l7");
+      await pass(b.id);
+      png(root, "chart.png", 120);
+      hub.failToolList = true;
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l7")!;
+      // Red before: "The answer went without chart.png: this OpenRig couldn't read the hub's tool list…", though the hub lists it.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't check that it's the file it sent: chart.png here now has different bytes.");
+    });
+
     it("a scoped close that repeats a path another writer recorded attaches only from the closing writer's own roots", async () => {
       hub.takesFiles = true;
       const other = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-other-")));
@@ -805,6 +821,44 @@ describe("network connector", () => {
       expect(hub.items.get("hub-r9")).toMatchObject({ state: "done", resolution: repo.getById(local)!.resolution });
       expect(hub.items.get("hub-r9")!.resolution).toContain("A new answer, no picture.");
       expect(hub.closeFiles.get("hub-r9")).toBeUndefined();
+    });
+
+    it("a close replaced while the pass waits on the hub, by one with the same words and path, sends the new close's file", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-r10", chart);
+      // While the pass waits on the hub (after it read the file), the seat reopens the item, replaces the image, and closes again
+      // naming the same path with no new resolution, so the queue keeps the first close's words.
+      let replaced = false;
+      hub.duringShow = async (id) => {
+        if (id !== "hub-r10" || replaced) return;
+        replaced = true;
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", reopen: true, state: "in-progress", transitionNote: "Wrong chart." });
+        png(root, "chart.png", 120);
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", evidenceRef: chart });
+      };
+      await pass(b.id);
+      // Red before: the first close's image (100 bytes) went with the answer.
+      expect(hub.closes).toBe(0);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      const sent = hub.closeFiles.get("hub-r10")!;
+      expect(sent.map((f) => Buffer.from(f.data, "base64").length)).toEqual([120]);
+      expect(hub.items.get("hub-r10")!.resolution).toBe(repo.getById(local)!.resolution);
+    });
+
+    it("a note on a closed item after its close doesn't hold its answer back", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-r11", png(root, "chart.png", 100));
+      let noted = false;
+      hub.duringShow = async (id) => {
+        if (id !== "hub-r11" || noted) return;
+        noted = true;
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", transitionNote: "Checked the chart again." });
+      };
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closeFiles.get("hub-r11")!.map((f) => Buffer.from(f.data, "base64").length)).toEqual([100]);
     });
 
     it("a file name with a line break is said on one line, and the close still counts as this OpenRig's", async () => {

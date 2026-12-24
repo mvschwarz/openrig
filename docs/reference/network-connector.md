@@ -330,12 +330,16 @@ requester reads it with the request. Each request the connector brings the seat 
   offered then isn't kept per item.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice. If the file is gone or changed by
   then (unreadable, no longer an image, or other bytes), the seat's note says what the hub lists under its name and that
-  this OpenRig couldn't check that it's the file it sent.
+  this OpenRig couldn't check that it's the file it sent, whether or not the hub's tool list can be read on the retry.
+- A close that changes while a pass waits on the hub (reopened, or closed again, even with the same words and file path)
+  isn't sent. The next pass sends the close as it stands, with its own file. A note added after the close isn't a change.
 
 A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`
 returns an image in a shared root, up to 2 MiB, as MCP image content beside its text answer, typed by its first bytes.
 A network room member reading a room item's evidence through that item gets the same image content, read only from
-where the item's writer could attach it. A file whose bytes aren't a PNG, JPEG, GIF or WebP stays text only.
+where the item's writer could attach it. For a relative evidence path the caller names the shared folder, as for text,
+so when more than one folder the writer may attach from holds that name, the image can come from a different one than
+the writer meant; an absolute path has no such choice. A file whose bytes aren't a PNG, JPEG, GIF or WebP stays text only.
 
 ## Retries, restarts and unknown outcomes
 

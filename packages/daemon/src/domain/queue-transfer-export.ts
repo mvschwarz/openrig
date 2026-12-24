@@ -167,6 +167,9 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
           "human_questions", "human_answers", "delegated_decision", "last_nudge_input_box"]) item[key] = null;
         scrubClosureTarget(item);
       }
+      // Keep a row byte-equivalent to its export from before migration 239 when its close named no file, so a source updated
+      // while an archive is staged still finds that unchanged row current.
+      for (const key of ["close_evidence_ref", "close_evidence_ref_roots"]) if (item[key] === null) delete item[key];
       const row = read(item, "queue_items");
       const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source,
         ${linkNotes.live} AS link_note

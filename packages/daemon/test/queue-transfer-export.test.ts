@@ -71,8 +71,11 @@ it("archives the evidence authority and the close's own selection verbatim, and 
   expect(readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0])
     .toMatchObject({ evidenceRef: "/fixture/chart.png", evidenceRefRoots: '["proof"]', closeEvidenceRef: "/fixture/answer.png", closeEvidenceRefRoots: '["proof"]' });
   db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
-  expect(readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0])
-    .toMatchObject({ evidenceRef: null, evidenceRefRoots: null, closeEvidenceRef: null, closeEvidenceRefRoots: null });
+  const scrubbed = readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0]!;
+  expect(scrubbed).toMatchObject({ evidenceRef: null, evidenceRefRoots: null });
+  // A close with no file reads as it did before migration 239: without those two fields.
+  expect(scrubbed).not.toHaveProperty("closeEvidenceRef");
+  expect(scrubbed).not.toHaveProperty("closeEvidenceRefRoots");
 });
 
 it("includes all erasure receipts when exporting the whole host", () => {
