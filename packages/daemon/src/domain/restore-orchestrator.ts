@@ -987,6 +987,8 @@ export class RestoreOrchestrator {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
     snapshotId?: string;
+    /** The node already resolved by the caller; a recreated logical seat must not replace it. */
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1044,6 +1046,7 @@ export class RestoreOrchestrator {
     fsOps?: { exists(path: string): boolean };
     holdReason?: string;
     snapshotId?: string;
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1090,6 +1093,9 @@ export class RestoreOrchestrator {
     if (targetNodes.length === 0) return { ok: false, code: "no_matching_nodes", message: `No nodes match logical ids: ${logicalIds.join(", ")}` };
     if (targetNodes.some(saved => !allNodes.some(current => current.id === saved.id && current.logicalId === saved.logicalId))) {
       return { ok: false, code: "selection_changed", message: SNAPSHOT_SEAT_CHANGED };
+    }
+    if (opts.expectedNodeId && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.expectedNodeId)) {
+      return { ok: false, code: "selection_changed", message: "The requested node is no longer this seat. Refresh before launching." };
     }
     if (opts.selectedHistory && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.selectedHistory.nodeId
       || !allNodes.some(node => node.id === opts.selectedHistory!.nodeId && node.logicalId === logicalIds[0]))) {
