@@ -47,7 +47,7 @@ Each record is canonical JSON in a new file with mode `0600`. An existing path i
 | activation result | `openrig.queue-transfer.activation/v1` | operation id, import id, what was created, projected, left blocked or remapped, imported history counts, warnings |
 | reconciliation | `openrig.queue-transfer.reconciliation/v1` | one outcome per archived item and the evacuation flag |
 
-The database holds the same JSON in a transfer ledger, so a repeated call returns the recorded result with `replayed: true` instead of repeating the write. The files are what survives a restore: no daemon looks for them at startup, and after a restore the operator runs `replay` with the file.
+The database holds the receipt, activation result and reconciliation JSON in a transfer ledger (the authorization only by its digest), so a repeated call returns the recorded result with `replayed: true` instead of repeating the write. The files are what survives a restore: no daemon looks for them at startup, and after a restore the operator runs `replay` with the file.
 
 ## The source fence
 
