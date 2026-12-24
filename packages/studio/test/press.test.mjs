@@ -245,6 +245,9 @@ test("a refresh reads only what changed (each file kept by its modified time and
   // A stray file at the top of the Press folder is listed as unreadable, never silently dropped.
   fs.writeFileSync(path.join(dir, "notes.md"), "x");
   assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"]);
+  // Studio's own copy of the workstreams (press-streams.mjs writes press/workstreams.json) is no stray: it's never listed as unreadable.
+  fs.writeFileSync(path.join(dir, "workstreams.json"), JSON.stringify({ schema: "openrig.press-workstreams.v1", streams: [], retiredCodes: [] }));
+  assert.deepEqual(readPress(cfgOf(root), { today: "2026-12-03" }).strays.map((s) => s.rel), ["notes.md"], "the workstreams copy isn't a stray");
 });
 
 test("buildDay: a drewOn id with no such post adds nothing; a journal that drew on nothing still lists", () => {

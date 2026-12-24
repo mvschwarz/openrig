@@ -15,6 +15,7 @@ import { parsePiece, parsePath, pieceLink, realDate, pressDir, MAX_BYTES, dayBef
 import { editionsDir, readEditions, editionFiles } from "./briefing.mjs";
 import { readDigests } from "./digests.mjs";
 import { readRegular } from "./read-regular.mjs";
+import { PRESS_FILE } from "./press-streams.mjs";   // the workstreams copy Studio itself keeps in the Press folder
 
 export const CACHE_MAX = 6000;
 export const CACHE_BYTES = 64 * 1024 * 1024;   // a post keeps its text in the cache, so the cache is capped by the bytes it holds too
@@ -180,6 +181,7 @@ export function listDays(dir, io = io0) {
   const days = [], strays = [];
   for (const x of e.list) {
     if (x.name.startsWith(".")) continue;   // a writer's temporary file
+    if (x.name === PRESS_FILE && x.dir === false) continue;   // Studio's own copy of the workstreams (press-streams.mjs), never a piece
     if (realDate(x.name) && x.dir !== false) days.push(x.name);
     else strays.push({ rel: x.name, reasons: ["only day folders (<YYYY-MM-DD>) belong in the Press folder"] });
   }
