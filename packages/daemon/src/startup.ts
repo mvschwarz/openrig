@@ -3274,6 +3274,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         installations: new NetworkInstallationStore(queueRepoInstance.db, OPENRIG_HOME, { selfHostId, log,
           onBindingEnded: (ended) => noteEndedBindingRequests({ db: queueRepoInstance.db, queueRepo: queueRepoInstance }, ended, log),
           machineName: () => thisMachineName({ setting: () => new ContextPackSettingsStore().resolveOne("host.name"), rigNames: () => rigRepo.listUnarchivedRigNames() }) }),
+        // The shared roots an answer's file is read from, as Slack reads a row's evidence.
+        filesAllowlist: () => deps.filesAllowlist ?? [],
         log,
       }, Number.isFinite(pollSeconds) && pollSeconds >= 5 ? { intervalMs: pollSeconds * 1000 } : {});
     }

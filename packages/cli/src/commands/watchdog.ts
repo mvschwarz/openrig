@@ -308,21 +308,22 @@ The returned job id can be attached to a deliberate park with: rig queue block <
     .command("list")
     .description("List watchdog jobs (default: active + compact + at most 100)")
     .option("-a, --all", "Include stopped and terminal history")
-    .option("--full", "Show complete per-job fields")
-    .option("--limit <n>", "Result limit (default: 100 unless --full)", positiveIntArg)
+    .option("--full", "Show complete per-job fields, including specYaml")
+    .option("--limit <n>", "Result limit (default: 100 unless --full or --policy is set)", positiveIntArg)
     .option("--state <states>", "Only jobs in these states (active, stopped, terminal; comma-separated), chosen by the daemon")
     .option("--target <session>", "Only jobs that target this session, chosen by the daemon")
+    .option("--policy <name>", "Only jobs with this exact policy name, chosen by the daemon")
     .option("--json", "JSON output for agents (compact unless --full)")
     .addHelpText("after", `
 Default: active jobs, compact fields, at most 100 records.
-Use --all for stopped/terminal history and --full for complete per-job fields.
---state and --target are applied by the daemon, so only the matching jobs are sent; the default asks it for active jobs.
+Use --all for stopped/terminal history and --full for spec fields such as pool ceilings.
+The daemon applies --state, --target and --policy; the default asks it for active jobs.
+With --policy, every matching job is shown unless you set --limit. Use --full to include specYaml.
 The pre-0.5.8 complete array remains available with: rig watchdog list --all --full
-The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= returns { jobs, nextAfter }.`)
-    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; json?: boolean }) => {
-      // The daemon filters, so only matching jobs are sent: the default asks for active ones, and --all with no filter
-      // keeps the complete array. A daemon from before filtering ignores the query and sends every job, which is
-      // filtered here the same way. An empty --state filters no state, as on the daemon.
+The HTTP API also pages: GET /api/watchdog/list?state=<states>&target=<session>&policy=<name>&limit=<n>&after=<jobId> returns { jobs, nextAfter }.`)
+    .action(async (opts: { all?: boolean; full?: boolean; limit?: number; state?: string; target?: string; policy?: string; json?: boolean }) => {
+      // The default asks for active jobs; --all with no filter keeps the complete array.
+      // Keep local filtering for older daemons that ignore some or all filters.
       const states = opts.state ?? (opts.all ? undefined : "active");
       const wanted = states?.split(",").map((s) => s.trim()).filter(Boolean);
       // A state name that matches no job gets the daemon's own answer here, before asking, so an older daemon (which
@@ -339,6 +340,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
         const query = new URLSearchParams();
         if (states !== undefined) query.set("state", states);
         if (opts.target !== undefined) query.set("target", opts.target);
+        if (opts.policy !== undefined) query.set("policy", opts.policy);
         const qs = query.toString();
         const res = await client.get<unknown>(`/api/watchdog/list${qs ? `?${qs}` : ""}`);
         const page = isRecord(res.data) && Array.isArray(res.data.jobs) ? res.data.jobs : res.data;
@@ -346,19 +348,23 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const byState = page.filter((job) => isRecord(job)
+        const matching = page.filter((job) => isRecord(job)
           && (stateFilter === undefined || stateFilter.includes(String(job.state)))
-          && (opts.target === undefined || job.targetSession === opts.target));
-        const limit = opts.limit ?? (opts.full ? undefined : 100);
-        if (limit !== undefined && byState.length > limit) {
+          && (opts.target === undefined || job.targetSession === opts.target)
+          && (opts.policy === undefined || job.policy === opts.policy));
+        // Limit after local filtering so the CLI can still prioritize actionable jobs.
+        const limit = opts.limit ?? (opts.full || opts.policy !== undefined ? undefined : 100);
+        if (limit !== undefined && matching.length > limit) {
           console.error(
-            `Showing ${limit} of ${byState.length} matching watchdog jobs; ` +
-            "use --full for every active job or --all --full for complete history.",
+            `Showing ${limit} of ${matching.length} matching watchdog jobs; ` +
+            (opts.policy !== undefined
+              ? "omit --limit for every matching job."
+              : "use --full for every matching job or --all --full for complete history."),
           );
         }
         const bounded = limit === undefined
-          ? byState
-          : [...byState]
+          ? matching
+          : [...matching]
               .sort((a, b) =>
                 Number(isRecord(b) && b.actionable === true) -
                 Number(isRecord(a) && a.actionable === true))

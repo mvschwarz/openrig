@@ -17,7 +17,7 @@ import { readNativeProcessLaunches } from "../domain/native-process-arguments.js
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { isMissingTmuxServer, type TmuxAdapter } from "./tmux.js";
 import { tmuxAttachCommand } from "./tmux-server.js";
-import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
+import { SeatLaunchRefusalError, type SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { codexPostureArg } from "./yolo-mode.js";
 import type {
   RuntimeAdapter, NodeBinding, ResolvedStartupFile,
@@ -1827,8 +1827,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     let command: string;
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
-    } catch {
-      return { ok: false, error: "launch_wrapper unavailable; no agent started." };
+    } catch (error) {
+      // Only a branded refusal carries its (pre-sanitized) reason through; anything else may hold values read
+      // from the pane or session, so it keeps the generic message.
+      return { ok: false, error: error instanceof SeatLaunchRefusalError ? error.message : "launch_wrapper unavailable; no agent started." };
     }
     const resumeWarnings = this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared);
     const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...resumeWarnings];
