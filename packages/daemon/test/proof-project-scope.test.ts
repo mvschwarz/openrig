@@ -62,6 +62,23 @@ describe("project-qualified proof scope (#132)", () => {
     expect(body.items[0].text).toContain("Prove legacy.");
     expect(body.warnings[0]).toMatch(/--project/);
   });
+  it("keeps the configured workspace fallback when the rig claims an incomplete entry", async () => {
+    const f = fixture();
+    write(join(f.workspace, "workspace.yaml"), { projects: [
+      { id: "alpha", root: "alpha" }, { id: "beta", root: "", rigs: ["rig"] },
+    ] });
+    const scope = "m0/slices/01-t001";
+    const read = await f.get(`scope=${scope}&evidence=proof%2Fevidence.md`, "judge@rig");
+    expect(read.status).toBe(200);
+    const view = await read.json();
+    expect(view.selection).toMatchObject({ selectedBy: "workspace", missionsRoot: f.legacy.missions });
+    expect(view.warnings.join(" ")).toMatch(/beta.*empty root/);
+    const res = await f.judge(scope, {
+      expectedProject: null, expectedMissionsRoot: view.selection.missionsRoot,
+      preparationReceipt: view.preparationReceipt, expectedEvidence: view.preparedEvidence,
+    }, f.legacy.slice);
+    expect(res.status).toBe(201);
+  });
   // Windows filesystems do not permit ':' in a directory name.
   it.skipIf(process.platform === "win32")("resolves a literal colon path in the caller's rig project before a catalog prefix", async () => {
     const f = fixture();

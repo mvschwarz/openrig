@@ -82,8 +82,14 @@ describe("rig context — address fork + profile verb (Atom 4d)", () => {
           res.end(JSON.stringify({ address, packRef: "packs/smoke", filePath: "notes.md", text }));
         }
       } else if (url.startsWith("/api/context-packs/library/by-ref/profile")) {
+        const runtime = new URL(url, "http://localhost").searchParams.get("runtime");
+        if (!["claude", "codex", "gemini-example", "pi", "omp-tui"].includes(runtime ?? "")) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: "invalid_runtime", message: `Unknown context profile runtime '${runtime}'` }));
+          return;
+        }
         res.end(JSON.stringify({
-          ref: "packs/smoke", situation: "handover", runtime: "claude", profileId: "codex-coverage",
+          ref: "packs/smoke", situation: "handover", runtime, profileId: "codex-coverage",
           phases: [
             { id: "bootstrap", kind: "atoms", estimatedTokens: 2 },
             { id: "project-mission-role-task", kind: "context", sources: ["project", "mission", "seat", "slice"], estimatedTokens: 3 },
@@ -194,16 +200,69 @@ describe("rig context — address fork + profile verb (Atom 4d)", () => {
       const cc = await run(port, ["profile", "packs/smoke", "--situation", "fresh"]);
       expect(hits.find((h) => h.includes("/profile"))!).toContain("runtime=claude");
       expect(cc.errLogs.join("\n")).not.toMatch(/unrecognized/i); // recognized, no warning
-      // A genuinely UNKNOWN value falls back to claude WITH A VOICE — a future
-      // third runtime must not silently get a claude profile.
+      // Unknown identities reach the registration owner unchanged and fail, rather than composing Claude.
       process.env["OPENRIG_RUNTIME"] = "gemini-cli";
       hits.length = 0;
       const unknown = await run(port, ["profile", "packs/smoke", "--situation", "fresh"]);
-      expect(hits.find((h) => h.includes("/profile"))!).toContain("runtime=claude");
-      expect(unknown.errLogs.join("\n")).toMatch(/unrecognized.*gemini-cli/i);
+      expect(hits.find((h) => h.includes("/profile"))!).toContain("runtime=gemini-cli");
+      expect(unknown.errLogs.join("\n")).toMatch(/unknown.*gemini-cli/i);
+      expect(unknown.logs).toEqual([]);
       hits.length = 0;
       await run(port, ["profile", "packs/smoke", "--situation", "fresh", "--runtime", "claude"]);
       expect(hits.find((h) => h.includes("/profile"))!).toContain("runtime=claude");
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_RUNTIME"];
+      else process.env["OPENRIG_RUNTIME"] = saved;
+    }
+  });
+
+  it.each([false, true])("preserves a community runtime without or with an explicit flag (explicit=%s)", async explicit => {
+    const saved = process.env["OPENRIG_RUNTIME"];
+    try {
+      process.env["OPENRIG_RUNTIME"] = explicit ? "unknown-example" : "gemini-example";
+      hits.length = 0;
+      const out = await run(port, ["profile", "packs/smoke", "--situation", "fresh", "--json", ...(explicit ? ["--runtime", "gemini-example"] : [])]);
+      expect(hits.find(hit => hit.includes("/profile"))).toContain("runtime=gemini-example");
+      expect(JSON.parse(out.logs.join("\n"))).toMatchObject({ runtime: "gemini-example" });
+      expect(out.logs.join("\n")).toContain("hello");
+      expect(out.errLogs.join("\n")).not.toMatch(/unknown|unrecognized/i);
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_RUNTIME"];
+      else process.env["OPENRIG_RUNTIME"] = saved;
+    }
+  });
+
+  it("reports an explicit unknown runtime without returning profile content", async () => {
+    hits.length = 0;
+    const out = await run(port, ["profile", "packs/smoke", "--situation", "fresh", "--runtime", "unknown-example"]);
+    expect(hits.find(hit => hit.includes("/profile"))).toContain("runtime=unknown-example");
+    expect(out.errLogs.join("\n")).toMatch(/unknown.*unknown-example/i);
+    expect(out.logs).toEqual([]);
+  });
+
+  it.each(["pi", "omp-tui"])("preserves built-in %s from the seat environment", async runtime => {
+    const saved = process.env["OPENRIG_RUNTIME"];
+    try {
+      process.env["OPENRIG_RUNTIME"] = runtime;
+      hits.length = 0;
+      const out = await run(port, ["profile", "packs/smoke", "--situation", "fresh", "--json"]);
+      expect(hits.find(hit => hit.includes("/profile"))).toContain(`runtime=${runtime}`);
+      expect(JSON.parse(out.logs.join("\n"))).toMatchObject({ runtime });
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_RUNTIME"];
+      else process.env["OPENRIG_RUNTIME"] = saved;
+    }
+  });
+
+  it.each([undefined, ""])("defaults to Claude when the runtime environment is absent or empty (%j)", async runtime => {
+    const saved = process.env["OPENRIG_RUNTIME"];
+    try {
+      if (runtime === undefined) delete process.env["OPENRIG_RUNTIME"];
+      else process.env["OPENRIG_RUNTIME"] = runtime;
+      hits.length = 0;
+      const out = await run(port, ["profile", "packs/smoke", "--situation", "fresh", "--json"]);
+      expect(hits.find(hit => hit.includes("/profile"))).toContain("runtime=claude");
+      expect(JSON.parse(out.logs.join("\n"))).toMatchObject({ runtime: "claude" });
     } finally {
       if (saved === undefined) delete process.env["OPENRIG_RUNTIME"];
       else process.env["OPENRIG_RUNTIME"] = saved;

@@ -26,19 +26,24 @@ import type { BootstrapOrchestrator } from "./bootstrap-orchestrator.js";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { KernelBootTracker } from "./kernel-boot-tracker.js";
-import { probeInterruptedKernelRestore, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
+import { probeInterruptedKernelRestore, restorableSeats, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
 import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { readPlatformEnv } from "./platform-env.js";
 import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
 import { prepareWindowsJobProcess } from "./windows-job-process.js";
+import { startedFromClaudeCode } from "./parent-session-env.js";
 
-export type RuntimeAuthStatus = "ok" | "unavailable";
+/** "unconfirmed": the sign-in check couldn't decide, so the runtime still starts and its sign-in is reported as not
+ *  confirmed. Only "unavailable" (not installed, or a signed-out answer that can be trusted) keeps it out. */
+export type RuntimeAuthStatus = "ok" | "unconfirmed" | "unavailable";
 
 export interface RuntimeProbeResult {
   claudeCode: RuntimeAuthStatus;
   codex: RuntimeAuthStatus;
+  /** Why Claude's sign-in is unconfirmed, when it is. */
+  claudeCodeNote?: string;
 }
 
 export interface KernelBootDeps {
@@ -166,7 +171,8 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
 
   // 3. Probe runtime auth state to pick a variant. A provider the person didn't choose at setup counts as unavailable.
   const selected = (deps.selectedProviders ?? readSelectedProviders)();
-  const probe = chosenRuntimes(await (deps.probeRuntimes ?? defaultProbeRuntimes)(), selected);
+  const probed = await (deps.probeRuntimes ?? defaultProbeRuntimes)();
+  const probe = chosenRuntimes(probed, selected);
 
   if (probe.claudeCode === "unavailable" && probe.codex === "unavailable") {
     const msg = authBlockMessage(selected);
@@ -186,6 +192,9 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
 
   // 4. Cold boot via the in-process bootstrap pipeline — FIRED, not awaited.
   log("info", `kernel-boot: booting kernel rig from ${variant}`);
+  // A check that couldn't decide doesn't keep Claude out: its seats start and show their own sign-in state.
+  const signInUnconfirmed = probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+  if (signInUnconfirmed) log("warn", `kernel-boot: ${signInUnconfirmed}`);
   const bootstrapPromise = deps.bootstrapOrchestrator.bootstrap({
     mode: "apply",
     sourceRef: specPath,
@@ -193,7 +202,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
     autoApprove: true,
     cwdOverride: prepareNewKernelCwd(deps.cwdOverride, log),
   });
-  tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath));
+  tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath), { signInUnconfirmed });
   return tracker;
 }
 
@@ -231,7 +240,9 @@ export type ManagedKernel =
  *  - stopped: some seat was stopped on purpose (`rig down kernel` or a seat stop marks it exited);
  *  - unknown: anything else, including more than one current kernel rig or a seat with no session.
  *  Only `lost` is restored, so a deliberate stop survives daemon restarts and a long-gone kernel
- *  doesn't come back with its old conversations. */
+ *  doesn't come back with its old conversations. Two kinds of seat are left out: one attached as an external
+ *  CLI, whose process OpenRig neither runs nor checks, so its session still reads running after a reboot; and
+ *  an unclaimed one, which the restore leaves alone. A kernel with only such seats is read from them. */
 export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: SessionRegistry,
   detachedAtStart: ReadonlySet<string> = new Set()): ManagedKernel {
   try {
@@ -247,18 +258,20 @@ export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: S
         latest.set(session.nodeId, session);
       }
     }
-    const statuses = nodes.map((node) => latest.get(node.id)?.status ?? null);
     const seats = nodes.map((node) => node.logicalId);
+    const restorable = restorableSeats(rigRepo.db, sessionRegistry, nodes);
+    const read = restorable.length > 0 ? restorable : nodes;
+    const statuses = read.map((node) => latest.get(node.id)?.status ?? null);
     if (statuses.some((status) => status === "running")) return { kind: "live", rigId, seats };
     // Reconcile leaves a lost seat's binding in place; unclaiming a seat (which also marks it
     // detached) clears it and releases ownership. Only seats still bound to their newest session are
     // the daemon's to bring back.
-    const stillBound = nodes.every((node) => {
+    const stillBound = read.every((node) => {
       const session = latest.get(node.id);
       return !!session && sessionRegistry.getBindingForNode(node.id)?.tmuxSession === session.sessionName;
     });
     if (statuses.every((status) => status === "detached") && stillBound) {
-      return nodes.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
+      return read.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
     }
     if (statuses.some((status) => status === "exited")) return { kind: "stopped" };
     return { kind: "unknown" };
@@ -306,24 +319,67 @@ export function chosenRuntimes(probe: RuntimeProbeResult, selected: string): Run
   };
 }
 
-/** Choose a rig variant from the auth probe. */
+/** Choose a rig variant from the auth probe. An unconfirmed sign-in counts: that runtime's seats start and show it. */
 export function selectVariant(probe: RuntimeProbeResult): string {
-  if (probe.claudeCode === "ok" && probe.codex === "ok") return "rig.yaml";
-  if (probe.claudeCode === "ok") return "rig-claude-only.yaml";
-  if (probe.codex === "ok") return "rig-codex-only.yaml";
+  const claude = probe.claudeCode !== "unavailable", codex = probe.codex !== "unavailable";
+  if (claude && codex) return "rig.yaml";
+  if (claude) return "rig-claude-only.yaml";
+  if (codex) return "rig-codex-only.yaml";
   // Caller is expected to short-circuit before reaching here on the
   // both-unavailable path; defensive default keeps the type narrow.
   return "rig.yaml";
 }
 
+/** How one probe command ended: its exit code (null when it didn't exit by itself), output, and whether it ran out of
+ *  time or wasn't found. */
+export interface ProbeOutcome {
+  exitCode: number | null;
+  signal?: string | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  notFound: boolean;
+}
+
+const LOGGED_OUT_PHRASES = ["not logged", "not authenticated", "login required"];
+
+/** What `claude auth status` says about Claude for the kernel. On Claude Code 2.1.330 it answers in JSON: exit 0 with
+ *  `loggedIn: true` when signed in (a stored login, or `CLAUDE_CODE_OAUTH_TOKEN`), exit 1 with `loggedIn: false` when not.
+ *  - Signed in: ok.
+ *  - Signed out: unavailable, except when this daemon was started by a command Claude Code ran. Claude Code doesn't pass
+ *    `CLAUDE_CODE_OAUTH_TOKEN` to the commands it runs (nor its other credentials under
+ *    `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), so a signed-out answer there doesn't show what the person's terminals, where
+ *    the kernel's seats run, are signed in with. That answer is unconfirmed.
+ *  - No `claude` on the daemon's PATH: unavailable.
+ *  - Anything else (no answer in time, another exit or signal): unconfirmed.
+ *  An unconfirmed Claude still starts, and a seat that isn't signed in shows it. */
+export function claudeAuthProbeStatus(outcome: ProbeOutcome, startedFromClaudeCode: boolean): { status: RuntimeAuthStatus; note?: string } {
+  if (outcome.notFound) return { status: "unavailable" };
+  let loggedIn: unknown;
+  try { loggedIn = (JSON.parse(outcome.stdout) as { loggedIn?: unknown } | null)?.loggedIn; } catch { /* a text answer */ }
+  const text = `${outcome.stdout}\n${outcome.stderr}`.toLowerCase();
+  const signedOut = (outcome.exitCode === 0 || outcome.exitCode === 1)
+    && (loggedIn === false || LOGGED_OUT_PHRASES.some((phrase) => text.includes(phrase)));
+  const unconfirmed = (why: string) => ({ status: "unconfirmed" as const,
+    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway. Its seats open in new terminals, which need a Claude login of their own: a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files. \`rig status\` shows, for each seat, a sign-in failure, a finished turn, or that OpenRig can't tell yet, as a seat still on its first turn reads, and gives the way to recover a seat whose sign-in failed.` });
+  if (signedOut) {
+    return startedFromClaudeCode
+      ? unconfirmed("this daemon was started by a command Claude Code ran, and Claude Code doesn't pass CLAUDE_CODE_OAUTH_TOKEN to those, so `claude auth status` here can't see a token login")
+      : { status: "unavailable" };
+  }
+  if (outcome.exitCode === 0) return { status: "ok" };
+  return unconfirmed(outcome.timedOut ? "`claude auth status` didn't answer within 5 s"
+    : `\`claude auth status\` ended with ${outcome.signal ? `signal ${outcome.signal}` : `exit ${outcome.exitCode ?? "?"}`}`);
+}
+
 /** Default auth probe — shells out to the runtime CLIs. */
-export async function defaultProbeRuntimes(): Promise<RuntimeProbeResult> {
+export async function defaultProbeRuntimes(opts: { startedFromClaudeCode?: boolean } = {}): Promise<RuntimeProbeResult> {
   const { exec, execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const execAsync = promisify(exec);
   const execFileAsync = promisify(execFile);
 
-  async function tryProbe(cmd: string): Promise<RuntimeAuthStatus> {
+  async function runProbe(cmd: string): Promise<ProbeOutcome> {
     try {
       const run = async () => {
         if (process.platform !== "win32") return execAsync(cmd, { timeout: 5000 });
@@ -338,22 +394,27 @@ export async function defaultProbeRuntimes(): Promise<RuntimeProbeResult> {
         } finally { launch.dispose(); }
       };
       const { stdout, stderr } = await run();
-      const out = `${stdout}\n${stderr}`.toLowerCase();
-      // Conservative parse: any indicator the CLI considers itself
-      // unauthenticated marks the runtime unavailable. Tighter parsing
-      // can land in a follow-up.
-      if (out.includes("not logged") || out.includes("not authenticated") || out.includes("login required")) {
-        return "unavailable";
-      }
-      return "ok";
-    } catch {
-      return "unavailable";
+      return { exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false, notFound: false };
+    } catch (error) {
+      const e = error as { code?: number | string; killed?: boolean; signal?: string | null; stdout?: unknown; stderr?: unknown };
+      // exec reports the exit code as a number; a spawn that failed reports an errno string. 127 is the shell's "not found".
+      const exitCode = typeof e.code === "number" ? e.code : null;
+      return { exitCode, signal: e.signal ?? null, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? ""),
+        timedOut: e.killed === true, notFound: e.code === "ENOENT" || exitCode === 127 };
     }
   }
 
+  // Codex's reading is unchanged: any logged-out phrase, failure or timeout keeps it out.
+  async function tryProbe(cmd: string): Promise<RuntimeAuthStatus> {
+    const outcome = await runProbe(cmd);
+    if (outcome.exitCode !== 0) return "unavailable";
+    const out = `${outcome.stdout}\n${outcome.stderr}`.toLowerCase();
+    return LOGGED_OUT_PHRASES.some((phrase) => out.includes(phrase)) ? "unavailable" : "ok";
+  }
+
   const codexHome = process.env.CODEX_HOME || nodePath.join(os.homedir(), ".codex");
-  const [claudeCode, codex] = await Promise.all([
-    tryProbe("claude auth status"),
+  const [claude, codex] = await Promise.all([
+    runProbe("claude auth status").then((outcome) => claudeAuthProbeStatus(outcome, opts.startedFromClaudeCode ?? startedFromClaudeCode())),
     probeCodexReadiness({
       run: tryProbe,
       readConfig: () => {
@@ -363,7 +424,7 @@ export async function defaultProbeRuntimes(): Promise<RuntimeProbeResult> {
     }),
   ]);
 
-  return { claudeCode, codex };
+  return { claudeCode: claude.status, codex, ...(claude.note ? { claudeCodeNote: claude.note } : {}) };
 }
 
 /** Issue #194 — how the Codex provider selected in `$CODEX_HOME/config.toml`

@@ -163,6 +163,9 @@ export interface RetentionOptions {
  *  long history, and several times that under a CPU quota, so a request waited behind a whole batch. */
 const ARCHIVE_STEP_TARGET_MS = 16;
 
+/** The earliest time a JavaScript Date can hold; `toISOString()` throws below it. */
+const EARLIEST_DATE_MS = -8_640_000_000_000_000;
+
 /** ISO cutoff = now minus `days`. Pure; derived from the injected `nowIso` so
  *  the same seed always yields the same boundary (no ambient Date). */
 function cutoffIso(nowIso: string, days: number): string {
@@ -170,7 +173,9 @@ function cutoffIso(nowIso: string, days: number): string {
   if (Number.isNaN(now.getTime())) {
     throw new Error(`queue-retention: invalid nowIso ${JSON.stringify(nowIso)}`);
   }
-  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+  // #5282: a window reaching past the earliest date JavaScript has stops there, so nothing is old enough. Every cutoff is
+  // compared as text, and that date's leading "-" sorts below any stored timestamp.
+  return new Date(Math.max(EARLIEST_DATE_MS, now.getTime() - days * 24 * 60 * 60 * 1000)).toISOString();
 }
 
 /** The events cutoff in SQLite's own text format (`YYYY-MM-DD HH:MM:SS`, what `datetime('now')` writes into

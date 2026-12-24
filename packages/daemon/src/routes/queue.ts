@@ -1,5 +1,6 @@
 import { QueueAnswerConversation, parseAnswerConversation, answerQuestionMembership } from "../domain/queue-answer-conversation.js";
 import { createHash } from "node:crypto";
+import { readUsual, USUAL_DAYS } from "../domain/live-usual.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
@@ -3580,6 +3581,14 @@ export function queueRoutes(opts: {
       ? { kind: "instance" } as const
       : { kind: "rig", rig: rig! } as const;
     return c.json(getRepo(c).listRecentTransitions(scope, limit));
+  });
+
+  // Live's "usual" (src/domain/live-usual.ts): per agent, the median pickup and finish over the last days (no median without enough
+  // history); per team, steps per hour of the day. One bounded read when Live opens; the Studio host caches it. MUST precede /:qitemId.
+  app.get("/usual", (c) => {
+    const raw = Number.parseInt(c.req.query("days") ?? "", 10);
+    const days = Number.isInteger(raw) && raw >= 1 && raw <= 30 ? raw : USUAL_DAYS;
+    return c.json(readUsual(getRepo(c).db, { days }));
   });
 
   // ---- SSE watch over coordination events ----
