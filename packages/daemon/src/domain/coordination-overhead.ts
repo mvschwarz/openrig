@@ -1,3 +1,5 @@
+import { nativeIdFromLine } from "./native-record-identity.js";
+
 // Coordination overhead: the share of a team's model spend that went on coordinating instead of producing.
 //
 // A faithful port of a published method (per-call classification of native transcripts, frozen rules): every model call
@@ -262,6 +264,9 @@ export interface TranscriptParser {
   readonly turns: OverheadTurn[];
   /** The seat name the transcript itself recorded, when it did (Claude's agent-name line). */
   readonly agentName: string | null;
+  /** The native conversation the record itself names, by the raw reader's rule (native-record-identity.ts): undefined until a line
+   *  identifies it. The overhead read credits a record to a seat only when this is the conversation recorded for it. */
+  readonly nativeId: string | undefined;
 }
 
 /** Claude Code transcript (one JSONL file per session). A call is one assistant API message, de-duplicated by message id. */
@@ -270,10 +275,14 @@ export function createClaudeTranscriptParser(): TranscriptParser {
   const calls = new Map<string, { call: OverheadCall; outTok: number }>();
   let cur: OverheadTurn | null = null;
   let agentName: string | null = null;
+  let nativeId: string | undefined;
   return {
     get turns() { return turns; },
     get agentName() { return agentName; },
+    get nativeId() { return nativeId; },
     feed(line: string) {
+      // Every line, before any is skipped, as the raw reader reads them: the first that names the conversation does.
+      if (nativeId === undefined) nativeId = nativeIdFromLine(line, "claude-code");
       if (startsWithAny(line, CLAUDE_SKIP_PREFIX)) return;
       if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('"type":"agent-name"')) return;
       let e: Record<string, unknown>;
@@ -353,10 +362,14 @@ export function createCodexRolloutParser(): TranscriptParser {
   let cur: OverheadTurn | null = null;
   let pending: ToolKind[] = [];
   let lastTotal: unknown = undefined;
+  let nativeId: string | undefined;
   return {
     get turns() { return turns; },
     get agentName() { return null; },
+    get nativeId() { return nativeId; },
     feed(line: string) {
+      // The rollout's first line is its session_meta, which names the conversation (the raw reader's rule).
+      if (nativeId === undefined) nativeId = nativeIdFromLine(line, "codex");
       if (!line.startsWith("{")) return;
       let e: Record<string, unknown>;
       try { e = rec(JSON.parse(line)); } catch { return; }

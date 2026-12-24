@@ -22,7 +22,7 @@ export type SeatOverheadStatus = "measured" | "no_calls" | "unknown";
 export type SeatOverheadUnknownReason =
   | "runtime_not_measured"     // a runtime whose transcripts this method doesn't read (terminal, pi, omp, ...)
   | "no_transcript_recorded"   // no transcript on disk for the window yet (a seat that hasn't taken a prompt; Claude saves on the first)
-  | "transcript_unreadable";   // a record Core knows of couldn't be found or read
+  | "transcript_unreadable";   // a record Core knows of couldn't be found or read, or isn't the conversation Core recorded for it
 
 export interface SeatOverhead {
   nodeId: string;
@@ -75,7 +75,8 @@ export const OVERHEAD_METHOD = Object.freeze({
 // ---------------------------------------------------------------- incremental transcript cache
 
 interface CachedFile { runtime: OverheadRuntime; ino: number; offset: number; rest: Buffer; parser: TranscriptParser; usedAt: number }
-export type TranscriptRead = { ok: true; turns: readonly OverheadTurn[] } | { ok: false };
+/** A failed read says why when the record answered but isn't the expected conversation (`mismatch`). */
+export type TranscriptRead = { ok: true; turns: readonly OverheadTurn[] } | { ok: false; mismatch?: true };
 
 const CHUNK = 1 << 20;
 
@@ -89,15 +90,17 @@ export class TranscriptTurnCache {
     private readonly openFile: (path: string) => Promise<fs.promises.FileHandle> = (path) => fs.promises.open(path, "r")) {}
 
   /** The turns of one transcript as of now, or why they couldn't be read. `notBefore` (ms): a file last written before it has
-   *  nothing in the window, so it answers with no turns without being parsed. */
-  read(path: string, runtime: OverheadRuntime, opts: { notBefore?: number } = {}): Promise<TranscriptRead> {
+   *  nothing in the window, so it answers with no turns without being parsed. `expectedId`: the native conversation Core recorded
+   *  for this record; a record that names another one (by the raw reader's rule, native-record-identity.ts) is refused, never
+   *  credited, and so is one with calls that names none. */
+  read(path: string, runtime: OverheadRuntime, opts: { notBefore?: number; expectedId?: string } = {}): Promise<TranscriptRead> {
     const next = (this.pending.get(path) ?? Promise.resolve(null)).then(() => this.readNow(path, runtime, opts));
     this.pending.set(path, next);
     void next.then(() => { if (this.pending.get(path) === next) this.pending.delete(path); });
     return next;
   }
 
-  private async readNow(path: string, runtime: OverheadRuntime, opts: { notBefore?: number }): Promise<TranscriptRead> {
+  private async readNow(path: string, runtime: OverheadRuntime, opts: { notBefore?: number; expectedId?: string }): Promise<TranscriptRead> {
     let fh: fs.promises.FileHandle | null = null;
     try {
       fh = await this.openFile(path);
@@ -127,6 +130,11 @@ export class TranscriptTurnCache {
         f.rest = Buffer.from(data);
       }
       f.usedAt = Date.now();
+      if (opts.expectedId !== undefined) {
+        const id = f.parser.nativeId;
+        // Identified from the same open file the turns came from: another conversation's record is never this seat's.
+        if (id !== undefined ? id !== opts.expectedId : f.parser.turns.length > 0) return { ok: false, mismatch: true };
+      }
       return { ok: true, turns: f.parser.turns };
     } catch {
       return { ok: false };
@@ -158,7 +166,8 @@ export function coreTimeToIso(t: string): string {
 }
 
 /** unreadable: records Core couldn't look for or read (an error); absent: records the filesystem says aren't there (not saved yet). */
-export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime }>; unreadable: number; absent?: number;
+/** Each source carries the native id Core recorded for it (`nativeId`): the record must name that conversation to be counted. */
+export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime; nativeId?: string }>; unreadable: number; absent?: number;
   /** More sessions than one read looks through (20 pages of 50): the oldest weren't read. */
   truncated?: boolean }
 
@@ -183,7 +192,8 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
       if (rec.record === "unknown") { out.unreadable += 1; continue; }
       if (seen.has(rec.record)) continue;
       seen.add(rec.record);
-      out.sources.push({ path: rec.record, runtime: entry.runtime });
+      // The recorded native id goes with the path: the file found for it must name that conversation (finding: a filename match alone).
+      out.sources.push({ path: rec.record, runtime: entry.runtime, ...(rec.nativeId ? { nativeId: rec.nativeId } : {}) });
     }
     if (!res.nextCursor) break;
     cursor = res.nextCursor;
@@ -194,10 +204,11 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
   const cur = db.prepare("SELECT transcript_path, session_id, session_name, occupant_generation FROM context_usage WHERE node_id = ?").get(nodeId) as
     { transcript_path: string | null; session_id: string | null; session_name: string | null; occupant_generation: string | null } | undefined;
   const runtime = (db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined)?.runtime;
-  if (cur?.transcript_path && runtime === "claude-code" && !seen.has(cur.transcript_path)
+  // The sample's own conversation id goes with the path, so the opened file must be that conversation (a sample without one isn't used).
+  if (cur?.transcript_path && cur.session_id && runtime === "claude-code" && !seen.has(cur.transcript_path)
     && contextSampleOwnership(db, nodeId, { sessionId: cur.session_id, sessionName: cur.session_name, occupantGeneration: cur.occupant_generation }) === "current") {
     seen.add(cur.transcript_path);
-    out.sources.push({ path: cur.transcript_path, runtime: "claude-code" });
+    out.sources.push({ path: cur.transcript_path, runtime: "claude-code", nativeId: cur.session_id });
   }
   return out;
 }
@@ -278,7 +289,7 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
     const seatBuckets = bounds ? bounds.map(() => emptyTally()) : null;
     for (const src of found.sources) {
       needed.add(src.path);
-      const r = await cache.read(src.path, src.runtime, { notBefore: Date.parse(since) });
+      const r = await cache.read(src.path, src.runtime, { notBefore: Date.parse(since), ...(src.nativeId ? { expectedId: src.nativeId } : {}) });
       if (!r.ok) { unreadable += 1; continue; }
       read += 1;
       // No await between these: the total and the buckets come from the same turns.
