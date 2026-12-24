@@ -656,7 +656,9 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started" | "stopped before its first start, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started" | "unclaimed, not started" | "deliberately stopped, not started";
+  /** Explicit per-seat start for a current occupant a person deliberately stopped. */
+  restoreCommand?: string;
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";

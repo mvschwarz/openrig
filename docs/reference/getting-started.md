@@ -114,7 +114,7 @@ that same install where it is, then stop and start its daemon, or use `OPENRIG_R
 `node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
 of updating. A warning there gives the daemon step, the line for your
 shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
-Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
+Reconnect): Claude Code before 2.1.345 doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -237,6 +237,9 @@ npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
+
+skills.sh may show a rating or an install count while it installs. Neither is a trust check, good or bad: check that
+the source is `github.com/mvschwarz/openrig` at the release tag in the commands above.
 
 If OpenRig is already installed, use the release tag matching your installed `rig --version` instead: replace the tag
 after `tree/` with it, including its `v` prefix. `rig --version` prints the version and a commit, for example
@@ -1081,7 +1084,10 @@ from a tmux pane, is left running: `rig down` names it with the commands to stop
 exits 2.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
-before stopping them.
+before stopping them, then what still depends on those seats: open rows routed or
+addressed to them, the receiving agent, and escalations that go to them, each with
+a possible action. That part only reports; the stop goes ahead either way, and
+`rig doctor` shows the same for seats already stopped ([edge types](edge-types.md)).
 For example, to stop starter:
 
 ```sh

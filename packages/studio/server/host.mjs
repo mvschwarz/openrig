@@ -714,6 +714,15 @@ export function aboutOf(node, { logicalId = null, networkAlias = null, network =
 // This workspace's own agents as the network lists them (listed once, as local agents): the hub seat of each of the box's
 // network bindings (Core GET /api/network/bindings) whose localSession is one of THIS workspace's seats. An explicit binding only, never a
 // name. The network module leaves these out (createNetwork deps.ownSeats), so the fold happens inside the module.
+/** The same bindings' hub connections (Core's connectionId, what a binding's work is matched by): a seat the hub lists under an address the
+ *  binding doesn't hold (its location named since, an older address form) is still this workspace's own (the network module's ownConnections).
+ *  @param {any} bindings @param {string[]} ownSessions */
+export function ownHubConnections(bindings, ownSessions) {
+  const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
+  if (!Array.isArray(list)) return [];
+  const own = new Set(ownSessions);
+  return list.filter((b) => b && own.has(b.localSession) && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
+}
 export function ownHubSeats(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
   if (!Array.isArray(list)) return [];
@@ -721,11 +730,14 @@ export function ownHubSeats(bindings, ownSessions) {
   return list.filter((b) => b && own.has(b.localSession) && typeof b.hubSeat === "string" && b.hubSeat).map((b) => b.hubSeat.slice(0, 200));
 }
 // The lead's network, as the page says it ("Northwind, as northwind-lead"): the module's network name, and the display name the module lists
-// for the lead's own hub seat (ownNames: { hubSeat: label }, optional), without the network's label suffix. Never the hub address itself.
-export function leadNetworkOf(r, seats) {
+// for the lead's own hub seat (ownNames: { hubSeat: label }, else ownConnectionNames: { connectionId: label }, by the lead binding's
+// connections), without the network's label suffix. Never the hub address itself.
+export function leadNetworkOf(r, seats, connections = []) {
   if (!r || typeof r !== "object") return null;
-  const own = r.ownNames && typeof r.ownNames === "object" && !Array.isArray(r.ownNames) ? r.ownNames : null;
-  const listed = own ? seats.map((s) => own[s]).find((x) => typeof x === "string" && x.trim()) : null;
+  const map = (/** @type {any} */ v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
+  const own = map(r.ownNames), byConn = map(r.ownConnectionNames);
+  // By the binding's address, else by its connection (a seat the network lists under an address the binding doesn't hold).
+  const listed = [...(own ? seats.map((s) => own[s]) : []), ...(byConn ? connections.map((c) => byConn[c]) : [])].find((x) => typeof x === "string" && x.trim()) ?? null;
   const as = listed ? splitRosterName(listed.trim()).name : null;
   const safe = (x) => typeof x === "string" && x && !/@|\bcus-/.test(x) ? x : null;   // a hub address never reaches the page
   return { name: safe(str(r.network?.name)), as: safe(str(as)) };
@@ -736,6 +748,8 @@ export function leadNetworkOf(r, seats) {
 export function projectNetworkAgents(list) {
   return (Array.isArray(list) ? list : []).filter((a) => /^[A-Za-z0-9_-]{1,80}$/.test(String(a?.id))).map((a) => ({
     id: String(a.id), ...(shownAddress(a.address) ? { address: a.address } : {}), name: String(a.name ?? ""), app: typeof a.app === "string" && a.app ? a.app : null,
+    // The computer it runs on, as its person named it (the hub's runsOn.machine), never an address or a customer id.
+    ...(typeof a.place === "string" && a.place && !/@|\bcus-/.test(a.place) ? { place: a.place.slice(0, 80) } : {}),
     // Its owner's opaque id too when the network sends one, so two members with the same name stay two people.
     owner: a.owner && typeof a.owner.label === "string" && a.owner.label ? { label: a.owner.label, role: ["yours", "member", "shared"].includes(a.owner.role) ? a.owner.role : null,
       ...(typeof a.owner.id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(a.owner.id) ? { id: a.owner.id } : {}) } : null,
@@ -1121,10 +1135,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // The hub seats of this workspace's own agents, refreshed before each network read (refreshOwnSeats below); the module calls ownSeats per
   // read. An unreadable bindings list leaves it empty: nothing folded, the list stays whole rather than guessed.
-  let ownSeatsCache = [];
+  let ownSeatsCache = [], ownConnectionsCache = [];
   let net = network ?? null;
   if (network === undefined && cfg.network) {
-    try { net = (await import(pathToFileURL(path.resolve(HERE, "..", cfg.network.module)).href)).default(cfg, { binding: cfg.network.binding, ownSeats: () => ownSeatsCache }); }
+    try { net = (await import(pathToFileURL(path.resolve(HERE, "..", cfg.network.module)).href)).default(cfg, { binding: cfg.network.binding, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache }); }
     catch (e) { console.error(`studio-ui: the network module couldn't load (${e.message})`); net = null; }
   }
   // No network key: the network through Core's OWN binding (modules/network/core.mjs).
@@ -1142,7 +1156,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's /peers (the hub roster) gets its own bound, 8 s: Core holds it to its own 30 s deadline with no cache, a healthy hub answers in
     // 4-5 s, and a hanging one should cost a Studio with no roster yet one short wait.
     const coreGet = (p) => (p === "/api/network/bindings" && lastBindings && now() - lastBindings.at < 5000 ? Promise.resolve(lastBindings.r) : daemon(p, /\/peers$/.test(p) ? PEERS_MS : undefined));
-    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: cfg.lead ?? null, ownSeats: () => ownSeatsCache,
+    net = createCoreNetwork(cfg, { get: coreGet, post: (p, b) => daemonPost(p, b), lead: cfg.lead ?? null, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache,
       secret: cfg.bearer ? createHash("sha256").update(`openrig studio network ids v1\n${cfg.bearer}`).digest() : networkIdSeed(cfg.dataDir) });
     coreNet = true;
   }
@@ -1634,6 +1648,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // This workspace's lead's own network binding(s) (Core GET /api/network/bindings): the hub seat(s) it's
   // listed under. Any read failure: none (no fold, no alias; never guessed).
+  // The same bindings' connections (Core's connectionId): About finds the lead's listed name by them when its address moved.
+  const leadConnections = (/** @type {any} */ r) => {
+    const list = Array.isArray(r?.body) ? r.body : r?.body?.bindings;
+    if (!cfg.lead || r?.status !== 200 || !Array.isArray(list)) return [];
+    return list.filter((b) => b && b.localSession === cfg.lead && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
+  };
   const leadHubSeats = async (r0 = null) => {
     if (!cfg.lead) return [];
     const r = r0 ?? await daemon("/api/network/bindings");
@@ -1644,6 +1664,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const refreshOwnSeats = async (viewer) => {
     const [b, r] = await Promise.all([daemon("/api/network/bindings"), roster(viewer)]);
     ownSeatsCache = b.status === 200 ? ownHubSeats(b.body, r.agents.map((a) => a.id)) : [];
+    ownConnectionsCache = b.status === 200 ? ownHubConnections(b.body, r.agents.map((a) => a.id)) : [];
   };
   // Core's nodes for the agents' rigs: GET /api/ps lists the rigs (or, tolerated, nodes or rigs carrying nodes); each wanted rig's nodes come
   // from GET /api/rigs/<rigId>/nodes. A failed list or wanted rig read is unqualified, so the last good enrichment stays available.
@@ -1652,6 +1673,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // all-rigs mode the whole enrichment is reused for ENRICH_ALL_MS, since tiles' status freshness comes from the wall's own poll.
   const ENRICH_ALL_MS = 20_000, SHARED_WAIT_MS = 3000;
   const nodesByRig = new Map(); let nodesRecent = null;
+  // Whether the last read of Core's nodes for each rig set worked. A failed one is hidden from the roster (the last good nodes answer, and
+  // discovery still lists the agents), so the roster says activityUnread and no count built on it is a sure one. Per rig set, so two reads
+  // of different sets never mark each other's roster.
+  const nodesReadOk = new Map();
+  // The oldest node reading a refresh may take (servedAgents' maxAge): a stricter caller (the badge's conditions, RECOVERY_MS) sets it when it
+  // drops the kept nodes, so box-chat's shared discovery, which may be younger than ENRICH_ALL_MS but older than that, isn't taken back up
+  // as fresh (CodeRabbit 4991957872). Only ever raised.
+  let nodesFloor = 0;
   // When each node object was read from Core (ms): a rig whose read fails keeps its last good nodes, and their read time with them.
   const nodeReadAt = new WeakMap();
   // Desk all-rigs: box-chat's roster has just read every rig's nodes itself (the Agents read asks it first), so About reuses that
@@ -1663,7 +1692,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sharedNodes = async (rigs) => {
     let c = null; try { c = chat; } catch { c = null; }   // the conversation backend is set up later in createHost
     if (cfg.agentRigs !== "all" || typeof c?.discovery !== "function") return null;
-    const fresh = (/** @type {any} */ d) => !!d && Number.isFinite(d.at) && now() - d.at < ENRICH_ALL_MS && Array.isArray(d.rigs);
+    const fresh = (/** @type {any} */ d) => !!d && Number.isFinite(d.at) && now() - d.at < ENRICH_ALL_MS && d.at >= nodesFloor && Array.isArray(d.rigs);
     let d = null; try { d = c.discovery(); } catch { return null; }
     // A discovery in flight is waited on briefly and quietly: one that fails or hangs never fails or holds About, which then reads on its own.
     if (!fresh(d) && d?.inflight) {
@@ -1673,19 +1702,28 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!fresh(d)) return null;
     const byName = new Map(d.rigs.filter((r) => r && typeof r.rigName === "string" && typeof r.rigId === "string").map((r) => [r.rigName, r]));
     if (![...rigs].every((n) => byName.has(n))) return null;
-    const val = [];
+    const val = []; let complete = true;
     for (const name of rigs) {
       const r = byName.get(name), got = Array.isArray(r.nodes) ? r.nodes.filter((n) => n && typeof n === "object").map((n) => ({ rigName: name, rigId: r.rigId, ...n })) : null;
       if (got) { const at = Number.isFinite(r.at) ? r.at : d.at; for (const n of got) nodeReadAt.set(n, at); nodesByRig.set(r.rigId, got); }
+      else complete = false;
       val.push(...(got ?? nodesByRig.get(r.rigId) ?? []));
     }
-    return { val, at: d.at };
+    return { val, at: d.at, complete };
   };
-  const localNodes = async (rigs) => {
+  // mark: whether this read records its rig set's completeness (nodesReadOk, which the agents answer reads). A read outside the agents
+  // answer (the lead's runtime) never does, so it can't overwrite the roster's own reading of the same set (CodeRabbit 5031633557).
+  const localNodes = async (rigs, { mark = true } = {}) => {
     const want = JSON.stringify([...rigs].sort());
+    const markOk = (/** @type {boolean} */ ok) => {
+      if (!mark) return;
+      nodesReadOk.delete(want); nodesReadOk.set(want, ok);   // newest last, so the prune below drops the oldest set, on every path
+      if (nodesReadOk.size > 50) nodesReadOk.delete(nodesReadOk.keys().next().value);
+    };
     if (cfg.agentRigs === "all" && nodesRecent?.key === want && now() - nodesRecent.at < ENRICH_ALL_MS) return nodesRecent.val;
     const shared = await sharedNodes(rigs);
-    if (shared) { nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    if (shared) { markOk(shared.complete); nodesRecent = { key: want, at: shared.at, val: shared.val }; return shared.val; }   // kept only as long as the discovery is young
+    markOk(false);
     const ps = await daemon("/api/ps");
     if (ps.status !== 200 || !Array.isArray(ps.body)) return null;
     const direct = [], reads = [];
@@ -1699,6 +1737,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // The all-rigs list also enriches About from Core. Bound these inventory projections just like box-chat's roster reads.
     const groups = new Array(reads.length); let next = 0;
     await Promise.all(Array.from({ length: Math.min(5, reads.length) }, async () => { while (next < reads.length) { const i = next++; groups[i] = await reads[i](); } }));
+    markOk(groups.every((nodes) => nodes !== null));
     const ids = reads.map((r) => r.rigId);
     groups.forEach((nodes, i) => { if (nodes) nodesByRig.set(ids[i], nodes); });
     const readNow = now();
@@ -1913,7 +1952,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   const roster = async (viewer, rosterLookup) => {
     const [code, r] = await call(viewer, "roster", { rosterLookup });
-    if (code !== 200 || r?.why || r?.partial === true || r?.complete === false || !Array.isArray(r?.groups)) return { agents: [], why: r?.why || r?.reason || "This machine's agents could not be read completely." };
+    // failed: anything but box-chat's own answer with a why (its "isn't configured" on a Studio with no lead), so a roster read that failed
+    // without throwing is unread on any Studio (CodeRabbit 5031458569, 4992001105).
+    if (code !== 200 || r?.why || r?.partial === true || r?.complete === false || !Array.isArray(r?.groups)) return { agents: [], why: r?.why || r?.reason || "This machine's agents could not be read completely.",
+      ...(code === 200 && r?.why && r?.partial !== true && r?.complete !== false ? {} : { failed: true }) };
     const list = (r.groups ?? []).flatMap((g) => g.agents ?? []);
     // Desk all-rigs: box-chat lists a rig it couldn't read as its own group with why. That rig's agents are unknown, not gone.
     const unread = (r.groups ?? []).filter((g) => g?.why && typeof g.rig === "string" && g.rig).map((g) => ({ rig: g.rig, why: String(g.why).slice(0, 300) }));
@@ -1938,8 +1980,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
 
   // Network names enrich the next roster read; a slow network never holds the local list.
   let leadNetCache = null, leadNetKey = "", leadNetFlight = null;
-  const refreshLeadNetwork = (seats) => {
-    const key = JSON.stringify(seats);
+  const refreshLeadNetwork = (seats, connections = []) => {
+    const key = JSON.stringify([seats, connections]);
     if (key !== leadNetKey) { leadNetKey = key; leadNetCache = null; }
     const last = leadNetCache;
     if (seats.length && net && !leadNetFlight) {
@@ -1948,7 +1990,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         try {
           const r = await Promise.race([Promise.resolve().then(() => net.agents()), new Promise((_, no) => { timer = setTimeout(() => no(new Error("slow")), 4000); })]);
           // The module answers a failure as {agents: [], why}; that keeps the last good name for these bindings.
-          if (leadNetKey === key && !(r && typeof r === "object" && r.why)) leadNetCache = leadNetworkOf(r, seats);
+          if (leadNetKey === key && !(r && typeof r === "object" && r.why)) leadNetCache = leadNetworkOf(r, seats, connections);
         } catch { /* Keep the last known name for these same bindings. */ }
         finally { clearTimeout(timer); leadNetFlight = null; }
       })();
@@ -1993,8 +2035,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const [bound, nodes, current] = await Promise.all([boundP, rigs.length ? nodesLast(JSON.stringify(rigs), () => localNodes(new Set(rigs))) : null, signin !== undefined ? signin : signinCurrent(cfg, { fetchImpl })]);
         const b = bound ?? { status: 0, body: null };
         const seats = await leadHubSeats(b);
-        if (b.status === 200) ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id));
-        const leadNet = refreshLeadNetwork(seats);
+        if (b.status === 200) { ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id)); ownConnectionsCache = ownHubConnections(b.body, r.agents.map((a) => a.id)); }
+        const leadNet = refreshLeadNetwork(seats, leadConnections(b));
         const bySession = new Map(); for (const n of nodes ?? []) for (const k of [n.canonicalSessionName, n.sessionName]) if (typeof k === "string" && k && !bySession.has(k)) bySession.set(k, n);
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));
         const agents = r.agents.map((a, i) => {
@@ -2043,15 +2085,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       agentsList = [...r.list, ...(agentsList ?? []).filter((x) => lost.has(String(x.seat).split("@")[1]) && !listed.has(x.seat))];
       pruneLate(agentsList, true);
     }
-    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}) };
+    return { agents: [...agents, ...carried], workspace: cfg.workspace, canSend: cfg.writes === true, ...(r.why ? { why: r.why } : {}), ...(r.failed ? { rosterFailed: true } : {}), ...(lost.size ? { unreadRigs: r.unread } : {}),
+      ...(rigs.length && nodesReadOk.get(JSON.stringify(rigs)) === false ? { activityUnread: true } : {}) };
   };
   // Last good roster (<= 10 min) served at once while one refresh runs behind; a failure never replaces it. Within 5 s it's simply reused.
-  const agentsServed = { good: null, at: 0, flight: null, why: "" };
+  // failed: the last refresh itself failed (the read threw), as opposed to a roster that answered with a why. Cleared by the next answer.
+  const agentsServed = { good: null, at: 0, flight: null, why: "", failed: false };
   let agentsList = null;
   const AGENTS_FRESH_MS = 5000, AGENTS_KEEP_MS = 10 * 60_000;
   const refreshAgents = (viewer, signin = undefined) => (agentsServed.flight ??= agentsBody(viewer, signin)
-    .then((body) => { agentsServed.why = body.why || ""; if (!body.why) { agentsServed.good = body; agentsServed.at = now(); } return body; })
-    .catch((e) => { agentsServed.why = "This machine's agents couldn't be read."; throw e; })
+    .then((body) => { agentsServed.why = body.why || ""; agentsServed.failed = false; if (!body.why) { agentsServed.good = body; agentsServed.at = now(); } return body; })
+    .catch((e) => { agentsServed.why = "This machine's agents couldn't be read."; agentsServed.failed = true; throw e; })
     .finally(() => { agentsServed.flight = null; }));
   /** How many agents this machine's own Core runs in its rigs (GET /api/ps, then each rig's nodes, at most 5 rigs), kept a minute; 0 when
    *  it can't be read (no claim either way). Agents only, by the paired machines' rule (machines.mjs agentOf): a rig holding only a control
@@ -2136,7 +2180,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const lead = String(cfg.lead ?? ""), m = /^[^\s@/]{1,120}@([^\s@/]{1,120})$/.exec(lead);
     if (!m) return null;
     if (leadRt.lead === lead && now() - leadRt.at < leadRt.ttl) return leadRt.v;
-    const nodes = await localNodes(new Set([m[1]])).catch(() => null);
+    const nodes = await localNodes(new Set([m[1]]), { mark: false }).catch(() => null);
     // Core's own node for the lead first (a lead whose runtime changed later is still right). Before the lead's rig is up (Core lists
     // no kernel rig before its first sign-in), the runtime configured for the lead in this config (leadRuntime: "codex" | "claude-code"). Nothing past that: no node and no config key gives no answer, never a guess.
     const node = Array.isArray(nodes) ? nodes.find((x) => x?.canonicalSessionName === lead) : undefined;
@@ -2150,10 +2194,21 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     leadRt = { lead, at: now(), ttl: node && up !== false ? 60_000 : 10_000, v, up, exists };
     return v;
   };
-  const servedAgents = async (viewer, signin = undefined) => {
+  // maxAge: the oldest kept roster this caller takes while the refresh runs behind. Older than that (and within AGENTS_KEEP_MS), it waits
+  // for the one shared refresh, and a failed refresh answers the kept roster saying why. Team recovery passes its own window, so a
+  // condition read never builds on a roster older than itself.
+  const servedAgents = async (viewer, signin = undefined, { maxAge = AGENTS_KEEP_MS } = {}) => {
     const age = now() - agentsServed.at;
-    if (agentsServed.good && age < AGENTS_FRESH_MS) return { body: { ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}) } };
-    if (agentsServed.good && age < AGENTS_KEEP_MS) { refreshAgents(viewer, signin).catch(() => {}); return { body: { ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}) }, servedAt: new Date(agentsServed.at).toISOString() }; }
+    // readFailed: the kept roster answers because the last refresh failed, so it's an unread roster on any Studio, lead or not.
+    const kept = () => ({ ...agentsServed.good, ...(agentsServed.why ? { why: agentsServed.why } : {}), ...(agentsServed.failed ? { readFailed: true } : {}) });
+    if (agentsServed.good && age < AGENTS_FRESH_MS) return { body: kept() };
+    if (agentsServed.good && age < Math.min(maxAge, AGENTS_KEEP_MS)) { refreshAgents(viewer, signin).catch(() => {}); return { body: kept(), servedAt: new Date(agentsServed.at).toISOString() }; }
+    if (agentsServed.good && age < AGENTS_KEEP_MS) {
+      // The nodes the roster is built from are kept too (ENRICH_ALL_MS): no older than maxAge either, or the refresh rebuilds the old activity.
+      if (!agentsServed.flight && nodesRecent && now() - nodesRecent.at >= maxAge) nodesRecent = null;
+      if (maxAge < AGENTS_KEEP_MS) nodesFloor = Math.max(nodesFloor, now() - maxAge);
+      return { body: await refreshAgents(viewer, signin).catch(() => kept()) };
+    }
     return { body: await refreshAgents(viewer, signin) };
   };
   // After this Studio changes an agent (Restart, Remove), the next page must read the roster as it is now,
@@ -2206,17 +2261,26 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (keptOnly) {
       const kept = recoveryKept && now() - recoveryKept.at < RECOVERY_BADGE_MS ? recoveryKept.value : null;
       if (!freshen || (recoveryKept && now() - recoveryKept.at < RECOVERY_MS)) return kept;
-      const read = recoveryFor(viewer).catch(() => null);
-      return kept ?? read;
+      // Past the window the badge answers with the one shared read (needs.mjs waits only RECOVERY_GRACE_MS for it, then takes the kept
+      // ones), so it converges after a quiet stretch instead of answering the old count until someone opens Needs you.
+      return recoveryFor(viewer).catch(() => kept);
     }
     if (recoveryKept && now() - recoveryKept.at < RECOVERY_MS) return recoveryKept.value;
     return (recoveryFlight ??= (async () => {
-      const served = await servedAgents(viewer).catch(() => null), agents = served?.body?.agents;
+      // A roster no older than these conditions' own window: one read converges.
+      const served = await servedAgents(viewer, undefined, { maxAge: RECOVERY_MS }).catch(() => null), agents = served?.body?.agents;
       if (!Array.isArray(agents)) return null;
       // A cause that couldn't be read this time keeps its card as it was (never "Cleared", then back with a new Since):
       // this machine's when its roster read says why (failed, or not every rig read), another machine's when the list or its agents
       // weren't read, a stopped agent's when its open work wasn't.
-      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : [];
+      /** @type {string[]} */ const unknown = served.body.why ? ["recovery:signin:here:", "recovery:stopped:", "recovery:prompt:here:"] : served.body.activityUnread ? ["recovery:prompt:here:"] : [];
+      // A rig the roster couldn't read this time (all rigs: unreadRigs): its agents' cards stay as they were, never Cleared on a carried
+      // reading, and this machine's sign-in cards too (they group agents of every rig by provider).
+      const lostRigs = new Set((Array.isArray(served.body.unreadRigs) ? served.body.unreadRigs : []).map((u) => String(u?.rig ?? "")).filter(Boolean));
+      if (lostRigs.size) {
+        unknown.push("recovery:signin:here:");
+        for (const a of agents) if (lostRigs.has(String(a?.rig ?? String(a?.id ?? "").split("@")[1] ?? ""))) unknown.push(`recovery:prompt:here:${a.id}`, `recovery:stopped:${a.id}`);
+      }
       const list = await machinesPlace.machinesOf?.(daemon).catch(() => null);
       if (!Array.isArray(list?.machines)) unknown.push("recovery:signin:", "recovery:prompt:");
       const machines = [];
@@ -2235,7 +2299,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         unknown.push(...got.unknown);
       });
       const cards = await conditionsOf({ here: { name: cfg.workspace || "This machine", agents }, machines, openOf, unknown });
-      const value = conditionHistory.note(cards, unknown);
+      // unread: this machine's roster (or a rig of it), or its agents' activity from Core, couldn't be read this time, so no count built on it is a sure one
+      // (the badge says n+). A Studio with no lead of its own answers its roster with the chat provider's "isn't configured" why on every
+      // read (the agents route's noLead: its agents are on paired machines). That's how it's set up, not a failed read, so it never makes
+      // the badge n+; a read that failed (readFailed, answered from the kept roster) is unread on any Studio.
+      const rosterUnread = !!served.body.readFailed || !!served.body.rosterFailed || (!!served.body.why && !!cfg.lead);
+      const value = { ...conditionHistory.note(cards, unknown), ...(rosterUnread || served.body.activityUnread || lostRigs.size ? { unread: true } : {}) };
       recoveryKept = { at: now(), value };
       return value;
     })().finally(() => { recoveryFlight = null; }));
@@ -2935,7 +3004,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const failedKernel = KERNEL_FAILED.has(String((!cfg.lead ? ksNoLead : kernelLead ? ks : null) ?? ""));
         // The lead this answer is for, so an open page that drew before the lead was configured can aim its Ask (its address, as info says it).
         const leadOf = cfg.lead ? { lead: String(cfg.lead) } : {};
-        return json(res, 200, !cfg.lead && body?.why ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
+        return json(res, 200, !cfg.lead && body?.why && !body.readFailed ? { ...body, noLead: true, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...((await ownRigsCount()) > 0 ? { ownRigs: true } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) }
           : { ...body, ...leadOf, ...(startingNoLead ? { kernelStarting: true } : {}), ...(kernelUnknown ? { kernelUnknown: true } : {}), ...(failedKernel ? { kernelFailed: true } : {}), ...(leadApp ? { leadApp } : {}), ...(leadNotUp ? { leadNotUp: true } : {}), ...(leadUp !== null ? { leadUp } : {}), ...(blocked ? { kernelBlocked: blocked.why, ...(blocked.providers === null ? { kernelProvidersUnread: true } : blocked.providers.length ? { kernelProviders: blocked.providers } : {}) } : {}) });
       }
       // Follow the work: the agents on a mission, slice or task, from Core's own terminal view resolution
