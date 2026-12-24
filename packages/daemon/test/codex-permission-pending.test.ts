@@ -514,7 +514,7 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
-  // review R0-C-F1: arrival order alone can't settle a newer request.
+  // #896: arrival order alone can't settle a newer request.
   it("#896: a delayed or replayed older request and result, after a newer request, leave the newer one waiting", async () => {
     const fixture = setup("external_cli", "gen-1");
     const ladder = ladderReaders(fixture);
@@ -550,7 +550,7 @@ describe("real Codex permission hook chain", () => {
     expect(fixture.count()).toBe(1);
   });
 
-  // review R1-F1: two requests with the same input in one turn are ambiguous, so neither is answered.
+  // #896: two requests with the same input in one turn are ambiguous, so neither is answered.
   it("#896: of two requests with the same input in one turn, the first result answers neither, so the other keeps waiting", async () => {
     const fixture = setup("external_cli", "gen-1");
     await fixture.hook("PermissionRequest", "turn", CURL);
@@ -564,7 +564,7 @@ describe("real Codex permission hook chain", () => {
     expect(fixture.count()).toBe(1);
   });
 
-  // review R1-F2: a read that more than its window of replayed records fills can't show the newer request, so it answers nothing.
+  // #896: a read that more than its window of replayed records fills can't show the newer request, so it answers nothing.
   it("#896: an older pair replayed past the read's window, after a newer request, still leaves the newer one waiting", async () => {
     const fixture = setup("external_cli", "gen-1");
     const ladder = ladderReaders(fixture);
@@ -587,7 +587,7 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
-  // review R3-F1: the turn's history decides, not a window by arrival.
+  // #896: the turn's history decides, not a window by arrival.
   it("#896: replayed turn starts and a replayed request, past the window, after a newer request, still leave it waiting", async () => {
     const fixture = setup("external_cli", "gen-1");
     const ladder = ladderReaders(fixture);
@@ -613,7 +613,7 @@ describe("real Codex permission hook chain", () => {
     expect(ladder.permission()).toBe("blocked");
   });
 
-  // review R4-F1: a rival turn at the same millisecond can't be shown earlier, so the request isn't answered.
+  // #896: a rival turn at the same millisecond can't be shown earlier, so the request isn't answered.
   it("#896: another turn's start and request at the same time as the request leave it unanswered; strictly earlier ones don't", async () => {
     for (const rivalAt of [1_000, 999]) {
       const fixture = setup("external_cli", "gen-1");
@@ -661,7 +661,7 @@ describe("real Codex permission hook chain", () => {
     expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
   });
 
-  // review R0-C-F2: the pane check's own records can't hide a request from its answer.
+  // #896: the pane check's own records can't hide a request from its answer.
   it("#896: a request still matches its answer after many pane-check records; a new turn in between still stops it", async () => {
     for (const newTurn of [false, true]) {
       const fixture = setup("external_cli", "gen-1");
@@ -679,7 +679,7 @@ describe("real Codex permission hook chain", () => {
     }
   });
 
-  // review R0-C-F3: the answer ends the person's wait at its own time.
+  // #896: the answer ends the person's wait at its own time.
   it("#896: a confirmed wait ends at its request's answer, not at the turn's much later Stop; an unverified one earns nothing", async () => {
     for (const unverified of [false, true]) {
       const fixture = setup("external_cli", "gen-1");
