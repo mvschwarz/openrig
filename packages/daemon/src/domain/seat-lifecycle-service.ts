@@ -2157,9 +2157,11 @@ export class SeatLifecycleService {
       if (!takesFilesystem && file.deliveryHint !== "auto" && file.deliveryHint !== "send_text") continue;
       let fd: number | undefined;
       try {
-        // Leave special sources unopened: opening a FIFO can release its one-shot writer.
+        // Leave directories and special sources unopened: opening a FIFO can release its one-shot writer, and an
+        // unreadable directory fails open with EACCES instead of EISDIR.
         const type = fs.statSync(file.absolutePath);
-        if (!type.isFile() && !type.isDirectory()) throw new Error("Startup input is not a regular file");
+        if (type.isDirectory()) throw Object.assign(new Error("Startup input is a directory"), { code: "EISDIR" });
+        if (!type.isFile()) throw new Error("Startup input is not a regular file");
         // Still use non-blocking open and inspect that target in case it changed after stat.
         fd = fs.openSync(file.absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
         const stat = fs.fstatSync(fd);

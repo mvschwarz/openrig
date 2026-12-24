@@ -1374,6 +1374,30 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(livePanes.get(seat.sessionName)).toBe("%old");
     });
 
+    it("blocks a required file that is a mode-000 directory without opening it", async () => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      fs.unlinkSync(file.absolutePath);
+      fs.mkdirSync(file.absolutePath);
+      fs.chmodSync(file.absolutePath, 0o000);
+      const openSpy = vi.spyOn(fs, "openSync");
+      try {
+        const before = db.serialize();
+        expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+          .toMatchObject({ launchable: false, wouldStop: false,
+            startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "missing" }]) } });
+        expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+          .toMatchObject({ ok: false, code: "startup_file_missing" });
+        expect(openSpy.mock.calls.some(call => call[0] === file.absolutePath)).toBe(false);
+        expectSameBytes(db.serialize(), before);
+        expect(killed).toEqual([]);
+        expect(livePanes.get(seat.sessionName)).toBe("%old");
+      } finally {
+        openSpy.mockRestore();
+        fs.chmodSync(file.absolutePath, 0o700);
+      }
+    });
+
     it("warns and proceeds with an unreadable required file, without exposing its read error", async () => {
       const seat = startupSeat();
       const unreadable = seat.files[0]!;
