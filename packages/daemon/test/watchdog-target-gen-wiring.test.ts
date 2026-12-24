@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { describe, it, expect, vi } from "vitest";
+import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -9,6 +9,7 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { makeContextUsageThresholdPolicy } from "../src/domain/policies/context-usage-threshold.js";
 
 // GHOST-STAGE (i-c) WIRING PIN. The fire-time target-generation gate in WatchdogPolicyEngine is INERT
 // unless startup injects the REAL live-generation resolver — with resolveTargetGeneration absent the
@@ -144,5 +145,45 @@ describe("the watchdog's target generation is the addressed seat's, not the newe
     expect(resolveAddressedOccupantGeneration(db, sessions, SEAT)).toBeNull();
     db.close();
     expect(() => resolveAddressedOccupantGeneration(db, sessions, SEAT)).toThrow();
+  });
+
+  it("keeps a named-file context watch's receipt uncredited until the current occupant is readable", async () => {
+    const { db, rigs, sessions, start, generation } = seed();
+    try {
+      const node = rigs.addNode(rigs.createRig("seat-rig").id, "dev.impl", { runtime: "codex" });
+      start(node.id);
+      const predecessor = generation(node.id);
+      const namedFile = fileURLToPath(new URL("./watchdog-target-gen-wiring.test.ts", import.meta.url));
+      const jobs = new WatchdogJobsRepository(db);
+      const job = jobs.register({ policy: "context-usage-threshold", targetSession: SEAT, intervalSeconds: 60,
+        registeredBySession: "ops@test", watchedFilePath: namedFile, thresholdBytes: 1,
+        specYaml: `message: Named-file threshold\ncontext:\n  watched_file: ${JSON.stringify(namedFile)}\n` });
+      db.exec("CREATE TRIGGER reject_tenure BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'fixture tenure write failed'); END");
+      sessions.registerSession(node.id, SEAT);
+      expect(resolveAddressedOccupantGeneration(db, sessions, SEAT)).toBeNull();
+      expect(resolveAddressedLastRecordedGeneration(db, SEAT)).toBe(predecessor);
+      const measure = vi.fn(() => statSync(namedFile).size);
+      const deliver = vi.fn(async () => ({ status: "ok" as const }));
+      const sample = vi.fn(() => null);
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: new EventBus(db),
+        resolveTargetGeneration: session => resolveAddressedOccupantGeneration(db, sessions, session),
+        resolveLastRecordedTargetGeneration: session => resolveAddressedLastRecordedGeneration(db, session),
+        targetNameCarried: session => sessions.carriesSessionName(session), resolveContextUsage: sample, deliver,
+        additionalPolicies: [makeContextUsageThresholdPolicy({ measure })] });
+      expect((await engine.evaluate(job)).outcome).toMatchObject({ action: "skip", reason: "occupant_generation_unresolved" });
+      expect(measure).not.toHaveBeenCalled();
+      expect(deliver).not.toHaveBeenCalled();
+      expect(jobs.getByIdOrThrow(job.jobId)).toMatchObject({ state: "active", lastFiredGeneration: null, lastFireAt: null });
+      db.exec("DROP TRIGGER reject_tenure");
+      start(node.id);
+      expect((await engine.evaluate(jobs.getByIdOrThrow(job.jobId))).outcome.action).toBe("send");
+      expect(measure).toHaveBeenCalledOnce();
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(sample).not.toHaveBeenCalled();
+      expect(jobs.getByIdOrThrow(job.jobId).lastFiredGeneration).toBe(generation(node.id));
+      expect(jobs.getByIdOrThrow(job.jobId).lastFiredGeneration).not.toBe(predecessor);
+      expect((await engine.evaluate(jobs.getByIdOrThrow(job.jobId))).outcome.action).toBe("skip");
+      expect(measure).toHaveBeenCalledOnce();
+    } finally { db.close(); }
   });
 });

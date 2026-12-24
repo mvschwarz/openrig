@@ -338,9 +338,76 @@ describe("current parked-owner reminders", () => {
     expect(s.repo.listTransitions(s.row.qitemId).some(t => t.transitionNote?.startsWith("parked-owner wake delivery failed:"))).toBe(false);
   });
 
-  it.each(["attempted", "written"] as const)("does not erase a returned guard change with %s input evidence", async inputPhase => {
+  it.each(["before-lease", "under-lease"] as const)("retries an unknown guard target %s without spending the parked-owner attempt", async phase => {
+    const f = fixture(undefined, true);
+    // A physical alias needs its binding; a canonical seat name still resolves without one.
+    f.db.prepare("UPDATE nodes SET logical_id='logical-worker' WHERE id='a'").run();
+    await f.enable();
+    const s = await parkedReminder(f);
+    const before = s.jobs.getByIdOrThrow(s.job.jobId);
+    const clear = () => f.db.prepare("DELETE FROM bindings WHERE node_id='a'").run();
+    let entered!: () => void, release!: () => void, queued!: () => void;
+    const held = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const waitingSend = new Promise<void>(resolve => { queued = resolve; });
+    let holder: Promise<unknown> | undefined;
+    const send = f.transport.send.bind(f.transport);
+    const sending = vi.spyOn(f.transport, "send").mockImplementationOnce((...args) => {
+      if (phase === "before-lease") clear();
+      return send(...args);
+    });
+    if (phase === "under-lease") {
+      holder = f.guard.operation(seat, async () => { entered(); await wait; clear(); });
+      await held;
+      const operation = f.guard.operation.bind(f.guard);
+      vi.spyOn(f.guard, "operation").mockImplementationOnce((...args) => {
+        const result = operation(...args); queued(); return result;
+      });
+    }
+    const attempt = s.tick();
+    if (holder) {
+      await Promise.race([waitingSend, attempt.then(() => { throw new Error("send did not reach the lease barrier"); })]);
+      release(); await holder;
+    }
+    const first = await attempt;
+    expect(await sending.mock.results[0]!.value).toMatchObject({ reason: "guard_target_unknown", sent: false });
+    expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
+    expect(s.jobs.getByIdOrThrow(s.job.jobId)).toMatchObject({ lastEvaluationAt: before.lastEvaluationAt, lastFireAt: before.lastFireAt });
+    expect(f.pastes).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(false);
+    f.db.prepare("INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('restored','a',?,'%1')").run(seat);
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+  });
+
+  it.each(["guard_target_changed", "guard_target_unknown"])("maps only parked-owner pre-input %s to unresolved", async reason => {
+    for (const inputPhase of [undefined, "not_reached"] as const) {
+      const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => ({ ok: false, sessionName: seat,
+        reason, sent: false, inputPhase, error: "fixture identity refusal" }) } as never });
+      expect(await deliver({ targetSession: seat, message: "Reminder" }, { jobId: "guard-result", policy: PARKED_OWNER_POLICY_NAME }))
+        .toMatchObject({ status: "failed", inputPhase: "not_reached", recipientUnresolved: true });
+      expect((await deliver({ targetSession: seat, message: "Reminder" }, { jobId: "other-policy", policy: "periodic-reminder" })).recipientUnresolved)
+        .not.toBe(true);
+    }
+  });
+
+  it.each(["guard_unavailable", "guard_lease_required", "invalid_typing_guard", "draft_input_unknown", "draft_input_busy",
+    "draft_input_changed", "typing_guard_enabled", "managed_compaction_pending", "terminal_seat", "retained_quota_full",
+    "transport_unavailable", "session_missing", "tmux_unavailable", "target_runtime_unverified", "target_runtime_not_running",
+    "target_runtime_conflict", "pane_in_mode", "send_failed", "runner_unavailable", "draft_wake_superseded"])
+    ("keeps pre-input %s distinct from an unresolved managed recipient", async reason => {
+      const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => ({ ok: false, sessionName: seat,
+        reason, sent: false, inputPhase: "not_reached", error: reason }) } as never });
+      const result = await deliver({ targetSession: seat, message: "Reminder" }, { jobId: "guard-result", policy: PARKED_OWNER_POLICY_NAME });
+      expect(result).toMatchObject({ status: "failed", inputPhase: "not_reached", transportReason: reason });
+      expect(result.recipientUnresolved).not.toBe(true);
+    });
+
+  it.each(["guard_target_changed", "guard_target_unknown"].flatMap(reason =>
+    ["attempted", "written"].map(inputPhase => ({ reason, inputPhase }))))("does not erase returned $reason with $inputPhase input evidence", async ({ reason, inputPhase }) => {
     const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => ({ ok: false, sessionName: seat,
-      reason: "guard_target_changed", sent: false, inputPhase, error: "fixture guard change" }) } as never });
+      reason, sent: false, inputPhase, error: "fixture guard change" }) } as never });
     const result = await deliver({ targetSession: seat, message: "Reminder" }, { jobId: "guard-result", policy: PARKED_OWNER_POLICY_NAME });
     expect(result).toMatchObject({ status: "failed", inputPhase });
     expect(result.recipientUnresolved).not.toBe(true);
