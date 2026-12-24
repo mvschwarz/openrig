@@ -93,7 +93,7 @@ it("says why Studio could not start and the command that fixes it; without a rea
 });
 
 it("a Studio still starting or unconfirmed leaves the start's exit status 0 too, and makes no offer while Studio isn't ready", async () => {
-  for (const state of ["starting", "stopping", "unknown"] as const) {
+  for (const state of ["starting", "unknown"] as const) {
     logs = [];
     vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state } as never);
     await start();
@@ -116,6 +116,29 @@ it("a daemon that exited after it started (no /healthz answer for the whole wait
   await start();
   expect(process.exitCode).toBeUndefined();
   expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio readiness could not be confirmed. See the daemon log for its result; Core remains available."]);
+});
+
+it("a daemon that exited while Studio was still starting (its last read before the wait ended) fails the start too; alive, it stays 0", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "starting" });
+  alive = false;
+  await start();
+  expect(process.exitCode).toBe(1);
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["The daemon (pid 4242) exited after it started; see the daemon log."]);
+  process.exitCode = undefined; logs = [];
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "starting" });
+  alive = true;
+  await start();
+  expect(process.exitCode).toBeUndefined();
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio is still starting. See the daemon log for its result; Core remains available."]);
+});
+
+it("Studio stopping means the daemon is shutting down: the start fails, and never says Core remains available", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "stopping" });
+  alive = true;
+  await start();
+  expect(process.exitCode).toBe(1);
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["The daemon (pid 4242) is shutting down after it started; see the daemon log."]);
+  expect(vi.mocked(console.error).mock.calls.flat().join("\n")).not.toMatch(/Core remains available/);
 });
 
 it("says what Core changed to get Studio ready", async () => {

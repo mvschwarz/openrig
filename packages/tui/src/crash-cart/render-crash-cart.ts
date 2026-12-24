@@ -166,6 +166,12 @@ function outcomeGlyph(outcome: string): { glyph: string; token: Token } {
  *  and the SHIPPED keyboard-walkable triage list (renderTriage) — each seat/rig on its own row with its
  *  EXACT need, NOT a width-clipped one-line footer summary. */
 export function renderRestoreLifecycleView(vm: RestoreLifecycleVM): Line[] {
+  // The daemon start before the restore said why Studio isn't ready: it stays on this view, above the restore's own lines.
+  const studio = vm.studio ? [...vm.studio.split("\n").map((t) => line([{ text: t, token: "warn" }])), { text: "" }] : [];
+  return [...studio, ...restoreLines(vm)];
+}
+
+function restoreLines(vm: RestoreLifecycleVM): Line[] {
   const c = vm.counts;
   const total = c.fully_restored + c.partially_restored + c.failed + c.not_attempted;
   const countsSeg: Seg = {

@@ -42,6 +42,8 @@ export interface RestoreLifecycleVM {
   triage: TriageRow[];
   /** The retained attempt id — the detached view needs it for the reattach / direct-cancel affordances. */
   attemptId: string;
+  /** Why Studio isn't ready, as the daemon start before this restore said it (Core runs, so the restore goes on). */
+  studio?: string;
 }
 
 /** Adapt a lifecycle frame into the render VM. The triage list is the UNION of two honest sources,
