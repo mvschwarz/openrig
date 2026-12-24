@@ -130,8 +130,11 @@ describe("manual up while daemon start restores the kernel", () => {
     try {
       await h.finish();
       h.db.prepare("DELETE FROM nodes WHERE id = ?").run(h.node.id);
-      const body = await (await h.up()).json();
-      // With nothing left running an ordinary restore may go ahead; either way the removed seat isn't reported as resumed.
+      const response = await h.up();
+      const body = await response.json();
+      // With nothing left running an ordinary restore goes ahead; beside a running sibling it is refused.
+      expect(response.status, JSON.stringify(body)).toBe(beside === "sibling" ? 409 : 200);
+      // Either way the removed seat isn't reported as resumed.
       expect(JSON.stringify(body)).not.toContain("no second restore was started");
       expect(body.nodes ?? []).not.toContainEqual(expect.objectContaining({ logicalId: "operator.agent", status: "resumed" }));
     } finally { h.close(); }
