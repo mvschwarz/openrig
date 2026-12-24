@@ -342,3 +342,58 @@ test("a read started for a person, landing after their change, writes nothing fo
   await new Promise((res) => setImmediate(res));
   assert.equal(notifs.length, 1, "a new item under b alerts");
 });
+
+test("an enable whose read lands after a later off writes no baseline (the off keeps the old set)", async () => {
+  const viewer = "a";
+  let releaseRead;   // the enable's baseline read, gated so a later off lands while it is out
+  class Notif {} Notif.permission = "granted";   // a function, as the supported check requires, already granted
+  const store = new Map();
+  store.set("openrig.needs.seen:a", JSON.stringify({ "gone/old": 123 }));   // the off path's preserve semantics must keep this
+  const a = needsAlerts({
+    watch: { add: () => () => {}, arm: () => {}, onStart: () => () => {} },
+    read: () => new Promise((res) => { releaseRead = res; }),
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification: Notif, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  const enabling = a.setOn(true);
+  const off = await a.setOn(false);   // a later off while the read is out
+  assert.equal(off.ok, true);
+  releaseRead({ known: true, items: [{ id: "q1", layer: "current" }] });   // the stale read completes with a full set
+  const r = await enabling;
+  assert.equal(r.ok, true);
+  const seen = JSON.parse(store.get("openrig.needs.seen:a"));
+  assert.deepEqual(Object.keys(seen), ["gone/old"], "the off's preserved set is untouched by the late baseline");
+});
+
+test("a re-enable whose baseline read was incomplete owes the next complete read a silent baseline", async () => {
+  const viewer = "a";
+  const subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map();
+  const responses = [
+    { known: true, items: [{ id: "q1", layer: "current" }] },                                  // the first enable's baseline
+    { known: false },                                                                          // the re-enable's read, incomplete
+    { known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] },  // q2 arrived while off: the owed baseline keeps it silent
+    { known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }, { id: "q3", layer: "current" }] },  // q3 is genuinely new
+  ];
+  let n = 0;
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+    read: async () => responses[n++],
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  assert.equal((await a.setOn(true)).ok, true);   // the first enable's baseline commits
+  assert.equal((await a.setOn(false)).ok, true);  // off, the set preserved
+  assert.equal((await a.setOn(true)).ok, true);   // the re-enable's read is incomplete: the owed baseline is not committed
+  subs.forEach((fn) => fn(responses[2]));        // q2 arrived while alerts were off; the owed baseline keeps this silent
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "no replay of what arrived while alerts were off");
+  subs.forEach((fn) => fn(responses[3]));        // q3 is new after the owed baseline settled
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a genuinely new item after the owed baseline alerts");
+});

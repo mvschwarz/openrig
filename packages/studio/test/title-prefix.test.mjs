@@ -77,7 +77,7 @@ test("an icon enable that settles after a later off stays off (a stale permissio
   assert.equal(off.ok, true);
   releaseAsk("granted");                // the ask resolves granted anyway
   const r = await enabling;
-  assert.deepEqual(r, { ok: false, why: "" }, "the stale enable reports a bare refusal, never a why");
+  assert.deepEqual(r, { ok: false, why: "", superseded: true }, "the stale enable reports itself superseded, never a why");
   assert.equal(t.isOn(), false, "the off stands");
   assert.equal(calls.set, 1, "the refused probe only - the granted retry never re-marks the badge the off cleared");
   assert.equal(calls.cleared, 1, "the off's own clear");

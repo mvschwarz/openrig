@@ -33,7 +33,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // The viewer state starts unknown on purpose: the first complete read after Studio opens (or reopens) is the baseline,
   // whether or not a person is chosen — the info read can land after the first items read — and navigation within Studio
   // never re-baselines, because only a page load constructs this. A viewer change mid-session resets to the same unknown.
-  let lastViewer = undefined;
+  let lastViewer = undefined, pendingBaseline = false;   // an enable whose baseline read never completed keeps the next complete read a baseline
   // The item's summary line for the notification's body, falling back to its identity (the machine-qualified key the
   // click opens) when the item carries no title.
   const bodyOf = (item, key) => (typeof item?.title === "string" && item.title ? item.title.slice(0, 200) : String(key));
@@ -47,7 +47,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // duplicate a lock-less browser still lets through, named in the PR.
   const check = async (d) => {
     if (!on) return;   // the watch keeps reading while Needs is mounted: only the opt-in decides what is stored or delivered
-    const v = viewer(), changed = v !== lastViewer;
+    const v = viewer(), changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
     if (readViewer !== undefined && readViewer !== v) return;   // a person change happened mid-read: the response is the previous person's, and the next read judges the change itself
     const run = () => {
       // No coalescing here: a missing stored set must reach alertable as null — that null IS the baseline signal
@@ -60,6 +60,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     const r = nav.locks?.request ? await nav.locks.request("openrig-needs-alert", run).catch(() => null) : run();
     if (!r || r.incomplete) return;   // and it consumes no viewer change: the next complete read judges the change itself
     lastViewer = v;
+    pendingBaseline = false;   // this read settled whatever baseline was owed
     // Quiet exactly when the person is looking at the Needs place: on it, the tab visible, the window focused. Anywhere
     // else — another place with focus, or a hidden tab — the alert sounds; the keys are added either way.
     const quiet = isOnNeeds() && doc?.visibilityState === "visible" && (doc?.hasFocus?.() ?? false);
@@ -88,6 +89,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       }
       if (stale()) return { ok: false, why: "" };
       on = true; why = ""; flag("1");
+      pendingBaseline = true;   // this enable owes a baseline: the read below commits it, or the next complete read does if that one is incomplete
       watch.arm(true);
       // The baseline read is awaited, not fired and forgotten: "on" must mean the baseline is established (or the read
       // answered and failed, keeping nothing stored) — a check racing a subscriber's read made the first item's alert
@@ -100,6 +102,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
           const v = viewer();
           if (readViewer === v) {
             const union = () => {
+              if (!on || stale()) return;   // turned off or superseded while the read was out: no baseline write, the off path's preserved set stands
               if (!completeRead(d)) return;   // an incomplete read keeps whatever was stored, exactly as it was
               const seen = loadSeen(v) ?? new Map();
               for (const it of Array.isArray(d?.items) ? d.items : []) {
@@ -109,6 +112,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
               }
               saveSeen(v, seen);
               lastViewer = v;
+              pendingBaseline = false;   // the owed baseline is committed
             };
             if (nav.locks?.request) await nav.locks.request("openrig-needs-alert", union).catch(() => null);
             else union();

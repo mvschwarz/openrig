@@ -503,7 +503,7 @@ document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-acco
 // back off and the menu says why.
 document.addEventListener("change", (e) => {
   const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
-  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { if (r.superseded) return; S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
 });
 // The desktop-alerts switch: the same shape — the one permission ask is at turn-on; refused or unsupported, it
 // stays off with the why and the menu re-renders the unchecked box.
