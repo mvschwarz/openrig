@@ -1,4 +1,4 @@
-import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { claudeMcpPromptServer, currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudePostureFlag, codexPostureArg } from "../adapters/yolo-mode.js";
 import { operationalLaunchArg } from "../adapters/kernel-authority.js";
@@ -525,11 +525,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is waiting for workspace trust approval before the session can become interactive.",
       };
     }
-    if (currentClaudeMcpMenu(paneContent) || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+    // Whether a project's MCP server runs is the person's choice: OpenRig never answers this prompt. The prompt for one
+    // server names it, so the reason does too.
+    const mcpPrompt = currentClaudeMcpMenu(paneContent);
+    if (mcpPrompt || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+      const server = mcpPrompt ? claudeMcpPromptServer(mcpPrompt) : null;
       return {
         status: "inconclusive",
         code: "mcp_gate",
-        detail: "Claude is waiting for project MCP server approval before the session can become interactive.",
+        detail: server
+          ? `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`
+          : "Claude is waiting for project MCP server approval before the session can become interactive.",
       };
     }
     const loginRefusal = currentClaudeLoginRefusal(paneContent);

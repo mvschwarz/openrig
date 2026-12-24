@@ -19,6 +19,7 @@ import { classifyPaneActivity, mapPaneState, probeSessionActivity, SessionTransp
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_MCP_JSON, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 
 const oldMenu = `  2 new MCP servers found in .mcp.json
   Select any you wish to enable.
@@ -43,7 +44,17 @@ const frames = [
   { id: "MCP-prose-before-composer", pane: `The project has new MCP servers. Select any you wish to enable.\n\n${composer}` },
   { id: "clipped-new-MCP", pane: newMenu.split("\n").slice(0, 3).join("\n") },
   { id: "current-checkbox-cursor-without-normal-composer", pane: "Choose\n❯ [✔] option\nSpace to select · Esc to reject all" },
+  // The prompt for one new server (fixtures/claude-mcp-server-prompt.ts), and the same prompt answered with Claude's input box below it.
+  { id: "2.1.316-single-MCP", pane: CLAUDE_MCP_SERVER_PROMPT },
+  { id: "2.1.220-single-MCP", pane: CLAUDE_MCP_SERVER_PROMPT_NUMBERED },
+  { id: "mcp.json-single-MCP", pane: CLAUDE_MCP_SERVER_PROMPT_MCP_JSON },
+  { id: "single-MCP-history-before-composer", pane: `${CLAUDE_MCP_SERVER_PROMPT}\n\n${composer}` },
 ];
+const singleServer: Record<string, string> = {
+  "2.1.316-single-MCP": "New MCP server found in this project: mine",
+  "2.1.220-single-MCP": "New MCP server found in this project: mine",
+  "mcp.json-single-MCP": "New MCP server found in .mcp.json: mine",
+};
 const cleanup: Array<() => void | Promise<void>> = [];
 const records: unknown[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
@@ -121,7 +132,7 @@ describe("current Claude MCP menus through assessment, readiness and HTTP send",
     const inventory = await attachAgentActivity(getNodeInventory(db, "rig"), { tmuxAdapter: tmux, captureFallback: true, now });
     records.push({ id: frame.id, pane: frame.pane, assessments, readiness, classifier: classified, structural, startupPermission,
       inventory: inventory.map(x => x.agentActivity), sends });
-    const currentMcp = frame.id === "old-current-MCP" || frame.id === "2.1.303-current-MCP";
+    const currentMcp = frame.id === "old-current-MCP" || frame.id === "2.1.303-current-MCP" || frame.id in singleServer;
     for (const { hook, status, body, effects } of sends) {
       const currentSelection = currentMcp || frame.id === "ordinary-current-permission";
       const blocked = hook === "permission" || ((hook === "none" || hook === "running") && currentSelection);
@@ -144,6 +155,10 @@ describe("current Claude MCP menus through assessment, readiness and HTTP send",
       "MCP-prose-before-composer": ["active_runtime", "active_runtime", "active_runtime"],
       "clipped-new-MCP": ["returned_to_shell", "returned_to_shell", "active_runtime"],
       "current-checkbox-cursor-without-normal-composer": ["returned_to_shell", "verified_native_identity", "active_runtime"],
+      "2.1.316-single-MCP": ["mcp_gate", "mcp_gate", "mcp_gate"],
+      "2.1.220-single-MCP": ["mcp_gate", "mcp_gate", "mcp_gate"],
+      "mcp.json-single-MCP": ["mcp_gate", "mcp_gate", "mcp_gate"],
+      "single-MCP-history-before-composer": ["active_runtime", "active_runtime", "active_runtime"],
     };
     expect(assessments.map(x => x.result.code)).toEqual(assessmentCodes[frame.id]);
     if (currentMcp) expect(assessments.map(x => x.result.status)).toEqual(["inconclusive", "inconclusive", "inconclusive"]);
@@ -151,6 +166,20 @@ describe("current Claude MCP menus through assessment, readiness and HTTP send",
     expect(ready.map(x => x.result.ready)).toEqual(currentMcp || frame.id === "old-MCP-history-before-composer" ? [false, false]
       : ["ordinary-current-permission", "clipped-new-MCP", "current-checkbox-cursor-without-normal-composer"].includes(frame.id) ? [false, true] : [true, true]);
     if (currentMcp) expect(classified).toMatchObject({ state: "attention", reason: "selection_prompt" });
+    // The prompt for one server is read as that prompt, whatever its version draws (numbers or not, the focus anywhere): it names
+    // the server, for the person and the startup that waits on them, and never reads as ready, idle or a timeout.
+    if (frame.id in singleServer) {
+      expect(classified.evidence).toBe(singleServer[frame.id]);
+      expect(assessments.map(x => x.result.detail)).toEqual([MINE_PROMPT_REASON, MINE_PROMPT_REASON, MINE_PROMPT_REASON]);
+      expect(ready.map(x => x.result)).toEqual([
+        { ready: false, code: "mcp_gate", reason: MINE_PROMPT_REASON }, { ready: false, code: "mcp_gate", reason: MINE_PROMPT_REASON }]);
+      expect(inventory[0]?.agentActivity).toMatchObject({ state: "needs_input", reason: "selection_prompt" });
+    }
+    // The menu for several servers keeps its reason.
+    if (frame.id === "old-current-MCP" || frame.id === "2.1.303-current-MCP") {
+      expect(assessments.map(x => x.result.detail)).toEqual(Array(3).fill(
+        "Claude is waiting for project MCP server approval before the session can become interactive."));
+    }
     expect(structural).toMatchObject({ state: classified.state, reason: classified.reason });
     expect(inventory).toHaveLength(1);
     expect(inventory[0]?.agentActivity).toMatchObject({ state: mapPaneState(classified.state), reason: classified.reason });
@@ -185,5 +214,51 @@ describe("MCP menu structure and history boundaries", () => {
     const assessment = assessNativeResumeProbe({ runtime: "claude-code", paneCommand: "claude", paneContent: pane, claudeResumeIdentityVerified: true });
     expect(assessment.status).toBe(current ? "inconclusive" : "resumed");
     if (current) expect(assessment.code).toBe("mcp_gate");
+  });
+});
+
+// The prompt for one new server: its heading, the three choices with one focused, and only its footer below them. The
+// footer's words aren't matched (they are Claude's key hints), so these vary it; prose, a part of the prompt or a prompt
+// Claude has moved on from does not acquire a veto.
+describe("the prompt for one new MCP server: structure and history boundaries", () => {
+  const single = CLAUDE_MCP_SERVER_PROMPT;
+  const reasonFor = (server: string) =>
+    `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`;
+  const variants: Array<[string, string, boolean, string | null]> = [
+    ["2.1.316: no numbers, the last choice focused", single, true, reasonFor("mine")],
+    ["the focus moved to the first choice", single.replace("    Use this MCP server", "  ❯ Use this MCP server")
+      .replace("  ❯ Continue without", "    Continue without"), true, reasonFor("mine")],
+    ["2.1.220: numbered", CLAUDE_MCP_SERVER_PROMPT_NUMBERED, true, reasonFor("mine")],
+    ["the .mcp.json heading, the older order and footer", CLAUDE_MCP_SERVER_PROMPT_MCP_JSON, true, reasonFor("mine")],
+    ["a plugin's server", single.replace(": mine", ": docs (from plugin tools)"), true, reasonFor("docs (from plugin tools)")],
+    ["the name wrapped under the heading", single.replace(" this project: mine", " this project:\n  a-very-long-server-name"), true,
+      "Claude is waiting for project MCP server approval before the session can become interactive."],
+    ["another footer", single.replace("  Enter to confirm · Esc to reject", "  ↑/↓ to navigate · Enter to select · Esc to cancel"), true, reasonFor("mine")],
+    ["no footer drawn yet", single.split("\n").slice(0, -2).join("\n"), true, reasonFor("mine")],
+    ["Ctrl-C pressed once", single.replace("  Enter to confirm · Esc to reject", "  Press Ctrl-C again to exit"), true, reasonFor("mine")],
+    ["OpenRig's divider with the seat's name below", `${single}\n───────── worker@test ─`, true, reasonFor("mine")],
+    ["CRLF and trailing blanks", single.replaceAll("\n", "\r\n") + "\r\n ", true, reasonFor("mine")],
+    ["another heading", single.replace("New MCP server found", "New plugin found"), false, null],
+    ["a choice missing", single.replace("    Use this and all future MCP servers in this project\n", ""), false, null],
+    ["no choice focused", single.replace("  ❯ Continue without", "    Continue without"), false, null],
+    ["two choices focused", single.replace("    Use this MCP server", "  ❯ Use this MCP server"), false, null],
+    ["the heading alone, still drawing", single.split("\n").slice(0, 2).join("\n"), false, null],
+    ["the choices without their heading", single.replace("  New MCP server found in this project: mine", "  Pick one"), false, null],
+    ["followed by Claude's input box", `${single}\n${composer}`, false, null],
+    ["followed by a draft in Claude's input box", `${single}\n${composer.replace("❯ ", "❯ a draft")}`, false, null],
+    ["followed by a shell prompt after Claude exited", `${single}\nuser@host:~/project$`, false, null],
+    ["prose about the prompt above Claude's input box",
+      `● Claude asked: New MCP server found in this project: mine. I chose Continue without using this MCP server.\n\n${composer}`, false, null],
+  ];
+  it.each(variants)("%s", (_name, pane, current, reason) => {
+    const classification = classifyPaneActivity(pane, { runtime: "claude-code" });
+    const noRuntime = classifyPaneActivity(pane); // Full inventory's structural poller omits a runtime.
+    expect(classification.reason === "selection_prompt").toBe(current);
+    expect(noRuntime.reason === "selection_prompt").toBe(current);
+    for (const paneCommand of ["claude", "bash"]) {
+      const assessment = assessNativeResumeProbe({ runtime: "claude-code", paneCommand, paneContent: pane, claudeResumeIdentityVerified: true });
+      if (current) expect(assessment).toEqual({ status: "inconclusive", code: "mcp_gate", detail: reason });
+      else expect(assessment.code).not.toBe("mcp_gate");
+    }
   });
 });

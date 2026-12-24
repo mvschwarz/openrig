@@ -10,6 +10,7 @@ import { startPiRecoveryServer, type RunnerRecoveryReply } from "../src/adapters
 import type { PiRunnerState } from "../src/adapters/pi-runner-protocol.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
+import { CLAUDE_MCP_SERVER_PROMPT, CLAUDE_MCP_SERVER_PROMPT_NUMBERED, MINE_PROMPT_REASON } from "./fixtures/claude-mcp-server-prompt.js";
 import { isEffectivelyRunning } from "../src/domain/ps-projection.js";
 import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -4291,7 +4292,7 @@ describe("RestoreOrchestrator", () => {
     });
 
   it.each(["exact", "requested-codex-type", "requested-legacy-type", "wrong-token", "foreign-process", "replaced-pane", "replaced-process",
-    "chooser", "login", "login-footer", "trust", "mcp", "error", "missing-token",
+    "chooser", "login", "login-footer", "trust", "mcp", "mcp-single", "mcp-single-numbered", "error", "missing-token",
     "hook-token", "hook-equal", "operator-token", "operator-equal", "hook-wrong-type", "hook-late", "hook-join", "hook-join-equal",
     "join-native-loss", "join-native-loss-hook",
     "join-native-loss-exited", "join-native-loss-foreign", "join-native-loss-replacement",
@@ -4322,7 +4323,9 @@ describe("RestoreOrchestrator", () => {
         error: "No conversation found",
       };
       // A current refusal blocks; the persistent not-logged-in footer under the input box does not (#1405).
-      const screen = `${gates[mode] ?? "Restored conversation"}\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`
+      // Claude's prompt for one new project MCP server is drawn in place of its input box: it is the screen's last thing.
+      const singleMcp: Record<string, string> = { "mcp-single": CLAUDE_MCP_SERVER_PROMPT, "mcp-single-numbered": CLAUDE_MCP_SERVER_PROMPT_NUMBERED };
+      const screen = singleMcp[mode] ?? `${gates[mode] ?? "Restored conversation"}\n❯\u00a0\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`
         + (mode === "login-footer" ? "\n                                   Not logged in · Run /login" : "");
       let launched = false, samples = 0;
       const protectedSource = mode.startsWith("hook-") ? "hook" : mode.startsWith("operator-") ? "operator" : null;
@@ -4435,8 +4438,15 @@ describe("RestoreOrchestrator", () => {
         // Attempted lineage, not readiness: a gate Claude draws after starting (the resume chooser, workspace trust, project
         // MCP approval, or its login refusal as the resumed conversation's latest reply) keeps the launch for a person, with
         // its resume token.
-        else if (mode === "chooser" || mode === "trust" || mode === "mcp" || mode === "login") expect(latest.resumeToken).toBe(token);
+        else if (mode === "chooser" || mode === "trust" || mode === "mcp" || mode.startsWith("mcp-single") || mode === "login") expect(latest.resumeToken).toBe(token);
         else expect(latest.resumeToken).toBeNull();
+        // A restart at the prompt for one project MCP server waits for its person, and says which server: never a resumed,
+        // ready (idle) seat, a timeout or a failed resume. Nothing is typed into the prompt (sendKeys below: the launch's Enter).
+        if (mode.startsWith("mcp-single")) {
+          expect({ status: outcome.status, startup: latest.startupStatus }).toEqual({ status: "attention_required", startup: "attention_required" });
+          expect(outcome.error).toContain(MINE_PROMPT_REASON);
+          expect(outcome.error).not.toMatch(/timed out|resume failed/);
+        }
         // A seat resumed to its login refusal waits for its person to sign in: never a failed resume.
         if (mode === "login") {
           expect({ status: outcome.status, startup: latest.startupStatus }).toEqual({ status: "attention_required", startup: "attention_required" });
