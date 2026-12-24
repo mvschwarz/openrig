@@ -11,7 +11,7 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [] } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
@@ -20,6 +20,8 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
       if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
       // huge: an answer longer than Studio carries back (1 MB), sent in pieces with no length given.
       if (huge) { res.writeHead(200, { "content-type": "application/json" }); for (let i = 0; i < 17; i++) res.write("x".repeat(64 * 1024)); res.end(); return; }
+      // The runtime's read of a board: the marks it holds for a scope (board).
+      if (req.method === "GET" && req.url.startsWith("/api/annotations")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, scope: new URL(req.url, "http://x").searchParams.get("scope"), records: board })); return; }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
     });
   });
@@ -106,13 +108,32 @@ test("the project app's drive with no surface goes to its own surface, not its c
   assert.equal(own.seen.at(-1).body.surface, "site", "a preview with its own address: its registered surface");
 });
 
-// A mark names the agent that made it (the contract's optional `by`, stamped when the mark gets its id and kept across replacements): an
-// agent's write of a board stamps this seat on each of its own marks that has no `by` yet, and leaves every other mark as it came.
-test("annotations: each agent mark with no `by` gets this seat; a mark that has one keeps it; a person's mark is untouched", async (t) => {
+// A mark names the agent that made it (the contract's optional `by`, which a host that knows the caller sets): a mark NEW to the stored
+// board gets this seat if it's an agent's, whatever `by` the caller sent; a person's new mark gets none.
+test("annotations: a new agent mark gets this seat (a caller's own by is ignored); a new person's mark gets none", async (t) => {
   const h = await host(t);
   await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [
-    { id: "m1", source: "agent", note: "new" }, { id: "m2", source: "agent", by: "reviewer@team", note: "kept" }, { id: "m3", source: "human", note: "a person's" }] } });
-  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, r.by]), [["m1", SEAT], ["m2", "reviewer@team"], ["m3", undefined]]);
+    { id: "m1", source: "agent", note: "new" }, { id: "m2", source: "agent", by: "someone-else@team", note: "claims another" }, { id: "m3", source: "human", by: "x@team", note: "a person's" }] } });
+  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, r.by]), [["m1", SEAT], ["m2", SEAT], ["m3", undefined]]);
+});
+
+// A mark the board already holds keeps who made it, or that nobody was named, whatever the caller sends: a later save never moves a
+// mark (an older one with no by included) onto the agent that happened to carry it.
+test("annotations: a mark the stored board holds keeps its stored by, or its absence; a caller's by on it is ignored", async (t) => {
+  const h = await host(t, { board: [{ id: "old", source: "agent", note: "before by" }, { id: "theirs", source: "agent", by: "reviewer@team" }] });
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [
+    { id: "old", source: "agent", note: "moved" }, { id: "theirs", source: "agent", by: SEAT, note: "moved" }, { id: "fresh", source: "agent" }] } });
+  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, "by" in r ? r.by : "(none)"]), [["old", "(none)"], ["theirs", "reviewer@team"], ["fresh", SEAT]]);
+});
+
+test("a write that isn't a JSON object, or is empty, is refused with the contract's { ok: false, error }", async (t) => {
+  const h = await host(t);
+  for (const raw of ["[1,2]", "not json", ""]) {
+    const r = await fetch(`http://127.0.0.1:${h.cfg.port}/api/studio/agent-write/quickstart/drive`, { method: "POST", headers: { "content-type": "application/json", "x-openrig-daemon-key": KEY, "x-openrig-session": SEAT }, body: raw });
+    const b = await r.json();
+    assert.deepEqual([r.status, b.ok, typeof b.error], [400, false, "string"], JSON.stringify(raw));
+  }
+  assert.deepEqual(h.seen.filter((x) => x.method === "POST"), [], "nothing refused reaches the runtime");
 });
 
 test("a runtime answer cut off after its headers is a failure, not an empty success", async (t) => {

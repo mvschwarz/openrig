@@ -2620,12 +2620,29 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     })();
     let body;
     if (req.method === "POST") {
-      let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
-      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
+      // Refused as the runtime refuses, with the contract's { ok: false, error }: an empty body too (an op of nothing but a surface).
+      const raw = await readBody(req, 256 * 1024);
+      let b = null; try { b = raw ? JSON.parse(raw) : null; } catch { b = null; }
+      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, error: `${verb} write is not a JSON object — send the app contract's request as one` });
+      // A mark names the agent that made it (the contract's optional `by`, set by a host that knows the caller): a mark NEW to the stored
+      // board gets this seat if it's an agent's; a mark the board already holds keeps its stored `by`, or its absence, whatever the caller
+      // sent. So a later save never moves a mark, an older mark included, onto the agent that happened to carry it.
+      let records = {};
+      if (verb === "annotations" && Array.isArray(b.records)) {
+        const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
+        if (typeof b.scope === "string" && b.scope) read.searchParams.set("scope", b.scope);
+        let held = null;
+        try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const j = g.ok ? await g.json() : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
+        if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds." });
+        const byId = new Map(held.filter((/** @type {any} */ x) => x && typeof x.id === "string").map((/** @type {any} */ x) => [x.id, x]));
+        records = { records: b.records.map((/** @type {any} */ r) => {
+          if (!r || typeof r !== "object") return r;
+          const { by: _sent, ...rest } = r, had = typeof r.id === "string" ? byId.get(r.id) : undefined;
+          if (had) return "by" in had ? { ...rest, by: had.by } : rest;
+          return r.source === "agent" ? { ...rest, by: seat } : rest;
+        }) };
+      }
       // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      // A mark names its agent (the contract's optional `by`): this seat goes on each agent mark that has none yet; a mark that has one keeps it.
-      const records = verb === "annotations" && Array.isArray(b.records)
-        ? { records: b.records.map((/** @type {any} */ r) => (r && typeof r === "object" && r.source === "agent" && !(typeof r.by === "string" && r.by) ? { ...r, by: seat } : r)) } : {};
       body = JSON.stringify({ ...b, ...records, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
