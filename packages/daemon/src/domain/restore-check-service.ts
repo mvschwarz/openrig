@@ -1141,7 +1141,10 @@ export class RestoreCheckService {
         // A pod-aware seat's restore names the gap; a legacy seat's resume path is unchanged and names none.
         // A member outside the restore snapshot's roster (joined later with `rig attach --self`, say) isn't restored:
         // restore leaves it attached as it is, so its saved conversation isn't tried.
-        if (seatResumes(node) && notRestored?.has(node.nodeId)) {
+        // #5224, as restore does: a tokenless built-in Pi seat whose own launch named a session file Pi has written resumes
+        // that file the same way, with no saved startup plan either.
+        const writtenFile = !seatResumes(node) && !!this.deps.writtenPiConversation?.(node);
+        if ((seatResumes(node) || writtenFile) && notRestored?.has(node.nodeId)) {
           return {
             check: {
               check,
@@ -1152,12 +1155,14 @@ export class RestoreCheckService {
             },
           };
         }
-        if (seatResumes(node)) {
+        if (seatResumes(node) || writtenFile) {
+          const resumes = writtenFile ? `resumes the session file Pi wrote for ${session}, though no resume token was recorded,`
+            : `tries ${session}'s saved conversation`;
           return {
             check: {
               check,
               status: "yellow",
-              evidence: `${probe.evidence}. Restore tries ${session}'s saved conversation without replaying a saved startup plan${node.podId ? ", and names this gap" : ""}.`,
+              evidence: `${probe.evidence}. Restore ${resumes} without replaying a saved startup plan${node.podId ? ", and names this gap" : ""}.`,
               remediation: "No startup-context repair is needed to restore it.",
               remediationSafe: false,
             },

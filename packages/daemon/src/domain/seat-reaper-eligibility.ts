@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import type { NodeInventoryEntry } from "./types.js";
@@ -36,8 +37,9 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
     && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"
     // A built-in Pi seat has no resume token until Pi writes its conversation (#5224): there is nothing for the reap's
-    // capture to match, and a stop would leave it waiting for a decision at its next start. Not a seat to reap yet.
-    && (seat.runtime !== "pi" || !!session?.resume_token)
+    // capture to match, and a stop would leave it waiting for a decision at its next start. Not a seat to reap yet. The
+    // same holds while its stored token's file is gone, since the capture reads only a session file on disk.
+    && (seat.runtime !== "pi" || (!!session?.resume_token && existsSync(session.resume_token)))
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
 }
