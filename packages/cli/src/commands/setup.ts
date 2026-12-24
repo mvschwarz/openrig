@@ -955,10 +955,12 @@ export function installingAgentReminderLines(): string[] {
 }
 
 /** Setup's last lines, for the person at the terminal: the outcome and their next step, and each item still open with its
- *  Fix (listed in full above, under "Some steps need attention"). */
+ *  Fix (listed in full above, under "Some steps need attention"). Each item is its first line only, so a long diagnostic
+ *  can't push the installing agent's reminder out of the tail. */
 function setupClosingLines(ready: boolean, dryRun: boolean, open: Array<{ name: string; message: string; fix?: string }>): string[] {
   if (dryRun) return ["Plan only: no setup changes were made. Next: run the same command without --dry-run to apply it."];
-  const items = open.map((item) => `  ${item.name}: ${item.fix ?? item.message}`);
+  const firstLine = (text: string) => text.split("\n", 1)[0]!;
+  const items = open.map((item) => `  ${item.name}: ${firstLine(item.fix ?? item.message)}`);
   if (!ready) return ["Setup isn't complete. Still to fix (details above):", ...items];
   return [
     "Setup complete. Your next step (an installing agent follows its own steps above instead): rig daemon start (if it isn't running), then rig terminal open saved:kernel --window to talk to the operator.",

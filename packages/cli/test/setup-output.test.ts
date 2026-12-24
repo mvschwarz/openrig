@@ -385,6 +385,25 @@ describe("setup's end: the person's outcome last, the installing agent's reminde
     expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
   });
 
+  // A failed `brew install tmux` records the exec error, which carries the command's whole stderr, and has no Fix. The
+  // closing lines give its first line only, so a long diagnostic can't push the reminder out of the tail.
+  it("not ready with a long install error: the step's first line at the end, its full message above, the reminder within the tail", async () => {
+    const message = ["Command failed: brew install tmux", ...Array.from({ length: 40 }, (_, k) => `Error: brew diagnostic line ${k + 1}`)].join("\n");
+    const r = await run((cmd) => {
+      if (cmd === "tmux -V") throw new Error("tmux: command not found");
+      if (cmd === "brew install tmux") throw new Error(message);
+      return ok(cmd);
+    }, ["--providers", "claude"]);
+    expect(r.exitCode).toBe(1);
+    const end = lastReminder(r.lines);
+    expect(end.after).toEqual([
+      "Setup isn't complete. Still to fix (details above):",
+      "  tmux_install: Failed to install tmux: Command failed: brew install tmux",
+    ]);
+    expect(end.fromEnd).toBeLessThanOrEqual(TAIL);
+    expect(r.lines.slice(0, r.lines.length - end.fromEnd).join("\n")).toContain(`  tmux_install: Failed to install tmux: ${message}`);
+  });
+
   it("--json is unchanged: one JSON result, its nextSteps exactly the golden path, and none of the closing lines", async () => {
     for (const [exec, flags] of [[ok, ["--providers", "claude"]], [notReady, []], [ok, ["--dry-run"]]] as const) {
       const r = await run(exec, ["--json", ...flags]);
