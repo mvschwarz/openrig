@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   bashKinds, classifyTrigger, createClaudeTranscriptParser, createCodexRolloutParser, resolveTurn, sharesOf, tallyTurns, toolKinds,
-  writeTargetKind, type OverheadTurn, type ResolveMode, type ScriptMode,
+  writeTargetKind, codexShellCommand, type OverheadTurn, type ResolveMode, type ScriptMode,
 } from "../src/domain/coordination-overhead.js";
 import { claudeTranscript, codexRollout } from "./helpers/overhead-fixtures.js";
 
@@ -76,6 +76,41 @@ describe("coordination overhead — what one action counts as", () => {
     expect(toolKinds("Agent", {})).toEqual(["prod"]);
     expect(toolKinds("Skill", {})).toEqual(["orient"]);
     expect(toolKinds("Read", {})).toEqual(["read"]);
+  });
+
+  it("rules v2: git's global options come before the subcommand, so `git -C <dir> commit` is a commit", () => {
+    expect(bashKinds("git -C /w/repo commit -m x")).toEqual(["prod"]);
+    expect(bashKinds("git -c user.name=x commit -m y")).toEqual(["prod"]);
+    expect(bashKinds("git --no-pager -C repo push")).toEqual(["prod"]);
+    expect(bashKinds("git -C repo status")).toEqual(["read"]);
+    expect(bashKinds("python3 - <<PY\nimport os; os.system('git -C r commit -m x')\nPY")).toEqual(["script_prod"]);
+  });
+
+  it("rules v2: a source file is work whatever its name; orientation is a restore, recap, memory or handover document", () => {
+    expect(writeTargetKind("/w/src/memory/store.ts")).toBe("prod");
+    expect(writeTargetKind("/w/packages/core/compaction-service.ts")).toBe("prod");
+    expect(writeTargetKind("/w/src/handoff.json")).toBe("prod");
+    expect(writeTargetKind("/w/slices/compaction-tune/PLAN.md")).toBe("prod");
+    expect(writeTargetKind("/w/notes/RESTORE-MAP.md")).toBe("orient");
+    expect(writeTargetKind("/w/seat/memory/user.md")).toBe("orient");
+    expect(writeTargetKind("/w/notes/handoff.json")).toBe("scratch");
+  });
+
+  it("rules v2.1: a Codex shell call is read by its command, in each shape Codex writes it", () => {
+    expect(codexShellCommand(JSON.stringify({ cmd: "rig send a@b hi" }))).toBe("rig send a@b hi");
+    expect(codexShellCommand(JSON.stringify({ command: ["bash", "-lc", "git commit -m x"] }))).toBe("git commit -m x");
+    expect(codexShellCommand({ command: ["git", "commit", "-m", "two words", "it's"] })).toBe("git commit -m 'two words' it's");
+    expect(codexShellCommand("not json")).toBe("");
+    const kindsOf = (payload: Record<string, unknown>) => {
+      const p = createCodexRolloutParser();
+      p.feed(JSON.stringify({ type: "response_item", payload }));
+      p.feed(JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 }, total_token_usage: { total_tokens: 9 } } } }));
+      return p.turns[0]?.calls[0]?.kinds;
+    };
+    expect(kindsOf({ type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd: "rig send a@b hi" }) })).toEqual({ coord_msg: 1 });
+    expect(kindsOf({ type: "function_call", name: "shell", arguments: JSON.stringify({ command: ["bash", "-lc", "git push"] }) })).toEqual({ prod: 1 });
+    expect(kindsOf({ type: "local_shell_call", action: { command: ["ls", "-la"] } })).toEqual({ read: 1 });
+    expect(kindsOf({ type: "function_call", name: "shell", arguments: "{}" })).toEqual({ script_read: 1 });
   });
 
   it("what started a turn", () => {

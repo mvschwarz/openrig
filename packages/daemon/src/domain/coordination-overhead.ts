@@ -111,15 +111,25 @@ export function cutHeredoc(cmd: string): string {
   return out.join("\n");
 }
 
-const ORIENT_PATH = /RESTOR|RECAP|LEARNED|MEMORY|\/memory\/|HANDOVER|\.md\.tmp|compaction|PROGRESS-NOTE/i;
 const SCRATCH_PATH = /^(\/private)?\/tmp\/|^\$\{?TMPDIR|scratchpad|(^|\/)(body|msg|message|handoff|reply|summary|draft|row|post|send|note|payload)[\w.-]*\.(txt|md|json)$|(^|\/)to-[\w.-]+\.(txt|md)$|\$[A-Z_]*(BODY|MSG|F|B|S)\b/i;
 
-/** Where a file write goes: restore/recap/memory notes (orientation), message bodies and temp files (scratch), else production. */
+// Rules v2: orientation and scratch are decided on orientation documents and message paths only, never on source trees or code
+// files (a source file named memory/store.ts or compaction-service.ts is work, and so is a source handoff.json).
+const SOURCE_TREE = /(^|\/)(src|packages|lib|crates|apps?|tests?)\//;
+const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|h|cc|cpp|rb|sh|sql|css|html|toml|ya?ml)$/i;
+const ORIENT_PATH = /(^|\/)(RESTORE[-_]?MAP|RESTORED|RECAP|LEARNED|MEMORY|HANDOVER|PROGRESS-NOTE)[^/]*\.(md|txt|json)(\.tmp)?$|\/memory\/|\/compaction\/(preparation|restore)|\.md\.tmp$/i;
+
+/** Where a file write goes: anything under a source tree is production; else restore/recap/memory documents (orientation, never a
+ *  code file), message bodies and temp files (scratch), else production. */
 export function writeTargetKind(path: string): "orient" | "scratch" | "prod" {
-  if (ORIENT_PATH.test(path)) return "orient";
+  if (SOURCE_TREE.test(path)) return "prod";
+  if (!CODE_EXT.test(path) && ORIENT_PATH.test(path)) return "orient";
   if (SCRATCH_PATH.test(path)) return "scratch";
   return "prod";
 }
+
+// git's global options, some taking a value, before its subcommand: `git -C <dir> commit` is a commit, not a read (rules v2).
+const GIT_GLOBAL = /^git(\s+(-[Cc]\s+("[^"]*"|'[^']*'|\S+)|--(git-dir|work-tree|namespace)(=|\s+)("[^"]*"|'[^']*'|\S+)|--no-pager|--no-optional-locks|-P))+(?=\s|$)/;
 
 const REDIR_TARGET = /(?<![<>\d&=-])>>?\s*(?!&|\/dev\/null)([^\s;&|<>()]+)/g;
 const DEVNULL_RE = /\d?>&\d|\d?>\s*\/dev\/null|&>\s*\/dev\/null/g;
@@ -138,6 +148,7 @@ function segKind(seg: string): SegKind | null {
   if (!s || startsWithAny(s, SEG_SKIP_PREFIXES)) {
     if (!startsWithAny(s, SEG_LOOP_PREFIXES)) return null;
   }
+  s = s.replace(GIT_GLOBAL, "git");
   const toks = splitWs(s);
   if (toks.length === 0) return null;
   const w0 = basename(stripQuotes(toks[0]!));
@@ -183,7 +194,7 @@ function segKind(seg: string): SegKind | null {
 
 const RIG_MSG_RE = /\brig\s+(send|broadcast|queue\s+(create|handoff|handoff-and-complete|update|claim|block|resolve|unclaim)|stream\s+emit)/;
 const RIG_BOARD_RE = /\brig\s+(queue|capture|seat|stream|watchdog|ps|status|view|health|parked|network|telemetry|events|usage|provider)\b|qitem-|\/api\/queue|queue_items|outbox|queue_transitions|watchdog_history/;
-const WRITE_RE = new RegExp(String.raw`open\([^)]*,\s*['"][wa]b?\+?['"]|write_text|write_bytes|\.write\(|shutil\.|os\.(replace|rename|remove|unlink|makedirs)|git\s+(commit|push|add|merge|checkout|rebase)`
+const WRITE_RE = new RegExp(String.raw`open\([^)]*,\s*['"][wa]b?\+?['"]|write_text|write_bytes|\.write\(|shutil\.|os\.(replace|rename|remove|unlink|makedirs)|git(\s+-[Cc]\s+\S+)*\s+(commit|push|add|merge|checkout|rebase)`
   + String.raw`|sed\s+-i|tee\s|json\.dump\(|rm\s+-|\bmv\s|\bcp\s|launchctl|systemctl|docker|podman|\bnpm\s|pytest|vitest|kill\s|os\.system|subprocess\.(run|call|Popen)\(\s*\[?\s*['"](git|npm|node|launchctl|kill|rm|mv|cp|ssh)`
   + String.raw`|curl\s+[^\n]*(-X\s*(POST|PUT|PATCH|DELETE)|\s-d\s)|(^|[\s;|&])\d?>>?\s*[~/\w.$"']`, "m");
 const READ_NAME_RE = /check|status|show|list|read|report|audit|scan|probe|inspect|verify|diff|count|stat|get|dump|summar|analy|query|find|search|grep|print|view|tail|watch|poll|monitor|measure/i;
@@ -333,8 +344,32 @@ function codexExecCmds(code: string): string[] {
   return out;
 }
 
+// Rules v2.1: a Codex shell call is read by its command, the same way as a Claude Bash command.
+const CODEX_SHELL_NAMES = new Set(["exec_command", "shell", "shell_command", "container.exec", "local_shell"]);
+/** Python's shlex.quote for an argument that holds whitespace (the reference joins an argument list this way). */
+const shQuote = (x: string) => `'${x.replaceAll("'", `'"'"'`)}'`;
+/** The command of a Codex shell call: {"cmd": "..."} or {"command": "..." | ["bash", "-lc", "..."]}, as JSON text or an object. */
+export function codexShellCommand(args: unknown): string {
+  let a: unknown;
+  try { a = typeof args === "string" ? JSON.parse(args) : (args ?? {}); } catch { return ""; }
+  if (!a || typeof a !== "object" || Array.isArray(a)) return "";
+  const o = a as Record<string, unknown>;
+  const c = o.cmd || o.command || "";
+  if (Array.isArray(c)) {
+    const xs = c.map((x) => String(x));
+    if (xs.length >= 3 && ["bash", "sh", "zsh"].includes(basename(xs[0]!)) && xs[1]!.startsWith("-") && xs[1]!.includes("c")) return xs[2]!;
+    return xs.map((x) => (/\s/.test(x) ? shQuote(x) : x)).join(" ");
+  }
+  return String(c);
+}
+
 function codexItemKinds(p: Record<string, unknown>): ToolKind[] {
   const t = p.type, name = String(p.name ?? "");
+  if (t === "local_shell_call" || (t === "function_call" && CODEX_SHELL_NAMES.has(name))) {
+    const cmd = codexShellCommand(t === "local_shell_call" ? p.action : p.arguments);
+    const ks = cmd ? bashKinds(cmd) : [];
+    return ks.length ? ks : ["script_read"];
+  }
   if (t === "custom_tool_call") {
     if (name === "exec") {
       const ks: ToolKind[] = [];
@@ -385,7 +420,7 @@ export function createCodexRolloutParser(): TranscriptParser {
         pending = [];
         return;
       }
-      if (t === "response_item" && (pt === "custom_tool_call" || pt === "function_call")) { pending.push(...codexItemKinds(p)); return; }
+      if (t === "response_item" && (pt === "custom_tool_call" || pt === "function_call" || pt === "local_shell_call")) { pending.push(...codexItemKinds(p)); return; }
       if (t === "event_msg" && pt === "token_count") {
         const info = rec(p.info), lu = rec(info.last_token_usage), tot = rec(info.total_token_usage).total_tokens;
         if (Object.keys(lu).length === 0 || tot === undefined || tot === null || tot === lastTotal) return;
