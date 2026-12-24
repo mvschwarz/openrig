@@ -729,6 +729,36 @@ describe("context-report grant scope", () => {
     expect(f.grants.activeForNode(f.node.id)?.grantId).toBe(launch.grantId);
   });
 
+  it("fillLateLaunchRecord bounds cleanup even when no late record ever arrives", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const bootstrapKey = runGrantBootstrapKey(launch.grantId);
+    launch.dispatched();
+    await launch.finish(false, { identityUnconfirmed: true });
+    expect(env.has(bootstrapKey)).toBe(true);
+    f.sessions.judgeContextGrantDelivery = (nodeId) => judgeContextGrantDelivery(f.db, tmux as never, nodeId, "dev-ctx@ctx-rig").then(() => {});
+    // No launch-result file is ever recorded: the launcher truly never supplies an identity, not just slowly.
+    const issuedAt = Date.parse(f.grants.get(launch.grantId)!.issuedAt);
+    const stillEarly = () => new Date(issuedAt + 5 * 60_000);
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx", stillEarly)).toBe(false);
+    expect(env.has(bootstrapKey)).toBe(true);
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    const pastBound = () => new Date(issuedAt + 11 * 60_000);
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx", pastBound)).toBe(true);
+    expect(f.grants.get(launch.grantId)?.revokedAt).toBeTruthy();
+    expect(f.grants.get(launch.grantId)?.revokeReason).toBe("credential_not_received");
+    expect(env.has(bootstrapKey)).toBe(false);
+  });
+
   it("revokes a kept context credential at the late bind when it was never delivered", async () => {
     // No acknowledgement: the credential never reached the runner. A late identity must not
     // bind it to a seat that cannot report.

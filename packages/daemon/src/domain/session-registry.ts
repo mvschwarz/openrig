@@ -4,6 +4,9 @@ import { monotonicFactory } from "ulid";
 import { randomUUID } from "node:crypto";
 
 const ulid = monotonicFactory();
+/** How long a pending context grant may go without any late launch record before
+ *  fillLateLaunchRecord treats "no record" as "never arriving" and bounds its cleanup anyway. */
+const NEVER_ARRIVES_BOUND_MS = 10 * 60_000;
 import type { Session, Binding } from "./types.js";
 import { boundSessionNameProblem, validateSessionName } from "./session-name.js";
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
@@ -930,12 +933,24 @@ export class SessionRegistry {
   /** #4551: this session's own late launcher record, read through the launch-result checks into an empty token only: the
    *  snapshot refresher's read, and a handover's or fresh launch's before its snapshot. False when there's no record file,
    *  the record is another attempt's or another harness's, or the session already has a token. A filled record binds the
-   *  late identity, which is when a pending run-bound context credential activates. */
-  fillLateLaunchRecord(sessionId: string, harness: string): Promise<boolean> {
+   *  late identity, which is when a pending run-bound context credential activates.
+   *
+   *  A launcher that never writes a record at all leaves a kept credential's bootstrap cleanup
+   *  unbound, since nothing else ever calls bindLateIdentity for it - the periodic refresh that calls this every
+   *  tick is the only thing that still runs. Past NEVER_ARRIVES_BOUND_MS since a pending grant's issuance, bind
+   *  anyway, so judgeContextGrantDelivery's own bounded cleanup still runs instead of leaving the bootstrap key in
+   *  the tmux session env indefinitely. The bound is generous: wide enough that a merely slow (not absent)
+   *  launcher's own eventual record still wins first. */
+  fillLateLaunchRecord(sessionId: string, harness: string, now: () => Date = () => new Date()): Promise<boolean> {
     const file = this.getLaunchResultFile(sessionId);
     const read = file ? readLaunchResult(launchAttemptAt(file), harness) : undefined;
     const filled = read?.ok === true && this.fillLauncherReportedToken(sessionId, `community:${harness}`, read.nativeRef);
-    if (!filled) return Promise.resolve(false);
+    if (filled) return this.bindLateIdentity(sessionId);
+    const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
+    if (!row) return Promise.resolve(false);
+    const overdue = new ActivityGrantStore(this.db).pendingContextGrantsForNode(row.node_id)
+      .some((grant) => now().getTime() - Date.parse(grant.issuedAt) >= NEVER_ARRIVES_BOUND_MS);
+    if (!overdue) return Promise.resolve(false);
     return this.bindLateIdentity(sessionId);
   }
 
