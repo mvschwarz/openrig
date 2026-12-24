@@ -368,6 +368,15 @@ describe("send --host (http branch)", () => {
     expect((h.calls[0]!.body as Record<string, unknown>).verify).toBe(true);
   });
 
+  it("--verify on a remote send its agent reported taking says so, not that the render was confirmed", async () => {
+    const h = mockClient(() => ({ status: 200, data: { verified: true, outcome: "delivered", submission: "reported" } }));
+    const cmd = sendCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig", "hello", "--verify"], { from: "user" });
+    expect(captured.stdoutLines).toContain("Verified: yes");
+    expect(captured.stdoutLines).toContain("Delivery: delivered (the agent reported taking it)");
+    expect(captured.stdoutLines.join("\n")).not.toContain("render confirmed");
+  });
+
   it("--verify with no remote verdict field prints Verified: no (no local invention)", async () => {
     const h = mockClient(() => ({ status: 200, data: {} }));
     const cmd = sendCommand(httpDeps(h));
@@ -525,11 +534,12 @@ describe("send --host (http branch)", () => {
   });
 
   it("unknown --host: structured unknown-host with the sugar hint appended when the target was 3-part-shaped", async () => {
-    // 0.8.2: an unknown location reads this machine's network bindings first; with none, today's behaviour.
+    // An explicit --host is the transport choice: the address goes to that host unchanged and this machine's network bindings
+    // aren't read, as before 0.8.2. Red before: an unknown location read them first, even with --host.
     const h = mockClient((call) => call.path === "/api/network/bindings" ? { status: 200, data: { bindings: [] } } : { status: 200, data: {} });
     const cmd = sendCommand(httpDeps(h));
     await cmd.parseAsync(["--host", "ghost", "dev-impl@my-rig@nope", "hello"], { from: "user" });
-    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /api/network/bindings"]);
+    expect(h.calls.map((c) => `${c.method} ${c.path}`)).toEqual([]);
     const err = captured.stderrLines.join("\n");
     expect(err).toContain("host=ghost");
     expect(err).toContain("no registered host 'nope'");
@@ -677,6 +687,15 @@ describe("transcript --host (net-new, CLI-direct GET)", () => {
     expect(h.calls.map((c) => c.path)).toEqual(["/api/network/bindings", "/api/transcripts/dev-impl%40my-rig/grep?pattern=hit"]);
     expect(captured.stdoutLines).toContain("hit one");
     expect(captured.stdoutLines).toContain("hit two");
+  });
+
+  it("an empty --grep takes precedence over --tail on the selected host", async () => {
+    const h = mockClient(() => ({ status: 200, data: { matches: ["first line", "last line"] } }));
+    const cmd = transcriptCommand(httpDeps(h));
+    await cmd.parseAsync(["--host", "vps-b", "dev-impl@my-rig", "--tail", "1", "--grep", ""], { from: "user" });
+    expect(h.calls[0]!.path).toBe("/api/transcripts/dev-impl%40my-rig/grep?pattern=");
+    expect(captured.stdoutLines).toEqual(["[via host=vps-b (http://vps-b:7433)]", "first line", "last line"]);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it("ssh host: the structured transport-requirement error (http-only verb, never silent)", async () => {

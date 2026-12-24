@@ -2236,7 +2236,8 @@ describe("SessionTransport", () => {
 
     expect(result.ok).toBe(true);
     expect(result.warning).toContain("target pane appears mid-task");
-    expect(capture).toHaveBeenCalledTimes(1);
+    // The readiness check's read, then one more just before the Enter: a seat mid-turn can show a dialog meanwhile.
+    expect(capture).toHaveBeenCalledTimes(2);
     expect(sendTextSpy).toHaveBeenCalledTimes(1);
   });
 

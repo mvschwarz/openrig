@@ -341,7 +341,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
     const ic = l ? locIcon(l) : treeIcon(node.kind === "person" ? "people" : "agents");
     const head = row(b, { key, toggle: kids.length ? on : undefined, controls: g, ic, label: html`<b>${node.name}</b>`, text: node.name, sub: l?.sub ?? "", count: kids.length || "",
       href: l ? agentsLink({ scope: scopeKey.loc(l.key) }) : node.kind === "person" ? "/people" : agentsLink(), current: !!l && scope.kind === "loc" && scope.loc === l.key });
-    return html`${head}<div class="or-tree-group" id=${g} ?hidden=${!on}>${kids.map((/** @type {any} */ k) => k.kind === "machine" ? draw(k, b + 1) : seatRow(b + 1, k.state, node.kind === "apps" ? k.state.whose && k.state.whose !== "yours" ? k.state.whose : appName(k.state.app) : appName(k.state.app)))}</div>`;
+    return html`${head}<div class="or-tree-group" id=${g} ?hidden=${!on}>${kids.map((/** @type {any} */ k) => k.kind === "machine" ? draw(k, b + 1) : seatRow(b + 1, k.state, node.kind === "apps" ? k.state.whose && k.state.whose !== "yours" ? k.state.whose : k.state.place ? k.state.place : appName(k.state.app) : appName(k.state.app)))}</div>`;
   };
   const locRows = topo.nodes.map((n) => draw(n, 0));
   return html`<nav class="or-tree" aria-label=${label}>${row(0, { key: "all", ic: treeIcon("agents"), label: html`<b>${LWORDS.allAgents}</b>`, text: LWORDS.allAgents, count: model.rows.length,
@@ -472,7 +472,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   if (r.net && /^[rh]:/.test(r.loc)) return [app, locName].filter(Boolean).join(" · ");
   if (r.net) {
     const whose = r.whose === "yours" ? "yours" : r.whose === "shared" ? "shared" : r.whose ? `${r.whose}'s` : "";
-    const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? "on another computer" : "";
+    const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
     return [app, what].filter(Boolean).join(" · ");
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·

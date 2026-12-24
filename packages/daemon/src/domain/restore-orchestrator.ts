@@ -3,7 +3,7 @@ import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObser
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
 import { observeSolePane } from "./pane-binding-observation.js";
 import { automaticRestoreOverrides, type AutomaticSeatReplacement } from "./existing-rig-restore.js";
-import { captureKernelRestoreWitness, probeInterruptedKernelRestore, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
+import { captureKernelRestoreWitness, probeInterruptedKernelRestore, seatWasReleased, type InterruptedKernelRestore, type KernelRestoreSeat, type KernelRestoreWitness } from "./kernel-restore-recovery.js";
 import { restoreRuntimeCompatibilityError } from "./restore-runtime-compatibility.js";
 import { leftAttachedReason, restorePermissionSeat } from "./restore-plan-preview.js";
 import { planRestorePermission, type RestorePermissionPreview } from "./permission-account.js";
@@ -164,8 +164,9 @@ export function rollupRestoreRigResult(nodes: RestoreNodeResult[]): RestoreRigRe
   // L3: `attention_required` is non-terminal failure (alive but blocked on
   // operator action). It rolls up as `partially_restored`. `operator_recovered`
   // is a clean post-reconciliation outcome and rolls up like `resumed`.
-  const allFailed = nodes.every((node) => node.status === "failed");
-  if (allFailed) return "failed";
+  // A seat left in its external attachment wasn't launched, so it doesn't soften a restore whose every launch failed.
+  const launched = nodes.filter((node) => node.status !== "left_attached");
+  if (launched.length > 0 && launched.every((node) => node.status === "failed")) return "failed";
   // A seat running without part of its guidance keeps its own status; the rig isn't fully restored.
   if (nodes.some((node) => (node.guidanceGaps?.length ?? 0) > 0)) return "partially_restored";
   // A seat left in its external attachment wasn't restored here: the rig isn't fully restored, and the seat says why.
@@ -615,11 +616,23 @@ export class RestoreOrchestrator {
       // A seat a person stopped before its first start is kept down the same way, unless this restore names it
       // with --fresh or replaces it. It's matched by its live node, so a replacement sharing the name isn't kept down.
       const stoppedBeforeStart = new Map<string, string>();
+      const stoppedAfterStart = new Map<string, string>();
+      const stoppedCurrent = opts?.preserveStoppedInitial
+        ? assessSnapshotCurrentOccupants(this.db, rig, snapshot, true).keptDownNodeIds : new Set<string>();
       for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
         if (drainedByLogicalId.has(current.logicalId) || selectedIds.has(current.id) || opts?.freshLogicalIds?.includes(current.logicalId)) continue;
         if (stopBeforeStart(this.db, current.id)) stoppedBeforeStart.set(current.logicalId, current.id);
+        else if (stoppedCurrent.has(current.id)) stoppedAfterStart.set(current.logicalId, current.id);
       }
-      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart]);
+      // Daemon start brings back what a reboot took down, not a seat someone unclaimed: launching it would resume a
+      // conversation OpenRig was told to let go of. A person's own restore of the stopped rig still brings it back.
+      const unclaimed = new Map<string, string>();
+      if (opts?.automatic) {
+        for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
+          if (seatWasReleased(this.db, this.sessionRegistry, current.id)) unclaimed.set(current.logicalId, current.id);
+        }
+      }
+      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart, ...stoppedAfterStart, ...unclaimed]);
       const keptLogicalIds = [...keptDownByLogicalId.keys()];
       const checked = validatePreRestore(snapshot.data, {
         fsOps: opts?.fsOps,
@@ -667,7 +680,10 @@ export class RestoreOrchestrator {
       ]);
       const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
         .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
-          reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started" : "drained pool agent, not started" }));
+          reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
+            : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
+            : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
+          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rig.rig.name} ${current.logicalId}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -803,9 +819,12 @@ export class RestoreOrchestrator {
         restoreWarnings.push(`Restore: ${kept.logicalId} was stopped before its first start, so restore didn't start it. `
           + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
       }
+      for (const kept of keptDown.filter((kept) => stoppedAfterStart.has(kept.logicalId))) {
+        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName));
+      }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).
-      const drainedKept = keptDown.filter((kept) => !stoppedBeforeStart.has(kept.logicalId));
+      const drainedKept = keptDown.filter((kept) => drainedByLogicalId.has(kept.logicalId) && !unclaimed.has(kept.logicalId));
       if (nothingToLaunch && drainedKept.length > 0) {
         restoreWarnings.push(`Restore: nothing to launch: ${drainedKept.map((kept) => kept.logicalId).join(", ")} `
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `
