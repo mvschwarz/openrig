@@ -515,7 +515,10 @@ export class ContextUsageStore {
     if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "terminal", "stub"].includes(seat.runtime)) return null;
     if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
     const grants = new ActivityGrantStore(this.db);
-    if (grants.activeForNode(nodeId)?.scope !== "context_report") {
+    // An active grant of either scope already proves this node is authorized to report; a preset edited to
+    // context_reports since that grant was issued doesn't retroactively revoke it (that applies on the next
+    // launch, via revokeUnoptedContextGrants). Only a genuinely missing grant falls back to the current preset.
+    if (!grants.activeForNode(nodeId)) {
       const preset = loadCommunityHarnessPreset(seat.runtime);
       if (preset.ok && preset.preset.contextReports) return this.unknownUsage("credential_unavailable");
     }

@@ -189,7 +189,12 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
 
   private async launchPreset(binding: NodeBinding, session: string, preset: CommunityHarnessPreset, resumeRef: string | undefined, beforeInput?: () => void,
     onSent?: () => void, launcherPrefix = "", beforeNativeDispatch?: () => boolean): Promise<HarnessLaunchResult> {
-    if (preset.namesConversation) return this.launchNamed(binding, session, preset.command, resumeRef, beforeInput, onSent, launcherPrefix, beforeNativeDispatch);
+    if (preset.namesConversation) {
+      const named = await this.launchNamed(binding, session, preset.command, resumeRef, beforeInput, onSent, launcherPrefix, beforeNativeDispatch);
+      // A refused dispatch doesn't retire the previous run's credential (mirrors the non-named path below).
+      if (named.ok && !preset.runner && !preset.contextReports && !binding.runtimeSwitchFrom) this.deps.revokeUnoptedContextGrants?.(binding.nodeId, "preset_opt_out");
+      return named;
+    }
     let attempt: LaunchAttempt | undefined;
     let authority: RunnerGrantLaunch | undefined;
     let launchSucceeded = false;

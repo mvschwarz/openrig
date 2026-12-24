@@ -165,6 +165,43 @@ describe("context-report grant scope", () => {
     }
   });
 
+  it("reads a runner grant's live observation even after the preset edits to context_reports", () => {
+    const dir = mkdtempSync(join(tmpdir(), "context-report-edited-preset-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const presets = join(dir, "community-harnesses");
+    mkdirSync(presets);
+    // The preset on disk now says context_reports: true - as if it were edited after the grant below was issued.
+    writeFileSync(join(presets, "synth.yaml"), "format: 1\nname: synth\ncommand: synth-launch\nmaintainer: Example\nlimits: []\nlaunch_result: true\ncontext_reports: true\n");
+    const previous = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = dir;
+    try {
+      const db = createFullTestDb();
+      cleanups.push(() => db.close());
+      const rigs = new RigRepository(db);
+      const rig = rigs.createRig("edited-rig");
+      const node = rigs.addNode(rig.id, "dev.edited", { runtime: "synth" });
+      const sessions = new SessionRegistry(db);
+      const session = sessions.registerSession(node.id, "dev-edited@edited-rig");
+      const generation = sessions.currentOccupantTenure(node.id)!.generationUuid;
+      db.prepare("INSERT INTO bindings (id,node_id,tmux_session,tmux_pane) VALUES ('b',?,'dev-edited@edited-rig','%1')").run(node.id);
+      db.prepare("UPDATE sessions SET agent_app='synth', agent_runner=0 WHERE id=?").run(session.id);
+      const grants = new ActivityGrantStore(db);
+      // Issued with the default ("runner") scope - as if the preset still said runner: true at issue time.
+      const issued = grants.issue({ nodeId: node.id, generation, issuedBy: "test",
+        run: { runId: "run-1", sessionId: session.id, binding: { runtime: "synth", runner: 0, pane: "%1", panePid: 101 } } });
+      expect(grants.activate(issued.grantId)).toBe(true);
+      expect(grants.get(issued.grantId)?.scope).toBe("runner");
+      const store = new ContextUsageStore(db, { stateDir: join(dir, "state"),
+        runnerObservations: { getRunnerObservation: () => ({ report: { grantId: issued.grantId,
+          observations: { context: { usedPercentage: 42, windowTokens: 1000 } } } as never }) } });
+      const result = store.getForNode(node.id, session.sessionName);
+      expect(result.reason).not.toBe("credential_unavailable");
+      expect(result.usedPercentage).toBe(42);
+    } finally {
+      if (previous === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previous;
+    }
+  });
+
   it("feeds the watchdog the current reading, including a stale one and a window-less count", () => {
     const f = grantFixture("zero");
     expect(f.grants.activate(f.issued.grantId)).toBe(true);
@@ -324,6 +361,21 @@ describe("context-report grant scope", () => {
     const tmux = { sendShellCommand: async () => ({ ok: true }) };
     const adapter = new CommunityHarnessRuntimeAdapter("ctx", { tmux: tmux as never, presetsDir: () => dir,
       launchResultRoot: () => join(dir, "results"), launchResultWait: { timeoutMs: 40, intervalMs: 10 },
+      revokeUnoptedContextGrants: (nodeId: string, reason: string) => f.grants.revokeContextScopeForNode(nodeId, reason) });
+    const result = await adapter.launchHarness({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", launchGeneration: "g2" } as never,
+      { name: "dev-ctx@ctx-rig" });
+    expect(result.ok).toBe(true);
+    const grant = f.grants.get(f.issued.grantId);
+    expect(grant?.revokedAt).toBeTruthy();
+    expect(grant?.revokeReason).toBe("preset_opt_out");
+  });
+
+  it("revokes an earlier context_report grant at a fresh named-conversation launch without the opt-in", async () => {
+    const f = grantFixture("zero");
+    expect(f.grants.activate(f.issued.grantId)).toBe(true);
+    const dir = presetDir("names_conversation: true\n");
+    const tmux = { sendShellCommand: async () => ({ ok: true }) };
+    const adapter = new CommunityHarnessRuntimeAdapter("ctx", { tmux: tmux as never, presetsDir: () => dir,
       revokeUnoptedContextGrants: (nodeId: string, reason: string) => f.grants.revokeContextScopeForNode(nodeId, reason) });
     const result = await adapter.launchHarness({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", launchGeneration: "g2" } as never,
       { name: "dev-ctx@ctx-rig" });
