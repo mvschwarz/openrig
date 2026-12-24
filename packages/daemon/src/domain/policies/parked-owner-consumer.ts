@@ -41,6 +41,7 @@ export interface ParkedSeatDiagnosisView {
     backgroundWork?: { observedAt: string } | null;
   };
   obligations: {
+    complete?: boolean;
     items: Array<{ qitemId: string; state: string; summary: string | null }>;
     /** `wake.blockerLoop` (#4712): the row's blocker waits in a loop of rows blocked on each other. */
     held: Array<{ qitemId: string; healthy: boolean; blockedOn?: string | null; wake?: ParkWakeDiagnosis | null }>;
@@ -840,9 +841,12 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 s.activity.value === "idle-at-prompt" &&
                 s.activity.needsInput.count === 0 &&
                 !/usage.?limit/i.test(s.activity.needsInput.reason ?? "") &&
+                s.obligations.complete !== false &&
                 s.obligations.items.length === 0 &&
                 s.obligations.held.length > 0 &&
-                s.obligations.held.every((h) => h.healthy === true);
+                s.obligations.held.every(
+                  (h) => h.healthy === true && !h.wake?.blockerLoop?.length && !h.wake?.blockerLoopUnavailable,
+                );
               if (!isDependencyWaitCandidate(seat)) return undefined;
 
               // Recheck current obligation states and hold health after any between-seat yield: a diagnosed held row

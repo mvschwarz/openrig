@@ -1299,4 +1299,92 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(h.deliveries[0]!.message).toContain(secondaryId!);
     expect(h.deliveries[0]!.message).not.toContain(primaryId!);
   });
+
+  it("defers the soft reminder when obligation diagnosis is incomplete (capped)", async () => {
+    let capLimit = 1;
+    const h = make({
+      extraDeps: {
+        diagnoseRig: () =>
+          diagnoseRigParked(
+            {
+              getSeatState: () => seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 10 * 60_000).toISOString()),
+              listOpenObligations: (destination) => ({ rows: h.repo.listOpenObligations(destination, capLimit), limit: capLimit }),
+              getParkWake: (qitemId) => h.repo.getParkWakeStatus(qitemId),
+              servedByOwnReminder: (qitemId) => h.repo.parkWakeServedByOwnReminder(qitemId),
+            },
+            [{ seatNodeId: "node-owner", sessionName: OWNER }],
+          ) as never,
+        diagnoseSeat: (seat) =>
+          diagnoseSeatParked(
+            {
+              getSeatState: () => seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 10 * 60_000).toISOString()),
+              listOpenObligations: (destination) => ({ rows: h.repo.listOpenObligations(destination, capLimit), limit: capLimit }),
+              getParkWake: (qitemId) => h.repo.getParkWakeStatus(qitemId),
+              servedByOwnReminder: (qitemId) => h.repo.parkWakeServedByOwnReminder(qitemId),
+            },
+            seat,
+          ) as never,
+      },
+    });
+    // One healthy held wait hitting the read cap (rows.length === limit -> complete: false)
+    // must not claim "no actionable work" because older pending rows could sit past the cap.
+    const { waitingId } = await createBlockedOnTask(h.repo, { continuation: "merge once ready" });
+    expect((await h.tick()).outcome.action).toBe("skip");
+    expect(h.deliveries).toHaveLength(0);
+
+    // Once the diagnosis read is complete (rows.length < limit -> complete: true), the reminder sends.
+    capLimit = 500;
+    const sent = await h.tick();
+    expect(sent.outcome.action).toBe("send");
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]!.message).toContain(waitingId);
+  });
+
+  it("excludes known blocker loops from dependency-wait reminders even when a live timer keeps the hold healthy", async () => {
+    const h = make({ contextYaml: "  owner_min_interval_s: 0\n" });
+    const { waitingId, depId } = await createBlockedOnTask(h.repo, {
+      wakeAfterSeconds: 3600,
+      continuation: "resume after dependency",
+    });
+    // Close the cycle: depId waits back on waitingId while waitingId still has its live timer.
+    h.repo.update({
+      qitemId: depId,
+      actorSession: REVIEWER,
+      state: "blocked",
+      blockedOn: waitingId,
+      transitionNote: "waiting back on owner",
+    });
+
+    // Preserve timer liveness and parked-health semantics (#4712): the seat stays healthy and not parked.
+    const diag = h.diagnoseOwner();
+    expect(diag.parked).toBe(false);
+    expect(diag.obligations.held).toHaveLength(1);
+    expect(diag.obligations.held[0]).toMatchObject({
+      qitemId: waitingId,
+      healthy: true,
+      wake: expect.objectContaining({
+        kind: "timer",
+        live: true,
+        blockerLoop: expect.arrayContaining([waitingId, depId]),
+      }),
+    });
+
+    // Despite the live timer keeping the hold healthy, a known blocker loop must not get a soft dependency-wait reminder.
+    expect((await h.tick()).outcome.action).toBe("skip");
+    expect(h.deliveries).toHaveLength(0);
+
+    // Positive control: once the loop is broken while keeping the live timer, the reminder sends normally.
+    h.repo.update({
+      qitemId: depId,
+      actorSession: REVIEWER,
+      state: "blocked",
+      blockedOn: "external:ci",
+      transitionNote: "waiting on CI instead",
+    });
+    expect(h.diagnoseOwner().obligations.held[0]?.wake?.blockerLoop).toBeUndefined();
+    const sent = await h.tick();
+    expect(sent.outcome.action).toBe("send");
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]!.message).toContain(waitingId);
+  });
 });
