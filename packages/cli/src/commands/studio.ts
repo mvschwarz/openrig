@@ -28,7 +28,7 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     const path = `/api/studio/apps/${encodeURIComponent(app)}/${verb}${query ? `?${query}` : ""}`;
     let res: { status: number; data: unknown };
     try {
-      // The daemon's route sits behind the operator bearer, as Mission Control's writes do.
+      // The route takes the seat as a seat's queue writes do; the operator bearer goes too when this caller has one.
       const { operatorAuthHeaders } = await import("../client.js");
       const options = { headers: operatorAuthHeaders() };
       res = payload === undefined ? await (await connect()).get(path, options) : await (await connect()).post(path, payload, options);
@@ -58,6 +58,24 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     .option("--since <gen>", "With no body: changes after this generation")
     .action((app: string, body: string | undefined, opts: { since?: string }) =>
       run(app, "focus", body, body === undefined && opts.since ? `since=${encodeURIComponent(opts.since)}` : undefined));
+  // App context for an agent, through the contract and no new route: what the app shows and what the person has selected (its focus
+  // record's view and selection, written by the app) and where its drive stands (the newest op and the one the app applied).
+  studio.command("context")
+    .description("Read what an app is showing and what the person has selected (its focus), and where its drive stands, in one answer")
+    .argument("<app>", "The app's id")
+    .action(async (app: string) => {
+      const read = async (verb: "focus" | "drive") => {
+        const { operatorAuthHeaders } = await import("../client.js");
+        const res = await (await connect()).get(`/api/studio/apps/${encodeURIComponent(app)}/${verb}`, { headers: operatorAuthHeaders() });
+        const data = res.data as { ok?: boolean; why?: string; error?: string; message?: string } | null;
+        if (res.status >= 400 || data?.ok === false) throw new Error(data?.why ?? data?.error ?? data?.message ?? `Studio refused it (${res.status}).`);
+        return data;
+      };
+      try {
+        const [focus, drive] = await Promise.all([read("focus"), read("drive")]);
+        console.log(JSON.stringify({ app, focus, drive }));
+      } catch (error) { console.error((error as Error).message); process.exitCode = 1; }
+    });
   studio.command("annotate")
     .description("Write an app's marks for one scope, as the app contract's { scope, records }; it replaces that scope's marks")
     .argument("<app>", "The app's id")
