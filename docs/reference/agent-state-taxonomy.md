@@ -31,11 +31,13 @@ to have exited (identity reason `pane_exited`) reads `exited`, with `startupStat
 record is running but the LIFECYCLE is `attention_required` (for example, the seat's startup or restore needs
 attention, or OpenRig can't confirm the pane's process as the seat's runtime, such as a bare shell), its human
 output reads `Session: needs attention`, as `rig ps` reads `att`.
-A recorded-running seat whose tmux server doesn't answer (a tmux call ended at its 30 s deadline and a 5 s check got
-no answer either) has the LIFECYCLE `not_answering`. `rig ps` shows its rig's STATUS and LIFECYCLE as `not answering`
+A recorded-running seat whose tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none
+either) has the LIFECYCLE `not_answering`. `rig ps` shows its rig's STATUS and LIFECYCLE as `not answering`
 and doesn't count it as RUNNING. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
 and a `Terminal` line, and `rig seat status` reads `Session: not answering`. It isn't evidence that the seat stopped.
-While it lasts, a send ends before typing anything and says so, and queued work waits until the server answers.
+While it lasts, a send that hasn't typed anything yet ends and says so, a send that meets it while typing says its
+paste or Enter is unconfirmed (the next send reads the input box before it types), and queued work waits until the
+server answers. A slow server whose calls keep getting answers doesn't read as not answering.
 Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
 command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
 `{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It

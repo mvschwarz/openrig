@@ -84,8 +84,8 @@ export function wireTerminalReachability(opts: {
     // The adapter's own probe reports to the record (serverObserver) with tmux's one-line diagnostic. A classified
     // no-server answer keeps the loss (with the diagnostic the observer just recorded); any other tmux error throws out
     // of probeSession, which the record reads as an unreadable probe.
-    // A server the adapter's quick check still gets no answer from (after the probe's client ended at its deadline, or
-    // before the probe while the server reads not answering) is still not answering: the loss stays, and so does the hold.
+    // A server that answers neither the probe nor a quick check (the adapter ended the probe's client, or refused the
+    // probe while the server read not answering) is still not answering: the loss stays, and so does the hold.
     probe: async (): Promise<TerminalServerObservation> => {
       let probe: Awaited<ReturnType<typeof adapter.probeSession>>;
       try {

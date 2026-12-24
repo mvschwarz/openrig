@@ -1443,7 +1443,9 @@ Exit codes:
         for (let i = 0; i < widths.length; i++) widths[i] = widths[i]! - RIG_COLUMN_SEPARATOR.length;
       }
       // STATUS and LIFECYCLE are never cut: "not answering" is wider than their usual values.
-      for (const i of [6, 7]) for (const row of rows) widths[i] = Math.max(widths[i]!, stringWidth(row[i]!));
+      for (const i of [headers.indexOf("STATUS"), headers.indexOf("LIFECYCLE")]) {
+        for (const row of rows) widths[i] = Math.max(widths[i]!, stringWidth(row[i]!));
+      }
       console.log(padRigRow(headers, widths));
       for (const row of rows) console.log(padRigRow(row, widths));
       const anyArchivedShown = humanList.some((e) => e.isArchived);

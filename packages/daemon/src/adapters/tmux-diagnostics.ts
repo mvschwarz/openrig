@@ -3,6 +3,16 @@ export const TMUX_DEADLINE_MARK = "tmuxDeadlineMs";
 /** Set by the tmux adapter on an error once a quick check confirmed the server doesn't answer: when, and why. */
 export const TMUX_NOT_ANSWERING_MARK = "tmuxNotAnswering";
 
+/** The input writes the tmux exec fences on their own client being alive (execArgvCommand). */
+export const FENCED_WRITE_COMMANDS: ReadonlySet<string> = new Set(["paste-buffer", "send-keys"]);
+
+/** The commands whose call the adapter may end early when its server doesn't answer: reads, the fenced writes and their
+ *  buffer steps. Any other command (a launch, a kill, a respawn, a source-file) keeps its full deadline: ended early, it
+ *  could still run whenever tmux answers again. */
+export const EARLY_END_COMMANDS: ReadonlySet<string> = new Set([...FENCED_WRITE_COMMANDS, "load-buffer", "delete-buffer",
+  "has-session", "list-sessions", "list-windows", "list-panes", "list-clients", "list-buffers", "display-message",
+  "capture-pane", "show-options", "show-window-options", "show-environment", "show-buffer"]);
+
 /** tmux didn't answer a client within its deadline, and the client was ended (the server may run its command later). */
 export function isTmuxDeadlineError(error: unknown): boolean {
   return typeof (error as Record<string, unknown> | null)?.[TMUX_DEADLINE_MARK] === "number";

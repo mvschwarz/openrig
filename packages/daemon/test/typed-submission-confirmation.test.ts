@@ -13,8 +13,10 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendOpts } from "../src/domain/session-transport.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { DeliveryGuardError } from "../src/domain/seat-delivery-guard.js";
 
 const SEAT = "dev-impl@my-rig";
+const UNSETTLED_WARNING = "OpenRig's earlier message to 'dev-impl@my-rig' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.";
 // Codex 0.171.0's footer in an 80-column pane with no client attached (captured on a TEST lane): the status line wraps.
 const CODEX_0171_STATUS = "  gpt-5.1-codex default · ~/project · OpenRig-generated identity context (not a\n  project task): d…";
 const CODEX_0171_HINT_EMPTY = "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view";
@@ -712,7 +714,48 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const after = await send(s, "check 9: reply pong9", undefined, () => true);
     expect(after).toMatchObject({ ok: true });
     expect(s.submitted).toEqual(["check 9: reply pong9"]);
-    expect(after.warning).toContain("OpenRig's earlier message to 'dev-impl@my-rig' may still be in its input box (its paste wasn't confirmed, and the box couldn't be read): this message may have joined it.");
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // A failed Enter leaves its text in the box for certain: over a box that can't be read once tmux answers, the next
+  // message is delivered with the same warning, not joined silently.
+  it("after a failed Enter, a box that can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {
+    const s = seat({ failedEnters: 1 });
+    const tmux = s.tmux as unknown as { capturePaneContent: ReturnType<typeof vi.fn> };
+    const first = await send(s, "check 10: reply pong10", undefined, () => true);
+    expect(first).toMatchObject({ ok: false, inputPhase: "written" });
+    tmux.capturePaneContent.mockImplementation(async () => "a screen with no input box on it\n");
+    const after = await send(s, "check 11: reply pong11", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // An Enter its own sender's check stopped (managed compaction cancelled meanwhile) is that sender's to deal with: it
+  // isn't recorded as OpenRig's leftover, so under transport.draft_delivery refuse the next send still refuses over it
+  // rather than submitting it.
+  it("an Enter stopped by the sender's own check leaves nothing that the next send submits", async () => {
+    const s = seat();
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> };
+    const paste = tmux.sendText.getMockImplementation()!;
+    let pasted = false;
+    tmux.sendText.mockImplementationOnce(async (target: string, text: string) => { const result = await paste(target, text); pasted = true; return result; });
+    const stopped = await send(s, "check 13: reply pong13", { beforeWrite: () => {
+      if (pasted) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
+    } }, () => false).catch((error: unknown) => ({ ok: false as const, error }));
+    expect(stopped).toMatchObject({ ok: false });
+    expect(s.state.composer).toBe("check 13: reply pong13");
+    const after = await send(s, "check 14: reply pong14", undefined, () => false);
+    expect(s.submitted).toEqual([]);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+  });
+
+  // Only a slash command is left unrecorded: a message that starts with a path is OpenRig's own text like any other.
+  it("a message that starts with a path, whose Enter failed, is submitted on its own before the next one", async () => {
+    const s = seat({ failedEnters: 1 });
+    await send(s, "/tmp/report.md is ready", undefined, () => true);
+    const after = await send(s, "check 12: reply pong12", undefined, () => true);
+    expect(s.submitted).toEqual(["/tmp/report.md is ready", "check 12: reply pong12"]);
+    expect(after).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
 });

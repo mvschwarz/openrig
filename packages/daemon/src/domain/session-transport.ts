@@ -2395,6 +2395,10 @@ function callerSignal(opts?: SendOpts): AbortSignal | undefined {
   return opts?.queueWake || opts?.committedOutboxIds ? undefined : opts?.signal;
 }
 
+/** A slash command for the agent's own harness (`/compact`, `/openrig-compact <id>`), not a message that starts with a
+ *  path. */
+const SLASH_COMMAND = /^\/[A-Za-z][\w:-]*(?:\s|$)/;
+
 /** A send ended before any input because the seat's tmux server doesn't answer (a quick check confirmed it): reported
  *  not delivered at once, instead of after each later call waits out its own deadline and the caller has given up. */
 function notAnsweringResult(sessionName: string, silent: { since: string; cause: string }): SendResult {
@@ -2667,8 +2671,9 @@ export class SessionTransport {
    *  lost, by node, so the next send to the same occupant can recognize it and submit it, not take it for a person's
    *  draft. Process memory only: after a daemon restart, such text is unattributed. */
   private readonly ownLeftovers = new Map<string, { occupant: string | null; text: string; pastedAt: number;
-    /** The paste's own write was unconfirmed (its tmux call didn't answer): whether it landed is settled by the next send. */
-    unconfirmedPaste?: true }>();
+    /** Not settled: the paste's own write was unconfirmed (its tmux call didn't answer), or its Enter failed or was never
+     *  sent, so whether the text sits in the box unsubmitted is read by the next send before it types. */
+    unsettled?: true }>();
   // Equivalent concurrent requests can share one conditional receipt. Its creator may finish before the last attempt.
   private readonly activeDeliveryAttempts = new Map<string, { count: number; created: boolean; mayHaveWritten?: boolean; settlementLost?: boolean; inputAttempts?: Map<symbol, boolean> }>();
 
@@ -4124,7 +4129,9 @@ export class SessionTransport {
     // Set once Enter went in on the leftover, confirmed or not, so a later cancellation doesn't say no input started.
     let ownLeftoverPressed = false;
     let ownLeftoverStillStaged = false;
-    const submitOwnLeftover = async (): Promise<boolean> => {
+    // `lastSawStaged`: the caller has just read this text in the box, so a look that then can't read it keeps the stop
+    // (stagedAfter's rule), and this message isn't typed onto it.
+    const submitOwnLeftover = async (lastSawStaged = false): Promise<boolean> => {
       ownLeftoverStillStaged = false;
       if (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return false;
       const nodeId = sessionMeta.nodeId;
@@ -4142,8 +4149,12 @@ export class SessionTransport {
         seen === "full" || seen === "collapsed" || (seen === "unreadable" && lastSawStaged);
       if (left.occupant !== this.currentOccupant(nodeId)) { this.ownLeftovers.delete(nodeId); return false; }
       const owned = await ownership();
-      // An unconfirmed paste stays OpenRig's while the box can't be read: no reading has settled whether it landed.
-      if (owned !== "own") { if (!(left.unconfirmedPaste && owned === "unreadable")) this.ownLeftovers.delete(nodeId); return false; }
+      // An unsettled record stays OpenRig's while the box can't be read: no reading has settled whether its text is there.
+      if (owned !== "own") {
+        if (left.unsettled && owned === "unreadable") ownLeftoverStillStaged = lastSawStaged;
+        else this.ownLeftovers.delete(nodeId);
+        return false;
+      }
       let watch: PromptSubmitWatch | null = null;
       try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName) : null; }
       catch { /* the box read below */ }
@@ -4275,8 +4286,8 @@ export class SessionTransport {
       };
     }
 
-    // The seat's tmux server stopped answering after the probe (a read since then ended at its deadline, and a quick
-    // check got no answer): nothing has been typed, so the send ends here and says so, before the next steps each wait
+    // The seat's tmux server stopped answering after the probe (a read since then got no answer, and a quick check got
+    // none either): nothing has been typed, so the send ends here and says so, before the next steps each wait
     // out a deadline of their own and its caller gives up. A check that answers or can't tell lets the send go on.
     const notAnswering = async (): Promise<SendResult | null> => {
       if (typeof this.tmuxAdapter.stillNotAnswering !== "function") return null;
@@ -4716,22 +4727,22 @@ export class SessionTransport {
         ...(waitMode ? waitEvidence : {}),
         error: `OpenRig couldn't submit its earlier message in '${sessionName}'; it was still in the input box when OpenRig last read it. This new message was not typed. Inspect the earlier message before retrying.` });
     }
-    // An earlier paste to this occupant whose tmux call didn't answer (its client was ended; the write was fenced, see
-    // execArgvCommand) ran before then or never will, and tmux runs commands in order, so once this read answers its
-    // outcome shows in the box. Exactly that text there is submitted on its own first (#14), so the two never arrive as
-    // one; a clear box means it never landed. A box that can't be read, from a server that answers, settles nothing:
-    // this message is delivered and the result says it may join the earlier one. A server that doesn't answer ends the
-    // send below, with nothing typed and the record kept.
+    // An earlier message to this occupant that may sit in the box unsubmitted: its paste's tmux call didn't answer, or its
+    // Enter failed or was never sent. tmux runs commands in order, so once this read answers, an earlier paste that was
+    // going to run has run, and its outcome shows in the box. Exactly that text there is submitted on its own first
+    // (#14), so the two never arrive as one; a clear box means it isn't there. A box that can't be read, from a server
+    // that answers, settles nothing: this message is delivered and the result says it may join the earlier one. A server
+    // that doesn't answer ends the send below, with nothing typed and the record kept.
     const unconfirmed = sessionMeta.nodeId && !ownLeftoverSubmitted && !ownLeftoverStillStaged && !opts?.preserveInput && !promptOverride
       && opts?.expectedActivity === undefined && !opts?.deliverNowOrNotAtAll ? this.ownLeftovers.get(sessionMeta.nodeId) : undefined;
-    if (unconfirmed?.unconfirmedPaste && (runtime === "claude-code" || runtime === "codex")) {
+    if (unconfirmed?.unsettled && (runtime === "claude-code" || runtime === "codex")) {
       // A read that fails in any way (thrown at once, too) is no reading: unreadable.
       const pane = await Promise.resolve().then(() => this.runStage("session_transport.submit_confirm_capture",
         () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES))).catch(() => null);
       const seen = unconfirmed.occupant === this.currentOccupant(sessionMeta.nodeId!)
         ? await this.ownTypedText(sessionName, pane, unconfirmed.text, unconfirmed.pastedAt, runtime) : "other";
       if (seen === "full" || seen === "collapsed") {
-        if (!await submitOwnLeftover() && ownLeftoverStillStaged) {
+        if (!await submitOwnLeftover(true) && ownLeftoverStillStaged) {
           return observe({ ok: false, sessionName, reason: "target_needs_input", sent: false, inputPhase: "not_reached",
             ...(waitMode ? waitEvidence : {}),
             error: `OpenRig couldn't submit its earlier message in '${sessionName}'; it was still in the input box when OpenRig last read it. This new message was not typed. Inspect the earlier message before retrying.` });
@@ -4740,7 +4751,7 @@ export class SessionTransport {
         const silent = await notAnswering();
         if (silent) return observe({ ...silent, ...(waitMode ? waitEvidence : {}) });
         this.ownLeftovers.delete(sessionMeta.nodeId!);
-        sendAdvisory = [sendAdvisory, `OpenRig's earlier message to '${sessionName}' may still be in its input box (its paste wasn't confirmed, and the box couldn't be read): this message may have joined it.`].filter(Boolean).join(" ");
+        sendAdvisory = [sendAdvisory, `OpenRig's earlier message to '${sessionName}' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.`].filter(Boolean).join(" ");
       } else this.ownLeftovers.delete(sessionMeta.nodeId!);
       if (callerSignal(opts)?.aborted) return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
@@ -4794,12 +4805,12 @@ export class SessionTransport {
     // failed or was never sent) is OpenRig's own text there. Recorded as such, the next send submits it on its own
     // first (submitOwnLeftover) instead of joining it as if it were a person's draft. As for a confirmed paste below.
     // A slash command is never recorded: pressing Enter on it again would run it again, and its sender (managed
-    // compaction's /compact, say) decides that itself.
-    const noteUnsubmitted = (unconfirmedPaste = false): void => {
-      if ((runtime !== "claude-code" && runtime !== "codex") || !sessionMeta.nodeId || promptOverride || arrowKey || text.startsWith("/")
+    // compaction's /compact, say) decides that itself. A message that only starts with a path ("/tmp/x is ready") is.
+    // The record is unsettled: the next send reads the box before it types (below).
+    const noteUnsubmitted = (): void => {
+      if ((runtime !== "claude-code" && runtime !== "codex") || !sessionMeta.nodeId || promptOverride || arrowKey || SLASH_COMMAND.test(text)
         || opts?.preserveInput || opts?.typedExactly || opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return;
-      this.ownLeftovers.set(sessionMeta.nodeId, { occupant: this.currentOccupant(sessionMeta.nodeId), text, pastedAt,
-        ...(unconfirmedPaste ? { unconfirmedPaste: true as const } : {}) });
+      this.ownLeftovers.set(sessionMeta.nodeId, { occupant: this.currentOccupant(sessionMeta.nodeId), text, pastedAt, unsettled: true });
     };
     const tagIssued = (error: unknown): never => {
       if (writeIssued && error && typeof error === "object") (error as { inputAttempted?: boolean }).inputAttempted = true;
@@ -4851,7 +4862,7 @@ export class SessionTransport {
       if (opts?.deliverNowOrNotAtAll && !policyRefusal && textResult.inputIssued !== false) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
       const noInput = policyRefusal || textResult.inputIssued === false;
       // Whether this paste landed is unknown: the next send to this occupant settles it before it types (see above).
-      if (!noInput) noteUnsubmitted(true);
+      if (!noInput) noteUnsubmitted();
       return observe({
         ok: false,
         sessionName,
@@ -4878,6 +4889,10 @@ export class SessionTransport {
     let boxBefore: { seat: SeatReading; reading: InputBoxReading; pid: number | null; pane: string | null } | null = null;
     let submitResult;
     let enterIssued = false; // set as the Enter key is handed to the adapter
+    // A sender's own check that stops the Enter (managed compaction cancelled or stopped meanwhile, a changed binding or
+    // conversation): the text is that sender's to deal with, so nothing is recorded as OpenRig's own leftover.
+    let enterStoppedByCheck = false;
+    const checked = (check: () => void) => () => { try { check(); } catch (error) { enterStoppedByCheck = true; throw error; } };
     let promptSubmit: PromptSubmitWatch | null = null;
     try {
       // Native OMP acknowledges complete paste dispatch; a fixed delay races slow terminal ingestion.
@@ -4937,13 +4952,14 @@ export class SessionTransport {
       submitResult = await this.runStage(
         "session_transport.submit",
         () => {
-          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }, { beforeKeys: checkOriginal });
-          opts?.beforeWrite?.(); enterIssued = true;
+          if (checkOriginal) return this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => { beforeOriginalInput(); beforeEnter?.(); enterIssued = true; }),
+            { beforeKeys: async () => { try { await checkOriginal(); } catch (error) { enterStoppedByCheck = true; throw error; } } });
+          checked(() => opts?.beforeWrite?.())(); enterIssued = true;
           return opts?.beforeWrite || beforeEnter
-            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], () => {
+            ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], checked(() => {
               opts?.beforeWrite?.();
               try { beforeEnter?.(); } catch (error) { enterIssued = false; throw error; }
-            }) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
+            })) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]);
         },
         (result) => result.ok ? "ok" : "failed",
       );
@@ -4951,8 +4967,9 @@ export class SessionTransport {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = enterWithheld(submitResult.code);
-        // A refusal by the draft-aware guard keeps the guard's own record of its paste (#2429).
-        if (!policyRefusal) noteUnsubmitted();
+        // A refusal by the draft-aware guard keeps the guard's own record of its paste (#2429); an Enter the sender's own
+        // check stopped is the sender's to deal with.
+        if (!policyRefusal && !enterStoppedByCheck) noteUnsubmitted();
         return observe({
           ok: false,
           sessionName,
@@ -4970,7 +4987,8 @@ export class SessionTransport {
       promptSubmit?.stop();
       // An adapter without the delivery guard throws the refusal instead of returning it; no key was sent.
       if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return observe(changedRecipient(true));
-      if (!(error instanceof DeliveryGuardError && enterWithheld(error.code))) noteUnsubmitted();
+      // A refusal thrown by a check (the guard's or the sender's) isn't an Enter that failed: nothing is recorded.
+      if (!enterStoppedByCheck && !(error instanceof DeliveryGuardError)) noteUnsubmitted();
       if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued });
       throw error;
     }

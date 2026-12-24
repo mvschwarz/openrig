@@ -858,8 +858,8 @@ export interface NodeRecoveryGuidance {
 // fresh-launch, and surfaces "attention required" for the post-L3 Claude resume-prompt proxy.
 /** `unknown`: a seat joined with `rig attach` as an external CLI runs in someone else's program, so OpenRig can't see
  *  whether it's running (see `NodeInventoryEntry.externalAttachment`). `not_answering`: the seat is recorded running,
- *  but its tmux server doesn't answer (a call ended at its deadline and a quick check got no answer either), so nothing
- *  can be typed into it or read from it until it does; it isn't known to be stopped. */
+ *  but its tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none either), so nothing can be
+ *  typed into it or read from it until it does; it isn't known to be stopped. */
 export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown" | "not_answering";
 
 /**
@@ -927,7 +927,7 @@ export function identityVerdictConfirmsExecutorStopped(verdict: SeatIdentityVerd
 }
 
 /** The `tmux_unavailable` reason the reconciler records when the seat's tmux server doesn't answer at all: its listing
- *  ended at the deadline and a quick check got no answer either. The seat then reads `not_answering`, not running. */
+ *  got no answer, and a 5 s check got none either. The seat then reads `not_answering`, not running. */
 export const TMUX_NOT_ANSWERING_REASON = "tmux_not_answering";
 
 /** The seat's tmux server didn't answer the reconciler (see TMUX_NOT_ANSWERING_REASON). Not evidence it stopped. */

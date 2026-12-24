@@ -4,7 +4,7 @@ import { accessSync, constants, mkdirSync, statSync, writeFileSync } from "node:
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
-import { TMUX_DEADLINE_MARK } from "./tmux-diagnostics.js";
+import { FENCED_WRITE_COMMANDS, TMUX_DEADLINE_MARK } from "./tmux-diagnostics.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import type { ArgvExecFn, ExecFn } from "./tmux.js";
 import { mayStartTmuxServer, reportTmuxServerLimit, startsServerOnly, TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS,
@@ -58,8 +58,6 @@ function warnTmuxDeadline(err: unknown, started: number, argv: string[], timeout
   if (err instanceof Error) err.message = `tmux did not answer within ${execTimeoutMs / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
 }
 
-/** The input writes fenced on a live client (fencedWrite). */
-const FENCED_WRITES = new Set(["paste-buffer", "send-keys"]);
 const WRITE_FENCE_NAME = "openrig-write-fence";
 
 /** The small file a fenced write's client reads for tmux (in the OpenRig home's `run/tmux-staging`, mode 0600), made
@@ -83,14 +81,16 @@ function writeFenceFile(): string | null {
  * read a load-buffer file for the server, so a chain that starts with one stops there when that client is gone. A
  * client killed at its deadline while the server didn't answer has already written its command into the server's
  * socket, and the server runs it whenever it answers again: a paste the send reported failed, without the Enter it
- * never sent, or a key long after its moment. Fenced, that command never runs late: it ran before the deadline or not
- * at all. Where the server reads the file itself (tmux before 3.1, an attached control client) the fence is a no-op
- * and the write behaves as it did without it. Windows (psmux) is unchanged.
+ * never sent, or a key long after its moment. Fenced, the server stops that chain at the load-buffer once the client is
+ * gone, so the write doesn't run late (shown on Linux tmux 3.6). It isn't the only safeguard: a client that had already
+ * answered the server's read before it was ended may have left that answer queued, so the next send still reads the
+ * box before it types. Where the server reads the file itself (tmux before 3.1, an attached control client) the fence
+ * is a no-op and the write behaves as it did without it. Windows (psmux) is unchanged.
  */
 function fencedWrite(argv: string[]): string[] {
   if (process.platform === "win32") return argv;
   const at = commandIndex(argv);
-  if (!FENCED_WRITES.has(argv[at] ?? "")) return argv;
+  if (!FENCED_WRITE_COMMANDS.has(argv[at] ?? "")) return argv;
   const fence = writeFenceFile();
   if (!fence) return argv;
   const buffer = `openrig_fence_${process.pid}_${randomUUID().replace(/-/g, "")}`;

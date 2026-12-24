@@ -68,6 +68,9 @@ interface Seat {
   ran: string[];
   /** Stop the server just before OpenRig's next client of this tmux command connects (the freeze lands there). */
   stopBefore: (command: string) => void;
+  /** Make every tmux call take this long before the server answers it (a starved host); null for a server at speed. A
+   *  call with its own shorter deadline (the adapter's quick check) gets no answer when the delay is longer. */
+  slowBy: (delayMs: (() => number) | null) => void;
   submissions: () => string[];
   reads: () => string[];
 }
@@ -100,11 +103,27 @@ function seat(n: number): Seat {
 
   const ran: string[] = [];
   let stopAt: string | null = null;
+  let slow: (() => number) | null = null;
   const exec: ArgvExecFn = Object.assign(async (argv: string[], options?: Parameters<ArgvExecFn>[1]) => {
     const command = argv[3] ?? argv[0]!; // tmux -L <server> <command> ...
     if (stopAt === command) { stopAt = null; process.kill(serverPid, "SIGSTOP"); ran.push("SIGSTOP"); }
     const index = ran.push(command) - 1;
-    try { return await execArgvCommand(argv, options); }
+    try {
+      if (slow) {
+        const delay = slow();
+        const wait = options?.timeoutMs !== undefined ? Math.min(delay, options.timeoutMs) : delay;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, wait);
+          options?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })); });
+        });
+        // As a client the server didn't answer in time: ended at its deadline, its command never sent.
+        if (options?.timeoutMs !== undefined && delay > options.timeoutMs) {
+          throw Object.assign(new Error(`tmux did not answer within ${options.timeoutMs / 1000} s and its client was ended`),
+            { killed: true, signal: "SIGKILL", tmuxDeadlineMs: options.timeoutMs });
+        }
+      }
+      return await execArgvCommand(argv, options);
+    }
     catch (error) {
       ran[index] = `${command} (${(error as { killed?: boolean }).killed ? "killed at the deadline" : "failed"})`;
       throw error;
@@ -121,6 +140,7 @@ function seat(n: number): Seat {
   return {
     db, server, serverPid, pane, log, rigId: rig.id, nodeId, reach, transport, adapter, ran,
     stopBefore: command => { stopAt = command; },
+    slowBy: delayMs => { slow = delayMs; },
     submissions: () => lines().filter(line => line.startsWith("SUBMIT ")).map(line => line.slice("SUBMIT ".length)),
     reads: () => lines().filter(line => line.startsWith("READ ")).map(line => line.slice("READ ".length)),
   };
@@ -212,6 +232,27 @@ describe.skipIf(!nativeAvailable)("a seat whose tmux server stops answering", ()
     expect(late).not.toBe("ran");
     expect(s.submissions()).toEqual(["LIVE-KEYS"]);
   }, 30_000);
+
+  // A starved host: every tmux call answers, but in 1.2-1.8x the time a quick check waits. The server is slow, not
+  // silent, so asks keep arriving, each on its own, and it never reads not answering.
+  it("a server that answers every call slower than a quick check waits keeps its asks delivered, and doesn't read not answering", async () => {
+    const s = seat(7);
+    expect(await until(() => fs.existsSync(s.log) && fs.readFileSync(s.log, "utf8").includes("START"))).toBe(true);
+    const delays = [600, 750, 900, 650, 850, 700, 800, 620];
+    let next = 0;
+    s.slowBy(() => delays[next++ % delays.length]!);
+    const ask1 = "check 13: reply pong13v4", ask2 = "check 14: reply pong14v4";
+    const first = await s.transport.send(sessionName, ask1);
+    const second = await s.transport.send(sessionName, ask2);
+    s.slowBy(null);
+    await until(() => s.submissions().length >= 2, 5_000);
+    const evidence = { first: shown(first), second: shown(second), held: s.reach.unreachable(s.server), submissions: s.submissions() };
+    console.log(`[frozen-tmux] slow server evidence: ${JSON.stringify(evidence, null, 2)}`);
+    expect(first.ok, JSON.stringify(evidence)).toBe(true);
+    expect(second.ok, JSON.stringify(evidence)).toBe(true);
+    expect(s.submissions()).toEqual([ask1, ask2]);
+    expect(s.reach.unreachable(s.server)).toBeNull();
+  }, 90_000);
 
   // Control: the suggested repro exactly (the server stopped before any ask starts, asks spaced, then resumed). Each send's
   // first call is its session probe, which times out, so each says no text was sent; nothing is applied on resume.

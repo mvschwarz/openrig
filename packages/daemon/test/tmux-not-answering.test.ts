@@ -117,16 +117,17 @@ describe("C: the adapter's quick check", () => {
     expect(t.calls).toContain("display-message (5000 ms)");
   });
 
-  it("while the server reads not answering, a call the check finds still silent is refused unsent, at once", async () => {
+  it("while the server reads not answering and a check just got no answer, a call is refused unsent, at once", async () => {
     const ran: string[] = [];
     const t = adapterOn({ answers: () => false, call: async (argv) => { ran.push(argv[1]!); return ""; } });
     t.hold();
+    expect(await t.adapter.answersWithin()).toBe("not_answering");
     const thrown = await t.adapter.probeSession("seat@rig").catch((e: unknown) => e);
     expect(tmuxNotAnswering(thrown)).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
     expect(isTmuxDeadlineError(thrown)).toBe(false);
     expect((thrown as Error).message).toMatch(/^tmux is not answering \(no answer since 2026-12-24T06:00:00.000Z: .*\); nothing was sent to it\.$/);
     expect(ran).toEqual([]);
-    // Callers at the same time, and right after, share that one check.
+    // Callers at the same time, and right after, stand on that one check.
     await Promise.all([t.adapter.probeSession("a@rig").catch(() => {}), t.adapter.probeSession("b@rig").catch(() => {})]);
     expect(t.calls.filter((c) => c.startsWith("display-message"))).toHaveLength(1);
     expect(await t.adapter.stillNotAnswering()).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
@@ -144,8 +145,25 @@ describe("C: the adapter's quick check", () => {
     expect(performance.now() - started).toBeLessThan(1_400);
     expect(isTmuxDeadlineError(thrown)).toBe(true);
     expect(tmuxNotAnswering(thrown)).toMatchObject({ cause: "tmux did not answer within 0.5 s" });
-    expect(thrown.message).toMatch(/^tmux did not answer this call, nor a quick check, so its client was ended after [\d.]+ s; a write it carried ran before then or not at all\.$/);
+    // A read: it may still run, harmlessly, when tmux answers.
+    expect(thrown.message).toMatch(/^tmux did not answer this call, nor a quick check, so its client was ended after [\d.]+ s\. The command may still run when tmux answers again\.$/);
     expect(t.observed).toContainEqual({ reachable: false, cause: "tmux did not answer within 0.5 s" });
+  });
+
+  it("an ended paste or key write says it is fenced and that the box is checked; other commands keep their full deadline", async () => {
+    setTmuxExecTimeoutMs(1_500);
+    const hang = (options?: { signal?: AbortSignal }) => new Promise<string>((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })));
+    });
+    const t = adapterOn({ answers: () => false, call: (argv, options) => argv[1] === "send-keys" ? hang(options)
+      : argv[1] === "set-option" ? new Promise<string>((resolve) => setTimeout(() => resolve(""), 800)) : Promise.resolve("") });
+    const keys = await t.adapter.sendKeys("%1", ["Enter"]);
+    expect(keys.ok).toBe(false);
+    expect(keys.ok ? "" : keys.message).toContain("A paste or key write is fenced, so it shouldn't run later on tmux 3.1 or newer, and OpenRig checks the box before the next send.");
+    // A command that isn't a read or a fenced write (a launch, a kill, an option) is never ended early: ended, it could
+    // still run when tmux answers.
+    await new Promise((resolve) => setTimeout(resolve, 1_100)); // past the standing check
+    expect(await t.adapter.setWindowOption("@1", "@openrig-probe", "x")).toEqual({ ok: true });
   });
 
   it("a slow call whose server answers the quick check is left to finish", async () => {
@@ -158,15 +176,50 @@ describe("C: the adapter's quick check", () => {
     expect(t.calls).toContain("display-message (500 ms)");
   });
 
-  it("a check that answers ends the not-answering reading and lets the call through", async () => {
+  it("with no check standing, a call runs, and its answer ends the not-answering reading", async () => {
     const ran: string[] = [];
-    const t = adapterOn({ answers: () => true, call: async (argv) => { ran.push(argv[1]!); return ""; } });
+    // The quick check would get no answer: it is the call's own answer that ends the reading.
+    const t = adapterOn({ answers: () => false, call: async (argv) => { ran.push(argv[1]!); return ""; } });
     t.hold();
     expect(await t.adapter.probeSession("seat@rig")).toEqual({ state: "present" });
     expect(ran).toEqual(["has-session"]);
-    expect(t.observed[0]).toEqual({ reachable: true });
+    expect(t.calls).toEqual(["has-session"]);
+    expect(t.observed.length).toBeGreaterThan(0);
+    expect(t.observed.every((o) => o.reachable)).toBe(true);
     expect(await t.adapter.stillNotAnswering()).toBeNull();
   });
+
+  // A starved host: every tmux call answers, but slower than a check waits. Such a server is slow, not silent: its
+  // calls keep getting through and nothing reads it as not answering.
+  it("a server whose every call answers in 1.2-1.8x the check time keeps answering and never reads not answering", async () => {
+    setTmuxExecTimeoutMs(1_500); // the check waits 0.5 s
+    const delays = [600, 750, 900, 650, 850, 700, 800, 620];
+    let next = 0;
+    const calls: string[] = [];
+    const exec: ArgvExecFn = Object.assign(async (argv: string[], options?: { timeoutMs?: number; signal?: AbortSignal }) => {
+      const delay = delays[next++ % delays.length]!;
+      calls.push(`${argv[1]} ${delay} ms`);
+      const wait = options?.timeoutMs !== undefined ? Math.min(delay, options.timeoutMs) : delay;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, wait);
+        options?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })); });
+      });
+      if (options?.timeoutMs !== undefined && delay > options.timeoutMs) throw deadline(options.timeoutMs);
+      return "";
+    }, { supportsEnvironment: true as const });
+    const adapter = new TmuxAdapter(async () => { throw new Error("the shell transport isn't used here"); }, undefined, exec);
+    const observed: TerminalServerObservation[] = [];
+    let held: { since: string; cause?: string } | null = null;
+    adapter.serverObserver = (observation) => { observed.push(observation); held = observation.reachable ? null : held ?? { since: "now", cause: observation.cause }; };
+    adapter.serverNotAnswering = () => held;
+    for (let i = 0; i < 5; i++) expect(await adapter.probeSession(`seat-${i}@rig`)).toEqual({ state: "present" });
+    expect(await Promise.all([adapter.probeSession("a@rig"), adapter.probeSession("b@rig")])).toEqual([{ state: "present" }, { state: "present" }]);
+    expect(observed.filter((o) => !o.reachable), JSON.stringify(calls)).toEqual([]);
+    expect(held).toBeNull();
+    expect(await adapter.stillNotAnswering()).toBeNull();
+    // Its checks did run, and got no answer within their 0.5 s, while the calls they watched answered.
+    expect(calls.some((c) => c.startsWith("display-message"))).toBe(true);
+  }, 30_000);
 
   it("with no reading held, a call runs with no check at all, and the shell transport is never checked", async () => {
     const t = adapterOn({ answers: () => false, call: async () => "" });
@@ -188,8 +241,13 @@ describe("C: the reachability wiring keeps a server that answers nothing lost", 
       db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('n1','rig','worker','claude-code','/tmp')").run();
       db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('s1','n1','worker@rig','running','2026-01-01 00:00:00')").run();
       db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('b1','n1','tmux','worker@rig','%1')").run();
+      setTmuxExecTimeoutMs(300); // the check waits 0.1 s
       let answers = false;
-      const t = adapterOn({ answers: () => answers, call: async (argv) => argv[1] === "has-session" ? "" : "" });
+      // A stopped server: a call hangs until its client is ended; once it answers, calls answer at once.
+      const t = adapterOn({ answers: () => answers, call: (_argv, options) => answers ? Promise.resolve("")
+        : new Promise<string>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })));
+        }) });
       const drains = new RigDeliveryDrainStore(db);
       const reach = wireTerminalReachability({ db, adapter: t.adapter, drains, socket: "/tmp/seats.sock", emit: () => {},
         drainPendingWakeIntents: async () => ({}), retryPromptWakes: () => {}, probeIntervalMs: 50, probeMaxIntervalMs: 200 });

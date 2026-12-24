@@ -363,8 +363,8 @@ export class SeatIdentityReconciler {
       liveSessions = new Set(sessions.map((s) => s.name));
     } catch (error) {
       liveSessions = null;
-      // The adapter confirmed the server doesn't answer (the listing ended at its deadline and a quick check got no
-      // answer, or it refused the call while the server read not answering).
+      // The adapter confirmed the server doesn't answer (the listing got no answer, and a quick check got none either,
+      // or it refused the call while the server read not answering).
       notAnswering = tmuxNotAnswering(error) !== null;
     }
     const observedAt = this.now().toISOString();
