@@ -11,7 +11,7 @@
 // usage data short-circuit, send-failure no-dedup-update semantics.
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
-import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
+import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt, COMPACTION_RECORD_FILE, completedSkippedMap, readRegularFileTail } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -21,7 +21,7 @@ import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -798,6 +798,78 @@ describe("ClaudeCompactionEnforcer", () => {
       // undo whatever disposition the owner gave the already-closed notice.
       expect(unknown).not.toHaveBeenCalled();
       expect(settledNotice).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "markRestoreUptakeSettled never writes through a planted symlink at the old predictable temp name",
+      async () => {
+        const f = await toDone();
+        const recordFile = join(dirname(f.mapPath), COMPACTION_RECORD_FILE);
+        const victim = join(dirname(f.mapPath), "victim.json");
+        writeFileSync(victim, "untouched\n");
+        const oldPredictableTemp = `${recordFile}.${process.pid}.tmp`;
+        symlinkSync(victim, oldPredictableTemp);
+        try {
+          f.advance(31 * 60_000);
+          await f.poll(); await settled();
+          writeNote(f.mapPath);
+          f.advance(60_000);
+          await f.poll(); await settled();
+          expect(f.settledNotice).toHaveBeenCalledTimes(1);
+          // The old predictable name is untouched (a real fix never opens it), and the victim it
+          // pointed at stays exactly as written - a settle through it would have overwritten this.
+          expect(readFileSync(victim, "utf8")).toBe("untouched\n");
+          expect(JSON.parse(readFileSync(recordFile, "utf8")).uptakeSettledAt).toBeTypeOf("number");
+        } finally { try { unlinkSync(oldPredictableTemp); } catch { /* best effort cleanup */ } }
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "a FIFO at the journal path is never read whole, so a qualifying late note settles nothing until it's writable again",
+      async () => {
+        const f = await toDone();
+        const recordFile = join(dirname(f.mapPath), COMPACTION_RECORD_FILE);
+        const savedRecord = readFileSync(recordFile, "utf8");
+        unlinkSync(recordFile);
+        execFileSync("mkfifo", [recordFile]);
+        try {
+          f.advance(31 * 60_000);
+          await f.poll(); await settled();
+          expect(f.unknown).toHaveBeenCalledTimes(1);
+          writeNote(f.mapPath);
+          f.advance(60_000);
+          // Safe in-process: readCompactionRecord reads through readRegularFileText, which opens with
+          // O_NONBLOCK, so this read can't block even with no writer (round 3's own guarantee, reused here).
+          await f.poll(); await settled();
+          expect(f.settledNotice).toHaveBeenCalledTimes(1);
+          // readCompactionRecord returns null for the FIFO: markRestoreUptakeSettled can't confirm this
+          // attempt's own record, so it returns without writing - the journal path is still the FIFO.
+          expect(statSync(recordFile).isFIFO()).toBe(true);
+        } finally {
+          unlinkSync(recordFile);
+          writeFileSync(recordFile, savedRecord);
+        }
+      },
+      10_000,
+    );
+
+    it("a directory named like the note is never accepted as the note", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      const fakeNote = join(dirname(f.mapPath), "RESTORED-20261121-0400.md");
+      mkdirSync(fakeNote);
+      const later = new Date(statSync(f.mapPath).mtimeMs + 1_000);
+      utimesSync(fakeNote, later, later);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).not.toHaveBeenCalled();
+      rmSync(fakeNote, { recursive: true, force: true });
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
     });
 
     it("drops the check when a new attempt starts", async () => {
@@ -2481,4 +2553,32 @@ process.stdout.write(JSON.stringify(completedSkippedMap({ mapPath: process.argv[
       expect(JSON.parse(result.stdout)).toBe(`${mapPath}.tmp`);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 10_000);
+});
+
+describe("completedSkippedMap reads only a map's tail", () => {
+  const root = mkdtempSync(join(tmpdir(), "compaction-tail-"));
+  afterAll(() => { rmSync(root, { recursive: true, force: true }); });
+
+  it("finds the marker at the end of a multi-MiB map", () => {
+    const mapPath = join(root, "big-end.tmp.map");
+    writeFileSync(mapPath, `${"x".repeat(3 * 1024 * 1024)}\nRESTORE-COMPLETE-marker\n`);
+    expect(completedSkippedMap({ mapPath, marker: "RESTORE-COMPLETE-marker" })).toBe(mapPath);
+  });
+
+  it("doesn't treat the marker as complete when it only appears in the middle", () => {
+    const mapPath = join(root, "big-middle.tmp.map");
+    writeFileSync(mapPath, `RESTORE-COMPLETE-marker\n${"x".repeat(3 * 1024 * 1024)}\n`);
+    expect(completedSkippedMap({ mapPath, marker: "RESTORE-COMPLETE-marker" })).toBeNull();
+  });
+
+  it("never reads the whole file to check it", () => {
+    // The byte count readRegularFileTail actually returns is the function's own contract, not an
+    // internal detail - asking for 1 KiB of a multi-MiB file and getting back exactly 1 KiB directly
+    // proves it never materializes the rest, without needing to instrument node:fs's own calls.
+    const mapPath = join(root, "big-direct.tmp.map");
+    writeFileSync(mapPath, "x".repeat(5 * 1024 * 1024));
+    const tail = readRegularFileTail(mapPath, 1024);
+    expect(tail).not.toBeNull();
+    expect(Buffer.byteLength(tail!, "utf8")).toBe(1024);
+  });
 });

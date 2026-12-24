@@ -378,6 +378,9 @@ function openNotices(queue: QueueRepository, sourceSession?: string): QueueItem[
  *  closures stay out of #3415's reopen branch, which only reopens its own `no-follow-on` close. A row the owner moved
  *  meanwhile keeps the owner's disposition. */
 function closeNotice(queue: QueueRepository, item: QueueItem, closureReason: "canceled" | "superseded", why: string): void {
+  // An earlier terminal transition on a row now back in an open state is the owner's own reopen, not a debt-ended
+  // signal to act on: that disposition stands, the same guard settleRestoreUptakeNotice uses.
+  if (queue.listTransitions(item.qitemId).some((t) => isTerminalState(t.state as QueueItem["state"]))) return;
   const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: ${why}`;
   try {
     queue.update({ qitemId: item.qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",

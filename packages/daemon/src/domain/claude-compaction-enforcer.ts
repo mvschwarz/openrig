@@ -816,6 +816,25 @@ function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): Pre
  *  with no writer stalls the daemon's event loop for good. The second fstat, after an O_NONBLOCK open, closes
  *  the race where the path becomes a FIFO between the lstat and the open. Returns null for anything that isn't
  *  a plain file, or on any read failure; never throws. */
+/** Writes `text` to `file` without ever blocking on, or writing through, a pre-planted FIFO or symlink at the
+ *  predictable old temp name this replaces - the attempt folder this writes into is seat-writable, so both are in
+ *  reach. The temp name includes a random component so a planted entry can't be guessed in advance; O_EXCL|O_NOFOLLOW
+ *  refuses to open an existing entry at all, whatever it is, rather than writing through it. Only a temp this call
+ *  itself created is ever unlinked on failure. */
+function writeFileAtomically(file: string, text: string): void {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    fs.writeSync(fd, text);
+  } catch (error) {
+    fs.closeSync(fd);
+    try { fs.unlinkSync(temporary); } catch { /* nothing to clean up */ }
+    throw error;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(temporary, file);
+}
+
 export function readRegularFileText(file: string): string | null {
   try {
     if (!fs.lstatSync(file).isFile()) return null;
@@ -827,8 +846,31 @@ export function readRegularFileText(file: string): string | null {
   } catch { return null; }
 }
 
+/** The last `maxBytes` of a regular file's text, with the same FIFO/socket-safety guards as readRegularFileText -
+ *  for a marker check that only needs the file's tail, so a multi-MiB seat-writable map is never read whole. */
+export function readRegularFileTail(file: string, maxBytes: number): string | null {
+  try {
+    const lstat = fs.lstatSync(file);
+    if (!lstat.isFile()) return null;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const length = Math.min(stat.size, maxBytes);
+      const position = stat.size - length;
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, position);
+      return buffer.toString("utf8");
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+}
+/** Far above any marker's length plus trailing whitespace. */
+const MARKER_TAIL_MAX_BYTES = 64 * 1024;
+
 export function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
-  return [mapPath, `${mapPath}.tmp`].find((file) => readRegularFileText(file)?.trimEnd().endsWith(marker) ?? false) ?? null;
+  return [mapPath, `${mapPath}.tmp`].find(
+    (file) => readRegularFileTail(file, MARKER_TAIL_MAX_BYTES)?.trimEnd().endsWith(marker) ?? false,
+  ) ?? null;
 }
 
 /** The file, beside an attempt's restore map, where the daemon records what it last did for that attempt. The agent
@@ -1074,7 +1116,9 @@ const COMPACT_EVIDENCE_STATES = new Set<string>(["compacted", "ran_without_bound
  *  so it can't hold up a seat's compaction. */
 function readCompactionRecord(file: string): CompactionRecord | null {
   try {
-    const r = JSON.parse(fs.readFileSync(file, "utf8")) as CompactionRecord;
+    const raw = readRegularFileText(file);
+    if (raw === null) return null;
+    const r = JSON.parse(raw) as CompactionRecord;
     const text = (v: unknown) => typeof v === "string";
     const textOrNull = (v: unknown) => v === null || typeof v === "string";
     const carry = r.restoreCarry as Partial<RestoreCarry> | undefined;
@@ -2500,7 +2544,8 @@ export class ClaudeCompactionEnforcer {
 
   private mapReady(attempt: PreparationAttempt, publish = false): boolean {
     if (attempt.occupantGeneration === null) return false;
-    const complete = (file: string) => readRegularFileText(file)?.trimEnd().endsWith(attempt.marker) ?? false;
+    const complete = (file: string) =>
+      readRegularFileTail(file, MARKER_TAIL_MAX_BYTES)?.trimEnd().endsWith(attempt.marker) ?? false;
     // Preserve maps already published by agents using the older protocol.
     if (complete(attempt.mapPath)) { this.noteMapReady(attempt); return true; }
     const temporary = attempt.mapPath + ".tmp";
@@ -2990,11 +3035,7 @@ export class ClaudeCompactionEnforcer {
     const file = path.join(path.dirname(mapPath), COMPACTION_RECORD_FILE);
     const record = readCompactionRecord(file);
     if (record?.attemptId !== attemptId || record.uptakeSettledAt !== undefined) return;
-    const temporary = `${file}.${process.pid}.tmp`;
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ ...record, uptakeSettledAt: this.now() })}\n`, { mode: 0o600 });
-      fs.renameSync(temporary, file);
-    } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ } }
+    try { writeFileAtomically(file, `${JSON.stringify({ ...record, uptakeSettledAt: this.now() })}\n`); } catch { /* unwritable: left unsettled */ }
   }
 
   /** A cancel after `done` is written on the completed record, so a restart doesn't bring the check back. */
@@ -3005,11 +3046,7 @@ export class ClaudeCompactionEnforcer {
     const file = path.join(path.dirname(watch.mapPath), COMPACTION_RECORD_FILE);
     const record = readCompactionRecord(file);
     if (record?.attemptId !== watch.attemptId) return watch.attemptId;
-    const temporary = `${file}.${process.pid}.tmp`;
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ ...record, uptakeCancelledAt: this.now() })}\n`, { mode: 0o600 });
-      fs.renameSync(temporary, file);
-    } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ } }
+    try { writeFileAtomically(file, `${JSON.stringify({ ...record, uptakeCancelledAt: this.now() })}\n`); } catch { /* unwritable: left uncancelled */ }
     return watch.attemptId;
   }
 
@@ -3026,7 +3063,9 @@ export class ClaudeCompactionEnforcer {
       restored = fs.readdirSync(dir).some(name => {
         if (!/^RESTORED-.*\.md$/.test(name)) return false;
         const file = path.join(dir, name);
-        return fs.statSync(file).mtimeMs > watch.since && (notePath ??= file, true);
+        // lstat, and isFile, so a directory or symlink sharing the note's name is never accepted as the note.
+        const stat = fs.lstatSync(file);
+        return stat.isFile() && stat.mtimeMs > watch.since && (notePath ??= file, true);
       });
     } catch { /* an unreadable folder holds no note */ }
     if (restored) {
