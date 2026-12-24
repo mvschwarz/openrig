@@ -35,6 +35,9 @@ export interface SeatOverhead {
   transcripts: { read: number; unreadable: number };
   tally: OverheadTally | null;
   shares: OverheadShares | null;
+  /** When buckets were asked for: this seat's calls and cost by class in each of the team's buckets (a strip of what it spent its
+   *  time on). Null for a seat that wasn't measured. */
+  series: Array<{ calls: number; cost: Record<"P" | "C" | "O" | "H", number> }> | null;
 }
 
 export interface RigOverhead {
@@ -215,12 +218,12 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
     FROM nodes n WHERE n.rig_id = ? ORDER BY n.logical_id`).all(rig.id) as Array<{ id: string; logical_id: string; runtime: string | null; session_name: string | null }>;
 
   const seats: SeatOverhead[] = [];
-  const allTurns: OverheadTurn[][] = [];
+  const seatTurns = new Map<string, OverheadTurn[][]>();
   let team = emptyTally(), seatsMeasured = 0, seatsRough = 0;
   for (const n of nodes) {
     const base = { nodeId: n.id, logicalId: n.logical_id, sessionName: n.session_name, runtime: n.runtime, rough: n.runtime === "codex" };
     if (n.runtime !== "claude-code" && n.runtime !== "codex") {
-      seats.push({ ...base, status: "unknown", reason: "runtime_not_measured", transcripts: { read: 0, unreadable: 0 }, tally: null, shares: null });
+      seats.push({ ...base, status: "unknown", reason: "runtime_not_measured", transcripts: { read: 0, unreadable: 0 }, tally: null, shares: null, series: null });
       continue;
     }
     const found = transcriptsOf(n.id, window);
@@ -230,15 +233,16 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
       if (!r.ok) { unreadable += 1; continue; }
       read += 1;
       tally = tallyTurns(r.turns, { since, until: until ?? undefined }, tally);
-      allTurns.push(r.turns as OverheadTurn[]);
+      if (!seatTurns.has(n.id)) seatTurns.set(n.id, []);
+      seatTurns.get(n.id)!.push(r.turns as OverheadTurn[]);
     }
     const transcripts = { read, unreadable };
     if (read === 0) {
-      seats.push({ ...base, status: "unknown", reason: unreadable > 0 ? "transcript_unreadable" : "no_transcript_recorded", transcripts, tally: null, shares: null });
+      seats.push({ ...base, status: "unknown", reason: unreadable > 0 ? "transcript_unreadable" : "no_transcript_recorded", transcripts, tally: null, shares: null, series: null });
       continue;
     }
     const shares = sharesOf(tally);
-    seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares });
+    seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares, series: null });
     if (shares) { team = mergeTallies(team, tally); seatsMeasured += 1; if (base.rough) seatsRough += 1; }
   }
 
@@ -246,13 +250,20 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
   if (buckets) {
     const lo = Date.parse(since), hi = Date.parse(until ?? observedAt);
     const step = Math.max(1, (hi - lo) / buckets);
-    series = [];
-    for (let i = 0; i < buckets; i++) {
-      const from = new Date(lo + i * step).toISOString(), to = new Date(i === buckets - 1 ? hi : lo + (i + 1) * step).toISOString();
-      let t = emptyTally();
-      for (const turns of allTurns) t = tallyTurns(turns, { since: from, until: to }, t);
-      series.push({ from, until: to, calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, shares: sharesOf(t) });
+    const bounds = Array.from({ length: buckets }, (_, i) => ({ from: new Date(lo + i * step).toISOString(),
+      until: new Date(i === buckets - 1 ? hi : lo + (i + 1) * step).toISOString() }));
+    const teamBuckets = bounds.map(() => emptyTally());
+    for (const seat of seats) {
+      const turnsList = seatTurns.get(seat.nodeId);
+      if (!turnsList) continue;
+      seat.series = bounds.map((b, i) => {
+        let t = emptyTally();
+        for (const turns of turnsList) t = tallyTurns(turns, { since: b.from, until: b.until }, t);
+        teamBuckets[i] = mergeTallies(teamBuckets[i]!, t);
+        return { calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, cost: { ...t.weight.cost } };
+      });
     }
+    series = bounds.map((b, i) => { const t = teamBuckets[i]!; return { ...b, calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, shares: sharesOf(t) }; });
   }
 
   return {

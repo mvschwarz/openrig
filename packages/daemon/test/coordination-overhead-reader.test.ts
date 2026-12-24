@@ -134,6 +134,11 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     const calls = out.series!.reduce((a, b) => a + b.calls, 0);
     const teamCalls = Object.values(out.team.tally.calls).reduce((a, b) => a + b, 0);
     expect(calls).toBe(teamCalls);
+    // Each measured seat has a strip aligned to the team's buckets, and the strips add up to the team's buckets.
+    const lead = out.seats.find((s) => s.logicalId === "lead")!, impl = out.seats.find((s) => s.logicalId === "impl")!;
+    expect(lead.series).toHaveLength(6);
+    out.series!.forEach((b, i) => expect(lead.series![i]!.calls + impl.series![i]!.calls).toBe(b.calls));
+    expect(out.seats.find((s) => s.logicalId === "shell")!.series).toBeNull();
   });
 
   it("rejects bad bounds plainly, and an unknown rig is null", () => {
