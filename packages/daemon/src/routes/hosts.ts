@@ -370,7 +370,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
    *  expired one reads canceled, so a late click there can't look accepted), and tell the person the result. The
    *  decision stands whatever this manages: each step is best effort. An expired request the person never answered is
    *  closed without a message. */
-  async function settlePairRequest(repo: QueueRepository, rec: IssuedPair, outcome: "approved" | "denied" | "expired", by: string, handedNow = false): Promise<void> {
+  async function settlePairRequest(repo: QueueRepository, rec: IssuedPair, outcome: "approved" | "denied" | "expired", by: string, handedNow = false, tokenGone = false): Promise<void> {
     if (outcome === "expired") {
       if (rec.expirySettled) return;
       rec.expirySettled = true;
@@ -389,13 +389,14 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
     if (outcome === "expired" && rec.owner && rec.qitemId) {
       try { unread = !!repo.db.prepare("SELECT 1 FROM queue_items WHERE reply_to = ? AND destination_session = ? AND state = 'pending' LIMIT 1").get(rec.qitemId, rec.owner); } catch { /* can't tell */ }
     }
-    const what = outcome === "approved" ? `approved by ${by}. ${handedNow ? "This host's token was handed to the requesting machine." : "This host's token is handed over when the requesting machine next checks, if it's still waiting."}`
+    const what = outcome === "approved" && tokenGone ? `approved by ${by}, but this host's link token was removed after the request was made, so nothing was handed over. The requester can run rig host pair again.`
+      : outcome === "approved" ? `approved by ${by}. ${handedNow ? "This host's token was handed to the requesting machine." : "This host's token is handed over when the requesting machine next checks, if it's still waiting."}`
       : outcome === "denied" ? `denied by ${by}. Nothing was handed over.`
       : rec.decision ? `expired after it was ${rec.decision.approve ? "approved" : "denied"} by ${rec.decision.by}, before the requesting machine collected the result. Nothing was handed over; the requester can run rig host pair again.`
       : `expired before it was decided${unread ? `: ${rec.owner} didn't pick up your answer` : ""}. Nothing was handed over; the requester can run rig host pair again.`;
     try {
       await repo.create({ sourceSession: rec.owner ?? PAIR_SOURCE_SESSION, destinationSession: rec.person, humanIntent: "update",
-        summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${outcome}`, body: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)}: ${what}` });
+        summary: `Pairing ${rec.code} from ${quotedRequester(rec.requester)}: ${tokenGone ? "approved, nothing handed over" : outcome}`, body: `Pairing request ${rec.code} from ${quotedRequester(rec.requester)}: ${what}` });
     } catch { /* the decision stands */ }
   }
 
@@ -783,15 +784,18 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; linkToken?: Li
     }
     // Single-shot: the first decided read consumes the pairing.
     issued.delete(pairId);
-    // A decision from a close (an agent seat's close, or a refusing close) is told to the person
-    // here; `rig host approve|deny` told them when it decided. Not awaited: nothing between the expiry check above and
-    // this response yields, so a slow update can't carry the handover past expiry.
-    if (!rec.decision) {
-      const by = (item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person;
-      void settlePairRequest(getRepo(c), rec, approved ? "approved" : "denied", by, true).catch(() => { /* the decision stands */ });
-    }
+    // The token is read before the person is told anything: an approval whose token is gone hands nothing over.
     const token = approved ? grant() : null;
-    if (approved && !token) return c.json({ error: "pair_target_no_bearer", message: "this machine's link token is gone since the request was made (its file was removed); nothing was handed over. Ask for a new pairing." }, 409);
+    const gone = approved && !token;
+    // A decision from a close (an agent seat's close, or a refusing close) is told to the person
+    // here; `rig host approve|deny` told them when it decided, so they're told again only when its token is gone. Not
+    // awaited: nothing between the expiry check above and this response yields, so a slow update can't carry the handover
+    // past expiry.
+    if (!rec.decision || gone) {
+      const by = rec.decision?.by ?? ((item && getRepo(c).closingTransition(item.qitemId, item.state)?.actorSession) || rec.person);
+      void settlePairRequest(getRepo(c), rec, approved ? "approved" : "denied", by, true, gone).catch(() => { /* the decision stands */ });
+    }
+    if (gone) return c.json({ error: "pair_target_no_bearer", message: "this machine's link token is gone since the request was made (its file was removed); nothing was handed over. Ask for a new pairing." }, 409);
     return c.json(approved ? { status: "approved", token } : { status: "denied" });
   });
 

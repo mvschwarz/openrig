@@ -235,6 +235,42 @@ describe("the link token, read live", () => {
     m.dialer.stop();
   });
 
+  // What the person is told about pairing request `code`: the updates settling it.
+  const told = (code: string) => db.prepare("SELECT summary, body FROM queue_items WHERE body LIKE ?").all(`Pairing request ${code} from %`) as { summary: string; body: string }[];
+  const ask = async (m: ReturnType<typeof machineRoutes>) => {
+    const asked = await m.call("/api/hosts/pair-request", { method: "POST", body: { requester: "home" } });
+    expect(asked.status).toBe(200);
+    return (await asked.json()) as { pairId: string; code: string; approvalQitemId: string };
+  };
+
+  it("an approval by an agent's close whose token file is gone by the requester's read hands nothing over, and the person is told that, not that it was handed over", async () => {
+    const m = machineRoutes(db, dir, null);
+    expect(await m.link.make()).toEqual({ ok: true });
+    const { pairId, code, approvalQitemId } = await ask(m);
+    await queueRepo(db).update({ qitemId: approvalQitemId, actorSession: "dev-agent@fixture-rig", state: "done", closureReason: "no-follow-on", resolution: "approve" });
+    rmSync(linkTokenFile(dir));
+    const read = await m.call(`/api/hosts/pair-request/${pairId}`);
+    expect(read.status).toBe(409);
+    expect(await read.json()).toMatchObject({ error: "pair_target_no_bearer" });
+    await until(() => told(code).length > 0);
+    expect(told(code)).toEqual([{ summary: expect.stringContaining("nothing handed over"), body: expect.stringContaining("so nothing was handed over") }]);
+    expect(JSON.stringify(told(code))).not.toContain("handed to the requesting machine");
+  });
+
+  it("an approval decided here whose token file is gone by the requester's read: the person, told it would be handed over, is told it wasn't", async () => {
+    const m = machineRoutes(db, dir, null);
+    expect(await m.link.make()).toEqual({ ok: true });
+    const { pairId, code } = await ask(m);
+    expect((await m.call("/api/hosts/pair-decision", { method: "POST", body: { request: code, decision: "approve" } })).status).toBe(200);
+    expect(told(code).map((r) => r.body)).toEqual([expect.stringContaining("handed over when the requesting machine next checks, if it's still waiting")]);
+    rmSync(linkTokenFile(dir));
+    const read = await m.call(`/api/hosts/pair-request/${pairId}`);
+    expect(read.status).toBe(409);
+    await until(() => told(code).length > 1, 2_000).catch(() => { /* asserted below */ });
+    expect(told(code).filter((r) => r.body.includes("so nothing was handed over"))).toHaveLength(1);
+    expect(JSON.stringify(told(code))).not.toContain("handed to the requesting machine");
+  });
+
   it("the file is made at first need with mode 0600 in a 0700 secrets folder, exclusively, and never replaced", async () => {
     const link = createLinkToken(null, () => dir);
     const file = linkTokenFile(dir);
@@ -291,5 +327,17 @@ describe("the link token stays out of shareable bundles", () => {
     expect(isSensitivePath("docs/link-token")).toBe(false);
     // The written-out path is where OpenRig makes the file in a home.
     expect(relative(carriedHome, linkTokenFile(carriedHome)).split("\\").join("/")).toBe("secrets/link-token");
+  });
+
+  it("a carried home whose folder is named Secrets, as on a case-insensitive volume, is refused too", () => {
+    const staging = tempDir("link-token-bundle-case-");
+    // On a case-insensitive volume (macOS's default), a home with an existing Secrets folder gets its token there.
+    const carried = "agents/office/Secrets/link-token";
+    mkdirSync(join(staging, "agents", "office", "Secrets"), { recursive: true });
+    writeFileSync(join(staging, "agents", "office", "agent.yaml"), "name: office\n");
+    writeFileSync(join(staging, ...carried.split("/")), "a-carried-link-token\n", { mode: 0o600 });
+    expect(() => computeIntegrity(staging, fsOps)).toThrow(/Sensitive paths detected in bundle: agents\/office\/Secrets\/link-token/);
+    expect(isSensitivePath(carried)).toBe(true);
+    expect(isSensitivePath("docs/Link-Token")).toBe(false);
   });
 });
