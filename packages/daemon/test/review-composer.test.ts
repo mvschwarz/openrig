@@ -563,6 +563,15 @@ describe("a proof with no candidate_sha has no code subject", () => {
     expect(a).toMatchObject({ candidateSha: null, moneyEvidence: null, artifactType: "qa", verdict: "PASS", evidences: ["1"], selfCheck: "watched the run" });
   });
 
+  it("a blank candidate_sha in a hand-edited header reads as none, so it never becomes the candidate or hides the commit's verdicts", () => {
+    const blank = { ...parseC1Header("---\nslice: s-20\ncandidate_sha: \"   \"\nartifact_type: qa\nverdict: NOT-CLEAR\nevidences:\n  - 1\n---\nbody", "proof/qa-blank.md", NOW),
+      droppedAt: "2026-07-04T09:30:00.000Z" };
+    expect(blank.candidateSha).toBeNull();
+    const code = fullGate();
+    expect(deriveCandidateSha([...code, blank])).toBe("cand1234");
+    expect(deriveGateCells([...code, blank], "cand1234")).toEqual(deriveGateCells(code, "cand1234"));
+  });
+
   it("a slice whose proofs all have no code subject: gate verdicts, green and delivered pairing read them", () => {
     const arts = (["guard", "qa", "rev1-r1", "rev1-r2"] as const).map((role) =>
       observed({ artifactType: role, verdict: role === "qa" ? "PASS" : "CLEAR", ...(role === "qa" ? { evidences: ["1"], selfCheck: "watched the run" } : {}) }));

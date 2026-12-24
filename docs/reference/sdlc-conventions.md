@@ -520,11 +520,12 @@ on) and `--not-covered` (what it does not cover), written as
 `observed_client`, `observed_version`, `evidence_files` and `not_covered`.
 Readers treat a proof without `candidate_sha` as having no code subject: it
 pairs with the proof contract through `--evidences` like any proof. Where the
-slice also has proofs of code, the views that join proof to a commit (the
-review gate verdicts, the execution view's `reviewed` rung) leave it out of
-that join, which stays as it was. When none of a slice's proofs names a
-candidate, its gate verdicts come from those proofs and the commit it was
-proven at reads `unknown`. A drop that names neither a candidate nor an
+slice also has gate proofs of code (guard, qa, rev1-r1 or rev1-r2), the views
+that join proof to a commit (the review gate verdicts, the execution view's
+`reviewed` rung) leave it out of that join, which stays as it was. An
+`adjudication`'s `candidate_sha` does not set the slice's commit. When none
+of a slice's gate proofs names a candidate, its gate verdicts come from those
+proofs and the commit it was proven at reads `unknown`. A drop that names neither a candidate nor an
 observed client succeeds with an advisory. `--evidences` names which proof-contract deliverable(s) the drop
 covers (item text or 1-based index) — that reference populates the
 planned↔delivered pairing. `--self-check` is the agent's recorded assertion
