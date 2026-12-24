@@ -616,7 +616,9 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN-absent}"
   it("a not-applied notice gives the remedy its reason needs: the token file's, or the seat's session's", () => {
     const ref = { label: "work", tokenFile: "/fixture/work.token" };
     const fileRemedy = "Fix the file, or choose another with rig provider switch --seat.";
-    expect(claudeSeatTokenFallbackNotice(ref, "/fixture/work.token couldn't be read or was empty when Claude started")).toMatch(new RegExp(`${fileRemedy.replace(/[.]/g, "\\.")}$`));
+    // The notice ends with the file's remedy, compared as text: no pattern, so nothing in it needs escaping.
+    const fileNotice = claudeSeatTokenFallbackNotice(ref, "/fixture/work.token couldn't be read or was empty when Claude started");
+    expect(fileNotice.slice(-fileRemedy.length)).toBe(fileRemedy);
     for (const why of ["the tmux session has no OpenRig identity (OPENRIG_NODE_ID or OPENRIG_SESSION_NAME is unset)",
       "the tmux session's OPENRIG_NODE_ID names another seat", "the seat's pane shell couldn't be read"]) {
       const notice = claudeSeatTokenFallbackNotice(ref, `${why}, so the pane wasn't proven to be this seat's`);
