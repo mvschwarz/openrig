@@ -298,7 +298,7 @@ hand-off and gate, exception items, and resume packets) is tagged, so they show
 on the slice's Queue tab:
 
 ```bash
-rig workflow instantiate ./spec.workflow.md \
+rig workflow instantiate ./spec.yaml \
   --root-objective "Build the capture flow" --created-by orch@my-rig \
   --project my-project --mission idea-ledger --slice capture-product-ideas \
   --tags ticket-7

@@ -152,6 +152,26 @@ describe("workflow routes (PL-004 Phase D)", () => {
     expect(res.status).toBe(404);
   });
 
+  // A spec mistake the parser names is the author's to fix: a 400 naming the code (the CLI exits 1), never a 500,
+  // which reads as a daemon fault (the CLI exits 2). spec_unknown_key is the control that was already mapped.
+  it.each([
+    ["spec_branch_key_invalid", "      next_hop:\n        on:\n          approved: review\n"],
+    ["spec_prefer_mode_removed", "      next_hop:\n        mode: prefer\n"],
+    ["spec_gates_removed", "      gates:\n        - sign-off\n"],
+    ["spec_harness_invalid", "      harness: terminal\n"],
+    ["spec_unknown_key", "      colour: blue\n"],
+  ])("POST /validate answers %s with 400 and the code", async (code, stepLines) => {
+    const badPath = join(tmp, `${code}.yaml`);
+    writeFileSync(badPath, SPEC.replace("      actor_role: producer\n", `      actor_role: producer\n${stepLines}`));
+    const res = await app.request("/api/workflow/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ specPath: badPath }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe(code);
+  });
+
   it("POST /instantiate returns 201 with instance + entry qitem", async () => {
     const res = await app.request("/api/workflow/instantiate", {
       method: "POST",

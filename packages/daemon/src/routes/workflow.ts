@@ -59,16 +59,13 @@ export function workflowRoutes(): Hono {
       return c.json({ error: err.code, message: err.message, ...err.details }, 409);
     }
     if (err instanceof WorkflowSpecError) {
-      // OPR.0.4.6.WF1 FR-7 (guard round-2 blocker): the new strict-
-      // validation rejections (spec_unknown_key, spec_field_invalid)
-      // are operator/spec misuse — structured 400s, never 500s (the
-      // same class as the FR-5 conflict mapping, on the spec branch).
+      // Every spec_* code apart from a missing file or spec is a mistake in the spec the author can fix (an unknown key, a
+      // removed field or mode, a branch key that isn't an exit, a harness that can't be pinned): a 400 naming the code,
+      // never a 500, which reads as a daemon fault. Mapped by prefix, as lifecycle_* is, so a new parser code needs no
+      // change here.
       const status =
-        err.code === "spec_file_missing" || err.code === "lifecycle_manifest_missing" || err.code === "lifecycle_member_missing" ? 404
-        : err.code === "spec_yaml_invalid" || err.code === "spec_shape_invalid" || err.code === "spec_field_missing" ? 400
-        : err.code === "spec_unknown_key" || err.code === "spec_field_invalid" ? 400
-        : err.code.startsWith("lifecycle_") ? 400
-        : err.code === "spec_not_found" ? 404
+        err.code === "spec_file_missing" || err.code === "spec_not_found" || err.code === "lifecycle_manifest_missing" || err.code === "lifecycle_member_missing" ? 404
+        : err.code.startsWith("spec_") || err.code.startsWith("lifecycle_") ? 400
         : 500;
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, status as 200);
     }
