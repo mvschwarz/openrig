@@ -20,7 +20,7 @@ const ctx = {
   href: (r) => `#${encodeURIComponent(JSON.stringify(r))}`, go: () => {}, badge: () => {}, refreshSidebar: async () => {},
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
-    if (path.startsWith("/api/places/needs/items")) return { known: true, viewKey: "ada", items: clone(H.items), counts: { current: H.items.length }, workstreams: [], unregistered: [], none: H.items.length, canWrite: true, canAnswer: true };
+    if (path.startsWith("/api/places/needs/items")) return { known: true, viewKey: "ada", items: clone(H.items), counts: { current: H.items.length }, workstreams: [], unregistered: [], none: H.items.length, canWrite: true, canAnswer: true, standing: true };
     if (path === `/api/studio/agents/${encodeURIComponent(lead.address)}/conversation`) { H.convReads++; return { canSend: true, messages: clone(H.conv) }; }
     // The roster Needs you reads each poll (its 'agents working' line); H.stuck: the owner is at a choice in its terminal.
     if (path === "/api/studio/agents") return { agents: [{ id: lead.address, about: { activity: H.stuck ? "needs-input" : H.working ? "working" : "idle" } }] };
@@ -185,7 +185,7 @@ window.harness.run = async () => {
   return [...out, ...await window.harness.untagged()];   // the gate (e2e harnesses.spec) runs run() only
 };
 
-// An untagged Standing ask from an agent with no tagged work showed no 'Applies to' line
+// An untagged ask the person makes Standing, from an agent with no tagged work, showed no 'Applies to' line
 // until the person typed in the card, though the record was saved rig-wide. The names read is per card but kept in the view's notes, which
 // outlive one entry of the view: when the view was entered again while the read was out (any ctx.go: a card opened, a decision elsewhere),
 // the new entry saw it pending and waited for nothing, and the old entry's aborted read dropped it without drawing.
@@ -196,9 +196,11 @@ window.harness.untagged = async () => {
   H.answers = []; H.names = 0; H.namesMs = 600;
   await wait(600);   // the previous run's last re-entry
   await open(P);
+  check("the agent's proposal alone leaves the switch off", $("input[data-dkind]")?.checked === false, String($("input[data-dkind]")?.checked));
+  $("input[data-dkind]")?.click();   // the person turns it on: the names read starts
   await wait(100); await open(P);   // the view is entered again while the names read is out
   $("[data-opt][data-o='a']")?.click();
-  check("the untagged Standing card shows its rig-wide reach with nothing typed", await until(() => /Applies to: all of the hosted rig's work/.test($(".dsave")?.textContent ?? ""), 3000), $(".dsave")?.textContent);
+  check("the untagged card the person made Standing shows its rig-wide reach with nothing typed", await until(() => /Applies to: all of the hosted rig's work/.test($(".dsave")?.textContent ?? ""), 3000), $(".dsave")?.textContent);
   $("[data-decide]")?.click();
   check("and its Decide sends Standing with reach 'rig'", await until(() => H.answers.length === 1) && H.answers[0].decision?.kind === "standing" && H.answers[0].decision?.reach === "rig", JSON.stringify(H.answers[0]?.decision));
   H.namesMs = 0;

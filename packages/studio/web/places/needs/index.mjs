@@ -535,7 +535,8 @@ export function decisionOf(i, notes, ch = {}) {
   // What Decide sends: the picked options when there are any, else the typed words (the server records what was sent).
   const decision = labels.length ? decisionText(labels) : typeof own === "string" && own.trim() ? oneLine(own) : decisionText(labels);
   const title = typeof edited === "string" && edited.trim() ? edited.trim() : typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
-  const kind = notes?.has?.(`dkind:${k}`) ? notes.get(`dkind:${k}`) : p.kind === "standing" ? "standing" : "one-time";
+  // One-time unless the person turned "Agents follow this from now on" on: the asking agent's "Standing: yes" never turns it on.
+  const kind = notes?.get?.(`dkind:${k}`) === "standing" ? "standing" : "one-time";
   const subject = subjectOf(i.title, i.ask?.questions?.[0]?.question);
   // Before any answer there's nothing to complete: the title alone (or the subject), never "<topic>: ".
   const shown = decision ? savedTitle({ proposal: p, sent: title, decision, subject }) : title ?? subject;
@@ -590,16 +591,18 @@ const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: 
  *  and an Edit had no way out. */
 export const DSAVE_WORDS = Object.freeze({ follow: "Agents follow this from now on", savesAs: "Saves to Decisions as", rename: "Rename",
   title: "Decision title", save: "Save", cancel: "Cancel" });
-function decisionBits(i, notes, ch) {
+// offered: something on this machine reads a standing decision (the items answer's `standing`). Without that the switch would promise
+// what never happens, so there's none, and the answer saves one-time.
+function decisionBits(i, notes, ch, offered = false) {
   const d = decisionOf(i, notes, ch); if (!d) return nothing;
-  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, standing = d.kind === "standing", r = standing ? d.reach : null;
+  const k = keyOf(i), editing = notes.get(`dedit:${k}`) === true, standing = offered && d.kind === "standing", r = standing ? d.reach : null;
   const reachOpen = r && notes.get(`dreachopen:${k}`) === true;
   const reach = !r ? nothing : reachOpen
     ? html`<fieldset class="dreach"><legend class="sub">Applies to</legend>${r.levels.map((l) => html`<label class="dkind"><input type="radio" name=${`dreach-${k}`} data-dreach=${k} value=${l} .checked=${live(r.level === l)}><span>${REACH_WORDS[l](r.names[l])}</span></label>`)}
         <button class="or-link" type="button" data-dreachdone=${k}>Done</button></fieldset>`
     : r.level === "rig" ? html`<p class="sub" data-dapplies=${k}>Applies to: ${REACH_WORDS.rig(r.names.rig)}</p>`   // nothing to choose: no Change
     : html`<p class="sub" data-dapplies=${k}>Applies to: ${r.names[r.level]} · <button class="or-link" type="button" data-dreachopen=${k}>Change</button></p>`;
-  return html`<div class="dsave"><label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)}><span>${DSAVE_WORDS.follow}</span></label>${
+  return html`<div class="dsave">${offered ? html`<label class="dkind dswitch"><input type="checkbox" role="switch" data-dkind=${k} .checked=${live(standing)}><span>${DSAVE_WORDS.follow}</span></label>` : nothing}${
     standing ? reach : nothing}${editing
     ? html`<div class="dedit"><label class="own"><span class="sub">${DSAVE_WORDS.title}</span><input type="text" data-keep=${k} data-dtitle=${k} maxlength="120" .value=${live(String(notes.get(`dtitle:${k}`) ?? d.title ?? d.shown ?? ""))}></label><button class="btn sec sm" type="button" data-dsave=${k}>${DSAVE_WORDS.save}</button><button class="btn ghost sm" type="button" data-dcancel=${k}>${DSAVE_WORDS.cancel}</button></div>`
     : html`<p class="sub dname"><span>${DSAVE_WORDS.savesAs}</span><span class="dq">“<span data-dshown=${k} .textContent=${d.shown}></span>”</span><span aria-hidden="true">·</span><button class="or-link" type="button" data-dedit=${k}>${DSAVE_WORDS.rename}</button></p>`}</div>`;
@@ -825,7 +828,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
-    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
+    answerable && !promptPick ? decisionBits(i, notes, ch, data?.standing === true) : nothing}<div class="row">${
     answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${

@@ -2,6 +2,7 @@
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, agentNameOf } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
@@ -38,6 +39,31 @@ const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const OPEN_STATES = ["pending", "in-progress", "blocked"];
 /** The most answered cards History reads (and counts) in its window; past it, the count reads "200+". */
 export const HISTORY_MAX = 200;
+
+// "Agents follow this from now on" shows only where something reads a standing decision: the decisions skill in Core's skill catalog
+// (<skills.root>/decisions/SKILL.md, the root read from Core's browser-safe settings). Core itself ships no such read, so on a machine
+// without the skill the switch would promise what never happens: there the card offers none, and every answer saves one-time.
+// Kept a minute per Core; a read that fails counts as no reader.
+export const READER_MS = 60_000;
+/** @type {Map<string, { at: number, has: boolean, flight: Promise<boolean> | null }>} */
+const readers = new Map();
+export const _resetStandingReader = () => readers.clear();
+/** Whether this machine has a reader of standing decisions. The first read is awaited; after that a stale answer stands while a fresh
+ *  one is read. @param {any} daemon @param {any} cfg */
+export async function standingReader(daemon, cfg, now = Date.now()) {
+  const key = String(cfg?.daemon ?? ""), e = readers.get(key) ?? { at: 0, has: false, flight: null };
+  readers.set(key, e);
+  if (e.at && now - e.at < READER_MS) return e.has;
+  e.flight ??= (async () => {
+    const r = await Promise.resolve(daemon("/api/config?view=browser", 1500)).catch(() => null);
+    const row = Array.isArray(r?.body?.entries) ? r.body.entries.find((/** @type {any} */ x) => x?.key === "skills.root") : null;
+    const root = row?.visibility === "shown" && typeof row.value === "string" && nodePath.isAbsolute(row.value) ? row.value : null;
+    e.has = !!root && await fs.promises.access(nodePath.join(root, "decisions", "SKILL.md")).then(() => true, () => false);
+    e.at = Date.now();
+    return e.has;
+  })().finally(() => { e.flight = null; });
+  return e.at ? e.has : e.flight;
+}
 // A machine is said by its name, never its raw id : unnamed ones are counted ("One of your machines", "2 of your
 // machines", "Research team and 1 other machine"), and a sentence about one says "That machine".
 const downWho = (names, unnamed) => !unnamed ? names.join(", ") : !names.length ? (unnamed === 1 ? "One of your machines" : `${unnamed} of your machines`)
@@ -958,6 +984,8 @@ export async function handle(req, res, args) {
     return json(res, 200, {
       // A UI state key for the selected queue perspective, not authentication or a message envelope.
       known: true, viewKey: c.person?.entityId ?? null, ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
+      // Something on this machine reads a standing decision: the card may offer "Agents follow this from now on" (off until the person turns it on).
+      ...(await standingReader(daemon, cfg) ? { standing: true } : {}),
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],
@@ -1061,7 +1089,7 @@ export async function handle(req, res, args) {
   // What the write answered decides how the served read follows it (patched when certain, dropped otherwise).
   const said = { code: 0, obj: null }, told = (r, code, obj) => { said.code = code; said.obj = obj; return json(r, code, obj); };
   if (sub === "answer") {
-    const r = await answer(c, body, { daemon, json: told, res });
+    const r = await answer(c, body, { daemon, json: told, res, cfg });
     const o = said.obj, took = said.code === 200 && o?.ok === true;
     // "recorded"/"already" alone isn't completion. The item leaves the served read only when Core's read after the
     // write holds it closed. An "already" with the item still open at the revision the person answered changed nothing, so the served read
@@ -1313,7 +1341,7 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
   return { sentTo: judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null,
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
-async function answer(c, body, { daemon, json, res }) {
+async function answer(c, body, { daemon, json, res, cfg = null }) {
   const { id, revision, choices, text, operationId } = body;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
@@ -1483,6 +1511,8 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
+  // With no reader here, a Standing answer saves one-time, whatever a page or the asking agent's proposal said.
+  if (body.decision?.kind === "standing" && !(await standingReader(daemon, cfg))) body = { ...body, decision: { ...body.decision, kind: "one-time" } };
   const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;

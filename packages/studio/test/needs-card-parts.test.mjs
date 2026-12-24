@@ -69,8 +69,8 @@ const withGlobals = async (fn) => {
 };
 const ask = (id, body, options = OPTS) => ({ id, title: `Item ${id}`, revision: "dr-1", layer: "current", body, assignee: { kind: "you", address: "maya@external" },
   from: { kind: "agent", name: "impl", address: "impl@team" }, ask: { intent: "decision", questions: [{ id: "q1", question: "Check it?", options }] } });
-const needsCtx = (items) => ({
-  api: async (url) => (url.startsWith("/api/studio/files/resolve") ? { ok: false } : { known: true, viewKey: "maya", items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true }),
+const needsCtx = (items, extra = { standing: true }) => ({
+  api: async (url) => (url.startsWith("/api/studio/files/resolve") ? { ok: false } : { known: true, viewKey: "maya", items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true, ...extra }),
   href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} }, lead: "lead@team",
 });
 const el = () => fakeEl({ innerHTML: "", addEventListener() {}, contains: () => true, querySelector: () => null });
@@ -89,6 +89,23 @@ test("the open card: problem and question read open; each option carries its res
   assert.match(h, /role="switch"[^>]*data-dkind="fridge"|data-dkind="fridge"[^>]*role="switch"/); assert.match(h, /Agents follow this from now on/);
   assert.match(h, /<span>Saves to Decisions as<\/span><span class="dq">“<span data-dshown="fridge"/); assert.doesNotMatch(h, /just this once/);
 }));
+
+// "Agents follow this from now on" only where something reads a standing decision (the items answer's `standing`: the decisions skill
+// in Core's skill catalog). Elsewhere it would promise what never happens: no switch, and the answer still saves to Decisions, one-time.
+test("with no reader of standing decisions on this machine, the card offers no 'Agents follow this from now on'", () => withGlobals(async () => {
+  const item = ask("fridge", CARD), e = el();
+  await needs.main(e, { layer: "current", stream: "all", open: item.id }, needsCtx([item], {}), signal);
+  const h = e.innerHTML;
+  assert.doesNotMatch(h, /data-dkind=|Agents follow this from now on|Applies to/, "no switch and no reach");
+  assert.match(h, /<span>Saves to Decisions as<\/span>/, "the answer still saves, one-time");
+}));
+
+test("the switch starts off: the asking agent's 'Standing: yes' never turns it on; only the person does", async () => {
+  const { decisionOf } = await import("../web/places/needs/index.mjs");
+  const item = { ...ask("rule", CARD), ask: { ...ask("rule", CARD).ask, proposal: { title: "Fridge checks: weekly", kind: "standing" } } };
+  assert.equal(decisionOf(item, new Map(), {})?.kind, "one-time", "an agent's proposal alone");
+  assert.equal(decisionOf(item, new Map([["dkind:rule", "standing"]]), {})?.kind, "standing", "the person's switch");
+});
 
 test("a long card not written in parts is clipped at about ten lines, and the clipped text itself opens it (data-clip)", () => withGlobals(async () => {
   const item = ask("long", "Reasoning. ".repeat(200)), e = el();

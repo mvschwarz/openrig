@@ -12,14 +12,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
-import { handle as needs } from "../server/places/needs.mjs";
+// The module whole, so a test fails on its own assertion where an export is missing.
+import * as needsModule from "../server/places/needs.mjs";
+const { handle: needs } = needsModule;
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
 import { writeRecord } from "../server/places/lib/decisions.mjs";
 import { createHost } from "../server/host.mjs";
 
 const dirs = [];
-test.afterEach(() => { _closeStores(); _resetAgents(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+test.afterEach(() => { _closeStores(); _resetAgents(); needsModule._resetStandingReader?.(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
 const ASK = "qitem-20261123044100-aaaaaaaa", BUILD = "qitem-20261123045000-bbbbbbbb", REVIEW = "qitem-20261123045500-cccccccc", DONE_ROW = "qitem-20261123040000-dddddddd";
 const askRow = () => ({
@@ -29,7 +31,11 @@ const askRow = () => ({
   tags: ["project:importer"], tsUpdated: "2026-11-23T04:41:00Z", decisionRevision: "r1", answers: [],
 });
 
-export function fakeCore() {
+// reader: this machine's skill catalog has the decisions skill, so Needs you offers "Agents follow this from now on" (Core's browser-safe
+// settings name the catalog; the skill is <skills.root>/decisions/SKILL.md).
+export function fakeCore({ reader = true } = {}) {
+  const skills = fs.mkdtempSync(path.join(os.tmpdir(), "skills-")); dirs.push(skills);
+  if (reader) { fs.mkdirSync(path.join(skills, "decisions")); fs.writeFileSync(path.join(skills, "decisions", "SKILL.md"), "---\nname: decisions\n---\n"); }
   const rows = new Map([[ASK, askRow()],
     [BUILD, { qitemId: BUILD, summary: "Importer tests", body: "Switched the importer tests to SQLite, per Importer database: SQLite. Next: CI.", state: "in-progress", destinationSession: "dev-build@greystone", sourceSession: "lead@greystone", tags: ["project:importer"], tsUpdated: "2026-11-23T04:50:00Z" }],
     [REVIEW, { qitemId: REVIEW, summary: "README", body: "README now says no database setup is needed, per Importer database: SQLite.", state: "done", destinationSession: "dev-review@greystone", sourceSession: "lead@greystone", tags: [], tsUpdated: "2026-11-23T04:55:00Z" }],
@@ -38,6 +44,7 @@ export function fakeCore() {
   let seq = 0;
   const d = async (p) => {
     const u = new URL(p, "http://d");
+    if (u.pathname === "/api/config" && u.searchParams.get("view") === "browser") return { status: 200, body: { entries: [{ key: "skills.root", value: skills, visibility: "shown" }] } };
     if (u.pathname === "/api/team-operations/capabilities") return { status: 200, body: { capabilities: { "needs-me.read": "supported" } } };
     if (u.pathname === "/api/attention") return { status: 200, body: { readAt: "x", perspective: { basis: "chosen-here" }, items: [...rows.values()].filter((r) => r.state === "pending" && r.destinationSession === "maya@external").map((r) => ({ id: `queue:${r.qitemId}`, kind: "action", asker: r.sourceSession, revision: r.decisionRevision })), sources: [{ source: "queue", state: "available" }] } };
     if (u.pathname === "/api/stream/list") {
@@ -109,10 +116,23 @@ async function decideInNeeds(core, cfg, decision) {
   const items = await call(needs, core.d, cfg, { p: "/items" });
   const it = items.body.items.find((i) => i.id === ASK);
   assert.ok(it, "the ask is in Needs you");
-  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise.
+  // As the card does once the person turns "Agents follow this from now on" on (the switch starts off), unless the test says otherwise.
   const sent = decision === null ? undefined : { kind: "standing", ...(decision ?? {}) };
   return call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-decide-0001", viewKey: "maya", ...(sent ? { decision: sent } : {}) } });
 }
+
+// Core ships no read of standing decisions; the decisions skill in Core's skill catalog is one. Without it, "Agents follow this from now
+// on" would promise what never happens: the items answer offers no switch, and a Standing answer saves one-time.
+test("with no reader of standing decisions here, Needs you offers no switch and a Standing answer saves one-time", async () => {
+  const none = fakeCore({ reader: false }), cfg = cfgOf();
+  assert.equal((await call(needs, none.d, cfg, { p: "/items" })).body.standing, undefined, "no switch offered");
+  const r = await decideInNeeds(none, cfg);
+  assert.equal(r.body.outcome, "recorded");
+  const item = none.stream.find((s) => s.streamItemId === r.body.decision.id);
+  assert.ok(item.hintTags.includes("one-time") && !item.hintTags.includes("standing"), JSON.stringify(item.hintTags));
+  const has = fakeCore(), cfg2 = cfgOf();
+  assert.equal((await call(needs, has.d, cfg2, { p: "/items" })).body.standing, true, "the decisions skill is in the catalog: the switch is offered");
+});
 
 test("the list marks the viewer's own decisions as theirs (Decisions says 'you'); another viewer's read of the same record doesn't", async () => {
   const core = fakeCore(), cfg = cfgOf();
