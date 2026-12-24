@@ -392,7 +392,7 @@ function eraseCopies(st: Statements, copies: Copy[], action: EraseAction, outbox
   }
 }
 
-/** A network request's recorded choices and tags (a question to the seat's person; migration 241) go with the question's content. */
+/** A network request's recorded questions and tags (a request to the seat's own person, askPerson; migration 241) go with its content. */
 function clearRequestChoices(st: Statements, params: { ids: string }): void {
   if (st.hasColumn("network_requests", "human_questions")) {
     st.get(`UPDATE network_requests SET human_questions = NULL, forward_tags = NULL WHERE local_qitem_id IN ${IDS}`).run(params);

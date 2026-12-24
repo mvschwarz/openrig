@@ -56,7 +56,7 @@ interface RequestRow {
   requester_local_qitem_id?: string | null;
   requester_hub_qitem_id?: string | null;
   remote_wait?: string | null;
-  /** A person question's choices and its caller's tags (JSON), as recorded; NULL on any other request. */
+  /** A request to the seat's own person (askPerson): its questions with options and its caller's tags (JSON), as recorded; NULL on any other request. */
   human_questions?: string | null;
   forward_tags?: string | null;
 }
@@ -237,24 +237,24 @@ const text = (value: unknown): string => (typeof value === "string" ? value.trim
  *  person's own seat and writes as a notice. It names no agent, so there's no connection to pin: it goes to the hub as given,
  *  on the first create and on every retry. */
 const personNotice = (peer: string): boolean => peer.startsWith("person:");
-/** A question to this seat's own person, with choices: created with no destination, so the hub routes it to the person the
+/** A request to this seat's own person (askPerson): created with no destination, so the hub routes it to the person the
  *  seat belongs to and puts it in their Needs you, where only that person's answer closes it. Its peer text is this, which
  *  has a space, so no agent's address is ever it. */
-export const PERSON_QUESTION_PEER = "your person";
-// By its peer text alone: an erased question (its choices cleared) is still a person question, so it's never sent, not read as a legacy one.
-const isPersonQuestion = (receipt: Pick<RequestRow, "peer">): boolean => receipt.peer === PERSON_QUESTION_PEER;
-/** A tag a person question carries to the hub: lowercase words, a colon, then a value (`piece:launch-post`,
+export const ASK_PERSON_PEER = "your person";
+// By its peer text alone: an erased one (its questions and tags cleared) still asks the person, so it's never sent, not read as a legacy one.
+const askingPerson = (receipt: Pick<RequestRow, "peer">): boolean => receipt.peer === ASK_PERSON_PEER;
+/** A tag a request to your person carries to the hub: lowercase words, a colon, then a value (`piece:garden-post`,
  *  `writing-revision:<sha256>`). OpenRig's own network-* and openrig:* tags never go. */
 const FORWARD_TAG = /^[a-z][a-z0-9-]{0,39}:[A-Za-z0-9._:/-]{1,200}$/;
 const MAX_FORWARD_TAGS = 8;
-export function personQuestionTags(value: unknown): { ok: true; tags: string[] } | { ok: false; error: string } {
+export function askPersonTags(value: unknown): { ok: true; tags: string[] } | { ok: false; error: string } {
   if (value === undefined || value === null) return { ok: true, tags: [] };
   if (!Array.isArray(value)) return { ok: false, error: "tags must be a list of tags." };
   const tags = [...new Set(value)];
   if (tags.length > MAX_FORWARD_TAGS) return { ok: false, error: `Give at most ${MAX_FORWARD_TAGS} tags.` };
   for (const tag of tags) {
     if (typeof tag !== "string" || !FORWARD_TAG.test(tag) || tag.startsWith("network-") || tag.startsWith("openrig:")) {
-      return { ok: false, error: `${JSON.stringify(tag)} isn't a tag a question can carry: lowercase words, a colon, then a value, and not network- or openrig:.` };
+      return { ok: false, error: `${JSON.stringify(tag)} isn't a tag a request to your person can carry: lowercase words, a colon, then a value, and not network- or openrig:.` };
     }
   }
   return { ok: true, tags: tags as string[] };
@@ -352,12 +352,13 @@ function requestPayload(local: QueueItem, receipt: RequestRow): RequestPayload |
   if (sha256(body) !== receipt.body_sha256) return null;
   const lead = `${summaryLead(receipt.peer)}: `;
   const summary = local.summary?.startsWith(lead) ? local.summary.slice(lead.length) : null;
-  if (!isPersonQuestion(receipt)) return { body, summary };
-  // A person question goes with the choices and tags it was recorded with, or not at all.
-  const questions = parseHumanQuestions(parsedJson(receipt.human_questions));
-  const tags = personQuestionTags(parsedJson(receipt.forward_tags) ?? []);
-  if (!questions.ok || !tags.ok) return null;
-  return { body, summary, humanQuestions: questions.questions, tags: tags.tags };
+  if (!askingPerson(receipt)) return { body, summary };
+  // A request to your person goes with the questions and tags it was recorded with, or not at all (an erased one has neither).
+  const recorded = parsedJson<unknown>(receipt.human_questions);
+  const questions = recorded === undefined || recorded === null ? { ok: true as const, questions: [] as HumanQuestion[] } : parseHumanQuestions(recorded);
+  const tags = askPersonTags(parsedJson(receipt.forward_tags) ?? []);
+  if (!questions.ok || !tags.ok || receipt.forward_tags == null) return null;
+  return { body, summary, ...(questions.questions.length ? { humanQuestions: questions.questions } : {}), tags: tags.tags };
 }
 
 /** A hub item that was handed on there: handed off, or closed done by a handoff-and-complete. Its answer is its successor's. */
@@ -381,7 +382,7 @@ async function createOnHub(hub: HubSession, receipt: RequestRow, payload: Reques
   // Every create of a request goes to the connection its peer was pinned to when it was recorded, never to the address
   // again: a name freed and taken by someone else since never receives it (reachOnHub holds one with no connection).
   try {
-    const route = isPersonQuestion(receipt) ? { personQuestion: true as const, humanQuestions: payload.humanQuestions, tags: payload.tags }
+    const route = askingPerson(receipt) ? { askPerson: true as const, humanQuestions: payload.humanQuestions, tags: payload.tags }
       : receipt.requester_hub_qitem_id ? { requesterOf: receipt.requester_hub_qitem_id }
       : { destination: personNotice(receipt.peer) ? receipt.peer : receipt.peer_connection! };
     const created = await hub.create({ qitemId: receipt.hub_qitem_id, ...route, body: payload.body, summary: payload.summary });
@@ -424,7 +425,7 @@ const isLegacyHeld = (receipt: RequestRow) => isLegacy(receipt) && (receipt.last
  *  it's read again by the same id. Never called unsent, and never sent again. */
 const LEGACY_UNKNOWN = "OpenRig couldn't tell whether this request reached the network. It will check again by the same request id.";
 const isLegacy = (receipt: RequestRow) => !receipt.requester_hub_qitem_id && !receipt.peer_connection && !personNotice(receipt.peer)
-  && !isPersonQuestion(receipt);
+  && !askingPerson(receipt);
 /** What an unknown read of a request says: for one recorded before requests were pinned, that it's checked again by the
  *  same id (or, confirmed earlier and not found now, that its confirmation stands); for any other, the hub's words. */
 const legacyWords = (receipt: RequestRow, error: HubError): string => !isLegacy(receipt) ? error.message
@@ -515,9 +516,9 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
  *  item closed or erased here since it was recorded starts no peer work. */
 export async function originateNetworkRequest(deps: NetworkRequestDeps, binding: NetworkBinding,
   input: { peer?: unknown; requesterOf?: unknown; requestId: unknown; body: unknown; summary?: unknown;
-    /** Ask this seat's own person instead of an agent: true, with `humanQuestions` (1-4, each with 2-4 options) and
-     *  optional `tags` the question carries (personQuestionTags). The hub routes it to that person's Needs you. */
-    personQuestion?: unknown; humanQuestions?: unknown; tags?: unknown;
+    /** Ask this seat's own person instead of an agent: true, or left out. Optional `humanQuestions` (1-4, the queue's own
+     *  shape) are buttons on that person's Needs you, and optional `tags` (askPersonTags) go with it to the hub. */
+    askPerson?: unknown; humanQuestions?: unknown; tags?: unknown;
     /** The connection of the agent the caller chose as the peer (a team read's member `connection`): the request goes to
      *  that agent, whatever its address is now. */
     peerConnection?: unknown;
@@ -532,21 +533,31 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
   }
   const requesterLocal = text(input.requesterOf) || null;
-  const personQuestion = input.personQuestion === true;
-  let questions: HumanQuestion[] | null = null;
-  let forwardTags: string[] = [];
-  if (personQuestion) {
-    if (text(input.peer) || requesterLocal) throw new NetworkBindingError("invalid_request_route", "A question to your person names no peer and no requester work.");
-    const parsed = parseHumanQuestions(input.humanQuestions);
-    if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", parsed.error);
-    const tagged = personQuestionTags(input.tags);
-    if (!tagged.ok) throw new NetworkBindingError("invalid_tags", tagged.error);
-    questions = parsed.questions;
-    forwardTags = tagged.tags;
-  } else if (input.humanQuestions !== undefined || input.tags !== undefined) {
-    throw new NetworkBindingError("invalid_request_route", "Choices and tags go only on a question to your person (personQuestion).");
+  if (input.askPerson !== undefined && input.askPerson !== null && typeof input.askPerson !== "boolean") {
+    throw new NetworkBindingError("invalid_request_route", "askPerson is true, for a request to your person, or left out.");
   }
-  let peer = personQuestion ? PERSON_QUESTION_PEER : text(input.peer) || (requesterLocal ? `requester of ${requesterLocal}` : "");
+  const askPerson = input.askPerson === true;
+  if (askPerson && (text(input.peer) || input.requesterOf !== undefined || (input.peerConnection !== undefined && input.peerConnection !== null))) {
+    throw new NetworkBindingError("invalid_request_route", "Choose one of a peer, --requester-of or --ask-person: a request to your person names no agent, and the hub finds who your person is.");
+  }
+  // Questions with buttons are for a person to choose from: the hub shows them on the person's Needs you card. An agent
+  // reads a request's body, so they're taken only with a request to your person.
+  let questions: HumanQuestion[] | null = null;
+  if (input.humanQuestions !== undefined && input.humanQuestions !== null) {
+    if (!askPerson) throw new NetworkBindingError("invalid_human_questions", "Questions with options go only to your person (askPerson). They're buttons on that person's Needs you. A request to an agent puts its questions in the body. Nothing was recorded.");
+    const parsed = parseHumanQuestions(input.humanQuestions);
+    if (!parsed.ok) throw new NetworkBindingError("invalid_human_questions", `${parsed.error} Nothing was recorded.`);
+    questions = parsed.questions;
+  }
+  let forwardTags: string[] = [];
+  if (askPerson) {
+    const tagged = askPersonTags(input.tags);
+    if (!tagged.ok) throw new NetworkBindingError("invalid_tags", `${tagged.error} Nothing was recorded.`);
+    forwardTags = tagged.tags;
+  } else if (input.tags !== undefined) {
+    throw new NetworkBindingError("invalid_request_route", "Tags go to the hub only with a request to your person (askPerson).");
+  }
+  let peer = askPerson ? ASK_PERSON_PEER : text(input.peer) || (requesterLocal ? `requester of ${requesterLocal}` : "");
   const requestId = text(input.requestId);
   const body = typeof input.body === "string" ? input.body : "";
   const summary = text(input.summary) || null;
@@ -633,11 +644,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         }
       } catch (error) { throw hubRefusal(error); }
     }
-    if (personQuestion) {
+    if (askPerson) {
       // An older hub may drop arguments it doesn't know, which would leave a question with no choices: asked first.
       try {
         if (!await withHub(deps, binding, token, hub => hub.offers("rig_queue_create", "humanQuestions"))) {
-          throw new NetworkBindingError("person_question_unsupported", "This network's hub doesn't take questions with choices, so nothing was recorded or sent.", 409);
+          throw new NetworkBindingError("ask_person_unsupported", "This network's hub doesn't take a question to your person, so nothing was recorded or sent.", 409);
         }
       } catch (error) { throw hubRefusal(error); }
     }
@@ -645,7 +656,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     // name resolves there to exactly one agent, or nothing is recorded. Every create for this request goes to that
     // connection, so the hub never guesses at create time. A lookup that fails records nothing.
     let peerConnection: string | null = null;
-    if (!requesterLocal && !personNotice(peer) && !personQuestion) {
+    if (!requesterLocal && !personNotice(peer) && !askPerson) {
       try {
         peerConnection = (await withHub(deps, binding, token, (hub) => pinPeer(hub, peer, chosenConnection))).connection;
       } catch (error) {
@@ -748,7 +759,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       deps.db.prepare(`INSERT INTO network_requests (local_qitem_id, binding_id, node_id, hub_url, hub_seat, connection_id, peer, peer_connection, hub_qitem_id, body_sha256, created_at, requester_local_qitem_id, requester_hub_qitem_id, human_questions, forward_tags)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(requestId, binding.id, binding.nodeId, binding.hubUrl, binding.hubSeat, binding.connectionId, peer, peerConnection, hubId, bodySha, now().toISOString(), requesterLocal, requesterHub,
-          questions ? JSON.stringify(questions) : null, questions ? JSON.stringify(forwardTags) : null);
+          askPerson && questions ? JSON.stringify(questions) : null, askPerson ? JSON.stringify(forwardTags) : null);
       if (requesterLocal) {
         const work = deps.queueRepo.getById(requesterLocal);
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
@@ -792,9 +803,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : requesterLocal === null && existing.peer === peer;
     // A saved request, or one a competing first call recorded meanwhile, keeps its pinned recipient: a call that chose another
     // connection is another request under this id, and nothing about the saved one changes.
-    // A person question is the same one only with the same choices and tags.
-    const sameAsk = (existing.human_questions ?? null) === (questions ? JSON.stringify(questions) : null)
-      && (existing.forward_tags ?? null) === (questions ? JSON.stringify(forwardTags) : null);
+    // A request to your person is the same one only with the same questions and tags.
+    const sameAsk = (existing.human_questions ?? null) === (askPerson && questions ? JSON.stringify(questions) : null)
+      && (existing.forward_tags ?? null) === (askPerson ? JSON.stringify(forwardTags) : null);
     if (existing.node_id !== binding.nodeId || existing.connection_id !== binding.connectionId || !sameRecipient || existing.body_sha256 !== bodySha
       || !sameAsk || (chosenConnection !== undefined && existing.peer_connection !== null && existing.peer_connection !== chosenConnection)) throw reused();
     if (existing.outcome === "refused") return reply(existing, "refused", `The hub refused this request earlier: ${existing.last_error ?? "no reason recorded"}. ${requestId} is closed failed.`);
