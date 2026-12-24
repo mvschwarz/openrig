@@ -372,11 +372,12 @@ function renderPlainTextBody(p: OutboundPostPayload): string {
     for (const q of p.humanQuestions) {
       const header = redactSecrets(String((q as { header?: string }).header ?? "")).trim();
       if (header) qLines.push(`[${header}]`);
-      qLines.push(redactSecrets(String(q.question ?? "")).trim());
+      qLines.push(`${redactSecrets(String(q.question ?? "")).trim()}${(q as { irreversible?: boolean }).irreversible ? " (can't be undone)" : ""}`);
       for (const opt of q.options ?? []) {
         const desc = redactSecrets(String((opt as { description?: string }).description ?? "")).trim();
         const descSuffix = desc ? ` — ${desc}` : "";
-        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${descSuffix}`);
+        const undone = (opt as { irreversible?: boolean }).irreversible ? " (can't be undone)" : "";
+        qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${undone}${descSuffix}`);
       }
     }
     if (qLines.length > 0) sections.push(qLines.join("\n"));

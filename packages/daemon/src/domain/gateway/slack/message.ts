@@ -164,6 +164,11 @@ export function parseQuestionAction(blockId: unknown, actionId: unknown): { ques
 export function recommendationLabel(label: string, recommended = false): string {
   return recommended && !/\(recommended\)/i.test(label) ? `${label} (recommended)` : label;
 }
+/** A question or option the asking agent marked irreversible says so beside it, once. */
+export const IRREVERSIBLE_WORDS = "can't be undone";
+export function irreversibleLabel(label: string, irreversible = false): string {
+  return irreversible && !label.includes(`(${IRREVERSIBLE_WORDS})`) ? `${label} (${IRREVERSIBLE_WORDS})` : label;
+}
 
 /** #193 — the questions as blocks (a section, then a button row, per question) plus the
  *  complete text they must also appear as in the accessible fallback. Without buttons (a shared channel, where a click
@@ -172,8 +177,8 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
   const blocks: unknown[] = [];
   const lines: string[] = [];
   for (const q of questions) {
-    const question = bounded(`*${inert(q.question)}*`, SLACK_SECTION_CAP, "question");
-    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`);
+    const question = bounded(irreversibleLabel(`*${inert(q.question)}*`, q.irreversible), SLACK_SECTION_CAP, "question");
+    const options = q.options.map((o) => `• ${irreversibleLabel(recommendationLabel(inert(o.label), o.recommended), o.irreversible)}`);
     blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
     lines.push(question, ...options);
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.

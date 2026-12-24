@@ -45,7 +45,7 @@ export interface TeamAsk {
   summary: string | null;
   body: string;
   tags: string[];
-  questions: Array<{ id: string; question: string; options: Array<{ id: string; label: string; recommended?: boolean }> }>;
+  questions: Array<{ id: string; question: string; irreversible?: boolean; options: Array<{ id: string; label: string; recommended?: boolean; irreversible?: boolean }> }>;
   /** What's recorded so far, by question id: the chosen option's id, or the words of a typed reply. */
   answers: Record<string, string>;
 }
@@ -282,8 +282,9 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
     for (const q of ask.questions.filter((question) => !(question.id in ask.answers))) {
       if (turn.finished || turn.cancelled) return;
       const toolCallId = `${ask.qitemId}#${q.id}`;
-      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}`, content: textContent(ask.body) });
-      const label = (o: (typeof q.options)[number]) => (o.recommended ? `${o.label} (recommended)` : o.label);
+      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}${q.irreversible ? " (can't be undone)" : ""}`, content: textContent(ask.body) });
+      // A choice the asking agent marked irreversible says so, as a recommended one does.
+      const label = (o: (typeof q.options)[number]) => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`;
       const named = `${ask.sourceSession}'s question "${q.question}" (${ask.qitemId})`;
       let chosenId: string | undefined;
       turn.outstanding.set(toolCallId, named);

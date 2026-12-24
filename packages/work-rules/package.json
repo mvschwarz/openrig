@@ -1,6 +1,6 @@
 {
   "name": "@openrig/work-rules",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "OpenRig's work rules (queue, mission and slice decisions) with no storage or runtime of its own; each host supplies a store, transaction, identity, clock and delivery.",
   "type": "module",
