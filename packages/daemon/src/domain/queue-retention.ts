@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
 
@@ -98,6 +100,9 @@ export const RETENTION_DEFAULTS = {
   closedContentDays: 0,
   /** delete closed rows, keeping only their ids, this many days after they closed; 0 keeps them */
   closedMetadataDays: 0,
+  /** remove a completed send-log message's text this many days after it was sent, keeping who, to whom, when and the outcome;
+   *  0 keeps the text */
+  sendLogTextDays: 90,
 } as const;
 
 /**
@@ -144,6 +149,7 @@ export interface RetentionOptions {
   eventsPauseMs?: number;
   closedContentDays?: number;
   closedMetadataDays?: number;
+  sendLogTextDays?: number;
   /** where closed-work erasure appends the ids and actions it erases (retention.erasure_ledger); unset keeps none */
   erasureLedgerPath?: string;
   /** the events pass's yield between windows; injectable so a test can count it */
@@ -161,6 +167,9 @@ export interface RetentionOptions {
  *  long history, and several times that under a CPU quota, so a request waited behind a whole batch. */
 const ARCHIVE_STEP_TARGET_MS = 16;
 
+/** The earliest time a JavaScript Date can hold; `toISOString()` throws below it. */
+const EARLIEST_DATE_MS = -8_640_000_000_000_000;
+
 /** ISO cutoff = now minus `days`. Pure; derived from the injected `nowIso` so
  *  the same seed always yields the same boundary (no ambient Date). */
 function cutoffIso(nowIso: string, days: number): string {
@@ -168,7 +177,9 @@ function cutoffIso(nowIso: string, days: number): string {
   if (Number.isNaN(now.getTime())) {
     throw new Error(`queue-retention: invalid nowIso ${JSON.stringify(nowIso)}`);
   }
-  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+  // #5282: a window reaching past the earliest date JavaScript has stops there, so nothing is old enough. Every cutoff is
+  // compared as text, and that date's leading "-" sorts below any stored timestamp.
+  return new Date(Math.max(EARLIEST_DATE_MS, now.getTime() - days * 24 * 60 * 60 * 1000)).toISOString();
 }
 
 /** The events cutoff in SQLite's own text format (`YYYY-MM-DD HH:MM:SS`, what `datetime('now')` writes into
@@ -383,6 +394,124 @@ export function pruneUsageSamples(
   return { deletedRows: result.changes };
 }
 
+/** A one-time archive window when this retention first arrives: no text is removed until this many days after the migration
+ *  that added it was applied, whatever the setting, so the agents of an upgraded install can save what they want first. A
+ *  new install starts the same way. The date is stored, so a restart doesn't move it. */
+export const SEND_LOG_FIRST_ARCHIVE_DAYS = 14;
+const SEND_LOG_MIGRATION = "239_outbox_text_scrubbed.sql";
+
+/** Where the send-log walk stopped: the last row it read, in (ts_dispatched, rowid) order. */
+export interface SendLogCursor { ts: string; rowid: number }
+
+/** Completed send-log rows whose text is still there: byte-identical to idx_outbox_entries_text_kept's WHERE (migration
+ *  239), so the walk reads through that partial index (a test pins both). */
+export const SEND_LOG_TEXT_KEPT_ROWS = "text_scrubbed_at IS NULL AND delivery_state IN ('delivered', 'failed', 'indeterminate')";
+const SEND_LOG_TEXT_KEPT_INDEX = "idx_outbox_entries_text_kept";
+/** One step of the walk reads the next rows after the cursor and before the cutoff, oldest first, in two seeks on the
+ *  partial index, each bounded by its own LIMIT: `same`, the rest of the cursor's own timestamp (ts_dispatched = and rowid >,
+ *  the index's implicit last column), then `later`, the timestamps after it. So a step visits at most about two windows of
+ *  index entries, however many rows the runner keeps before the cursor or how many share one timestamp. Left to choose,
+ *  SQLite may plan through the delivery-state index and sort, so INDEXED BY holds both on the partial index. */
+const sendLogWalkSql = (from: string, guard: boolean, part: "same" | "later") => `
+  SELECT rowid AS rid, outbox_id, body, audit_pointer, ts_dispatched, ${guard ? "guard_delivery" : "NULL AS guard_delivery"}
+    FROM ${from}
+   WHERE ${SEND_LOG_TEXT_KEPT_ROWS}
+     AND ${part === "same" ? "ts_dispatched = @fromTs AND rowid > @fromRowid" : "ts_dispatched > @fromTs"} AND ts_dispatched < @cutoff
+   ORDER BY ts_dispatched, rowid LIMIT @window`;
+export const SEND_LOG_WALK_SQL = {
+  same: sendLogWalkSql(`outbox_entries INDEXED BY ${SEND_LOG_TEXT_KEPT_INDEX}`, true, "same"),
+  later: sendLogWalkSql(`outbox_entries INDEXED BY ${SEND_LOG_TEXT_KEPT_INDEX}`, true, "later"),
+};
+
+/** The send-log walk's kept place (migration 239's send_log_retention_marks), as the events pass keeps its resume point:
+ *  null when there's no table (an older database) or no place kept. */
+function sendLogMarks(db: Database.Database): { resume: SendLogCursor | null; save(at: SendLogCursor | null, nowIso: string): void } | null {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'send_log_retention_marks'").get() === undefined) return null;
+  const row = db.prepare("SELECT resume_ts AS ts, resume_rowid AS rowid FROM send_log_retention_marks WHERE id = 1").get() as
+    { ts: string | null; rowid: number | null } | undefined;
+  const save = db.prepare(`INSERT INTO send_log_retention_marks (id, resume_ts, resume_rowid, updated_at) VALUES (1, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET resume_ts = excluded.resume_ts, resume_rowid = excluded.resume_rowid, updated_at = excluded.updated_at`);
+  return {
+    resume: row?.ts != null && row.rowid != null ? { ts: row.ts, rowid: row.rowid } : null,
+    save: (at, nowIso) => { save.run(at?.ts ?? null, at?.rowid ?? null, nowIso); },
+  };
+}
+
+/** When text removal may first run (ISO): SEND_LOG_FIRST_ARCHIVE_DAYS after migration 239 was applied; null when unrecorded. */
+export function sendLogTextRemovalStartsAt(db: Database.Database): string | null {
+  try {
+    const row = db.prepare("SELECT applied_at FROM schema_migrations WHERE name = ?").get(SEND_LOG_MIGRATION) as { applied_at: string } | undefined;
+    if (!row) return null;
+    const applied = parseSqliteUtcMs(row.applied_at);
+    return Number.isNaN(applied) ? null : new Date(applied + SEND_LOG_FIRST_ARCHIVE_DAYS * 86_400_000).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ONE bounded step of the send log's text retention (`retention.send_log_text_days`, default 90): a completed message
+ * sent more than that many days ago keeps its sender, recipient, times, tags, delivery outcome and receipt, and loses its
+ * text (`body` becomes empty and `text_scrubbed_at` says when). Completed means delivered, failed or indeterminate.
+ * - Never before SEND_LOG_FIRST_ARCHIVE_DAYS after this retention arrived (`keptUntil` says when), and 0 keeps every text.
+ * - Never touched: a held message (retained or retired), one not completed (pending, including records from before OpenRig
+ *   tracked an outcome, or sending), a queue notification (a wake intent, or a row whose audit pointer names a queue item:
+ *   those follow task retention) and a native-route request, whose text also lives in its receipt.
+ * - A checked send's receipt keeps its input's digest before the text goes, so an identical retry under its delivery ID
+ *   still matches (and changed text still conflicts).
+ * - Bounded reads: it returns at most `batchSize` completed rows after `after`, in (ts_dispatched, rowid) order, from two
+ *   bounded seeks (SEND_LOG_WALK_SQL), scrubs the eligible ones among them, and returns where it stopped; the caller yields
+ *   and goes on from there, and keeps that place across sweeps (send_log_retention_marks).
+ */
+export function scrubAgedSendLogText(db: Database.Database, opts: RetentionOptions, after: SendLogCursor | null = null):
+  { scrubbedRows: number; scannedRows: number; next: SendLogCursor | null; keptUntil?: string } {
+  const none = { scrubbedRows: 0, scannedRows: 0, next: null };
+  const days = opts.sendLogTextDays ?? RETENTION_DEFAULTS.sendLogTextDays;
+  if (days <= 0) return none;
+  const columns = new Set((db.prepare("PRAGMA table_info(outbox_entries)").all() as Array<{ name: string }>).map((r) => r.name));
+  if (!columns.has("text_scrubbed_at")) return none;
+  const startsAt = sendLogTextRemovalStartsAt(db);
+  if (!startsAt || Date.parse(opts.nowIso) < Date.parse(startsAt)) return { ...none, keptUntil: startsAt ?? "unknown" };
+  const guard = columns.has("guard_delivery");
+  const window = Math.max(1, opts.batchSize ?? RETENTION_DEFAULTS.batchSize);
+  const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(SEND_LOG_TEXT_KEPT_INDEX) !== undefined;
+  const from = indexed ? `outbox_entries INDEXED BY ${SEND_LOG_TEXT_KEPT_INDEX}` : "outbox_entries";
+  const walkSame = db.prepare(sendLogWalkSql(from, guard, "same"));
+  const walkLater = db.prepare(sendLogWalkSql(from, guard, "later"));
+  const hasQueue = (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_items'").get()) !== undefined;
+  const queueItem = hasQueue ? db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?") : null;
+  const scrub = db.prepare(`UPDATE outbox_entries SET body = '', text_scrubbed_at = ?${guard ? ", guard_delivery = ?" : ""}
+     WHERE outbox_id = ? AND ${SEND_LOG_TEXT_KEPT_ROWS}`);
+  type WalkRow = { rid: number; outbox_id: string; body: string; audit_pointer: string | null; ts_dispatched: string; guard_delivery: string | null };
+  let scrubbed = 0;
+  let rows: WalkRow[] = [];
+  db.transaction(() => {
+    const params = { cutoff: cutoffIso(opts.nowIso, days), fromTs: after?.ts ?? "", fromRowid: after?.rowid ?? 0 };
+    // A kept place at or past the cutoff (a longer setting chosen since) has nothing eligible after it: the walk ends there,
+    // so neither seek reads rows that every term then rejects.
+    if (after && after.ts >= params.cutoff) return;
+    rows = after ? walkSame.all({ ...params, window }) as WalkRow[] : [];
+    if (rows.length < window) rows.push(...walkLater.all({ ...params, window: window - rows.length }) as WalkRow[]);
+    for (const row of rows) {
+      if (row.outbox_id.startsWith("wake-intent-")) continue;
+      if (row.audit_pointer && queueItem?.get(row.audit_pointer)) continue;
+      let receipt: Record<string, unknown> | null = null;
+      if (row.guard_delivery) {
+        try { receipt = JSON.parse(row.guard_delivery) as Record<string, unknown>; } catch { continue; }
+        if (receipt.runner || receipt.nativeRequestId || receipt.inputRoute === "native") continue;
+        if (receipt.expectedIdentity && typeof receipt.inputDigest !== "string") {
+          receipt = { ...receipt, inputDigest: createHash("sha256").update(row.body).digest("hex") };
+        }
+      }
+      scrubbed += (guard
+        ? scrub.run(opts.nowIso, receipt ? JSON.stringify(receipt) : row.guard_delivery, row.outbox_id)
+        : scrub.run(opts.nowIso, row.outbox_id)).changes;
+    }
+  })();
+  const last = rows.at(-1);
+  return { scrubbedRows: scrubbed, scannedRows: rows.length, next: last && rows.length === window ? { ts: last.ts_dispatched, rowid: last.rid } : null };
+}
+
 /**
  * Slice 22 outcome 9 — ONE bounded batch of stream retention: delete up to `batchSize` stream items that nothing
  * references (no classification, duplicate link, classification attempt, disposition or reader action names them) and that are
@@ -583,6 +712,12 @@ export interface RetentionSweepSummary {
   closedKept: number;
   /** why closed-work erasure stopped, when it did; the other passes still ran */
   closedError: string | null;
+  /** completed send-log messages whose text was removed, the bounded steps that read rows, and the rows they read */
+  sendLogScrubbed: number;
+  sendLogBatches: number;
+  sendLogScanned: number;
+  /** while the first archive window is open, when text removal may start (ISO); null otherwise */
+  sendLogKeptUntil: string | null;
 }
 
 /**
@@ -613,6 +748,10 @@ export async function runQueueRetentionSweep(
     closedDeleted: 0,
     closedKept: 0,
     closedError: null,
+    sendLogScrubbed: 0,
+    sendLogBatches: 0,
+    sendLogScanned: 0,
+    sendLogKeptUntil: null,
   };
 
   // Closed-work retention, opt-in: content first, then the row itself, each from when the row closed.
@@ -696,6 +835,29 @@ export async function runQueueRetentionSweep(
     if (batch.deletedRows === 0) break;
     summary.streamDeleted += batch.deletedRows;
     summary.streamBatches++;
+    await yieldToLoop();
+  }
+
+  // The send log's walk: bounded steps in (ts_dispatched, rowid) order, each going on from where the last stopped. Its place
+  // is kept after every step (send_log_retention_marks), so a sweep that reaches its batch cap, or a daemon restart, goes on
+  // from there instead of rereading the rows the runner always keeps. Once a walk reaches the end, the place is cleared and
+  // the next walk starts again from the oldest row, where rows that have become eligible behind it are found.
+  const marks = sendLogMarks(db);
+  let sendLogFrom: SendLogCursor | null = marks?.resume ?? null;
+  for (let i = 0; i < maxBatches; i++) {
+    const batch = scrubAgedSendLogText(db, opts, sendLogFrom);
+    if (batch.keptUntil) summary.sendLogKeptUntil = batch.keptUntil;
+    // Nothing read: the walk is at its end, or text removal is off or not yet open (the place is then left as it was).
+    if (batch.scannedRows === 0) {
+      if (sendLogFrom && !batch.keptUntil && (opts.sendLogTextDays ?? RETENTION_DEFAULTS.sendLogTextDays) > 0) marks?.save(null, opts.nowIso);
+      break;
+    }
+    summary.sendLogScrubbed += batch.scrubbedRows;
+    summary.sendLogScanned += batch.scannedRows;
+    summary.sendLogBatches++;
+    marks?.save(batch.next, opts.nowIso);
+    if (!batch.next) break;
+    sendLogFrom = batch.next;
     await yieldToLoop();
   }
 

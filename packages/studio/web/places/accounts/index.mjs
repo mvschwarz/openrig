@@ -12,6 +12,7 @@
 // sign-in someone else started, and connects 1Password, Vercel and Tailscale. Each account says who added it (Sign in's addedBy), as a
 // record, never as a rule. A provider that still refuses a read or a change says so in its own words, as it sent them.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { logoParts } from "../../kit/logos.mjs";
 import { esc } from "../../shell/html.mjs";
@@ -551,7 +552,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // The roster this page drew was read BEFORE this ask, so its line still said "stopped working" while the agent's own card (read after
       // the host acted) said "Checking Claude's sign-in…". Read again now: the host's checking state shows here too.
       if (!signal.aborted) load();
-      const missed = list.filter((x) => !x.launched).map((x) => String(x.seat ?? "").split("@")[0]).filter(Boolean);
+      const seatNm = namesOf(list.map((x) => String(x.seat ?? "")).filter(Boolean)), missed = list.filter((x) => !x.launched).map((x) => (x.seat ? seatNm(String(x.seat)) : "")).filter(Boolean);
       const both = [started ? W.startedWaiting(started) : "", told ? W.toldWaiting(told) : ""].filter(Boolean).join(" ");
       st.notes[p] = !missed.length ? { text: both } : { text: [W.someNotStarted(missed), told ? W.toldWaiting(told) : ""].filter(Boolean).join(" "), bad: true, asIs: missed.length <= 3 };
       paint();

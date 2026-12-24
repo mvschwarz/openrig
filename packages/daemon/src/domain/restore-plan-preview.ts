@@ -23,6 +23,7 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { readTopologyRoster } from "./snapshot-capture.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
@@ -41,9 +42,11 @@ export interface RestorePlanPreviewNode {
   hasHistory?: boolean;
   /** The slice-02 vocabulary, as a forecast: what apply mode WOULD do. `leave-attached`: a seat joined with `rig attach` as
    *  an external CLI, which restore leaves as it is (its result is `left_attached`). `kept-down`: a drained pool agent or a
-   *  seat stopped before its first start, which restore leaves down without asking (its result's `keptDown`). */
+   *  deliberately stopped seat, which restore leaves down without asking (its result's `keptDown`). */
   intendedAction: "resume-original" | "fresh-primed" | "awaiting-decision" | "leave-attached" | "kept-down";
   reason?: string;
+  /** Explicit per-seat start for an occupant deliberately left down by existing-rig startup. */
+  restoreCommand?: string;
   // OPR.0.4.3.20 FR-6 — per-seat token state + freshness (read-only forecast).
   /** present = verified + fresh; missing = no token; stale = probe failed OR
    *  last-verified past the freshness threshold; unverified = present but never
@@ -85,7 +88,7 @@ export interface RestorePlanPreview {
 
 export interface PreviewSessionRow {
   /** Current stop proved against this snapshot; never persisted as new history. */
-  stoppedCurrent?: boolean;
+  stoppedCurrent?: "kept-down" | "awaiting-decision";
   nodeId: string;
   restorePolicy: string | null;
   resumeType: string | null;
@@ -238,8 +241,10 @@ export function collectPreviewSessionRows(
   preserveStoppedInitial = false,
 ): PreviewSessionRow[] {
   if (snapshot) {
-    const { stoppedNodeIds } = assessSnapshotCurrentOccupants(db, rig, snapshot, preserveStoppedInitial);
-    return capturedPreviewSessionRows(snapshot).map((s) => ({ ...s, stoppedCurrent: stoppedNodeIds.has(s.nodeId) }));
+    const { stoppedNodeIds, keptDownNodeIds } = assessSnapshotCurrentOccupants(db, rig, snapshot, preserveStoppedInitial);
+    return capturedPreviewSessionRows(snapshot).map((s) => ({ ...s,
+      ...(keptDownNodeIds.has(s.nodeId) ? { stoppedCurrent: "kept-down" as const }
+        : stoppedNodeIds.has(s.nodeId) ? { stoppedCurrent: "awaiting-decision" as const } : {}) }));
   }
   const nodeIds = rig.nodes.map((n) => n.id);
   if (nodeIds.length === 0) return [];
@@ -262,13 +267,23 @@ export function collectPreviewSessionRows(
   // Forecast the exact occupancy auto-rehydrate capture would write, without
   // persisting a snapshot or changing any session/tenure state.
   const recorded = readFreshOccupantRelations(db, rig.rig.id);
+  const materializedRoster = preserveStoppedInitial ? readTopologyRoster(db, rig.rig.id) : null;
   const data = {
     sessions,
     activeSessionIdByNode: deriveRehydrateSessionIdByNode(sessions, nodeIds, recorded),
     activeOccupantsByNode: deriveRehydrateOccupantsByNode(sessions, nodeIds, recorded),
+    ...(materializedRoster !== null ? {
+      topologyRoster: {
+        version: 1 as const,
+        source: "materialized_topology" as const,
+        intendedNodeIds: materializedRoster,
+      },
+    } : {}),
   };
-  const { stoppedNodeIds } = assessSnapshotCurrentOccupants(db, rig, { data }, preserveStoppedInitial);
-  return sessions.map(session => ({ ...session, stoppedCurrent: stoppedNodeIds.has(session.nodeId) }));
+  const { stoppedNodeIds, keptDownNodeIds } = assessSnapshotCurrentOccupants(db, rig, { data }, preserveStoppedInitial);
+  return sessions.map(session => ({ ...session,
+    ...(keptDownNodeIds.has(session.nodeId) ? { stoppedCurrent: "kept-down" as const }
+      : stoppedNodeIds.has(session.nodeId) ? { stoppedCurrent: "awaiting-decision" as const } : {}) }));
 }
 
 /** Normalize saved rows once for both startup preview and history selection. */
@@ -372,14 +387,17 @@ export function buildRestorePlanPreview(
     // for them. Restore keeps both down without asking, so both are kept-down here, not a decision (#3395).
     // Pool wording comes first if a seat is both.
     const poolKeptDown = poolState?.drainedByLogicalId.has(node.logicalId) ?? false;
-    const stoppedKeptDown = !poolKeptDown && !attached && !freshRequested && !!stoppedBeforeStart?.has(node.id);
+    const stoppedAfterStart = selectedHistory?.nodeId !== node.id
+      && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent === "kept-down");
+    const stoppedKeptDown = !poolKeptDown && !attached && !freshRequested && (!!stoppedBeforeStart?.has(node.id) || stoppedAfterStart);
     const keptDown = poolKeptDown || stoppedKeptDown;
     const { intendedAction, reason } = poolKeptDown
       ? { intendedAction: "kept-down" as const, reason: "drained pool agent, not started" }
       : attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
       : stoppedKeptDown
-      ? { intendedAction: "kept-down" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
+      ? { intendedAction: "kept-down" as const, reason: stoppedAfterStart
+        ? stoppedSnapshotReason(node.logicalId, rig.rig.name) : stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
@@ -396,6 +414,7 @@ export function buildRestorePlanPreview(
       hasHistory: sessionRows.some((row) => row.nodeId === savedNodeId),
       intendedAction,
       ...(reason ? { reason } : {}),
+      ...(stoppedAfterStart && stoppedKeptDown ? { restoreCommand: `rig launch ${rig.rig.name} ${node.logicalId}` } : {}),
       tokenState,
       ...(provenance ? { provenance } : {}),
       ...(lastVerified ? { lastVerified } : {}),

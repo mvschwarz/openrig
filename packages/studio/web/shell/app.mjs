@@ -281,7 +281,7 @@ function drawDrawer(sh, peek) {
   }
 }
 /** The page an address shows, without the reading open beside it (its peek). @param {string} href */
-const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); return u.pathname + u.search; };
+const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); u.searchParams.sort(); return u.pathname + u.search; };
 /** One reading's identity: the same file, or the same kind and ref, is the same reading. @param {any} peek */
 const peekKey = (peek) => (!peek ? "" : peek.file ? `file:${peek.file.root}:${peek.file.path}` : `${peek.kind}:${peek.ref ?? ""}`);
 function drawerHtml(peek) {

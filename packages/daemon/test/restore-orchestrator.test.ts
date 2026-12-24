@@ -2271,6 +2271,18 @@ describe("RestoreOrchestrator", () => {
       { nodeId: "a", logicalId: "a", status: "resumed" },
       { nodeId: "b", logicalId: "b", status: "left_attached" },
     ])).toBe("partially_restored");
+    // Nor does it make a restore whose every launched seat failed a partial one. One seat that came back does, and so does
+    // a rig with only external seats, where nothing was launched and nothing failed.
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+    ])).toBe("failed");
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+      { nodeId: "c", logicalId: "c", status: "resumed" },
+    ])).toBe("partially_restored");
+    expect(rollupRestoreRigResult([{ nodeId: "b", logicalId: "b", status: "left_attached" }])).toBe("partially_restored");
     expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
