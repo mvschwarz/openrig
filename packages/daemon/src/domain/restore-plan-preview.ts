@@ -23,6 +23,7 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
+import { readTopologyRoster } from "./snapshot-capture.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
@@ -266,10 +267,18 @@ export function collectPreviewSessionRows(
   // Forecast the exact occupancy auto-rehydrate capture would write, without
   // persisting a snapshot or changing any session/tenure state.
   const recorded = readFreshOccupantRelations(db, rig.rig.id);
+  const materializedRoster = preserveStoppedInitial ? readTopologyRoster(db, rig.rig.id) : null;
   const data = {
     sessions,
     activeSessionIdByNode: deriveRehydrateSessionIdByNode(sessions, nodeIds, recorded),
     activeOccupantsByNode: deriveRehydrateOccupantsByNode(sessions, nodeIds, recorded),
+    ...(materializedRoster !== null ? {
+      topologyRoster: {
+        version: 1 as const,
+        source: "materialized_topology" as const,
+        intendedNodeIds: materializedRoster,
+      },
+    } : {}),
   };
   const { stoppedNodeIds, keptDownNodeIds } = assessSnapshotCurrentOccupants(db, rig, { data }, preserveStoppedInitial);
   return sessions.map(session => ({ ...session,

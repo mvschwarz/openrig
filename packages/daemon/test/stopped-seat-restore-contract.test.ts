@@ -430,4 +430,40 @@ describe("up --existing keeps proved current stops", () => {
     expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["cli", "explorer"])("%s no-snapshot preview uses the auto-rehydrate topology roster for whole-rig fallback", async entry => {
+    const h = fixture({ intentional: true, token: null, policy: "relaunch_fresh" });
+    h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);
+    h.db.prepare("UPDATE node_startup_context SET runtime='terminal' WHERE node_id=?").run(h.node.id);
+    const extra = h.rigRepo.addNode(h.rig.id, "dev.extra", { runtime: "claude-code", podId: "pod", cwd: "/tmp" });
+    h.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(extra.id);
+    const extraSession = h.sessionRegistry.registerSession(extra.id, "dev-extra@stopped-review");
+    h.sessionRegistry.markDetached(extraSession.id);
+    h.db.prepare("UPDATE sessions SET restore_policy='relaunch_fresh' WHERE id=?").run(extraSession.id);
+    h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+    // Recorded materialized roster contains only the deliberately stopped terminal seat; dev.extra is outside it.
+    h.db.prepare("INSERT INTO events (rig_id, type, payload) VALUES (?, 'topology.roster_recorded', ?)")
+      .run(h.rig.id, JSON.stringify({ type: "topology.roster_recorded", rigId: h.rig.id, intendedNodeIds: [h.node.id], source: "materialized_topology" }));
+    const changes = h.db.prepare("SELECT total_changes() AS n").get();
+    const path = entry === "cli" ? "/api/up" : `/api/rigs/${h.rig.id}/up`;
+    const body = { sourceRef: h.rig.name };
+    const planRes = await h.post(path, { ...body, plan: true });
+    expect(planRes.status).toBe(200);
+    const plan = await planRes.json();
+    expect(h.db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
+    const terminalPlan = plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
+    // Because dev.extra is outside the auto-rehydrate roster, every remaining candidate (dev.worker) was
+    // individually stopped, so whole-rig fallback clears its hold in BOTH preview and apply.
+    expect(terminalPlan.intendedAction).toBe("fresh-primed");
+    expect(terminalPlan.intendedAction).not.toBe("kept-down");
+    const applyRes = await h.post(path, body);
+    expect(applyRes.status).toBe(200);
+    const result = await applyRes.json();
+    expect(result.keptDown ?? []).toEqual([]);
+    expect(result.nodes).toEqual([expect.objectContaining({ logicalId: "dev.worker", status: "fresh-primed" })]);
+    expect(h.tmux.createSession).toHaveBeenCalledTimes(1);
+    if (entry === "cli") {
+      expect(result.excludedNodes).toEqual([expect.objectContaining({ logicalId: "dev.extra", reason: "current_seat_not_in_intended_roster" })]);
+    }
+  });
+
 });
