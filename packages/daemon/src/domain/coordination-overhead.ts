@@ -110,7 +110,7 @@ export function cutHeredoc(cmd: string): string {
 }
 
 const ORIENT_PATH = /RESTOR|RECAP|LEARNED|MEMORY|\/memory\/|HANDOVER|\.md\.tmp|compaction|PROGRESS-NOTE/i;
-const SCRATCH_PATH = /^(\/private)?\/tmp\/|^\$\{?TMPDIR|scratchpad|\/\.openrig\/private\/|(^|\/)(body|msg|message|handoff|reply|summary|draft|row|post|send|note|payload)[\w.-]*\.(txt|md|json)$|(^|\/)to-[\w.-]+\.(txt|md)$|\$[A-Z_]*(BODY|MSG|F|B|S)\b/i;
+const SCRATCH_PATH = /^(\/private)?\/tmp\/|^\$\{?TMPDIR|scratchpad|(^|\/)(body|msg|message|handoff|reply|summary|draft|row|post|send|note|payload)[\w.-]*\.(txt|md|json)$|(^|\/)to-[\w.-]+\.(txt|md)$|\$[A-Z_]*(BODY|MSG|F|B|S)\b/i;
 
 /** Where a file write goes: restore/recap/memory notes (orientation), message bodies and temp files (scratch), else production. */
 export function writeTargetKind(path: string): "orient" | "scratch" | "prod" {

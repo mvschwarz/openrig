@@ -179,7 +179,7 @@ describe("readRigOverhead — per seat, team and honest unknowns", async () => {
   });
 });
 
-// Review-r1's holds (12-24): a big or many-file rig must never stall the daemon or re-read everything on each poll, and a
+// A big or many-file rig must never stall the daemon or re-read everything on each poll, and a
 // Codex record is found in its dated folder whatever the size of the Codex home.
 describe("the read stays cheap on a big rig", () => {
   /** An opener that counts the bytes read, so a test can see what a read actually did. */
