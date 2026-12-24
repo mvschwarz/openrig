@@ -201,8 +201,8 @@ export function workflowCommand(depsOverride?: WorkflowDeps): Command {
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
 Examples:
-  $ rig workflow validate workflows/release.workflow.md
-  $ rig workflow validate ./my-spec.workflow.md --json | jq .ok
+  $ rig workflow validate workflows/release.yaml
+  $ rig workflow validate ./my-spec.yaml --json | jq .ok
 `)
     .action(async (specPath: string, opts: { json?: boolean }) => {
       const deps = getDeps();
@@ -354,17 +354,17 @@ line it prints, then rig workflow show WF01ABC to confirm the adoption.
     .option("--json", "JSON output for agents")
     .addHelpText("after", `
 Examples:
-  $ rig workflow instantiate workflows/release.workflow.md \\
+  $ rig workflow instantiate workflows/release.yaml \\
       --root-objective "Ship release-0.3.2" \\
       --created-by orch-lead@my-rig
 
-  $ rig workflow instantiate ./my-spec.workflow.md \\
+  $ rig workflow instantiate ./my-spec.yaml \\
       --root-objective "Run dogfood" \\
       --created-by driver@my-rig \\
       --entry-owner qa@my-rig --json
 
   # packets show on slice 01-build's Queue tab in the Projects view
-  $ rig workflow instantiate ./my-spec.workflow.md \\
+  $ rig workflow instantiate ./my-spec.yaml \\
       --root-objective "Build it" \\
       --created-by driver@my-rig \\
       --project my-project --mission m1 --slice 01-build --tags ticket-7
@@ -901,7 +901,7 @@ command reconnects, then degrades to polling — announced, never a
 silent freeze.
 
 Examples:
-  $ rig workflow run workflows/release.workflow.md \\
+  $ rig workflow run workflows/release.yaml \\
       --root-objective "Ship it" --created-by orch-lead@my-rig
   $ rig workflow run ./spec.yaml --root-objective x --created-by a@b --json
 `)
