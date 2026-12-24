@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.8.1
+## Released in 0.8.4
 
-[0.8.1 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.1): OpenRig 0.8.1 is a patch that finishes what 0.8.0 started. Herdr in the browser stays available on macOS, Studio opens Codex sessions, Home becomes ready on the page you already have open, and you can answer more permission requests in your own words from Needs you. See its release notes for what shipped, known limits and upgrade instructions.
+[0.8.4 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.4): OpenRig 0.8.4 is a small update to Studio's Live and Work views. Your own team's agents read as Advisor, Operator and Queue worker, an agent reached over an OpenRig network reads apart from a same-named agent on your machine, and Work now says when it can't read open requests instead of showing nothing in progress. It includes everything in 0.8.2 and 0.8.3. See its release notes for what shipped, known limits and upgrade instructions. If you're upgrading from 0.8.0 or 0.8.1, read 0.8.2's Before you upgrade first.
 
 ## How to help
 
