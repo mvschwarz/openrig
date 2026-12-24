@@ -608,9 +608,13 @@ export class RestoreOrchestrator {
       // A seat a person stopped before its first start is kept down the same way, unless this restore names it
       // with --fresh or replaces it. It's matched by its live node, so a replacement sharing the name isn't kept down.
       const stoppedBeforeStart = new Map<string, string>();
+      const stoppedAfterStart = new Map<string, string>();
+      const stoppedCurrent = opts?.preserveStoppedInitial
+        ? assessSnapshotCurrentOccupants(this.db, rig, snapshot, true).keptDownNodeIds : new Set<string>();
       for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
         if (drainedByLogicalId.has(current.logicalId) || selectedIds.has(current.id) || opts?.freshLogicalIds?.includes(current.logicalId)) continue;
         if (stopBeforeStart(this.db, current.id)) stoppedBeforeStart.set(current.logicalId, current.id);
+        else if (stoppedCurrent.has(current.id)) stoppedAfterStart.set(current.logicalId, current.id);
       }
       // Daemon start brings back what a reboot took down, not a seat someone unclaimed: launching it would resume a
       // conversation OpenRig was told to let go of. A person's own restore of the stopped rig still brings it back.
@@ -620,7 +624,7 @@ export class RestoreOrchestrator {
           if (seatWasReleased(this.db, this.sessionRegistry, current.id)) unclaimed.set(current.logicalId, current.id);
         }
       }
-      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart, ...unclaimed]);
+      const keptDownByLogicalId = new Map([...drainedByLogicalId, ...stoppedBeforeStart, ...stoppedAfterStart, ...unclaimed]);
       const keptLogicalIds = [...keptDownByLogicalId.keys()];
       const checked = validatePreRestore(snapshot.data, {
         fsOps: opts?.fsOps,
@@ -669,7 +673,9 @@ export class RestoreOrchestrator {
       const keptDown: RestoreKeptDownNode[] = liveNodes.filter((current) => keptDownIds.has(current.id))
         .map((current) => ({ nodeId: current.id, logicalId: current.logicalId,
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
-            : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started" }));
+            : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
+            : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
+          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rig.rig.name} ${current.logicalId}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -805,9 +811,12 @@ export class RestoreOrchestrator {
         restoreWarnings.push(`Restore: ${kept.logicalId} was stopped before its first start, so restore didn't start it. `
           + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
       }
+      for (const kept of keptDown.filter((kept) => stoppedAfterStart.has(kept.logicalId))) {
+        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName));
+      }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).
-      const drainedKept = keptDown.filter((kept) => !stoppedBeforeStart.has(kept.logicalId) && !unclaimed.has(kept.logicalId));
+      const drainedKept = keptDown.filter((kept) => drainedByLogicalId.has(kept.logicalId) && !unclaimed.has(kept.logicalId));
       if (nothingToLaunch && drainedKept.length > 0) {
         restoreWarnings.push(`Restore: nothing to launch: ${drainedKept.map((kept) => kept.logicalId).join(", ")} `
           + `${drainedKept.length === 1 ? "is a drained seat pool agent" : "are drained seat pool agents"}, kept down until the pool brings `

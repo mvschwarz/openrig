@@ -3,7 +3,9 @@
 // operator chose instead (`rig seat set-permissions-to`), with exactly the agent's offered options as its choices; the
 // runner reads the one answer back and gives it to that same live request. With no one to ask, or an ask closed without
 // a choice, OpenRig's default is permit with the agent's own allow option; a person's no is never a grant, and only the
-// seat's opt-in (`--deny`) refuses every request. Each default permit leaves one pull-only record on the stream.
+// seat's opt-in (`--deny`) refuses every request. An explicitly selected runner policy instead decides exact structured
+// inputs before this answered path; missing data or mismatched policy selection refuses. Each default permit leaves
+// one pull-only record on the stream.
 //
 // A native ask (slice 15) is the same contract for a harness's own permission prompt, submitted by that harness's
 // permission hook (Claude Code's PermissionRequest): the prompt stays open in the seat's terminal while the person can
@@ -27,6 +29,7 @@ import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "@openrig/work-rules/human-q
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { EventBus } from "./event-bus.js";
 import type { StreamStore } from "./stream-store.js";
+import { decideRunnerPolicy } from "./runner-permission-policy.js";
 
 const { permissionRequestId } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/permission-request-id.cjs");
 
@@ -346,7 +349,9 @@ export type RunnerPermissionRequest = {
   nativeTurnId?: string;
   turnId: string;
   requestId: string;
-  toolCall: { title?: string; kind?: string };
+  toolCall: { title?: string; kind?: string; toolCallId?: string; rawInput?: unknown };
+  /** The selected policy as the runner knew it before contacting OpenRig. Never selects policy on the server. */
+  policyDigest?: string;
   options: RunnerPermissionOption[];
   /** Set for a native ask: the harness whose own permission prompt this is (`claude-code`). */
   nativeHook?: string;
@@ -358,9 +363,11 @@ export type RunnerPermissionRequest = {
 export type SubmitRefusalCode = "denied_by_seat" | "duplicate_request" | "invalid_permission_request" | "options_unsupported" | "turn_withdrawn";
 export type SubmitResult =
   | { ok: true; askId: string; created: boolean; askedOf?: string; answerBy?: string }
-  | { ok: true; state: "permitted"; optionId: string; reason: string }
+  | { ok: true; state: "permitted"; optionId: string; reason: string; policyDigest?: string }
   /** A native ask nobody can be asked: nothing is decided, and the harness's own prompt carries on. */
   | { ok: true; state: "not_asked"; reason: string }
+  /** Keep the legacy refusal code so older runners refuse; policy-aware runners can use their offered once rejection. */
+  | { ok: false; code: "denied_by_seat"; refusalSource: "policy"; message: string }
   | { ok: false; code: SubmitRefusalCode; message: string };
 /** What a native ask's read adds: how it was answered and by whom, the words for the harness's agent, why it ended, and
  *  whether the hook took the answer and the tool call later completed. */
@@ -393,7 +400,9 @@ type ReadOk =
   | { ok: true; state: "answered" | "permitted"; optionId: string; said?: string }
   | { ok: true; state: "refused"; reason: "no_allow_offered" | "said_no"; said?: string };
 export type ReadResult = (ReadOk & { native?: NativeReadFacts }) | { ok: false; code: "not_found"; message: string };
-export type WithdrawResult = ReadResult | { ok: false; code: "invalid_permission_request"; message: string };
+export type WithdrawResult = ReadResult
+  | { ok: true; state: "withdrawn"; approvalWorkClosed: boolean }
+  | { ok: false; code: "invalid_permission_request"; message: string };
 
 const text = (value: unknown): string | null => typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 /** A JSON-RPC id or prompt number as the runner passed it: a number reads as its decimal string, so 7 and "7" match. */
@@ -432,7 +441,9 @@ export function parseRunnerPermissionRequest(body: Record<string, unknown>): { o
   if (native && "message" in native) return { ok: false, message: native.message };
   return { ok: true, request: { nativeRef, turnId, requestId, options,
     ...(body.runId ? { runId: text(body.runId)!, nativeTurnId: text(body.nativeTurnId)! } : {}),
-    toolCall: { title: text(toolCall.title) ?? undefined, kind: text(toolCall.kind) ?? undefined }, ...(native ?? {}) } };
+    toolCall: { title: text(toolCall.title) ?? undefined, kind: text(toolCall.kind) ?? undefined,
+      toolCallId: text(toolCall.toolCallId) ?? undefined, rawInput: toolCall.rawInput },
+    ...(body.policyDigest !== undefined ? { policyDigest: typeof body.policyDigest === "string" ? body.policyDigest : "invalid" } : {}), ...(native ?? {}) } };
 }
 
 /** A native ask's own parts (`nativeHook`, `action`, `holdSeconds`), or what's wrong with them; null for a runner's ask. */
@@ -593,6 +604,8 @@ export class RunnerPermissions {
     eventBus: EventBus;
     humanRegistry: () => LoadResult;
     ownerOf: (nodeId: string) => string | null;
+    /** The authoritative, persisted seat selection. Absent keeps the existing answered path. */
+    policyOf?: (nodeId: string) => string | undefined;
     currentGeneration: (nodeId: string) => string | null;
     /** Where each default permit is recorded; without one, nothing is recorded. */
     stream?: Pick<StreamStore, "emit">;
@@ -614,6 +627,32 @@ export class RunnerPermissions {
     if (selected === PERMISSIONS_DENY) {
       return { ok: false, code: "denied_by_seat",
         message: "This seat's operator chose to refuse its runner's permission requests (rig seat set-permissions-to --deny). Refuse the request and hold attention." };
+    }
+    const policy = decideRunnerPolicy(this.deps.policyOf?.(seat.nodeId), request.policyDigest, request.toolCall);
+    // Policy decisions never open a human ask; retire their predecessor here
+    // without changing default permits or putting a cleanup ahead of --deny.
+    if (policy.state !== "off") {
+      try { this.withdrawEarlierGenerations(seat); }
+      catch (error) { console.error(`[runner-permissions] the predecessor asks of ${seat.sessionName} weren't retired`, error); }
+    }
+    // Existing runners treat unknown errors as an outage and permit by default. Use their established refusal code
+    // even when they have not relaunched with the policy (or do not implement policy-aware mode).
+    if (policy.state === "refused") return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: policy.reason };
+    if (policy.state === "permitted") {
+      const once = request.options.filter((option) => option.kind === "allow_once");
+      if (once.length !== 1 || new Set(request.options.map((option) => option.optionId)).size !== request.options.length)
+        return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: "A policy grant needs one unambiguous offered allow_once option." };
+      const option = once[0];
+      if (!option) return { ok: false, code: "denied_by_seat", refusalSource: "policy", message: "No allow_once option was offered." };
+      const key = JSON.stringify([seat.nodeId, seat.generation, request.nativeRef, request.requestId, request.turnId, policy.digest]);
+      this.recordPermit(`runner-permit-policy-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`, seat.sessionName, seat.nodeId, () => [
+        `OpenRig permitted ${seat.sessionName}'s agent using its selected runner permission policy (${policy.digest}).`,
+        "",
+        `- **Tool call:** ${clip(request.toolCall.title ?? "a tool call", MAX_AGENT_TEXT)} (${clip(request.toolCall.kind ?? "other", MAX_AGENT_TEXT)}), as the agent described it.`,
+        `- **Option given:** ${optionText(option.name, option.kind, option.optionId)}.`,
+        `- **Conversation:** ${request.nativeRef}, turn ${request.turnId}, request ${request.requestId}.`,
+      ]);
+      return { ok: true, state: "permitted", optionId: option.optionId, reason: "The selected runner permission policy allows this exact input.", policyDigest: policy.digest };
     }
     const allow = request.options.find((option) => option.kind === "allow_once") ?? request.options.find((option) => option.kind === "allow_always");
     const reject = request.options.find((option) => option.kind === "reject_once") ?? request.options.find((option) => option.kind === "reject_always");
@@ -964,7 +1003,7 @@ export class RunnerPermissions {
       this.deps.stream.emit({ streamItemId, sourceSession: sessionName, body: lines().join("\n"), hintType: "observation", hintUrgency: "low",
         hintTags: [RUNNER_PERMIT_TAG, `${NODE_TAG}${nodeId}`] });
     } catch (error) {
-      console.error(`[runner-permissions] the record of a default permit for ${sessionName} wasn't written`, error);
+      console.error(`[runner-permissions] the record of a runner permit for ${sessionName} wasn't written`, error);
     }
   }
 
@@ -1274,14 +1313,14 @@ export class RunnerPermissions {
     const now = this.read(seat, askId);
     if (!now.ok || !["pending", "withdrawn"].includes(now.state)) return now;
     const live = this.liveEnd(asked);
-    if (live && this.withdrawnAfterClose(live)) return { ok: true, state: "withdrawn" };
+    if (live && this.withdrawnAfterClose(live)) return { ok: true, state: "withdrawn", approvalWorkClosed: true };
     // A handoff this host can't follow leaves its rows as they are; the runner just stops waiting. A row closed without a
     // decision (its answer kept, so the request read pending) can't be canceled: the withdrawal is recorded on it instead.
     const hook = nativePermissionHook(asked);
     if (live && (live.state === "pending" || live.state === "in-progress" || live.state === "blocked")) this.close(live, WITHDRAWN_NOTE, reason);
     else if (live) this.deps.queueRepo.update({ qitemId: live.qitemId, actorSession: live.sourceSession, state: live.state,
       transitionNote: `${WITHDRAWN_NOTE} reason=${reason}: ${hook ? nativeWithdrawText(reason, hook) : "the runner's request ended, so any answer or decision here is not sent."}` });
-    return !requireLocal || live ? { ok: true, state: "withdrawn" } : { ok: true, state: "pending" };
+    return !requireLocal || live ? { ok: true, state: "withdrawn", approvalWorkClosed: !!live } : { ok: true, state: "pending" };
   }
 
   /** A person who closed the ask with their own words, not a choice or a plain yes or no: the read passes them back as
