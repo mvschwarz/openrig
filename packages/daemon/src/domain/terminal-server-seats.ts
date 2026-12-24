@@ -104,7 +104,8 @@ export function wireTerminalReachability(opts: {
   // overwrite it.
   adapter.serverEpoch = () => reach.epoch(socket);
   adapter.serverObserver = (observation, startedIn) => reach.observe(socket, observation, startedIn);
-  // The adapter asks this before each tmux call: while its server reads unreachable, a quick check decides first.
+  // The adapter reads this before each tmux call: while it reads unreachable, a call is refused only within a second of
+  // a quick check that got no answer.
   adapter.serverNotAnswering = () => reach.unreachable(socket);
   drains.attachTerminalHold(session => reach.unreachable(socket) !== null && isTmuxBoundSession(db, session),
     () => reach.anyUnreachable());

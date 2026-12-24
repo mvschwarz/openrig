@@ -150,16 +150,21 @@ describe("C: the adapter's quick check", () => {
     expect(t.observed).toContainEqual({ reachable: false, cause: "tmux did not answer within 0.5 s" });
   });
 
-  it("an ended paste or key write says it is fenced and that the box is checked; other commands keep their full deadline", async () => {
+  it("an ended paste or key write says what the fence covers and to check the box; other commands keep their full deadline", async () => {
     setTmuxExecTimeoutMs(1_500);
     const hang = (options?: { signal?: AbortSignal }) => new Promise<string>((_resolve, reject) => {
       options?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })));
     });
     const t = adapterOn({ answers: () => false, call: (argv, options) => argv[1] === "send-keys" ? hang(options)
-      : argv[1] === "set-option" ? new Promise<string>((resolve) => setTimeout(() => resolve(""), 800)) : Promise.resolve("") });
+      // An option answers at 800 ms, unless it is ended early first: then the cell fails.
+      : argv[1] === "set-option" ? new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(""), 800);
+        options?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })); });
+      }) : Promise.resolve("") });
     const keys = await t.adapter.sendKeys("%1", ["Enter"]);
     expect(keys.ok).toBe(false);
-    expect(keys.ok ? "" : keys.message).toContain("A paste or key write is fenced, so it shouldn't run later on tmux 3.1 or newer, and OpenRig checks the box before the next send.");
+    expect(keys.ok ? "" : keys.message).toContain("A paste or key write from a spawned tmux 3.1+ client is fenced, so it shouldn't run later, but it may already have reached the input box: check it (rig capture) before sending again.");
+    expect(keys.ok ? "" : keys.message).not.toContain("OpenRig checks");
     // A command that isn't a read or a fenced write (a launch, a kill, an option) is never ended early: ended, it could
     // still run when tmux answers.
     await new Promise((resolve) => setTimeout(resolve, 1_100)); // past the standing check

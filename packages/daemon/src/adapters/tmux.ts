@@ -1901,9 +1901,10 @@ export class TmuxAdapter {
     // A read, or a fenced paste or key write, still waiting once a quick check would have answered starts one: if the
     // server answers neither that check nor any other call meanwhile, the call's client is ended then (about 10 s in),
     // not at its 30 s deadline, so a send that meets a freeze says "not delivered" while its caller still waits. A
-    // client ended so is ended as at its deadline. A fenced write shouldn't run later (execArgvCommand), and the next
-    // send reads the box before it types (B) in case it did. Any other command keeps its full deadline: ended early, it
-    // could still run whenever tmux answers again.
+    // client ended so is ended as at its deadline. A paste or key write from a spawned tmux 3.1+ client is fenced
+    // (execArgvCommand), so it shouldn't run later, but it may already have reached the input box: for a typed Claude
+    // Code or Codex message the next send reads the box before it types, and the error tells everyone else to check it.
+    // Any other command keeps its full deadline: ended early, it could still run whenever tmux answers again.
     const command = argv[1] ?? "";
     const startedIn = this.readServerEpoch();
     const started = performance.now();
@@ -1928,7 +1929,7 @@ export class TmuxAdapter {
         const seconds = Math.round((performance.now() - started) / 100) / 10;
         throw Object.assign(new Error(`tmux did not answer this call, nor a quick check, so its client was ended after ${seconds} s. `
           + (FENCED_WRITE_COMMANDS.has(command)
-            ? "A paste or key write is fenced, so it shouldn't run later on tmux 3.1 or newer, and OpenRig checks the box before the next send."
+            ? "A paste or key write from a spawned tmux 3.1+ client is fenced, so it shouldn't run later, but it may already have reached the input box: check it (rig capture) before sending again."
             : "The command may still run when tmux answers again."), { cause: error }),
         { [TMUX_DEADLINE_MARK]: Math.round(performance.now() - started), [TMUX_NOT_ANSWERING_MARK]: ended.silent });
       }

@@ -83,9 +83,10 @@ function writeFenceFile(): string | null {
  * socket, and the server runs it whenever it answers again: a paste the send reported failed, without the Enter it
  * never sent, or a key long after its moment. Fenced, the server stops that chain at the load-buffer once the client is
  * gone, so the write doesn't run late (shown on Linux tmux 3.6). It isn't the only safeguard: a client that had already
- * answered the server's read before it was ended may have left that answer queued, so the next send still reads the
- * box before it types. Where the server reads the file itself (tmux before 3.1, an attached control client) the fence
- * is a no-op and the write behaves as it did without it. Windows (psmux) is unchanged.
+ * answered the server's read before it was ended may have left that answer queued, so for a typed Claude Code or Codex
+ * message the next send still reads the box before it types. Where tmux reads the file itself (before 3.1) the fence is
+ * a no-op, and a paste or key write that control mode (OPENRIG_TMUX_CONTROL=1) routes to its control client never comes
+ * here: those writes behave as they did without it. Windows (psmux) is unchanged.
  */
 function fencedWrite(argv: string[]): string[] {
   if (process.platform === "win32") return argv;

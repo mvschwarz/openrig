@@ -36,8 +36,9 @@ either) has the LIFECYCLE `not_answering`. `rig ps` shows its rig's STATUS and L
 and doesn't count it as RUNNING. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
 and a `Terminal` line, and `rig seat status` reads `Session: not answering`. It isn't evidence that the seat stopped.
 While it lasts, a send that hasn't typed anything yet ends and says so, a send that meets it while typing says its
-paste or Enter is unconfirmed (the next send reads the input box before it types), and queued work waits until the
-server answers. A slow server whose calls keep getting answers doesn't read as not answering.
+paste or Enter is unconfirmed (for a Claude Code or Codex seat, the next send reads its input box before it types),
+and queued work waits until the server answers. A slow server whose calls keep getting answers within about 10 s
+doesn't read as not answering.
 Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
 command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
 `{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It
