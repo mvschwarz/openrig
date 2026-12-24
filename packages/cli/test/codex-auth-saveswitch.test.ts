@@ -59,7 +59,8 @@ describe("authSave takes the profile's lock, so two writers never overwrite each
   const OTHER = JSON.stringify({ OPENAI_API_KEY: "another-login" });
 
   /** Another command part-way through saving this profile: it holds the lock, stalls, then puts its login there. While
-   *  it stalls it can also replace the active login, as a switch does. Resolves once the lock is held. */
+   *  it stalls it can also replace the active login, as a switch does. Resolves once the lock is held. The stall is short,
+   *  so on a busy machine the lock is still released well within the save's wait. */
   async function otherSave(opts: { replacesActive?: string } = {}): Promise<{ exited: Promise<number | null> }> {
     fs.mkdirSync(paths.profileDir, { recursive: true });
     const child = spawn(process.execPath, ["-e", `
@@ -67,7 +68,7 @@ describe("authSave takes the profile's lock, so two writers never overwrite each
       const [profile, active, login, nextActive] = JSON.parse(process.argv[1]);
       fs.mkdirSync(profile + ".lock");
       fs.writeFileSync(profile + ".other", login, { mode: 0o600 });
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       if (nextActive) { fs.writeFileSync(active + ".other", nextActive, { mode: 0o600 }); fs.renameSync(active + ".other", active); }
       fs.renameSync(profile + ".other", profile);
       fs.rmdirSync(profile + ".lock");

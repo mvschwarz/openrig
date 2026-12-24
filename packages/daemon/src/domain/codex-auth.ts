@@ -354,9 +354,9 @@ export function codexCredentialStore(codexHome: string): string | null | undefin
 
 // Two commands saving the same profile take turns through a lock folder beside it (`<name>.json.lock`, so nothing that
 // lists profiles sees it), as host-bindings.ts does. The lock is advisory: a save that can't get it goes ahead.
-// The wait blocks the daemon, whose provider switch saves on its only thread, so it's short: a whole
-// save took about 4 ms, and 128 ms at worst in 2,000 on a busy disk. A lock counts as left by a crash only well past that, so
-// a slow save that's still running isn't taken over: the one waiting gives up first, and says so.
+// The wait blocks the daemon, whose provider switch saves on its only thread, so it's short: a whole save took about 4 ms,
+// and 128 ms at worst in 1,000 beside four processes writing to disk. A lock older than the stale time counts as left by
+// a crash, so a save that really runs that long can lose its lock to another, the same gap host-bindings.ts names.
 const PROFILE_LOCK_RETRY_MS = 5;
 const PROFILE_LOCK_WAIT_MS = 300;
 const PROFILE_LOCK_STALE_MS = 2_000;

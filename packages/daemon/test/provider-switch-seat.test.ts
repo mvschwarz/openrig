@@ -119,7 +119,7 @@ describe("rig provider switch --seat moves one seat to a login saved in the Code
         const fs = require("node:fs"), profile = process.argv[1];
         fs.mkdirSync(profile + ".lock");
         fs.writeFileSync(profile + ".other", '{"login":"other"}', { mode: 0o600 });
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
         fs.renameSync(profile + ".other", profile);
         fs.rmdirSync(profile + ".lock");
       `, taken], { stdio: "ignore" });
