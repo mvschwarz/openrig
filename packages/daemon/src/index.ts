@@ -178,6 +178,8 @@ export function startQueueRetentionScheduler(deps: {
     return typeof v === "string" && v.length > 0 ? v : undefined;
   };
   const runOnce = (): void => {
+    // Read once: the log names the window this sweep used, even if the setting changes while it runs.
+    const sendLogTextDays = num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays);
     void runQueueRetentionSweep(db, {
       nowIso: new Date().toISOString(),
       transitionsRetentionDays: num("retention.transitions_days", RETENTION_DEFAULTS.transitionsRetentionDays),
@@ -190,10 +192,10 @@ export function startQueueRetentionScheduler(deps: {
       eventsRetentionDays: num("retention.events_days", RETENTION_DEFAULTS.eventsRetentionDays),
       closedContentDays: num("retention.closed_content_days", RETENTION_DEFAULTS.closedContentDays),
       closedMetadataDays: num("retention.closed_metadata_days", RETENTION_DEFAULTS.closedMetadataDays),
-      sendLogTextDays: num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays),
+      sendLogTextDays,
       ...(ledger() ? { erasureLedgerPath: ledger() } : {}),
     }).then((summary) => {
-      const line = sendLogRetentionLine(summary, num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays));
+      const line = sendLogRetentionLine(summary, sendLogTextDays);
       if (line) console.log(line);
     }).catch((err: unknown) => {
       console.error(`[queue-retention] sweep error: ${err instanceof Error ? err.message : String(err)}`);

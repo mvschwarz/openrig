@@ -425,4 +425,20 @@ describe("the daemon log", () => {
       log.mockRestore();
     }
   });
+
+  it("the log names the window the sweep used, even when the setting changes while the sweep runs", async () => {
+    sent("aged", 120, "delivered");
+    // The setting reads 90 when the sweep starts and 0 on any later read, as if it were changed meanwhile.
+    let reads = 0;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const handle = startQueueRetentionScheduler({ rigRepo: { db }, settingsStore: { resolveOne: (key: string) =>
+      ({ value: key === "retention.enabled" ? true : key === "retention.send_log_text_days" ? (reads++ === 0 ? 90 : 0) : undefined }) } });
+    try {
+      await expect.poll(() => log.mock.calls.map((c) => String(c[0])).find((line) => line.startsWith("[queue-retention] Removed")), { timeout: 5000 })
+        .toMatch(/Removed the text of 1 completed sent message\(s\) older than 90 days/);
+    } finally {
+      if (handle) clearInterval(handle);
+      log.mockRestore();
+    }
+  });
 });

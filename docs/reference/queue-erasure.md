@@ -162,7 +162,7 @@ The send log records each message a seat sends (`rig queue outbox-list`). `reten
 - the queue's own notifications to a seat: a wake for a queue row, or a message whose audit pointer names a queue row that still exists. These follow the row's own retention, above;
 - native-route requests, whose text also lives in their receipt.
 
-**Saving messages first.** Copy the messages that matter into your seat's or project's own files: `rig queue outbox-list <seat> --limit -1 --json` for one seat's sent messages, or `--rig <rig> --limit -1 --json` for everything sent from or to a rig's seats. Before relying on the file, check its count, and check that the bodies aren't empty.
+**Saving messages first.** Copy the messages that matter into your seat's or project's own files: `rig queue outbox-list <seat> --limit -1 --json` for one seat's sent messages, or `--rig <rig> --limit -1 --json` for everything sent from or to a rig's seats on this machine. A message sent to a seat on another computer is kept only in that computer's send log, with the sender written as `<seat>@<rig>@<computer>`, so save it there, with `--rig` and the receiving seat's rig. Before relying on the file, check its count, and check that the bodies aren't empty.
 
 **Choosing before you upgrade, if you'd rather.** The 14 days above are enough for most installs. To decide before the upgraded daemon starts: an older `rig` doesn't know `retention.send_log_text_days` and refuses it, so use one of these:
 - Install the new version. While the old daemon is still running, use the new `rig` to save messages (above) and to set `retention.send_log_text_days`. Then restart the daemon.
@@ -172,7 +172,7 @@ The send log records each message a seat sends (`rig queue outbox-list`). `reten
 
 **Retrying under a delivery ID.** A send with an expected conversation (`expectedIdentity`) keeps a digest of its input in its receipt. If such a send failed, a retry under its delivery ID with the same text still goes through after the text was removed, and the record holds the text again. Different text under that ID is refused, as before, and an empty text is never typed. A retried message keeps its first send time, so its text goes again at the first sweep after it completes.
 
-**Backups and rollback.** Backups and copies taken before a sweep still hold the text, until the deployment's own backup schedule expires them. Rolling back to an earlier version doesn't bring removed text back.
+**Backups and rollback.** Backups and copies taken before a sweep still hold the text, until the deployment's own backup schedule expires them. Rolling back to an earlier version doesn't bring removed text back, and an earlier version can refuse a retry, under its delivery ID, of a failed send with an expected conversation whose text was removed. Send it again under a new ID.
 
 ## Restores and backups
 
