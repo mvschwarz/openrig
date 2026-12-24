@@ -922,6 +922,22 @@ function evidenceIsNewer(evidenceAt: string, closedAt: string): boolean {
   return !Number.isNaN(evidence) && !Number.isNaN(closed) && evidence > closed;
 }
 
+/** #5218: whether the row's current claim began after a finding about it opened: its last move into in-progress from
+ *  another state comes after the finding's first transition. Transition ids order the two exactly, as for an unmoved
+ *  claim; only without them do the times decide. */
+function claimedAfterOpened(db: Database.Database, row: QueueItem, finding: QueueItem): boolean {
+  try {
+    const claimed = (db.prepare(`SELECT MAX(t.transition_id) AS id FROM queue_transitions t
+      WHERE t.qitem_id = ? AND t.state = 'in-progress' AND (SELECT p.state FROM queue_transitions p
+        WHERE p.qitem_id = t.qitem_id AND p.transition_id < t.transition_id ORDER BY p.transition_id DESC LIMIT 1) IS NOT 'in-progress'`)
+      .get(row.qitemId) as { id: number | null } | undefined)?.id ?? null;
+    const opened = (db.prepare("SELECT MIN(transition_id) AS id FROM queue_transitions WHERE qitem_id = ?")
+      .get(finding.qitemId) as { id: number | null } | undefined)?.id ?? null;
+    if (claimed !== null && opened !== null) return claimed > opened;
+  } catch { /* no transition log: the times decide */ }
+  return evidenceIsNewer(row.claimedAt ?? "", finding.tsCreated);
+}
+
 export function verificationCommand(target: string): string {
   if (target.startsWith("qitem-")) {
     const successorId = target.split("@", 1)[0] ?? target;
@@ -2454,7 +2470,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const renewedLoop = c.kind === "blocker-loop" && !!sharedRow
         && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
         && evidenceIsNewer(c.evidenceAt, lastLoopReport ?? "");
-      const renewed = renewedDeadline || renewedLoop;
+      // #5218: a closed finding about a claim covers that claim, not a later one. A claim made after it opened is a new
+      // episode, however late the finding closed (its parent's disposition, or the sweep's own once the old claim moved).
+      // Kept in custody, it would hold the new claim's stall until the row changed after that closing, and tell no one.
+      const claimKinds = ["stalled-after-claim", "overdue-claim"];
+      const renewedClaim = claimKinds.includes(c.kind) && !!sharedRow && isFindingRow(sharedRow)
+        && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
+        && claimKinds.includes(findingKindOf(sharedRow) ?? "") && claimedAfterOpened(deps.db, c.row, sharedRow);
+      const renewed = renewedDeadline || renewedLoop || renewedClaim;
       if (shared && !renewed) {
         if (keptOnBoundedRead(c) && ["pending", "in-progress", "blocked"].includes(shared.state)) continue;
         const existingTags = sharedRow?.tags ?? [];
