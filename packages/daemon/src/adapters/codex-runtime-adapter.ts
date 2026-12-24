@@ -17,7 +17,7 @@ import { readNativeProcessLaunches } from "../domain/native-process-arguments.js
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { isMissingTmuxServer, type TmuxAdapter } from "./tmux.js";
 import { tmuxAttachCommand } from "./tmux-server.js";
-import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
+import { SeatLaunchRefusalError, type SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { codexPostureArg } from "./yolo-mode.js";
 import type {
   RuntimeAdapter, NodeBinding, ResolvedStartupFile,
@@ -1828,10 +1828,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
     } catch (error) {
-      // The launch environment's refusal for a seat on its own account home names that home, not a wrapper
-      // (seat-launch-environment.ts); any other failure reads as before, with no detail that could carry a value.
-      const accountHome = error instanceof Error && error.message === "isolated account launch unavailable; no agent started.";
-      return { ok: false, error: accountHome ? error.message : "launch_wrapper unavailable; no agent started." };
+      // Only a branded refusal carries its (pre-sanitized) reason through: the account-home or launch-wrapper refusal,
+      // with an unsupported env shebang's reason when there is one (seat-launch-environment.ts). Anything else may hold
+      // values read from the pane or session, so it keeps the generic message.
+      return { ok: false, error: error instanceof SeatLaunchRefusalError ? error.message : "launch_wrapper unavailable; no agent started." };
     }
     const resumeWarnings = this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared);
     const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...resumeWarnings];
