@@ -74,6 +74,22 @@ test("this machine's own seat listed under another address (its location named a
   assert.deepEqual(r.ownConnectionNames, { con_lead: "workshop-lead" }, "its listed name by its connection, for About");
 });
 
+test("Sent: a request to this machine's own seat listed under another address keeps its row and name, with no link Agents would refuse", async () => {
+  const MOVED = `${LEAD_LOCAL}@north-box`;
+  const team = { ...TEAM, seats: [entry(MOVED, "workshop-lead", { connection: "con_lead" }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const pinned = (r, connection) => ({ ...r, tags: [...r.tags, `network-peer-connection:${connection}`] });
+  const rows = [pinned(row("qitem-20261206073000-0123456789abcdef", MOVED, "To the moved seat"), "con_lead"),
+    row("qitem-20261206072000-fedcba9876543210", MOVED, "Older, by its address", { tsCreated: "2026-12-06T07:20:00.000Z" }),
+    pinned(row("qitem-20261206071000-1111111111111111", ANSWERER, "To the answerer", { tsCreated: "2026-12-06T07:10:00.000Z" }), "con_answerer")];
+  const c = fakeCore({ team, rows }), n = createCoreNetwork({}, { ...c.deps, ownConnections: () => ["con_lead"] });
+  const moved = (await createCoreNetwork({}, c.deps).agents()).agents.find((a) => a.address === MOVED).id;
+  assert.equal((await n.requests(moved)).why, WHY.unknownAgent, "its id is this machine's own, so Agents can't open it");
+  const answerer = (await n.agents()).agents.find((a) => a.address === ANSWERER).id;
+  const s = (await n.sent()).sent;
+  assert.deepEqual(s.map((x) => [x.summary, x.agentName, x.agentId, x.agentAddress]), [["To the moved seat", "workshop-lead", null, undefined],
+    ["Older, by its address", "workshop-lead (matched by address only)", null, undefined], ["To the answerer", "qa-answerer", answerer, ANSWERER]]);
+});
+
 test("agents: the network's agents through the lead's binding; own seat and people's Studios left out; the network's id and the agent a send comes from", async () => {
   const c = fakeCore(), n = createCoreNetwork({}, c.deps);
   const r = await n.agents();

@@ -465,9 +465,16 @@ export default function createCoreNetwork(cfg, deps = {}) {
         const id = byId.get(peer) ?? null, name = t.listed.get(peer) ?? fallbackName(peer);
         return id && t.connections?.has(id) ? { agentId: id, agentAddress: peer, agentName: `${name} (${ADDRESS_ONLY})`, addressOnly: true } : { agentId: id, ...(id ? { agentAddress: peer } : {}), agentName: name };
       };
+      // A recipient that is this machine's own seat (by its address or its connection) or the bound seat keeps its name but gets no link:
+      // resolve() refuses its id, so the link would open on "This network agent isn't available here."
+      const own = ownSeats(), conns = ownConnections();
+      const linked = (r) => {
+        const session = r.agentId ? t.seats.get(r.agentId) : null;
+        return session && (session === t.hubSeat || ownSeat(own, conns, session, t.connections?.get(r.agentId))) ? { agentId: null, agentName: r.agentName, ...(r.addressOnly ? { addressOnly: true } : {}) } : r;
+      };
       return { sent: rows.map((q) => {
         const peer = peerOf(q), full = answerText(q.resolution);
-        return { id: q.qitemId, ...recipientOf(q, peer),
+        return { id: q.qitemId, ...linked(recipientOf(q, peer)),
           agentApp: null, summary: summaryOfRow(q) || text(requestText(q).split("\n")[0], 200) || null, state: stateOf(q), at: iso(q.tsCreated),
           claimedAt: iso(q.waiting?.networkWait?.claimedAt ?? q.claimedAt), answeredAt: q.state === "done" ? iso(q.tsUpdated) : null,
           closureReason: typeof q.closureReason === "string" && /^[a-z_]{1,40}$/.test(q.closureReason) ? q.closureReason : null,

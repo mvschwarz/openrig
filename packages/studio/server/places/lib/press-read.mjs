@@ -138,7 +138,7 @@ function pressEntries(dir, rel, io) {
   return entries(path.join(dir, rel), io);
 }
 function entries(dir, io) {
-  try { return { list: io.readdir(dir).map((e) => (typeof e === "string" ? { name: e, dir: null } : { name: e.name, dir: e.isDirectory() })) }; }
+  try { return { list: io.readdir(dir).map((e) => (typeof e === "string" ? { name: e, dir: null } : { name: e.name, dir: e.isDirectory(), ...(e.isFile?.() ? { file: true } : {}) })) }; }
   catch (e) { return e.code === "ENOENT" ? { list: [], missing: true } : { list: [], why: `${path.basename(dir)}/ can't be read (${e.code ?? e.message})` }; }
 }
 /** A broken file's author, if its header names a seat ("author": "x@y" in the JSON block, or author: x@y in front matter); else "". */
@@ -181,8 +181,9 @@ export function listDays(dir, io = io0) {
   for (const x of e.list) {
     if (x.name.startsWith(".")) continue;   // a writer's temporary file
     // The Studio's own copy of its workstreams (press-streams.mjs) lives here on purpose, for a paired Studio to read: never a stray, and
-    // never an error line on Home.
-    if (x.name === PRESS_FILE && x.dir !== true) continue;
+    // never an error line on Home. Only a regular file is that copy: a folder, a link (never followed) or a FIFO by that name is
+    // still listed.
+    if (x.name === PRESS_FILE && x.file) continue;
     if (realDate(x.name) && x.dir !== false) days.push(x.name);
     else strays.push({ rel: x.name, reasons: ["only day folders (<YYYY-MM-DD>) belong in the Press folder"] });
   }
