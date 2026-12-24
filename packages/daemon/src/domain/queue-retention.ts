@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { TERMINAL_QUEUE_STATES } from "./queue-repository.js";
 import { eraseQueue } from "./queue-erasure.js";
+import { HELD_RETRY_NOT_ADMITTED } from "./outbox-handler.js";
+import { MODEL_DIVERGENCE_DELIVERY_PREFIX } from "./model-divergence/model-divergence-monitor.js";
 
 /**
  * OPR.0.4.6 FS-1 (daemon read-path hardening) — W2 retention/prune runner.
@@ -400,6 +402,16 @@ export function pruneUsageSamples(
 export const SEND_LOG_FIRST_ARCHIVE_DAYS = 14;
 const SEND_LOG_MIGRATION = "239_outbox_text_scrubbed.sql";
 
+/** A held message's retry that the guard refused before writing anything goes back on hold (QueueRepository's held-retry
+ *  pass: retainUnwritten after a guard_target_changed or held_retry_not_admitted result with no write), so its text is
+ *  still owed: the same test that pass applies to the stored result. */
+function heldRetryReturnsToHold(receipt: Record<string, unknown>): boolean {
+  const result = receipt.result as { sent?: unknown; inputPhase?: unknown; reason?: unknown } | undefined;
+  if (!result || typeof result !== "object") return false;
+  return (result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true
+    && (result.sent === false || result.inputPhase === "not_reached") && result.inputPhase !== "attempted" && result.inputPhase !== "written";
+}
+
 /** Where the send-log walk stopped: the last row it read, in (ts_dispatched, rowid) order. */
 export interface SendLogCursor { ts: string; rowid: number }
 
@@ -494,11 +506,14 @@ export function scrubAgedSendLogText(db: Database.Database, opts: RetentionOptio
     if (rows.length < window) rows.push(...walkLater.all({ ...params, window: window - rows.length }) as WalkRow[]);
     for (const row of rows) {
       if (row.outbox_id.startsWith("wake-intent-")) continue;
+      // A model-divergence alert's delivery is re-sent from its stored text after a restart (startup.ts sendToSession).
+      if (row.outbox_id.startsWith(MODEL_DIVERGENCE_DELIVERY_PREFIX)) continue;
       if (row.audit_pointer && queueItem?.get(row.audit_pointer)) continue;
       let receipt: Record<string, unknown> | null = null;
       if (row.guard_delivery) {
         try { receipt = JSON.parse(row.guard_delivery) as Record<string, unknown>; } catch { continue; }
         if (receipt.runner || receipt.nativeRequestId || receipt.inputRoute === "native") continue;
+        if (heldRetryReturnsToHold(receipt)) continue;
         if (receipt.expectedIdentity && typeof receipt.inputDigest !== "string") {
           receipt = { ...receipt, inputDigest: createHash("sha256").update(row.body).digest("hex") };
         }
