@@ -82,10 +82,22 @@ it("says why Studio could not start and the command that fixes it; without a rea
   await start();
   expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio could not start. Studio 0.2 was installed here before and kept.\n"
     + 'Run: mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start\nCore remains available.']);
-  expect(process.exitCode).toBe(1);
+  // Core is running, so the start succeeded: a supervisor that reads a failed start (systemd's Type=forking) would stop it.
+  expect(process.exitCode).toBeUndefined();
   vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "failed" });
   await start();
   expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio could not start. See the daemon log for its result; Core remains available."]);
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("a Studio still starting or unconfirmed leaves the start's exit status 0 too, and makes no offer while Studio isn't ready", async () => {
+  for (const state of ["starting", "unknown"] as const) {
+    logs = [];
+    vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state } as never);
+    await start();
+    expect(process.exitCode).toBeUndefined();
+    expect(logs).toEqual([...STARTED]);
+  }
 });
 
 it("says what Core changed to get Studio ready", async () => {
@@ -103,5 +115,5 @@ it("after a rollback, says what Core changed first, then why Studio still could 
   expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Rolled Studio back from 0.3 to 0.2, the kept release this Core ships.\n"
     + "Core is running, but Studio could not start. A Studio code folder for 0.2 already exists here, so the Studio SDK refused to create it again. Move that folder aside and restart Core.\n"
     + 'Run: mv "/s/r/0.2-a" "/s/r/0.2-a.kept-20260102T0304Z" && rig daemon stop && rig daemon start\nCore remains available.']);
-  expect(process.exitCode).toBe(1);
+  expect(process.exitCode).toBeUndefined();
 });
