@@ -406,6 +406,8 @@ rigsRoutes.get("/:id/graph", async (c) => {
     inProgressWorkCount: n.inProgressWorkCount ?? 0,
     blockedWorkCount: n.blockedWorkCount ?? 0,
     identityVerdict: n.identityVerdict ?? null,
+    sessionStatus: n.sessionStatus,
+    intentionallyStopped: n.intentionallyStopped ?? false,
   }));
   const projectedPods: Pod[] = pods.map((pod) => ({
     id: pod.id,
