@@ -25,6 +25,7 @@ import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
 import { CODEX_CONVERSATION_PLUGIN_OFF } from "./codex-core-plugin-install.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
+import { seatAccountHome } from "./seat-runtime-home.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { shellWords } from "../adapters/shell-quote.js";
 import { codexCredentialStore } from "./codex-auth.js";
@@ -581,8 +582,15 @@ export class CodexInPlaceRestart {
     const workingRoot = runningWorkingRoot(runningArgv, facts.cwd, cwd);
     if (workingRoot === undefined) return { ok: false, code: "settings_unverified", message: "The running Codex's working directory could not be read to resolve its relative -C option. Nothing was stopped." };
     const relaunchBinding: NodeBinding = { ...binding, cwd: workingRoot };
+    // The relaunch is built while the running Codex is the pane's foreground, so the pane can't say which shell will run
+    // it (seat-launch-environment.ts would read Codex and build a refusal). A command that needs a POSIX shell, through a
+    // launch wrapper or on an account home, is told the shell that will run it, so one that can't is refused before
+    // anything is stopped. The home is the one the launch environment uses: the binding's (a clear, null, counts), else
+    // the seat's own; an unreadable selection counts as one.
+    let ownHome: boolean;
+    try { ownHome = binding.accountHome !== undefined || seatAccountHome(this.deps.db, seat.nodeId, "codex") !== undefined; } catch { ownHome = true; }
     let launchShell: string | undefined;
-    if (binding.launchWrapper?.length) {
+    if (binding.launchWrapper?.length || ownHome) {
       launchShell = paneShape === "shell_backed"
         ? executableBase(root!)
         : ((await this.deps.tmux.getDefaultShell?.()) ?? "");
@@ -590,7 +598,7 @@ export class CodexInPlaceRestart {
         return {
           ok: false,
           code: "relaunch_unavailable",
-          message: "The shell that will run the wrapped relaunch could not be determined. Nothing was stopped.",
+          message: `The shell that will run the ${binding.launchWrapper?.length ? "wrapped relaunch" : "relaunch on the seat's account home"} could not be determined. Nothing was stopped.`,
         };
       }
     }

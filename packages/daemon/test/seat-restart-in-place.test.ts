@@ -24,6 +24,7 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { seatAccountHome } from "../src/domain/seat-runtime-home.js";
 import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
 import { ProviderAccountRefsRepository } from "../src/domain/provider/provider-account-refs.js";
 import { ProviderAccountAssignmentsRepository } from "../src/domain/provider/provider-account-assignments.js";
@@ -120,6 +121,8 @@ interface WorldOptions {
   codexVersion?: string;
   /** Executables placed on the daemon launch PATH when realResumeBuilder === "env". */
   wrapperEnvBins?: string[];
+  /** The seat's own account home (nodes.account_home), which the real launch environment reads as production does. */
+  accountHome?: string;
   /** Shell-backed root shell process name (default "bash"). */
   rootShell?: string;
   /** tmux default-shell returned by getDefaultShell() (default "/bin/bash"; "omitted" removes the method). */
@@ -165,6 +168,7 @@ function world(options: WorldOptions = {}) {
     ...(options.launchWrapper ? { launchWrapper: options.launchWrapper } : {}),
     ...(options.savedProfile ? { codexConfigProfile: options.savedProfile } : {}),
   });
+  if (options.accountHome !== undefined) db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(options.accountHome, node.id);
   if (options.savedEffort?.authored) rigRepo.setNodeEffort(node.id, options.savedEffort.authored);
   if (options.savedEffort?.choice) rigRepo.setNodeEffortChoice(node.id, options.savedEffort.choice);
   const session = sessionRegistry.registerSession(node.id, SEAT);
@@ -310,6 +314,8 @@ function world(options: WorldOptions = {}) {
         "/work",
         path.join(wrapperEnv.binDir, "rig"),
         HOME,
+        // The seat's own account home, as production's resolver reads it (startup.ts).
+        (nodeId: string, runtime: string) => seatAccountHome(db, nodeId, runtime),
       )
     : undefined;
   const configHome = options.codexConfigHome;
@@ -2366,6 +2372,47 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
       expect(w.events()).toEqual([]);
     },
   );
+
+  // The relaunch is built while the running Codex is the pane's foreground. Asked which shell runs it, the pane names Codex,
+  // so a seat on its own account home (whose launch needs a POSIX shell) was given a refusal for its relaunch.
+  describe("a seat on its own account home, with no launch wrapper", () => {
+    it.each([["shell_backed", "bash"], ["direct_native", "/bin/bash"]] as const)(
+      "%s: the relaunch is built for the shell that will run it, on the seat's home, never as a refusal", async (shape, shell) => {
+        const w = world({ shape, paneCommandBefore: "codex", accountHome: HOME, realResumeBuilder: "env",
+          ...(shape === "shell_backed" ? { rootShell: shell } : { remainOnExit: null, defaultShell: shell }) });
+        expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true, paneShape: shape });
+        expect(w.builds[0]).toMatchObject({ launchShell: shell });
+        expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "account restart on its own home" })).toMatchObject({ ok: true });
+        const launched = shape === "shell_backed" ? w.launches[0]!.command : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
+        expect(launched).toContain("CODEX_HOME=");
+        expect(launched).not.toContain("isolated account launch unavailable");
+      });
+
+    it("a default shell that can't be read is refused while planning, before anything is stopped", async () => {
+      const w = world({ shape: "direct_native", remainOnExit: null, defaultShell: null, accountHome: HOME, realResumeBuilder: "env" });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
+        message: "The shell that will run the relaunch on the seat's account home could not be determined. Nothing was stopped." });
+      expect(w.calls).toEqual([]);
+      expect(w.launches).toEqual([]);
+      expect(w.events()).toEqual([]);
+    });
+
+    it("a shell that can't run it is refused at build, naming the account home, before anything is stopped", async () => {
+      const w = world({ shape: "shell_backed", rootShell: "fish", accountHome: HOME, realResumeBuilder: "env" });
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+      expect(plan).toMatchObject({ ok: false, code: "relaunch_unavailable", message: expect.stringContaining("isolated account launch unavailable; no agent started.") });
+      expect(JSON.stringify(plan)).not.toContain("launch_wrapper");
+      expect(w.calls).toEqual([]);
+      expect(w.launches).toEqual([]);
+      expect(w.events()).toEqual([]);
+    });
+
+    it("a seat with neither an account home nor a wrapper names no shell, as before", async () => {
+      const w = world();
+      await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+      expect(w.builds[0]).not.toHaveProperty("launchShell");
+    });
+  });
 
   it("fails closed before any signal, provider input or event when the wrapper executable is missing on the daemon launch PATH", async () => {
     const wrapper = ["missing-wrapper", "sandbox", "--"];

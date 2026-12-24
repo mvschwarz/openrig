@@ -583,7 +583,11 @@ export class SeatLaunchEnvironment {
       console.warn(wrapped || target.failClosed ? "[seat launch] launch_wrapper unavailable; no agent started."
         : accountHome || clearing ? "[seat launch] Isolated account launch unavailable; no agent started."
         : "[seat launch] Environment correction unavailable; using the previous launch command.");
-      if (target.launchShell !== undefined || target.failClosed) throw new Error("launch_wrapper unavailable; no agent started.");
+      // The refusal names what couldn't start, as the line above does: a seat on its own account home has no wrapper.
+      if (target.launchShell !== undefined || target.failClosed) {
+        throw new Error(!wrapped && !target.failClosed && (accountHome || clearing)
+          ? "isolated account launch unavailable; no agent started." : "launch_wrapper unavailable; no agent started.");
+      }
       // The seat's token step doesn't depend on a correction that failed once the session proved it's this seat's, so
       // the previous command keeps it. A session that didn't prove that (no OpenRig identity, or another node's) gets
       // the previous command without it, as before.

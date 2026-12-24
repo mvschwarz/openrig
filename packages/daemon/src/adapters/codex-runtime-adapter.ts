@@ -1827,8 +1827,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     let command: string;
     try {
       command = await this.seatCommand(binding, core, opts.launchShell);
-    } catch {
-      return { ok: false, error: "launch_wrapper unavailable; no agent started." };
+    } catch (error) {
+      // The launch environment's refusal for a seat on its own account home names that home, not a wrapper
+      // (seat-launch-environment.ts); any other failure reads as before, with no detail that could carry a value.
+      const accountHome = error instanceof Error && error.message === "isolated account launch unavailable; no agent started.";
+      return { ok: false, error: accountHome ? error.message : "launch_wrapper unavailable; no agent started." };
     }
     const resumeWarnings = this.codexRootAndVersionWarnings("resume", opts.resumeToken, binding, prepared);
     const notes = [...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? [prepared.appliedLaunch.reason] : []), ...prepared.pluginNotes, ...resumeWarnings];

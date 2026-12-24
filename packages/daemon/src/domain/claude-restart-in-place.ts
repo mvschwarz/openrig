@@ -23,6 +23,7 @@ import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { claudeConversationNeverSaved } from "./native-session-history.js";
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { seatAccountHome } from "./seat-runtime-home.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
@@ -724,10 +725,18 @@ export class ClaudeInPlaceRestart {
     const targetVersion = launcher.customScript ? await this.io.readVersion(launcher.target, seatEnv ?? undefined, seatEnv ? cwd : null)
       : await this.io.readVersion(launcher.target);
 
+    // The relaunch is built while the running Claude is the pane's foreground, so the pane can't say which shell will run
+    // it: asked, it names Claude, and a command that needs a POSIX shell (through a launch wrapper, or on the seat's own
+    // account home) became a refusal typed after the stop. Such a command is told the shell that will run it, so one that
+    // can't run there is refused here, before anything is stopped. An unreadable account-home selection counts as one.
+    let ownHome: boolean;
+    try { ownHome = seatAccountHome(this.deps.db, seat.nodeId, "claude-code") !== undefined; } catch { ownHome = true; }
     let launchShell: string | undefined;
-    if (binding.launchWrapper?.length) {
+    if (binding.launchWrapper?.length || ownHome) {
       launchShell = paneShape === "shell_backed" ? executableBase(root!) : ((await this.deps.tmux.getDefaultShell?.()) ?? "");
-      if (!launchShell) return { ok: false, code: "relaunch_unavailable", message: "The shell that will run the wrapped relaunch could not be determined. Nothing was stopped." };
+      if (!launchShell) {
+        return { ok: false, code: "relaunch_unavailable", message: `The shell that will run the ${binding.launchWrapper?.length ? "wrapped relaunch" : "relaunch on the seat's account home"} could not be determined. Nothing was stopped.` };
+      }
     }
     let priorRemainOnExit: string | null = null;
     if (paneShape === "direct_native") {
