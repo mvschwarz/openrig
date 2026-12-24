@@ -10389,13 +10389,16 @@ export class QueueRepository {
       : wake.phase === "fired" ? `its timer ${job.jobId} fired and its wake went to ${owner} (${wake.deliveryStatus ?? "delivery not known"}), where nothing took it up`
       : occurrence ? `its timer ${job.jobId} fired, and its wake is on its way to ${owner}`
       : `its timer ${job.jobId} can't be set for ${destination} as it is`;
-    // Due when it was next due: one that fired already is due again at once, its interval counted back from the fire (or
-    // from now, when the fire's time isn't on the job). The scheduler's cadence is the scan interval when the job has one.
-    const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
-    const startedAt = wake.phase === "fired"
-      ? new Date(Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now()) - cadence * 1000).toISOString()
-      : job.lastEvaluationAt ?? job.registeredAt;
-    return { kind: "replace", reason, intervalSeconds: cadence, startedAt };
+    // Due when it was next due: one that fired already is due again at once (at the fire, or now when the fire's time isn't
+    // on the job); any other on the scheduler's cadence, the scan interval when the job has one. The new timer keeps the
+    // job's own interval, which registration checked (a scan interval can be 0 or a fraction, which a timer can't take),
+    // counted back from that due time. A due time no date can hold leaves the job's own interval from its last run.
+    const from = job.lastEvaluationAt ?? job.registeredAt;
+    const due = wake.phase === "fired" ? Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now())
+      : job.scanIntervalSeconds == null ? null : Date.parse(from) + Number(job.scanIntervalSeconds) * 1000;
+    const started = due === null ? null : new Date(due - job.intervalSeconds * 1000);
+    const startedAt = started && !Number.isNaN(started.getTime()) ? started.toISOString() : from;
+    return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
   }
 
   /** A keptWakePlan's writes, on the transition that moved the row (inside the move's transaction), and what they made of

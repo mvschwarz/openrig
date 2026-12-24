@@ -6381,6 +6381,30 @@ describe("network connector", () => {
         expect(moved.wake).toBe(`its wake couldn't go with it as it was (its timer ${timer} fired and its wake went to ${OLD} (ok), where nothing took it up), so a timer for ${NEW} takes its place, due at once`);
       });
 
+      // Red before: the timer that took the place of an attached watchdog was given the watchdog's scan interval as its own
+      // interval. A scan interval of 0 or a fraction of a second, or one too long for a date to hold, is one registration
+      // takes but a timer can't, so the carry stopped there, and stopped again each time it was run.
+      it.each([[0, 0], [0.5, 500], [7200, 7_200_000], [1e15, 3_600_000]])("work parked with a watchdog that runs on a %ss scan interval is carried with a timer for the new seat on the watchdog's own interval, due when the watchdog was next due", async (scan, dueAfterMs) => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const jobs = new WatchdogJobsRepository(db);
+        const watchdog = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: ${OLD}\nmessage: Check the vendor's answer.\n`,
+          targetSession: OLD, intervalSeconds: 3600, scanIntervalSeconds: scan, registeredBySession: OLD });
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: "external:vendor-approval", wakeWatchdogId: watchdog.jobId });
+        expect(repo.getParkWakeStatus(local)).toMatchObject({ kind: "watchdog", ref: watchdog.jobId, live: true });
+        const from = Date.parse(jobs.getById(watchdog.jobId)!.lastEvaluationAt ?? jobs.getById(watchdog.jobId)!.registeredAt);
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const successor = carried.body.carried.moved[0]!.to;
+        expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "external:vendor-approval", destinationSession: NEW });
+        const after = repo.getParkWakeStatus(successor)!;
+        expect(after).toMatchObject({ kind: "timer", live: true, intervalSeconds: 3600 });
+        const timer = jobs.getById(after.ref)!;
+        expect(timer).toMatchObject({ targetSession: NEW, intervalSeconds: 3600, state: "active" });
+        expect(timer.specYaml).toContain(successor);
+        expect(Date.parse(timer.lastEvaluationAt!) + 3600 * 1000).toBe(from + dueAfterMs);
+      });
+
       // Red before: the carry handed the work to a new item and parked that one on the person directly, with no ask of its own.
       // The person's posted question stayed on the old item, now closed, so their answer resumed nothing.
       it("work waiting on a person's answer to a posted ask moves in place: the same ask stays open and listed from the new seat, nothing new is asked, and the person's reply resumes the work there", async () => {
