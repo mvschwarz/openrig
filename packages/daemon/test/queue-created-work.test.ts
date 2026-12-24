@@ -4,6 +4,20 @@ import { createFullTestDb } from "./helpers/test-app.js";
 import { QueueRepository, workOfTags, gatesOfTags, missionsOfTags } from "../src/domain/queue-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 
+describe("queue.created's humanIntent", () => {
+  // A live reader (Studio's Live) tells an update for a person to read from a decision to make, without a read per event.
+  it("carries what a request to a person is for (decision or update), and null when it says nothing", () => {
+    const db = createFullTestDb(), bus = new EventBus(db), repo = new QueueRepository(db, bus);
+    const update = repo.createWithinTransaction({ sourceSession: "lead@ops", destinationSession: "rosa@external", body: "The menu page is live", humanIntent: "update" } as never);
+    const decision = repo.createWithinTransaction({ sourceSession: "lead@ops", destinationSession: "rosa@external", body: "Which logo?", humanIntent: "decision" } as never);
+    const plain = repo.createWithinTransaction({ sourceSession: "lead@ops", destinationSession: "maker@ops", body: "b" });
+    expect(update.persistedEvent).toMatchObject({ type: "queue.created", humanIntent: "update" });
+    expect(decision.persistedEvent).toMatchObject({ type: "queue.created", humanIntent: "decision" });
+    expect(plain.persistedEvent).toMatchObject({ type: "queue.created", humanIntent: null });   // always present
+    db.close();
+  });
+});
+
 describe("queue.created's mission and slice", () => {
   it("the newest place tag wins (tags are add-only): a re-file from A to B reads filed in B, from A", () => {
     expect(workOfTags(JSON.stringify(["mission:A", "slice:1", "mission:B"]))).toEqual({ project: null, mission: "B", slice: "1" });

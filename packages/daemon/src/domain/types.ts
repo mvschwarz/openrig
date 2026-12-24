@@ -417,7 +417,7 @@ export type RigEvent =
   // OPR.0.4.4.19 FR-1: every queue.* payload carries the qitem's summary
   // (null for legacy/omitted — always present, never absent, so consumers
   // can title feed cards without a second fetch).
-  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null; project: string | null; mission: string | null; slice: string | null; missions: string[]; gates: string[] }
+  | { type: "queue.created"; qitemId: string; sourceSession: string; destinationSession: string; priority: string; tier: string | null; summary: string | null; humanIntent: string | null; project: string | null; mission: string | null; slice: string | null; missions: string[]; gates: string[] }
   // #3728: a queue write or send the daemon refused or could not settle, so it stays diagnosable when the caller loses
   // stderr. Three outcomes stay apart: these refusals (nothing stored), a send kept as a failed message in the sender's
   // outbox (queue outbox list, not an event), and a forwarded write whose result is unknown. Never carries the body.

@@ -33,8 +33,8 @@ export function stepOf(e, { isPerson = () => false } = {}) {
   if (ROSTER_NOTICE.test(String(base.id)) || STREAM_INTAKE.test(String(base.id))) return null;
   switch (e.type) {
     case "queue.created": {
-      // An update for a person (Core's humanIntent "update", Work's FYI) is something to read, never a need: it waits on no one. Core's own
-      // queue.created event doesn't carry humanIntent yet, so only the open requests' snapshot can tell one apart.
+      // An update for a person (Core's humanIntent "update", Work's FYI) is something to read, never a need: it waits on no one. Core's
+      // queue.created event and the open requests' snapshot both carry humanIntent.
       const fyi = e.humanIntent === "update" && isPerson(e.destinationSession);
       return { ...base, k: isPerson(e.destinationSession) && !fyi ? "need" : "ask", ...(fyi ? { fyi: true } : {}), from: e.sourceSession, to: e.destinationSession, title: e.summary ?? null,
         mission: e.mission ?? null, slice: e.slice ?? null, ...(e.project !== undefined ? { project: e.project } : {}),

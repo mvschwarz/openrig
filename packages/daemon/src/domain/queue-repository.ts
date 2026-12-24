@@ -4533,6 +4533,8 @@ export class QueueRepository {
       priority,
       tier,
       summary: input.summary ?? null,
+      // What a request to a person is for ("decision" or "update"), so a live reader tells an update to read from a decision to make.
+      humanIntent: input.humanIntent ?? null,
       ...workOfTags(tags), ...missionsOfTags(tags),
       ...gatesOfTags(tags),
     });
@@ -5121,6 +5123,7 @@ export class QueueRepository {
         priority,
         tier,
         summary: input.summary ?? null,
+        humanIntent: null,
         ...workOfTags(tags), ...missionsOfTags(tags),
         ...gatesOfTags(tags),
       });
@@ -5307,6 +5310,7 @@ export class QueueRepository {
         priority,
         tier,
         summary: input.summary ?? null,
+        humanIntent: null,
         ...workOfTags(tags), ...missionsOfTags(tags),
         ...gatesOfTags(tags),
       });
