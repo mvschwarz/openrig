@@ -13,18 +13,19 @@ with three differences: `npm test` does not include the UI or Studio suites, whi
 the work-rules suite, which no CI job runs.
 
 **In a fresh clone or worktree, run `npm ci`, then `npm run build`,** as CI's build-and-package and
-package-test jobs do (typecheck and repo-checks build only the daemon, through their scripts; see
+package-test jobs do (typecheck and repo-checks build only work-rules and the daemon, through their scripts; see
 `CONTRIBUTING.md` and [worktree builds](worktree-builds.md)).
-Locally, `npm test` builds only the daemon, and `test:workspaces` and `test:ui` build nothing.
+Locally, `npm test` builds work-rules and the daemon, `test:workspaces` builds only the tui (its `pretest`), and
+`test:ui` builds nothing.
 
 ## Blocking gates (must pass before a candidate moves)
 
 | Gate | Command | Covers |
 |---|---|---|
-| Typecheck | `npm run lint` | daemon + **ui** + cli + tui tsconfigs — UI typecheck STAYS blocking |
+| Typecheck | `npm run lint` | work-rules + daemon + **ui** + cli + tui tsconfigs — UI typecheck STAYS blocking |
 | Build | `npm run build` | all workspaces — the UI dist ships in the package, so its build STAYS blocking |
-| Repo scripts | `npm run test:repo` | daemon build, script self-tests, first-run reference check, docs guard, skill mirror check, context-pack generation check |
-| Unit tests | `npm run test:workspaces` | `packages/daemon` + `packages/cli` + `packages/tui` |
+| Repo scripts | `npm run test:repo` | work-rules and daemon build, script self-tests, first-run reference check, docs guard, skill mirror check, context-pack generation check |
+| Unit tests | `npm run test:workspaces` | `packages/work-rules` + `packages/daemon` + `packages/cli` + `packages/tui` |
 | UI unit tests | `npm run test:ui` | `packages/ui` vitest. NOT part of `npm test`, but every pull request runs it as `package-tests (ui)` (the `package-tests` matrix in `.github/workflows/tests.yml`) |
 | Installed-package scenario | CI only: `scripts/run-pr-scenarios.sh` | the installed package, a daemon restart and a seeded durability failure. The script refuses to run outside GitHub Actions unless given `--remote` with `DOCKER_HOST=ssh://…` |
 | Package file lists | CI only | records each package's published file list (`npm pack --dry-run`) |
