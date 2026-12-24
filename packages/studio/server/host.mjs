@@ -3158,16 +3158,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const marks = [], t0 = performance.now(); let tl = t0;
         // Never after the answer has gone (a kept /current answered first, and this read goes on behind it).
         const mark = (/** @type {string} */ n) => { const t = performance.now(); marks.push(`${n};dur=${(t - tl).toFixed(1)}`); tl = t; if (!res.headersSent) res.setHeader("Server-Timing", [...marks, `total;dur=${(t - t0).toFixed(1)}`].join(", ")); };
-        /** The answer, read from that machine now: [status, body]. */
+        /** The answer, read from that machine now: [status, body, gone]. `gone`: a 404 from a list that was read and doesn't name the machine
+         *  or agent, never from one that couldn't be read (its `why`), which says nothing about whether they're still there. */
         const read = async () => {
           const mp = await placeFor("machines"), get = (x) => daemon(x);
           const list = typeof mp?.machines === "function" ? await mp.machines(get).catch(() => null) : null;
           mark("machines");
           const mach = (list?.machines ?? []).find((x) => x.id === mid);
-          if (!mach) return [404, { ok: false, why: "That machine isn't connected to your Studio." }];
+          if (!mach) return [404, { ok: false, why: "That machine isn't connected to your Studio." }, !!list && !list.why];
           const ag = typeof mp?.agents === "function" ? await mp.agents(get, mach.id).catch(() => null) : null;
           mark("agents");
-          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return [404, { ok: false, why: "That agent isn't on that machine now." }];
+          if (!(ag?.body?.agents ?? []).some((x) => x?.seat === seat)) return [404, { ok: false, why: "That agent isn't on that machine now." }, !!ag?.body && !ag.body.why];
           // The seat's session list on that machine, kept PAIRED_SESSIONS_MS (a slow read, needed on every Conversation poll for
           // the current session's id, which changes only when the seat restarts). Only a full answer is kept; /sessions and /current share it.
           const sessionsOf = async () => {
@@ -3201,14 +3202,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // Its conversation now: the last good answer is kept per machine and seat (PAIRED_CURRENT_MS). A read that takes longer than
         // PAIRED_CURRENT_WAIT_MS answers with the kept one at once, marked with when it was read (keptAt, which the page says), and goes on
         // to keep the fresh one for the page's next poll; one that fails behind it is said too (keptFailed). A read that says the machine
-        // or agent is gone drops it. One read per seat at a time, so an older read never replaces a newer answer. An opened page sat on
+        // or agent is gone drops it; one that couldn't read the machine list or its agents keeps it, marked failed. One read per seat at a time, so an older read never replaces a newer answer. An opened page sat on
         // "Reading…" for every step.
         const key = `${mid}|${seat}`, kept = pairedCurrent.get(key);
         let fresh = pairedCurrentReads.get(key);
         if (!fresh) {
-          fresh = read().then(([code, body]) => {
+          fresh = read().then(([code, body, gone]) => {
             if (code === 200 && body?.ok !== false) { if (pairedCurrent.size > 500) pairedCurrent.clear(); pairedCurrent.set(key, { at: Date.now(), body }); }
-            else if (code === 404) pairedCurrent.delete(key);
+            else if (code === 404 && gone) pairedCurrent.delete(key);
             else { const k = pairedCurrent.get(key); if (k) k.failed = true; }
             return /** @type {[number, any]} */ ([code, body]);
           }).finally(() => pairedCurrentReads.delete(key));

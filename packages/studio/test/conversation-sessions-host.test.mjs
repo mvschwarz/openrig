@@ -195,3 +195,34 @@ test("a paired agent's conversation now: a slow read answers with the last one k
     assert.equal("keptAt" in stale, false, "past PAIRED_CURRENT_MS the kept answer is never shown");
   } finally { Date.now = realNow; gate = null; }
 });
+
+// A machine list or agents answer that couldn't be read says nothing about whether the agent is still there: the kept answer stays,
+// marked failed, so the next slow poll still shows it. Only a list that was read and doesn't name them drops it.
+test("a paired agent's kept conversation survives a machine list or agents read that failed, and is dropped only by one that was read", { timeout: 15_000 }, async (t) => {
+  let unread = null, gate = null;
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : verb === "remote/peer/work-builder@peerwork/sessions" ? [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }] }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (async () => { if (gate) await gate.p; return [200, { messages: [{ from: "agent", text: "What's next?", at: "2026-12-04T23:01:00.000Z" }] }]; })()
+    : [200, { messages: [] }] };
+  // The machines place's own answers when it can't read: the list's (machines.mjs, { machines: [], why }) and an agents read's ({ agents: [], why }).
+  const machines = { machines: async () => unread === "list" ? { machines: [], why: "Core's machine list couldn't be read." } : { machines: [{ id: "peer", name: "peerwork" }] },
+    agents: async (_get, id) => ({ status: 200, body: unread === "agents" ? { machine: { id }, agents: [], why: "That machine didn't answer." } : { machine: { id }, agents: [{ seat: "work-builder@peerwork" }] } }) };
+  const cfg = { origins: [], dataDir: null, ...CFG };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { gate?.open(); srv.close(); }); cfg.port = srv.address().port;
+  forgetPairedSessions(); t.after(() => forgetPairedSessions());
+  const cur = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`)).json();
+  const hold = () => { let open; const p = new Promise((r) => { open = r; }); gate = { p, open }; return gate; };
+
+  for (const which of ["list", "agents"]) {
+    forgetPairedSessions();
+    assert.equal((await cur()).ok, true, `${which}: a first read keeps the answer`);
+    unread = which;
+    assert.equal((await cur()).ok, false, `${which}: the failed read is answered as it is`);
+    unread = null; const slow = hold();
+    setTimeout(() => slow.open(), PAIRED_CURRENT_WAIT_MS + 200);
+    const next = await cur();
+    assert.deepEqual([typeof next.keptAt, next.keptFailed], ["string", true], `${which}: the kept answer is still shown, marked failed: ${JSON.stringify(next)}`);
+    await new Promise((r) => setTimeout(r, PAIRED_CURRENT_WAIT_MS + 300)); gate = null;
+  }
+});

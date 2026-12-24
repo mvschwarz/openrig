@@ -921,7 +921,9 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       const fromRoster = (/** @type {any} */ ro) => {
         // A page drawn before the lead was configured takes it from the answer once the host names it; until then, Core's kernel status
         // says whether the team is starting.
-        if (!lead && typeof ro?.lead === "string" && ro.lead) lead = ro.lead;
+        // A lead named now has an unknown readiness until an answer reads it (this one, below, when it can); otherwise an answer that
+        // names it but can't read Core's kernel status stops the follow with the lead's readiness never read.
+        if (!lead && typeof ro?.lead === "string" && ro.lead) { lead = ro.lead; readinessKnown = false; }
         // An answer that couldn't read Core's kernel status (the host's kernelUnknown), or no answer at all, changes none of what Core said
         // before: the page keeps its last state and looks again. Before any readable answer, it claims nothing (askReading).
         if (ro && ro.ok !== false && ro.kernelUnknown !== true) {

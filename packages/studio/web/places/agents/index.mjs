@@ -1314,6 +1314,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const live = () => { const lv = el.querySelector("#tlive"); if (lv) render(liveTpl(a, asks, { live: open }), lv); };
   const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
+  // Out of usage: the footer's limit line goes when its stated reset passes, as the card's and the note's do.
+  followLimit(a, () => follow(), signal);
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).

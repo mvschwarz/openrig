@@ -323,6 +323,22 @@ test("Home opened after the kernel is ready but before the lead is named follows
   assert.match(el.innerHTML, new RegExp(`data-ask-to="${ADVISOR}"`));
 });
 
+// The lead first named in an answer that couldn't read Core's kernel status (kernelUnknown): its readiness isn't known yet, so the page
+// keeps following and says ready once an answer reads it, never stopping with the box and no word on the lead.
+test("Home keeps following when the lead is first named in an answer that couldn't read the kernel, and says ready once one can", async (t) => {
+  const { s, el, c, open } = startingHome(t);
+  c.lead = null;
+  s.roster = { agents: [], why: "This Studio has no team lead set up.", noLead: true, kernelStarting: false };
+  await open();
+  s.roster = { agents: ready.agents, lead: LEAD, kernelUnknown: true };
+  t.mock.timers.tick(5000); await flush();
+  const n = s.reads.length;
+  s.roster = { ...ready, lead: LEAD };
+  t.mock.timers.tick(5000); await flush();
+  assert.ok(s.reads.length > n, "still following after the lead was named");
+  assert.match(el.innerHTML, /Your Advisor and Operator are ready\. Ask them for anything\./);
+});
+
 // A kernel whose boot failed (Core's bootstrap_failed or spec_missing; not degraded, a slow boot) isn't starting, and it isn't a machine with no lead:
 // Home says the team couldn't start, with the one step Core supports for it (starting OpenRig again), and doesn't follow or offer a box.
 test("a failed kernel boot: the host says so from Core's status, and Home says the team couldn't start, with the restart, never 'starting' or 'no lead'", async (t) => {

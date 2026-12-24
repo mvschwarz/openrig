@@ -282,7 +282,8 @@ export async function machineAgent(el, route, ctx, signal, ui) {
   const freshState = () => Promise.resolve(ctx.api(`/api/places/machines/${encodeURIComponent(machine)}/agents`, { signal, fresh: true })).then((/** @type {any} */ d) => {
     const now = !signal.aborted && d?.ok !== false && Array.isArray(d?.agents) ? d.agents.find((/** @type {any} */ x) => x?.seat === seat) : null;
     // A limit that's over is absent from the new read, so it's taken off too (assigning the new read alone would keep it).
-    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); }
+    // The Terminal's footer hears it too ('agent-state'), so a limit that's over leaves its line as well.
+    if (now) { if (!Object.hasOwn(now, "usageLimit")) delete a.usageLimit; Object.assign(a, now); chip(); drawLimit(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true })); }
   }).catch(() => {});
   const stateTick = setInterval(() => { if (globalThis.document?.visibilityState !== "hidden") void freshState(); }, PAIRED_STATE_MS);
   signal.addEventListener("abort", () => clearInterval(stateTick), { once: true });
