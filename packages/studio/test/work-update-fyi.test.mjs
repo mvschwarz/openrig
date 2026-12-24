@@ -31,3 +31,26 @@ test("a slice's Needs you leaves an update out; an area's open table doesn't col
   const src = fs.readFileSync(new URL("../web/places/work/services.mjs", import.meta.url), "utf8");
   assert.ok(src.includes('stateChipOf({ ...i, kind: i.assignee?.kind === "you" && !i.fyi ? "you" : "" })'));
 });
+
+test("an open FYI is never open work: a slice's next step, owner and counts, and its stage, read as if it weren't there", async () => {
+  const { runOf } = await import("../server/places/lib/scope-read.mjs");
+  const { healthOf } = await import("../server/places/work.mjs");
+  const fyi = { id: "u", title: "Your page is ready", open: true, state: "pending", assignee: { kind: "you" }, fyi: true, createdAt: "2026-12-08T03:15:20Z", updatedAt: "2026-12-08T03:15:20Z" };
+  const done = { id: "d", title: "Build the page", open: false, state: "done", assignee: { kind: "agent", name: "dev-build", address: "dev-build@starter" }, createdAt: "2026-12-08T02:00:00Z", updatedAt: "2026-12-08T03:00:00Z" };
+  // The slice band: with only an FYI open, nothing waits on anyone (never "Waits on you" beside "Nothing is waiting on anyone").
+  const run = runOf([fyi, done], { proven: true, started: true });
+  assert.equal(run.next, null, "no next step waits on you"); assert.equal(run.open, 0); assert.equal(run.needsYou, 0);
+  const h = healthOf([fyi, done]);
+  assert.deepEqual([h.open, h.needsYou, h.oldest], [0, 0, null]);
+  // Proven, with an FYI still open: Done, not building.
+  const spec = parseSpec("# Slice\n\n## Requirements\n- **R1.** A thing. *Observable:* seen.\n");
+  const proof = parseProof("## R1\nVerdict: Proven\nEvidence: proof/a.png\nHow: seen.\n");
+  const withFyi = derive(spec, proof, [done, fyi]);
+  assert.equal(derive(spec, proof, [done]).stage.key, "done");
+  assert.equal(withFyi.stage.key, "done", "an FYI left open doesn't hold a proven slice in building");
+  assert.deepEqual(withFyi.openWork, []);
+  // Real open work still counts.
+  const ask = { ...fyi, id: "q", fyi: undefined };
+  assert.equal(runOf([fyi, ask]).next?.id, "q"); assert.equal(healthOf([fyi, ask]).open, 1);
+  assert.equal(derive(spec, proof, [done, ask]).stage.key, "build", "an ask still holds it");
+});

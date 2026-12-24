@@ -616,16 +616,25 @@ export const EXEC_WORDS = Object.freeze({
  *  Next / Progress, then each wave (with its review model) and its slices in plan order (state, what holds it, owner, what it comes after),
  *  each a link to its slice. Closed slices fold away. What Core hasn't got recorded says so, never a guess. */
 export function executionHtml(d, ctx, named = missionNames(d)) {
-  const m = d.mission, x = m.execution ?? null, slices = (d.slices ?? []).filter((sl) => !sl.proposed);
+  const m = d.mission, core = m.execution ?? null, slices = (d.slices ?? []).filter((sl) => !sl.proposed);
   // Where Core's view can't be read here (a fleet Studio before Core's allowlist change), the host says why; the board still draws from the
   // slices' own records.
-  const why = !x && typeof m.executionWhy === "string" && m.executionWhy ? html`<p class="sub" role="note">${m.executionWhy}</p>` : "";
-  if (!x && !why && !slices.length) return "";
-  const ex = new Map((x?.waves ?? []).flatMap((w) => w.slices).map((/** @type {any} */ e) => [e.dir, e]));
+  const why = !core && typeof m.executionWhy === "string" && m.executionWhy ? html`<p class="sub" role="note">${m.executionWhy}</p>` : "";
+  if (!core && !why && !slices.length) return "";
+  const ex = new Map((core?.waves ?? []).flatMap((w) => w.slices).map((/** @type {any} */ e) => [e.dir, e]));
   const exOf = (/** @type {any} */ sl) => sl.past ? null : ex.get(sl.key) ?? [...ex.values()].find((e) => e.id && (e.id === sl.id)) ?? null;
-  const closedDirs = new Set((x?.closed ?? []).map((/** @type {any} */ c) => c.dir));
+  const closedDirs = new Set((core?.closed ?? []).map((/** @type {any} */ c) => c.dir));
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
+  // Where Core has no readiness configured for a slice, its outcome isn't recorded there: a slice this page shows as Proven counts as
+  // complete, so the glance and the slice table never disagree. Core's count stands for every slice whose readiness it reports.
+  // Its Next then skips those slices, chosen as Core chooses it (exec-view.mjs reduceExecution).
+  const ownProven = new Set(core ? slices.map(exOf).filter((e, i) => e && !e.outcomeKnown && sliceStep(slices[i], { owners: e.owners }) === "proven") : []);
+  const x = core && ownProven.size ? (() => { const complete = core.complete + ownProven.size, left = [...ex.values()].filter((e) => !ownProven.has(e));
+    const nx = core.next && ![...ownProven].some((e) => e.dir === core.next.dir) ? core.next
+      : (() => { const e = left.find((s) => s.next === "ready to start") ?? left.find((s) => s.state !== "outcome complete" && !s.work.length); return e ? { id: e.id, dir: e.dir, words: e.next ?? "dependency eligibility unknown" } : null; })();
+    return { ...core, complete, open: complete < core.total, proofUnknown: Math.max(0, core.proofUnknown - ownProven.size), next: nx,
+      nextWhy: nx ? null : complete === core.total ? "outcomes complete; release decision separate" : left.every((s) => s.state === "outcome complete" || s.work.length) ? "await current work; outcomes remain open" : "next eligibility unknown" }; })() : core;
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
     const nowLink = (/** @type {any} */ n) => { const sl = slices.find((k) => k.key === n.dir || (n.id && k.id === n.id)); return sl ? link(sl) : n.dir ?? n.id; };
     return html`<div class="wk-glance wk-xglance" role="list">
@@ -672,7 +681,7 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const board = live.length ? html`<div class="wk-board" role="list" aria-label="Where each slice is">${steps.map(([k, words]) => { const xs = by.get(k) ?? [];
     return html`<div class=${`wk-bcol${xs.length ? "" : " empty"}`} role="listitem" data-step=${k}><div class="wk-bhead"><span class="lab">${words}</span><span class="wk-bcount">${xs.length}</span></div>${
       xs.length ? repeat(xs, (sl) => sl.key, card) : html`<div class="wk-bnone" aria-hidden="true"></div>`}</div>`; })}</div>` : "";
-  return html`<section class="wk-exec" aria-label="${EXEC_WORDS.head}"><h3 class="h3s">${EXEC_WORDS.head}${x ? html` <span class="sub" style="display:inline;font-weight:400">· ${x.open ? EXEC_WORDS.open : EXEC_WORDS.complete} · ${x.total} slices</span>` : ""}</h3>
+  return html`<section class="wk-exec" aria-label="${EXEC_WORDS.head}"><h3 class="h3s">${EXEC_WORDS.head}${x ? html` <span class="sub" style="display:inline;font-weight:400">· ${x.open ? EXEC_WORDS.open : EXEC_WORDS.complete} · ${x.total} slice${x.total === 1 ? "" : "s"}</span>` : ""}</h3>
     ${why}${glance}${d.lwVisual ?? board}
     ${notYet.length ? html`<p class="sub" data-lw-unknown>Where ${notYet.length === 1 ? "1 slice" : `${notYet.length} slices`} stood at this moment isn't recorded, so ${notYet.length === 1 ? "it isn't" : "they aren't"} placed.</p>` : ""}
     ${unread.length ? html`<p class="sub wk-unreadline" data-unread-slices><span class="muted">${EXEC_WORDS.unread(unread.length)}</span> ${unread.map((sl, i) => html`${i ? ", " : ""}${link(sl)}`)}</p>` : ""}

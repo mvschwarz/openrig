@@ -675,7 +675,7 @@ export function derive(spec, proof, items, ctx = {}, joined = null) {
     applicabilityUnknown: rows.some((r) => r.applicabilityUnknown && r.status !== "dropped"),
     provenIds: rows.filter((r) => r.status === "proven" || r.status === "changed-proven").map((r) => r.id),
     unappliedIds: rows.filter((r) => r.applicabilityUnknown && !["dropped", "unknown"].includes(r.status)).map((r) => r.id) };
-  const open = items.filter((i) => i.open);
+  const open = items.filter((i) => i.open && !i.fyi);   // an FYI (an update to a person) is something to read, never open work
   // A drop or an outcome/scope ("what") change needs its authority recorded; a how-only choice needs only its reason.
   // A drop, or any recorded what-change (whatever the verdict says), needs its authority; a how-only choice needs only its reason.
   const unagreed = rows.filter((r) => ((r.change && r.change.kind !== "how") || r.verdict === "Dropped") && !r.change?.agreed).map((r) => r.id);

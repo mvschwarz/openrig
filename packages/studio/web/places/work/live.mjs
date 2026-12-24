@@ -17,13 +17,15 @@ import { coverage } from "./live-cover.mjs";
 
 export const WINDOW_MS = 12 * 3_600_000, HOUR_MS = 3_600_000, FOLD_MS = 4_000, TICK_MS = 15_000, PAGE_LIMIT = 500, PAGES_MAX = 10;
 const isPerson = (a) => typeof a === "string" && a.endsWith("@external");
-/** An agent as a person reads it: the part of its address before the first "@"; a person is "you". */
-export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0] || "someone");
-/** The names for one feed's lines: a person is "you"; two agents who share a short name read apart by their team (namesOf, the drawer's
- *  rule). @param {any[]} lines [step, request] pairs @returns {(a: unknown) => string} */
+// OpenRig's own sender reads "OpenRig", as Work names it (view.mjs actorWords), never "daemon".
+const isOpenRig = (a) => /^daemon@kernel$/i.test(String(a ?? ""));
+/** An agent as a person reads it: the part of its address before the first "@"; a person is "you"; OpenRig's own sender is "OpenRig". */
+export const nameOf = (a) => (isPerson(a) ? "you" : isOpenRig(a) ? "OpenRig" : String(a ?? "").split("@")[0] || "someone");
+/** The names for one feed's lines: a person is "you", OpenRig's own sender "OpenRig"; two agents who share a short name read apart by
+ *  their team (namesOf, the drawer's rule). @param {any[]} lines [step, request] pairs @returns {(a: unknown) => string} */
 export function feedNames(lines) {
-  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a)));
-  return (a) => (isPerson(a) ? "you" : names(a));
+  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a) && !isOpenRig(a)));
+  return (a) => (isPerson(a) ? "you" : isOpenRig(a) ? "OpenRig" : names(a));
 }
 export const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m < 1 ? "just now" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
 const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -46,7 +48,7 @@ export function worthALook(state, now, usual, recent, { live = true, whole = tru
   const nm = feedNames(open.map((r) => [null, r]));   // two agents with one short name read apart, as the feed and the drawer name them
   const usually = (r, words) => { const u = usual?.truncated ? null : usualOf(r, usual); return u ? `, usually ${words} ${dur(u)}` : ""; };
   for (const r of open) {
-    const t = titled(r), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
+    const t = titled(r, nm), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
     if (r.need) out.push({ id: r.id, you: true, w: 9, text: html`<b>${nm(r.from)} needs you</b> for ${t}. Waiting ${dur(now - r.since)}.` });
     else if (st?.kind === "stalled") out.push({ id: r.id, w: 7, text: html`${nm(r.to)} has gone quiet on ${t}: claimed ${dur(now - since)} ago, no sign of work since${usually(r, "done in")}.` });
     else if (st?.kind === "unclaimed") out.push({ id: r.id, w: 6, text: html`${t} has waited ${dur(now - since)} for ${nm(r.to)}; nobody has picked it up${usually(r, "picked up in")}.` });
@@ -69,13 +71,22 @@ const capital = (/** @type {string} */ t) => t.charAt(0).toUpperCase() + t.slice
 const STATE_STEPS = new Set(["ask", "need", "claim", "back", "pass", "done", "answer", "hold", "unhold", "reopen"]);
 
 /** One step as a feed sentence. */
-/** A request's title in quotes, or "an untitled request" (the readings in the drawer say "Untitled request"). @param {any} r */
-const titled = (r) => (String(r?.title ?? "").trim() ? `“${String(r.title).trim()}”` : "an untitled request");
+// A person's address inside a title (Core writes "<address> answered: …") reads as the person, as the feed names them ("you"), as Work's
+// titles do (items.mjs namePeople). Not when a domain follows: bob@external.example is an e-mail address.
+const PERSON_IN_TITLE = /[A-Za-z0-9][\w.+-]*@external\b(?![\w-]*\.[A-Za-z0-9])/g;
+/** A request's title in quotes, or "an untitled request" (the readings in the drawer say "Untitled request"). @param {any} r
+ *  @param {(a: unknown) => string} [nm] the feed's names */
+const titled = (r, nm = nameOf) => {
+  const t = String(r?.title ?? "").trim().replace(PERSON_IN_TITLE, (a, at) => (at === 0 ? capital(nm(a)) : nm(a)));
+  return t ? `“${t}”` : "an untitled request";
+};
 /** @param {any} s @param {any} r @param {boolean} [named] the request's title is already written beside it: say "it" */
 export function sentence(s, r, named = false, nm = nameOf) {
-  const t = named ? "it" : titled(r), A = (a) => html`<b>${nm(a)}</b>`;
+  const t = named ? "it" : titled(r, nm), A = (a) => html`<b>${nm(a)}</b>`;
   switch (s.k) {
-    case "ask": return { cls: "r lv-ask", text: named ? html`${A(s.from)} asked ${A(s.to)}.` : html`${A(s.from)} asked ${A(s.to)}: ${t}.` };
+    // An update for a person (an FYI) is told, never asked.
+    case "ask": if (s.fyi) return { cls: "r lv-ask", text: named ? html`${A(s.from)} let ${A(s.to)} know.` : html`${A(s.from)} let ${A(s.to)} know: ${t}.` };
+      return { cls: "r lv-ask", text: named ? html`${A(s.from)} asked ${A(s.to)}.` : html`${A(s.from)} asked ${A(s.to)}: ${t}.` };
     case "need": return { cls: "need", text: named ? html`${A(s.from)} <b class="t">needs you</b>.` : html`${A(s.from)} <b class="t">needs you</b>: ${t}.` };
     case "claim": return { cls: "r claim", text: html`${A(s.to ?? r?.to)} claimed ${t}.` };
     case "back": return { cls: "back", text: html`${named ? "It" : t} <b class="t">went back</b> to waiting${r?.to ? html` for ${A(r.to)}` : nothing}.` };
@@ -143,7 +154,7 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   function page() {
     const t = now(), state = applyLog(steps, t, { doneHoldMs: FOLD_MS }), reqs = state.requests;
     const look = worthALook(state, t, usual, steps, { live: status === "up" && !paused, whole: cover.whole(), stuck });
-    const openN = [...reqs.values()].filter((r) => r.st !== "done").length, needN = [...reqs.values()].filter((r) => r.st !== "done" && r.need).length;
+    const openN = [...reqs.values()].filter((r) => r.st !== "done" && !r.fyi).length, needN = [...reqs.values()].filter((r) => r.st !== "done" && r.need).length;
     const statusWords = status === "down" ? "Not live right now: showing what was read last. It catches up when it reconnects." : status === "unreadable" ? "This computer's OpenRig can't show its work live yet."
       : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openN} open${needN ? `, ${needN} waiting on you` : ""}.`;   // history it couldn't read whole: behind, said
     return html`<div class="lv">
