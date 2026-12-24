@@ -1111,7 +1111,7 @@ export async function reconcileNetworkRequests(deps: NetworkRequestDeps, binding
       deps.db.prepare("UPDATE network_requests SET hub_created_at = ?, last_error = NULL WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
     }
     // A request recorded before requests were pinned, which the hub holds: the hub's record says who it went to.
-    if (!receipt.peer_connection && !receipt.requester_hub_qitem_id && !personNotice(receipt.peer) && shown.destinationConnection) {
+    if (isLegacy(receipt) && shown.destinationConnection) {
       deps.db.prepare("UPDATE network_requests SET peer_connection = ? WHERE local_qitem_id = ? AND peer_connection IS NULL").run(shown.destinationConnection, receipt.local_qitem_id);
     }
     // A hub item handed on there: its answer is its successor's, followed while this participant can read it.

@@ -4145,12 +4145,15 @@ describe("network connector", () => {
       }
       expect(hub.createDestinations.slice(-2)).toEqual([undefined, undefined]);
       expect(repo.getById("req-approve")).toMatchObject({ state: "blocked", destinationSession: expect.any(String) });
+      // Never pinned to the connection the hub's item shows (the person's), on the create or on a later read.
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
       // The same id with other choices or tags is another request.
       await expect(ask("req-approve", { tags: ["piece:other"] })).rejects.toMatchObject({ code: "request_id_reused" });
       // The person's answer closes it here.
       answer(networkHubRequestId(b, "req-approve"), { state: "done", closureReason: "no-follow-on", resolution: "Approved." });
       await pass(b.id);
       expect(repo.getById("req-approve")).toMatchObject({ state: "done", resolution: "Approved." });
+      expect(db.prepare("SELECT peer_connection FROM network_requests WHERE local_qitem_id = ?").get("req-approve")).toEqual({ peer_connection: null });
     });
 
     it("a question to your person is refused, with nothing recorded, without valid choices, with a peer, with OpenRig's own tags, or on a hub that doesn't take choices", async () => {
