@@ -25,6 +25,7 @@ const isTable = (value: unknown): value is Record<string, unknown> =>
 
 /** The config file that names this seat's approvals reviewer: `approvals_reviewer` at a file's top level, or in its
  *  `[profiles.<name>]` table for the selected profile (with none selected, the one that file's own `profile` selects).
+ *  A project's `.codex/config.toml` counts only at its top level: Codex drops `profile` and `profiles` from project files.
  *  Undefined when no readable file does; a file that can't be read or parsed can't say. */
 export function codexConfiguredReviewer(layers: readonly CodexVisibleLayer[], profile?: string): string | undefined {
   for (const layer of layers) {
@@ -33,6 +34,7 @@ export function codexConfiguredReviewer(layers: readonly CodexVisibleLayer[], pr
     try { config = parseToml(layer.content); } catch { continue; }
     if (!isTable(config)) continue;
     if (Object.hasOwn(config, "approvals_reviewer")) return layer.path;
+    if (layer.project) continue;
     const selected = profile ?? (typeof config.profile === "string" ? config.profile : undefined);
     const profiles = config.profiles;
     const table = selected && isTable(profiles) && Object.hasOwn(profiles, selected) ? profiles[selected] : undefined;

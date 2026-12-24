@@ -884,11 +884,17 @@ Codex 0.164.0 alone, on fresh launches without tools.
   resume, fork, restore and an in-place restart), managed launches also pass `-c approvals_reviewer="user"`, so approval
   requests come to you. Codex 0.180.0 otherwise hands them to automatic review, where a model approves or denies them,
   for an OpenAI session with Codex's `guardian_approval` feature on, approval `on-request` and the workspace-write
-  sandbox, and a conversation started that way keeps it when resumed. When a config file Codex loads for the seat
-  (system, user, the selected profile's file or `[profiles.<name>]` table, a project `.codex/config.toml` or the managed
-  config) sets `approvals_reviewer`, that choice stands and the flag isn't passed. The resume command OpenRig prints for
-  a stopped seat carries the flag too; it goes by the seat's settings alone, so remove the flag there to keep a reviewer
-  your config names. Codex 0.180.0 lists this `-c` key as deprecated and shows a notice about it at startup.
+  sandbox, and a conversation started that way keeps it when resumed. When the system config, the seat's Codex home
+  `config.toml` (at its top level or in the selected profile's `[profiles.<name>]` table), the selected profile's
+  `<name>.config.toml`, the managed config, or the `.codex/config.toml` in the seat's own folder (top level only, once
+  that folder is trusted in the seat's Codex config, which OpenRig sets up at launch) sets `approvals_reviewer`, that
+  choice stands and the flag isn't passed. A `.codex/config.toml` in any other folder doesn't count: Codex loads one only
+  from the project root (the nearest folder with `.git`, else the seat's folder) down to the seat's folder, and only in a
+  folder it trusts, and OpenRig checks that trust for the seat's own folder alone. So a reviewer set only above the
+  project root, or in a folder Codex doesn't trust, doesn't stop the flag; and where Codex would load a reviewer from a
+  trusted folder between the project root and the seat's folder, the flag overrides it. The resume command OpenRig
+  prints for a stopped seat carries the flag too; it goes by the seat's settings alone, so remove the flag there to keep
+  a reviewer your config names. Codex 0.180.0 lists this `-c` key as deprecated and shows a notice about it at startup.
 - When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
   or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
   an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at

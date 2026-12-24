@@ -15,6 +15,9 @@ import { mockShellCommand } from "./helpers/shell-command-mock.js";
 const REVIEWER = ` -c 'approvals_reviewer="user"'`;
 const HOME = "/codex-home";
 const UNTRUSTED_STOP = "no longer accepts the untrusted approval policy";
+const SEAT_HOME = "/seat-codex-home";
+const SEAT_DIR = "/home/person/work/app";
+const AUTO_REVIEW = 'approvals_reviewer = "auto_review"\n';
 
 function mockTmux(): TmuxAdapter {
   const proof = provenCodexResume("sess-456");
@@ -49,7 +52,7 @@ function binding(extra: Partial<NodeBinding> = {}): NodeBinding {
 type Mode = "fresh" | "resume" | "fork";
 const MODES: Mode[] = ["fresh", "resume", "fork"];
 
-async function launch(mode: Mode, seat: NodeBinding, opts: { files?: Record<string, string>; version?: string } = {}) {
+async function launch(mode: Mode, seat: NodeBinding, opts: { files?: Record<string, string>; version?: string; seatHome?: string; bootstrap?: boolean } = {}) {
   const tmux = mockTmux();
   const proof = provenCodexResume("sess-456");
   const adapter = new CodexRuntimeAdapter({
@@ -57,7 +60,10 @@ async function launch(mode: Mode, seat: NodeBinding, opts: { files?: Record<stri
     listProcesses: (mode === "resume" ? proof.listProcesses : () => []) as never, readResumeEvidence: proof.readResumeEvidence,
     verifyProfilePreflight: async (profile) => ({ ok: true, profile }),
     ...(opts.version ? { detectCodexVersion: async () => ({ value: opts.version }) } : {}),
+    ...(opts.seatHome ? { seatHome: () => opts.seatHome } : {}),
   });
+  // What startup does before the launch: trust the seat's own folder in the seat's Codex config.
+  if (opts.bootstrap) adapter.ensureManagedBootstrap(seat);
   const result = await adapter.launchHarness(seat, {
     name: "dev-qa@test-rig",
     ...(mode === "resume" ? { resumeToken: "sess-456" } : {}),
@@ -155,6 +161,58 @@ describe("Codex approvals reviewer: the person on the floor and on-request (fres
   });
 });
 
+// Codex 0.180.0 loads a project's .codex/config.toml only in the folders from the project root (the nearest .git, else the
+// seat's folder) down to the seat's folder, and only in a folder it trusts; it drops `profile` and `[profiles]` from those
+// files. Startup trusts the seat's own folder in the seat's Codex config, so that folder's file counts. A reviewer named
+// only above the seat's folder, or in a folder OpenRig can't show Codex trusts, doesn't keep the person's flag off.
+describe("Codex approvals reviewer: only the project file Codex loads for the seat counts", () => {
+  for (const mode of MODES) {
+    describe(mode, () => {
+      it("a seat with its own Codex home still names the person when a folder above its own names a reviewer", async () => {
+        // The person's own ~/.codex/config.toml sits above the seat's folder, and the seat's Codex reads its own home instead.
+        const files = { "/home/person/.codex/config.toml": AUTO_REVIEW };
+        const { command } = await launch(mode, binding({ cwd: SEAT_DIR }), { version: "0.180.0", seatHome: SEAT_HOME, bootstrap: true, files });
+        expect(command).toContain(" -s workspace-write");
+        expect(times(command, REVIEWER)).toBe(1);
+      });
+
+      it("a reviewer in the seat's own folder's .codex/config.toml stands once that folder is trusted, as startup sets up", async () => {
+        const files = { [`${SEAT_DIR}/.codex/config.toml`]: AUTO_REVIEW };
+        const trusted = await launch(mode, binding({ cwd: SEAT_DIR }), { version: "0.180.0", seatHome: SEAT_HOME, bootstrap: true, files });
+        expect(trusted.command).toContain(" -s workspace-write");
+        expect(trusted.command).not.toContain("approvals_reviewer");
+        // Codex leaves an untrusted folder's file out, so the person is named.
+        const untrusted = await launch(mode, binding({ cwd: SEAT_DIR }), { version: "0.180.0", seatHome: SEAT_HOME, files });
+        expect(times(untrusted.command, REVIEWER)).toBe(1);
+        // Codex drops profile tables from a project file, so a reviewer there isn't the selected profile's.
+        const table = await launch(mode, binding({ cwd: SEAT_DIR, codexConfigProfile: "work", codexPermissions: onRequest }),
+          { version: "0.180.0", seatHome: SEAT_HOME, bootstrap: true, files: { [`${SEAT_DIR}/.codex/config.toml`]: `[profiles.work]\n${AUTO_REVIEW}` } });
+        expect(table.command).toContain(" -p 'work' -s workspace-write -a on-request");
+        expect(times(table.command, REVIEWER)).toBe(1);
+      });
+
+      it("a reviewer in the repository root's file, or a folder between it and the seat's folder, leaves the flag on", async () => {
+        // Codex loads these only when the folder, the project root or the repository root is trusted. Startup trusts the
+        // seat's own folder alone.
+        const files = { "/home/person/repo/.codex/config.toml": AUTO_REVIEW, "/home/person/repo/packages/.codex/config.toml": AUTO_REVIEW };
+        const { command } = await launch(mode, binding({ cwd: "/home/person/repo/packages/app" }), { version: "0.180.0", seatHome: SEAT_HOME, bootstrap: true, files });
+        expect(command).toContain(" -s workspace-write");
+        expect(times(command, REVIEWER)).toBe(1);
+      });
+
+      it("a seat with its own Codex home: a reviewer in that home's config.toml or its profile's file still stands", async () => {
+        const home = await launch(mode, binding({ cwd: SEAT_DIR }), { version: "0.180.0", seatHome: SEAT_HOME, bootstrap: true, files: { [`${SEAT_HOME}/config.toml`]: AUTO_REVIEW } });
+        expect(home.command).toContain(" -s workspace-write");
+        expect(home.command).not.toContain("approvals_reviewer");
+        const profile = await launch(mode, binding({ cwd: SEAT_DIR, codexConfigProfile: "work", codexPermissions: onRequest }),
+          { version: "0.180.0", seatHome: SEAT_HOME, files: { [`${SEAT_HOME}/work.config.toml`]: 'approvals_reviewer = "user"\n' } });
+        expect(profile.command).toContain(" -p 'work' -s workspace-write -a on-request");
+        expect(profile.command).not.toContain("approvals_reviewer");
+      });
+    });
+  }
+});
+
 describe("Codex untrusted approval: retired in Codex 0.149.0", () => {
   for (const mode of MODES) {
     it(`${mode}: on Codex 0.180.0 nothing is sent, and the launch says why and what to choose`, async () => {
@@ -205,6 +263,25 @@ describe("restore's resume path", () => {
     const { command } = await sendCommand(adapter, tmux, onRequest, "work");
     expect(approvalsReviewerArg).toHaveBeenCalledWith(HOME, { cwd: "/repo", profile: "work" }, "on-request");
     expect(command).not.toContain("approvals_reviewer");
+  });
+
+  it("the runtime adapter's reader applies the same rule from the home, folder and profile alone", async () => {
+    const resumeWith = async (files: Record<string, string>) => {
+      const tmux = mockTmux();
+      const reader = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(files), codexHome: HOME, codexSystemConfigDir: "/codex-system" });
+      const adapter = new CodexResumeAdapter(tmux, { sleep: async () => {}, codexHome: HOME, codexVersion: async () => "0.180.0",
+        approvalsReviewerArg: (home, seat, approval) => reader.approvalsReviewerArg(home, seat, approval) });
+      await adapter.resume("r99-demo1-impl", "codex_id", "uuid-123", SEAT_DIR);
+      return vi.mocked(tmux.sendText).mock.calls[0]?.[1] as string | undefined;
+    };
+    const trust = `[projects."${SEAT_DIR}"]\ntrust_level = "trusted"\n`;
+    // The seat's own folder, trusted in the Codex home the resume uses: its reviewer stands.
+    const own = await resumeWith({ [`${HOME}/config.toml`]: trust, [`${SEAT_DIR}/.codex/config.toml`]: AUTO_REVIEW });
+    expect(own).toContain(" -s workspace-write");
+    expect(own).not.toContain("approvals_reviewer");
+    // That folder not trusted there, or a reviewer only in a folder above it: the person is named.
+    expect(times(await resumeWith({ [`${SEAT_DIR}/.codex/config.toml`]: AUTO_REVIEW }), REVIEWER)).toBe(1);
+    expect(times(await resumeWith({ [`${HOME}/config.toml`]: trust, "/home/person/.codex/config.toml": AUTO_REVIEW }), REVIEWER)).toBe(1);
   });
 
   it("untrusted on Codex 0.180.0 sends nothing and says why", async () => {

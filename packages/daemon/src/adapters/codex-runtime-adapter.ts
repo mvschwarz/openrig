@@ -158,6 +158,9 @@ interface UpdatePromptAttempt {
 
 type CodexProcess = NativeProcessRow;
 
+/** What Codex reads a seat's config files for: its Codex home, its folder and its selected profile (trimmed). */
+type CodexConfigSeat = { home: string; cwd: string; profile?: string };
+
 /** What a running Codex was launched with that a launch would otherwise decide by probing (the network
  *  reader, the --no-daemon support probe) or by preparing directories (add-dirs). A relaunch that must keep the
  *  running Codex's effective settings takes these from its argv instead. */
@@ -2842,7 +2845,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (binding.launchWrapper?.length) return false;
     try {
       const cwd = nodePath.dirname(targetPath);
-      if (!this.codexTrustsProject(binding, cwd)) return false;
+      if (!this.codexTrustsProject(this.configSeat(binding), cwd)) return false;
       if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
       const text = this.fs.readFile(targetPath);
       const found = findManagedBlocks(text, blockId);
@@ -2921,22 +2924,26 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  prepareLaunch selects it, trimmed), the managed file, and each `.codex/config.toml` from the seat's folder up. Without
    *  `projectLayers`, only the files Codex reads before it decides whether the project is trusted (its config loader adds the
    *  project's own layers after that decision, and disables them for a project it doesn't trust). */
-  private codexConfigLayers(binding: NodeBinding, projectLayers = true): string[] {
-    const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
-    const profile = binding.codexConfigProfile?.trim();
+  private codexConfigLayers(seat: CodexConfigSeat, projectLayers = true): string[] {
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
-      nodePath.join(home, "config.toml"),
-      ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
+      nodePath.join(seat.home, "config.toml"),
+      ...(seat.profile ? [nodePath.join(seat.home, `${seat.profile}.config.toml`)] : []),
       nodePath.join(this.codexSystemConfigDir, "managed_config.toml"),
     ];
-    for (let dir = nodePath.normalize(binding.cwd); projectLayers;) {
+    for (let dir = nodePath.normalize(seat.cwd); projectLayers;) {
       layers.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
     return [...new Set(layers)];
+  }
+
+  /** The Codex home (else ~/.codex), folder and profile a seat's launch reads its config files for. */
+  private configSeat(binding: NodeBinding): CodexConfigSeat {
+    return { home: this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex"), cwd: binding.cwd,
+      profile: binding.codexConfigProfile?.trim() || undefined };
   }
 
   /** Whether Codex will treat the seat's folder as a trusted project, and so load its AGENTS.md at all: Codex skips project
@@ -2948,7 +2955,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    *  OpenRig can't tell whether Codex counts itself on WSL, so for such a path both lookups must land on a trusted entry.
    *  Only the files Codex reads before its trust decision can establish it: a project's own .codex/config.toml can't. Once they
    *  do, Codex enables those project files, and an entry there overrides theirs, so the same lookup over every file must agree. */
-  private codexTrustsProject(binding: NodeBinding, cwd: string): boolean {
+  private codexTrustsProject(seat: CodexConfigSeat, cwd: string): boolean {
     const given = nodePath.resolve(cwd);
     let real = given;
     try { real = fs.realpathSync.native(cwd); } catch { /* the path as given is the only key */ }
@@ -2956,7 +2963,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return [false, true].every((projectLayers) => {
       let parsed: unknown[];
       try {
-        parsed = this.codexConfigLayers(binding, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
+        parsed = this.codexConfigLayers(seat, projectLayers).filter((path) => this.fs.exists(path)).map((path) => parseToml(this.fs.readFile(path)));
       } catch {
         return false;
       }
@@ -2972,7 +2979,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   private configLayerSetting(binding: NodeBinding, key: string): string | null {
-    for (const path of this.codexConfigLayers(binding)) {
+    for (const path of this.codexConfigLayers(this.configSeat(binding))) {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
@@ -3027,7 +3034,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /** The config files Codex loads for a seat, as configuredDeveloperInstructions lists them: the system config, the
    *  user config, the selected profile's file, the legacy managed config (which outranks launch flags), and each
-   *  `.codex/config.toml` from cwd up (Codex loads only a trusted project's; any is read here). */
+   *  `.codex/config.toml` from cwd up, marked `project` (Codex loads only a trusted project's; any is read here). */
   private visibleConfigLayers(home: string, cwd: string, profile?: string): CodexVisibleLayer[] {
     const managed = nodePath.join(this.codexSystemConfigDir, "managed_config.toml");
     const paths = [
@@ -3036,6 +3043,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ...(profile ? [nodePath.join(home, `${profile}.config.toml`)] : []),
       managed,
     ];
+    const fixed = new Set(paths);
     for (let dir = nodePath.normalize(cwd); nodePath.isAbsolute(dir);) {
       paths.push(nodePath.join(dir, ".codex", "config.toml"));
       const parent = nodePath.dirname(dir);
@@ -3043,7 +3051,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       dir = parent;
     }
     return [...new Set(paths)].map((path) => {
-      const layer = { name: path, path, ...(path === managed ? { managed: true } : {}) };
+      const layer = { name: path, path, ...(path === managed ? { managed: true } : {}), ...(fixed.has(path) ? {} : { project: true }) };
       try {
         if (!this.fs.exists(path)) return { ...layer, state: "absent" as const };
         return { ...layer, state: "read" as const, content: this.fs.readFile(path) };
@@ -3052,12 +3060,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   /** The launch argument naming the person as the seat's Codex approvals reviewer (codexReviewerArg), from the config files
-   *  Codex loads for the seat, as conversationPluginOff reads them. Restore's resume path reaches it through
-   *  `CodexResumeOptions.approvalsReviewerArg`. */
+   *  Codex loads for the seat. Restore's resume path reaches it through `CodexResumeOptions.approvalsReviewerArg`, with only
+   *  the seat's Codex home, folder and profile, which is all the trust check below reads.
+   *  Codex loads a project's `.codex/config.toml` only in the folders from the project root down to the seat's folder, and
+   *  only in a folder it trusts (0.180.0 config loader). Startup trusts the seat's own folder (provisionWorkspaceTrust), so
+   *  that folder's file counts when codexTrustsProject finds the trust. Every other project file is left out: the flag
+   *  outranks it, so a reviewer named there doesn't hand the person's approvals to automatic review. */
   approvalsReviewerArg(home: string | undefined, seat: { cwd: string; profile?: string }, approval: CodexLaunchApproval | undefined): string {
     if (approval !== "floor" && approval !== "on-request") return "";
     const profile = seat.profile?.trim() || undefined;
-    return codexReviewerArg(approval, this.visibleConfigLayers(nodePath.dirname(this.resolveCodexConfigPath(home)), seat.cwd, profile), profile);
+    const codexHome = nodePath.dirname(this.resolveCodexConfigPath(home));
+    const ownFile = nodePath.join(nodePath.normalize(seat.cwd), ".codex", "config.toml");
+    const layers = this.visibleConfigLayers(codexHome, seat.cwd, profile).filter((layer) => !layer.project
+      || (layer.path === ownFile && layer.state === "read" && this.codexTrustsProject({ home: codexHome, cwd: seat.cwd, profile }, seat.cwd)));
+    return codexReviewerArg(approval, layers, profile);
   }
 
   /**

@@ -22,6 +22,13 @@ describe("the reviewer decision and the untrusted version gate", () => {
     expect(codexConfiguredReviewer([read("/a", "not = [toml"), { name: "/b", path: "/b", state: "unreadable", reason: "EACCES" }])).toBeUndefined();
   });
 
+  it("counts a project file's reviewer only at its top level: Codex drops profile and [profiles] from project files", () => {
+    const project = (path: string, content: string): CodexVisibleLayer => ({ ...read(path, content), project: true });
+    expect(codexConfiguredReviewer([project("/p", '[profiles.work]\napprovals_reviewer = "auto_review"\n')], "work")).toBeUndefined();
+    expect(codexConfiguredReviewer([project("/p", 'profile = "work"\n[profiles.work]\napprovals_reviewer = "auto_review"\n')])).toBeUndefined();
+    expect(codexConfiguredReviewer([project("/p", 'approvals_reviewer = "auto_review"\n')])).toBe("/p");
+  });
+
   it("adds the person only for the floor and on-request", () => {
     expect(codexReviewerArg("floor", [])).toBe(REVIEWER);
     expect(codexReviewerArg("on-request", [])).toBe(REVIEWER);
