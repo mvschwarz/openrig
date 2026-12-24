@@ -56,6 +56,13 @@ export function contextGrantReceivedKey(grantId: string): string {
   return `OPENRIG_CONTEXT_GRANT_RECEIVED_${grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
 }
 
+/** The session environment name carrying a grant's bootstrap credential, before the launch shell reads and
+ *  removes it. Kept alive while a late identity is pending (a shell that hasn't run yet still needs it); the
+ *  late bind's own judgment is what bounds how long a never-consumed one can stay in the tmux session. */
+export function runGrantBootstrapKey(grantId: string): string {
+  return `OPENRIG_RUN_GRANT_${grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+}
+
 /** Judge a kept context credential's delivery before a late identity binds it.
  *
  *  The acknowledgement the launch shell writes is the durable record of delivery: present means the
@@ -80,6 +87,9 @@ export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pic
       grants.revoke({ grantId: grant.grantId }, "credential_not_received");
       revoked = true;
       try { await tmux.unsetSessionEnv(sessionName, key); } catch { /* optional cleanup cannot undo the judgment */ }
+      // Never delivered: the launch shell never got to read and remove its own bootstrap key, so this is
+      // the bounded cleanup that keeps a never-consumed one from staying in the tmux session indefinitely.
+      try { await tmux.unsetSessionEnv(sessionName, runGrantBootstrapKey(grant.grantId)); } catch { /* same: best-effort */ }
     }
   }
   return revoked ? "not_delivered" : "delivered";
@@ -106,7 +116,7 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
     const grant = grants.issue({ nodeId: binding.nodeId, generation, issuedBy: "runner-launch", scope,
       run: { runId, ...(registry.currentOccupantTenure(binding.nodeId)?.generationUuid === generation && row ? { sessionId: row.id } : {}),
         binding: { runtime, runner, pane, panePid } } });
-    const key = `OPENRIG_RUN_GRANT_${grant.grantId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
+    const key = runGrantBootstrapKey(grant.grantId);
     // The launch shell acknowledges the delivery once it has read and removed the private
     // value. A credential that never arrived cannot be bound later, so the acknowledgement
     // is positive evidence: its absence, once the harness is ready, means it never arrived.
@@ -133,7 +143,9 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             + `case "$_openrig_grant" in ${key}=oag_*) true;; *) false;; esac && tmux set-environment -t ${target} -r ${key} 2>/dev/null; then `
             + `OPENRIG_CONTEXT_REPORT_TOKEN=\${_openrig_grant#*=}; OPENRIG_CONTEXT_REPORT_RUN_ID=${shellQuote(runId)}; `
             + `export OPENRIG_CONTEXT_REPORT_TOKEN OPENRIG_CONTEXT_REPORT_RUN_ID; `
-            + `tmux set-environment -t ${target} ${receivedKey} 1 2>/dev/null || :; `
+            // A retry here is immediate, never blocking exec: one transient tmux failure shouldn't make a
+            // genuinely-delivered credential's durable evidence (the ack) disagree with the delivery itself.
+            + `(tmux set-environment -t ${target} ${receivedKey} 1 2>/dev/null || tmux set-environment -t ${target} ${receivedKey} 1 2>/dev/null) || :; `
             + `else printf '%s\\n' 'Context reporting unavailable for this launch.' >&2; fi; `
             + `unset _openrig_grant; exec ${command}`;
           return `/bin/sh -c ${shellQuote(contextScript)}`;
@@ -183,8 +195,14 @@ export function runnerGrantIssuer(db: Database.Database, tmux: Pick<TmuxAdapter,
             await clearAcknowledgement();
           }
         } finally {
-          // Also retry cleanup when the launch shell continued without the private value.
-          try { await tmux.unsetSessionEnv(session, key); } catch { /* optional cleanup cannot undo dispatch */ }
+          // A late identity means the wrap script may not have run yet: clearing the bootstrap key here,
+          // before that shell gets its one chance to read it, would make a genuinely-delivered credential
+          // look never-received. Leave it for the launch shell (whenever it runs) or the late bind's own
+          // bounded cleanup (judgeContextGrantDelivery) to remove, not this settle.
+          if (!keepForLateIdentity) {
+            // Also retry cleanup when the launch shell continued without the private value.
+            try { await tmux.unsetSessionEnv(session, key); } catch { /* optional cleanup cannot undo dispatch */ }
+          }
         }
       },
     };

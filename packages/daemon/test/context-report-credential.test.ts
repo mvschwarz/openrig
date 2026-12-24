@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { loadCommunityHarnessPreset } from "../src/domain/community-harness-presets.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
-import { contextGrantReceivedKey, judgeContextGrantDelivery, runnerGrantIssuer } from "../src/domain/runner-grant-launch.js";
+import { contextGrantReceivedKey, judgeContextGrantDelivery, runGrantBootstrapKey, runnerGrantIssuer } from "../src/domain/runner-grant-launch.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -115,6 +115,19 @@ describe("context-report grant scope", () => {
     expect(wrapped).not.toContain("OPENRIG_ACTIVITY_HOOK_TOKEN=");
     expect(wrapped).not.toContain("OPENRIG_RUN_ID=");
     expect(wrapped).not.toContain("OPENRIG_OCCUPANT_GENERATION=");
+    await launch.finish(true);
+  });
+
+  it("retries the acknowledgement write once before giving up, so delivery and its durable evidence don't diverge on one transient tmux failure", async () => {
+    const f = grantFixture("zero");
+    const tmux = { getPanePid: async () => 101, setSessionEnv: async () => {}, unsetSessionEnv: async () => {}, isNativeWindows: false };
+    const launch = await runnerGrantIssuer(f.db, tmux as never)({
+      nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1", launchGeneration: f.issued.generation,
+    } as never, "synth", "run-1", 0, "context_report");
+    const wrapped = launch.wrap("synth-launch");
+    const ack = contextGrantReceivedKey(launch.grantId);
+    const attempts = wrapped.split(`${ack} 1`).length - 1;
+    expect(attempts).toBeGreaterThanOrEqual(2);
     await launch.finish(true);
   });
 
@@ -644,6 +657,30 @@ describe("context-report grant scope", () => {
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
   });
 
+  it("keeps the bootstrap key in tmux while the identity is still unconfirmed, for a shell that hasn't read it yet", async () => {
+    // The wrap script may not have run yet (a staged/typed dispatch, a slow-starting preset). Clearing the
+    // bootstrap key here, before that shell gets its one chance to read it, would make a genuinely-delivered
+    // credential look never-received to the late bind - a false negative caused by our own cleanup timing,
+    // not an actual launch failure.
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    const env = new Map<string, string>();
+    const tmux = { getPanePid: async () => 101,
+      setSessionEnv: async (_session: string, key: string, value: string) => { env.set(key, value); },
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); },
+      getSessionEnv: async (_session: string, key: string) => env.get(key),
+      isNativeWindows: false };
+    const issuer = runnerGrantIssuer(f.db, tmux as never);
+    const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
+      launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const bootstrapKey = runGrantBootstrapKey(launch.grantId);
+    expect(env.has(bootstrapKey)).toBe(true);
+    launch.dispatched();
+    await launch.finish(false, { identityUnconfirmed: true });
+    // Still here: a shell that starts later can still read it.
+    expect(env.has(bootstrapKey)).toBe(true);
+  });
+
   it("keeps the grant and leaves the acknowledgement in place when the identity is still unconfirmed", async () => {
     // Delivery is undecided: the shell may not have run yet. The grant stays, and the
     // acknowledgement state is left alone so a late identity can still judge it.
@@ -706,9 +743,11 @@ describe("context-report grant scope", () => {
     const issuer = runnerGrantIssuer(f.db, tmux as never);
     const launch = await issuer({ nodeId: f.issued.nodeId, tmuxSession: "dev-ctx@ctx-rig", tmuxPane: "%1",
       launchGeneration: f.issued.generation } as never, "ctx", "run-1", 0, "context_report");
+    const bootstrapKey = runGrantBootstrapKey(launch.grantId);
     launch.dispatched();
     await launch.finish(false, { identityUnconfirmed: true });
     expect(f.grants.get(launch.grantId)?.revokedAt).toBeNull();
+    expect(env.has(bootstrapKey)).toBe(true);
 
     // No acknowledgement ever arrives.
     expect(await judgeContextGrantDelivery(f.db, tmux as never, f.node.id, "dev-ctx@ctx-rig")).toBe("not_delivered");
@@ -717,6 +756,8 @@ describe("context-report grant scope", () => {
     expect(f.grants.activeForNode(f.node.id)).toBeNull();
     // A settled grant drops its acknowledgement, so no stale ACK outlives the grant it describes.
     expect(env.has(contextGrantReceivedKey(launch.grantId))).toBe(false);
+    // A never-delivered credential doesn't leak its raw token in the tmux session forever either.
+    expect(env.has(bootstrapKey)).toBe(false);
   });
 
   it("keeps an activated kept context credential whose delivery was acknowledged", async () => {
