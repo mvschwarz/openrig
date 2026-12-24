@@ -943,6 +943,9 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
     }
     paneContent = lines.join("\n");
   }
+  // A complete framed Codex box (#5213) reads as the unframed one, so its prompt row stays among the last rows read below:
+  // on a framed screen those were the closing rule, the status line and the hint.
+  if (!options.runtime || options.runtime === "codex") paneContent = codexFrameRulesAsBlank(paneContent.split("\n")).join("\n");
   const lastNonBlank = trimPaneLines(paneContent);
   if (lastNonBlank.length === 0) {
     return { state: "unknown", reason: "empty_capture", evidence: null };
@@ -1645,7 +1648,8 @@ function promptAnswerStaged(pane: string | null, answer: string, runtime: string
   if (runtime !== "codex" && runtime !== "claude-code") return "not_staged";
   if (!pane) return "unreadable";
   const promptClass = composerPromptClassForRuntime(runtime);
-  const lines = pane.split("\n");
+  // A complete framed Codex box's closing rule ends its input as the blank row it replaces does (codexFrameRulesAsBlank).
+  const lines = runtime === "codex" ? codexFrameRulesAsBlank(pane.split("\n")) : pane.split("\n");
   // Only the LAST prompt line of this runtime's glyph set can be the current input;
   // everything above it is transcript history, and another harness's glyph is not ours.
   const inputIndex = findComposerInputLineIndex(lines, promptClass);
@@ -1725,12 +1729,34 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   // the prompt, then only indented continuations through this closing rule. Do not truncate a longer draft
   // at a typed rule, or borrow an indented quoted frame or numbered selector from the transcript.
   const promptClass = composerPromptClassForRuntime("codex");
-  const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  const inputAt = codexBoxPromptRow(lines, separator);
   const prompt = readComposerPromptLine(lines[inputAt] ?? "", promptClass);
   if (!prompt || prompt.indent || numbered.test(lines[inputAt]!) || !alignedRuleAt(lines[inputAt - 1] ?? "", 0)
     || closesFramedPromptAbove(lines, inputAt - 1, 0, promptClass, prompt.glyph)
-    || lines.slice(inputAt + 1, separator).some((row) => rule(row) || (row.trim() && !row.startsWith(" ".repeat(prompt.prefix))))) return -1;
+    || lines.slice(inputAt + 1, separator).some((row) => rule(row) || numbered.test(row.trimStart())
+      || (row.trim() && !row.startsWith(" ".repeat(prompt.prefix))))) return -1;
   return separator;
+}
+
+/** The box's prompt row above `separator`. In a framed box (a rule at `separator`) it's the last prompt row at column 0,
+ *  so a draft row that itself starts with `›` is the box's own indented continuation, not its prompt. Above a blank
+ *  separator it's the last prompt row, as before. */
+function codexBoxPromptRow(lines: string[], separator: number): number {
+  const promptClass = composerPromptClassForRuntime("codex");
+  if (!lines[separator]!.trim()) return findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  for (let i = separator - 1; i >= 0; i--) if (readComposerPromptLine(lines[i]!, promptClass)?.indent === "") return i;
+  return -1;
+}
+
+/** The rows with a complete framed Codex box's two rules read as the blank rows they replace (#5213): the closing rule
+ *  codexFooterSeparator accepts, and the opening rule directly above the box's prompt row that it requires. Readers that
+ *  look at the screen's last rows, or at the row above the box, then read either layout alike. Any other screen, and a
+ *  rule that isn't a complete frame's, is returned as it is. */
+export function codexFrameRulesAsBlank(lines: string[]): string[] {
+  const close = codexFooterSeparator(lines);
+  if (close < 0 || !lines[close]!.trim()) return lines;
+  const open = codexBoxPromptRow(lines, close) - 1;
+  return lines.map((line, i) => (i === open || i === close ? "" : line));
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)
@@ -1741,7 +1767,7 @@ function codexInputBox(pane: string, allowNativePath = true): { text: string; ro
   const separator = codexFooterSeparator(lines, allowNativePath);
   if (separator < 0) return null;
   const promptClass = composerPromptClassForRuntime("codex");
-  const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  const inputAt = codexBoxPromptRow(lines, separator);
   if (inputAt < 0 || composerNumberedChoicePattern(promptClass).test(lines[inputAt]!.trimStart())) return null;
   const rows = lines.slice(inputAt, separator);
   // Only indented continuation rows belong to the input; anything else is not an input box.

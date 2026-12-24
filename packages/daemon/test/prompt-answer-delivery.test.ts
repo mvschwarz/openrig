@@ -114,6 +114,26 @@ describe("explicit prompt answer delivery", () => {
     expect(f.state.commands.filter(a => a[1] === "send-keys")).toEqual([["tmux", "send-keys", "-t", f.name, "Enter"]]);
   });
 
+  it("presses Enter for a Codex answer in a box drawn between two rules (Codex 0.179, #5213)", async () => {
+    const f = fixture("text", "codex");
+    // The box ends at its closing rule, with the footer right under it and no blank row. Before, the answer read as
+    // unrecognized there, and Enter was withheld.
+    f.state.capture = `${"─".repeat(40)}\n› green please\n${"─".repeat(40)}\n  test-model · ~/example`;
+    const result = await f.transport.send(f.name, "green please", { dangerouslyInteract: true, reason: "Codex framed box" });
+    expect(result.ok).toBe(true);
+    expect(result.promptInteraction).toBe("enter-sent");
+    expect(f.state.submitted).toEqual(["green please"]);
+    expect(f.state.commands.filter(a => a[1] === "send-keys")).toEqual([["tmux", "send-keys", "-t", f.name, "Enter"]]);
+  });
+
+  it("withholds Enter when a framed Codex box holds more than the answer", async () => {
+    const f = fixture("text", "codex");
+    f.state.capture = `${"─".repeat(40)}\n› green please, and more\n${"─".repeat(40)}\n  test-model · ~/example`;
+    const result = await f.transport.send(f.name, "green please", { dangerouslyInteract: true, reason: "Codex framed box, partial" });
+    expect(result.promptInteraction).toBe("unverified");
+    expect(f.state.commands.some(a => a[1] === "send-keys")).toBe(false);
+  });
+
   it.each([".", ")"]) ("withholds Enter for a Codex `»` numbered choice (%s)", async separator => {
     const f = fixture("choice", "codex");
     // The choice body equals the answer, so only the numbered-choice exclusion

@@ -9,6 +9,13 @@ Real frames of Claude Code 2.1.296 (`claude-code-2.1.296/`) and Codex 0.160.0 (`
 Its README records their provenance and the native streaming evidence still missing.
 The activity tests use these tails; they do not establish a staged-input/send sequence.
 
+`codex-0.179.0/after-two-turns.txt` is one frame of Codex CLI 0.179.0 in an 80x24 tmux pane on Linux, an OpenRig seat
+after two finished turns, captured as plain text (`capture-pane -p`) on 2026-12-22. This version draws the input box
+between two full-width rules (U+2500) where earlier versions leave its padding rows blank (#5213). The only edits are
+same-length replacements of local identifiers: the rig name became `sample` and the work folder `demo1`. Every other
+byte is as captured. `codex-framed-activity.test.ts` reads it, and edits its last completion row into a usage notice
+in the test, where it says so.
+
 ## Versions and their limits
 
 Every frame here is of one client version, named by its folder; the idle allow-list and the box readers were built

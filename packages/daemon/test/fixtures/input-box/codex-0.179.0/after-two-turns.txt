@@ -1,0 +1,24 @@
+› a draft not sentFrom: <unknown sender> To: main-lead@sample Sent: 12-22 09:5…
+• TWO
+
+  Worked for 2s • 09:55
+
+
+› ## From: <unknown sender>
+  To: main-lead@sample
+  Sent: 12-22 09:55Z
+
+  ## Reply with the single word THREE.
+
+  ↩ Reply: rig send <unknown sender> "..."
+
+
+• THREE
+
+  Worked for 2s • 09:55
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.3-Astra low · ~/demo1/work · Check OpenRig identity
+  ← for agents · ? for shortcuts
