@@ -54,12 +54,12 @@ export const appMark = (a, size = 14) => a?.icon && Object.hasOwn(ICONS, a.icon)
 // An app's group: its app.json category. "studio" is the Apps manifests' generic built-in marker (about 35 of them; nothing else reads it),
 // shown as "Machine": a machine is never "a Studio".
 export const folderOf = (a) => (a.folder === "product" ? "Your product" : a.folder === "studio" ? "Machine" : a.folder || "Tools");
-/** The live apps by group, in the sidebar's and the cards' order: Your product first, then the rest by name. */
 /** An app framed by this Studio's own path gets the page's #… too, so a link such as /apps/herdr#rig=team opens the app on that rig.
  *  An app on its own origin gets only its own address. @param {string} frame */
 export const frameAt = (frame, hash = typeof location === "object" ? location.hash : "") =>
   String(frame ?? "").startsWith("/") && /^#./.test(String(hash ?? "")) ? `${String(frame).split("#")[0]}${hash}` : frame;
 
+/** The live apps by group, in the sidebar's and the cards' order: Your product first, then the rest by name. */
 export function groupsOf(apps) {
   const live = (apps ?? []).filter((a) => !a.archived), names = [...new Set(live.map(folderOf))];
   return names.sort((x, y) => (x === "Your product" ? -1 : y === "Your product" ? 1 : x.localeCompare(y))).map((name) => ({ name, items: live.filter((a) => folderOf(a) === name) }));

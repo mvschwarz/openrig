@@ -78,19 +78,24 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
 export function terminalLayout(rig, grids, pages, body = {}) {
   const text = (v) => String(v ?? "").slice(0, 240);
   const out = grids.slice(0, 20).map((g, i) => {
-    const byLabel = new Map((Array.isArray(pages[i]) ? pages[i] : []).filter((x) => x && typeof x.seat === "string" && x.seat).map((x) => [x.label, x]));
+    // Core's grid puts the page's panes in its leaves in order, then the blanks (buildTileGrid): the k-th labelled leaf is the page's k-th
+    // pane. Matched by that order, not by label, so two panes with the same label still draw their own seats.
+    const panes = (Array.isArray(pages[i]) ? pages[i] : []);
+    let k = 0;
     const node = (n, depth) => {
       if (!n || typeof n !== "object" || depth > 40) return { type: "blank" };
       if (n.type === "split") {
         const ratio = Number(n.ratio);
         return { type: "split", direction: n.direction === "right" ? "right" : "down", ratio: Number.isFinite(ratio) && ratio > 0 && ratio < 1 ? ratio : 0.5, first: node(n.first, depth + 1), second: node(n.second, depth + 1) };
       }
-      const x = typeof n.label === "string" && n.label ? byLabel.get(n.label) : null;
+      const x = typeof n.label === "string" && n.label ? panes[k++] : null;
+      if (x && (typeof x.seat !== "string" || !x.seat)) return { type: "blank" };
       return x ? { type: "pane", seat: text(x.seat), label: text(x.label), runtime: text(x.runtime), readOnly: x.readOnly === true, remote: typeof x.host === "string" && !!x.host } : { type: "blank" };
     };
     return { root: node(g?.root, 0), columns: Number(g?.columns) || 1, rows: Number(g?.rows) || 1 };
   });
-  const absent = Array.isArray(body?.composed?.absent) ? body.composed.absent : [];
+  // Not shown: seats Core couldn't tile (no live session), and seats it tiled but couldn't confirm (degraded: an unreachable host).
+  const absent = [...(Array.isArray(body?.composed?.absent) ? body.composed.absent : []), ...(Array.isArray(body?.composed?.degraded) ? body.composed.degraded : [])];
   return { rig: text(rig), planId: text(body?.planId), pages: out, absent: absent.slice(0, 100).filter((a) => a && typeof a.seat === "string").map((a) => ({ seat: text(a.seat), why: text(a.reason) })) };
 }
 

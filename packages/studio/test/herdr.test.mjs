@@ -243,10 +243,12 @@ test("the layout route says what's wrong and asks Core nothing it shouldn't: a b
   assert.equal(r.status, 503); assert.match(r.body.why, /couldn't be read just now/);
 });
 
-test("terminalLayout is bounded: odd nodes are blanks, a ratio outside (0,1) is 0.5, a label not in the page is a blank", () => {
-  const out = terminalLayout("team", [{ root: { type: "split", direction: "sideways", ratio: 7, first: { type: "pane", label: "nobody" }, second: null }, columns: 2, rows: 1 }],
+test("terminalLayout is bounded: odd nodes are blanks, a ratio outside (0,1) is 0.5, a labelled leaf past the page's panes is a blank", () => {
+  const out = terminalLayout("team", [{ root: { type: "split", direction: "sideways", ratio: 7, first: { type: "pane", label: "x" }, second: { type: "split", direction: "right", ratio: 0.5, first: { type: "pane", label: "y" }, second: null } }, columns: 2, rows: 1 }],
     [[{ seat: "team-lead@team", label: "team.lead" }]], { planId: "p" });
-  assert.deepEqual(out.pages[0].root, { type: "split", direction: "down", ratio: 0.5, first: { type: "blank" }, second: { type: "blank" } });
+  assert.deepEqual(out.pages[0].root, { type: "split", direction: "down", ratio: 0.5,
+    first: { type: "pane", seat: "team-lead@team", label: "team.lead", runtime: "", readOnly: false, remote: false },
+    second: { type: "split", direction: "right", ratio: 0.5, first: { type: "blank" }, second: { type: "blank" } } });
   let deep = { type: "pane", label: "team.lead" }; for (let i = 0; i < 60; i++) deep = { type: "split", direction: "right", ratio: 0.5, first: deep, second: { type: "pane", label: "" } };
   assert.doesNotThrow(() => terminalLayout("team", [{ root: deep }], [[{ seat: "team-lead@team", label: "team.lead" }]]));
   assert.equal(terminalLayout("team", Array.from({ length: 30 }, () => ({ root: null })), []).pages.length, 20, "at most 20 pages");
@@ -259,4 +261,13 @@ test("the Herdr app on this Studio: /api/studio/terminal/herdr says app, beside 
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${on.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: null, app: true });
   const off = await desk(t);
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: "desktop" }, "no Studio folder: no app flag");
+});
+
+test("terminalLayout matches leaves to the page's panes by order, so two panes with one label draw their own seats; degraded seats are 'not shown'", () => {
+  const leaf = (label) => ({ type: "pane", label, command: ["sh"] });
+  const out = terminalLayout("team", [{ root: { type: "split", direction: "right", ratio: 0.5, first: leaf("dup"), second: leaf("dup") } }],
+    [[{ seat: "a@team", label: "dup" }, { seat: "b@team", label: "dup" }]],
+    { composed: { absent: [], degraded: [{ seat: "c@team", host: "box-9", reason: "pane_unconfirmed" }] } });
+  assert.deepEqual([out.pages[0].root.first.seat, out.pages[0].root.second.seat], ["a@team", "b@team"]);
+  assert.deepEqual(out.absent, [{ seat: "c@team", why: "pane_unconfirmed" }]);
 });
