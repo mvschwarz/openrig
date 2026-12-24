@@ -77,15 +77,21 @@ export class DraftAwareDelivery {
       // A pressed Enter the seat is later seen to have taken becomes submitted; nothing else is rewritten.
       this.db.transaction(() => { for (const id of ids) update.run(JSON.stringify({ at, how, ...(superseded ? { superseded: true } : {}) }), id, how); })();
     } catch { /* reporting only */ }
-    if (how !== "submitted") return;
-    // A wake's row stops saying its input holds the message once the seat took it: only a row whose result still says so
-    // about this very message changes, so anything recorded since stands.
+    if (how !== "submitted" && how !== "clear") return;
+    // A wake's row stops saying its input holds the message once the seat took it, or once the input read empty with no
+    // Enter of OpenRig's: then it stays indeterminate and says the message was cleared or submitted there, which is
+    // unknown. Only a row whose result still says its input holds this very message changes, so anything recorded since
+    // stands.
     try {
-      const row = this.db.prepare(`UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = 'delivered-ack-pending'
-        WHERE qitem_id = ? AND last_nudge_result LIKE 'indeterminate:%' AND instr(last_nudge_result, ?) > 0`);
+      const where = "qitem_id = ? AND last_nudge_result LIKE 'indeterminate:%' AND instr(last_nudge_result, ?) > 0";
+      const taken = this.db.prepare(`UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = 'delivered-ack-pending' WHERE ${where}`);
+      const cleared = this.db.prepare(`UPDATE queue_items SET last_nudge_result = replace(last_nudge_result, ?, ?) WHERE ${where}`);
       for (const id of ids) {
         const pointer = this.outbox.getById(id)?.auditPointer;
-        if (pointer) row.run(at, pointer, withheldInputNotice(id, ""));
+        if (!pointer) continue;
+        const notice = withheldInputNotice(id, "");
+        if (how === "submitted") taken.run(at, pointer, notice);
+        else cleared.run(notice, `input read empty at ${at}: OpenRig's unsubmitted message ${id} was cleared or submitted at the seat; which is unknown. It had been there since `, pointer, notice);
       }
     } catch { /* reporting only */ }
   }

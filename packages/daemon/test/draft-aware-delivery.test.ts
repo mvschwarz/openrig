@@ -745,8 +745,6 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.bodies.a).toBe("");
   });
 
-  // A label first drawn after the paste counts as OpenRig's only with a count of its line breaks and no writable client
-  // active since the paste (the late-label rule): "an unrecorded label" here follows a person's client at the terminal.
   it.each(["a different label", "human input", "an unrecorded label"])("keeps the next wake held when its unreadable leftover isn't provably its own: %s (#2429)", async condition => {
     const f = fixture(); await f.enable();
     const text = "first line\nsecond line\nlast line", other = "other first\nother second\nother last";
@@ -762,7 +760,6 @@ describe("current draft-aware delivery through the real transport", () => {
     // A person attached directly replaces the paste, or types through OpenRig.
     if (condition === "a different label") f.bodies.a = other;
     if (condition === "human input") await f.guard.humanInput("worker@test", async () => {});
-    if (condition === "an unrecorded label") f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
     expect(f.submissions).toEqual([]);
     expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
@@ -3823,18 +3820,23 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
   const heldMessages = async (f: ReturnType<typeof fixture>) =>
     await (await f.app.request("/api/seat/held-messages/worker@test")).json() as { inputHolds?: string };
 
-  /** Claude draws a multi-line paste as its collapsed label. `late`: it draws it only after notePasted's read, so no label
-   *  is recorded, and by the Enter the composer's frame differs from the one read before the paste (its width, here): the
-   *  guard can't tie the label to its paste then, and withholds the Enter. */
-  function collapsed(f: ReturnType<typeof fixture>, late = true) {
-    let reads = 0;
+  /** Claude draws a multi-line paste as its collapsed label, in a composer frame other than the one read before the paste
+   *  (its width, here). `redraw`: notePasted's read records that label, but the read at the Enter catches a redraw, the
+   *  cursor short of the label's end, so the guard can't show the input holds only its paste and withholds the Enter;
+   *  later reads draw it whole. `late`: it draws the label only after notePasted's read, so none is recorded, and the guard
+   *  can't tie the label to its paste, at the Enter or later. `whole`: the label, whole, at every read. */
+  function collapsed(f: ReturnType<typeof fixture>, shape: "redraw" | "late" | "whole" = "redraw") {
+    let reads = 0, redraw = shape === "redraw", redrawing = false;
+    // The transport's wait between the paste and its Enter: the next read is the one at the Enter.
+    f.hooks.sleep = ms => { if (ms === 200 && redraw && f.bodies.a?.includes("\n")) { redraw = false; redrawing = true; } };
     vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
       const body = f.bodies[f.guard.target(name).nodeId];
       if (body == null) return null;
       if (!body.includes("\n")) return frame(body);
-      if (late && reads++ === 0) return frame("");
+      if (shape === "late" && reads++ === 0) return frame("");
       const snapshot = frame(`[Pasted text #1 +${body.split("\n").length - 1} lines]`);
       snapshot.cursor.width--;
+      if (redrawing) { redrawing = false; snapshot.cursor.x--; }
       return snapshot;
     });
   }
@@ -3876,8 +3878,8 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     const id = first.outboxIds![0]!;
     // The refusal itself is as before: nothing more was pressed.
     expect(first).toMatchObject({ ok: false, sent: true, reason: "draft_input_changed", withheldPaste: { reason: "draft_input_changed",
-      sha256: sha256(multiLine), bytes: Buffer.byteLength(multiLine), newlines: 2, recordedLabel: null,
-      reading: { state: "text", label: "[Pasted text #1 +2 lines]", cursorAtEnd: true, frameMatched: false, rows: 1 } } });
+      sha256: sha256(multiLine), bytes: Buffer.byteLength(multiLine), newlines: 2, recordedLabel: "[Pasted text #1 +2 lines]",
+      reading: { state: "text", label: "[Pasted text #1 +2 lines]", cursorAtEnd: false, frameMatched: false, rows: 1 } } });
     expect(first.error).toContain("Enter was not sent");
     expect(first.error).toMatch(new RegExp(`The input holds OpenRig's unsubmitted message ${id} since \\d{4}-\\d\\d-\\d\\dT`));
     expect(keys(f)).toEqual([]);
@@ -3892,7 +3894,7 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     const holds = (await heldMessages(f)).inputHolds;
     expect(holds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${first.withheldPaste!.pastedAt}`);
     expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBe(holds);
-    // The next send finds exactly its own counted label, with no client active since the paste, and submits it alone first.
+    // The next send finds exactly the label recorded for its paste, with the cursor at the end, and submits it alone first.
     const next = await f.send("next", "next work", { verify: false });
     expect(next).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
     expect(f.submissions).toEqual([multiLine, "next work"]);
@@ -3902,19 +3904,59 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBeUndefined();
   });
 
-  it("doesn't take a late label as its own once a writable client was active since the paste", async () => {
+  // A label first drawn after the paste could be a person's own paste of the same line count, made at the seat's terminal,
+  // and tmux lists only the clients attached now: one that has since detached leaves no sign it was there.
+  it.each(["no terminal client attached", "a writable client active after the paste, then detached"])(
+    "never takes a label first drawn after the paste as its own, at the next send or a follow-up try: %s", async condition => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
-    collapsed(f);
-    expect(await f.send("withheld", multiLine, { verify: false })).toMatchObject({ reason: "draft_input_changed" });
-    // Someone at the seat's terminal since: that label could be their own paste of the same line count.
-    f.hooks.clients = () => `0|${nowSec()}\n`;
+    collapsed(f, "late");
+    const { item, id } = await wake(f);
+    expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_input_changed", recordedLabel: null });
+    const left = f.bodies.a;
+    if (condition !== "no terminal client attached") {
+      // Another sender's message, read while the client is active, is held; then the client detaches.
+      f.hooks.clients = () => `0|${nowSec()}\n`;
+      expect(await f.send("attached", "while attached", { verify: false, actorSession: "pm@test" })).toMatchObject({ sent: false, reason: "draft_input_busy" });
+      f.hooks.clients = () => "";
+    }
     const next = await f.send("next", "next work", { verify: false });
     expect(next).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
     expect(next.error).toContain("The seat has an unsubmitted input");
     expect(next.ownPasteSubmitted).toBeUndefined();
+    const { run, tries } = followUp(f);
+    await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(1);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ lastRead: { reading: "other" }, tries: 1 });
+    expect(keys(f)).toEqual([]);
+    // Once the follow-up is spent, the finding goes around the seat, to the row's creator.
+    await run(300_000); await run(300_000);
+    await sweep(f);
+    const [finding, ...more] = findingsFor(f, item.qitemId);
+    expect(more).toEqual([]);
+    expect(finding!.destinationSession).toBe("sender@test");
+    expect(finding!.body).toContain("Its input last read as input OpenRig can't show is only its message at ");
     expect(keys(f)).toEqual([]);
     expect(f.submissions).toEqual([]);
-    expect(f.bodies.a).toBe(multiLine);
+    expect(f.bodies.a).toBe(left);
+  });
+
+  it("once the input reads empty with no Enter of OpenRig's, the row says the paste was cleared or submitted at the seat, which is unknown", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    const row = () => f.repo.getById(item.qitemId)!;
+    expect(row().lastNudgeResult).toContain(`The input holds OpenRig's unsubmitted message ${id} since `);
+    // Someone at the seat clears the input, or submits it there.
+    f.bodies.a = "";
+    const next = await f.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ ok: true, sent: true });
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    expect(f.submissions).toEqual(["next work"]);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "clear" });
+    expect(row().lastNudgeResult).toMatch(new RegExp(`^indeterminate:.*The input read empty at \\d{4}-[^ ]+: OpenRig's unsubmitted message ${id} `
+      + "was cleared or submitted at the seat; which is unknown\\. It had been there since \\d{4}-"));
+    expect(row().lastNudgeResult).not.toContain("input holds");
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
   });
 
   it("at queue-only, where only OpenRig's own notices arrive and none types, the bounded follow-up submits the wake it left", async () => {
@@ -4026,7 +4068,7 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     // The daemon restarts: the guard's record of the paste is gone, and the paste is still in the seat's input.
     const reopened = fixture(f.db.serialize());
     reopened.bodies.a = f.bodies.a;
-    collapsed(reopened, false);
+    collapsed(reopened, "whole");
     expect(reopened.transport.withheldPasteRecord("worker@test")).toBeNull();
     // Startup recovery tries the wake again: the input isn't clear, so nothing is pasted and nothing is pressed.
     reopened.repo.reconcileAbandonedWakeIntents();

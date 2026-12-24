@@ -716,10 +716,10 @@ export class SeatDeliveryGuard {
     if (!input || input.state === "unknown") {
       // No Enter was sent, so the paste stays there unsubmitted, and the next delivery may recognize it as OpenRig's.
       if (submit) this.keepLeftover(lease, input, "draft_input_unknown");
-      else if (leftover !== undefined) await this.readLeftover(target, input, false);
+      else if (leftover !== undefined) this.readLeftover(target, input, false);
       throw unknown(input);
     }
-    if (leftover === "recognize" && !submit && await this.readLeftover(target, input, false) === "own") {
+    if (leftover === "recognize" && !submit && this.readLeftover(target, input, false) === "own") {
       lease.ownLeftover = "recognized";
       return;
     }
@@ -816,18 +816,14 @@ export class SeatDeliveryGuard {
 
   /** A leftover paste is OpenRig's only while it's exactly there: the same occupant (the caller checks), no person's input
    * through OpenRig since, and its text or the label recorded for it with the cursor at the end. A label first seen later
-   * proves nothing on its own (#1871): a counted one (`[Pasted text #K +N lines]`, N the paste's own line breaks, alone
-   * with the cursor at the end) counts only while no label was recorded for the paste and no writable client of the seat
-   * was active since it went in, the rule this guard applies to a late label before its own Enter (#2429) and the
-   * transport to its own typed text (#14). A count-less label is never taken late. Input that shows the paste's text or
-   * recorded label beside anything else is `mixed`; the rest is `other`. */
-  private async attribute(left: Leftover, target: GuardTarget, input: ComposerInput): Promise<LeftoverReading> {
+   * proves nothing (#1871), even one counting the paste's own line breaks: it could be a person's own paste of the same
+   * line count, made at the seat's terminal, and tmux lists only the clients attached now, so a client that has since
+   * detached leaves no sign it was there. Input that shows the paste's text or recorded label beside anything else is
+   * `mixed`; the rest, such a label included, is `other`. */
+  private attribute(left: Leftover, target: GuardTarget, input: ComposerInput): LeftoverReading {
     if (input.state === "unknown") return "unreadable";
-    const counted = !!input.collapsedPaste && input.cursorAtEnd ? COMPOSER_COLLAPSED_PASTE_PATTERN.exec(input.collapsedPaste) : null;
-    const lateLabel = !left.collapsedPaste && !!counted && counted[1] !== undefined && Number(counted[1]) === left.text.split("\n").length - 1;
     const shown = composerContainsOwnedText(input, left.text)
-      || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste
-      || lateLabel && !await this.clientActiveSince(target, left.pastedAt);
+      || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste;
     if (shown) return !left.disowned && left.humanEpoch === (this.humanEpochs.get(target.nodeId) ?? 0) ? "own" : "other";
     const flat = (text: string) => text.replace(/\s+/g, "");
     const box = flat(input.rows.join("\n"));
@@ -839,12 +835,12 @@ export class SeatDeliveryGuard {
    *  unknown), as does a changed occupant or pane; otherwise what the input showed is kept for the stuck sweep's finding.
    *  With `disown`, a reading that isn't `own` takes away its Enter authority for good, as the #2429 check after
    *  recognizing it did by forgetting it; it stays recorded while the input isn't clear. Null with nothing recorded. */
-  private async readLeftover(target: GuardTarget, input: ComposerInput | null, disown: boolean): Promise<LeftoverReading | "clear" | null> {
+  private readLeftover(target: GuardTarget, input: ComposerInput | null, disown: boolean): LeftoverReading | "clear" | null {
     const left = this.leftovers.get(target.nodeId);
     if (!left) return null;
     if (!this.same(left.target, target)) { this.settleLeftover(target.nodeId, left, "replaced"); return null; }
     if (input?.state === "empty") { this.settleLeftover(target.nodeId, left, "clear"); return "clear"; }
-    const reading = input ? await this.attribute(left, target, input) : "unreadable";
+    const reading = input ? this.attribute(left, target, input) : "unreadable";
     left.lastRead = { at: new Date().toISOString(), reading };
     if (disown && reading !== "own") left.disowned = true;
     return reading;
@@ -883,10 +879,10 @@ export class SeatDeliveryGuard {
   private async pressLeftover(target: GuardTarget, lease: Lease, input: ComposerInput, read: () => Promise<ComposerInput | null>,
     unknown: (reading: ComposerInput | null) => DeliveryGuardError, leftover: { checks: () => Promise<void>; enter: () => Promise<boolean> }): Promise<ComposerInput> {
     const left = this.leftovers.get(target.nodeId);
-    if (!left || await this.readLeftover(target, input, true) !== "own") return input;
+    if (!left || this.readLeftover(target, input, true) !== "own") return input;
     await leftover.checks();
     const still = await read();
-    const owned = await this.readLeftover(target, still?.state === "unknown" ? null : still, true) === "own";
+    const owned = this.readLeftover(target, still?.state === "unknown" ? null : still, true) === "own";
     const entered = owned && await leftover.enter();
     if (!entered) {
       // A key that reported a failure may still have gone in: the paste isn't OpenRig's to press again.
@@ -898,7 +894,7 @@ export class SeatDeliveryGuard {
     lease.ownLeftoverIds = [...left.outboxIds ?? []];
     await this.sleep(OWN_INPUT_REREAD_MS);
     const after = await read();
-    if (after && after.state !== "unknown" && await this.attribute(left, target, after) === "own") {
+    if (after && after.state !== "unknown" && this.attribute(left, target, after) === "own") {
       left.lastRead = { at: new Date().toISOString(), reading: "own" };
       this.leftovers.set(target.nodeId, left);
       lease.ownLeftover = "pressed";
@@ -922,7 +918,7 @@ export class SeatDeliveryGuard {
     };
     const unknown = (reading: ComposerInput | null) => new DeliveryGuardError("draft_input_unknown", "The current input cannot be read. Automatic delivery is held.", inputReadDiagnostic("draft-aware", reading));
     const input = await read();
-    const seen = await this.readLeftover(target, input?.state === "unknown" ? null : input, false);
+    const seen = this.readLeftover(target, input?.state === "unknown" ? null : input, false);
     if (seen !== "own") return seen ?? "none";
     lease.ownLeftover = "recognized";
     // pressLeftover moves it on to submitted or pressed once its Enter goes in.
