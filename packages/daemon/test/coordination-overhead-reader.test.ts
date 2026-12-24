@@ -88,7 +88,7 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     const map: Record<string, SeatTranscripts> = {
       "n-lead": { sources: [{ path: lead, runtime: "claude-code" }], unreadable: 0 },
       "n-impl": { sources: [{ path: impl, runtime: "codex" }], unreadable: 0 },
-      "n-fresh": { sources: [], unreadable: 0 },
+      "n-fresh": { sources: [], unreadable: 0, absent: 2 },
       "n-gone": { sources: [{ path: join(d, "deleted.jsonl"), runtime: "claude-code" }], unreadable: 0 },
     };
     return (nodeId: string) => map[nodeId] ?? { sources: [], unreadable: 0 };

@@ -20,7 +20,7 @@ export type OverheadRuntime = "claude-code" | "codex";
 export type SeatOverheadStatus = "measured" | "no_calls" | "unknown";
 export type SeatOverheadUnknownReason =
   | "runtime_not_measured"     // a runtime whose transcripts this method doesn't read (terminal, pi, omp, ...)
-  | "no_transcript_recorded"   // Core has no native record for the window yet (a seat that hasn't taken a prompt)
+  | "no_transcript_recorded"   // no transcript on disk for the window yet (a seat that hasn't taken a prompt; Claude saves on the first)
   | "transcript_unreadable";   // a record Core knows of couldn't be found or read
 
 export interface SeatOverhead {
@@ -135,12 +135,13 @@ export function coreTimeToIso(t: string): string {
   return t;
 }
 
-export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime }>; unreadable: number }
+/** unreadable: records Core couldn't look for or read (an error); absent: records the filesystem says aren't there (not saved yet). */
+export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime }>; unreadable: number; absent?: number }
 
 /** The native records of one seat's sessions that overlap the window: found where Core's native-sessions list finds them. */
 export function seatTranscripts(db: Database.Database, nodeId: string, window: { since: string; until: string | null },
   opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}): SeatTranscripts {
-  const out: SeatTranscripts = { sources: [], unreadable: 0 };
+  const out: SeatTranscripts = { sources: [], unreadable: 0, absent: 0 };
   const seen = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 20; page++) {
@@ -153,7 +154,9 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
       if (ended && ended < window.since) continue;
       const rec = nativeSessionRecord(db, nodeId, entry.id, opts);
       if (!rec || rec.record === null) continue; // no native id recorded for this session yet
-      if (rec.record === "absent" || rec.record === "unknown") { out.unreadable += 1; continue; }
+      // Claude saves a conversation once it takes a prompt, so a recorded session with no file yet is "not saved", not a failure.
+      if (rec.record === "absent") { out.absent = (out.absent ?? 0) + 1; continue; }
+      if (rec.record === "unknown") { out.unreadable += 1; continue; }
       if (seen.has(rec.record)) continue;
       seen.add(rec.record);
       out.sources.push({ path: rec.record, runtime: entry.runtime });
