@@ -5095,7 +5095,6 @@ export class QueueRepository {
 
       // The kept wait, on the successor: the same blocker, logged as a park logs the blocker it leaves in force, and the wake
       // that ends it (applyKeptWake): never fewer than the source's park had.
-      let keptEvent: PersistedEvent | null = null;
       if (kept) {
         this.db.prepare("UPDATE queue_items SET state = 'blocked', blocked_on = ?, ts_updated = ? WHERE qitem_id = ?").run(kept.blockedOn, ts, newId);
         const park = this.transitionLog.append({
@@ -5110,8 +5109,6 @@ export class QueueRepository {
         });
         keptWake = this.applyKeptWake(kept.plan, { qitemId: newId, blockedOn: kept.blockedOn, transitionId: park.transitionId,
           destination: input.toSession, actor: input.fromSession, retireReason: `handed off to ${newId}: the wake is re-armed for ${input.toSession}`, ts });
-        keptEvent = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: newId, fromState: "pending", toState: "blocked",
-          closureReason: null, closureTarget: null, actorSession: input.fromSession, summary: input.summary ?? null });
       }
 
       // W1-a: the durable wake intent joins the SAME transaction as the close +
@@ -5152,7 +5149,12 @@ export class QueueRepository {
         summary: input.summary ?? null,
       });
       events.push({ name: "queue.created", payload: createdEvent });
-      if (keptEvent) events.push({ name: "queue.updated", payload: keptEvent });
+      // The kept wait's event, stored after the creation as it's published, so a client replaying by sequence sees the
+      // successor made, then waiting.
+      if (kept) {
+        events.push({ name: "queue.updated", payload: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: newId,
+          fromState: "pending", toState: "blocked", closureReason: null, closureTarget: null, actorSession: input.fromSession, summary: input.summary ?? null }) });
+      }
 
       // W1-c: the seam guard — the LAST statement in the terminal txn. A close
       // that intended a wake cannot commit without its durable intent; a throw
@@ -9410,7 +9412,8 @@ export class QueueRepository {
   /** routeToFallback for OpenRig's own move of a row with its wait (a network binding's carry): a blocked row's park wake
    *  goes with it to the new destination, never fewer than it had (keptWakePlan): a blocker's wake and a repeating wait
    *  follow the row; an owed one-shot is re-armed there with the same deadline, as a seat move re-arms one; any other live
-   *  wake is replaced by an ordinary one-shot there, due when it was. `keptWake` says which. */
+   *  wake is replaced by an ordinary one-shot there, due when it was. `keptWake` says which. The move's reason is recorded
+   *  on its transition only, never in the row's resolution: that stays its closer's answer. */
   routeToFallbackKeepingWait(qitemId: string, fallbackDestination: string, reason: string, opts: { expectState?: string } = {}):
     { item: QueueItem; keptWake: KeptWake | null } {
     this.fallbackPreconditions(qitemId, opts);
@@ -9495,7 +9498,10 @@ export class QueueRepository {
       const fallbackLine = `fallback: ${reason}`;
       const start = qitem.resolution ? this.fallbackLineStart(qitemId, qitem.resolution) : null;
       const kept = qitem.resolution && start !== null ? qitem.resolution.slice(0, Math.max(0, start - 1)) : qitem.resolution;
-      const nextResolution = kept ? `${kept}\n${fallbackLine}` : fallbackLine;
+      // OpenRig's own move with the row's wait (keepWait, a network binding's carry) writes no line here: its reason is on
+      // the reroute's transition below. The field stays what the row's closer answers, which for work the network sent is
+      // the result its requester gets (closingWords), so no local seat or command reaches them.
+      const nextResolution = opts.keepWait ? (qitem.resolution ?? null) : kept ? `${kept}\n${fallbackLine}` : fallbackLine;
       // keepWait: how the row's park wake goes with it, read while the row is still parked where it was, before the reroute
       // ends its timer below.
       const plan = opts.keepWait && qitem.state === "blocked" ? this.keptWakePlan(qitemId, fallbackDestination, qitemId, true) : null;

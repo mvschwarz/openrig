@@ -5439,6 +5439,20 @@ describe("network connector", () => {
         expect(links()).toEqual({ receipt: [{ local_qitem_id: successor }], question: { requester_local_qitem_id: successor } });
       });
 
+      // Red before: the new item's wait was stored before its creation but published after it, so a client replaying the
+      // events by sequence while they were published skipped the wait.
+      it("the carried work's new item is stored in the order it's published: created, then waiting", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        await questionBeforeHold(held, oldNode, local);
+        relaunchRenamed(lab, oldNode);
+        const published: Array<{ seq: number; type: string; qitemId?: string }> = [];
+        const stop = bus.subscribe((event) => { published.push({ seq: event.seq, type: event.type, qitemId: (event as { qitemId?: string }).qitemId }); });
+        const successor = (await carry(NEW, held.id).finally(stop)).body.carried.moved[0]!.to;
+        const ofSuccessor = published.filter((e) => e.qitemId === successor).map(({ seq, type }) => ({ seq, type }));
+        expect(ofSuccessor.map((e) => e.type)).toEqual(["queue.created", "queue.updated"]);
+        expect(db.prepare("SELECT seq, type FROM events WHERE json_extract(payload, '$.qitemId') = ? ORDER BY seq").all(successor)).toEqual(ofSuccessor);
+      });
+
       /** What a carry of an earlier version left when it stopped after its handoff of the held work: the new item pending at
        *  the new seat, handed there with the carry's note, and the work's links moved to it or not; the binding still on the
        *  seat it left. A carry now moves an item with its links and wait in one transaction, so it leaves neither. */
@@ -5786,6 +5800,28 @@ describe("network connector", () => {
         expect(repo.getById(local)).toMatchObject({ state: "in-progress", destinationSession: NEW });
         expect(repo.listTransitions(local).filter((t) => t.ownerNotificationKind === "human-decision-resolved"))
           .toEqual([expect.objectContaining({ actorSession: PERSON, transitionNote: expect.stringContaining("Yes, publish them.") })]);
+      });
+
+      // Red before: the move in place wrote the carry into the item's resolution, which is the result its requester gets: a
+      // close with a resolution sent the carry's seat and command ahead of the answer, and one with only a note sent the
+      // carry's line instead of that note.
+      it.each([
+        ["a resolution", { resolution: "Published; the notes are live." }],
+        ["only a note", { transitionNote: "Published; the notes are live." }],
+      ] as const)("work moved in place while it waited on a person, then closed with %s, returns only the closer's answer to its requester; the carry stays in its history", async (_, close) => {
+        const PERSON = "pat@external";
+        humanEntities.push({ entityId: "pat", class: "human", displayName: "Pat", address: PERSON, connectorBindings: [], prefs: { deliveryClass: "A" } });
+        const { held, oldNode, lab, local } = await heldSeat();
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: PERSON, summary: "May I publish the notes?",
+          evidenceRef: "https://example.com/notes" });
+        relaunchRenamed(lab, oldNode);
+        expect((await carry(NEW, held.id)).body.carried.moved).toContainEqual({ from: local, to: local });
+        await repo.update({ qitemId: local, actorSession: NEW, state: "done", closureReason: "no-follow-on", ...close });
+        expect(await pass(held.id)).toMatchObject({ resultsSent: 1 });
+        expect(hub.items.get(WORK)).toMatchObject({ state: "done", resolution: "Published; the notes are live." });
+        expect(repo.getById(local)!.resolution).toBe("resolution" in close ? close.resolution : null);
+        expect(repo.listTransitions(local).map((t) => t.transitionNote)).toContain(
+          `fallback-routed: ${OLD} → ${NEW} (Carried to ${NEW} with its network binding ${held.id} (rig network connect ${NEW} --binding ${held.id}).)`);
       });
 
       /** A seat whose name keeps the network's rule, connected through the account and listed there by that name, beside the
