@@ -16,8 +16,8 @@ import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
 import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
-import { bindingAddress, bindingMember, bindingSeat, isNetworkAddress, memberNotCarried, memberNotListed, NetworkBindingError, readNetworkCredential,
-  type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { bindingAddress, bindingMember, bindingSeat, isNetworkAddress, localSeatHasName, memberNameTaken, memberNotCarried, memberNotListed, NetworkBindingError,
+  readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
 import { networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
@@ -111,9 +111,10 @@ export interface NetworkPassResult {
   unknown: number;
   /** The hub's stuck-sweep findings about items this binding holds, answered from the local item, never taken as work. */
   findingsAnswered: number;
-  /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` (a seat) and `not_listed` (a hosted
-   *  member no roster here lists now) left the hub's items pending; `local` is a failure here, not the hub's. */
-  error?: HubError["kind"] | "credential" | "no_session" | "not_listed" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
+  /** Why the pass stopped early, if it did. `revoked` ended the binding; `no_session` (a seat), `not_listed` (a hosted
+   *  member no roster here lists now) and `name_taken` (a hosted member whose name a local seat now has) left the hub's
+   *  items pending; `local` is a failure here, not the hub's. */
+  error?: HubError["kind"] | "credential" | "no_session" | "not_listed" | "name_taken" | "http_not_allowed" | "local" | "credential_changed" | "hub_ids" | "held";
   /** The hub answered `grant_authority_unavailable` to a binding that has never had contact: still being set up. */
   settingUp?: boolean;
   /** This pass found that the binding takes work: the hub offers its queue list and the seat has a current address. */
@@ -276,8 +277,8 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   let hub: HubSession | null = null;
   try {
     hub = await (deps.connect ?? connectMcpHub)(binding.hubUrl, token, deadline.signal);
-    // Work goes to the seat at its current address, or to a hosted member while a roster here lists it. With neither
-    // there's nobody to give it to, so nothing is taken.
+    // Work goes to the seat at its current address, or to a hosted member while a roster here lists it and no local seat
+    // has its name. With neither there's nobody to give it to, so nothing is taken.
     const destination = bindingAddress(deps.db, binding, deps.queueRepo);
     // Taking work needs the hub's queue list. A grant for sending only (team, create and show) doesn't offer it; there's
     // no inbound work to take then, and the answers to the seat's requests are still read below. A tool list that can't
@@ -393,10 +394,18 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     if (!destination && inbound) {
       const member = bindingMember(binding.nodeId);
-      deps.bindings.recordError(binding.id, member !== null
-        ? `${memberNotListed(member)}, so its hub items stay pending until a roster lists it again.`
-        : `${binding.localSession} has no session here, so its hub items stay pending until it has one.`);
-      return { ...result, error: member !== null ? "not_listed" : "no_session" };
+      if (member === null) {
+        deps.bindings.recordError(binding.id, `${binding.localSession} has no session here, so its hub items stay pending until it has one.`);
+        return { ...result, error: "no_session" };
+      }
+      // A local seat that took the member's name comes first, as it does at connect: the work would reach that seat.
+      if (localSeatHasName(deps.db, member)) {
+        deps.bindings.recordError(binding.id, memberNameTaken(member, binding.id, ", and its hub items stay pending"));
+        return { ...result, error: "name_taken" };
+      }
+      deps.bindings.recordError(binding.id, `${memberNotListed(member)}, so its hub items stay pending until a roster lists it again. `
+        + `If its seat was renamed, run rig network disconnect ${binding.id} and connect the new seat.`);
+      return { ...result, error: "not_listed" };
     }
     return result;
   } catch (error) {

@@ -116,17 +116,29 @@ export function bindingSeat(db: Database.Database, key: string): string | null {
 }
 
 /** Where a binding's new work goes now: its node's current session, or a hosted member's seat while a roster on this
- *  machine still lists it as hosted. Null when there's nobody to give it to (a node with no session, or a member no roster
- *  lists now or whose rosters can't be read): no work is taken, and the caller says why. */
+ *  machine still lists it as hosted and no local seat has its name. Null when there's nobody to give it to (a node with no
+ *  session; a member no roster lists now or whose rosters can't be read; or a member whose name a local seat has taken
+ *  since it was connected): no work is taken, and the caller says why. */
 export function bindingAddress(db: Database.Database, binding: Pick<NetworkBinding, "nodeId">, members: HostedMembers): string | null {
   const member = bindingMember(binding.nodeId);
   if (member === null) return bindingSeat(db, binding.nodeId);
+  if (localSeatHasName(db, member)) return null;
   try { return members.isHostedMember(member) ? member : null; } catch { return null; }
 }
+
+/** Whether a local seat (a node) has this name now. freeSeat binds that seat first, and the queue gives work addressed to
+ *  the name to that seat first, so a hosted member's new network work is never addressed to a name a seat has. */
+export const localSeatHasName = (db: Database.Database, seat: string): boolean => resolveSessionNodeId(db, seat) !== null;
 
 /** Why a hosted member's binding takes no new work: no roster here lists it now, or they can't be read. */
 export const memberNotListed = (seat: string): string =>
   `${seat} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read)`;
+
+/** Why a hosted member's binding takes no new work while a local seat has its name (work addressed to that name would
+ *  reach the seat, another agent, under the member's network identity), what that means here (`effect`), and what to do. */
+export const memberNameTaken = (seat: string, bindingId: string, effect: string): string =>
+  `${seat} is now also a local seat's name, so ${bindingId}, this hosted member's binding, takes no new network work (it would reach that seat)`
+  + `${effect}. Run rig network disconnect ${bindingId}, then connect either the local seat or the member under another seat in its roster.`;
 
 /** A carry never involves a hosted member: its binding stays with the seat its roster names, so a member's rename is a
  *  disconnect and a new connect. `member` is the binding's own member (`side` "binding", carried to `other`) or the seat it

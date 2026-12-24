@@ -5751,7 +5751,8 @@ describe("network connector", () => {
     it("takes no new work, and records no new request, while no roster lists it or the rosters can't be read, and says why; listed again, it takes the work", async () => {
       const b = bindMember();
       fromPeer("hub-later", "Book the bus", "Book the bus.");
-      const words = `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so its hub items stay pending until a roster lists it again.`;
+      const words = `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so its hub items stay pending until a roster lists it again. `
+        + `If its seat was renamed, run rig network disconnect ${b.id} and connect the new seat.`;
       for (const unlisted of [() => roster([]), () => writeFileSync(join(rosters, "team.json"), "{not json")]) {
         unlisted();
         expect(await memberPass(b.id)).toMatchObject({ taken: 0, error: "not_listed", receives: false });
@@ -5768,6 +5769,61 @@ describe("network connector", () => {
       expect(await memberPass(b.id)).toMatchObject({ taken: 1, receives: true });
       expect(memberBindings.get(b.id)!.lastError).toBeNull();
       expect(memberRuns("hub-later")[0]).toMatchObject({ destinationSession: MEMBER });
+    });
+
+    it("a retry of a question it recorded is answered from what was saved while the rosters can't be read; only a new request is refused", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-cake", "Order the cake", "Order the cake; ask me about the flavour.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-cake")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      const question = networkHubRequestId(b, "q-flavour");
+      // The create lands on the hub and its answer is lost, so the first call can't say whether the question was asked.
+      hub.loseCreateAnswer.add(question);
+      const ask = () => originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-flavour", body: "Which flavour?" });
+      expect((await ask()).state).toBe("unknown");
+      writeFileSync(join(rosters, "team.json"), "{not json");
+      // Red before: the retry was refused as not listed, in words saying no request is recorded, though this one is; that
+      // invites asking the person again under a new id.
+      expect(await ask()).toMatchObject({ state: "sent", localQitemId: "q-flavour", hubQitemId: question });
+      expect(hub.creates).toBe(1);
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "q-flavour" });
+      // A new request is still refused, and nothing is recorded for it, as its words say.
+      await expect(originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-candles", body: "Candles too?" }))
+        .rejects.toMatchObject({ code: "member_not_listed", status: 409,
+          message: `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so no request is recorded for it.` });
+      expect(memberRepo.getById("q-candles")).toBeNull();
+      expect(hub.creates).toBe(1);
+    });
+
+    it("a local seat that takes its name after it's connected gets none of its new network work: the binding takes none, records no new request, and says why", async () => {
+      // A dashed member's seat is shaped like a seat in a pod: here pod trip, member planner, in rig my-rig.
+      const seat = "trip-planner@my-rig";
+      roster([{ seat }]);
+      const b = bindMember({ session: seat, hubSeat: `${seat}@${SELF}` });
+      hub.you = { address: `${seat}@${SELF}`, ...IDS };
+      fromPeer("hub-route", "Plan the route", "Plan the route.");
+      expect(await memberPass(b.id)).toMatchObject({ taken: 1, receives: true });
+      // Then a seat with a terminal is launched here under that name.
+      const rigs = new RigRepository(db);
+      const rig = rigs.createRig("my-rig");
+      const node = rigs.addNode(rig.id, "trip.planner", { runtime: "claude-code", podId: new PodRepository(db).createPod(rig.id, "trip", "trip").id });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-trip-planner', ?, ?, 'running')").run(node.id, seat);
+      db.prepare("INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES (?, ?, ?, ?)").run("trip-terminal", node.id, seat, "%2");
+      fromPeer("hub-ferry", "Book the ferry", "Book the ferry.");
+      const why = `${seat} is now also a local seat's name, so ${b.id}, this hosted member's binding, takes no new network work (it would reach that seat)`;
+      const remedy = `. Run rig network disconnect ${b.id}, then connect either the local seat or the member under another seat in its roster.`;
+      // Red before: the pass took the item for that name, and the queue typed it into the seat's terminal.
+      expect({ ...await memberPass(b.id), typed }).toMatchObject({ taken: 0, error: "name_taken", receives: false, typed: [] });
+      expect(hub.items.get("hub-ferry")!.state).toBe("pending");
+      expect(memberRuns("hub-ferry")).toEqual([]);
+      expect(memberBindings.get(b.id)).toMatchObject({ state: "active", lastError: `${why}, and its hub items stay pending${remedy}` });
+      await expect(originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { peer: PEER, requestId: "req-ferry", body: "Which crossing?" }))
+        .rejects.toMatchObject({ code: "member_name_taken", status: 409, message: `${why}, so no request is recorded for it${remedy}` });
+      expect(memberRepo.getById("req-ferry")).toBeNull();
+      expect(hub.creates).toBe(0);
+      expect(typed).toEqual([]);
     });
 
     it("asks its requester: one question on the hub, the work waits on it with no separate waiting row, and the answer returns the work to it with a ring", async () => {

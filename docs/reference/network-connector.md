@@ -25,7 +25,9 @@ sends that participant runs on your seat, under your accounts, and the result go
   (see [Hosted members](hosted-members.md#reach-it-from-a-network)). `rig network connect <member seat>` binds it by its
   roster seat, through the account or with `--hub`, and its address on the network is that seat at this machine's id,
   such as `grok@research@host-1a2b3c4d`. A member has no pod, so its name needs no pod dash: its name is lowercase letters
-  and digits with at most one dash, and its rig follows the seat rule. A seat with a node of the same name comes first.
+  and digits with at most one dash, and its rig follows the seat rule. A seat with a node of the same name comes first,
+  including one that takes the name after the member is connected: the member's binding then takes no new network work,
+  and `rig network status` says why.
 - **The hub gives each participant a connection,** its own id for that agent, and its network's id. Work, history and
   requests follow the connection, not the address. A name someone else takes later never receives work meant for the
   earlier holder.

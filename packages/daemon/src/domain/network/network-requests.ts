@@ -12,8 +12,8 @@ import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
-import { bindingAddress, bindingMember, bindingSeat, memberNotListed, NetworkBindingError, readNetworkCredential, type NetworkBinding,
-  type NetworkBindingStore } from "./network-bindings.js";
+import { bindingAddress, bindingMember, bindingSeat, localSeatHasName, memberNameTaken, memberNotListed, NetworkBindingError, readNetworkCredential,
+  type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
@@ -530,10 +530,16 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   peer = onThisNetwork(peer, binding, !!requesterLocal);
   const session = bindingAddress(deps.db, binding, deps.queueRepo);
   const member = bindingMember(binding.nodeId);
-  if (!session) {
-    throw member !== null ? new NetworkBindingError("member_not_listed", `${memberNotListed(member)}, so no request is recorded for it.`, 409)
-      : new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
+  if (!session && member === null) {
+    throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
   }
+  // A hosted member with no address for new work now (no roster here lists it, or a local seat has taken its name) records
+  // no new request: that's refused below, before anything is written. A retry of a request it recorded is answered from
+  // what was saved, as the connector's pass goes on reading its recorded requests: those are its seat's (bindingSeat),
+  // whatever the rosters say now.
+  const unaddressed = (seat: string): NetworkBindingError => localSeatHasName(deps.db, seat)
+    ? new NetworkBindingError("member_name_taken", memberNameTaken(seat, binding.id, ", so no request is recorded for it"), 409)
+    : new NetworkBindingError("member_not_listed", `${memberNotListed(seat)}, so no request is recorded for it.`, 409);
   // A request recorded already keeps the hub id it was recorded under, which an earlier derivation may have made: every
   // word about it names that stored id, never one derived again.
   let hubId = networkHubRequestId(binding, requestId);
@@ -570,6 +576,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   try { existing = deps.db.prepare("SELECT * FROM network_requests WHERE local_qitem_id = ?").get(requestId) as RequestRow | undefined; }
   catch (error) { throw localFailure(error); }
   if (!existing) {
+    if (!session) throw unaddressed(member!);
     if (held) throw held;
     await relist();
     if (requesterLocal) {
