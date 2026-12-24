@@ -113,6 +113,22 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     expect(out.team.shares!.overhead).toBeCloseTo(c, 9);
   });
 
+  it("a team name reads the live team, not an archived run of the same name (rig down, then rig up again)", () => {
+    const db = seed();
+    db.prepare("UPDATE rigs SET archived_at = ? WHERE id = ?").run("2026-12-24 10:30:00", "rig-1");
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-2", "demo", "2026-12-24 10:30:00");
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-lead2", "rig-2", "lead", "claude-code");
+    const out = readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() })!;
+    expect(out.rig).toEqual({ id: "rig-2", name: "demo" });
+    expect(out.window.since).toBe("2026-12-24T10:30:00.000Z");
+    expect(out.seats.map((s) => s.nodeId)).toEqual(["n-lead2"]);
+    // The archived run is still there by its id.
+    expect(readRigOverhead(db, "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() })!.rig.id).toBe("rig-1");
+    // A name with only archived runs is no team.
+    db.prepare("UPDATE rigs SET archived_at = ? WHERE id = ?").run("2026-12-24 11:00:00", "rig-2");
+    expect(readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() })).toBeNull();
+  });
+
   it("the window defaults to when the rig started; Core's own times read as UTC", () => {
     const out = readRigOverhead(seed(), "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() })!;
     expect(out.window).toEqual({ since: "2026-12-24T09:59:00.000Z", until: null });

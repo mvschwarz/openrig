@@ -200,7 +200,10 @@ function normalizeBound(name: string, v: string | undefined): string | undefined
 
 /** Coordination overhead for one rig (by id or name), per seat and for the team. Null when there is no such rig. */
 export function readRigOverhead(db: Database.Database, rigRef: string, cache: TranscriptTurnCache, opts: RigOverheadOptions = {}): RigOverhead | null {
-  const rig = db.prepare("SELECT id, name, created_at FROM rigs WHERE id = ? OR name = ? ORDER BY (id = ?) DESC LIMIT 1")
+  // A name means the live team: `rig up` on a stopped team archives the old rig row and makes a new one with the same name, so an
+  // archived row is reachable only by its id, and of the unarchived ones the newest wins.
+  const rig = db.prepare(`SELECT id, name, created_at FROM rigs WHERE id = ? OR (name = ? AND archived_at IS NULL)
+      ORDER BY (id = ?) DESC, created_at DESC, rowid DESC LIMIT 1`)
     .get(rigRef, rigRef, rigRef) as { id: string; name: string; created_at: string } | undefined;
   if (!rig) return null;
   const observedAt = (opts.now ?? (() => new Date().toISOString()))();
