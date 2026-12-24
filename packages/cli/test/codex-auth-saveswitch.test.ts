@@ -3,7 +3,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveCodexHome, authSave, authSwitch, authList } from "../src/lib/codex-auth.js";
+import { spawn } from "node:child_process";
+import { resolveCodexHome, authSave, authSwitch, authList, authStatus, authSignOut } from "../src/lib/codex-auth.js";
 
 const SENTINEL = "SENTINEL_TOKEN_MUST_NEVER_APPEAR_sk-xyz789";
 let home: string;
@@ -48,6 +49,92 @@ describe("authSave (snapshot active auth -> named profile, 0600, no content echo
     fs.symlinkSync(outside, path.join(paths.profileDir, "work.json"));
     expect(authSave(paths, "work")).toEqual({ ok: false, reason: "unsafe_path" });
     expect(fs.existsSync(outside)).toBe(false); // never wrote through the link
+  });
+});
+
+describe("authSave takes the profile's lock, so two writers never overwrite each other unseen (#5262)", () => {
+  const profile = () => path.join(paths.profileDir, "work.json");
+  const lock = () => `${profile()}.lock`;
+  const active = () => fs.readFileSync(paths.activeAuth, "utf8");
+  const OTHER = JSON.stringify({ OPENAI_API_KEY: "another-login" });
+
+  /** Another command part-way through saving this profile: it holds the lock, stalls, then puts its login there. While
+   *  it stalls it can also replace the active login, as a switch does. Resolves once the lock is held. */
+  async function otherSave(opts: { replacesActive?: string } = {}): Promise<{ exited: Promise<number | null> }> {
+    fs.mkdirSync(paths.profileDir, { recursive: true });
+    const child = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const [profile, active, login, nextActive] = JSON.parse(process.argv[1]);
+      fs.mkdirSync(profile + ".lock");
+      fs.writeFileSync(profile + ".other", login, { mode: 0o600 });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+      if (nextActive) { fs.writeFileSync(active + ".other", nextActive, { mode: 0o600 }); fs.renameSync(active + ".other", active); }
+      fs.renameSync(profile + ".other", profile);
+      fs.rmdirSync(profile + ".lock");
+    `, JSON.stringify([profile(), paths.activeAuth, OTHER, opts.replacesActive ?? null])], { stdio: "ignore" });
+    let done = false;
+    const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => { done = true; resolve(code); }));
+    while (!fs.existsSync(lock()) && !done) await new Promise((r) => setTimeout(r, 2));
+    return { exited };
+  }
+
+  it("a save behind another one waits, then replaces its login and says so", async () => {
+    writeActive();
+    const { exited } = await otherSave();
+    const r = authSave(paths, "work");
+    expect(await exited).toBe(0);
+    expect(r).toEqual({ ok: true, name: "work", path: profile(), mode: "600", replaced: true });
+    expect(fs.readFileSync(profile(), "utf8")).toBe(active());
+    expect(fs.existsSync(lock())).toBe(false);
+  });
+
+  it("a save that must not replace anything finds the other one's login, and leaves it", async () => {
+    writeActive();
+    const { exited } = await otherSave();
+    const r = authSave(paths, "work", "absent");
+    expect(await exited).toBe(0);
+    expect(r).toEqual({ ok: false, reason: "name_taken" });
+    expect(fs.readFileSync(profile(), "utf8")).toBe(OTHER);
+    expect(fs.existsSync(lock())).toBe(false);
+  });
+
+  it("a link at the name counts as taken for a save that must not replace anything", () => {
+    writeActive();
+    fs.mkdirSync(paths.profileDir, { recursive: true });
+    fs.symlinkSync(path.join(home, "nowhere.json"), profile());
+    expect(authSave(paths, "work", "absent")).toEqual({ ok: false, reason: "name_taken" });
+  });
+
+  it("a save saves the login that is active once it has the lock, not one replaced while it waited", async () => {
+    writeActive();
+    const next = JSON.stringify({ OPENAI_API_KEY: "signed-in-meanwhile" });
+    const { exited } = await otherSave({ replacesActive: next });
+    const r = authSave(paths, "work");
+    expect(await exited).toBe(0);
+    expect(r).toMatchObject({ ok: true, replaced: true });
+    expect(fs.readFileSync(profile(), "utf8")).toBe(next);
+  });
+
+  it("a lock left by a crashed command is taken over", () => {
+    writeActive();
+    fs.mkdirSync(lock(), { recursive: true });
+    const old = Date.now() / 1000 - 10;
+    fs.utimesSync(lock(), old, old);
+    expect(authSave(paths, "work")).toEqual({ ok: true, name: "work", path: profile(), mode: "600", replaced: false });
+    expect(fs.existsSync(lock())).toBe(false);
+  });
+
+  it("a lock still held when the wait ends doesn't stop the save, which says so; the lock never shows as a profile", () => {
+    writeActive();
+    fs.mkdirSync(lock(), { recursive: true });
+    const began = Date.now();
+    expect(authSave(paths, "work")).toMatchObject({ ok: true, replaced: false, withoutLock: true });
+    expect(Date.now() - began).toBeLessThan(1_500);
+    expect(fs.readFileSync(profile(), "utf8")).toBe(active());
+    expect(fs.existsSync(lock())).toBe(true); // the other command's, so it isn't removed
+    expect(authList(paths)).toEqual(["work"]);
+    expect(authStatus(paths, { loginStatus: () => "logged_in" }).profileCount).toBe(1);
+    expect(authSignOut(paths)).toMatchObject({ outcome: "signed_out", removedProfiles: ["work"], unchecked: [], notRemoved: [] });
   });
 });
 

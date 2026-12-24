@@ -1,5 +1,6 @@
 import { afterEach, describe, it, expect } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { authSwitch, resolveCodexHome } from "../src/domain/codex-auth.js";
@@ -104,6 +105,36 @@ describe("rig provider switch --seat moves one seat to a login saved in the Code
     expect(r).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("io_error") });
     expect(h.calls).toEqual(["plan dev-a@rig", `save ${HOME} ${BEFORE}`]);
     expect(h.homes.get(HOME)!.active).toBe("personal");
+  });
+
+  it("a profile another command is putting at the recovery copy's name is kept, and the switch changes nothing (#5262)", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "switch-lock-"));
+    try {
+      const profiles = path.join(home, "auth-profiles");
+      mkdirSync(profiles, { mode: 0o700 });
+      writeFileSync(path.join(home, "auth.json"), '{"login":"personal"}', { mode: 0o600 });
+      writeFileSync(path.join(profiles, "work.json"), '{"login":"work"}', { mode: 0o600 });
+      const taken = path.join(profiles, `${BEFORE}.json`);
+      const other = spawn(process.execPath, ["-e", `
+        const fs = require("node:fs"), profile = process.argv[1];
+        fs.mkdirSync(profile + ".lock");
+        fs.writeFileSync(profile + ".other", '{"login":"other"}', { mode: 0o600 });
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+        fs.renameSync(profile + ".other", profile);
+        fs.rmdirSync(profile + ".lock");
+      `, taken], { stdio: "ignore" });
+      let done = false;
+      const exited = new Promise<number | null>((resolve) => other.on("exit", (code) => { done = true; resolve(code); }));
+      while (!existsSync(`${taken}.lock`) && !done) await new Promise((r) => setTimeout(r, 2));
+      const h = harness({ plan: report({ codexHome: home }) });
+      const svc = new ProviderServiceImpl({ db: {} as never, listRigs: () => [], now: () => NOW }); // the real login files
+      const r = await svc.switchAccount({ seat: "dev-a@rig", toAccount: "work", forceUnsafe: false }, h.seatRestart);
+      expect(await exited).toBe(0);
+      expect(r).toMatchObject({ outcome: "failed_safely", reasons: ["outgoing_login_not_saved"], message: expect.stringContaining("(name_taken)") });
+      expect(readFileSync(taken, "utf8")).toBe('{"login":"other"}');
+      expect(readFileSync(path.join(home, "auth.json"), "utf8")).toBe('{"login":"personal"}');
+      expect(h.calls).toEqual(["plan dev-a@rig"]);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it("an unknown sign-in state doesn't stop an authorized move", async () => {

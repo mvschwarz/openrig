@@ -352,18 +352,63 @@ export function codexCredentialStore(codexHome: string): string | null | undefin
   return typeof store === "string" ? store : null;
 }
 
+// Two commands saving the same profile take turns through a lock folder beside it (`<name>.json.lock`, so nothing that
+// lists profiles sees it), as host-bindings.ts does. The lock is advisory: a save that can't get it goes ahead.
+// The wait blocks the daemon, whose provider switch saves on its only thread, so it's short: a whole
+// save took about 4 ms, and 128 ms at worst in 2,000 on a busy disk. A lock counts as left by a crash only well past that, so
+// a slow save that's still running isn't taken over: the one waiting gives up first, and says so.
+const PROFILE_LOCK_RETRY_MS = 5;
+const PROFILE_LOCK_WAIT_MS = 300;
+const PROFILE_LOCK_STALE_MS = 2_000;
+const profileLockSleep = new Int32Array(new SharedArrayBuffer(4));
+
+function acquireProfileLock(lockDir: string): boolean {
+  const deadline = Date.now() + PROFILE_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.mkdirSync(lockDir);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      try {
+        if (Date.now() - fs.statSync(lockDir).mtimeMs > PROFILE_LOCK_STALE_MS) fs.rmdirSync(lockDir);
+      } catch {
+        /* released or taken over meanwhile: try again */
+      }
+      if (Date.now() >= deadline) return false;
+      Atomics.wait(profileLockSleep, 0, 0, PROFILE_LOCK_RETRY_MS);
+    }
+  }
+}
+
+/** Runs `write` holding the lock of the profile at `target`, or without it when it can't be had (`locked` false). */
+function withProfileLock<T>(target: string, write: (locked: boolean) => T): T {
+  const lockDir = `${target}.lock`;
+  const locked = acquireProfileLock(lockDir);
+  try {
+    return write(locked);
+  } finally {
+    if (locked) try { fs.rmdirSync(lockDir); } catch { /* best-effort: a lock left behind goes stale */ }
+  }
+}
+
 export type AuthSaveResult =
-  /** `replaced`: a profile of that name was there before, and this save replaced it. */
-  | { ok: true; name: string; path: string; mode: string; replaced: boolean }
+  /** `replaced`: a profile of that name was there before, and this save replaced it. `withoutLock`: it went ahead without
+   *  the profile's lock, so another command saving the same profile may have been writing it too. */
+  | { ok: true; name: string; path: string; mode: string; replaced: boolean; withoutLock?: true }
   /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
   | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error"; store?: string };
 
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
- *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. */
-export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult {
+ *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. This is the one write path for
+ *  saved profiles, and it holds the profile's lock from its checks through the rename. A caller that needs the profile to
+ *  be in some state says so with `expected`, which is checked under that lock: "absent" refuses a name that is taken. */
+export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult;
+export function authSave(paths: CodexAuthPaths, name: string, expected: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" };
+export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" } {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
-  const srcStat = sourceStat(paths.activeAuth);
-  if (srcStat === null || !srcStat.isFile()) {
+  const activeStat = sourceStat(paths.activeAuth);
+  if (activeStat === null || !activeStat.isFile()) {
     const store = codexCredentialStore(paths.codexHome);
     return { ok: false, reason: "not_configured", ...(store && store !== "file" ? { store } : {}) };
   }
@@ -383,16 +428,28 @@ export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult {
   } catch {
     return { ok: false, reason: "io_error" };
   }
-  // Parent must REALLY resolve inside CODEX_HOME (defeats a symlinked auth-profiles parent), and the
-  // existing target must not be a symlink/hardlink/non-regular file (defeats writing secret bytes
-  // through an inode that lives outside CODEX_HOME).
+  // Parent must REALLY resolve inside CODEX_HOME (defeats a symlinked auth-profiles parent).
   if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
-  if (!destReplaceable(target)) return { ok: false, reason: "unsafe_path" };
-  const replaced = lstatSafe(target) !== null;
-  // Thread the earlier lstat so copyOntoFresh can confirm the opened fd is still the same inode
-  // (dev/ino) it was checked as — a swap of the active auth in the check-then-use window fails safe.
-  if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
-  return { ok: true, name, path: target, mode: "600", replaced };
+  return withProfileLock(target, (locked) => {
+    if (expected === "absent") {
+      try {
+        if (fs.lstatSync(target, { throwIfNoEntry: false })) return { ok: false, reason: "name_taken" };
+      } catch {
+        return { ok: false, reason: "io_error" };
+      }
+    }
+    // The existing target must not be a symlink/hardlink/non-regular file (defeats writing secret bytes through an
+    // inode that lives outside CODEX_HOME).
+    if (!destReplaceable(target)) return { ok: false, reason: "unsafe_path" };
+    const replaced = lstatSafe(target) !== null;
+    // Thread this lstat so copyOntoFresh can confirm the opened fd is still the same inode (dev/ino) it was checked as:
+    // a swap of the active auth in the check-then-use window fails safe. It's read here, since a switch may have
+    // replaced the active auth during the wait for the lock.
+    const srcStat = sourceStat(paths.activeAuth);
+    if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "not_configured" };
+    if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
+    return { ok: true, name, path: target, mode: "600", replaced, ...(locked ? {} : { withoutLock: true as const }) };
+  });
 }
 
 export type AuthSwitchResult =
