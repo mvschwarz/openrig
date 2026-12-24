@@ -502,6 +502,81 @@ describe("opt-in original conversation resume", () => {
     });
   });
 
+  describe("with no terminal server running, as after a reboot before anything has started it", () => {
+    const noServer = (cause: string) => { setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "transport_unavailable" as const, cause })); };
+    // A reboot ends the seat's terminal; the daemon's boot reconcile then detaches its session and keeps its binding.
+    const rebooted = (f: ReturnType<typeof fixture>) => {
+      db.prepare("UPDATE sessions SET status='detached' WHERE id=?").run(f.source.id);
+      setup.sessionRegistry.updateBinding(f.node.id, { tmuxSession: f.source.sessionName, tmuxPane: "%1" });
+    };
+    const reviewed = async (f: ReturnType<typeof fixture>) => {
+      const r = await request(f.path + `?snapshotId=${f.refs.snapshotId}&historySessionId=${f.refs.historySessionId}`);
+      return { status: r.status, body: await r.json() as Record<string, any> };
+    };
+    const seatRecords = (f: ReturnType<typeof fixture>) => ({
+      sessions: db.prepare("SELECT * FROM sessions WHERE node_id=? ORDER BY id").all(f.node.id),
+      binding: db.prepare("SELECT * FROM bindings WHERE node_id=?").all(f.node.id),
+      snapshot: db.prepare("SELECT * FROM snapshots WHERE id=?").get(f.snapshot.id),
+    });
+
+    it.each([
+      ["its socket is gone", "error connecting to /tmp/tmux-1000/default (No such file or directory)"],
+      ["nothing listens on its socket", "no server running on /tmp/tmux-1000/default"],
+    ])("resumes the chosen original when %s, keeping its identity and the snapshot", async (_label, cause) => {
+      const f = fixture(); rebooted(f); noServer(cause);
+      const snapshotBefore = db.prepare("SELECT * FROM snapshots WHERE id=?").get(f.snapshot.id);
+      const { status, body } = await reviewed(f);
+      expect(status).toBe(200);
+      const create = vi.mocked(setup.tmuxAdapter.createSession);
+      const native = vi.spyOn(ClaudeResumeAdapter.prototype, "resume").mockImplementation(async () => { live.original = true; return { ok: true }; });
+      const args = apply(f, body.revision);
+      const r = await request(f.path, args); const out = await r.json() as Record<string, any>;
+      expect(out).toMatchObject({ ok: true, code: "resumed", sourceSessionId: f.source.id, resultSessionId: expect.any(String) });
+      expect(r.status).toBe(200);
+      // The review said so beforehand: no server, so no agent of this seat is present and the record decides.
+      expect(body).toMatchObject({ observed: { state: "transport_unavailable", serverMissing: true }, currentConversation: { state: "same", basis: "record" } });
+      // The ordinary creation path, under the seat's own address; the route itself starts no terminal server.
+      expect(create).toHaveBeenCalledOnce(); expect(create.mock.calls[0]![0]).toBe(f.source.sessionName);
+      expect(setup.tmuxAdapter.startServer).not.toHaveBeenCalled();
+      expect(native).toHaveBeenCalledOnce(); expect(native.mock.calls[0]![2]).toBe(token);
+      expect(db.prepare("SELECT node_id, session_name, status FROM sessions WHERE id=?").get(out.resultSessionId))
+        .toEqual({ node_id: f.node.id, session_name: f.source.sessionName, status: "running" });
+      expect(db.prepare("SELECT * FROM snapshots WHERE id=?").get(f.snapshot.id)).toEqual(snapshotBefore);
+      expect(JSON.stringify(out)).not.toContain(token);
+    });
+
+    it("leaves a terminal server it can't read unknown: nothing starts or changes, and the refusal doesn't suggest an occupant", async () => {
+      const f = fixture(); rebooted(f); noServer("error connecting to /tmp/tmux-1000/default (Permission denied)");
+      const { status, body } = await reviewed(f);
+      expect(status).toBe(200);
+      const before = seatRecords(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      const r = await request(f.path, apply(f, body.revision)); const out = await r.json() as Record<string, any>;
+      expect(r.status).toBe(409);
+      expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
+      expect(seatRecords(f)).toEqual(before);
+      expect(out).toMatchObject({ ok: false, partial: true, code: "transport_unavailable",
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+      expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.source.sessionName });
+      expect(body.currentConversation).toMatchObject({ state: "unknown" });
+    });
+
+    it("still starts nothing when the terminal server's probe fails outright, and says it couldn't check the terminal", async () => {
+      const f = fixture(); rebooted(f);
+      setup.tmuxAdapter.probeSession = vi.fn(async () => { throw new Error("error connecting to /tmp/tmux-1000/default (Permission denied)"); });
+      const { status, body } = await reviewed(f);
+      expect(status).toBe(200);
+      const before = seatRecords(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      const r = await request(f.path, apply(f, body.revision)); const out = await r.json() as Record<string, any>;
+      expect(r.status).toBe(409);
+      expect(out).toMatchObject({ ok: false, partial: true, code: "unverified" });
+      expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
+      expect(seatRecords(f)).toEqual(before);
+      expect(out.message).toBe("This seat's terminal couldn't be checked, so whether an agent runs there isn't known. No resume was started.");
+    });
+  });
+
   it("names the missing fresh native evidence after a reported successful resume", async () => {
     const f = fixture(); const b = await review(f);
     vi.spyOn(ClaudeResumeAdapter.prototype, "resume").mockImplementation(async () => {

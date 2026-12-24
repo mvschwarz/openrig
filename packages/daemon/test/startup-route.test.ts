@@ -330,6 +330,17 @@ describe("startup consent and effect boundary", () => {
     expect(await response.json()).toMatchObject({ ok: false, code: "transport_unavailable" });
     expect(launch).not.toHaveBeenCalled();
   });
+  it.each([
+    ["isn't running", "error connecting to /tmp/tmux-1000/default (No such file or directory)",
+      { serverMissing: true, detail: "The terminal server isn't running, so this seat has no open terminal. Start/resume can create one; it cannot overwrite an existing terminal." }],
+    ["can't be read", "error connecting to /tmp/tmux-1000/default (Permission denied)",
+      { detail: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. Start/resume can attempt atomic creation; it cannot overwrite an existing terminal." }],
+  ])("says in the seat list when the terminal server %s", async (_label, cause, said) => {
+    const { rig } = seat();
+    vi.mocked(setup.tmuxAdapter.probeSession).mockResolvedValue({ state: "transport_unavailable", cause });
+    const observed = (await (await setup.app.request(`/api/startup/${rig.id}`)).json()).seats[0].observed;
+    expect(observed).toEqual({ state: "transport_unavailable", sessionName: "operator-agent@selected", ...said });
+  });
   it("serializes repeated fresh requests and passes exact scope to the existing lifecycle", async () => {
     const { rig, node } = seat(); const revision = startupRevision(db, node);
     let finish!: (value: never) => void;

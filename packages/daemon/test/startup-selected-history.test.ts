@@ -411,6 +411,45 @@ describe("selected-history startup", () => {
     expect(JSON.stringify(result)).not.toContain(tokenA);
   });
 
+  describe("with no terminal server running, as after a reboot before anything has started it", () => {
+    const claudeSeat = () => {
+      setup = createTestApp(db, { listProcesses: async () => [
+        { pid: 1234, ppid: 1, command: "zsh" },
+        { pid: 1235, ppid: 1234, command: `claude --resume ${tokenA}` },
+      ], appDeps: { terminalBearerToken: "terminal-test-token" } });
+      setup.tmuxAdapter.listPanes = vi.fn(async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }]);
+      setup.tmuxAdapter.getPanePid = vi.fn(async () => 1234);
+      setup.tmuxAdapter.getPaneCommand = vi.fn(async () => "claude");
+      return fixture(false, "claude-code");
+    };
+    const noServer = (cause: string) => { setup.tmuxAdapter.probeSession = vi.fn(async () => ({ state: "transport_unavailable" as const, cause })); };
+
+    it("resumes the selected history in a new terminal of its own", async () => {
+      const f = claudeSeat(); noServer("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+      const { response: reviewed, body } = await review(f);
+      expect(reviewed.status).toBe(200);
+      const native = vi.spyOn(ClaudeResumeAdapter.prototype, "resume").mockResolvedValue({ ok: true });
+      const response = await request(f.path, { action: "resume", ...f.refs, revision: body.revision });
+      const result = await response.json() as Record<string, unknown>;
+      expect(result).toMatchObject({ ok: true, sourceSessionId: f.old.id, resultSessionId: expect.any(String), code: "resumed" });
+      expect(response.status).toBe(200);
+      expect(vi.mocked(setup.tmuxAdapter.createSession)).toHaveBeenCalledOnce();
+      expect(native.mock.calls[0]![2]).toBe(tokenA);
+      expect(body.observed).toEqual({ state: "transport_unavailable", sessionName: f.active.sessionName, serverMissing: true });
+    });
+
+    it("starts nothing when the terminal server can't be read, and doesn't call the seat running", async () => {
+      const f = claudeSeat(); noServer("error connecting to /tmp/tmux-1000/default (Permission denied)");
+      const { body } = await review(f);
+      const launch = vi.spyOn(setup.restoreOrchestrator, "launchSingleNode");
+      const response = await request(f.path, { action: "resume", ...f.refs, revision: body.revision });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, code: "transport_unavailable",
+        message: "The terminal server couldn't be reached, so whether this seat has an open terminal isn't known. No resume was started." });
+      expect(launch).not.toHaveBeenCalled(); expect(setup.tmuxAdapter.createSession).not.toHaveBeenCalled();
+    });
+  });
+
   it("passes older A through pod-aware startup and keeps native refusal uncertain", async () => {
     const adapter = { runtime: "codex", listInstalled: vi.fn(async () => []),
       project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
