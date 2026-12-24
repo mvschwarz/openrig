@@ -1201,7 +1201,11 @@ moves alone with `rig provider switch --seat` (above).
    - Check you can read each subscription's usage, and name any you can't.
 2. **Read before deciding.**
    - Use `rig provider status --all-hosts --json` (add `--refresh` for fresh native readings). Each allowance has
-     its windows, reset times and when it was observed, and when it was last observed exhausted.
+     its windows, reset times and when it was observed, and when it was last observed exhausted. Usage windows are
+     off by default (`rig config set provider.usage_windows true`), and `--refresh` reads each machine's daemon login
+     (its Codex login's windows and its Claude login's identity), not every saved profile.
+   - **The display doesn't hold anything:** usage windows show the allowance. What parks a seat at its limit is the
+     seat's own limit signal, and only a Claude seat's stated reset moves its retry to that time.
    - **One allowance seen on two machines is one allowance:** never add its headroom twice.
    - **A stale reading** is usable only with its age recorded, or after a refresh.
    - **An unknown or unavailable reading is never observed room.**
