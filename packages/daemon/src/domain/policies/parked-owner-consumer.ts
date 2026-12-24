@@ -31,6 +31,7 @@ import { parkContinuationPreview } from "../park-wake-text.js";
 
 /** Structural view of the shipped SeatParkedDiagnosis (parked-query.ts). */
 export interface ParkedSeatDiagnosisView {
+  seatNodeId?: string;
   sessionName: string;
   parked: boolean | "indeterminate";
   /** `since`: when the seat's arbitrated state last changed, so for a stopped seat, when it began waiting. */
@@ -60,6 +61,8 @@ export interface RowTransitionView {
 export interface ParkedOwnerConsumerDeps {
   /** The shipped rig-scoped diagnosis (diagnoseRigParked), adapter-constructed. */
   diagnoseRig: (rigName: string) => { seats: ParkedSeatDiagnosisView[] } | null;
+  /** Fresh single-seat diagnosis (diagnoseSeatParked) for rechecking row states and hold health after yields. */
+  diagnoseSeat?: (seat: { seatNodeId: string; sessionName: string }) => ParkedSeatDiagnosisView | null;
   /** Bounded outcomes for rotation and best-effort reporting; missing history cannot veto input. */
   history: {
     listForJob: (jobId: string, limit: number) => WatchdogHistoryEntry[];
@@ -822,49 +825,62 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               // #5289: an idle seat whose only work is healthy held row(s) waiting on another open agent task is not
               // parked/unhealthy, yet may still have independent work while the dependency remains. Skip prompts,
               // usage limits, unknown activity, external events, people, and other recorded gates.
-              const dependencyWaitCandidate =
+              const isDependencyWaitCandidate = (s: ParkedSeatDiagnosisView): boolean =>
                 deps.rows.readDependencyWait !== undefined &&
-                seat.activity.value === "idle-at-prompt" &&
-                seat.activity.needsInput.count === 0 &&
-                !/usage.?limit/i.test(seat.activity.needsInput.reason ?? "") &&
-                seat.obligations.items.length === 0 &&
-                seat.obligations.held.length > 0 &&
-                seat.obligations.held.every((h) => h.healthy === true);
-              if (!dependencyWaitCandidate) return undefined;
+                s.parked === false &&
+                s.activity.value === "idle-at-prompt" &&
+                s.activity.needsInput.count === 0 &&
+                !/usage.?limit/i.test(s.activity.needsInput.reason ?? "") &&
+                s.obligations.items.length === 0 &&
+                s.obligations.held.length > 0 &&
+                s.obligations.held.every((h) => h.healthy === true);
+              if (!isDependencyWaitCandidate(seat)) return undefined;
 
-              const heldIds = new Set(seat.obligations.held.map((h) => h.qitemId));
-              const freshOpen = deps.rows.listOpenIds(seat.sessionName);
+              // Recheck current obligation states and hold health after any between-seat yield: a diagnosed held row
+              // can unpark to pending/in-progress or lose a healthy wake while retaining its open ID.
+              let currentSeat = seat;
+              if (deps.diagnoseSeat !== undefined && seat.seatNodeId !== undefined) {
+                let freshSeat: ParkedSeatDiagnosisView | null = null;
+                try { freshSeat = deps.diagnoseSeat({ seatNodeId: seat.seatNodeId, sessionName: seat.sessionName }); } catch { freshSeat = null; }
+                if (!freshSeat || !isDependencyWaitCandidate(freshSeat)) return undefined;
+                currentSeat = freshSeat;
+              }
+
+              const heldIds = new Set(currentSeat.obligations.held.map((h) => h.qitemId));
+              const freshOpen = deps.rows.listOpenIds(currentSeat.sessionName);
               if (freshOpen.some((id) => !heldIds.has(id))) return undefined;
               const freshSet = new Set(freshOpen);
               const eligibleWaits: Array<{ wait: DependencyWaitView; transitions: RowTransitionView[]; fp: string }> = [];
-              for (const h of seat.obligations.held) {
+              for (const h of currentSeat.obligations.held) {
                 if (!freshSet.has(h.qitemId)) continue;
+                let rowTransitions: RowTransitionView[] = [];
+                try { rowTransitions = deps.rows.listTransitions(h.qitemId); } catch { /* unreadable history */ }
+                const latestState = rowTransitions.at(-1)?.state;
+                if (latestState !== undefined && latestState !== "blocked") return undefined;
                 let wait: DependencyWaitView | null = null;
                 try { wait = deps.rows.readDependencyWait!(h.qitemId); } catch { /* unreadable wait is skipped */ }
                 if (!wait) continue;
-                let rowTransitions: RowTransitionView[] = [];
-                try { rowTransitions = deps.rows.listTransitions(wait.qitemId); } catch { /* unreadable history */ }
                 eligibleWaits.push({ wait, transitions: rowTransitions, fp: dependencyWaitFingerprint(wait) });
               }
               eligibleWaits.sort((a, b) => a.wait.qitemId.localeCompare(b.wait.qitemId));
               if (eligibleWaits.length === 0) return undefined;
 
-              const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+              const generation = deps.occupantGeneration?.(currentSeat.sessionName) ?? null;
               const unreminded = eligibleWaits.filter(
                 ({ wait, transitions: rowTransitions, fp }) =>
-                  !isDependencyWaitSent(rowTransitions, recent, seat.sessionName, generation, wait.qitemId, fp),
+                  !isDependencyWaitSent(rowTransitions, recent, currentSeat.sessionName, generation, wait.qitemId, fp),
               );
               if (unreminded.length === 0) {
-                skipped.push({ seat: seat.sessionName, why: "dependency-wait-unchanged" });
+                skipped.push({ seat: currentSeat.sessionName, why: "dependency-wait-unchanged" });
                 return undefined;
               }
 
               // A healthy waiting seat is not parked: when a delivery/cadence guard defers or excludes a soft
               // reminder (sign-out, compaction, background shell, idle grace, terminal seat, unchanged retention
               // quota, or owner_min_interval_s), return without adding to `skipped` so scans stay quiet like main.
-              if (deps.isTerminalSeat?.(seat.sessionName) === true) return undefined;
+              if (deps.isTerminalSeat?.(currentSeat.sessionName) === true) return undefined;
 
-              const cadence = checkSeatCadenceGuards(seat, true);
+              const cadence = checkSeatCadenceGuards(currentSeat, true);
               if (cadence.why !== null) return undefined;
 
               const namedIds = unreminded.map((u) => u.wait.qitemId);
@@ -872,14 +888,14 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               const primary = unreminded[0]!;
               const primaryRow = primary.wait.qitemId;
               const transitions = primary.transitions;
-              const keyPrefix = `${seat.sessionName}${DEPENDENCY_WAIT_KEY_MARKER}${waitSetHash}`;
-              const queueOnlyWhy = checkQueueOnlySeat(seat, keyPrefix, generation, transitions, primaryRow, DEPENDENCY_WAIT_HELD_PREFIX);
+              const keyPrefix = `${currentSeat.sessionName}${DEPENDENCY_WAIT_KEY_MARKER}${waitSetHash}`;
+              const queueOnlyWhy = checkQueueOnlySeat(currentSeat, keyPrefix, generation, transitions, primaryRow, DEPENDENCY_WAIT_HELD_PREFIX);
               if (queueOnlyWhy) {
-                skipped.push({ seat: seat.sessionName, why: queueOnlyWhy });
+                skipped.push({ seat: currentSeat.sessionName, why: queueOnlyWhy });
                 return undefined;
               }
 
-              const retention = readRetentionState(seat.sessionName);
+              const retention = readRetentionState(currentSeat.sessionName);
               const priorFailed = [...transitions].reverse().find((t) => {
                 const note = t.transitionNote;
                 if (!note || !note.startsWith(DEPENDENCY_WAIT_FAILED_PREFIX)) return false;
@@ -893,10 +909,10 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 return undefined;
               }
 
-              const interval = checkOwnerMinInterval(seat, generation, knownRows, false);
+              const interval = checkOwnerMinInterval(currentSeat, generation, [...heldIds], false);
               if (interval.blocked) return undefined;
               if (interval.minIntervalS > 0) {
-                const retryAt = latestDependencyWaitRetryAttemptAt(seat.sessionName, generation, unreminded, recent);
+                const retryAt = latestDependencyWaitRetryAttemptAt(currentSeat.sessionName, generation, unreminded, recent);
                 if (retryAt !== null && nowMs() - retryAt < interval.minIntervalS * 1000) return undefined;
               }
 

@@ -135,6 +135,7 @@ function createHarness(opts: {
         { seatNodeId: "node-owner", sessionName: OWNER },
         ...(opts.includeReviewerInRig ? [{ seatNodeId: "node-reviewer", sessionName: REVIEWER }] : []),
       ]) as never,
+    diagnoseSeat: (seat) => diagnoseSeatParked(parkedDeps, seat) as never,
     history: {
       listForJob: (jobId, limit) => history.listForJob(jobId, limit),
       countForJob: (jobId) => history.countForJob(jobId),
@@ -1089,5 +1090,127 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     h.advance(2 * 60_000);
     expect((await h.tick()).outcome).toMatchObject({ action: "skip", reason: "dependency_wait_unchanged" });
     expect(h.deliveries).toHaveLength(2);
+  });
+
+  it("rechecks held-row states and hold health after a between-seat yield while preserving mixed healthy holds", async () => {
+    const setupYieldRace = async (opts: {
+      withoutDiagnoseSeat?: boolean;
+      mutateDuringYield: (repo: QueueRepository, ids: { secondId: string; dep2Id: string }) => void;
+    }) => {
+      const FIRST = "aaa-lead@demo";
+      let mutated = false;
+      const h = make({
+        extraDeps: {
+          diagnoseRig: () =>
+            diagnoseRigParked(
+              {
+                getSeatState: (seatNodeId) =>
+                  seatNodeId === "node-first"
+                    ? seatState("node-first", "working")
+                    : seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 10 * 60_000).toISOString()),
+                listOpenObligations: (destination, limit) => ({ rows: h.repo.listOpenObligations(destination, limit), limit }),
+                getParkWake: (qitemId) => h.repo.getParkWakeStatus(qitemId),
+                servedByOwnReminder: (qitemId) => h.repo.parkWakeServedByOwnReminder(qitemId),
+              },
+              [
+                { seatNodeId: "node-first", sessionName: FIRST },
+                { seatNodeId: "node-owner", sessionName: OWNER },
+              ],
+            ) as never,
+          ...(opts.withoutDiagnoseSeat ? { diagnoseSeat: undefined } : {}),
+          terminalServerUnreachable: (session) => {
+            // Runs synchronously for FIRST before the setImmediate yield to OWNER.
+            if (session === FIRST && !mutated) {
+              mutated = true;
+              setImmediate(() => opts.mutateDuringYield(h.repo, ids));
+            }
+            return false;
+          },
+        },
+      });
+      const firstWait = await createBlockedOnTask(h.repo, {
+        waitingSummary: "Wait on review",
+        continuation: "merge once approved",
+      });
+      const secondWait = await createBlockedOnTask(h.repo, {
+        waitingSummary: "Wait on second task",
+        depOwner: PEER,
+        continuation: "run integration",
+      });
+      const ids = { secondId: secondWait.waitingId, dep2Id: secondWait.depId };
+      return { h, firstWait, secondWait };
+    };
+
+    // 1. Second held row unparks to pending during the between-seat yield (with diagnoseSeat):
+    //    must defer the soft reminder because actionable work now exists.
+    const unparked = await setupYieldRace({
+      mutateDuringYield: (repo, { dep2Id }) => {
+        repo.update({ qitemId: dep2Id, actorSession: PEER, state: "done", closureReason: "no-follow-on" });
+      },
+    });
+    expect(unparked.h.repo.getById(unparked.secondWait.waitingId)?.state).toBe("blocked");
+    const unparkedRes = await unparked.h.tick();
+    expect(unparked.h.repo.getById(unparked.secondWait.waitingId)?.state).toBe("pending");
+    expect(unparkedRes.outcome.action).toBe("skip");
+    expect(unparked.h.deliveries).toHaveLength(0);
+
+    // 2. Same blocked -> pending yield race without diagnoseSeat wired: transition-state fallback still defers.
+    const unparkedFallback = await setupYieldRace({
+      withoutDiagnoseSeat: true,
+      mutateDuringYield: (repo, { dep2Id }) => {
+        repo.update({ qitemId: dep2Id, actorSession: PEER, state: "done", closureReason: "no-follow-on" });
+      },
+    });
+    const fallbackRes = await unparkedFallback.h.tick();
+    expect(unparkedFallback.h.repo.getById(unparkedFallback.secondWait.waitingId)?.state).toBe("pending");
+    expect(fallbackRes.outcome.action).toBe("skip");
+    expect(unparkedFallback.h.deliveries).toHaveLength(0);
+
+    // 3. Second held row loses its healthy blocker wake during the between-seat yield:
+    //    must defer the soft reminder because the seat now has an unhealthy hold.
+    const unhealthy = await setupYieldRace({
+      mutateDuringYield: (repo, { secondId }) => {
+        // Clear blocker reference without unparking so the held row becomes unhealthy.
+        repo.db.prepare("UPDATE queue_items SET blocked_on = NULL WHERE qitem_id = ?").run(secondId);
+      },
+    });
+    const unhealthyRes = await unhealthy.h.tick();
+    expect(unhealthy.h.repo.getById(unhealthy.secondWait.waitingId)?.blockedOn).toBeNull();
+    expect(unhealthyRes.outcome.action).toBe("skip");
+    expect(unhealthy.h.deliveries).toHaveLength(0);
+
+    // 4. Positive control: mixed healthy holds (open-task wait + healthy external: hold) unchanged across
+    //    the between-seat yield still send the neutral mixed-hold reminder.
+    const FIRST = "aaa-lead@demo";
+    const mixed = make({
+      extraDeps: {
+        diagnoseRig: () =>
+          diagnoseRigParked(
+            {
+              getSeatState: (seatNodeId) =>
+                seatNodeId === "node-first"
+                  ? seatState("node-first", "working")
+                  : seatState("node-owner", "idle-at-prompt", new Date(Date.now() - 10 * 60_000).toISOString()),
+              listOpenObligations: (destination, limit) => ({ rows: mixed.repo.listOpenObligations(destination, limit), limit }),
+              getParkWake: (qitemId) => mixed.repo.getParkWakeStatus(qitemId),
+              servedByOwnReminder: (qitemId) => mixed.repo.parkWakeServedByOwnReminder(qitemId),
+            },
+            [
+              { seatNodeId: "node-first", sessionName: FIRST },
+              { seatNodeId: "node-owner", sessionName: OWNER },
+            ],
+          ) as never,
+      },
+    });
+    const { waitingId } = await createBlockedOnTask(mixed.repo, { continuation: "merge once approved" });
+    const ext = await mixed.repo.create({ sourceSession: "lead@demo", destinationSession: OWNER, summary: "Watch release", body: "watch", nudge: false });
+    mixed.repo.claim({ qitemId: ext.qitemId, destinationSession: OWNER });
+    mixed.repo.update({ qitemId: ext.qitemId, actorSession: OWNER, state: "blocked", blockedOn: "external:release-window" });
+
+    const mixedRes = await mixed.tick();
+    expect(mixedRes.outcome.action).toBe("send");
+    expect(mixed.deliveries).toHaveLength(1);
+    expect(mixed.deliveries[0]!.message).toContain(waitingId);
+    expect(mixed.deliveries[0]!.message).toContain("no actionable work; this held task is waiting on another open task");
   });
 });
