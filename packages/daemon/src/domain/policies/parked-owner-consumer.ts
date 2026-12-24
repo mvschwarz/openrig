@@ -403,7 +403,8 @@ function formatDependencyWaitMessage(waits: DependencyWaitView[], allWorkNamed: 
     + `${lines.join("\n")}\n`
     + `Can anything go ahead while ${plural ? "these dependencies remain" : "this dependency remains"}? `
     + `Leave everything waiting if not — you decide. `
-    + `${unchangedClause}; this reminder is sent once while the wait is unchanged.`;
+    + `${unchangedClause}; this reminder is sent once per occupant while the wait is unchanged. `
+    + `If an unreadable occupant identity becomes known, one more reminder may be sent.`;
 }
 
 /** The key sits immediately after the prefix, delimited by ';', ' (' or EOL —

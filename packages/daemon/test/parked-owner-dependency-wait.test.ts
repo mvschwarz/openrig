@@ -1058,7 +1058,7 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(plan).not.toContain("TEMP B-TREE");
   });
 
-  it("sends at most once when occupantGeneration is null instead of repeating every scan", async () => {
+  it("stays quiet with an unknown identity, allowing one extra reminder when identity becomes readable", async () => {
     const h = make();
     h.setGeneration(OWNER, null);
     await createBlockedOnTask(h.repo, { continuation: "merge once reviewed" });
@@ -1067,6 +1067,7 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     const first = await h.tick();
     expect(first.outcome.action).toBe("send");
     expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]?.message).toContain("If an unreadable occupant identity becomes known, one more reminder may be sent.");
 
     // Next 6 scans across 12 minutes stay quiet (no repeat sends, no history noise).
     for (let i = 0; i < 6; i++) {
@@ -1077,7 +1078,7 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     }
     expect(h.deliveries).toHaveLength(1);
 
-    // If a known occupant generation later appears (e.g. handover/recovery), that occupant gets its one reminder and then stays quiet.
+    // Identity recovery is an explicit exception, even without proving that the actual occupant changed.
     h.setGeneration(OWNER, "gen-owner-known");
     h.advance(2 * 60_000);
     expect((await h.tick()).outcome.action).toBe("send");
@@ -1386,5 +1387,51 @@ describe("#5289: idle owner whose only work waits on another open task", () => {
     expect(sent.outcome.action).toBe("send");
     expect(h.deliveries).toHaveLength(1);
     expect(h.deliveries[0]!.message).toContain(waitingId);
+  });
+
+  it("does not remind a timer-held owner when a deeper blocker-loop read is unavailable", async () => {
+    const h = make({ contextYaml: "  owner_min_interval_s: 0\n" });
+    const { waitingId, depId } = await createBlockedOnTask(h.repo, {
+      wakeAfterSeconds: 3600,
+      continuation: "resume after dependency",
+    });
+    const deeper = await h.repo.create({
+      sourceSession: REVIEWER,
+      destinationSession: PEER,
+      summary: "Dependency's own work",
+      body: "Finish the second-hop task",
+      nudge: false,
+    });
+    h.repo.claim({ qitemId: deeper.qitemId, destinationSession: PEER });
+    h.repo.update({ qitemId: depId, actorSession: REVIEWER, state: "blocked", blockedOn: deeper.qitemId });
+    const isPersonAddress = h.repo.isPersonAddress.bind(h.repo);
+    const lookup = vi.spyOn(h.repo, "isPersonAddress").mockImplementation(value => {
+      if (value === deeper.qitemId) throw new Error("person lookup unavailable");
+      return isPersonAddress(value);
+    });
+    try {
+      const diag = h.diagnoseOwner();
+      expect(diag.parked).toBe(false);
+      expect(diag.obligations.held).toEqual([expect.objectContaining({
+        qitemId: waitingId,
+        healthy: true,
+        wake: expect.objectContaining({ kind: "timer", live: true, blockerLoopUnavailable: true }),
+      })]);
+      // The direct wait remains readable, so its own catch cannot mask removal of the loop-unavailable guard.
+      expect(h.repo.dependencyWaitView(waitingId)).toMatchObject({
+        qitemId: waitingId,
+        dependency: { qitemId: depId, state: "blocked", owner: REVIEWER },
+      });
+      expect((await h.tick()).outcome.action).toBe("skip");
+      expect(h.deliveries).toHaveLength(0);
+    } finally {
+      lookup.mockRestore();
+    }
+
+    // Same healthy timer and dependency, now readable: normal reminder delivery remains possible.
+    expect(h.diagnoseOwner().obligations.held[0]?.wake?.blockerLoopUnavailable).toBeUndefined();
+    expect((await h.tick()).outcome.action).toBe("send");
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]?.message).toContain(waitingId);
   });
 });
