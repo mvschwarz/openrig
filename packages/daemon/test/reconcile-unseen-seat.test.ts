@@ -6,6 +6,7 @@ import type Database from "better-sqlite3";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import * as reconcilerModule from "../src/domain/reconciler.js";
 import { Reconciler } from "../src/domain/reconciler.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
@@ -131,6 +132,9 @@ describe("startup reconcile: a seat on a tmux server this daemon can't see", () 
   });
 });
 
+const { otherHomeSessionNotice } = reconcilerModule as typeof reconcilerModule & {
+  otherHomeSessionNotice: (other: { sessionName: string; home: string }, opts: { stillRunsElsewhere: boolean; nativeWindows: boolean }) => string };
+
 // Every OpenRig home names a seat's session the same way (`advisor-lead@kernel` in each home's kernel), so a daemon on a tmux
 // server another home also uses can find that home's session under its own seat's name. Taking it for its own seat would have
 // this home's kernel read as running on the other home's agents and type into them. The OPENRIG_HOME in the session's own
@@ -164,6 +168,7 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
 
   /** A server that shows the seat's session name, started by `owner` (the OPENRIG_HOME in that session's own environment). */
   const serverWith = (owner: () => string | undefined) => {
+    // An owner that throws is an environment that can't be read.
     const getSessionEnv = vi.fn(async (_session: string, _key: string) => owner());
     return { getSessionEnv, tmux: { probeSession: async () => ({ state: "present" as const }), getSessionEnv } as unknown as TmuxAdapter };
   };
@@ -193,13 +198,44 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
     ["this home's, spelled through a symlink", (b: string) => { const link = `${b}-link`; if (process.platform !== "win32") fs.symlinkSync(b, link); return process.platform === "win32" ? b : link; }],
     ["one naming no home", () => undefined],
     ["one naming a home that isn't here", (b: string) => path.join(path.dirname(b), "moved-away")],
-  ] as Array<[string, (b: string) => string | undefined]>)("%s stays this seat, as before", async (_which, owner) => {
+    ["one whose environment can't be read", () => new Error("Cannot read the session's launch environment.")],
+  ] as Array<[string, (b: string) => string | undefined | Error]>)("%s stays this seat, as before", async (_which, owner) => {
     const value = owner(path.join(homes, "b"));
-    const { tmux } = serverWith(() => value);
+    const { tmux } = serverWith(() => { if (value instanceof Error) throw value; return value; });
     const result = await reconcile(tmux, afterReboot);
     expect(result).toMatchObject({ checked: 1, detached: 0, unseen: [] });
     expect(result.otherHome).toBeUndefined();
     expect(status()).toBe("running");
+  });
+
+  // A case-insensitive volume (macOS's default), a firmlink or a bind mount: two spellings of one folder, which realpath keeps
+  // apart. Modelled on Linux by making the other spelling exist as the same folder (same dev and ino) through stubs, since a
+  // case-sensitive volume can't show it and a symlink is already resolved.
+  it("this home spelled another way, the same folder underneath, stays this seat", async () => {
+    const b = path.join(homes, "b"), spelled = path.join(homes, "B");
+    const exists = fs.existsSync, stat = fs.statSync;
+    vi.spyOn(fs, "existsSync").mockImplementation((p) => p === spelled || exists(p));
+    vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, o?: fs.StatSyncOptions) => stat(p === spelled ? b : p, o)) as unknown as typeof fs.statSync);
+    const { tmux } = serverWith(() => spelled);
+    let result: Awaited<ReturnType<typeof reconcile>>;
+    try { result = await reconcile(tmux, afterReboot); } finally { vi.restoreAllMocks(); }
+    expect(result).toMatchObject({ checked: 1, detached: 0, unseen: [] });
+    expect(result.otherHome).toBeUndefined();
+    expect(status()).toBe("running");
+  });
+
+  it("the startup log gives the isolation step only for a seat it detached; an unseen one is pointed to its own line", () => {
+    expect(typeof otherHomeSessionNotice).toBe("function");
+    const other = { sessionName: "advisor-lead@kernel", home: "/homes/a" };
+    const lead = "startup reconcile: the tmux session advisor-lead@kernel on this daemon's tmux server was started by another OpenRig "
+      + "home (/homes/a), so it isn't this home's seat; this home's seat is treated as not on this server.";
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: false })).toBe(`${lead} Every home uses the same `
+      + "session names, so two homes on one tmux server can't both run this seat. Give this home its own tmux server: rig config set "
+      + "terminal.tmux_server isolated, then restart the daemon.");
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: true, nativeWindows: false })).toBe(`${lead} Its last observed process `
+      + "still runs, so this home's seat is on another tmux server: the line for it below says what to do.");
+    expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: true })).toBe(`${lead} Every home uses the same `
+      + "session names, so two homes on one tmux server can't both run this seat. Run one of the two homes at a time on this machine.");
   });
 
   it("reads no session environment without the home (the reconciles a running daemon makes for one seat)", async () => {

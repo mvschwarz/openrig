@@ -101,7 +101,7 @@ import { RigSpecExporter } from "./domain/rigspec-exporter.js";
 import { PodRepository } from "./domain/pod-repository.js";
 import { RigSpecPreflight } from "./domain/rigspec-preflight.js";
 import { RigInstantiator } from "./domain/rigspec-instantiator.js";
-import { Reconciler } from "./domain/reconciler.js";
+import { otherHomeSessionNotice, Reconciler } from "./domain/reconciler.js";
 import { PackageRepository } from "./domain/package-repository.js";
 import { InstallRepository } from "./domain/install-repository.js";
 import { InstallEngine } from "./domain/install-engine.js";
@@ -712,9 +712,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
   // Select before reconciliation: a surviving old server must stay reachable
   // while a requested move to another server waits for those seats to stop.
+  const tmuxSetting = new ContextPackSettingsStore().resolveOne("terminal.tmux_server");
+  const { kernelAlreadyManaged, kernelBootSkipReason } = await import("./domain/kernel-boot.js");
   const tmuxSelection = opts?.tmuxExec || opts?.argvExec ? undefined : await selectTmuxServer({
     home: OPENRIG_HOME,
-    mode: new ContextPackSettingsStore().resolveOne("terminal.tmux_server").value as TmuxServerMode,
+    mode: tmuxSetting.value as TmuxServerMode,
+    // Only the setting's own default lets a new home isolate itself beside another home's seats; a value a person set wins.
+    modeIsDefault: tmuxSetting.source === "default",
+    // The boot below will create this home's kernel for the first time (the same skip the kernel boot reads).
+    firstKernelBoot: kernelBootSkipReason(false) === null && !kernelAlreadyManaged(rigRepo),
     persist: dbPath !== ":memory:",
     registeredSessions: (db.prepare(`
       SELECT DISTINCT tmux_session AS name FROM bindings
@@ -1262,10 +1268,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       for (const other of result.otherHome ?? []) {
         try {
           // eslint-disable-next-line no-console
-          console.warn(`startup reconcile: the tmux session ${other.sessionName} on this daemon's tmux server was started by another OpenRig`
-            + ` home (${other.home}), so it isn't this home's seat; this home's seat is treated as not on this server. Every home uses the`
-            + ` same session names, so two homes on one tmux server can't both run this seat. Give this home its own tmux server:`
-            + ` rig config set terminal.tmux_server isolated, then restart the daemon.`);
+          console.warn(otherHomeSessionNotice(other, {
+            stillRunsElsewhere: result.unseen.some((u) => u.sessionId === other.sessionId), nativeWindows: process.platform === "win32" }));
         } catch { /* logging must never throw */ }
       }
       reconcileDetached += result.detached;
@@ -1809,6 +1813,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
+      ...(tmuxSelection?.automatic && tmuxSelection.note ? { tmuxServerNote: tmuxSelection.note } : {}),
     });
     try {
       // eslint-disable-next-line no-console

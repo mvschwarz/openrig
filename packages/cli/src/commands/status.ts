@@ -137,6 +137,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         error?: string;
         last_boot_failure?: { state: string; detail: string | null; at: string | null } | null;
         sign_in_unconfirmed?: string;
+        tmux_server_note?: string;
       }>("/api/kernel/status").catch(() => null),
     ]);
     // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work.
@@ -145,6 +146,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
     const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
       ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
+    // This home chose a tmux server of its own at its first kernel boot, beside another home's seats: why, and how to undo it.
+    const tmuxServerNote = kernelRes?.status === 200 && typeof kernelRes.data?.tmux_server_note === "string" && kernelRes.data.tmux_server_note
+      ? kernelRes.data.tmux_server_note : null;
 
     if (json) {
       let workspaceRoot: { value: string | number | boolean; source: string } | null = null;
@@ -160,6 +164,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ? await checkKernelAttention(client) : null;
       const kernel = kernelRes && kernelRes.status === 200 && kernelRes.data?.kernel_state
         ? { state: kernelRes.data.kernel_state, ...(kernelFailure ? { detail: kernelFailure.detail } : {}), lastBootFailure: kernelRes.data.last_boot_failure ?? null,
+          ...(tmuxServerNote ? { tmuxServerNote } : {}),
           ...(signInNote ? { claudeSignIn: kernelSignInConfirmed(attention?.signIn) ? "confirmed" : "unconfirmed", signInUnconfirmed: signInNote } : {}),
           ...(attention && (attention.attention.length || attention.unknown.length || attention.signIn) ? { attention } : {}) }
         : { state: kernelRes && kernelRes.status === 503 ? "not_tracked" : "unknown", lastBootFailure: null };
@@ -194,6 +199,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ? `Kernel: started, Claude sign-in unconfirmed (kernel_state=${kernelRes.data.kernel_state}; boots on daemon-start; distinct from daemon health)`
         : `Kernel: ${kernelRes.data.kernel_state} (boots on daemon-start; distinct from daemon health)`);
       if (signInOpen) console.log(`  ${signInNote}`);
+      if (tmuxServerNote) console.log(`  ${tmuxServerNote}`);
       if (kernelFailure) {
         for (const line of (kernelFailure.detail ?? "The daemon recorded no reason; its log (daemon.log in the OpenRig home) has the boot's lines.").split("\n")) {
           if (line.trim()) console.log(`  ${line.trim()}`);

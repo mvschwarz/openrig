@@ -2,7 +2,9 @@
 
 `terminal.tmux_server` controls where the daemon creates and reads managed seats.
 It accepts `inherit` (the default) or `isolated`. The environment override is
-`OPENRIG_TMUX_SERVER`.
+`OPENRIG_TMUX_SERVER`. One exception to the default: a new home whose first kernel
+boot finds another OpenRig home's seats on the server it would inherit gives itself
+an isolated server (see [Two instances on one machine](#two-instances-on-one-machine)).
 
 To keep managed seats out of your personal `tmux ls`, set this before starting a
 new instance, or before a deliberate restart of an existing daemon:
@@ -271,15 +273,30 @@ apply; start from a shell without selectors for another running instance.
 
 Without isolation, two homes started from the same environment (two plain shells,
 or two shells in one tmux) share one tmux server, and every home names a seat's
-session the same way: each home's kernel has an `advisor-lead@kernel`. The second
-home's seats then can't start there. The launch fails and says which home's
-session holds the name; for the kernel, `rig status` shows that reason under
-`Kernel: bootstrap_failed`, and the daemon log has it on its
-`kernel-boot: tracker-state=bootstrap_failed` line. Isolate that home and restart
-its daemon, and its kernel boots on its own server; the other home's seats aren't
-touched. Every seat session OpenRig starts carries its home's `OPENRIG_HOME` in its
-own tmux environment, and a starting daemon doesn't take a session that another
-home started for one of its own seats: that seat reads as not on this server.
+session the same way: each home's kernel has an `advisor-lead@kernel`. Every seat
+session OpenRig starts carries its home's `OPENRIG_HOME` in its own tmux
+environment, which is how one home tells another's sessions apart.
+
+A new home that nobody has set `terminal.tmux_server` for isolates itself at its
+first kernel boot when the server it would inherit already runs another home's
+seats: at least one session there names another existing OpenRig home. Its kernel
+then starts on a server of its own, the other home's seats aren't touched, and the
+home keeps that server at later starts. The daemon log says so on a `[tmux]` line,
+and `rig status` under its `Kernel:` line: why, and how to undo it. To undo it, run
+`rig config set terminal.tmux_server inherit`; it applies at a daemon restart once
+the home's seats are stopped, like any change of server. A value you set, in
+`config.json` or `OPENRIG_TMUX_SERVER`, always wins. A session that names no home,
+or one that can't be read, doesn't count, and a home with seats already registered
+doesn't move. Native Windows (psmux) has no server of a home's own and is unchanged.
+
+When a home still shares the server (it had seats there already, or `inherit` was
+set explicitly), its seats can't start under names another home holds. The launch
+fails and says which home's session holds the name; for the kernel, `rig status`
+shows that reason under `Kernel: bootstrap_failed`, and the daemon log has it on
+its `kernel-boot: tracker-state=bootstrap_failed` line. Isolate that home and
+restart its daemon, and its kernel boots on its own server. A starting daemon
+doesn't take a session that another home started for one of its own seats: that
+seat reads as not on this server.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the

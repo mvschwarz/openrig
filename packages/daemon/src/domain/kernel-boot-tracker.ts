@@ -75,6 +75,9 @@ export interface KernelBootStatus {
   /** Present when the boot started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. The seats
    *  themselves show whether they're signed in. */
   signInUnconfirmed?: string;
+  /** Present when this home's seats run on a tmux server of its own because the home chose it itself at its first kernel
+   *  boot (another home's seats were on the server it would have inherited): why, and how to undo it. */
+  tmuxServerNote?: string;
 }
 
 export interface KernelBootTrackerDeps {
@@ -90,6 +93,8 @@ export interface KernelBootTrackerDeps {
   /** Where the boot's outcome is logged (the daemon log): a boot that fails, or doesn't reach ready in time, says so
    *  there, with its detail. The line at startup only ever reads booting, since the boot runs in the background. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
+  /** Why this home's seats run on a tmux server of its own, when the home chose it itself at its first kernel boot. */
+  tmuxServerNote?: string;
 }
 
 export class KernelBootTracker {
@@ -219,6 +224,7 @@ export class KernelBootTracker {
       lastBootFailure,
       existingRestore: this.existingRestore ? (this.bootstrapInFlight ? "in_progress" : "finished") : null,
       ...(this.signInUnconfirmed ? { signInUnconfirmed: this.signInUnconfirmed } : {}),
+      ...(this.deps.tmuxServerNote ? { tmuxServerNote: this.deps.tmuxServerNote } : {}),
     };
   }
 

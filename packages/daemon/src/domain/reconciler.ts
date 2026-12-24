@@ -332,6 +332,20 @@ export class Reconciler {
   }
 }
 
+/** The startup log's line for a session another home started under this seat's name (ReconcileResult.otherHome). Giving
+ *  this home its own server is the step only for a seat that was detached: one whose recorded process still runs elsewhere
+ *  is on this home's own server, and the unseen line that follows says to restart the daemon there; on native Windows psmux
+ *  has no server of a home's own. */
+export function otherHomeSessionNotice(other: { sessionName: string; home: string },
+  opts: { stillRunsElsewhere: boolean; nativeWindows: boolean }): string {
+  const lead = `startup reconcile: the tmux session ${other.sessionName} on this daemon's tmux server was started by another OpenRig home `
+    + `(${other.home}), so it isn't this home's seat; this home's seat is treated as not on this server.`;
+  if (opts.stillRunsElsewhere) return `${lead} Its last observed process still runs, so this home's seat is on another tmux server: the line for it below says what to do.`;
+  return `${lead} Every home uses the same session names, so two homes on one tmux server can't both run this seat. `
+    + (opts.nativeWindows ? "Run one of the two homes at a time on this machine."
+      : "Give this home its own tmux server: rig config set terminal.tmux_server isolated, then restart the daemon.");
+}
+
 /** #2940: positive proof that the seat's process recorded for this very session is gone: the evidence names the session,
  *  was observed since the session began (to the second, the precision of its creation time), has pids, the process
  *  table can be read, and none of those pids is held by the observed process: a pid not listed, or held by a process

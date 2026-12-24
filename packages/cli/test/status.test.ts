@@ -290,6 +290,33 @@ describe("rig status", () => {
       }
     });
 
+    it("says, under the kernel, why this home chose a tmux server of its own and how to undo it, in text and --json", async () => {
+      const note = "This home runs its seats on a tmux server of its own (/tmp/tmux-1000/openrig-x), chosen by itself at its first kernel boot "
+        + "(2026-12-24T00:00:00.000Z): … To undo it, run rig config set terminal.tmux_server inherit; it applies at a daemon restart once "
+        + "this home's seats are stopped.";
+      const own = createDaemonServer([{ id: "k1", name: "kernel", nodeCount: 4, latestSnapshotAt: null, latestSnapshotId: null }], { available: false },
+        { code: 200, body: { kernel_state: "ready", tmux_server_note: note } });
+      const ownPort = await own.listen();
+      try {
+        const run = async (args: string[]) => {
+          const program = new Command();
+          program.addCommand(statusCommand({
+            lifecycleDeps: mockLifecycleDeps({
+              exists: vi.fn((p: string) => p === STATE_FILE),
+              readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(ownPort)) : null)),
+              fetch: vi.fn(async () => ({ ok: true })),
+            }),
+            clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+          }));
+          return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+        };
+        expect(await run([])).toContain(`Kernel: ready (boots on daemon-start; distinct from daemon health)\n  ${note}`);
+        expect(JSON.parse(await run(["--json"])).kernel).toMatchObject({ state: "ready", tmuxServerNote: note });
+      } finally {
+        await own.close();
+      }
+    });
+
     it("names a kernel seat that needs attention, and why, under a partial_ready kernel (D#52)", async () => {
       const held = createDaemonServer([], { available: false }, {
         code: 200,

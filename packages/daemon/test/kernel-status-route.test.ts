@@ -25,6 +25,7 @@ function mountWithTracker(tracker: KernelBootTracker | undefined) {
 function makeTracker(opts: {
   rigs?: Array<{ id: string; name: string }>;
   sessionsByRig?: Record<string, Array<{ sessionName: string; runtime: string; startupStatus: string; logicalId?: string }>>;
+  tmuxServerNote?: string;
 } = {}) {
   const eventBus = { emit: () => undefined } as unknown as EventBus;
   // One node per session name; the runtime and the spec's `pod.member` (logicalId) live on the node row.
@@ -41,7 +42,8 @@ function makeTracker(opts: {
       nodes: (opts.sessionsByRig?.[rigId] ?? []).map((s) => ({ id: s.sessionName, logicalId: s.logicalId ?? s.sessionName, runtime: s.runtime })),
     }),
   } as unknown as RigRepository;
-  return new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs: 0 });
+  return new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs: 0,
+    ...(opts.tmuxServerNote ? { tmuxServerNote: opts.tmuxServerNote } : {}) } as ConstructorParameters<typeof KernelBootTracker>[0]);
 }
 
 describe("GET /api/kernel/status", () => {
@@ -117,6 +119,18 @@ describe("GET /api/kernel/status", () => {
     confirmed.startBooting("rig-claude-only.yaml", new Promise(() => {}), null);
     expect(await (await mountWithTracker(confirmed).request("/api/kernel/status")).json()).not.toHaveProperty("sign_in_unconfirmed");
     confirmed.stop();
+  });
+
+  it("carries why this home chose a tmux server of its own at its first kernel boot, and nothing for a home that didn't", async () => {
+    const note = "This home runs its seats on a tmux server of its own (/tmp/tmux-1000/openrig-x), chosen by itself at its first kernel boot.";
+    const isolated = makeTracker({ tmuxServerNote: note });
+    isolated.startBooting("rig-claude-only.yaml", new Promise(() => {}), null);
+    expect((await (await mountWithTracker(isolated).request("/api/kernel/status")).json()).tmux_server_note).toBe(note);
+    isolated.stop();
+    const plain = makeTracker();
+    plain.startBooting("rig-claude-only.yaml", new Promise(() => {}), null);
+    expect(await (await mountWithTracker(plain).request("/api/kernel/status")).json()).not.toHaveProperty("tmux_server_note");
+    plain.stop();
   });
 
   it("reports ready with last_boot_failure once a failed boot's expected seats are all ready (#1042)", async () => {
