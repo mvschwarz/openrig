@@ -6,6 +6,7 @@
 // hooks' UserPromptSubmit when they run. Before, the next message was pasted onto the leftover and both reached Codex as
 // one turn.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -24,6 +25,9 @@ const CODEX_0171_HINT_TYPED = "                                                 
 // A seven-line message in OpenRig's envelope, as the #14 reports sent: Claude draws it as one collapsed label.
 const ENVELOPE = ["From: dev-lead@my-rig", "To: dev-impl@my-rig", "---", "line one of the message", "line two", "line three",
   "Reply with the single word DELTA.", "---", "↩ Reply: rig send dev-lead@my-rig \"...\""].join("\n");
+// Claude Code 2.1.316's permission dialog, drawn in place of the input box (as in claude-dialog-before-enter.test.ts).
+const PERMISSION_PROMPT = (JSON.parse(readFileSync(new URL("./fixtures/claude-permission-auto-mode.json", import.meta.url), "utf8")) as
+  Record<string, string>)["2.1.316"]!;
 
 type Seat = {
   runtime?: string;
@@ -756,6 +760,55 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const after = await send(s, "check 12: reply pong12", undefined, () => true);
     expect(s.submitted).toEqual(["/tmp/report.md is ready", "check 12: reply pong12"]);
     expect(after).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
+  // on a seat the readiness check read idle. Submitting OpenRig's own earlier message first starts a turn after that
+  // reading, and the turn can open a permission prompt. Here Claude Code 2.1.316 draws one in place of the input box as
+  // the next message is pasted. `boxReadMissed`: the input-box reader's whole-screen read (0 lines) doesn't come back in
+  // time once, as on a slow server, so the earlier message is found by the read for its record instead.
+  const promptOnPaste = (s: ReturnType<typeof seat>, { boxReadMissed = false } = {}) => {
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn>; capturePaneContent: ReturnType<typeof vi.fn> };
+    const paste = tmux.sendText.getMockImplementation()!;
+    const read = tmux.capturePaneContent.getMockImplementation()!;
+    let prompt = false, missed = !boxReadMissed;
+    tmux.sendText.mockImplementation(async (target: string, text: string) => { const result = await paste(target, text); prompt = true; return result; });
+    tmux.capturePaneContent.mockImplementation(async (target: string, lines?: number) => {
+      if (lines === 0 && !missed) { missed = true; throw new Error("tmux did not answer within 0.5 s"); }
+      return prompt ? PERMISSION_PROMPT : read(target, lines);
+    });
+    return vi.spyOn(s.transport as never as { classifySendReadiness: () => Promise<{ state: string }> }, "classifySendReadiness");
+  };
+  const ownLeftovers = (s: ReturnType<typeof seat>) => (s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers;
+
+  it("after a failed Enter, a prompt that opens as the next message is typed, once OpenRig has submitted its earlier one, gets no Enter", async () => {
+    const s = seat({ failedEnters: 1 });
+    expect(await send(s, "check 1: reply pong1", undefined, () => true)).toMatchObject({ ok: false, inputPhase: "written" });
+    const readiness = promptOnPaste(s, { boxReadMissed: true });
+    const second = await send(s, "check 2: reply pong2", undefined, () => true);
+    expect(await readiness.mock.results[0]!.value).toMatchObject({ state: "idle" });
+    expect(s.calls).toEqual(["paste:check 1: reply pong1", "enter-failed", "enter", "paste:check 2: reply pong2"]);
+    expect(s.submitted).toEqual(["check 1: reply pong1"]);
+    expect(second).toMatchObject({ ok: false, reason: "target_needs_input", sent: true, inputPhase: "written",
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(second.error).toMatch(/Enter was not sent: a prompt opened there while the message was being typed/);
+    // The withheld message isn't recorded as OpenRig's own, so no later send presses Enter on it.
+    expect(ownLeftovers(s).size).toBe(0);
+    readiness.mockRestore();
+  });
+
+  it("a prompt that opens as the next message is typed, once OpenRig has submitted its earlier one from the input box, gets no Enter", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const readiness = promptOnPaste(s);
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(await readiness.mock.results[0]!.value).toMatchObject({ state: "idle" });
+    expect(s.calls.slice(4)).toEqual(["enter", "paste:Reply with the single word EPSILON."]);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(second).toMatchObject({ ok: false, reason: "target_needs_input", sent: true, inputPhase: "written",
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(ownLeftovers(s).size).toBe(0);
+    readiness.mockRestore();
   });
 
 });
