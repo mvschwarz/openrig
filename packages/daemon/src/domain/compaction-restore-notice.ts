@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type Database from "better-sqlite3";
 import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
-import type { QueueItem, QueueRepository } from "./queue-repository.js";
+import { isTerminalState, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
@@ -194,6 +194,13 @@ export async function settleRestoreUptakeNotice(queue: QueueRepository, settled:
   const qitemId = `qitem-compaction-uptake-${settled.attemptId}`;
   const item = queue.getById(qitemId);
   if (!item || !OPEN_NOTICE_STATES.includes(item.state)) return;
+  // Provably this attempt's own uptake notice, not a foreign row that happens to occupy the id: the same
+  // "restore-uptake" + "attempt:<id>" tag pair reportRestoreUptakeUnknown always writes when it creates this
+  // row (its own occupied-id skip at creation checks only presence, same as the old check here did).
+  if (!item.tags?.includes("restore-uptake") || !item.tags.includes(`attempt:${settled.attemptId}`)) return;
+  // An earlier terminal transition on a row now back in an open state is the owner's own reopen, not a resumed
+  // watch's gap to fill: that disposition stands, the same way a claimed/moved/closed row's does below.
+  if (queue.listTransitions(qitemId).some((t) => isTerminalState(t.state as QueueItem["state"]))) return;
   const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
   // A human recipient's notice names no local path, as the other notices to a person don't (CWE-497): an unreadable
   // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak. A

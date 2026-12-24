@@ -25,6 +25,7 @@ import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFile
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 const fixtureHomes: string[] = [];
 // The home these tests pass explicitly (and assert in prompt text). A fixed path such as
@@ -774,6 +775,29 @@ describe("ClaudeCompactionEnforcer", () => {
       expect(unknown).not.toHaveBeenCalled();
       expect(settledNotice).toHaveBeenCalledTimes(1);
       expect(settledNotice).toHaveBeenCalledWith(expect.objectContaining({ attemptId: f.attemptId, mapPath: f.mapPath }));
+    });
+
+    it("a restart after a settle doesn't re-arm the watch (#5361 round 3)", async () => {
+      const home = mkdtempSync(join(tmpdir(), "compaction-uptake-settled-restart-")); fixtureHomes.push(home);
+      const f = await toDone({ openrigHome: home, daemonInstance: "before-restart" });
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      writeNote(f.mapPath);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      const unknown = vi.fn(async () => {});
+      const settledNotice = vi.fn(async () => {});
+      const restarted = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), makeSessionTransport().transport, {
+        openrigHome: home, daemonInstance: "after-restart", now: () => f.doneAt + 45 * 60_000, onRestoreUptakeUnknown: unknown,
+        onRestoreUptakeSettled: settledNotice,
+      } as never);
+      await restarted.drainPendingPreparedCompact({ sessionName: seat, runtime: "claude-code" }); await settled();
+      // Already settled before the restart: the note is still on disk, but re-arming and re-closing it would
+      // undo whatever disposition the owner gave the already-closed notice.
+      expect(unknown).not.toHaveBeenCalled();
+      expect(settledNotice).not.toHaveBeenCalled();
     });
 
     it("drops the check when a new attempt starts", async () => {
@@ -2438,4 +2462,23 @@ it.each([undefined, "/fixture/source.jsonl"])("skip-map still directs a held-mar
       : [expect.stringContaining("Read the held packet first, marker or no marker.")]),
     ...(transcriptPath ? [expect.stringContaining("only if that packet could not be read: restored from the Claude JSONL transcript")] : []),
   ]);
+});
+
+describe("completedSkippedMap never blocks on a FIFO at the final path (#5361 round 3)", () => {
+  it.skipIf(process.platform === "win32")("a FIFO at the final path plus a completed .tmp still returns the .tmp, without hanging", () => {
+    const root = mkdtempSync(join(tmpdir(), "compaction-fifo-"));
+    try {
+      const mapPath = join(root, "RESTORE-MAP.md");
+      execFileSync("mkfifo", [mapPath]);
+      writeFileSync(`${mapPath}.tmp`, "draft content\nRESTORE-COMPLETE-marker\n");
+      const runner = join(root, "read.mjs");
+      writeFileSync(runner, `import { completedSkippedMap } from ${JSON.stringify(new URL("../src/domain/claude-compaction-enforcer.ts", import.meta.url).href)};
+process.stdout.write(JSON.stringify(completedSkippedMap({ mapPath: process.argv[2], marker: "RESTORE-COMPLETE-marker" })));`);
+      // A separate process bounds the regression itself: the old blocking open cannot hang the run.
+      const result = spawnSync(process.execPath, ["--import", "tsx", runner, mapPath], { encoding: "utf8", timeout: 5000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toBe(`${mapPath}.tmp`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 10_000);
 });

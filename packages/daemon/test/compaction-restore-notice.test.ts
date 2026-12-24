@@ -184,7 +184,7 @@ it("settling a human-owned notice omits the local path, and so does one whose re
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
         loadHumanRegistry: () => ({ ok: true, entities: [humanFragment] }), transport: { send } });
       queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
-        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
       await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
       const note = queue.listTransitions(id).at(-1)!.transitionNote;
       expect(note).not.toContain(notePath);
@@ -200,7 +200,7 @@ it("settling a human-owned notice omits the local path, and so does one whose re
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
         loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }), transport: { send } });
       queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "owner@rig",
-        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
       await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
       const note = queue.listTransitions(id).at(-1)!.transitionNote;
       expect(note).not.toContain(notePath);
@@ -216,7 +216,7 @@ it("settling a human-owned notice omits the local path, and so does one whose re
       const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
         loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
       queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
-        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake", "attempt:attempt-human"] });
       await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
       const note = queue.listTransitions(id).at(-1)!.transitionNote;
       expect(note).not.toContain(notePath);
@@ -258,6 +258,29 @@ it("a late restore note settles the open uptake notice once, and leaves closed o
     await settleRestoreUptakeNotice(queue, { ...unknown, notePath: "/maps/attempt-late/RESTORED-20261121-0336.md" });
     expect(queue.listTransitions(id).at(-1)!.transitionId).toBe(last.transitionId);
     expect(send).toHaveBeenCalledTimes(1);
+  } finally { db.close(); }
+});
+
+it("never settles a foreign row that happens to occupy the uptake notice's id (#5361 round 3)", async () => {
+  const db = createAllMigrationsTestDb();
+  try {
+    const seatName = deriveCanonicalSessionName("dev", "writer", "uptake-foreign");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+    const id = "qitem-compaction-uptake-attempt-foreign";
+    // No "restore-uptake" tag at all, and no "attempt:" tag: a row OpenRig never wrote, that
+    // just happens to occupy this id.
+    queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "owner@rig",
+      body: "unrelated work", summary: "unrelated work", nudge: false, tags: ["other"] });
+    const transitionsBefore = queue.listTransitions(id).length;
+    const unknown = { sessionName: seatName, attemptId: "attempt-foreign", mapPath: "/maps/attempt-foreign/RESTORE-MAP.md",
+      doneAt: "2026-11-21T03:00:00.000Z", waitedMinutes: 30, notePath: "/maps/attempt-foreign/RESTORED-20261121-0335.md" };
+    await expect(settleRestoreUptakeNotice(queue, unknown)).resolves.toBeUndefined();
+    const row = queue.getById(id)!;
+    expect(row.state).toBe("pending");
+    expect(row.summary).toBe("unrelated work");
+    expect(queue.listTransitions(id)).toHaveLength(transitionsBefore);
   } finally { db.close(); }
 });
 

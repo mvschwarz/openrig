@@ -811,10 +811,24 @@ function cancelledUnconfirmedAttempt(record: CompactionRecord, now: number): Pre
 
 /** Under --skip-map, a map the seat completed at the attempt path anyway, or null. Nothing publishes the .tmp under
  *  --skip-map, so the final path is checked first, then the .tmp, and whichever ends with the marker is named. */
-function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
-  return [mapPath, `${mapPath}.tmp`].find((file) => {
-    try { return fs.readFileSync(file, "utf8").trimEnd().endsWith(marker); } catch { return false; }
-  }) ?? null;
+/** Reads a regular file's text without ever blocking on a FIFO, socket or other special file at `file` - the
+ *  attempt folder this reads from is seat-writable, so a FIFO there is in reach, and a synchronous open of one
+ *  with no writer stalls the daemon's event loop for good. The second fstat, after an O_NONBLOCK open, closes
+ *  the race where the path becomes a FIFO between the lstat and the open. Returns null for anything that isn't
+ *  a plain file, or on any read failure; never throws. */
+export function readRegularFileText(file: string): string | null {
+  try {
+    if (!fs.lstatSync(file).isFile()) return null;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      if (!fs.fstatSync(fd).isFile()) return null;
+      return fs.readFileSync(fd, "utf8");
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+}
+
+export function completedSkippedMap({ mapPath, marker }: { mapPath: string; marker: string }): string | null {
+  return [mapPath, `${mapPath}.tmp`].find((file) => readRegularFileText(file)?.trimEnd().endsWith(marker) ?? false) ?? null;
 }
 
 /** The file, beside an attempt's restore map, where the daemon records what it last did for that attempt. The agent
@@ -916,6 +930,10 @@ interface CompactionRecord {
   doneAt?: number;
   /** The compaction was cancelled after `done`, so a restart doesn't resume its uptake check. */
   uptakeCancelledAt?: number;
+  /** A settle attempt for this attempt's uptake notice has already run (whether or not it found something to
+   *  settle), so a restart doesn't re-arm the watch and re-close a row the owner may have since reopened -
+   *  that disposition is the owner's, not something a resumed watch should undo (#5361 round 3). */
+  uptakeSettledAt?: number;
   /** Begun after an attempt that ended then: its request goes only to a seat its send reads idle, and a restart before
    *  it goes out keeps the ended attempt's gate (#2682). */
   afterEnded?: number;
@@ -2482,10 +2500,7 @@ export class ClaudeCompactionEnforcer {
 
   private mapReady(attempt: PreparationAttempt, publish = false): boolean {
     if (attempt.occupantGeneration === null) return false;
-    const complete = (file: string) => {
-      try { return fs.readFileSync(file, "utf8").trimEnd().endsWith(attempt.marker); }
-      catch { return false; }
-    };
+    const complete = (file: string) => readRegularFileText(file)?.trimEnd().endsWith(attempt.marker) ?? false;
     // Preserve maps already published by agents using the older protocol.
     if (complete(attempt.mapPath)) { this.noteMapReady(attempt); return true; }
     const temporary = attempt.mapPath + ".tmp";
@@ -2958,7 +2973,7 @@ export class ClaudeCompactionEnforcer {
   /** Start the uptake check for an attempt that just reached `done`. Only a map that doesn't exist (a --skip-map attempt
    *  has none to write the note beside) skips it; a map whose stat fails is still checked, from when it was ready. */
   private watchRestoreUptake(session: string, record: CompactionRecord | undefined): void {
-    if (!record?.doneAt || record.uptakeCancelledAt !== undefined) return;
+    if (!record?.doneAt || record.uptakeCancelledAt !== undefined || record.uptakeSettledAt !== undefined) return;
     // Resolve the same artifact the compliance prompt named (restoreMapOf: under --skip-map, whichever of the
     // final path or its .tmp actually carries the completion marker) - stating record.mapPath directly missed
     // a map completed only as .tmp, so the prompt promised a watch that never started.
@@ -2967,6 +2982,19 @@ export class ClaudeCompactionEnforcer {
     let since = record.mapReadyAt ?? 0;
     try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
     this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt });
+  }
+
+  /** A settle attempt is written on the completed record, so a restart doesn't re-arm the watch - written the same
+   *  way cancelRestoreUptake writes uptakeCancelledAt, whether or not there was anything to settle. */
+  private markRestoreUptakeSettled(mapPath: string, attemptId: string): void {
+    const file = path.join(path.dirname(mapPath), COMPACTION_RECORD_FILE);
+    const record = readCompactionRecord(file);
+    if (record?.attemptId !== attemptId || record.uptakeSettledAt !== undefined) return;
+    const temporary = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, `${JSON.stringify({ ...record, uptakeSettledAt: this.now() })}\n`, { mode: 0o600 });
+      fs.renameSync(temporary, file);
+    } catch { try { fs.rmSync(temporary, { force: true }); } catch { /* nothing to clean */ } }
   }
 
   /** A cancel after `done` is written on the completed record, so a restart doesn't bring the check back. */
@@ -3012,6 +3040,7 @@ export class ClaudeCompactionEnforcer {
         watch.settling = true;
         const settled: RestoreUptakeSettled = { sessionName: session, attemptId: watch.attemptId, mapPath: watch.mapPath, notePath };
         void Promise.resolve().then(() => this.onRestoreUptakeSettled?.(settled)).then(() => {
+          this.markRestoreUptakeSettled(watch.mapPath, watch.attemptId);
           if (this.restoreUptake.get(session) === watch) this.restoreUptake.delete(session);
         }).catch(error => {
           delete watch.settling;

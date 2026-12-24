@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import { inputReadDiagnostic } from "../src/domain/input-read-diagnostic.js";
 import { compactionRoutes } from "../src/routes/compaction.js";
 import stringWidth from "string-width";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -99,7 +99,10 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
     .filter((r) => !state || r.state === state);
   return { db, e, transport, tmux, home, writes, onEnter: (fn: () => void) => { onEnter = fn; }, compactRows, rows, effects, stageMap, onPaste: (fn: () => void) => { onPaste = fn; }, recover: () => {
     const next = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as any, transport,
-      { openrigHome: home, now: () => clock, daemonInstance: "fixture-restart", resolveOccupantGeneration: () => "g1" });
+      { openrigHome: home, now: () => clock, daemonInstance: "fixture-restart", resolveOccupantGeneration: () => "g1",
+        ...(opts.onRestoreUptakeUnknown ? { onRestoreUptakeUnknown: opts.onRestoreUptakeUnknown } : {}),
+        ...(opts.onRestoreUptakeSettled ? { onRestoreUptakeSettled: opts.onRestoreUptakeSettled } : {}),
+        ...(opts.restoreUptakeWaitMs !== undefined ? { restoreUptakeWaitMs: opts.restoreUptakeWaitMs } : {}) } as any);
     next.recoverSeat(input); return next;
   }, body: () => body, shown: () => shown,
     onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; shown = text; },
@@ -289,12 +292,14 @@ it("under --skip-map with no map ever completed, the audit prompt makes no map-n
 
 it("under --skip-map with only the .tmp map completed, the restore-uptake watch actually starts", async () => {
   const unknown = vi.fn(async () => {});
-  const f = await fixture({ pane: "%1", mode: "off", onRestoreUptakeUnknown: unknown, restoreUptakeWaitMs: 0 });
+  const settledNotice = vi.fn(async () => {});
+  const f = await fixture({ pane: "%1", mode: "off", onRestoreUptakeUnknown: unknown, onRestoreUptakeSettled: settledNotice, restoreUptakeWaitMs: 0 });
   expect(await f.e.triggerManualCompact(input, { operatorInitiated: true, skipMap: true })).toMatchObject({ triggered: true });
   f.stageMap();
   for (let i = 0; i < 3 && f.e.getOwedRestore(seat)?.stage !== "compliance_prompt"; i++) {
     expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
   }
+  const mapPath = f.e.getPreparationState(seat)!.mapPath;
   expect(f.e.getOwedRestore(seat)!.stage).toBe("compliance_prompt");
   expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
   expect(f.e.getOwedRestore(seat)).toBeNull();
@@ -304,6 +309,16 @@ it("under --skip-map with only the .tmp map completed, the restore-uptake watch 
   await f.e.maybeAutoCompact(input);
   await new Promise((resolve) => setImmediate(resolve));
   expect(unknown).toHaveBeenCalledTimes(1);
+  // A late RESTORED note beside the resolved .tmp map settles the notice, not just fires it.
+  const notePath = join(dirname(mapPath), "RESTORED-20261121-0400.md");
+  writeFileSync(notePath, "restored\n");
+  const later = new Date(statSync(`${mapPath}.tmp`).mtimeMs + 1_000);
+  utimesSync(notePath, later, later);
+  f.advance(1);
+  await f.e.maybeAutoCompact(input);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(settledNotice).toHaveBeenCalledTimes(1);
+  expect(settledNotice).toHaveBeenCalledWith(expect.objectContaining({ notePath }));
 });
 
 it.each([false, true])("empty composer still permits managed preparation and command (footer=%s)", async footer => {
