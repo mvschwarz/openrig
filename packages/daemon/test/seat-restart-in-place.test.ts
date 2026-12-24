@@ -2792,4 +2792,12 @@ describe("the approvals reviewer on an in-place restart", () => {
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
     expect(w.launches[0]!.command).not.toContain("approvals_reviewer");
   });
+
+  it("a seat running with the person as reviewer whose Codex config now names one is refused, not relaunched under the config's", async () => {
+    const w = world({ codexConfigHome: home('approvals_reviewer = "auto_review"\n'), runningArgs: `${BASE} -c ${REVIEWER} resume ${TOKEN}` });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config approvals_reviewer"] } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: false, code: "settings_drift" });
+    expect(w.launches).toEqual([]);
+  });
 });
