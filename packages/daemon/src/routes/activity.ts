@@ -854,21 +854,23 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         });
       }
       // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
-      // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
+      // after a failed handover, its Claude or Codex hooks don't move the seat's resume target, which stays the registered
       // occupant's conversation. An absent generation, a node with no tenure or an unreadable ledger keep today's write.
       // An UNKNOWN current generation (a failed mint) is not "no tenure": the seat has registered occupants, so an
-      // unregistered generation still doesn't move the resume target, as when the previous generation read as current.
-      if (runtime === "claude-code" && generation && !currentGeneration) {
+      // unregistered Claude generation still doesn't move the resume target, as when the previous generation read as
+      // current. A Codex hook keeps its write there: a committed occupant whose mint failed carries an unregistered
+      // generation too, and nothing here tells it from an uncommitted successor.
+      if ((runtime === "claude-code" || runtime === "codex") && generation && !currentGeneration) {
         let uncommitted = false;
         try {
           uncommitted = (!!sessionRegistry.currentOccupantTenure(resolved.nodeId)
-              || sessionRegistry.isOccupantGenerationUnknown(resolved.nodeId))
+              || (runtime === "claude-code" && sessionRegistry.isOccupantGenerationUnknown(resolved.nodeId)))
             && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence */ }
         if (uncommitted) {
           return c.json({
             ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "generation_uncommitted",
-            detail: "This Claude's occupant generation isn't registered for the seat yet (a handover that hasn't committed), so the seat keeps its resume target.",
+            detail: `This ${runtime === "codex" ? "Codex" : "Claude"}'s occupant generation isn't registered for the seat yet (a handover that hasn't committed), so the seat keeps its resume target.`,
           });
         }
       }

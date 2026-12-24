@@ -402,8 +402,10 @@ describe("a resumed Codex seat after /clear (#3484)", () => {
     const { db, hook, resumed, stored } = setup(() => rows);
     try {
       resumed();
-      await hook(T2, { generation: "00000000-0000-4000-8000-000000000000" });
-      expect(stored().resume_rotated_from).toBeNull();
+      // A generation never registered for the seat is held as uncommitted: the row keeps T1 and the launch's anchor.
+      const held = await hook(T2, { generation: "00000000-0000-4000-8000-000000000000" });
+      expect(held).toMatchObject({ tokenPersisted: false, code: "generation_uncommitted" });
+      expect(stored()).toMatchObject({ resume_token: T1, resume_rotated_from: T1 });
       await hook(T3, { generation: undefined });
       expect(stored()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
     } finally { db.close(); }

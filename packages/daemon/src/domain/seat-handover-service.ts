@@ -891,8 +891,7 @@ export class SeatHandoverService {
       // #2985: the harness was launched into the respawned pane and only readiness failed. The previous occupant is
       // already ended and the successor may come up (or already be working) there, but the handover never commits,
       // so its generation is never registered. Retrying the handover would end it, so the guidance says what may be
-      // in the pane instead of "retry". It claims only what holds for every runtime (a Codex successor's hooks are
-      // not held back by generation_uncommitted, which is Claude-only).
+      // in the pane instead of "retry". It claims only what holds for every runtime.
       if (launch.step === "start_agent" && launch.replacementStarted && launch.successorLaunched) {
         const pane = launch.tmuxPane ?? "unknown";
         const session = latestSession.session_name;
