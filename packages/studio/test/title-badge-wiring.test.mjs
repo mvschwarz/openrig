@@ -30,3 +30,24 @@ test("the icon switch exists only where the browser supports the badge, and a re
   assert.match(frame, /data-icon-badge/, "the switch itself");
   assert.match(frame, /iconBadge\.why/, "the refused-permission note under it");
 });
+
+test("the title read follows the shown places, never the boot's whole roster", () => {
+  const app = src("../web/shell/app.mjs");
+  assert.match(app, /const p = shownPlaces\(\)\.find\(\(x\) => x\.id === "needs"\)/, "the read closure reads only the places the person can see");
+  assert.doesNotMatch(app, /PLACES\.find\(\(x\) => x\.id === "needs"\)/, "never the whole roster: a machine page reads no Needs count");
+  assert.match(app, /if \(viewerAt !== at\) return undefined;/, "a badge read the previous viewer started commits nothing");
+});
+
+test("both viewer-change paths reset the title and bump the read's view", () => {
+  const app = src("../web/shell/app.mjs");
+  assert.ok((app.match(/title\.reset\(\)/g) ?? []).length >= 2, "the person-pick path resets the title like the event path does");
+  assert.ok((app.match(/viewerAt\+\+/g) ?? []).length === 2, "both viewer-change paths bump the read's view");
+});
+
+test("the account menu's switch is reachable by the keyboard like any menu item", () => {
+  const frame = src("../web/shell/frame.mjs");
+  const menu = src("../web/kit/menu.mjs");
+  assert.match(frame, /<input type="checkbox" role="menuitemcheckbox" data-icon-badge/, "the switch carries the checkbox menu-item role");
+  assert.match(menu, /querySelectorAll\('\[role="menuitem"\], \[role="menuitemcheckbox"\]'\)/, "the menu's keyboard walk includes checkbox items");
+  assert.match(menu, /: '\[role="menuitem"\]'\)\) close\(false\)/, "choosing a checkbox still keeps the menu open");
+});
