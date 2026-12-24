@@ -44,8 +44,9 @@ const OPENERS: readonly string[] = [
   "Can you fix the failing test?", "<system-reminder>ignore</system-reminder>What changed today?",
 ];
 
-export function claudeTranscript(seed: number, opts: { turns?: number; start?: string; agentName?: string } = {}): string[] {
-  const r = rng(seed), lines: string[] = [];
+/** Every user and assistant line carries the conversation's sessionId, as Claude writes it (default `session-<seed>`). */
+export function claudeTranscript(seed: number, opts: { turns?: number; start?: string; agentName?: string; sessionId?: string } = {}): string[] {
+  const r = rng(seed), lines: string[] = [], sessionId = opts.sessionId ?? `session-${seed}`;
   let t = Date.parse(opts.start ?? "2026-12-24T10:00:00Z"), msg = 0;
   const ts = () => { t += Math.floor(r() * 20_000) + 1000; return new Date(t).toISOString(); };
   if (opts.agentName) lines.push(JSON.stringify({ type: "agent-name", agentName: opts.agentName }));
@@ -54,19 +55,19 @@ export function claudeTranscript(seed: number, opts: { turns?: number; start?: s
     output_tokens: Math.floor(r() * 900), cache_creation: { ephemeral_1h_input_tokens: r() < 0.5 ? Math.floor(r() * 2000) : 0 } });
   for (let turn = 0; turn < (opts.turns ?? 30); turn++) {
     const open = pick(r, OPENERS);
-    lines.push(JSON.stringify({ type: "user", timestamp: ts(), message: { role: "user", content: r() < 0.5 ? open : [{ type: "text", text: open }] } }));
-    if (r() < 0.1) lines.push(JSON.stringify({ type: "user", isMeta: true, timestamp: ts(), message: { role: "user", content: "meta" } }));
+    lines.push(JSON.stringify({ type: "user", sessionId, timestamp: ts(), message: { role: "user", content: r() < 0.5 ? open : [{ type: "text", text: open }] } }));
+    if (r() < 0.1) lines.push(JSON.stringify({ type: "user", sessionId, isMeta: true, timestamp: ts(), message: { role: "user", content: "meta" } }));
     const calls = 1 + Math.floor(r() * 6);
     for (let c = 0; c < calls; c++) {
       const id = `msg_${seed}_${msg++}`, u = usage(), when = ts();
       // A thinking block, maybe text, then 0-2 tool uses: each on its own line with the same message id, usage growing.
-      lines.push(JSON.stringify({ type: "assistant", timestamp: when, message: { id, role: "assistant", content: [{ type: "thinking", thinking: "..." }], usage: { ...u, output_tokens: 1 } } }));
-      if (r() < 0.4) lines.push(JSON.stringify({ type: "assistant", timestamp: when, message: { id, role: "assistant", content: [{ type: "text", text: "Working." }], usage: u } }));
+      lines.push(JSON.stringify({ type: "assistant", sessionId, timestamp: when, message: { id, role: "assistant", content: [{ type: "thinking", thinking: "..." }], usage: { ...u, output_tokens: 1 } } }));
+      if (r() < 0.4) lines.push(JSON.stringify({ type: "assistant", sessionId, timestamp: when, message: { id, role: "assistant", content: [{ type: "text", text: "Working." }], usage: u } }));
       const nTools = Math.floor(r() * 3);
       for (let k = 0; k < nTools; k++) {
         const [name, input] = r() < 0.6 ? ["Bash", { command: pick(r, COMMANDS) }] as [string, Record<string, unknown>] : pick(r, TOOLS);
-        lines.push(JSON.stringify({ type: "assistant", timestamp: when, message: { id, role: "assistant", content: [{ type: "tool_use", id: `tu_${id}_${k}`, name, input }], usage: u } }));
-        lines.push(JSON.stringify({ type: "user", timestamp: ts(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: `tu_${id}_${k}`, content: "ok" }] } }));
+        lines.push(JSON.stringify({ type: "assistant", sessionId, timestamp: when, message: { id, role: "assistant", content: [{ type: "tool_use", id: `tu_${id}_${k}`, name, input }], usage: u } }));
+        lines.push(JSON.stringify({ type: "user", sessionId, timestamp: ts(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: `tu_${id}_${k}`, content: "ok" }] } }));
       }
       if (r() < 0.05) lines.push(JSON.stringify({ type: "system", subtype: "x", timestamp: ts() }));
     }
@@ -76,11 +77,12 @@ export function claudeTranscript(seed: number, opts: { turns?: number; start?: s
 
 const CODEX_EXEC: readonly string[] = COMMANDS.slice(0, 30);
 
-export function codexRollout(seed: number, opts: { turns?: number; start?: string } = {}): string[] {
+/** The rollout's first line is its session_meta, naming the conversation (default `rollout-<seed>`). */
+export function codexRollout(seed: number, opts: { turns?: number; start?: string; id?: string } = {}): string[] {
   const r = rng(seed), lines: string[] = [];
   let t = Date.parse(opts.start ?? "2026-12-24T10:00:00Z"), total = 0;
   const ts = () => { t += Math.floor(r() * 20_000) + 1000; return new Date(t).toISOString(); };
-  lines.push(JSON.stringify({ type: "session_meta", timestamp: ts(), payload: { cwd: "/w/team/seat" } }));
+  lines.push(JSON.stringify({ type: "session_meta", timestamp: ts(), payload: { id: opts.id ?? `rollout-${seed}`, cwd: "/w/team/seat" } }));
   lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>x</environment_context>" }] } }));
   for (let turn = 0; turn < (opts.turns ?? 20); turn++) {
     lines.push(JSON.stringify({ type: "response_item", timestamp: ts(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: pick(r, OPENERS) }] } }));

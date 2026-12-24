@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { claudeTranscript, codexRollout } from "./helpers/overhead-fixtures.js";
-import { createClaudeTranscriptParser, tallyTurns } from "../src/domain/coordination-overhead.js";
+import { createClaudeTranscriptParser, createCodexRolloutParser, tallyTurns } from "../src/domain/coordination-overhead.js";
 import { TranscriptTurnCache, readRigOverhead, coreTimeToIso, OverheadInputError, seatTranscripts, type SeatTranscripts } from "../src/domain/coordination-overhead-reader.js";
 
 // The rig read: which seats are measured, which say why they aren't, and that a live (incremental) read always equals
@@ -170,7 +170,7 @@ describe("readRigOverhead — per seat, team and honest unknowns", async () => {
 
   it("finds the live Claude session's transcript from Core's context reading when no session row names it yet", async () => {
     const db = seed(), d = tmp(), f = join(d, "live.jsonl");
-    writeFileSync(f, claudeTranscript(7, { turns: 4 }).join("\n") + "\n");
+    writeFileSync(f, claudeTranscript(7, { turns: 4, sessionId: "native-live" }).join("\n") + "\n");
     db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_token) VALUES (?, ?, ?, ?)").run("n-fresh", "fresh@demo", "running", "native-live");
     db.prepare("INSERT INTO context_usage (node_id, transcript_path, session_id, session_name) VALUES (?, ?, ?, ?)").run("n-fresh", f, "native-live", "fresh@demo");
     const out = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" }))!;
@@ -272,10 +272,10 @@ describe("a Codex seat's rollout is found in its dated folder, whatever the size
     const home = tmp(), old = join(home, "sessions", "2025", "06", "01"), today = join(home, "sessions", "2026", "12", "24");
     mkdirSync(old, { recursive: true }); mkdirSync(today, { recursive: true });
     for (let i = 0; i < 50_500; i++) writeFileSync(join(old, `rollout-2025-06-01T00-00-00-${i}.jsonl`), "");
-    writeFileSync(join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), codexRollout(3).join("\n") + "\n");
+    writeFileSync(join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), codexRollout(3, { id }).join("\n") + "\n");
     const found = seatTranscripts(db, "n-cx", { since: "2026-12-24T00:00:00.000Z", until: null }, { env: { CODEX_HOME: home }, homedir: home });
     expect(found.unreadable).toBe(0);
-    expect(found.sources).toEqual([{ path: join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), runtime: "codex" }]);
+    expect(found.sources).toEqual([{ path: join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), runtime: "codex", nativeId: id }]);
   }, 60_000);
 });
 
@@ -318,3 +318,75 @@ describe("window bounds are instants, and buckets stay inside the window", () =>
   });
 });
 const callsTotal = (t: { calls: Record<string, number> }) => Object.values(t.calls).reduce((a, b) => a + b, 0);
+
+// A seat is credited only with its own conversation: the record must name the conversation Core recorded for it, by the raw
+// native-record reader's rule (native-record-identity.ts), on the live fallback and on the historical path alike.
+describe("a seat is credited only with its own conversation", () => {
+  function oneSeat(runtime: "claude-code" | "codex" = "claude-code") {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "demo", "2026-12-24 09:59:00");
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-a", "rig-1", "dev.a", runtime);
+    return db;
+  }
+
+  it("the live fallback binds the opened file to the sample's conversation: another conversation's transcript isn't credited", async () => {
+    const db = oneSeat(), f = join(tmp(), "other.jsonl");
+    writeFileSync(f, claudeTranscript(8, { turns: 4, sessionId: "someone-else" }).join("\n") + "\n");
+    db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_token) VALUES (?, ?, ?, ?)").run("n-a", "dev-a@demo", "running", "native-live");
+    db.prepare("INSERT INTO context_usage (node_id, transcript_path, session_id, session_name) VALUES (?, ?, ?, ?)").run("n-a", f, "native-live", "dev-a@demo");
+    const found = seatTranscripts(db, "n-a", { since: "2026-12-24T00:00:00.000Z", until: null });
+    expect(found.sources).toEqual([{ path: f, runtime: "claude-code", nativeId: "native-live" }]);
+    const out = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" }))!;
+    const seat = out.seats[0]!;
+    expect([seat.status, seat.reason]).toEqual(["unknown", "transcript_unreadable"]);
+    expect(out.team.tally.calls.P + out.team.tally.calls.C + out.team.tally.calls.O + out.team.tally.calls.H).toBe(0);
+  });
+
+  it("the historical path keeps the recorded native id: a file at the expected path that names another conversation is refused", async () => {
+    const d = tmp(), mine = join(d, "mine.jsonl"), swapped = join(d, "swapped.jsonl");
+    writeFileSync(mine, claudeTranscript(9, { turns: 3, sessionId: "recorded-id" }).join("\n") + "\n");
+    writeFileSync(swapped, claudeTranscript(9, { turns: 3, sessionId: "another-id" }).join("\n") + "\n");
+    const read = (path: string) => readRigOverhead(oneSeat(), "demo", new TranscriptTurnCache(), {
+      since: "2026-12-24T00:00:00Z", transcriptsOf: () => ({ sources: [{ path, runtime: "claude-code", nativeId: "recorded-id" }], unreadable: 0 }) });
+    expect((await read(mine))!.seats[0]!.status).toBe("measured");
+    expect((await read(swapped))!.seats[0]!.reason).toBe("transcript_unreadable");
+  });
+
+  it("Codex: the rollout's session metadata is kept, and a rollout naming another conversation is refused", async () => {
+    const d = tmp(), f = join(d, "rollout.jsonl");
+    writeFileSync(f, codexRollout(4, { id: "thread-b" }).join("\n") + "\n");
+    const cache = new TranscriptTurnCache();
+    expect(await cache.read(f, "codex", { expectedId: "thread-a" })).toEqual({ ok: false, mismatch: true });
+    const ok = await new TranscriptTurnCache().read(f, "codex", { expectedId: "thread-b" });
+    expect(ok.ok).toBe(true);
+    const p = createCodexRolloutParser();
+    for (const line of codexRollout(4, { id: "thread-b" })) p.feed(line);
+    expect(p.nativeId).toBe("thread-b");
+  });
+
+  it("a record with calls that names no conversation is refused, never guessed", async () => {
+    const f = join(tmp(), "anon.jsonl");
+    writeFileSync(f, claudeTranscript(10, { turns: 2 }).map((l) => JSON.stringify({ ...JSON.parse(l), sessionId: undefined })).join("\n") + "\n");
+    expect(await new TranscriptTurnCache().read(f, "claude-code", { expectedId: "x" })).toEqual({ ok: false, mismatch: true });
+  });
+});
+
+describe("one inclusion rule for the team's totals and its buckets", () => {
+  it("a seat whose counted calls carry no cost is in the team's call total and its buckets alike, said as no cost recorded", async () => {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "demo", "2026-12-24 09:59:00");
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-a", "rig-1", "dev.a", "claude-code");
+    const f = join(tmp(), "nousage.jsonl");
+    // Assistant records without usage: counted as calls, weighing nothing.
+    writeFileSync(f, claudeTranscript(11, { turns: 3, start: "2026-12-24T10:00:00Z" }).map((l) => { const e = JSON.parse(l);
+      if (e.type === "assistant") delete e.message.usage; return JSON.stringify(e); }).join("\n") + "\n");
+    const out = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T10:00:00Z", until: "2026-12-24T11:00:00Z", buckets: 4,
+      transcriptsOf: () => ({ sources: [{ path: f, runtime: "claude-code" }], unreadable: 0 }) }))!;
+    const seat = out.seats[0]!;
+    const teamCalls = Object.values(out.team.tally.calls).reduce((a, b) => a + b, 0);
+    expect(teamCalls).toBeGreaterThan(0);
+    expect(teamCalls).toBe(out.series!.reduce((a, b) => a + b.calls, 0));
+    expect([seat.status, seat.reason, seat.shares]).toEqual(["measured", "no_cost_recorded", null]);
+    expect(out.team.seatsMeasured).toBe(1);
+  });
+});

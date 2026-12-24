@@ -112,12 +112,14 @@ describe("rig telemetry overhead: the human reading says when a seat was read on
         { logicalId: "lead", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 3, C: 1, O: 1, H: 0 } }, transcripts: { read: 1, unreadable: 2 } },
         { logicalId: "impl", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 3, C: 2, O: 0, H: 0 } }, transcripts: { read: 3, unreadable: 0, truncated: true } },
         { logicalId: "qa", runtime: "claude-code", status: "measured", reason: null, rough: false, shares, tally: { calls: { P: 1, C: 0, O: 0, H: 0 } }, transcripts: { read: 1, unreadable: 0 } },
+        { logicalId: "ops", runtime: "claude-code", status: "measured", reason: "no_cost_recorded", rough: false, shares: null, tally: { calls: { P: 2, C: 0, O: 0, H: 0 } }, transcripts: { read: 1, unreadable: 0 } },
       ],
       coverage: { seats: 3, measured: 3, noCalls: 0, unknown: 0 },
     });
     expect(lines.find((l) => l.includes("lead:"))).toMatch(/partial \(2 unreadable\)$/);
     expect(lines.find((l) => l.includes("impl:"))).toMatch(/partial \(oldest sessions not read\)$/);
     expect(lines.find((l) => l.includes("qa:"))).not.toMatch(/partial/);
+    expect(lines.find((l) => l.includes("ops:"))).toBe("  ops: 2 calls, no cost recorded");
     expect(lines.find((l) => l.startsWith("coverage:"))).toMatch(/; 2 read in part$/);
     expect(lines.at(-1)).toMatch(/add --json$/);
   });
