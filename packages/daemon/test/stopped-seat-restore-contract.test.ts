@@ -65,6 +65,36 @@ function fixture(opts: { status?: string; noRow?: boolean; token?: string | null
 // (launch-plan, POST /api/up plan, rig status, restore-check), while the fresh controls still launch.
 // Derived from dev-review's contract probe of 3c0f2cb3.
 describe("stopped-seat restore contract", () => {
+  it("the no-snapshot retry cannot launch a recreated logical seat", async () => {
+    const h = fixture({ token: null, policy: "relaunch_fresh" });
+    h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);
+    h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+    const response = await h.post(`/api/rigs/${h.rig.id}/nodes/${h.node.id}/launch`);
+    const result = await response.json();
+    expect(result).toMatchObject({ ok: false, code: "no_usable_snapshot" });
+    expect(result.message).toContain(`rig snapshot ${h.rig.id}`);
+    const retry = /then run rig launch (\S+) (\S+) again/.exec(result.message);
+    expect(retry).not.toBeNull();
+    const [, rigRef, nodeRef] = retry!;
+    expect((await h.rigLifecycleService.removeNode(h.rig.id, h.node.id)).ok).toBe(true);
+    const replacement = h.rigRepo.addNode(h.rig.id, h.node.logicalId, { runtime: "terminal", podId: "pod", cwd: h.node.cwd });
+    h.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'terminal')").run(replacement.id);
+    const row = h.sessionRegistry.registerSession(replacement.id, "dev-worker@stopped-review");
+    h.sessionRegistry.markDetached(row.id);
+    h.db.prepare("UPDATE sessions SET restore_policy='relaunch_fresh' WHERE id=?").run(row.id);
+    h.eventBus.emit({ type: "topology.roster_recorded", rigId: h.rig.id,
+      intendedNodeIds: [replacement.id], source: "materialized_topology" });
+    h.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(h.rig.id);
+    const snapshot = h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
+    expect(h.snapshotRepo.selectRestoreUsable(h.rig.id, snapshot.id).ok).toBe(true);
+    const before = h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(replacement.id);
+    const retried = await h.post(`/api/rigs/${rigRef}/nodes/${nodeRef}/launch`);
+    expect(retried.status).toBe(404);
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+    expect(h.db.prepare("SELECT * FROM sessions WHERE node_id=?").all(replacement.id)).toEqual(before);
+    expect(nodeRef).toBe(h.node.id);
+  });
+
   it.each(["before-selection", "under-lifecycle"] as const)("a node-ID launch refuses a recreated seat %s", async phase => {
     const h = fixture({ token: null, policy: "relaunch_fresh", fullSchema: true });
     h.db.prepare("UPDATE nodes SET runtime='terminal' WHERE id=?").run(h.node.id);

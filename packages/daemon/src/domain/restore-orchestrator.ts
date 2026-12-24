@@ -1069,7 +1069,7 @@ export class RestoreOrchestrator {
     if (!selected.ok && selected.code === "no_usable_snapshot") {
       // The commands name the rig by its id: two rigs may share a name, and both commands take an id, which is never ambiguous.
       const name = rig.rig.name;
-      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${logicalIds[0]}` : "the same launch";
+      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${opts.expectedNodeId ?? logicalIds[0]}` : "the same launch";
       return { ...selected, message: `Rig ${name} has no usable snapshot, so ${logicalIds.join(", ")} can't be launched from one yet. `
         + `Take one with: rig snapshot ${rigId}, then run ${again} again.` };
     }
