@@ -1333,6 +1333,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       const tw = el.querySelector("#twatch");
       if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
+      // xterm cancels Tab even with stdin disabled, which kept keyboard focus in the terminal (#5353).
+      term.attachCustomKeyEventHandler((/** @type {KeyboardEvent} */ e) => e.key !== "Tab");
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
     // box, 1280x720: 15.25 px drew 18 px rows, 432 px in a 401 px box, and Claude Code's prompt row fell out of view). So measure what was
