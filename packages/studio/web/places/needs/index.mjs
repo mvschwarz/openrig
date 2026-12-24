@@ -488,7 +488,7 @@ export const REPAIR_WORDS = Object.freeze({
 /** @param {any} r @param {any} ctx */
 const repairCard = (r, ctx) => html`<article class="ask-card" data-repair-outcome=${r.outcome}><div class="hd"><div><div class="meta"><span class=${r.outcome === "fixed" ? "chip ok" : "chip wait"}>${REPAIR_WORDS.chip[r.outcome] ?? r.outcome}</span></div><p class="nd-outcome">${
   r.outcome === "fixed" ? REPAIR_WORDS.fixed(r) : r.outcome === "changed" ? REPAIR_WORDS.changed : REPAIR_WORDS.refused(r)}</p>${
-  r.seat && ctx?.href ? html`<a class="lnk" data-repair-told href=${ctx.href({ agent: r.seat, tab: "told", check: "1" })}>${REPAIR_WORDS.see(r.seat.split("@")[0])}</a>` : nothing}</div></div></article>`;
+  r.seat && ctx?.href ? html`<a class="lnk" data-repair-told href=${ctx.href({ agent: r.seat, tab: "told", check: "1" })}>${REPAIR_WORDS.see(nameIn({ kind: "agent", address: r.seat }, pageNamed, r.seat.split("@")[0]))}</a>` : nothing}</div></div></article>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
   // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
@@ -673,8 +673,10 @@ export function pickOptionsOf(i, data, layer = "") {
 /** Who asked, as the card says it: an agent by its name, never its address (not "from dev-build@starter"). A kernel
  *  seat by its KERNEL-WORDS name ("your Operator", "your Advisor"); any other agent by its seat's short name (dev-build); a person or
  *  anything else in Studio's usual words. @param {any} from */
-// OpenRig's own asks (a context repair) come from daemon@kernel: the card says "from OpenRig", never "from daemon".
-export const fromWords = (from, named = null) => from?.address === "daemon@kernel" ? "OpenRig" : fromWordsOf(from, named);
+// OpenRig's own asks (a context repair) come from its own sender address: the card says "from OpenRig", never "from daemon".
+/** OpenRig's own sender address (Core's OPENRIG_SENDER; the server's items.mjs names it too). */
+const OPENRIG_SENDER = "daemon@kernel";
+export const fromWords = (from, named = null) => from?.address === OPENRIG_SENDER ? "OpenRig" : fromWordsOf(from, named);
 const fromWordsOf = (from, named = null) => { const a = from?.kind === "agent" && typeof from.address === "string" ? from.address : "";
   // Two askers on the page with one short name read apart, as Live names them: a live seat ("agent") or, as Core sends
   // another machine's sender, "unknown" with an address; a two- or three-part address alike.
@@ -855,8 +857,9 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     link || i.contextRepair ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
-    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    // A context repair card answers Accept or Not now only: no Decline.
+    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick && !i.contextRepair ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
+    !link && canAct && canAnswer && !i.inTerminal && !promptPick && !i.contextRepair ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
   return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;

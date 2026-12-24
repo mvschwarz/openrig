@@ -3,7 +3,7 @@
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
-import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
+import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity, OPENRIG_SENDER } from "./lib/items.mjs";
 import { projectDirOf } from "./work.mjs";
 import { resolveFileReference } from "../file-reference.mjs";
 import nodePath from "node:path";
@@ -1337,7 +1337,7 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
   const repair = await repairReceipt(daemon, row ?? it, machine);
   // OpenRig's own asks (a context repair) aren't "sent" anywhere a person knows: the receipt says what happened instead.
   const to = judging ? null : passedTo ?? (convo ? it?.asker?.address : null) ?? it?.from?.address ?? null;
-  return { sentTo: to === "daemon@kernel" ? null : to, ...(repair ? { repair } : {}),
+  return { sentTo: to === OPENRIG_SENDER ? null : to, ...(repair ? { repair } : {}),
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
 async function answer(c, body, { daemon, json, res }) {

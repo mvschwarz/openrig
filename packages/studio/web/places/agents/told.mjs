@@ -18,7 +18,8 @@ export const TWORDS = Object.freeze({
   channels: Object.freeze({ guidance: "Instructions", skills: "Skills", resources: "Resources", "first-input": "First message", pulled: "Told to read" }),
   reading: (/** @type {string} */ name) => `Reading what ${name} was told…`,
   unreadable: "What this agent was told isn't available right now.",
-  nothing: (/** @type {string} */ name) => `OpenRig has no record of what ${name} was told: it hasn't started it yet.`,
+  // No launch record here says only that: not why (it may have started elsewhere, or before records were kept).
+  nothing: (/** @type {string} */ name) => `OpenRig has no record on this computer of what ${name} was told.`,
   openInFiles: "Open in Files", back: "Back to the list", lines: (/** @type {number} */ a, /** @type {number} */ b) => (a === b ? `line ${a}` : `lines ${a}–${b}`),
   readByName: "The agent reads this by name, when it needs it; its text isn't shown here.",
   pointer: (/** @type {string} */ cmd) => `It's told to run ${cmd}.`,
@@ -122,7 +123,7 @@ export async function toldView(el, a, ctx, signal, opts = {}) {
       <p class="v2a-hint">${f.piece ? html`<button type="button" class="or-link" data-see-piece=${f.piece.order} @click=${() => show(f.piece.order)}>${TWORDS.seePiece(f.piece.order)}</button> · ${f.piece.title}` : nothing}${
         f.at ? html`${f.piece ? " · " : ""}${href ? html`<a class="v2a-go" href=${href}>${f.at.file.split("/").at(-1)}</a>` : f.at.file.split("/").at(-1)}, ${TWORDS.lines(f.at.line, f.at.line)}` : nothing}</p>
       ${rep ? html`<div class="v2a-trepair"><p class="v2a-kicker">${TWORDS.fix}</p><p>${rep.summary}</p><pre class="v2a-tdiff" data-diff>${diffLines(rep.diff).map((line) => html`<span class=${line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : ""}>${line}\n</span>`)}</pre>
-        <p class="v2a-hint">${TWORDS.takesEffect(a.name, rep.file === r.guidanceFile)}</p>
+        <p class="v2a-hint">${TWORDS.takesEffect(a.name, rep.effectAt ? rep.effectAt === "next-start" : rep.file === r.guidanceFile)}</p>
         ${done?.qitemId ? html`<a class="v2a-go" data-in-needs href=${ctx.href({ needs: { open: done.qitemId } })}>${done.existing ? TWORDS.waitingAlready : TWORDS.waiting}</a>`
           : html`<button type="button" class="or-btn primary" data-propose=${rep.id} ?disabled=${!!done?.busy} @click=${() => propose(rep.id)}>${done?.busy ? TWORDS.proposing : TWORDS.propose}</button>${done?.why ? html` <span class="v2a-muted" role="status">${done.why}</span>` : nothing}`}</div>`
         : f.decide ? html`<p><span class="v2a-kicker">${TWORDS.decide}</span> ${f.decide}</p>` : nothing}

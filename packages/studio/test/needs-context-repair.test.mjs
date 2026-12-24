@@ -65,3 +65,17 @@ test('a diff in a card reads as its lines, removed in red and added in green, wi
   const out = await markdown('```diff\n-Read docs/PLAN.md.\n+Read notes/PLAN.md.\n```', { ctx: { href: () => '#', api: async () => ({}) } });
   assert.match(out, /<pre class="md-diff"><code><span class="del">-Read docs\/PLAN\.md\.<\/span>\n<span class="add">\+Read notes\/PLAN\.md\.<\/span>/);
 });
+
+test('Build\'s read of #5440: a repair card draws no Decline, its receipt names the agent as Studio does, and OpenRig\'s sender is named once per side', async () => {
+  const { readFileSync } = await import('node:fs');
+  const web = readFileSync(new URL('../web/places/needs/index.mjs', import.meta.url), 'utf8');
+  assert.match(web, /!promptPick && !i\.contextRepair \? html`<button class="or-act nd-withdraw"/, 'no Decline button on a repair card');
+  assert.match(web, /!promptPick && !i\.contextRepair \? html`<div class="withdraw"/, 'no reason box either');
+  assert.match(web, /REPAIR_WORDS\.see\(nameIn\(\{ kind: "agent", address: r\.seat \}, pageNamed, r\.seat\.split\("@"\)\[0\]\)\)/);
+  assert.equal((web.match(/"daemon@kernel"/g) ?? []).length, 1, 'one named constant in the page');
+  const server = readFileSync(new URL('../server/places/needs.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(server, /"daemon@kernel"/);
+  const told = readFileSync(new URL('../web/places/agents/told.mjs', import.meta.url), 'utf8');
+  assert.match(told, /rep\.effectAt \? rep\.effectAt === "next-start" : rep\.file === r\.guidanceFile/, 'Core\'s effectAt decides the line');
+  assert.doesNotMatch(told, /hasn't started it yet/);
+});
