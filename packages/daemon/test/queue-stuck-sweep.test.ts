@@ -1990,6 +1990,11 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(aged, created.qitemId);
     expect(archiveAgedTerminalTransitions(db, { nowIso: new Date().toISOString() }).archivedRows).toBeGreaterThan(0);
     await check();
+
+    // A later move cannot fill in a missing or inconsistent outcome for the first one.
+    db.prepare("UPDATE seat_move_outcomes SET detail_json = json_set(detail_json, '$.outcome', 'skipped') WHERE move_id = 'move:1'").run();
+    expect(hasLinkedSuccessor(db, qitemId, "next@r")).toBe(false);
+    expect(createLinkedSuccessorLookup(db, [qitemId]).has(qitemId, "next@r")).toBe(false);
   });
 
   it("a moved handoff proves its own closure only, even when row keys collide (#5093)", async () => {

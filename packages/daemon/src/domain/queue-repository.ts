@@ -1353,7 +1353,7 @@ function movedHandoffLinks(db: Database.Database, sources: readonly string[], ta
     `SELECT 1 FROM seat_move_outcomes WHERE move_id = @moveId AND member_id IN (
        SELECT @qitemId UNION ALL SELECT 'row:' || @qitemId UNION ALL
        SELECT member_id FROM seat_move_outcomes WHERE move_id = @moveId AND member_id GLOB 'row:row:*'
-     ) AND outcome = 'moved' AND json_valid(detail_json)
+     ) AND outcome = 'moved' AND json_valid(detail_json) AND json_extract(detail_json, '$.outcome') = outcome
        AND json_extract(detail_json, '$.qitemId') = @qitemId AND json_extract(detail_json, '$.transitionId') = @transitionId`,
   );
   return candidates.filter(({ qitemId, source, original, current }) => {
@@ -1371,7 +1371,7 @@ function movedHandoffLinks(db: Database.Database, sources: readonly string[], ta
       seat = move[2]!;
     }
     return seat === current;
-  }).map((r) => ({ qitem_id: r.qitemId, source: r.source, destination_session: r.original }));
+  });
 }
 
 /** The linked-successor index lent to hasLinkedSuccessor by createLinkedSuccessorLookup's run(), for one synchronous call. */
@@ -1389,8 +1389,9 @@ const BARE_QITEM_ID = /^qitem-[^@]*$/;
  *  successor is a row whose handed_off_from is the source, or whose chain_of_record is valid JSON with the source among
  *  its json_each values (compared as `value IN (...)` compares, like `value = ?`: a number or a nested value never
  *  equals a text id); has() then checks qitem_id or destination_session against the target and that the successor is
- *  not the source itself. A verified seat move also indexes the original handoff destination. The index covers the targets each source's own row names (its closure_target, each
- *  comma-separated part of it, and its handed_off_to), the ones the sweep and the row's handoff advisory ask about, so the
+ *  not the source itself. A verified seat move also indexes the original handoff destination. The index covers the
+ *  targets each source's own row names (its closure_target, each comma-separated part of it, and its handed_off_to),
+ *  the ones the sweep and the row's handoff advisory ask about, so the
  *  chain_of_record arm reads only successors whose id or destination is one of them, through the primary key and the
  *  destination index, instead of every row's chain. A seat target's chained rows are read through the creation index,
  *  only from a day before the oldest source that names a seat: no writer chains a row that didn't exist yet, though a
@@ -1458,12 +1459,18 @@ export function createLinkedSuccessorLookup(db: Database.Database, sourceQitemId
             AND j.value IN (SELECT value FROM json_each(?))${seatArm}`,
       ).all(ids, targets, ids, ...(seatArm ? [JSON.stringify([...seatTargets]), new Date(oldest - SUCCESSOR_CLOCK_SLACK_MS).toISOString(), ids] : []),
       ) as Array<{ qitem_id: string; destination_session: string | null; source: string }>;
-      const handoffs = named.filter((r) => r.handed_off_to && r.closure_target === r.handed_off_to).map((r) => r.qitem_id);
-      for (const link of movedHandoffLinks(db, handoffs)) rows.push(link);
       for (const r of rows) {
         const list = bySource.get(r.source);
         const entry = { qitemId: r.qitem_id, destination: r.destination_session };
         if (list) list.push(entry); else bySource.set(r.source, [entry]);
+      }
+      // The direct-successor arm above already sees every moved row. Only look for move evidence when
+      // a covered handoff has a successor at a different seat. Ordinary batches need no extra query.
+      const redirected = named.filter((r) => r.handed_off_to && r.closure_target === r.handed_off_to
+        && targetsOf.get(r.qitem_id)?.has(r.closure_target)
+        && bySource.get(r.qitem_id)?.some((s) => s.destination !== r.closure_target));
+      for (const { source, qitemId, original } of movedHandoffLinks(db, redirected.map((r) => r.qitem_id))) {
+        bySource.get(source)!.push({ qitemId, destination: original });
       }
     });
     buildMs = performance.now() - startedAt;
