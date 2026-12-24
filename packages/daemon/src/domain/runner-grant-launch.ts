@@ -69,11 +69,16 @@ export function runGrantBootstrapKey(grantId: string): string {
  *  credential reached the runner, absent means it never did. Because it is durable, a delivered grant
  *  keeps its acknowledgement across any number of passes - only a revocation clears it, so a later pass
  *  can never read a delivered grant as undelivered. An unreadable acknowledgement is not evidence either
- *  way, so the grant is kept. */
+ *  way, so the grant is kept.
+ *
+ *  Scoped to the current occupant's generation: a staged successor's own pending grant is judged only once it
+ *  is itself the occupant (at or after cutover), never against an incumbent session that was never meant to
+ *  hold its acknowledgement. */
 export async function judgeContextGrantDelivery(db: Database.Database, tmux: Pick<TmuxAdapter, "getSessionEnv" | "unsetSessionEnv">,
   nodeId: string, session?: string): Promise<"delivered" | "not_delivered" | "unknown"> {
   const grants = new ActivityGrantStore(db);
-  const pending = grants.pendingContextGrantsForNode(nodeId);
+  const generation = new SessionRegistry(db).currentOccupantTenure(nodeId)?.generationUuid;
+  const pending = generation ? grants.pendingContextGrantsForNode(nodeId, generation) : grants.pendingContextGrantsForNode(nodeId);
   if (pending.length === 0) return "delivered";
   const sessionName = session ?? grants.sessionNameForNode(nodeId);
   if (!sessionName) return "unknown";

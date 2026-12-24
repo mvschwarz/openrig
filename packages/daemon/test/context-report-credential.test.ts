@@ -759,6 +759,42 @@ describe("context-report grant scope", () => {
     expect(env.has(bootstrapKey)).toBe(false);
   });
 
+  it("fillLateLaunchRecord's overdue bound never activates a grant via reconciliation when delivery can't be confirmed", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    // Never dispatched or activated through a real launch - exactly the shape reconcileBinding's
+    // own pane/runtime match would pick up on its own, with no judgment behind it yet.
+    const pending = f.grants.issue({ nodeId: f.issued.nodeId, generation: f.issued.generation, issuedBy: "test",
+      scope: "context_report", run: { runId: "run-2", sessionId: f.session.id,
+        binding: { runtime: "ctx", runner: 0, pane: "%1", panePid: 101 } } });
+    f.sessions.judgeContextGrantDelivery = () => Promise.reject(new Error("tmux unreachable")).catch(() => "unknown" as const);
+    const issuedAt = Date.parse(pending.issuedAt);
+    const pastBound = () => new Date(issuedAt + 11 * 60_000);
+    expect(await f.sessions.fillLateLaunchRecord(f.session.id, "ctx", pastBound)).toBe(true);
+    // The judgment couldn't confirm anything either way, so the grant stays exactly as it was:
+    // neither activated (an unconfirmed credential never grants authority) nor revoked (an
+    // unreadable acknowledgement is not evidence of non-delivery either).
+    expect(f.grants.get(pending.grantId)?.activatedAt).toBeNull();
+    expect(f.grants.get(pending.grantId)?.revokedAt).toBeNull();
+  });
+
+  it("judgeContextGrantDelivery never revokes a staged successor's grant against the incumbent's session", async () => {
+    const f = grantFixture("null");
+    f.db.prepare("UPDATE nodes SET runtime='ctx' WHERE id=?").run(f.node.id);
+    // A staged successor's grant: its own generation, no managed session row yet (per
+    // runnerGrantIssuer's own comment - "no managed row until cutover").
+    const successorGrant = f.grants.issue({ nodeId: f.issued.nodeId, generation: "successor-gen", issuedBy: "test",
+      scope: "context_report", run: { runId: "run-2", binding: { runtime: "ctx", runner: 0, pane: "%1", panePid: 202 } } });
+    const env = new Map<string, string>();
+    const tmux = { getSessionEnv: async (_session: string, key: string) => env.get(key),
+      unsetSessionEnv: async (_session: string, key: string) => { env.delete(key); } };
+    // Checked against the incumbent's own session, which never holds the successor's ack.
+    expect(await judgeContextGrantDelivery(f.db, tmux as never, f.issued.nodeId, "dev-ctx@ctx-rig")).toBe("not_delivered");
+    expect(f.grants.get(f.issued.grantId)?.revokedAt).toBeTruthy();
+    // The successor's own grant is untouched: a different generation, scoped out of this judgment.
+    expect(f.grants.get(successorGrant.grantId)?.revokedAt).toBeNull();
+  });
+
   it("revokes a kept context credential at the late bind when it was never delivered", async () => {
     // No acknowledgement: the credential never reached the runner. A late identity must not
     // bind it to a seat that cannot report.

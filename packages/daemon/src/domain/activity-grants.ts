@@ -180,11 +180,16 @@ export class ActivityGrantStore {
 
   /** The context credentials of a node whose delivery is still open: unrevoked, with a run. The launch shell's
    *  acknowledgement is the durable record of delivery, so an already-activated grant is still judged - a
-   *  successful launch keeps its acknowledgement, and only a credential that delivered has one. */
-  pendingContextGrantsForNode(nodeId: string): ActivityGrant[] {
+   *  successful launch keeps its acknowledgement, and only a credential that delivered has one.
+   *
+   *  With `generation`: scoped to that occupant alone. A staged successor's grant carries its own generation
+   *  and has no managed session row until cutover, so judging node-wide would check its acknowledgement
+   *  against the INCUMBENT's session - which never holds it - and wrongly revoke it as never received. */
+  pendingContextGrantsForNode(nodeId: string, generation?: string): ActivityGrant[] {
     if (!hasActivityGrantsTable(this.db) || !this.hasRunColumns()) return [];
     return (this.db.prepare(`SELECT * FROM activity_grants WHERE node_id = ? AND scope = 'context_report'
-      AND run_id IS NOT NULL AND revoked_at IS NULL`).all(nodeId) as Row[]).map(toGrant);
+      AND run_id IS NOT NULL AND revoked_at IS NULL${generation !== undefined ? " AND generation = ?" : ""}`)
+      .all(...(generation !== undefined ? [nodeId, generation] : [nodeId])) as Row[]).map(toGrant);
   }
 
   /** The tmux session name a node's current session runs in. */

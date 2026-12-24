@@ -309,7 +309,7 @@ export class SessionRegistry {
   onSessionRunning?: (nodeId: string) => void;
   /** Judges whether a kept run-bound context credential was actually delivered to the runner. Set by the owner
    *  that holds the tmux adapter; absent means the delivery cannot be judged, and a late bind proceeds. */
-  judgeContextGrantDelivery?: (nodeId: string) => Promise<void> | void;
+  judgeContextGrantDelivery?: (nodeId: string) => Promise<"delivered" | "not_delivered" | "unknown" | void> | "delivered" | "not_delivered" | "unknown" | void;
   private watchdogRegistrationObserver?: WatchdogRegistrationObserver;
   constructor(db: Database.Database, watchdogRegistrationObserver?: WatchdogRegistrationObserver) {
     this.db = db;
@@ -961,8 +961,10 @@ export class SessionRegistry {
     try {
       const row = this.db.prepare("SELECT node_id FROM sessions WHERE id = ?").get(sessionId) as { node_id: string } | undefined;
       if (row) {
-        await this.judgeContextGrantDelivery?.(row.node_id);
-        new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
+        const judgment = await this.judgeContextGrantDelivery?.(row.node_id);
+        // An unreadable acknowledgement is not evidence a credential delivered: reconciling now could still
+        // activate it on a binding match alone, granting reporting authority without a confirmed transition.
+        if (judgment !== "unknown") new ActivityGrantStore(this.db).reconcileBinding(row.node_id);
       }
     } catch { /* optional run attribution must not fail the late-identity fill */ }
     return true;

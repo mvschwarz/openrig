@@ -3404,8 +3404,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // acknowledgement is the only positive evidence that the credential reached the runner, and one that never
       // arrived cannot be bound to a seat that cannot report.
       sessionRegistry.judgeContextGrantDelivery = (nodeId) =>
-        // Resolves either way: a judgment that fails is no judgment, and the fill must still bind.
-        judgeContextGrantDelivery(db, tmuxAdapter, nodeId).then(() => undefined, () => undefined);
+        // Resolves either way: a judgment that fails is unreadable, same as an unresolvable session or an
+        // unreachable tmux - "unknown", not a silent void that would let reconciliation treat it as settled.
+        judgeContextGrantDelivery(db, tmuxAdapter, nodeId).then((result) => result, () => "unknown" as const);
       sessionRegistry.onSessionRunning = (nodeId) => {
         const rig = db.prepare("SELECT r.name AS name FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
           .get(nodeId) as { name: string } | undefined;
