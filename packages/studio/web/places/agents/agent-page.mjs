@@ -21,6 +21,8 @@ import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boar
 
 export const PWORDS = {
   now: (/** @type {string} */ t) => `Now: ${t}`,
+  // Idle with no work item in progress: the line is what it said last (as its card shows it), never what it's doing now.
+  lastSaid: (/** @type {string} */ t) => `Last said: ${t}`,
   readingAgent: "Reading your agents…",
   popOut: "Pop out terminal ↗",
   herdrRig: (/** @type {string} */ rig) => `${rig} rig in Herdr ↗`,
@@ -207,14 +209,14 @@ export function headTpl(a, /** @type {any} */ ctx, /** @type {{ APP: Record<stri
     a?.about?.contextPending ? notesTpl({ id: a.id, name: a.name, notes: { ...a.about.contextPending, here: a.about.thisMachine === true } }, ctx) : nothing}${o.extra ?? nothing}</div><div class="v2a-actions">${signIn}<span class="v2a-acts" id="aact"></span>${pin}</div></header>`;
 }
 
-const paintNow = (/** @type {HTMLElement} */ el, /** @type {string} */ t) => render(t ? html`<span data-now title=${t}>${PWORDS.now(t)}</span>` : nothing, el);
+const paintNow = (/** @type {HTMLElement} */ el, /** @type {string} */ t, last = false) => render(t ? html`<span data-now title=${t}>${last ? PWORDS.lastSaid(t) : PWORDS.now(t)}</span>` : nothing, el);
 /** 'Now:' in el, for one agent, refreshed while the page is visible; stopped by the page's signal. Its read also carries Core's state, so
  *  the header's chip and the Terminal banner follow it (onState). @param {HTMLElement | null} el */
 export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {(() => void) | null} */ onState = null,
-  /** @type {{ win?: any, paint?: (el: HTMLElement, t: string) => unknown, everyMs?: number }} */ { win = globalThis, paint = paintNow, everyMs = NOW_MS } = {}) {
+  /** @type {{ win?: any, paint?: (el: HTMLElement, t: string, last?: boolean) => unknown, everyMs?: number }} */ { win = globalThis, paint = paintNow, everyMs = NOW_MS } = {}) {
   if (!el || !a?.capabilities?.conversation) return;
   let cursor = "", said = "", timer = /** @type {any} */ (null);
-  const draw = (/** @type {string} */ t) => paint(el, t);
+  const draw = (/** @type {string} */ t, last = false) => paint(el, t, last);
   const read = async () => {
     if (signal.aborted || win.document?.visibilityState !== "visible") return;
     const r = await ctx.api(`/api/studio/agents/latest?ids=${encodeURIComponent(a.id)}&c=${encodeURIComponent(cursor)}`, { signal }).catch(() => null);
@@ -236,7 +238,9 @@ export function nowLine(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @t
     // Core's working summary is the agent's latest line, upkeep included (the one line OpenRig's
     // notices ask for), which would show before the real reply. An upkeep line keeps what it last said for the person (saysOf's rule).
     const w = x.working?.summary;
-    draw(w && !isUpkeepLine(w) ? sayOf(w) : said);
+    if (w && !isUpkeepLine(w)) draw(sayOf(w));
+    // Idle (Core's activity, from this same read) with no work item in progress: what it last said, labelled so, never as what it's doing now.
+    else draw(said, (x.activity !== undefined ? x.activity : a.about?.activity) === "idle" && !x.working);
   };
   const loop = () => { timer = setTimeout(async () => { await read(); if (!signal.aborted) loop(); }, everyMs); };
   signal.addEventListener("abort", () => clearTimeout(timer), { once: true });

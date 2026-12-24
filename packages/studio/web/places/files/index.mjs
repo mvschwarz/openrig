@@ -187,8 +187,8 @@ async function view(el, root, path, ctx, signal, { compact = false } = {}) {
   if (k === "page") { draw(el, pageTpl(name, pageUrl(root, path), r.text ?? "", !!r.truncated, { compact })); return; }
   // Another machine's Markdown: its relative links would resolve against this machine's files, so they aren't resolved.
   // Another machine's file: its links name that machine's files, never this Studio's (localFiles false), so they're its words, not "(not
-  // available)" and never a file here of the same name.
-  const rendered = k === "markdown" ? await markdown(r.text ?? "", { ctx, ...(mr ? { localFiles: false, appLinks: false } : { file: { root, path } }), signal }) : "";
+  // available)" and never a file here of the same name. It's still a file, so its front matter is the quiet details block.
+  const rendered = k === "markdown" ? await markdown(r.text ?? "", { ctx, file: { root, path }, ...(mr ? { localFiles: false, appLinks: false } : {}), signal }) : "";
   if (signal.aborted) return;
   // markdown() output is escape-first (raw HTML in the file stays text): the one trusted() part here.
   draw(el, html`${k === "markdown" ? html`<article class="doc" style=${compact ? "font-size:15px" : nothing}>${trusted(rendered)}</article>` : html`<pre class="term" style="white-space:pre-wrap;box-shadow:none">${r.text ?? ""}</pre>`}${r.truncated ? html`<p class="sub">Showing the start of this file.${mr ? "" : html` <a class="or-link" href=${rawUrl(root, path)} target="_blank" rel="noopener">Open all of it</a>`}</p>` : ""}`);

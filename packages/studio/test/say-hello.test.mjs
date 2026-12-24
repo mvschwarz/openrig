@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { HELLO, helloShows, setConversationDraft, takeArrival, ARRIVE_WORDS } from "../web/places/agents/index.mjs";
 import home, { WWORDS, TWORDS, madeApps, doneOf, todayTpl, todayTitle, askTargetOf } from "../web/places/home/index.mjs";
+import * as homeModule from "../web/places/home/index.mjs";   // the whole module, so a test of an export fails on its own assertion where it's missing
 import { needsCount } from "../web/places/home/find.mjs";
 import { fakeEl, toHtml } from "./browser/tpl-string.mjs";
 
@@ -221,6 +222,38 @@ test("Home's sign-in line names the lead's own coding agent: Core's leadApp when
   assert.match(await run(unread, { claude: { signedIn: true }, codex: { signedIn: false } }), /data-today-ask/);
   // Signed in to the lead's app: the usual line and box, whatever the other app says.
   assert.match(await run({ ...unread, leadApp: "codex" }, { claude: { signedIn: false }, codex: { signedIn: true } }), /data-today-ask/);
+});
+
+test("Home's sign-in line is the lead's own: another team's agent waiting on its sign-in never blocks the Advisor and Operator", async () => {
+  // The kernel runs on Claude, signed in and working; another team's reviewer runs on Codex, signed out. Home said "Your Advisor and
+  // Operator need ChatGPT signed in first"; Needs you and Sign-ins name the reviewer.
+  const OPERATOR = "operator-agent@kernel", ADVISOR = "advisor-lead@kernel";
+  const up = { thisMachine: true, startedAt: "2026-12-01T10:00:00Z" };
+  const kernel = [{ id: OPERATOR, rig: "kernel", app: "claude-code", state: "idle", about: { ...up, logicalId: "operator.agent" } },
+    { id: ADVISOR, rig: "kernel", app: "claude-code", state: "idle", about: { ...up, logicalId: "advisor.lead" } }];
+  const reviewer = { id: "reviewer@other-team", rig: "other-team", app: "codex", state: "waiting", about: { thisMachine: true, signinNeeded: "codex" } };
+  const current = { claude: { signedIn: true }, codex: { signedIn: false } };
+  const run = async (agents, cur = current) => {
+    const el = fakeEl({ innerHTML: "", addEventListener() {}, querySelector: () => null });
+    const ctx = { lead: OPERATOR, workspace: "General team", api: async (u) => (String(u).startsWith("/api/places/home/press") ? { ok: true, empty: true, groups: [] }
+      : String(u) === "/api/signin" ? { current: cur } : String(u) === "/api/studio/agents" ? { agents, leadUp: true } : String(u) === "/api/places/needs/badge" ? { count: 1 } : {}),
+      href: (t) => (t.agent ? `/agents/${t.agent}?tab=${t.tab}` : t.needs ? "/needs" : "/"), go() {}, live() {}, store: { get: () => null, set() {} } };
+    await home.main(el, {}, ctx, new AbortController().signal);
+    return el.innerHTML;
+  };
+  const other = await run([...kernel, reviewer]);
+  assert.doesNotMatch(other, /data-today-signin|ChatGPT/, "nothing about a sign-in the lead doesn't need");
+  assert.match(other, /data-today-ask/);
+  assert.equal(homeModule.leadSigninOf({ current }, { agents: [...kernel, reviewer] }, OPERATOR), "");
+  // The kernel's own app signed out: Home still names it.
+  const cur = { claude: { signedIn: false }, codex: { signedIn: false } };
+  const out = kernel.map((a) => ({ ...a, state: "waiting", about: { thisMachine: true, logicalId: a.about.logicalId, signinNeeded: "claude" } }));
+  assert.match(await run([...out, reviewer], cur), /data-today-signin>Your Advisor and Operator need Claude signed in first\.<\/p>/);
+  // The kernel's Claude sign-in stopped working (Sign-ins' heldBy): named too, though Claude reads signed in.
+  const lost = kernel.map((a) => ({ ...a, about: { ...a.about, signinNeeded: "claude", signinLost: true } }));
+  assert.equal(homeModule.leadSigninOf({ current }, { agents: [...lost, reviewer] }, OPERATOR), "claude");
+  // Core named the lead's app while the roster lists no agent: as before.
+  assert.equal(homeModule.leadSigninOf({ current: cur }, { agents: [], leadApp: "codex" }, OPERATOR), "codex");
 });
 
 test("Home's Ask goes to the kernel's Advisor when the agents answer lists it; the lead stays the lead; no Advisor: the lead", async () => {

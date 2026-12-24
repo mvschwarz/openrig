@@ -55,6 +55,14 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
     found?.add(p);
     return `${pre}[${p}](<${p}>)`;
   })).join("");
+// A header block of "**Key:** value" lines (a document's Status, Owner, Date) keeps one line each where single breaks don't show (files and
+// item bodies): each such line followed by another gets Markdown's own hard break. Ordinary prose and code are left as written.
+const KEY_LINE = /^ {0,3}\*\*[^*\n]{1,80}?(?::\*\*|\*\*:)(?:[ \t]|$)/;
+export const keyLines = (/** @type {string} */ text) => String(text).split(/(^ {0,3}(?:```|~~~)[\s\S]*?^ {0,3}(?:```|~~~)[ \t]*$)/m).map((part, i) => {
+  if (i % 2) return part;
+  const lines = part.split("\n");
+  return lines.map((l, j) => (KEY_LINE.test(l) && KEY_LINE.test(lines[j + 1] ?? "") && !/ {2,}$|\\$/.test(l) ? `${l.replace(/\r$/, "")}  ` : l)).join("\n");
+}).join("");
 // breaks: a single line break shows as a break. Messages use it: people and agents write short lines on purpose (lists, steps, addresses),
 // and a person's own lines stay as typed. Files and item bodies keep Markdown's own paragraphs.
 /**
@@ -71,6 +79,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   // absolute path that names a file in Files becomes its Files link; one that doesn't stays as written, never "(not available)".
   const bare = new Set();
   if (pathLinks && !file) fm.body = withPaths(fm.body, bare);
+  if (!breaks) fm.body = keyLines(fm.body);
   const meta = fm.meta !== null && fm.meta.trim() ? `<pre class="md-meta" aria-label="File details">${esc(fm.meta)}</pre>` : "";
   const tokens = parser.lexer(fm.body);
   const hrefs = new Set(); parser.walkTokens(tokens, (t) => { if (t.type === "link" || t.type === "image") hrefs.add(String(t.href ?? "")); });

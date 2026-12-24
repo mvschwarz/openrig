@@ -29,3 +29,17 @@ test("outside a file (a message, a note) a leading '---' is left to Markdown as 
   const html = await markdown("---\nnot meta\n---\nhi", { ctx });
   assert.doesNotMatch(html, /md-meta/);
 });
+
+// A document's header block of "**Key:** value" lines ran together as one bold paragraph in Files: each keeps its own line, while ordinary
+// prose keeps Markdown's paragraphs and code is left alone.
+test("a run of '**Key:** value' lines keeps one line each where single breaks don't show; prose and code don't change", async () => {
+  const doc = "# Plan\n\n**Status:** draft\n**Owner:** the design team\n**Updated**: 3 Dec\n\nThe first line of prose\nruns on into the second.\n\n```\n**Key:** a\n**Key:** b\n```\n";
+  const html = await markdown(doc, { ctx, file: FILE });
+  assert.match(html, /<p><strong>Status:<\/strong> draft<br><strong>Owner:<\/strong> the design team<br><strong>Updated<\/strong>: 3 Dec<\/p>/);
+  assert.match(html, /<p>The first line of prose\nruns on into the second\.<\/p>/, "prose: one paragraph, as before");
+  assert.match(html, /<pre><code>\*\*Key:\*\* a\n\*\*Key:\*\* b\n<\/code><\/pre>/, "code untouched");
+  assert.match(await markdown("**Note:** just one line\nthat wraps on.", { ctx }), /<p><strong>Note:<\/strong> just one line\nthat wraps on\.<\/p>/, "a single key line before prose: unchanged");
+  // With front matter and no file passed before, the whole header was one run; a file's front matter and key lines now both read apart.
+  const both = await markdown("---\ntitle: Plan\n---\n**Status:** draft\n**Owner:** Sam\n", { ctx, file: FILE });
+  assert.match(both, /md-meta[^>]*>title: Plan<\/pre><p><strong>Status:<\/strong> draft<br><strong>Owner:<\/strong> Sam<\/p>/);
+});

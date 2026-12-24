@@ -191,6 +191,19 @@ export function askTargetOf(ro, lead) {
     && x.rig === "kernel" && x.about?.logicalId === "advisor.lead");
   return a && !ASK_OFFLINE.has(a.state) ? a.id : lead;
 }
+/** Home's sign-in line: the sign-in Sign-ins asks for next (nextSignin, one source), only where it holds up the lead or the kernel's own
+ *  agents (Sign-ins' rule, read over just those agents: their app signed out, or a sign-in Core says stopped working for them). Another
+ *  team's agent waiting on its own sign-in is for Needs you to name, never the lead's line. A roster that lists no agent keeps Sign-ins'
+ *  answer (the lead's app, where Core named it). @param {any} si /api/signin @param {any} ro /api/studio/agents @param {string} lead
+ *  @returns {"claude" | "codex" | ""} */
+export function leadSigninOf(si, ro, lead) {
+  if (!si || si.ok === false) return "";
+  const next = nextSignin({ signin: si, roster: ro });
+  const agents = ro && ro.ok !== false && Array.isArray(ro.agents) ? ro.agents : [];
+  if (!next || !agents.length) return next;
+  const own = agents.filter((/** @type {any} */ a) => a && (a.id === lead || a.rig === "kernel"));
+  return own.length ? nextSignin({ signin: si, roster: { ...ro, agents: own } }) : "";
+}
 /** The apps the team made: live ones, never Studio's own setup apps. @param {any} r /api/studio/apps */
 export const madeApps = (r) => (Array.isArray(r?.apps) ? r.apps : []).filter((/** @type {any} */ a) => a && !a.archived && a.folder !== "studio" && !["setup", "sign-in", "connections"].includes(a.id));
 // A "Not right?" correction (Studio's own row to the Operator, summary "Not right: <choice> · <line>", server/places/library.mjs) reads on
@@ -938,7 +951,7 @@ const home = /** @satisfies {import("../../types").Place} */ ({
         }
         if (lead) askTo = askTargetOf(ro, lead);
         // The lead's sign-in, by Sign-ins' own rule (one source). A read that failed, or a machine with no sign-in here, says nothing new.
-        signin = si && si.ok !== false ? nextSignin({ signin: si, roster: ro }) : "";
+        signin = leadSigninOf(si, ro, lead);
         // Home's line is the LEAD's sign-in: where Core named the lead's app (leadApp, a roster listing no agent), only that one. Sign-ins
         // still counts the other app for the team's other agents.
         const leadApp = ro && (!Array.isArray(ro.agents) || !ro.agents.length) && (ro.leadApp === "claude" || ro.leadApp === "codex") ? ro.leadApp : "";
