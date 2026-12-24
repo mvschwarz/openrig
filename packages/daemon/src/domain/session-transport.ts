@@ -1205,21 +1205,21 @@ export function makeLivePermissionPromptReader(deps: {
   tmuxAdapter: TmuxAdapter;
   /** Claude is read only while its seat is bound to a tmux pane. */
   claudeInTmux: (sessionName: string) => boolean;
+  /** The pane the seat is bound to. A Codex screen is read only there, never in whichever window is current. */
+  boundPane: (sessionName: string) => string | null | undefined;
   /** The transport once it's built, for enlarging a Codex pane too small to read. */
   transport: () => Pick<SessionTransport, "readEnlarged"> | undefined;
 }): (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null> {
   return async (sessionName, runtime, opts) => {
     if (runtime === "claude-code" && !deps.claudeInTmux(sessionName)) return null;
-    // Name the pane before the first read, so an enlarged retry can't read a window the session has since switched to.
-    const panes = runtime === "codex" && opts?.enlarge
-      ? await listNamedSessionPanes(deps.tmuxAdapter, sessionName).catch(() => []) : [];
-    const pane = (panes.find(candidate => candidate.active) ?? panes[0])?.id;
+    const pane = runtime === "codex" ? deps.boundPane(sessionName) : null;
+    if (runtime === "codex" && !pane) return null;
     const probe = () => probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter: deps.tmuxAdapter,
       visibleScreenOnly: runtime === "claude-code", ...(pane ? { binding: { nodeId: null, occupant: null, pane } } : {}) });
     let activity = await probe();
     const transport = deps.transport();
     if (activity.state === "unknown" && runtime === "codex" && opts?.enlarge && transport) {
-      activity = await transport.readEnlarged(pane ?? sessionName, probe);
+      activity = await transport.readEnlarged(pane!, probe);
     }
     if (activity.state === "unknown") return null;
     if (runtime === "claude-code" && activity.state === "needs_input"

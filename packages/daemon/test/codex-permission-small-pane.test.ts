@@ -9,7 +9,7 @@ const APPROVAL = "  Would you like to run the following command?\n\n  $ touch /t
 const WORKING = "• Working (3s • esc to interrupt)\n\n› \n\n  test-model · ~/code";
 
 /** One 59x2 window that draws nothing until it's enlarged. */
-function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: boolean; height?: number } = {}) {
+function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: boolean; height?: number; boundPane?: string | null } = {}) {
   const small = { width: 59, height: opts.height ?? 2 };
   const state = { ...small, own: null as string | null, recorded: "" };
   const read = async () => {
@@ -38,7 +38,7 @@ function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: 
   const transport = Object.create(SessionTransport.prototype) as SessionTransport;
   Object.assign(transport, { tmuxAdapter: tmux, now: () => new Date(), sleep: async () => {} });
   const reader = makeLivePermissionPromptReader({ tmuxAdapter: tmux as unknown as TmuxAdapter, claudeInTmux: () => true,
-    transport: () => transport });
+    boundPane: () => opts.boundPane === undefined ? "%1" : opts.boundPane, transport: () => transport });
   const restored = () => expect(state).toEqual({ ...small, own: null, recorded: "" });
   return { tmux, reader, restored };
 }
@@ -65,20 +65,38 @@ describe("reading a Codex permission prompt in a pane too small to draw", () => 
       fixture.restored();
     });
 
-  it("retries on the pane it first read, though the session has since switched windows", async () => {
-    const fixture = tinyWindow(APPROVAL);
-    const read = fixture.tmux.capturePaneContent;
-    const byName = fixture.tmux.readWindow;
-    let switched = false;
-    // After the first, blank read the session's current window is another one, showing ordinary work.
-    fixture.tmux.capturePaneContent = async (target?: string) => {
-      const screen = target !== "%1" && switched ? WORKING : await read();
-      switched = true;
-      return screen;
-    };
-    fixture.tmux.capturePaneScreen = fixture.tmux.capturePaneContent;
+  // The seat's pane %1 is in window @2; a person has since opened another window, now current, showing an idle prompt.
+  const withAnotherWindow = (opts: Parameters<typeof tinyWindow>[1] = {}) => {
+    const fixture = tinyWindow(APPROVAL, opts);
+    const seatRead = fixture.tmux.capturePaneContent;
+    const read = async (target?: string) => target === "%1" ? seatRead() : WORKING;
+    const seatPanes = fixture.tmux.listPanes;
+    // By session name tmux lists the current window's panes.
+    const listPanes = async (target?: string) => target === "@2" ? seatPanes()
+      : [{ id: "%2", index: 0, cwd: "/", width: 59, height: 2, active: true }];
+    Object.assign(fixture.tmux, { capturePaneContent: read, capturePaneScreen: read, listPanes });
+    const seatWindow = fixture.tmux.readWindow.getMockImplementation()!;
+    fixture.tmux.readWindow.mockImplementation((async (target: string) =>
+      target === "%1" || target === "@2" ? seatWindow() : { id: "@3", userOption: "" }) as never);
+    return fixture;
+  };
+
+  it("reads and enlarges the seat's bound pane, not the session's current window", async () => {
+    const fixture = withAnotherWindow();
     expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBe(true);
-    expect(byName).toHaveBeenCalledWith("%1", expect.anything());
+    expect(fixture.tmux.readWindow).toHaveBeenCalledWith("%1", expect.anything());
+    expect(fixture.tmux.resizeWindow.mock.calls.map(([id]) => id)).toEqual(["@2", "@2"]);
+  });
+
+  it("never reports no prompt from another window when the bound pane can't be enlarged", async () => {
+    const fixture = withAnotherWindow({ resizeFails: true });
+    expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBeNull();
+  });
+
+  it("stays unestablished, without resizing, when the seat has no recorded pane", async () => {
+    const fixture = withAnotherWindow({ boundPane: null });
+    expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBeNull();
+    expect(fixture.tmux.resizeWindow).not.toHaveBeenCalled();
   });
 
   it("two reads at once both finish and the window ends at its own size", async () => {
