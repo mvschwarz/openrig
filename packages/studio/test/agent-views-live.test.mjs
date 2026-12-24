@@ -31,6 +31,13 @@ test("a network agent's Conversation tab owns its refresh, as a local agent's do
   assert.equal(c.live, 1);
 });
 
+test("a live Conversation reads its sessions fresh: no shell redraw brings a newer answer after a cached one", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  const fn = src.slice(src.indexOf("export async function conversation("), src.indexOf("export async function terminal("));
+  assert.match(fn, /api\.sessions\(\{ signal, fresh: true \}\)/, "the once-per-open sessions read skips the cache");
+});
+
 test("control: a network agent's About tab keeps the shell's redraw", () => {
   const { c, ctx } = counting();
   networkAgent(null, "net:n1", { agent: "net:n1", tab: "about" }, ctx, aborted()).catch(() => {});
