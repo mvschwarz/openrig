@@ -138,6 +138,10 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     return `<a class="lnkin" href="${esc(dest)}">${label}</a>`;
   };
   renderer.link = link;
+  // A diff reads as the lines it changes: added in green, removed in red, each line its own (a repair's before and after).
+  const code = renderer.code.bind(renderer);
+  renderer.code = (text, lang, escaped) => String(lang ?? "").trim() !== "diff" ? code(text, lang, escaped)
+    : `<pre class="md-diff"><code>${String(text).split("\n").map((l) => `<span class="${/^\+(?!\+\+ )/.test(l) ? "add" : /^-(?!-- )/.test(l) ? "del" : ""}">${esc(l)}</span>`).join("\n")}</code></pre>`;
   // Only a checked file in an existing Files root may load inline. External, missing, SVG and HTML references stay explicit links/text.
   renderer.image = (href, title, text) => {
     const f = links.get(String(href))?.file;

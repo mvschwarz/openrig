@@ -462,6 +462,9 @@ export function toItem(row, { who = {}, refs = () => null, layer = () => "curren
     answersRead: Array.isArray(row.answers),
     // A staged tour item carries the tag 'tour' and is labelled so nobody takes it for real work.
     tour: tags.includes("tour"),
+    // A context repair OpenRig asks about (Core's context-repair:<id> tag): an action with its own record and undo, so its Accept is
+    // no team Decision, and only its options mean anything.
+    ...(tags.some((t) => /^context-repair:[0-9a-f]{16}$/.test(t)) ? { contextRepair: tags.find((t) => /^context-repair:[0-9a-f]{16}$/.test(t)).slice(15) } : {}),
     layer: layer(row.qitemId, row),
   };
 }
