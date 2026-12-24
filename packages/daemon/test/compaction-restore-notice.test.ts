@@ -206,6 +206,22 @@ it("settling a human-owned notice omits the local path, and so does one whose re
       expect(note).not.toContain(notePath);
     } finally { db.close(); }
   }
+
+  // Registry readable, but the person has since been removed: the destination is still human-SHAPED
+  // (@external), so the lookup returning null must not fall back to treating it as agent-owned.
+  {
+    const db = createAllMigrationsTestDb();
+    try {
+      const send = vi.fn(async () => ({ ok: true, verified: true }));
+      const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+      queue.create({ qitemId: id, sourceSession: seatName, destinationSession: "maxim@external",
+        body: "uptake unknown", summary: "uptake unknown", nudge: false, tags: ["compaction", "restore-uptake"] });
+      await settleRestoreUptakeNotice(queue, { ...unknown, notePath });
+      const note = queue.listTransitions(id).at(-1)!.transitionNote;
+      expect(note).not.toContain(notePath);
+    } finally { db.close(); }
+  }
 });
 
 it("a late restore note settles the open uptake notice once, and leaves closed or missing rows alone", async () => {

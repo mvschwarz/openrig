@@ -9,6 +9,7 @@ import { defaultResolveOrchestrator } from "./queue-owner.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
+import { isHumanSeatSessionRef } from "./session-name.js";
 import { resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 
@@ -195,9 +196,12 @@ export async function settleRestoreUptakeNotice(queue: QueueRepository, settled:
   if (!item || !OPEN_NOTICE_STATES.includes(item.state)) return;
   const summary = `Managed restore for ${item.sourceSession}: uptake confirmed (the restore note appeared beside its map after the notice)`;
   // A human recipient's notice names no local path, as the other notices to a person don't (CWE-497): an unreadable
-  // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak.
+  // registry (recipient class unknown) fails the same way, toward omitting the path rather than risking a leak. A
+  // human-SHAPED destination (@external) stays human-class even when the registry lookup finds no match - the
+  // person may have since been removed from the registry, but the address itself never becomes agent-owned.
   const humans = queue.humanRegistry();
-  const toPerson = !humans.ok || resolveRegisteredHumanAddress(item.destinationSession, humans.entities) !== null;
+  const toPerson = !humans.ok || isHumanSeatSessionRef(item.destinationSession) ||
+    resolveRegisteredHumanAddress(item.destinationSession, humans.entities) !== null;
   const note = `${noticeKind(item)!.label} for ${item.sourceSession}: no longer owed: the seat's restore note appeared beside its map${toPerson ? "" : ` (${settled.notePath})`}, so the uptake this notice asked about is confirmed. This settles the notice; it doesn't reopen anything.`;
   try {
     queue.update({ qitemId, actorSession: "system:compaction", expectState: item.state, state: "done",

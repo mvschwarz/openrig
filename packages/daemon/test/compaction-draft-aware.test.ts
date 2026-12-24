@@ -30,7 +30,7 @@ function frame(body: string): ComposerSnapshot {
     cursor: { x: 2 + stringWidth(body), y: 2, width: 100000, height: 60 }, inMode: false };
 }
 
-async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware" | "queue-only" | "urgent-only" | "hold"; footer?: boolean; refuseDraft?: boolean; suggestion?: "faint" | "plain"; immediateGuardWait?: boolean } = { pane: "%1" }) {
+async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware" | "queue-only" | "urgent-only" | "hold"; footer?: boolean; refuseDraft?: boolean; suggestion?: "faint" | "plain"; immediateGuardWait?: boolean; onRestoreUptakeUnknown?: (u: unknown) => Promise<void>; onRestoreUptakeSettled?: (s: unknown) => Promise<void>; restoreUptakeWaitMs?: number } = { pane: "%1" }) {
   const db = cloneAllMigrationsTestDb();
   db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
     INSERT INTO nodes(id,rig_id,logical_id,runtime) VALUES ('a','rig','worker','claude-code');
@@ -82,7 +82,10 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
   const policy = { enabled: true, thresholdPercent: 80, preCompactInstruction: "Write a restore map.", compactInstruction: "", messageInline: "", messageFilePath: "", postRestoreAuditInstruction: "" };
   const e = new ClaudeCompactionEnforcer({ resolveClaudeCompactionPolicy: () => policy } as any, transport, {
     openrigHome: home, now: () => clock, sleep: async (ms) => { clock += ms; }, compactSendIdleWaitMs: 20,
-    resolveOccupantGeneration: () => guard.target(seat).occupant ?? null });
+    resolveOccupantGeneration: () => guard.target(seat).occupant ?? null,
+    ...(opts.onRestoreUptakeUnknown ? { onRestoreUptakeUnknown: opts.onRestoreUptakeUnknown } : {}),
+    ...(opts.onRestoreUptakeSettled ? { onRestoreUptakeSettled: opts.onRestoreUptakeSettled } : {}),
+    ...(opts.restoreUptakeWaitMs !== undefined ? { restoreUptakeWaitMs: opts.restoreUptakeWaitMs } : {}) } as any);
     cleanup.push(async () => { await transport.guardedDelivery?.stop(); db.close(); rmSync(home, { recursive: true, force: true }); });
   const stageMap = () => {
     const a = e.getPreparationState(seat)!; mkdirSync(dirname(a.mapPath), { recursive: true });
@@ -99,7 +102,8 @@ async function fixture(opts: { pane: string | null; mode?: "off" | "draft-aware"
       { openrigHome: home, now: () => clock, daemonInstance: "fixture-restart", resolveOccupantGeneration: () => "g1" });
     next.recoverSeat(input); return next;
   }, body: () => body, shown: () => shown,
-    onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; shown = text; } };
+    onStage: (fn: () => void) => { onStage = fn; }, activity: (s: string) => { activity = s; }, draft: (text: string) => { body = text; shown = text; },
+    advance: (ms: number) => { clock += ms; } };
 }
 
 it.each([
@@ -281,6 +285,25 @@ it("under --skip-map with no map ever completed, the audit prompt makes no map-n
   expect(compliancePaste).toBeDefined();
   expect(compliancePaste).not.toContain("the folder holding this attempt's RESTORE-MAP.md");
   expect(compliancePaste).not.toContain("RESTORED-<UTC");
+});
+
+it("under --skip-map with only the .tmp map completed, the restore-uptake watch actually starts", async () => {
+  const unknown = vi.fn(async () => {});
+  const f = await fixture({ pane: "%1", mode: "off", onRestoreUptakeUnknown: unknown, restoreUptakeWaitMs: 0 });
+  expect(await f.e.triggerManualCompact(input, { operatorInitiated: true, skipMap: true })).toMatchObject({ triggered: true });
+  f.stageMap();
+  for (let i = 0; i < 3 && f.e.getOwedRestore(seat)?.stage !== "compliance_prompt"; i++) {
+    expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
+  }
+  expect(f.e.getOwedRestore(seat)!.stage).toBe("compliance_prompt");
+  expect(await f.e.maybeAutoCompact(input)).toEqual({ triggered: true });
+  expect(f.e.getOwedRestore(seat)).toBeNull();
+  // The watch started (its wait is 0, so the next poll fires the unknown notice) - proving
+  // watchRestoreUptake resolved the .tmp artifact instead of statting the never-written final path.
+  f.advance(1);
+  await f.e.maybeAutoCompact(input);
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(unknown).toHaveBeenCalledTimes(1);
 });
 
 it.each([false, true])("empty composer still permits managed preparation and command (footer=%s)", async footer => {

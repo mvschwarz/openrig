@@ -1886,11 +1886,10 @@ export class ClaudeCompactionEnforcer {
     }
     if (pendingStage === "compliance_prompt") {
       // The record's mapPath is what the uptake check watches, so the folder the prompt names is the folder it looks
-      // in. The in-memory restoreCarry is gone by this stage (deleted once the restore request lands), so this reads
-      // the persisted carry the same way getOwedRestore does, not the stale fallback through restoreMapFields.
+      // in. The in-memory restoreCarry is gone by this stage (deleted once the restore request lands), so this uses
+      // the same persisted-record resolution as watchRestoreUptake and getOwedRestore, not a stale in-memory fallback.
       const record = this.records.get(input.sessionName)?.record;
-      const skipMap = record?.restoreCarry?.skipMap;
-      const mapPath = skipMap ? completedSkippedMap(skipMap) : record?.mapPath;
+      const mapPath = record ? restoreMapOf(record) : undefined;
       const compliance = await this.sendRestoreStage(
         input.sessionName,
         buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction, mapPath === null || mapPath === undefined ? null : path.dirname(mapPath)),
@@ -2960,9 +2959,14 @@ export class ClaudeCompactionEnforcer {
    *  has none to write the note beside) skips it; a map whose stat fails is still checked, from when it was ready. */
   private watchRestoreUptake(session: string, record: CompactionRecord | undefined): void {
     if (!record?.doneAt || record.uptakeCancelledAt !== undefined) return;
+    // Resolve the same artifact the compliance prompt named (restoreMapOf: under --skip-map, whichever of the
+    // final path or its .tmp actually carries the completion marker) - stating record.mapPath directly missed
+    // a map completed only as .tmp, so the prompt promised a watch that never started.
+    const mapPath = restoreMapOf(record);
+    if (!mapPath) return;
     let since = record.mapReadyAt ?? 0;
-    try { since = fs.statSync(record.mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
-    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath: record.mapPath, since, doneAt: record.doneAt });
+    try { since = fs.statSync(mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
+    this.restoreUptake.set(session, { attemptId: record.attemptId, mapPath, since, doneAt: record.doneAt });
   }
 
   /** A cancel after `done` is written on the completed record, so a restart doesn't bring the check back. */
