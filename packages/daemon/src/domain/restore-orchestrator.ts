@@ -675,7 +675,7 @@ export class RestoreOrchestrator {
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
             : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
             : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
-          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rig.rig.name} ${current.logicalId}` } : {}) }));
+          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rigId} ${current.id}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -758,11 +758,12 @@ export class RestoreOrchestrator {
               preRestoreSnapshotId: preRestoreSnapshot.id,
               rigResult: "failed",
               nodes: [],
-              warnings: [`Service boot failed: ${bootResult.error}`],
+              warnings: [...validation.warnings, `Service boot failed: ${bootResult.error}`],
               snapshotSelection,
               intendedRoster: topology.intendedRoster,
               excludedNodes,
-              ...withKeptDown,
+              // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
+              ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
             };
             this.eventBus.emit({
               type: "restore.completed",
@@ -770,7 +771,7 @@ export class RestoreOrchestrator {
               snapshotId,
               result,
             });
-            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}`, result };
+            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}. Repair services and retry the full restore${keptDown.length ? " before starting kept-down seats" : ""}.`, result };
           }
         }
       }
@@ -813,7 +814,7 @@ export class RestoreOrchestrator {
           + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
       }
       for (const kept of keptDown.filter((kept) => stoppedAfterStart.has(kept.logicalId))) {
-        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName));
+        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName, kept.restoreCommand));
       }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).

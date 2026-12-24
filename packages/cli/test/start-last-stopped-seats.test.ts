@@ -7,6 +7,8 @@ import { createFullTestDb, createTestApp } from "../../daemon/test/helpers/test-
 import type { TmuxAdapter, ExecFn } from "../../daemon/src/adapters/tmux.js";
 import { startCommand } from "../src/commands/start.js";
 import { upCommand } from "../src/commands/up.js";
+import { launchCommand } from "../src/commands/launch.js";
+import { SeatPoolSlotsRepository } from "../../daemon/src/domain/seat-pool-slots.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
@@ -76,10 +78,20 @@ async function fixture(failOther = false, onlyStopped = false, snapshotBeforeSto
   }
   if (!snapshotBeforeStop && stopSeats) h.snapshotCapture.captureSnapshot(rig.id, "manual");
   vi.mocked(tmux.createSession).mockClear();
+  const responses = { legacyServiceFailure: false };
   const server = await new Promise<ReturnType<typeof serve>>(resolve => {
     const instance = serve({
-      fetch: request => new URL(request.url).pathname === "/api/kernel/status"
-        ? Response.json({ kernel_state: "ready" }) : h.app.fetch(request),
+      fetch: async request => {
+        if (new URL(request.url).pathname === "/api/kernel/status") return Response.json({ kernel_state: "ready" });
+        const response = await h.app.fetch(request);
+        if (responses.legacyServiceFailure && response.status === 400) {
+          const data = await response.clone().json();
+          if (data.code === "service_boot_failed") return Response.json({ ...data,
+            keptDown: data.keptDown.map((seat: { logicalId: string }) => ({ ...seat, restoreCommand: `rig launch stopped-start ${seat.logicalId}` })),
+          }, { status: 400 });
+        }
+        return response;
+      },
       hostname: "127.0.0.1", port: 0,
     }, () => resolve(instance));
   });
@@ -97,18 +109,18 @@ async function fixture(failOther = false, onlyStopped = false, snapshotBeforeSto
   };
   const prompt = vi.fn(async () => false);
   const deps = { lifecycleDeps, clientFactory: () => new DaemonClient(`http://127.0.0.1:${port}`), promptYesNo: prompt };
-  const run = async (entry: "start" | "up" | "rigs", json: boolean, command?: string) => {
+  const run = async (entry: "start" | "up" | "rigs" | "launch", json: boolean, command?: string) => {
     const logs: string[] = [];
     const log = vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.join(" ")); });
     const error = vi.spyOn(console, "error").mockImplementation((...args) => { logs.push(args.join(" ")); });
     const beforeExit = process.exitCode; process.exitCode = undefined;
     try {
-      const cmd = entry === "up" ? upCommand(deps) : startCommand(deps);
+      const cmd = entry === "launch" ? launchCommand(deps) : entry === "up" ? upCommand(deps) : startCommand(deps);
       await cmd.parseAsync([...(command ? command.split(" ").slice(2) : entry === "start" ? ["--last"] : entry === "rigs" ? ["--rigs", rig.name] : [rig.name, "--existing"]), ...(json ? ["--json"] : [])], { from: "user" });
       return { logs, exitCode: process.exitCode };
     } finally { process.exitCode = beforeExit; log.mockRestore(); error.mockRestore(); }
   };
-  return { ...h, rig, nodes, tmux, live, prompt, run, post };
+  return { ...h, rig, nodes, tmux, live, prompt, run, post, serviceExec, responses };
 }
 
 describe("explicit existing-rig startup preserves deliberate seat stops", () => {
@@ -117,12 +129,17 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     const other = h.nodes[2]!;
     h.sessionRegistry.updateStatus(other.session.id, "running"); // recorded running but absent from the synthetic terminal
     const snapshot = h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
+    vi.spyOn(SeatPoolSlotsRepository.prototype, "isDrainedPoolNode").mockImplementation(() => { throw new Error("synthetic pool read failure"); });
     const outcome = await h.restoreOrchestrator.restore(snapshot.id, { preserveStoppedInitial: true });
     expect(outcome).toMatchObject({ ok: false, code: "service_boot_failed", result: {
       snapshotId: snapshot.id, preRestoreSnapshotId: expect.any(String), rigResult: "failed", nodes: [],
-      keptDown: expect.arrayContaining([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: "rig launch stopped-start dev.terminal" })]),
+      keptDown: expect.arrayContaining([expect.objectContaining({ nodeId: h.nodes[0]!.node.id, logicalId: "dev.terminal" })]),
     } });
     if (outcome.ok || outcome.code !== "service_boot_failed") throw new Error("Expected service failure");
+    expect(outcome.result.warnings).toEqual(expect.arrayContaining([
+      expect.stringContaining("synthetic pool read failure"), expect.stringContaining("Service boot failed:"),
+    ]));
+    for (const seat of outcome.result.keptDown ?? []) expect(seat).not.toHaveProperty("restoreCommand");
     const beforeId = outcome.result.preRestoreSnapshotId;
     if (typeof beforeId !== "string") throw new Error("Expected the pre-restore snapshot");
     expect(h.snapshotRepo.getSnapshot(beforeId)?.kind).toBe("pre_restore");
@@ -134,8 +151,9 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
   });
 
   it.each((["start", "up"] as const).flatMap(entry => [false, true].map(json => ({ entry, json }))))
-  ("$entry retains held-seat actions on service failure (json=$json)", async ({ entry, json }) => {
+  ("$entry withholds held-seat actions until service recovery (json=$json)", async ({ entry, json }) => {
     const h = await fixture(false, false, false, true, true);
+    vi.spyOn(SeatPoolSlotsRepository.prototype, "isDrainedPoolNode").mockImplementation(() => { throw new Error("synthetic pool read failure"); });
     const result = await h.run(entry, json);
     expect(result.exitCode).not.toBe(0);
     expect(result.exitCode).toBeDefined();
@@ -149,16 +167,75 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
         code: "service_boot_failed", rigResult: "failed", snapshotId: expect.any(String), preRestoreSnapshotId: expect.any(String),
       });
       expect(restored.keptDown).toEqual(expect.arrayContaining(["dev.terminal", "dev.agent"].map(logicalId => expect.objectContaining({
-        logicalId, reason: "deliberately stopped, not started", restoreCommand: `rig launch stopped-start ${logicalId}`,
+        logicalId, nodeId: h.nodes.find(row => row.node.logicalId === logicalId)!.node.id, reason: "deliberately stopped, not started",
       }))));
+      for (const seat of restored.keptDown) expect(seat).not.toHaveProperty("restoreCommand");
+      expect(restored.warnings).toEqual(expect.arrayContaining([
+        expect.stringContaining("synthetic pool read failure"), expect.stringContaining("Service boot failed:"),
+      ]));
     } else {
       const text = result.logs.join("\n");
       expect(text).toContain("Service boot failed");
       expect(text).not.toContain("pre-validation failed");
       for (const logicalId of ["dev.terminal", "dev.agent"]) {
         expect(text).toContain(`${logicalId}: deliberately stopped, not started`);
-        expect(text).toContain(`rig launch stopped-start ${logicalId}`);
       }
+      expect(text).not.toContain("rig launch");
+      expect(text).toContain("retry the full restore");
+      expect(text).toContain("synthetic pool read failure");
+    }
+  });
+
+  it.each(["start", "up"] as const)("%s withholds an older daemon's service-failed action in human output", async entry => {
+    const h = await fixture(false, false, false, true, true);
+    h.responses.legacyServiceFailure = true;
+    const result = await h.run(entry, false);
+    expect(result.exitCode).toBeDefined();
+    expect(result.exitCode).not.toBe(0);
+    expect(result.logs.join("\n")).toContain("dev.terminal: deliberately stopped, not started");
+    expect(result.logs.join("\n")).not.toContain("rig launch");
+    expect(h.tmux.createSession).not.toHaveBeenCalled();
+  });
+
+  it("offers held-seat actions again only after a full retry passes the service gate", async () => {
+    const h = await fixture(false, false, false, true, true);
+    expect((await h.run("up", true)).exitCode).toBe(2);
+    const calls = h.serviceExec!.mock.calls.length;
+    h.serviceExec!.mockResolvedValue("");
+    const retried = await h.run("up", true);
+    expect(retried.exitCode ?? 0).toBe(0);
+    expect(h.serviceExec!.mock.calls.length).toBeGreaterThan(calls);
+    const restored = JSON.parse(retried.logs.find(line => line.startsWith("{")) ?? "{}");
+    expect(restored.keptDown).toContainEqual(expect.objectContaining({ nodeId: h.nodes[0]!.node.id,
+      restoreCommand: `rig launch ${h.rig.id} ${h.nodes[0]!.node.id}` }));
+    expect(h.live.has(h.nodes[0]!.session.sessionName)).toBe(false);
+  });
+
+  it.each(["unchanged", "replacement-rig", "recreated-node"] as const)("an emitted recovery command preserves its original identity: %s", async change => {
+    const h = await fixture();
+    const listed = await h.run("up", true);
+    const restored = JSON.parse(listed.logs.find(line => line.startsWith("{")) ?? "{}");
+    const original = h.nodes[0]!;
+    const command = restored.keptDown.find((seat: { nodeId: string }) => seat.nodeId === original.node.id).restoreCommand;
+    expect(command).toBe(`rig launch ${h.rig.id} ${original.node.id}`);
+    let replacementRigId = h.rig.id;
+    if (change === "replacement-rig") {
+      h.rigRepo.archiveRig(h.rig.id);
+      replacementRigId = h.rigRepo.createRig(h.rig.name).id;
+      h.rigRepo.addNode(replacementRigId, original.node.logicalId, { runtime: "terminal", cwd: original.node.cwd });
+    } else if (change === "recreated-node") {
+      expect((await h.app.request(`/api/rigs/${h.rig.id}/nodes/${original.node.id}`, { method: "DELETE" })).status).toBe(200);
+      h.rigRepo.addNode(h.rig.id, original.node.logicalId, { runtime: "terminal", podId: "pod", cwd: original.node.cwd });
+    }
+    h.tmux.createSession.mockClear();
+    const launched = await h.run("launch", true, command);
+    if (change === "recreated-node") {
+      expect(launched.exitCode).toBe(1);
+      expect(h.tmux.createSession).not.toHaveBeenCalled();
+    } else {
+      expect(launched.exitCode ?? 0).toBe(0);
+      expect(h.sessionRegistry.getSessionsForRig(h.rig.id)).toContainEqual(expect.objectContaining({ nodeId: original.node.id, status: "running" }));
+      if (change === "replacement-rig") expect(h.sessionRegistry.getSessionsForRig(replacementRigId)).toEqual([]);
     }
   });
 
@@ -216,7 +293,7 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     const data = JSON.parse(result.logs.find(line => line.startsWith("{")) ?? "{}");
     const restored = entry === "up" ? data : data.restoredRigs[0];
     expect(result.exitCode).toBe(1);
-    expect(restored.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: "rig launch stopped-start dev.terminal" })]);
+    expect(restored.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: `rig launch ${h.rig.id} ${h.nodes[0]!.node.id}` })]);
     expect(restored.nodes).toContainEqual(expect.objectContaining({ logicalId: "dev.agent", status: "awaiting-decision" }));
     expect([...h.live]).toEqual([]);
   });
@@ -278,7 +355,7 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     const data = JSON.parse(result.logs.find(line => line.startsWith("{")) ?? "{}");
     const restored = entry === "up" ? data : data.restoredRigs[0];
     expect(result.exitCode).toBe(1);
-    expect(restored.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: "rig launch stopped-start dev.terminal" })]);
+    expect(restored.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.terminal", restoreCommand: `rig launch ${h.rig.id} ${h.nodes[0]!.node.id}` })]);
     expect(restored.nodes).toContainEqual(expect.objectContaining({ logicalId: "dev.agent", status: "awaiting-decision" }));
     expect([...h.live]).toEqual(["dev-other@stopped-start"]);
   });
@@ -376,7 +453,7 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     expect(restored.keptDown).toEqual(expect.arrayContaining(["dev.terminal", "dev.agent"].map(logicalId => expect.objectContaining({
       nodeId: h.nodes.find(row => row.node.logicalId === logicalId)!.node.id,
       logicalId,
-      restoreCommand: `rig launch stopped-start ${logicalId}`,
+      restoreCommand: `rig launch ${h.rig.id} ${h.nodes.find(row => row.node.logicalId === logicalId)!.node.id}`,
     }))));
     expect(restored.nodes.filter((node: { status: string }) => node.status === "awaiting-decision")).toEqual([]);
     expect(h.prompt).not.toHaveBeenCalled();
@@ -391,8 +468,10 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     const result = await h.run("start", false);
     expect(result.exitCode ?? 0).toBe(0);
     for (const logicalId of ["dev.terminal", "dev.agent"]) {
-      expect(result.logs.join("\n")).toContain(`rig launch stopped-start ${logicalId}`);
+      expect(result.logs.join("\n")).toContain(`rig launch ${h.rig.id} ${h.nodes.find(row => row.node.logicalId === logicalId)!.node.id}`);
     }
+    expect(result.logs.join("\n")).not.toContain("rig launch stopped-start");
+    expect(result.logs.join("\n")).not.toContain("rig seat launch 'dev.");
     expect(h.prompt).not.toHaveBeenCalled();
   });
 
@@ -460,14 +539,14 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
         nodeId: h.nodes.find(row => row.node.logicalId === logicalId)!.node.id,
         logicalId,
         reason: "deliberately stopped, not started",
-        restoreCommand: `rig launch stopped-start ${logicalId}`,
+        restoreCommand: `rig launch ${h.rig.id} ${h.nodes.find(row => row.node.logicalId === logicalId)!.node.id}`,
       }))));
     } else {
       const output = result.logs.join("\n");
       expect(output).toContain(entry === "up" ? "Restore blocked:" : "restore blocked (pre-validation failed)");
       for (const logicalId of ["dev.terminal", "dev.agent"]) {
         expect(output).toContain(`${logicalId}: deliberately stopped, not started`);
-        expect(output).toContain(`rig launch stopped-start ${logicalId}`);
+        expect(output).toContain(`rig launch ${h.rig.id} ${h.nodes.find(row => row.node.logicalId === logicalId)!.node.id}`);
       }
     }
   });

@@ -420,7 +420,10 @@ describe("up --existing keeps proved current stops", () => {
     const pausedPlan = plan.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
     const pausedResult = result.nodes.find((n: { logicalId: string }) => n.logicalId === "dev.worker");
     expect(pausedPlan).toMatchObject({ intendedAction: "kept-down", reason: expect.stringContaining("deliberately stopped") });
-    expect(pausedPlan.reason).toContain("rig seat launch 'dev.worker@stopped-review' --fresh --reason");
+    expect(pausedPlan.restoreCommand).toBe(`rig launch ${h.rig.id} ${h.node.id}`);
+    expect(pausedPlan.reason).toContain(pausedPlan.restoreCommand);
+    expect(pausedPlan.reason).toContain("inspect the current seat");
+    expect(pausedPlan.reason).not.toContain("rig seat launch 'dev.worker@stopped-review'");
     expect(pausedResult).toBeUndefined();
     expect(result.keptDown).toEqual([expect.objectContaining({ logicalId: "dev.worker", restoreCommand: pausedPlan.restoreCommand })]);
     expect(result.snapshotKind).toBe("auto-rehydrate");

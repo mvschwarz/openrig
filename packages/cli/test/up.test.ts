@@ -79,6 +79,14 @@ describe("Up CLI", () => {
 
       if (req.url === "/api/up" && req.method === "POST") {
         const parsed = JSON.parse(body);
+        if (String(parsed.sourceRef).includes("older-service-failure")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "service_boot_failed", rigResult: "failed", error: "Service boot failed",
+            keptDown: [{ logicalId: "dev.worker", reason: "deliberately stopped, not started", restoreCommand: "rig launch demo dev.worker" }],
+            warnings: ["Earlier restore warning"],
+          }));
+          return;
+        }
         if (String(parsed.sourceRef).includes("fresh-service-boot")) {
           const failure = bootstrapFailureResponse({
             runId: "fresh-service-failure", status: "failed",
@@ -165,14 +173,15 @@ describe("Up CLI", () => {
     expect(malformed.join("\n")).not.toContain("[object Object]");
   });
 
-  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s keeps the held seat's action on its own host", code => {
+  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s displays only service-eligible held-seat actions on its own host", code => {
     const text = formatRemoteUpFailure("build-host", { error: "HTTP 400", data: {
       error: "Restore failed", code,
       keptDown: [null, { logicalId: 12 }, { logicalId: "dev.worker", reason: "deliberately stopped, not started",
         restoreCommand: "rig launch demo dev.worker" }, { logicalId: "dev.never", reason: "unclaimed, not started" }],
     } }).join("\n");
     expect(text).toContain("dev.worker: deliberately stopped, not started");
-    expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
+    if (code === "service_boot_failed") expect(text).not.toContain("rig launch");
+    else expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
     expect(text).toContain("dev.never: unclaimed, not started");
     expect(text).not.toContain("[object Object]");
     expect(text).not.toContain("undefined");
@@ -252,6 +261,16 @@ describe("Up CLI", () => {
   });
 
   // T12: Failure -> exit 2
+  it("does not recommend an older daemon's held-seat command after service failure", async () => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/older-service-failure.yaml",
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("dev.worker: deliberately stopped, not started");
+    expect(logs.join("\n")).not.toContain("rig launch");
+    expect(logs.join("\n")).toContain("Earlier restore warning");
+  });
+
   it.each([false, true])("fresh bootstrap service failure preserves its error and launch context (json=%s)", async json => {
     const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
       "node", "rig", "up", "/fixture/fresh-service-boot.yaml", ...(json ? ["--json"] : []),

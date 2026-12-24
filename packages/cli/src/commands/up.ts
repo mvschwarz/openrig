@@ -946,7 +946,7 @@ export function formatRemoteUpFailure(
     if (!("logicalId" in node) || typeof node.logicalId !== "string") continue;
     const reason = "reason" in node && typeof node.reason === "string" ? node.reason : "kept down";
     lines.push(`  ${node.logicalId}: ${reason}`);
-    if ("restoreCommand" in node && typeof node.restoreCommand === "string" && node.restoreCommand.trim()) {
+    if (payload?.["code"] !== "service_boot_failed" && "restoreCommand" in node && typeof node.restoreCommand === "string" && node.restoreCommand.trim()) {
       lines.push(`    On host ${hostId}, run: ${node.restoreCommand}`);
     }
     detailAdded = true;
@@ -976,6 +976,7 @@ interface RestoreBlocker {
 }
 
 interface RestoreFailureData {
+  code?: string;
   error?: string;
   rigResult?: string;
   blockers?: RestoreBlocker[];
@@ -996,7 +997,7 @@ function printRestoreFailure(data: RestoreFailureData, heading: string): void {
   for (const seat of data.keptDown ?? []) {
     if (!seat?.logicalId) continue;
     const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
-    const cmd = seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+    const cmd = data.code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
     console.error(`  ${seat.logicalId}${reason}${cmd}`);
   }
 }
