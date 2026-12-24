@@ -451,14 +451,63 @@ export default /** @satisfies {import("../../types").Place} */ ({
   },
 });
 
-/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px) is marked data-short, and the header keeps only the name,
- *  its state and the tabs (studio.css), so the Terminal's prompt row stays in view. Measured, not a size container: on a phone the page's
- *  height comes from its content. @param {Element | null} view @param {AbortSignal} signal */
+/** The box that scrolls a thread: the thread itself, or the page where the page scrolls as a whole (a short one: markShort, below).
+ *  @param {any} thread */
+function scrollViewport(thread) {
+  for (let box = thread; box; box = box.parentElement) if (box.scrollHeight > box.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) return box;
+  return thread;
+}
+/** What scrolls below the thread with it: the composer, where the page scrolls. @param {any} thread @param {any} box */
+const underThread = (thread, box) => (box === thread ? 0 : thread.nextElementSibling?.offsetHeight ?? 0);
+/** What stays over the top of that box: the tabs, where they do (its scroll padding, studio.css). @param {any} box */
+const overTop = (box) => parseFloat(getComputedStyle(box).scrollPaddingTop) || 0;
+/** Show the thread's end. left: stay that far above the bottom; without it, the bottom, or the newest message alone where the composer
+ *  would leave it under three lines. @param {any} thread @param {number} [left] */
+function toThreadEnd(thread, left) {
+  const box = scrollViewport(thread), under = underThread(thread, box);
+  box.scrollTop = box.scrollHeight - box.clientHeight - (left ?? (box.clientHeight - overTop(box) - under < 72 ? under : 0));
+}
+/** Asked before a draw: what to do after it to follow the newest message, or null for a reader who is reading back. Where the page scrolls,
+ *  the composer is below the thread's end, and the reader stays as far down it as they were. @param {any} thread
+ *  @param {boolean} [jump] go to the end from anywhere (the first draw, a send) @returns {(() => void) | null} */
+function followEnd(thread, jump = false) {
+  const box = scrollViewport(thread), under = underThread(thread, box), left = box.scrollHeight - box.clientHeight - box.scrollTop;
+  return jump ? () => toThreadEnd(thread) : left <= under + 12 ? () => toThreadEnd(thread, Math.min(left, under)) : null;
+}
+/** Where the reader is, as a function that puts them back there once a resize has moved it: the thread's end, or the first message in view,
+ *  as far down it. @param {any} thread @returns {() => void} */
+function readerPlace(thread) {
+  if (followEnd(thread)) return () => toThreadEnd(thread);
+  const top = (/** @type {any} */ box) => box.getBoundingClientRect().top + overTop(box);
+  const from = top(scrollViewport(thread)), row = [...thread.querySelectorAll(".msg")].find((r) => r.getBoundingClientRect().bottom > from);
+  if (!row) return () => {};
+  const was = row.getBoundingClientRect(), at = was.top - from;
+  return () => {
+    const box = scrollViewport(thread), now = row.getBoundingClientRect();   // its lines wrap anew, so part way down it is a share of its height
+    if (row.isConnected) box.scrollTop += now.top - top(box) - (at < 0 ? at * now.height / was.height : at);
+  };
+}
+/** A short page (under SHORT_PX tall: a laptop's browser window at 300-520 px, or any window zoomed in) is marked data-short: the header
+ *  keeps only the name, its state and the tabs, so the Terminal's prompt row stays in view, and a Conversation scrolls with the page
+ *  (studio.css). Measured on the main area, never the view: the view then grows with its content. A resize keeps the reader's place,
+ *  whichever box scrolls before and after it. @param {Element | null} view @param {AbortSignal} signal */
 export const SHORT_PX = 520;
 function markShort(view, signal) {
-  if (!view || typeof ResizeObserver !== "function") return;
-  const ro = new ResizeObserver(() => view.toggleAttribute("data-short", view.clientHeight > 0 && view.clientHeight < SHORT_PX));
-  ro.observe(view); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
+  const page = /** @type {HTMLElement | null} */ (view?.closest?.(".vmain") ?? null);
+  if (!view || !page || typeof ResizeObserver !== "function") return;
+  const thread = () => view.querySelector(".conv-b");
+  // Kept as they scroll: after a resize it's too late to tell, and the browser's own scroll as it lays the new size out isn't the reader's.
+  // (A click can open a long message, which moves the end.)
+  const size = () => `${page.offsetWidth}x${page.offsetHeight}`;
+  let at = "", back = () => { const t = thread(); if (t) toThreadEnd(t); };
+  const keep = () => { const t = thread(); if (t && size() === at) back = readerPlace(t); };
+  page.addEventListener("scroll", keep, { capture: true, passive: true, signal });
+  page.addEventListener("click", () => requestAnimationFrame(keep), { signal });
+  const ro = new ResizeObserver(() => {
+    view.toggleAttribute("data-short", page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX);
+    at = size(); back();
+  });
+  ro.observe(page, { box: "border-box" }); signal.addEventListener("abort", () => ro.disconnect(), { once: true });
 }
 /** What it knows (web/places/agents/knows.mjs). */
 export const knowsTab = (/** @type {HTMLElement} */ el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal) => knowsView(el, a, ctx, signal);
@@ -1026,7 +1075,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     fillMarkdown(messages);
     // Follow the newest message only when the reader was already at the end (or just sent); otherwise the rows change in place and
     // their scroll position simply holds.
-    const atEnd = previous === null || state.followSent === true || cv.scrollTop + cv.clientHeight >= cv.scrollHeight - 12;
+    const follow = followEnd(cv, previous === null || state.followSent === true);
     lastBanner = messages.findLast((m) => bannerWords(a.app, m)) ?? null;
     const keys = messageKeys(messages);
     // A lead's conversation used to open on a stack of OpenRig maintenance notices. They fold (foldEntries);
@@ -1054,7 +1103,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       ? html`<div class="v2-panel" data-say-hello-card style="margin-bottom:12px"><p>${HELLO.lede(a.name, hereName(ctx) || "this machine")}</p><div class="or-acts"><button class=${needsSignIn(a) ? "btn sm" : "btn pri sm"} type="button" data-say-hello>${HELLO.button}</button></div></div>` : nothing;
     render(messages.length || state.echoes.length || flow.some((e) => e.ask) ? html`${hello}${repeat(flow, (e) => e.key, entry)}${echo}${working}` : html`${hello}${hello === nothing ? html`<p class="muted small">No conversation with ${a.name} yet.</p>` : nothing}`, cv);
     previous = next;
-    if (atEnd) cv.scrollTop = cv.scrollHeight;
+    follow?.();
     state.followSent = false;
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
@@ -1773,6 +1822,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
         : html`<tr><td colspan="3" class="muted">${reqs.ok === false || reqs.why ? reqs.why : `You haven't sent ${name} anything yet.`}</td></tr>`}</tbody></table></div><p class="sub" style="margin-top:8px">What you've sent ${name}</p>${reqs.bounded ? html`<p class="sub">Showing the most recent messages; there are more.</p>` : nothing}</div>`, body);
     return;
   }
+  markShort(el.querySelector(".agentview"), signal);
   render(html`<p class="sub" id="nread-note" role="status" hidden></p><div class="conv-b" id="nthread"></div>${
     html`<div class="composer" style="padding:12px 24px 16px"><form class="box" id="nreq"><textarea name="text" aria-label="Message ${name}" placeholder="Message ${name}…"></textarea><button class="btn pri" type="submit">Send</button></form>${sentAs ? html`<span class="sub" data-sent-as>${sentAsLine(shownName, shownSentAs, pair ? null : ctx.lead, networkName, typeof ctx.lead === "string" && !!ctx.lead)}</span>` : nothing}<span class="sub" id="nconn" role="status">${offlineLine(a, name)}</span><span class="sub">Each message is tracked as an item, so it shows in Work too.</span><span class="sub" id="nsent" role="status"></span><button class="btn ghost sm" id="ncheck" type="button">Check again</button></div>`}`, body);
   const f = body.querySelector("#nreq"), out = body.querySelector("#nsent"), history = body.querySelector("#nthread");
@@ -1895,9 +1945,9 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
       rows.push({ q, i, md, long, message });
     }
     if (signal.aborted || version !== renderVersion) return;
-    const atEnd = !history.childElementCount || history.scrollTop + history.clientHeight >= history.scrollHeight - 12;
+    const follow = followEnd(history, !history.childElementCount);
     shown = { r, rows }; paint();
-    if (atEnd) history.scrollTop = history.scrollHeight;
+    follow?.();
     // A network item's one home is its exchange, including the answer, in this conversation.
     if (route.ref && !focused) {
       const target = [...history.querySelectorAll("[data-message-id]")].find((e) => e.dataset.messageId === route.ref);
@@ -1925,7 +1975,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
     send.pending = true; send.status = "";
     if (again) { again.phase = "sending"; again.why = ""; keepUnsent(); } else send.echo = { text, phase: "sending" };
     if (sentDraft !== null) { if (ndrafts.get(draftKey, "") === sentDraft) ndrafts.set(draftKey, ""); if (f.text.value === sentDraft) f.text.value = ""; opts.onDraft?.(); }
-    controls(); paint(); history.scrollTop = history.scrollHeight;
+    controls(); paint(); toThreadEnd(history);
     const sentAt = Date.now();   // Core makes the request's row when the send starts, so an unconfirmed echo is dated from here, not the answer
     const r = await ctx.api(reqUrl, { method: "POST", body: { text } });
     send.pending = false;
