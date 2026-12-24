@@ -3,12 +3,14 @@
 This is the contributor-facing statement of which checks BLOCK a change and which are
 advisory. Every pull request to `main` runs `.github/workflows/tests.yml` on a clean GitHub
 runner: build and packaging, typecheck, the repository scripts (`npm run test:repo`), each
-workspace's test suite (daemon and cli on macOS once a maintainer approves the pull request's
-current head, tui and ui on Ubuntu) without ambient credentials or external network, and an
+workspace's test suite except work-rules (daemon and cli on macOS, in `macos-package-tests.yml`, once a
+maintainer approves the pull request's current head; tui, ui and studio on Ubuntu, plus the daemon suite in six
+Ubuntu shards) without ambient credentials or external network, and an
 installed-package scenario (`scripts/run-pr-scenarios.sh`). The root
 `package.json` scripts below run the same build, typecheck, repository and test checks locally,
-with one difference: `npm test` does not include the UI suite, which CI runs as
-`package-tests (ui)`. Run `npm run test:ui` for it.
+with three differences: `npm test` does not include the UI or Studio suites, which CI runs as
+`package-tests (ui)` and `package-tests (studio)` (run `npm run test:ui` and `npm run test:studio`), and it runs
+the work-rules suite, which no CI job runs.
 
 **In a fresh clone or worktree, run `npm ci`, then `npm run build`,** as CI's build-and-package and
 package-test jobs do (typecheck and repo-checks build only the daemon, through their scripts; see
