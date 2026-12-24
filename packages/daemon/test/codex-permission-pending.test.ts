@@ -630,6 +630,24 @@ describe("real Codex permission hook chain", () => {
     }
   });
 
+  // #896: a result dated in the request's own millisecond can't be shown to come after it.
+  it("#896: a result dated in its request's millisecond doesn't answer it; a later result still does", async () => {
+    const fixture = setup("external_cli", "gen-1");
+    const ladder = ladderReaders(fixture);
+    fixture.advance(1_000);
+    await fixture.hook("PermissionRequest", "turn", CURL);
+    // Codex's first, sandboxed try of the same command, dated in the request's millisecond, its relay posting second.
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toEqual(IGNORED);
+    await at(fixture, 4_000);
+    expect(fixture.count()).toBe(1);
+    expect(ladder.permission()).toBe("blocked");
+    fixture.advance(5_000);
+    await fixture.hook("PostToolUse", "turn", CURL);
+    expect(fixture.responses.at(-1)).toMatchObject({ activity: { reason: "permission_request_answered" } });
+    expect(fixture.count()).toBe(0);
+  });
+
   it("#896: older records arriving late, however many, don't stop a request's own answer", async () => {
     const fixture = setup("external_cli", "gen-1");
     fixture.advance(100);
@@ -685,6 +703,7 @@ describe("real Codex permission hook chain", () => {
       now: () => new Date(0) });
     const ladder = ladderReaders(fixture, rebuilt);
     await fixture.hook("PermissionRequest", "turn", CURL);
+    fixture.advance(100);
     await fixture.hook("PostToolUse", "turn", CURL);
     fixture.advance(1_000);
     await fixture.hook("PostToolUse", "turn", CURL); // the same result again (a repeat post) answers nothing more

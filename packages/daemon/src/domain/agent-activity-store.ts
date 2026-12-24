@@ -346,7 +346,7 @@ export class AgentActivityStore {
 
   /** #896: whether a Codex PostToolUse answers the seat's pending permission request, only where that is unambiguous. In
    *  this occupant's turn there must be exactly one request for the same tool call and no answer to it yet; every other
-   *  request of the turn must already have its answer; the result must not come before the request; and, in the emitter's
+   *  request of the turn must already have its answer; the result must come after the request; and, in the emitter's
    *  own order, nothing must have happened after that request except the turn's requests and answers. Those checks read the
    *  occupant's whole retained hook history for the turn and for everything dated after the request, not a window by arrival,
    *  so records arriving late or replayed in any number can't hide a newer request. So a delayed or replayed result, two
@@ -381,7 +381,9 @@ export class AgentActivityStore {
     const matched = requests.filter(hook => hook.toolCallFingerprint === post.fingerprint);
     if (matched.length !== 1 || count("PostToolUse", post.fingerprint) !== 0) return false;
     const request = matched[0]!;
-    if (hookPrecedes({ eventAt: post.eventAt }, request)) return false;
+    // The result must be shown to come after the request. One dated in the same millisecond can't be (the relay sends no
+    // sequence), and Codex's sandboxed first try of the same command, just before the request, can share it.
+    if (!hookPrecedes(request, { eventAt: post.eventAt })) return false;
     // Every other request of the turn already answered, one answer each.
     if (requests.some(hook => !hook.toolCallFingerprint
       || (hook.toolCallFingerprint !== post.fingerprint
