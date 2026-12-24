@@ -61,9 +61,9 @@ test("with the daemon's key, a live seat's drive reaches the app's runtime with 
   // A surface the body names stays; focus and annotations go to their own verbs.
   await h.send("/api/studio/agent-write/quickstart/drive", { body: { surface: "quickstart-board", say: "hi" } });
   assert.equal(h.seen.at(-1).body.surface, "quickstart-board");
-  await h.send("/api/studio/agent-write/quickstart/focus", { body: { place: "row-3" } });
-  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body], ["/api/focus", { place: "row-3", by: SEAT }]);
-  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { target: "row-3", note: "this one" } });
+  await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
+  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body], ["/api/focus", { selection: "row-3", by: SEAT }]);
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [] } });
   assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body.by], ["/api/annotations", SEAT]);
   // Reading what the app reports: focus and drive's state, through the same route.
   const read = await h.send("/api/studio/agent-write/quickstart/focus?since=0", { method: "GET" });

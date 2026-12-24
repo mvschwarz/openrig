@@ -36,13 +36,13 @@ describe("rig studio drive|focus|annotate", () => {
   it("sends each verb's body to its daemon path, reads with no body, and prints Studio's answer", async () => {
     const f = fake();
     await run(f.client, "drive", "quickstart", '{"open":{"team":"cafe"}}');
-    await run(f.client, "focus", "quickstart", '{"place":"row-3"}');
-    await run(f.client, "annotate", "quickstart", '{"target":"row-3","note":"this one"}');
+    await run(f.client, "focus", "quickstart", '{"selection":"row-3"}');
+    await run(f.client, "annotate", "quickstart", '{"scope":"quickstart","records":[]}');
     await run(f.client, "focus", "quickstart", "--since", "2");
     expect(f.calls).toEqual([
       { method: "POST", path: "/api/studio/apps/quickstart/drive", body: { open: { team: "cafe" } } },
-      { method: "POST", path: "/api/studio/apps/quickstart/focus", body: { place: "row-3" } },
-      { method: "POST", path: "/api/studio/apps/quickstart/annotations", body: { target: "row-3", note: "this one" } },
+      { method: "POST", path: "/api/studio/apps/quickstart/focus", body: { selection: "row-3" } },
+      { method: "POST", path: "/api/studio/apps/quickstart/annotations", body: { scope: "quickstart", records: [] } },
       { method: "GET", path: "/api/studio/apps/quickstart/focus?since=2" },
     ]);
     expect(out.at(-1)).toBe('{"ok":true,"gen":4}');
@@ -70,5 +70,9 @@ describe("rig studio drive|focus|annotate", () => {
     process.exitCode = undefined;
     await run(fake({ status: 200, data: { ok: false, why: "That isn't one of this machine's apps." } }).client, "focus", "nope", "{}");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't one of this machine's apps.", 1]);
+    // The app contract's own refusal, as the runtime words it.
+    process.exitCode = undefined;
+    await run(fake({ status: 400, data: { ok: false, error: "focus write named no known field — one of: surface, selection, view, note" } }).client, "focus", "quickstart", "{}");
+    expect([err.at(-1), process.exitCode]).toEqual(["focus write named no known field — one of: surface, selection, view, note", 1]);
   });
 });

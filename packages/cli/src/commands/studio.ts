@@ -29,9 +29,10 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     let res: { status: number; data: unknown };
     try { res = payload === undefined ? await (await connect()).get(path) : await (await connect()).post(path, payload); }
     catch (error) { console.error(`This machine's OpenRig didn't answer: ${(error as Error).message}`); process.exitCode = 1; return; }
-    const data = res.data as { ok?: boolean; why?: string; message?: string } | null;
+    // Studio's own refusals say `why`; the app contract's say `error` ("<what> — <what to do>").
+    const data = res.data as { ok?: boolean; why?: string; error?: string; message?: string } | null;
     if (res.status >= 400 || data?.ok === false) {
-      console.error(data?.why ?? data?.message ?? `Studio refused it (${res.status}).`);
+      console.error(data?.why ?? data?.error ?? data?.message ?? `Studio refused it (${res.status}).`);
       process.exitCode = 1;
       return;
     }
@@ -46,16 +47,16 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     .action((app: string, body: string | undefined, opts: { since?: string }) =>
       run(app, "drive", body, body === undefined && opts.since ? `since=${encodeURIComponent(opts.since)}` : undefined));
   studio.command("focus")
-    .description("Bring an app, and a place in it, to the front for the person; with no body, read what the app reports in focus")
+    .description("Set what's in focus in an app (surface, selection, view or note, as the app contract names them); with no body, read it")
     .argument("<app>", "The app's id")
     .argument("[body]", "The focus body as JSON, or @file")
     .option("--since <gen>", "With no body: changes after this generation")
     .action((app: string, body: string | undefined, opts: { since?: string }) =>
       run(app, "focus", body, body === undefined && opts.since ? `since=${encodeURIComponent(opts.since)}` : undefined));
   studio.command("annotate")
-    .description("Mark something in an app; the person sees the mark and which agent made it")
+    .description("Write an app's marks for one scope, as the app contract's { scope, records }; it replaces that scope's marks")
     .argument("<app>", "The app's id")
-    .argument("<body>", "The annotation body as JSON, or @file")
+    .argument("<body>", "The annotations body as JSON ({ scope, records }), or @file")
     .action((app: string, body: string) => run(app, "annotations", body));
   return studio;
 }
