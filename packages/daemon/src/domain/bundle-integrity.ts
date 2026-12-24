@@ -29,6 +29,8 @@ const SENSITIVE_PATTERNS = [
   /\.pem$/,
   /\.key$/,
   /\.p12$/,
+  // A machine's link token (home-dialer.ts linkTokenFile), in a carried folder that holds an OpenRig home.
+  /(?:^|[\\/])secrets[\\/]link-token$/,
   /^\.git\//,
   /^node_modules\//,
 ];

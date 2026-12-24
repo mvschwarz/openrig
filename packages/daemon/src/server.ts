@@ -145,7 +145,7 @@ import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
 import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
-import { HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
+import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
 import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
@@ -837,8 +837,11 @@ export function createApp(deps: AppDeps): Hono {
     const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
     return `http://${host}:${l.port}`;
   };
+  // The link's token: the environment's operator token, else a private file the first link makes, read live by pairing and the
+  // dialer. The routes' bearer checks below keep the environment's token only, so making the file changes nobody's access.
+  const linkToken = createLinkToken(deps.missionControlBearerToken ?? null);
   const homeDialer = deps.homeDialer ?? new HomeDialer({
-    token: deps.missionControlBearerToken ?? null,
+    token: () => linkToken.current(),
     localProblem: () => (entrance.kind === "invalid" ? entrance.why : null),
     localUrl: () => (entrance.kind === "door" ? entrance.url : entrance.kind === "invalid" ? null : ownListener()),
     // A link attempt's pairing requests go to this daemon itself: before pairing the home holds no pass for this machine's door.
@@ -1077,7 +1080,7 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, reverseHub, homeDialer }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, linkToken, reverseHub, homeDialer }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
