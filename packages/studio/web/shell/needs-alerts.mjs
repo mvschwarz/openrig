@@ -44,7 +44,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     } catch { /* a platform that throws on the call: no alert, and nothing else changes */ }
   };
   // One read's check-and-add, atomic across this browser's tabs where Web Locks exist; the notification's tag collapses any
-  // duplicate a lock-less browser still lets through, named in the PR.
+  // duplicate a lock-less browser still lets through, so a person never hears the same item twice.
   const check = async (d) => {
     if (!on) return;   // the watch keeps reading while Needs is mounted: only the opt-in decides what is stored or delivered
     const v = viewer(), changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
