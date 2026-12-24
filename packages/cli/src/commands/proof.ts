@@ -100,10 +100,11 @@ export interface C1ValidationResult {
 const filled = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 
 /** Validate the required C1 fields + closed sets. Pure. Every proof needs slice, artifact_type and verdict; a proof of
- *  code (one that names a candidate_sha) also needs money_evidence. */
+ *  code (one that names a candidate_sha) also needs money_evidence. A candidate_sha that's there but blank is missing,
+ *  so a proof with no code subject is one that leaves it out. */
 export function validateC1Header(header: Partial<C1Header>): C1ValidationResult {
   const missing: string[] = [];
-  const code = filled(header.candidate_sha);
+  const code = header.candidate_sha !== undefined;
   for (const field of ["slice", "candidate_sha", "artifact_type", "verdict", "money_evidence"] as const) {
     if (!code && (field === "candidate_sha" || field === "money_evidence")) continue;
     if (!filled(header[field])) missing.push(field);
@@ -366,10 +367,11 @@ checkboxes do not accept an item under the selected proof policy.
           body = `${body.trimEnd()}\n\n## Media\n\n${mediaLines.join("\n")}\n`;
         }
 
-        // Author the C1 header from flags + slice identity. A field left out is not written.
+        // Author the C1 header from flags + slice identity. A field left out is not written. A --candidate-sha passed blank
+        // is kept, so validation refuses it as missing rather than reading it as a proof with no code subject.
         const header: Partial<C1Header> = {
           slice: opts.sliceId ?? (typeof slice.id === "string" ? slice.id : undefined),
-          ...(filled(opts.candidateSha) ? { candidate_sha: opts.candidateSha } : {}),
+          ...(opts.candidateSha !== undefined ? { candidate_sha: opts.candidateSha } : {}),
           artifact_type: opts.artifactType,
           verdict: opts.verdict,
           ...(filled(opts.moneyEvidence) ? { money_evidence: opts.moneyEvidence } : {}),

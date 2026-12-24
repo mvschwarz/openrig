@@ -54,6 +54,11 @@ describe("validateC1Header (pure)", () => {
     expect(r.missing).toEqual(["money_evidence"]);
   });
 
+  it("a candidate_sha that is there but blank is missing, not left out", () => {
+    expect(validateC1Header({ ...valid, candidate_sha: "" }).missing).toEqual(["candidate_sha"]);
+    expect(validateC1Header({ ...valid, candidate_sha: "   " }).missing).toEqual(["candidate_sha"]);
+  });
+
   it("rejects out-of-set artifact_type/verdict naming the allowed values (BR-4 closed sets)", () => {
     const r = validateC1Header({ ...valid, artifact_type: "designer", verdict: "SHIP-IT" });
     expect(r.ok).toBe(false);
@@ -312,6 +317,29 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(process.exitCode).toBe(1);
     expect(errs.join("\n")).toContain("money_evidence");
     expect(fs.existsSync(path.join(sliceDir, "proof"))).toBe(false);
+  });
+
+  it("a --candidate-sha passed blank is refused as missing, as before, so it can't replace a proof of code", async () => {
+    const drop = (sha: string, verdict: string, extra: string[] = []) => run([
+      "add", "19-signal-layer", "--mission", "release-x",
+      "--artifact-type", "qa", "--verdict", verdict,
+      "--candidate-sha", sha, "--money-evidence", "m", "--body", `${verdict} evidence`,
+      "--name", "qa-verdict.md", ...extra,
+    ]);
+    // A failing verdict on a commit.
+    await drop("abc1234", "BLOCKING");
+    expect(process.exitCode).toBeUndefined();
+    const target = path.join(sliceDir, "proof", "qa-verdict.md");
+    const failing = fs.readFileSync(target, "utf8");
+    // The same name again with --replace and a blank sha: refused, and the failing verdict stays.
+    for (const blank of ["", "   "]) {
+      process.exitCode = undefined;
+      errs.length = 0;
+      await drop(blank, "PASS", ["--replace"]);
+      expect(process.exitCode).toBe(1);
+      expect(errs.join("\n")).toContain("missing required C1 field(s): candidate_sha");
+      expect(fs.readFileSync(target, "utf8")).toBe(failing);
+    }
   });
 
   it("a proof of code writes the same C1 header as before, in the same order", async () => {
