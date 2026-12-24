@@ -907,7 +907,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["watchdog", () => deps.watchdogScheduler?.stop()],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
-      ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
+      // The connector's lists already with the account get a short grace, bounded by what's left of this budget.
+      ["network-connector", (phase) => Promise.all([deps.networkConnector?.stop({ budgetMs: phase.remainingMs() }), deps.fleetInventory?.stop()])],
       // The machine side of a link to its home (rig host dial-home): its dial loop and live channel end with the daemon.
       ["home-dialer", () => deps.homeDialer?.stop()],
       ["stream-intake", () => deps.streamIntakeCoordinator?.stop()],

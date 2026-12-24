@@ -310,6 +310,29 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
   too.
 - The derived id makes the queue item unique, not the work's outside effects. Anything your agent did outside OpenRig
   before a crash is neither undone nor deduplicated.
+- **These background lists hold a daemon stop only briefly.** Each time the daemon starts, it sends each enrollment's
+  list to the account again, and the account's answer brings each binding's address, connection and network up to
+  date. A pass sends the list first for a seat whose name has changed since its enrollment's last list. When the
+  daemon's shutdown reaches its network connector step:
+  - A list still waiting behind another change to the same list has sent nothing yet, so it ends at once.
+  - A list already waiting for the account gets a few seconds to finish: 3 seconds, shared by all such lists, or less
+    when the daemon's shutdown has less than 5 seconds of its time left. An answer that arrives within that time is
+    stored before the step ends.
+  - Then a list still waiting is closed, and nothing the account answers after that is stored. The daemon's log names
+    each enrollment that was cut short, for example
+    `[network] network connector: an enrollment's identities couldn't be sent again at start: <enrollment> (<network>): This daemon is stopping, so this list was cut short: nothing the account answered was stored here, and the daemon's next start sends the list again.`
+    For a seat whose name changed, the same words follow its binding's line. The next start sends the list again.
+  - An answer that the account sent but this daemon never stored is lost. Most of what it carried comes again with the
+    next list. A new key doesn't: the account gives one only after its owner's Reconnect, for a carried held seat, or
+    for a seat revived under its earlier name, and only once. If such an answer is lost, the binding is left without a
+    usable key. One that still holds its earlier key may look connected, and `rig network status` may not show the loss,
+    until the account refuses that key. It stays so until its owner presses Disconnect and then Reconnect for it on the
+    account page and you run `rig network connect <seat>` or restart the daemon. The same happens when any answer is lost
+    to a network drop or a crash.
+  - The cutoff is that connector step, not the moment the stop begins: an answer that arrives during the shutdown steps
+    before it is still stored.
+  - Only these two lists are cut short. A `connect`, `disconnect` or carry that's waiting on the account isn't, and the
+    daemon's other shutdown steps and its overall shutdown limit are unchanged.
 
 ## Send a request from a bound seat
 
