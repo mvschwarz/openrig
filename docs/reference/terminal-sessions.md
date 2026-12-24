@@ -157,6 +157,29 @@ A browser terminal that connects with `?geometry=1` learns the pane's columns
 and rows, and the pinned 90 by 27 when `terminal.fixed_geometry` is on; see
 [Writing a daemon client](daemon-http-clients.md#route-details).
 
+### Fit to my phone: the one viewer resize
+
+No viewer resizes the agent's pane, with one exception that a person chooses: **Fit to my phone**. A browser viewer in Type mode can send
+`{"type":"fit","cols":N,"rows":M,"label":"<who>"}` on its terminal socket, and the daemon pins the window to that size through the same
+pin record as the fixed geometry and readable captures, so an agent such as Claude Code or Codex redraws at a phone's width. (A phone can't
+get readable text any other way, because those agents hard-wrap at the pane's width themselves; joining wrapped lines gives the same
+lines back.)
+
+- **One holder at a time:** the viewer that asked last. Nothing else takes a fit over: not a viewer connecting, not input, not
+  output, and not a renewal.
+- **Leased:** the holder sends `{"type":"fit-renew"}` every few seconds while it types. A missed renewal gives the size back (a
+  phone's suspended page sends nothing and never closes cleanly), and so do `{"type":"fit-release"}` (leaving Type, or any viewer
+  choosing "Give the size back"), the holder disconnecting, and ten minutes without input from it. The lease is 12 seconds against a
+  3-second renewal, so a lossy network can drop a few renewals without the width changing. A page whose lease lapsed doesn't ask again
+  by itself; the person chooses Fit again. A desktop viewer typing doesn't take the size back by typing: they choose "Give the size back".
+- **Shown:** viewers that connected with `?geometry=1` get a binary frame `{"type":"fit","holder":"<label>"|null,"you":bool}` on every
+  change and when they join. Every other viewer can say who holds the size.
+- **Given back safely:** each fit has a generation, so a stale holder's lease, renewal or release never undoes a newer one. The
+  give-back goes through the pin record, so a newer pin keeps the window. With `terminal.fixed_geometry` on, the window returns to its
+  90 by 27. A window fixed by a person, or pinned by a Herdr tile (a `manual` window with no OpenRig pin record), isn't fitted:
+  the request answers `fit_unavailable`.
+- **Size range:** 20 to 300 columns and 5 to 200 rows (`fit_bad_size` otherwise).
+
 Kept writable 0.7.8/0.7.9 viewers can retain an old `ignore-size` attach, kept
 writable 0.7.10 viewers (every writable Herdr viewer from before the pin) size
 their seat instead of pinning it, and pre-reflow 0.7.11 viewers can retain the

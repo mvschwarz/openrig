@@ -1,4 +1,7 @@
 import type { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { decodeImage, uploadsDir, writeImage, IMAGE_MAX_BYTES } from "../terminal/image-paste.js";
+import { OPENRIG_HOME } from "../openrig-compat.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
@@ -181,6 +184,39 @@ export function registerTerminalWs(
     return registry;
   };
 
+  // Image paste (terminal/image-paste.ts): the image is written under the daemon's state folder and its path typed at the agent's prompt,
+  // through the same typing guard; delivered only once the path reached the prompt. Images only, 10 MB, a local seat only.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (app as any).post(
+    "/api/terminal/:sessionName/image",
+    terminalAuth,
+    bodyLimit({ maxSize: Math.ceil(IMAGE_MAX_BYTES / 3) * 4 + 64 * 1024, onError: (c: any) => c.json({ error: "image_too_large" }, 413) }),
+    async (c: any) => {
+      const sessionName = c.req.param("sessionName")!;
+      const tmux = c.get("tmuxAdapter") as TmuxAdapter | undefined;
+      if (!tmux) return c.json({ error: "tmux_unavailable" }, 503);
+      const body = await c.req.json().catch(() => null) as { data?: unknown } | null;
+      const img = decodeImage(body?.data);
+      if ("error" in img) return c.json({ error: img.error }, img.error === "image_too_large" ? 413 : 400);
+      if (!(await tmux.hasSession(sessionName))) return c.json({ error: "session_not_found" }, 404);
+      let file: string;
+      try { file = writeImage(uploadsDir(OPENRIG_HOME, sessionName), img.bytes, img.ext); }
+      catch { return c.json({ error: "image_write_failed" }, 500); }
+      // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
+      const type = async () => {
+        const r = await tmux.sendText(sessionName, `${file} `);
+        if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
+      };
+      try {
+        if (typeof (tmux as any).humanInput === "function") await (tmux as any).humanInput(sessionName, type); else await type();
+      } catch (error) {
+        const code = (error as { code?: unknown })?.code;
+        return c.json({ error: "image_not_delivered", reason: typeof code === "string" ? code : "terminal_input_failed", path: file }, 409);
+      }
+      return c.json({ ok: true, delivered: true, path: file, type: img.type, bytes: img.bytes.length });
+    },
+  );
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (app as any).get(
     "/api/terminal/:sessionName",
@@ -226,9 +262,17 @@ export function registerTerminalWs(
         catch { return; } // Malformed frames are not input attempts.
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await target.input({ type: "keys", keys: msg.keys as string[] });
+            await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined);
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await target.input({ type: "text", text: msg.text });
+            await target.input({ type: "text", text: msg.text }, subscriber ?? undefined);
+          } else if (msg.type === "fit" && subscriber && typeof msg.cols === "number" && typeof msg.rows === "number") {
+            // FR-7's one exception, "Fit to my phone": an explicit request by this viewer (the person chose it), held on a lease.
+            await target.fitTo(subscriber, msg.cols, msg.rows, typeof msg.label === "string" ? msg.label : "");
+          } else if (msg.type === "fit-renew" && subscriber) {
+            target.renewFit(subscriber);
+          } else if (msg.type === "fit-release" && subscriber) {
+            // Leaving Type, or any viewer choosing "Give the size back": both a person's explicit act.
+            await target.releaseFit(subscriber, "released");
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
@@ -237,7 +281,9 @@ export function registerTerminalWs(
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
-          // multiple viewers cannot shrink the shared pane.
+          // multiple viewers cannot shrink the shared pane. Its one exception is
+          // "Fit to my phone" above: chosen by a person, one holder, leased, shown
+          // to every other viewer, and given back (TerminalSessionBroker fitTo).
         } catch (error) {
           const reason = (error as { code?: unknown })?.code;
           const code = typeof reason === "string" && /^[a-z0-9_]+$/.test(reason) ? reason : "terminal_input_failed";
@@ -260,6 +306,10 @@ export function registerTerminalWs(
           if (wantsGeometry) {
             sub.geometry = (cols: number, rows: number) => {
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "geometry", cols, rows }))); } catch { /* closed socket */ }
+            };
+            // Who holds "Fit to my phone", in the same binary JSON frames as the geometry (never mixed into terminal text).
+            sub.fit = (holder: string | null, you: boolean) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you }))); } catch { /* closed socket */ }
             };
           }
           subscriber = sub;
