@@ -401,8 +401,8 @@ export function resolveMissionsRoot(opts: {
     const missions = path.join(candidate, "missions");
     const hasMissionsChild = fs.existsSync(missions) && fs.statSync(missions).isDirectory();
     // A named workspace reads the missions.root its project.yaml declares, where mission creation writes;
-    // a named missions folder is read as is.
-    if (hasMissionsChild || path.basename(candidate) !== "missions") {
+    // a named missions folder is read as is. A project root that happens to be called missions is still a project.
+    if (hasMissionsChild || path.basename(candidate) !== "missions" || fs.existsSync(path.join(candidate, "project.yaml"))) {
       const declared = readProjectMissionsRoot(candidate, []);
       if (declared && fs.existsSync(declared) && fs.statSync(declared).isDirectory()) return declared;
     }
@@ -493,13 +493,19 @@ function otherCatalogProjects(selectedRoot: string, configPath?: string): { cata
   let entries: Array<{ id: string; root: string }> | null;
   try {
     entries = catalogPath ? readProjectCatalog(catalogPath) : null;
+    // The reader takes a catalog it can't reach for an absent one: only a catalog that's really not there lists nothing.
+    if (entries === null && catalogPath) fs.statSync(catalogPath);
   } catch (error) {
-    return { catalogPath, projects: [], problem: (error as Error).message };
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") return { catalogPath, projects: [], problem: (error as Error).message };
+    entries = null;
   }
   const projects: CatalogProject[] = [];
   for (const entry of entries ?? []) {
     const root = path.resolve(path.dirname(catalogPath), entry.root);
-    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) continue;
+    let isDirectory = false;
+    try { isDirectory = fs.statSync(root).isDirectory(); } catch { continue; }
+    if (!isDirectory) continue;
     const missionsRoot = readProjectMissionsRoot(root, []);
     if (!missionsRoot || samePath(missionsRoot, selectedRoot)) continue;
     projects.push({ id: entry.id, root, missionsRoot });
@@ -570,9 +576,17 @@ export function missionNotFoundError(
 /** Mission folders (with a node file) directly under `missionsRoot`: 0 when there's no such folder, null when the folder
  *  is there but can't be read, so an unknown count never reads as none. */
 function countMissions(missionsRoot: string): number | null {
+  // A folder that can be listed but not entered throws here, rather than reading as a folder with no node file.
+  const there = (file: string) => {
+    try { fs.statSync(file); return true; } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+  };
   try {
     return fs.readdirSync(missionsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && resolveNodeFile(path.join(missionsRoot, entry.name)) !== null).length;
+      .filter((entry) => entry.isDirectory() && NODE_FILE_PRECEDENCE.some((name) => there(path.join(missionsRoot, entry.name, name)))).length;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? 0 : null;
   }

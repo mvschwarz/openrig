@@ -119,6 +119,35 @@ describe("rig scope with a mission in another catalogued project", () => {
       }
     });
 
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "says a project's missions aren't readable when its missions folder can be listed but not entered, never no missions", async () => {
+      const missions = path.join(habits, "missions");
+      fs.chmodSync(missions, 0o444);
+      try {
+        const result = await run(["mission", "ls"]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stderr).toContain(`Also catalogued, not used here: project habits at ${habits} (missions not readable; the working directory is inside it). Select it with: ${route("ls")}`);
+      } finally {
+        fs.chmodSync(missions, 0o755);
+      }
+    });
+
+  it("suggests a --workspace that reaches the mission when the project's own folder is named missions", async () => {
+    const plans = path.join(root, "missions");
+    writeFile(path.join(plans, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nid: plans\nmissions:\n  root: work\n");
+    writeFile(path.join(plans, "work", "team-plan", "SPEC.md"), "---\nid: OPR.99.0.5\n---\n# Team plan\n");
+    writeCatalog("  - id: plans\n    root: ../missions\n");
+    const show = await run(["mission", "show", "team-plan"]);
+    expect(show.exitCode).toBe(1);
+    expect(show.stderr).toContain(`for example: rig scope --workspace ${q(plans)} mission show team-plan`);
+    const pasted = await run(["--workspace", plans, "mission", "show", "team-plan"]);
+    expect(pasted.exitCode, pasted.stderr).toBe(0);
+    expect(pasted.stdout).toContain(`path: ${path.join(plans, "work", "team-plan")}`);
+    // A missions folder named directly is still read as is.
+    const direct = await run(["--workspace", path.join(habits, "missions"), "mission", "show", "habit-tracker"]);
+    expect(direct.exitCode, direct.stderr).toBe(0);
+  });
+
   it("points mission show, slice ls, slice create and audit at the project that has the mission", async () => {
     for (const args of [
       ["mission", "show", "habit-tracker"],
@@ -197,6 +226,22 @@ describe("rig scope with a mission in another catalogued project", () => {
     expect(show.exitCode).toBe(1);
     expect(show.stderr).toContain(`The project catalog (${catalog}) could not be read, so other projects were not checked:`);
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "says when the catalog's folder can't be entered instead of reading as no catalog", async () => {
+      const locked = path.join(root, "locked");
+      const lockedCatalog = path.join(locked, "workspace.yaml");
+      writeFile(lockedCatalog, "schema: openrig.workspace/v0alpha1\nprojects:\n  - id: habits\n    root: ../habits\n");
+      vi.stubEnv("OPENRIG_WORKSPACE_CATALOG_PATH", lockedCatalog);
+      fs.chmodSync(locked, 0o000);
+      try {
+        const ls = await run(["mission", "ls"]);
+        expect(ls.exitCode, ls.stderr).toBe(0);
+        expect(ls.stderr).toContain(`warning: the project catalog (${lockedCatalog}) could not be read, so other catalogued projects are not listed:`);
+      } finally {
+        fs.chmodSync(locked, 0o755);
+      }
+    });
 
   it("keeps today's output when no other catalogued project is involved", async () => {
     fs.rmSync(catalog);

@@ -546,7 +546,10 @@ function buildSliceCreateCommand(): Command {
         }
         const advisories: string[] = [];
         if (numbered && Number(numbered[1]) !== nn) {
-          const holder = listSlices(mission, "all").find((slice) => slice.nn === Number(numbered[1]));
+          // Advisory only: the number is claimed, so a failed read falls back to the plain advisory.
+          let holder: SliceInfo | undefined;
+          try { holder = listSlices(mission, "all").find((slice) => slice.nn === Number(numbered[1])); }
+          catch { holder = undefined; }
           advisories.push(holder
             ? `Slice number ${numbered[1]} is taken by ${holder.name} (${holder.absPath}), so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`
             : `Slices are numbered in order, so this slice is ${pad2(nn)}; the ${numbered[1]}- was dropped from its name.`);
