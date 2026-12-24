@@ -670,18 +670,18 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
 function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string | null {
   if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
   if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
-  if ("skipped" in file) {
-    // A retry after a lost answer can find the file gone or changed while the hub kept what the first close sent. The bytes
-    // can't be matched now, so the seat hears what the hub lists and that it wasn't checked, never that the file didn't go.
-    const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
-    return listed ? `The hub lists ${file.name} with the answer (${listed.mimeType}, ${listed.size} bytes, ${listed.id}), but this OpenRig couldn't read ${file.name} again to check it's the file it sent: ${file.skipped}.`
-      : `The answer went without ${file.name}: ${file.skipped}.`;
-  }
+  // A retry after a lost answer can find the file gone or changed (unreadable, no longer an image, or other bytes) while the hub
+  // kept what the first close sent. Those bytes can't be matched now, so the seat hears what the hub lists under that name and
+  // that it wasn't checked, never that the file didn't go.
+  const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
+  const unchecked = (why: string) => `The hub lists ${file.name} with the answer (${listed!.mimeType}, ${listed!.size} bytes, ${listed!.id}), but this OpenRig couldn't check that it's the file it sent: ${why}.`;
+  if ("skipped" in file) return listed ? unchecked(file.skipped) : `The answer went without ${file.name}: ${file.skipped}.`;
   const kept = shown.attachments?.find((attachment) => attachment.sha256 === file.sha256);
   if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
   // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
   const why = refused.find((entry) => entry.name === file.name) ?? refused[0];
-  return why?.message ? why.message.slice(0, 500) : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
+  if (why?.message) return why.message.slice(0, 500);
+  return listed ? unchecked(`${file.name} here now has different bytes`) : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
 }
 
 /** The line the requester reads at the end of the answer when the file the close named won't go, naming the file only.

@@ -318,18 +318,19 @@ requester reads it with the request. Each request the connector brings the seat 
 - **The seat hears what happened:** once the result is settled, the connector notes on the local item either "<name>
   went with the answer (<type>, <size> bytes, <id>)", matched by sha256 against the hub's own copy, or why it didn't
   go, in the hub's words when the hub refused it. On a hub that doesn't take files, only an image that could have gone
-  (readable, inside the shared roots and under the cap) gets that note.
+  (readable, an image by its bytes, inside the shared roots and under the cap) gets that note.
 - **The requester hears why a file didn't come:** on a hub that takes files, when the file the close names won't go,
   the answer the hub item carries ends with one line saying why, with the file's name only, never its path. For
   example, "chart.png didn't go: it couldn't be read on <the network's name for this computer>. The answer went without
   it." It's in the answer itself because a chat client's read of a closed request shows the answer, not the item's
   notes. A file the hub itself refuses is the hub's to explain.
 - **On a hub that doesn't take files,** the requester's answer is the seat's own words, with no line about a file: the
-  seat there was told files don't go. When the hub's tool list can't be read at the close, the answer says the file
-  couldn't be checked, even if the seat was given that hub's older words when the request arrived, because what a hub
+  seat there was told files don't go. When the hub's tool list can't be read at the close, the answer still carries a
+  line about the file, even if the seat was given that hub's older words when the request arrived, because what a hub
   offered then isn't kept per item.
 - A retry after a lost answer is read back from the hub, so a file isn't sent twice. If the file is gone or changed by
-  then, the seat's note says what the hub lists for it and that this OpenRig couldn't check it was the file it sent.
+  then (unreadable, no longer an image, or other bytes), the seat's note says what the hub lists under its name and that
+  this OpenRig couldn't check that it's the file it sent.
 
 A client connected straight to this OpenRig (`rig mcp serve`) reads the same images itself: `rig_artifact_read`
 returns an image in a shared root, up to 2 MiB, as MCP image content beside its text answer, typed by its first bytes.
