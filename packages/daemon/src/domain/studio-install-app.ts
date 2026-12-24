@@ -18,17 +18,27 @@ export type StudioAppInstall = {
   output: string;
 };
 
-/** The installer refused the app: its own words, verbatim. */
+/** The installer refused the app: its own words, verbatim. Nothing was added. */
 export class StudioAppRefused extends Error {
   constructor(message: string, readonly output: string) { super(message); this.name = "StudioAppRefused"; }
 }
 
-export type RunInstaller = (installer: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ code: number; stdout: string; stderr: string }>;
+/** The installer was stopped before it finished (its time limit, or a signal): unlike a refusal, the app may be partly added, because the
+ *  installer puts back its earlier state only when it fails by itself. */
+export class StudioAppStopped extends Error {
+  constructor(message: string, readonly output: string) { super(message); this.name = "StudioAppStopped"; }
+}
+
+export const INSTALLER_LIMIT_MS = 120_000;
+export type RunInstaller = (installer: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ code: number; stdout: string; stderr: string; stopped?: "timeout" | "signal" }>;
 
 const runNode: RunInstaller = (installer, args, env) => new Promise((resolve) => {
-  execFile(process.execPath, [installer, ...args], { env, timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-    const code = error ? (typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number" ? Number((error as { code?: unknown }).code) : 1) : 0;
-    resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+  execFile(process.execPath, [installer, ...args], { env, timeout: INSTALLER_LIMIT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const e = error as (NodeJS.ErrnoException & { code?: unknown; killed?: boolean; signal?: string | null }) | null;
+    const code = e ? (typeof e.code === "number" ? Number(e.code) : 1) : 0;
+    // A run stopped from outside (the time limit kills it; or another signal) is no refusal: it gives no exit code of its own.
+    const stopped = e && (e.killed || e.signal) ? (e.killed ? "timeout" as const : "signal" as const) : undefined;
+    resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), ...(stopped ? { stopped } : {}) });
   });
 });
 
@@ -56,8 +66,11 @@ export async function installStudioApp(opts: {
   const installer = studioInstallerPath(workspace);
   if (!fs.existsSync(installer)) throw new Error(`This Studio has no SDK installer at ${installer}; update Core so its Studio release includes one.`);
   const args = [source, "--enable", ...(provider ? ["--provider", provider] : []), ...(opts.replace ? ["--force"] : [])];
-  const r = await run(installer, args, { ...process.env, OPENRIG_STUDIO_DIR: workspace });
+  // The daemon's own bearer tokens stay out of the installer's environment, as Core keeps them out of the SDK's preparation and runtime.
+  const { OPENRIG_AUTH_BEARER_TOKEN: _auth, OPENRIG_TERMINAL_BEARER_TOKEN: _terminal, ...env } = process.env;
+  const r = await run(installer, args, { ...env, OPENRIG_STUDIO_DIR: workspace });
   const output = `${r.stdout}${r.stderr}`.trim();
+  if (r.stopped) throw new StudioAppStopped(`The installer was stopped ${r.stopped === "timeout" ? `after ${INSTALLER_LIMIT_MS / 1000} seconds` : "by a signal"} before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.`, output);
   // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
   if (r.code !== 0) throw new StudioAppRefused(((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
     .replace("Use --force to replace it.", "Add it again with --replace to replace it.")

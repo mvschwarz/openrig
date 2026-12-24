@@ -485,13 +485,15 @@ describe("rig ui disable-extension", () => {
 
     it("sends absolute folders with the operator bearer and says the app is in Apps", async () => {
       await withDaemon({ status: 200, body: { id: "releases", name: "Releases", state: "active", output: "" } }, async (port, seen) => {
-        const logs = await runIn(port, ["apps/releases", "--provider", "/abs/releases-provider"]);
+        // Resolved first: on Windows the command resolves these to drive paths (the Windows job, review round on the PR).
+        const provider = nodePath.resolve("/abs/releases-provider"), release = nodePath.resolve("/abs/releases");
+        const logs = await runIn(port, ["apps/releases", "--provider", provider]);
         expect(seen).toEqual([{ path: "/api/studio/apps/install", authorization: "Bearer synthetic-install-operator",
-          body: { source: nodePath.resolve("apps/releases"), provider: "/abs/releases-provider" } }]);
+          body: { source: nodePath.resolve("apps/releases"), provider } }]);
         expect(logs).toContain("Releases is in Studio's Apps.");
         expect(process.exitCode).not.toBe(1);
-        await runIn(port, ["/abs/releases", "--replace"]);
-        expect(seen[1]?.body).toEqual({ source: "/abs/releases", replace: true });
+        await runIn(port, [release, "--replace"]);
+        expect(seen[1]?.body).toEqual({ source: release, replace: true });
       });
     });
 
@@ -523,6 +525,19 @@ describe("rig ui disable-extension", () => {
       });
     });
 
+
+    it("an installer stopped partway is never 'refused' under --json: it says unknown, with the daemon's code and words", async () => {
+      const words = "The installer was stopped after 120 seconds before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.";
+      await withDaemon({ status: 500, body: { error: "installer_stopped", message: words } }, async port => {
+        const logs = await runIn(port, [nodePath.resolve("/abs/releases")]);
+        expect(logs).toContain(words);
+        expect(process.exitCode).toBe(1);
+        process.exitCode = undefined;
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "unknown", status: 500, error: "installer_stopped", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
     const parsed = (lines: string[]) => lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 
     it("--json with the daemon stopped: the shared not-running error as JSON, exit 1", async () => {

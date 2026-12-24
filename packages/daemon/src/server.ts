@@ -986,6 +986,8 @@ export function createApp(deps: AppDeps): Hono {
       try { return c.json(await deps.installStudioApp(source, Object.keys(opts).length ? opts : undefined)); }
       catch (error) {
         if ((error as Error)?.name === "StudioAppRefused") return c.json({ error: "app_refused", message: (error as Error).message }, 422);
+        // Stopped partway (domain StudioAppStopped): not a refusal, since the app may be partly added.
+        if ((error as Error)?.name === "StudioAppStopped") return c.json({ error: "installer_stopped", message: (error as Error).message }, 500);
         return c.json({ error: "studio_app_install_failed", message: error instanceof Error ? error.message : String(error) }, 500);
       }
     });

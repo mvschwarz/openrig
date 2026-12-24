@@ -139,6 +139,9 @@ async function openClassicUi(overrideUrl: string | undefined, opts: { print?: bo
   if (!opts.print) await openAndSay(url, deps);
 }
 
+/** The install route's refusals: the app or its folders were refused and nothing was added. */
+const INSTALL_REFUSALS = new Set(["app_refused", "invalid_app_source"]);
+
 export function uiCommand(depsOverride?: UiDeps): Command {
   const cmd = new Command("ui").description("UI commands");
   const getDeps = (): UiDeps => depsOverride ?? {
@@ -258,8 +261,9 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         if (options.json && renderCaughtTransportError(error, true)) { process.exitCode = 1; return; }
         const message = error instanceof Error ? error.message : String(error);
         const { status, code } = (error ?? {}) as { status?: number; code?: string };
-        // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse.
-        if (options.json) console.log(JSON.stringify({ state: "refused", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse. Only the daemon's refusals
+        // say "refused" (nothing was added); any other failure, an installer stopped partway included, says "unknown".
+        if (options.json) console.log(JSON.stringify({ state: code && INSTALL_REFUSALS.has(code) ? "refused" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
         else console.error(message);
         process.exitCode = 1;
       }

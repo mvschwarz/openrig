@@ -162,6 +162,11 @@ describe("web UI default off (ui.enabled)", () => {
     const failed = await post();
     expect(failed.status).toBe(500);
     expect((await failed.json()).error).toBe("studio_app_install_failed");
+    // Stopped partway: its own code, never a refusal (the app may be partly added).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The installer was stopped after 120 seconds before it finished."), { name: "StudioAppStopped" }); };
+    const stopped = await post();
+    expect(stopped.status).toBe(500);
+    expect(await stopped.json()).toEqual({ error: "installer_stopped", message: "The installer was stopped after 120 seconds before it finished." });
   });
 
   it("reports the owned Studio startup state while Core remains healthy", async () => {

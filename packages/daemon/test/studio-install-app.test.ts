@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { installStudioApp, studioInstallerPath, StudioAppRefused, type RunInstaller } from "../src/domain/studio-install-app.js";
+import { installStudioApp, studioInstallerPath, StudioAppRefused, StudioAppStopped, type RunInstaller } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); });
@@ -114,6 +114,34 @@ describe("installStudioApp", () => {
     const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: "\nThe app was installed but could not be enabled. Resolve the settings error, then retry the same command with --force --enable.\n" });
     const error = await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(e => e);
     expect(error.message).toBe("The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.");
+  });
+
+  it("an installer stopped partway (its time limit, or a signal) is no refusal: the app may be partly added, and the words say what to do", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases" });
+    const timedOut: RunInstaller = async () => ({ code: 1, stdout: "copying\n", stderr: "", stopped: "timeout" });
+    const e = await installStudioApp({ workspace, source, run: timedOut, sleep: noSleep }).catch((x) => x);
+    expect(e).toBeInstanceOf(StudioAppStopped);
+    expect(e).not.toBeInstanceOf(StudioAppRefused);
+    expect(e.message).toBe("The installer was stopped after 120 seconds before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.");
+    const signalled: RunInstaller = async () => ({ code: 1, stdout: "", stderr: "", stopped: "signal" });
+    expect((await installStudioApp({ workspace, source, run: signalled, sleep: noSleep }).catch((x) => x)).message).toMatch(/^The installer was stopped by a signal before it finished/);
+  });
+
+  it("the daemon's bearer tokens stay out of the installer's environment", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases" });
+    const before = { a: process.env.OPENRIG_AUTH_BEARER_TOKEN, t: process.env.OPENRIG_TERMINAL_BEARER_TOKEN };
+    process.env.OPENRIG_AUTH_BEARER_TOKEN = "synthetic-operator"; process.env.OPENRIG_TERMINAL_BEARER_TOKEN = "synthetic-terminal";
+    try {
+      let seen: NodeJS.ProcessEnv = {};
+      const run: RunInstaller = async (_i, _a, env) => { seen = env; return { code: 2, stdout: "", stderr: "no\n" }; };
+      await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(() => {});
+      expect(seen.OPENRIG_AUTH_BEARER_TOKEN).toBeUndefined();
+      expect(seen.OPENRIG_TERMINAL_BEARER_TOKEN).toBeUndefined();
+      expect(seen.OPENRIG_STUDIO_DIR).toBe(workspace);
+    } finally {
+      if (before.a === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN; else process.env.OPENRIG_AUTH_BEARER_TOKEN = before.a;
+      if (before.t === undefined) delete process.env.OPENRIG_TERMINAL_BEARER_TOKEN; else process.env.OPENRIG_TERMINAL_BEARER_TOKEN = before.t;
+    }
   });
 
   it("refuses a missing folder or a folder with no app.json id before running anything", async () => {
