@@ -419,7 +419,7 @@ export default function createNetwork(cfg, deps = {}) {
       const until = Date.now() + budgetMs;
       const t = await team(key, until); if (t.why) return { sent: [], why: t.why };
       // Recipients by connection (a renamed agent keeps its row's name and id) and, for a row that records none, by address.
-      const own = ownSeats(), listed = new Map(), listedConnections = new Map(), studios = new Set(), studioConnections = new Set();
+      const own = ownSeats(), conns = ownConnections(), listed = new Map(), listedConnections = new Map(), studios = new Set(), studioConnections = new Set();
       const members = membersOf(t.team); remember(key, members);
       for (const s of members) {
         const session = onThisNetwork(s?.session) ? s.session : null;
@@ -436,7 +436,12 @@ export default function createNetwork(cfg, deps = {}) {
         const c = memberConnection(q.destinationConnection);
         if (c) { const who = listedConnections.get(c); return who ? { ...who } : { agentId: null, agentName: unlistedName(knownName(key, c)), agentApp: null }; }
         const who = listed.get(q.destinationSession);
-        return who?.connection ? { ...who, agentName: `${who.agentName} (${ADDRESS_ONLY})`, addressOnly: true } : who ? { ...who } : null;
+        if (!who) return null;
+        const shown = who.connection ? { ...who, agentName: `${who.agentName} (${ADDRESS_ONLY})`, addressOnly: true } : { ...who };
+        // The address the hub now lists for this workspace's own seat (its connection is the binding's): the row keeps its name but
+        // gets no link, since resolve() refuses that id and the link would open on "This network agent isn't available here."
+        return ownMember(own, conns, who.agentAddress, who.connection)
+          ? { agentId: null, agentName: shown.agentName, agentApp: null, ...(shown.addressOnly ? { addressOnly: true } : {}) } : shown;
       };
       const r = await tool(key, "rig_queue_list", { mine: true, all: true, limit: REQUESTS_MAX }, until);
       if (r.refused) return { sent: [], why: words(r) };
