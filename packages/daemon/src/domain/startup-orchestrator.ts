@@ -2023,8 +2023,6 @@ export class StartupOrchestrator {
     input.lastSubmissionUnconfirmedReason = undefined;
     let received: PreparedInput | undefined;
     let pastedAt = Date.now();
-    // A new paste of startup's own: text it left staged before is no longer the box's only text (#14).
-    if (input.adapter.runtime === "claude-code") this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, false);
     if (input.adapter.runtime === "omp-tui") {
       try {
         if (!input.adapter.prepareInput) throw new Error("OMP input acknowledgement unavailable; no text was sent.");
@@ -2048,6 +2046,11 @@ export class StartupOrchestrator {
       const textResult = beforePaste
         ? await this.tmuxAdapter.sendText(tmuxSession, text, undefined, { beforePaste })
         : await this.tmuxAdapter.sendText(tmuxSession, text);
+      // A new paste of startup's own that went in, or may have: text it left staged before is no longer the box's only text
+      // (#14). One refused or failed before any input (its temp file or tmux buffer, say) leaves that text, and its record.
+      if (input.adapter.runtime === "claude-code" && (textResult.ok || textResult.inputIssued === true)) {
+        this.sessionTransport.noteStartupInput(input.nodeId, text, pastedAt, false);
+      }
       if (!textResult.ok) {
         const error = (textResult as { message?: string }).message ?? "unknown";
         if (received) input.inputDeliveryFailure = `${error} Input may be staged; inspect it before retrying.`;

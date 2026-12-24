@@ -143,6 +143,24 @@ describe("startup prompt submission", () => {
       expect(sent.warning).toContain("OpenRig first submitted its own earlier message");
     });
 
+    // A later startup paste that fails before any input (its temp file or tmux buffer) leaves the box as it was, so the
+    // text an earlier startup left staged there is still OpenRig's.
+    it("a startup paste that fails before any input keeps the text left staged before as OpenRig's", async () => {
+      const f = fixture(new Set([2, 3, 4]), "claude-code", false, true);
+      f.readFile.mockImplementation(p => p.endsWith("first.md") ? `${p}\n${"f".repeat(COMMUNITY_FIRST_INPUT_BUDGET_BYTES)}` : p);
+      expect(await f.start({ resolvedStartupFiles: [file("first.md"), file("second.md")] })).toMatchObject({ startupStatus: "ready", submission: { status: "staged" } });
+      // The next startup's paste fails before any input.
+      const pastes = f.tmux.sendText.mock.calls.length;
+      f.tmux.sendText.mockResolvedValueOnce({ ok: false, code: "send_failed", message: "tmux load-buffer failed", inputIssued: false } as never);
+      await f.start();
+      expect(f.tmux.sendText).toHaveBeenCalledTimes(pastes + 1);
+      expect(f.composer()).toBe("/fixture/second.md");
+      Object.assign(f.tmux, { lastClientActivity: vi.fn(async () => null) });
+      const sent = await f.send("A person's question");
+      expect(f.submitted.slice(1)).toEqual(["/fixture/second.md", "A person's question"]);
+      expect(sent).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    });
+
     // Startup's own check after its Enter can't always read the input box (its closing rule not drawn yet, as while Claude is
     // still drawing), so startup ends unverified with its text possibly still in the box. A message sent next is typed as its
     // own input after that text once the box shows exactly it, and alone when the text went in.
