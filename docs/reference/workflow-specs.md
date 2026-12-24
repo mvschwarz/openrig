@@ -1,8 +1,9 @@
 # Workflow specs
 
 Last validated against code: 2026-12-24, at main `0dbd71f3`.
-Source of truth: `packages/daemon/src/domain/workflow-spec-cache.ts` (the format), `workflow-validator.ts`,
-`workflow-projector.ts` and `workflow-runtime.ts`, and `packages/cli/src/commands/workflow.ts`.
+Source of truth, mainly: `packages/daemon/src/domain/workflow-spec-cache.ts` and `workflow-types.ts` (the format),
+`spec-library-workflow-scanner.ts` (the workflows folder), `workflow-validator.ts`, `workflow-projector.ts` and
+`workflow-runtime.ts`, and `packages/cli/src/commands/workflow.ts`.
 
 A workflow spec is a YAML file that writes down a plan for work with more than one step: the steps, who owns
 each one, what has to finish before what, and where a person signs off. You start a run from it with
@@ -38,7 +39,8 @@ the next step yet. Write a spec when:
 | Records every closed step in the run's trail. | Reads the trail and the packet before choosing an exit. |
 
 Nothing advances on its own: a step moves on only when someone runs `rig workflow project` on its packet,
-normally the packet's owner.
+normally the packet's owner. `rig workflow revise --apply` can also start steps that an adopted revision makes
+ready.
 
 Gates are soft. A gate on a person parks the packet on them; a gate on a role sends the packet to that role's
 owner as an ordinary packet. Neither checks the evidence. An owner can still close a packet that is parked on an
@@ -58,7 +60,8 @@ The daemon finds a spec in three ways:
 2. **The workflows folder.** YAML files directly in `<workspace.specs_root>/workflows/` (not in subfolders) are
    registered when the spec library is listed (`rig specs ls --kind workflow`, or the Library view). By default
    that folder is `specs/workflows/` under your workspace root; `rig config get workspace.specs_root` shows
-   yours. A file that doesn't parse appears in the library as an error row; the Library view and
+   yours. A file the parser refuses (bad YAML, an unknown key, a field of the wrong type) appears in the library
+   as an error row; the Library view and
    `rig specs ls --kind workflow --json` (`errorMessage`) say why. A file that parses but fails validation is
    still registered, so run `rig workflow validate` on it.
 3. **Built-in starters.** Six specs ship with the daemon: `linear-build`, `gated-release`, `branched-remediation`,
@@ -78,7 +81,7 @@ plan a new `version`.
 
 ## Top-level fields
 
-`id`, `version`, `roles` and `steps` are required. A key the daemon doesn't know is refused at every level, with
+`id`, `version`, `roles` and `steps` are required. The parser refuses a key it doesn't know, at every level, with
 the list of allowed keys (`spec_unknown_key`; an unknown key under `next_hop.on` is `spec_branch_key_invalid`).
 
 | Field | Type | What it does |
@@ -94,8 +97,8 @@ the list of allowed keys (`spec_unknown_key`; an unknown key under `next_hop.on`
 | `loop_guards.max_hops` | integer, 1 or more | Required when the steps can loop. See [Loops](#loops-and-max_hops). |
 | `loop_guards.spawn_budget` | integer, 0 or more | Accepted but not enforced; validation warns. See [Current limits](#current-limits). |
 | `next_owner` | `same_as_previous` | Default for every step that doesn't set its own. See [Steps](#steps). |
-| `invariants.allowed_exits` | list of exits | Every step that sets `allowed_exits` must keep to a subset of it. |
-| `exception_routing` | mapping | Where the urgent row for a failed or stuck step goes: `default` (`orchestrator` or `human_only`), `orchestrator_role` (a declared role; an undeclared one isn't refused, and the row goes to a registered person) and per-class `classes` (`unmapped_failed`, `stuck_overdue`). |
+| `invariants.allowed_exits` | list of exits | Validation refuses a step whose `allowed_exits` lists an exit outside it (`step_exit_not_allowed`). A step that leaves `allowed_exits` out isn't held to the invariant; it allows all four. |
+| `exception_routing` | mapping | Where the urgent row for a failed or stuck step goes: `default` (`orchestrator` or `human_only`), `orchestrator_role` (a declared role; an undeclared one isn't refused: on a run bound to a rig the row goes to a seat there with that role, and otherwise to a registered person) and per-class `classes` (`unmapped_failed`, `stuck_overdue`). |
 | `coordination_terminal_turn_rule` | string | Recorded and shown in the Library view and `--json` listings. Nothing acts on it. Defaults to `hot_potato`. |
 
 `invariants.continuation_required`, `invariants.preserve_lineage`, `invariants.closure_required` and
@@ -120,7 +123,8 @@ A role can leave out `preferred_targets`. On a run bound to a rig, the daemon th
 rig whose role matches; if no seat on the rig has the role, the run refuses to start (`bound_rig_role_uncovered`).
 On an unbound run, you pass the owner yourself: `--entry-owner` for the first step, `--next-owner` on
 `rig workflow project` for later ones. A step with a `gate` takes its owner from the gate, not from either option,
-so on an unbound run give the role that owns a gated step `preferred_targets`.
+so on an unbound run give the role that owns a gated step `preferred_targets`: the step's `actor_role` for a
+gate on a person, the gate's role for a gate on a role.
 
 ## Steps
 
@@ -132,11 +136,11 @@ so on an unbound run give the role that owns a gated step `preferred_targets`.
 | `actor_role` | string, **required** | A role declared in `roles`. Its owner gets the step's packet, unless the step's `gate` names a role. |
 | `label` | non-empty string | A short name a person sees instead of `id`. Display only. |
 | `objective` | string | The instruction, copied into the packet. |
-| `allowed_exits` | list of `handoff`, `waiting`, `done`, `failed` | The exits the owner may choose. Leave it out, or leave it empty, to allow all four. The values aren't checked, so a misspelled exit is accepted and can never be chosen. When you set it, the step needs a way to finish: `done`, an exit mapped in `next_hop.on`, or a `handoff` with somewhere to go. |
+| `allowed_exits` | list of `handoff`, `waiting`, `done`, `failed` | The exits the owner may choose. Leave it out, or leave it empty, to allow all four. Without `invariants.allowed_exits` the values aren't checked, so a misspelled exit is accepted and can never be chosen. When you set it, the step needs a way to finish: `done`, an exit mapped in `next_hop.on`, or a `handoff` with somewhere to go. |
 | `depends_on` | list of step ids, no duplicates | Steps that must complete first. Any step with this field turns the spec into a dependency graph. |
 | `next_hop.on` | mapping of exit to step id | Sends that exit to that step, for example `{failed: fix}`. Keys are only the four exits. |
 | `next_hop.suggested_roles` | list of roles | Serial specs only: on `handoff`, tries each role in list order and goes to the first step, in file order, with that role. |
-| `next_hop.mode` | `require` or `forbid` | Serial specs only: `require` routes only through `suggested_roles`; `forbid` means no next step. A `next_hop.on` mapping still routes under either mode. |
+| `next_hop.mode` | `require` or `forbid` | Serial specs only: `require` routes only through `suggested_roles`; `forbid` means no next step. A `next_hop.on` mapping still routes under either mode. `prefer` is refused; any other value is ignored, so check the spelling. |
 | `gate` | mapping | `target` (a person's seat or a declared role), `summary`, `evidence_ref`. See below. |
 | `next_owner` | `same_as_previous` | Serial specs only: on a `handoff` into this step from a step with the same role, the packet stays with the seat that closed the last one, if that seat owned it. Not for a gated step, or when `--next-owner` is given. |
 | `harness` | `claude-code` or `codex` | The owner must run this harness. Checked when the run starts and each time an owner is picked; `validate` only warns that it didn't check. |
@@ -145,10 +149,10 @@ so on an unbound run give the role that owns a gated step `preferred_targets`.
 | `re_present_max_seconds` | integer, at least the delay above; needs `re_present_after_seconds` | Repeat that reminder with a doubling gap, up to this delay. |
 | `acceptance` | mapping | `candidate`, `verdicts` (a non-empty list) and `evidence_ref`. Closing the step (any exit but `waiting`) must supply the same candidate, one of the verdicts and the same evidence reference. |
 
-**Gates.** A gate's `target` is either a person's seat (`human@host`, `human@kernel`, `human-<name>@host` or
-`human-<name>@kernel`) or a role from `roles`. For a person, `summary` and `evidence_ref` are required. The packet
-goes to the step's own owner and is parked on the person until they answer it with `rig queue resolve`; while
-nothing else is live, the run shows `waiting`. For a role, the packet goes unparked to that role's owner, who
+**Gates.** A gate's `target` is either a person's seat or a role from `roles`. Write a person's seat as
+`human@kernel`, as the built-in specs do, or `human-<name>@kernel`. For a person, `summary` and `evidence_ref` are
+required. The packet goes to the step's own owner and is parked on the person until they answer it with
+`rig queue resolve`; while nothing else is live, the run shows `waiting`. For a role, the packet goes unparked to that role's owner, who
 closes it like any packet; in a serial spec the run still shows `waiting` while it is live.
 
 ## The four exits
@@ -205,7 +209,7 @@ workflow:
       objective: Merge once the person has signed off.
       allowed_exits: [done, waiting]
       gate:
-        target: human@host
+        target: human@kernel
         summary: Fix reviewed; sign off to merge
         evidence_ref: proof/fix-review.md
 ```
@@ -220,7 +224,7 @@ What you see: `dev-builder@my-rig` gets a packet for `fix`. Near the end of its 
 the exact command to close it,
 `rig workflow project --instance <id> --current-packet <packet> --exit <handoff|waiting|done|failed>`. A
 `handoff` gives `review` to `dev-reviewer@my-rig`. A `failed` review creates a new `fix` packet. A `handoff`
-from review creates the `merge` packet for the builder, parked on `human@host`, and the run shows `waiting`.
+from review creates the `merge` packet for the builder, parked on `human@kernel`, and the run shows `waiting`.
 After the person resolves it, the builder merges and closes with `--exit done`; the run is `completed`.
 
 ## Dependency graphs: fan-out and join
@@ -250,7 +254,9 @@ Give any step a `depends_on` list and the whole spec runs as a dependency graph.
   The other branches keep going.
 - **Run status.** `active` while some live packet isn't parked; `waiting` when every live packet is parked;
   `completed` when nothing is live and no failure is unresolved; `failed` when nothing is live and a failure is
-  unresolved. The status is updated when a step closes, so answering a gate doesn't change it.
+  unresolved; `aborted` after `rig workflow abort`. A run whose first step is gated starts `waiting`. After that
+  the status is updated when a step closes, on `resume` and `abort`, and when `revise --apply` starts steps, so
+  answering a gate doesn't change it.
 
 This spec builds a change, runs code review and QA at the same time, and starts the merge only when both have
 passed:
@@ -295,7 +301,7 @@ workflow:
       depends_on: [code-review, qa]
       allowed_exits: [done, waiting]
       gate:
-        target: human@host
+        target: human@kernel
         summary: Code review and QA passed; sign off to merge
         evidence_ref: proof/review-summary.md
 ```
@@ -306,7 +312,7 @@ What you see when everything passes:
 |---|---|---|
 | `build` with `handoff` | `code-review` and `qa` | `code-review`, `qa` |
 | `code-review` with `handoff` | nothing yet: `merge` also needs `qa` | `qa` |
-| `qa` with `handoff` | `merge`, parked on `human@host` | `merge` (run `waiting`) |
+| `qa` with `handoff` | `merge`, parked on `human@kernel` | `merge` (run `waiting`) |
 | `merge` with `done`, after sign-off | nothing | none (run `completed`) |
 
 If `code-review` fails while `qa` is still running, the daemon creates a new `build` packet. When that build
@@ -320,7 +326,8 @@ run `rig workflow show`, after a fan-out.
 
 ## Loops and max_hops
 
-A `next_hop.on` that points back to an earlier step makes a loop. Validation refuses a spec whose steps can loop
+A `next_hop.on` that points back to an earlier step makes a loop, and so, in a serial spec, does a
+`next_hop.suggested_roles` match on an earlier step. Validation refuses a spec whose steps can loop
 unless `loop_guards.max_hops` is set (`cycle_without_max_hops`). A loop of prerequisites (`depends_on` going in a
 circle) is refused whatever `max_hops` says (`dependency_cycle`).
 
@@ -342,8 +349,10 @@ rig workflow instantiate ./build-two-reviews.yaml --rig my-rig \
 ```
 
 `validate` reports errors (which block a run) and warnings (which don't), such as a role none of whose
-`pod-member@rig` targets is running (a `{rig}` target is checked only once a run binds a rig). It exits `0`
-either way, so read `ok` in its output. `instantiate` runs the same validation and refuses a spec with any error.
+`pod-member@rig` targets is running. It skips `{rig}` targets; once a run binds a rig, `instantiate` warns if
+such a seat doesn't exist there, but doesn't check that it's running. Errors and warnings in the report both exit
+`0`, so read `ok` in its output; a file the parser refuses is a refused request instead, and exits non-zero.
+`instantiate` runs the same validation and refuses a spec with any error.
 
 `instantiate` needs `--root-objective` and `--created-by`. Other options: `--rig` and `--pod` bind the run,
 `--entry-owner` overrides the first step's owner, `--title` labels the run's ordinary packets
@@ -373,7 +382,7 @@ rig workflow project --instance <run-id> --current-packet <packet-id> --exit han
 
 Close workflow packets this way. Closing one through the queue doesn't advance the run: `rig queue update` to a
 closed state is refused (`workflow_frontier_packet`) with the workflow commands named, and a packet closed some
-other way stays on the run until its owner runs `rig workflow project`.
+other way, such as `rig queue handoff`, stays on the run until its owner runs `rig workflow project`.
 
 ## Watch a run
 
