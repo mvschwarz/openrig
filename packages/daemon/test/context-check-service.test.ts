@@ -1,0 +1,187 @@
+// The daemon side of `rig context check`: a check over a real node and its launch record keeps each repair, and applying
+// one changes only the line it names, refuses a stale or out-of-bounds change, and checks the seat again.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type Database from "better-sqlite3";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { applyRepair, checkRig, checkSeat, readRepair, repairAsk, repairsDir, undoRepair } from "../src/domain/context-check-service.js";
+
+const block = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->`;
+function write(p: string, text: string) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; }
+
+let root: string, home: string, assets: string, cwd: string, rigDir: string, db: Database.Database, rigId: string, guidance: string, culture: string;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "context-check-service-"));
+  home = path.join(root, "home", "me");
+  assets = path.join(root, "assets");
+  cwd = path.join(home, "work", "seat");
+  rigDir = path.join(home, "rigs", "acme");
+  db = createFullTestDb();
+  const repo = new RigRepository(db);
+  const rig = repo.createRig("acme");
+  rigId = rig.id;
+  const node = repo.addNode(rig.id, "dev1.impl", { runtime: "claude-code", cwd });
+  const builtin = write(path.join(assets, "guidance", "CULTURE-default.md"), "# OpenRig culture\nBe plain.");
+  culture = write(path.join(rigDir, "CULTURE.md"), `# Team culture\nRead ${home}/docs/playbook.md first.`);
+  write(path.join(home, "docs", "team", "playbook.md"), "the playbook");
+  guidance = write(path.join(cwd, "CLAUDE.md"),
+    `# dev1-impl\nYour notes: ${home}/notes/today.md\n\n${block("CULTURE-default.md", "# OpenRig culture\nBe plain.")}\n\n${block("CULTURE.md", fs.readFileSync(culture, "utf8"))}\n`);
+  write(path.join(home, "notes", "archive", "today.md"), "notes");
+  const files = [
+    { path: "CULTURE-default.md", absolutePath: builtin, ownerRoot: assets, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] },
+    { path: "CULTURE.md", absolutePath: culture, ownerRoot: rigDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] },
+  ];
+  db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+    .run(node.id, "[]", JSON.stringify(files), "[]", "claude-code");
+});
+afterEach(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
+/** The applied repair whose line now reads `after` (from the kept records). */
+function readRepairIdFor(after: string): string {
+  const dir = path.join(root, "openrig", "state", "context-repairs");
+  for (const f of fs.readdirSync(dir)) { const r = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); if (r.after === after && r.applied) return r.id; }
+  return "";
+}
+const deps = () => ({ db, library: null, topologyRoot: null, openrigHome: path.join(root, "openrig"), assetsRoot: assets, home });
+
+describe("checkSeat and applyRepair", () => {
+  it("never repairs a file of a rig OpenRig ships, and refuses to apply a kept repair to one", () => {
+    const before = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    expect(before).toBeTruthy();
+    const shipped = { ...deps(), specsRoot: rigDir };   // as if the rig were started from OpenRig's own specs
+    const check = checkSeat(shipped, rigId, "dev1.impl")!;
+    expect(check.findings.some((f) => f.repair?.file === culture)).toBe(false);
+    const refused = applyRepair(shipped, before.repair!.id);
+    expect(refused).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("built into OpenRig") });
+    expect(fs.readFileSync(culture, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
+  });
+
+  it("keeps each repair, and applying one fixes that gap at its source and says the seat keeps its old context until its next start", () => {
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const inRig = check.findings.find((f) => f.repair?.file === culture)!;
+    const inSeat = check.findings.find((f) => f.repair?.file === guidance)!;
+    expect(inRig && inSeat).toBeTruthy();
+    expect(readRepair(deps(), inRig.repair!.id)).toMatchObject({ rigId, logicalId: "dev1.impl", file: culture });
+
+    const applied = applyRepair(deps(), inRig.repair!.id);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(fs.readFileSync(culture, "utf8")).toBe(`# Team culture\nRead ${home}/docs/team/playbook.md first.`);
+    expect(applied.gone).toBe(true);
+    expect(applied.takesEffect).toBe("dev1.impl keeps the context it started with until the rig is brought back up (rig down acme, then rig up acme --existing), which writes this change into its CLAUDE.md; rig seat restart keeps the old text.");
+    // The projected block still has the old line until the next start rewrites it: the view says so.
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
+  });
+
+  it("says the gap is still there when the file it points to went away after the check", () => {
+    const inSeat = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!;
+    fs.renameSync(path.join(home, "notes", "archive", "today.md"), path.join(home, "notes", "archive", "today.old"));
+    const applied = applyRepair(deps(), inSeat.repair!.id);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`${home}/notes/archive/today.md`);
+    expect(applied.gone).toBe(false);
+  });
+
+  it("undo puts the line back byte for byte and the gap is found again; nothing to undo before it's applied", () => {
+    const before = fs.readFileSync(guidance, "utf8");
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(undoRepair(deps(), id)).toMatchObject({ ok: false, code: "not_applied" });
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const undone = undoRepair(deps(), id, "pat@external");
+    expect(undone).toMatchObject({ ok: true, back: true });
+    expect(fs.readFileSync(guidance, "utf8")).toBe(before);
+    expect(readRepair(deps(), id)).toMatchObject({ undone: { by: "pat@external" } });
+    expect(readRepair(deps(), id)!.applied).toBeUndefined();
+  });
+
+  it("undo finds the repaired line after other edits moved it, and refuses when it can't tell which line", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const repaired = `Your notes: ${home}/notes/archive/today.md`;
+    fs.writeFileSync(guidance, `A line someone added.\n${fs.readFileSync(guidance, "utf8")}`);
+    expect(undoRepair(deps(), id)).toMatchObject({ ok: true, back: true });
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Your notes: ${home}/notes/today.md`);
+
+    // Applied again from a fresh check (the added line moved it, so it's a new repair), then a second copy of the line appears.
+    expect(applyRepair(deps(), checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id).ok).toBe(true);
+    const id2 = readRepairIdFor(repaired);
+    expect(id2).toMatch(/^[0-9a-f]{16}$/);
+    fs.writeFileSync(guidance, `${repaired}\n${fs.readFileSync(guidance, "utf8")}`);   // now two lines read the same
+    expect(undoRepair(deps(), id2)).toMatchObject({ ok: false, code: "line_moved", message: expect.stringContaining("back by hand") });
+  });
+
+  it("applies a repair to the seat's own text outside the blocks, and the rerun passes for it", () => {
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const inSeat = check.findings.find((f) => f.repair?.file === guidance)!;
+    const applied = applyRepair(deps(), inSeat.repair!.id);
+    expect(applied.ok && applied.gone).toBe(true);
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Your notes: ${home}/notes/archive/today.md`);
+    // The runtime reads the seat's own file directly: no claim that the running session can't see it.
+    expect(applied.ok && applied.takesEffect).toBe("dev1.impl reads the change for certain at its next start; its running session may or may not be shown it sooner.");
+  });
+
+  it("refuses a file that changed after the check, and a second accept of an applied repair is a no-op that still says it's gone", () => {
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const id = check.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    fs.appendFileSync(guidance, "\nsomeone edited this\n");
+    const stale = applyRepair(deps(), id);
+    expect(stale).toMatchObject({ ok: false, code: "changed" });
+
+    const fresh = checkSeat(deps(), rigId, "dev1.impl")!;
+    const id2 = fresh.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(id2).toBe(id); // the same change keeps its id; the rerun refreshed what it was checked against
+    expect(applyRepair(deps(), id2)).toMatchObject({ ok: true, gone: true });
+    expect(applyRepair(deps(), id2)).toMatchObject({ ok: true, gone: true });
+  });
+
+  it("refuses an id that isn't a repair id, and a kept repair that points outside the seat's context", () => {
+    expect(applyRepair(deps(), "../../etc/passwd")).toMatchObject({ ok: false, code: "not_found" });
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const id = check.findings.find((f) => f.repair)!.repair!.id;
+    const file = path.join(root, "openrig", "state", "context-repairs", `${id}.json`);
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    const elsewhere = write(path.join(root, "elsewhere.md"), record.before);
+    fs.writeFileSync(file, JSON.stringify({ ...record, file: elsewhere, line: 1, baseSha256: "x" }));
+    expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed" });
+    fs.writeFileSync(file, JSON.stringify({ ...record, file: path.join(assets, "guidance", "CULTURE-default.md") }));
+    expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed" });
+  });
+
+  it("refuses a repair inside one of OpenRig's blocks in the guidance file", () => {
+    const check = checkSeat(deps(), rigId, "dev1.impl")!;
+    const id = check.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    const file = path.join(root, "openrig", "state", "context-repairs", `${id}.json`);
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    const lines = fs.readFileSync(guidance, "utf8").split("\n");
+    const inBlock = lines.findIndex((l) => l.startsWith("Read ")) + 1;
+    fs.writeFileSync(file, JSON.stringify({ ...record, line: inBlock, before: lines[inBlock - 1] }));
+    expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringMatching(/inside one of OpenRig's blocks/) });
+  });
+
+  it("checks every seat of a rig", () => {
+    expect(checkRig(deps(), rigId).map((r) => r.seat.logicalId)).toEqual(["dev1.impl"]);
+  });
+});
+
+describe("a repair card's title", () => {
+  it("names what kind of fix it is: a dead link, a reference that doesn't load, or plainly a fix", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "repair-title-"));
+    const dir = repairsDir(home);
+    fs.mkdirSync(dir, { recursive: true });
+    const titleOf = (kind: string | undefined) => {
+      const id = "00000000000000" + String(["path", "context-ref", undefined].indexOf(kind)).padStart(2, "0");
+      fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ id, kind, session: "dev-build@starter", logicalId: "dev.build", rigId: "r", file: "/w/CLAUDE.md", line: 1,
+        before: "a", after: "b", diff: "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n", summary: "Point it at b.", message: "dev-build@starter is told to read a.", baseSha256: "x", findingId: "f", createdAt: "t" }));
+      const r = repairAsk({ openrigHome: home }, id, "pat@external");
+      return r.ok ? (r.create.summary as string) : r.message;
+    };
+    expect(titleOf("path")).toBe("Fix a dead link in what dev-build is told?");
+    expect(titleOf("context-ref")).toBe("Fix a reference that doesn't load in what dev-build is told?");
+    expect(titleOf(undefined)).toBe("Fix what dev-build is told?");
+  });
+});

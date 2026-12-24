@@ -3634,6 +3634,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.compactionEnforcer = compactionEnforcer;
   // #3688: a removed seat's open compaction notices close; nothing is left to deliver to or take up their steps.
   wireCompactionNoticeSeatRemoval(eventBus, queueRepoInstance, seatNameCarried(db));
+  // A person's accept on a context repair's Needs you card applies it, whichever surface it was answered on.
+  {
+    const { wireContextRepairAnswers, daemonCheckDeps } = await import("./domain/context-check-service.js");
+    wireContextRepairAnswers(eventBus, queueRepoInstance, () => daemonCheckDeps(db, contextPackLibrary));
+  }
   const { PiCompactionService } = await import("./domain/pi-compaction-service.js");
   const { PiCompactionRequestStore } = await import("./domain/pi-compaction-request-store.js");
   if (sessionTransport) deps.piCompactionService = new PiCompactionService({

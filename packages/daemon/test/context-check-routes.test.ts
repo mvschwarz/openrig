@@ -1,0 +1,102 @@
+// The HTTP face of a seat's context and its check: GET /api/rigs/:rigId/nodes/:logicalId/context, POST /api/context/check,
+// GET /api/context/repairs/:id and POST /api/context/repairs/:id/apply. The CLI and Studio read these, so they answer alike.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Hono } from "hono";
+import type Database from "better-sqlite3";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { contextCheckRoutes } from "../src/routes/context-check.js";
+
+function write(p: string, text: string) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; }
+
+let root: string, db: Database.Database, rigId: string, guidance: string, savedHome: string | undefined;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "context-check-routes-"));
+  savedHome = process.env.OPENRIG_HOME;
+  process.env.OPENRIG_HOME = path.join(root, "openrig");
+  db = createFullTestDb();
+  const repo = new RigRepository(db);
+  rigId = repo.createRig("acme").id;
+  const cwd = path.join(root, "work", "seat");
+  const node = repo.addNode(rigId, "dev1.impl", { runtime: "claude-code", cwd });
+  write(path.join(root, "docs", "team", "playbook.md"), "the playbook");
+  guidance = write(path.join(cwd, "CLAUDE.md"), `# dev1-impl\nRead ${root}/docs/playbook.md first.\n`);
+  db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+    .run(node.id, "[]", "[]", JSON.stringify([{ type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start"], idempotent: true, builtin: "session_identity" }]), "claude-code");
+});
+afterEach(() => {
+  db.close();
+  if (savedHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = savedHome;
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function checkApp() {
+  const app = new Hono();
+  app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); await next(); });
+  app.route("/api/context", contextCheckRoutes());
+  return app;
+}
+
+describe("GET /api/rigs/:rigId/nodes/:logicalId/context", () => {
+  it("serves the seat's ordered pieces with their sources, and 404s an unknown seat", async () => {
+    const { app } = createTestApp(db);
+    const res = await app.request(`/api/rigs/${rigId}/nodes/dev1.impl/context`);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { pieces: Array<{ order: number; kind: string; source: { layer: string } }>; seat: { logicalId: string } };
+    expect(body.seat.logicalId).toBe("dev1.impl");
+    expect(body.pieces.map((p) => [p.kind, p.source.layer])).toEqual([["seat-text", "seat"], ["identity", "openrig"]]);
+    expect((await app.request(`/api/rigs/${rigId}/nodes/nope.nope/context`)).status).toBe(404);
+  });
+});
+
+describe("/api/context", () => {
+  it("checks a rig by name, keeps the repair, serves it, applies it, and the rerun passes", async () => {
+    const app = checkApp();
+    const res = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { counts: { gaps: number; repairs: number }; seats: Array<{ findings: Array<{ repair?: { id: string; diff: string } }> }> };
+    expect(body.counts).toMatchObject({ gaps: 1, repairs: 1 });
+    const id = body.seats[0]!.findings[0]!.repair!.id;
+
+    const shown = await app.request(`/api/context/repairs/${id}`);
+    expect(shown.status).toBe(200);
+    expect(((await shown.json()) as { file: string }).file).toBe(guidance);
+
+    // An agent proposes a repair; it doesn't apply one (the default, when a seat's rig sends its own identity).
+    const byAgent = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } });
+    expect(byAgent.status).toBe(403);
+    expect(await byAgent.json()).toMatchObject({ error: "proposal_required", message: expect.stringContaining(`rig context repair propose ${id} --to <person>`) });
+    expect(fs.readFileSync(guidance, "utf8")).not.toContain(`${root}/docs/team/playbook.md`);
+
+    // A person at their own terminal: no seat behind the call.
+    const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST" });
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toMatchObject({ ok: true, gone: true });
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`${root}/docs/team/playbook.md`);
+
+    // Undo is a person's too.
+    expect((await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } })).status).toBe(403);
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`${root}/docs/team/playbook.md`);
+    const undone = await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "pat@external" } });
+    expect(undone.status).toBe(200);
+    expect(fs.readFileSync(guidance, "utf8")).not.toContain(`${root}/docs/team/playbook.md`);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ undone: { by: "pat@external" } });
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST" })).status).toBe(200);
+
+    const again = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: rigId, seat: "dev1.impl" }), headers: { "content-type": "application/json" } });
+    expect(((await again.json()) as { counts: { gaps: number } }).counts.gaps).toBe(0);
+  });
+
+  it("says plainly what's wrong with a request", async () => {
+    const app = checkApp();
+    expect((await app.request("/api/context/check", { method: "POST", body: "{}", headers: { "content-type": "application/json" } })).status).toBe(400);
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope" }), headers: { "content-type": "application/json" } })).status).toBe(404);
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme", seat: "x.y" }), headers: { "content-type": "application/json" } })).status).toBe(404);
+    expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
+    expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
+  });
+});

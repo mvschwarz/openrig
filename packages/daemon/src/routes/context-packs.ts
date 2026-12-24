@@ -30,6 +30,7 @@ import { AddressResolutionError, parseAddress, resolveAddress } from "../domain/
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-store.js";
 import { traceTopologyChain } from "../domain/topology-trace.js";
 import { RecapWriteError, writeSeatRecapAt } from "../domain/context-packs/seat-recap-store.js";
+import { resolveLibraryAddress } from "../domain/context-packs/library-address.js";
 
 interface ComposeBody {
   outRef?: string;
@@ -295,71 +296,8 @@ export function contextPacksRoutes(): Hono {
     if (!lib) return c.json({ error: "context_pack_library_unavailable" }, 503);
     const address = c.req.query("address");
     if (!address) return c.json({ error: "missing_address", message: "address is required: <pack-ref>/<file>[#H2-slug[/H3-slug]]" }, 400);
-
-    let parsed;
-    try {
-      parsed = parseAddress(address);
-    } catch (err) {
-      return c.json({ error: "invalid_address", message: (err as Error).message }, 400);
-    }
-
-    // Longest-prefix pack match: pack refs and file paths share '/', so the
-    // library index decides the split — never a guess. BORROWED INVARIANT,
-    // named here because this loop's correctness rests on it (r1 4c rec): the
-    // scanner does NOT recurse into a pack directory, so no pack ref can be a
-    // segment-boundary prefix of another and this loop matches AT MOST ONE
-    // pack. If sub-pack indexing is ever added, this split becomes ambiguous —
-    // the no-nested-packs pin in context-pack-address-route.test.ts goes red
-    // there so the change cannot land silently.
-    const entries = lib.list();
-    const segments = parsed.ref.split("/");
-    let entry: ContextPackEntry | undefined;
-    let filePath = "";
-    for (let cut = segments.length - 1; cut >= 1; cut--) {
-      const candidateRef = segments.slice(0, cut).join("/");
-      const found = entries.find((e) => e.relativePath === candidateRef);
-      if (found) {
-        entry = found;
-        filePath = segments.slice(cut).join("/");
-        break;
-      }
-    }
-    if (!entry) {
-      return c.json({ error: "pack_not_found", message: `no library pack matches any prefix of '${parsed.ref}' — run 'rig context list' for the available refs` }, 404);
-    }
-    if (filePath.length === 0) {
-      return c.json({ error: "missing_file_path", message: `'${parsed.ref}' names pack '${entry.relativePath}' but no file within it — the addressable unit is the file: <pack-ref>/<file>[#...]` }, 400);
-    }
-    const declared = entry.files.find((f) => f.path === filePath);
-    if (!declared) {
-      return c.json({ error: "file_not_in_pack", message: `pack '${entry.relativePath}' declares no file '${filePath}' — declared: ${entry.files.map((f) => f.path).join(", ")}` }, 404);
-    }
-    let fileText: string;
-    try {
-      fileText = readFileSync(lib.resolveFileWithinPack(entry, filePath), "utf-8");
-    } catch (err) {
-      return c.json({ error: "file_unreadable", message: `pack '${entry.relativePath}' file '${filePath}': ${(err as Error).message}` }, 422);
-    }
-    if (parsed.headerPath.length === 0) {
-      return c.json({ address, packRef: entry.relativePath, filePath, text: fileText });
-    }
-    try {
-      const section = resolveAddress(fileText, parsed.headerPath);
-      return c.json({
-        address,
-        packRef: entry.relativePath,
-        filePath,
-        headerPath: section.headerPath,
-        headerLine: section.headerLine,
-        text: section.text,
-        ownText: section.ownText,
-      });
-    } catch (err) {
-      if (err instanceof AddressResolutionError) {
-        return c.json({ error: "address_unresolved", message: `${parsed.ref}: ${err.message}` }, 422);
-      }
-      throw err;
-    }
+    const resolved = resolveLibraryAddress(lib, address);
+    return resolved.ok ? c.json(resolved.body) : c.json(resolved.body, resolved.status);
   });
 
   // OPR.0.5.3.5 Atom 4b — GET /library/by-ref/profile?ref=&situation=&runtime=
