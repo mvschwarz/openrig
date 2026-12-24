@@ -264,6 +264,9 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
     // Reload only the board read for the app still shown, against what the page holds (nothing yet: the layer is still loading), and
     // only if the person is still not drawing (the read took a moment).
     if (board && mine && activeId() === id && shell.scope() === scope && quiet() && !sameMarks(board, mine)) each(surfaceListeners, id);
+    // The app itself may have moved what a mark is anchored to (an agent's drive op redraws it), with nothing for the layer to notice: each
+    // quiet read also re-measures, so a mark follows its element within a poll, in any app.
+    else if (activeId() === id && quiet()) each(refreshListeners);
     schedulePoll();
   };
   const onVisibility = () => { if (visible()) startPoll(); else stopPoll(); };

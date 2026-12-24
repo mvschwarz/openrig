@@ -302,6 +302,19 @@ test("when the layer can't load or attach, there's no layer, no button and nothi
 // ---- another side's marks, while the app is open -------------------------------------------------------------------------------------------
 const AGENT = { id: "a1", source: "agent", by: "designer@team", note: "Say Publish" };
 
+// The app itself can move what a mark is anchored to (an agent's drive op redraws a card), with nothing for the layer to notice: each quiet
+// read re-measures the marks too, so a mark follows its element within a poll, in any app. A reload (a changed board) measures anyway.
+test("each quiet board read re-measures the marks, so a mark follows its element when the app moves it", async () => {
+  const s = await setup();
+  await s.layer.seen.loads[0];
+  const before = s.layer.seen.refreshes;
+  await s.advance(2000);
+  assert.equal(s.layer.seen.refreshes, before + 1, "an unchanged board: re-measured");
+  await s.advance(2000);
+  assert.equal(s.layer.seen.refreshes, before + 2, "and again on the next read");
+  assert.deepEqual(s.layer.seen.surfaces, [], "never reloaded for it, so the person's undo stays");
+});
+
 test("an agent's mark shows on the open app without a reload: the board is read again every 2 s and the layer reloads it when it changed", async () => {
   const { BOARD_POLL_MS } = await host();
   assert.equal(BOARD_POLL_MS, 2000);
