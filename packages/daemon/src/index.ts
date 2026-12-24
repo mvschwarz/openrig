@@ -3,7 +3,7 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import os from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
@@ -464,6 +464,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   let lifecycleReady = process.platform !== "win32";
   deps.startupReady = () => lifecycleReady;
+  // The key this daemon carries an agent's app requests to its Studio with: one per daemon process, in memory only, given to Studio at start.
+  deps.studioDaemonKey = randomBytes(32).toString("base64url");
 
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
@@ -575,7 +577,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // The folders the person's teams work in, door or not; the identity refresh keeps them current. Never the owner's
         // home folder by itself.
         teamRoots,
-        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken,
+        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken, daemonKey: deps.studioDaemonKey,
         signIn: {
           home: path.join(studioDir, "data/signin"), box: signInBox, agentHome: home,
           codexHome: process.env.CODEX_HOME || path.join(home, ".codex"),

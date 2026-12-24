@@ -1,0 +1,95 @@
+// An agent drives, focuses and annotates this machine's apps through this machine's OpenRig (rig studio drive|focus|annotate, behind the
+// daemon's bearer): the daemon carries the request with the key it gave Studio at start. Studio takes it only with that key, from a live
+// seat, for a registered app, and never from a browser; the contract's own body goes to the apps runtime with the seat as `by`.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+// The module whole, so each test fails on its own assertion where an export is missing.
+import * as hostModule from "../server/host.mjs";
+const { createHost } = hostModule;
+
+const KEY = "k-0123456789abcdef0123456789abcdef";
+const SEAT = "dev-impl@team";
+
+async function host(t, { daemonKey = KEY, live = [SEAT] } = {}) {
+  const seen = [];
+  const sdk = http.createServer((req, res) => {
+    let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, origin: req.headers.origin, body: body ? JSON.parse(body) : null });
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
+    });
+  });
+  await new Promise((r) => sdk.listen(0, "127.0.0.1", r)); t.after(() => sdk.close());
+  // Core's own record of which seats run here: /api/ps, then a rig's nodes.
+  const fetchImpl = async (u) => {
+    const p = new URL(String(u)).pathname;
+    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "r1" }]), { status: 200 });
+    if (p === "/api/rigs/r1/nodes") return new Response(JSON.stringify(live.map((s) => ({ canonicalSessionName: s, sessionStatus: "running" }))), { status: 200 });
+    return new Response("{}", { status: 404 });
+  };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "Harbor", lead: null, owner: { name: "Owner" }, writes: true, appsRoot: null,
+    roots: {}, origins: [], dataDir: null, studioDir: null, sdkRuntime: `http://127.0.0.1:${sdk.address().port}`, daemonKey,
+    apps: [{ id: "quickstart", frame: "/surfaces/quickstart.html" }] };
+  const h = await createHost(cfg, { fetchImpl }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const send = async (path, { method = "POST", body, key = KEY, seat = SEAT, origin } = {}) => {
+    const headers = { "content-type": "application/json", ...(key !== null ? { "x-openrig-daemon-key": key } : {}), ...(seat ? { "x-openrig-session": seat } : {}), ...(origin ? { origin } : {}) };
+    const r = await fetch(`http://127.0.0.1:${cfg.port}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  return { send, seen, cfg };
+}
+
+test("the key compare: the same secret matches; another, an empty one or none never does", () => {
+  const { sameSecret, AGENT_WRITE } = hostModule;
+  assert.equal(typeof sameSecret, "function", "host.mjs exports the key compare");
+  assert.equal(sameSecret(KEY, KEY), true);
+  assert.equal(sameSecret("k-x", KEY), false);
+  assert.equal(sameSecret(undefined, KEY), false);
+  assert.equal(sameSecret("", ""), false, "no key configured: nothing matches");
+  assert.equal(sameSecret([KEY], KEY), false);
+  assert.deepEqual(AGENT_WRITE.exec("/api/studio/agent-write/quickstart/drive")?.slice(1), ["quickstart", "drive"]);
+  assert.equal(AGENT_WRITE.exec("/api/studio/agent-write/quickstart/delete"), null);
+});
+
+test("with the daemon's key, a live seat's drive reaches the app's runtime with the seat as `by` and the app's surface", async (t) => {
+  const h = await host(t);
+  const r = await h.send("/api/studio/agent-write/quickstart/drive", { body: { open: { team: "cafe" }, by: "someone-else" } });
+  assert.deepEqual([r.status, r.body], [200, { ok: true, gen: 1 }]);
+  assert.deepEqual(h.seen.at(-1), { method: "POST", url: "/api/drive", origin: undefined, body: { open: { team: "cafe" }, surface: "quickstart", by: SEAT } },
+    "the contract's body unchanged, its surface filled in, and `by` is the seat whatever the body said");
+  // A surface the body names stays; focus and annotations go to their own verbs.
+  await h.send("/api/studio/agent-write/quickstart/drive", { body: { surface: "quickstart-board", say: "hi" } });
+  assert.equal(h.seen.at(-1).body.surface, "quickstart-board");
+  await h.send("/api/studio/agent-write/quickstart/focus", { body: { place: "row-3" } });
+  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body], ["/api/focus", { place: "row-3", by: SEAT }]);
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { target: "row-3", note: "this one" } });
+  assert.deepEqual([h.seen.at(-1).url, h.seen.at(-1).body.by], ["/api/annotations", SEAT]);
+  // Reading what the app reports: focus and drive's state, through the same route.
+  const read = await h.send("/api/studio/agent-write/quickstart/focus?since=0", { method: "GET" });
+  assert.equal(read.status, 200);
+  assert.deepEqual([h.seen.at(-1).method, h.seen.at(-1).url], ["GET", "/api/focus?since=0"]);
+});
+
+test("refused: no key or the wrong one, a browser's Origin, a seat that isn't live, an app that isn't registered, a verb that isn't the contract's", async (t) => {
+  const h = await host(t);
+  const drive = "/api/studio/agent-write/quickstart/drive";
+  assert.equal((await h.send(drive, { body: {}, key: null })).status, 403, "no key");
+  assert.equal((await h.send(drive, { body: {}, key: "k-wrong" })).status, 403, "the wrong key");
+  assert.equal((await h.send(drive, { body: {}, origin: `http://127.0.0.1:${h.cfg.port}` })).status, 403, "a browser never carries this, even from this Studio's own page");
+  assert.deepEqual((await h.send(drive, { body: {}, seat: "gone@team" })).body, { ok: false, why: "That isn't a live agent on this machine." });
+  assert.equal((await h.send(drive, { body: {}, seat: null })).status, 403, "no seat");
+  assert.deepEqual((await h.send("/api/studio/agent-write/other/drive", { body: {} })).body, { ok: false, why: "That isn't one of this machine's apps." });
+  assert.equal((await h.send("/api/studio/agent-write/quickstart/annotations", { method: "GET" })).status, 404, "annotations are written, not read, here");
+  assert.equal((await h.send(drive, { body: [1, 2] })).status, 400, "the contract's body is an object");
+  assert.deepEqual(h.seen, [], "nothing refused reaches the runtime");
+  const keyless = await host(t, { daemonKey: "" });
+  assert.equal((await keyless.send(drive, { body: {}, key: "" })).status, 403, "a Studio given no key takes no agent's request");
+});
+
+test("a browser page's own app calls are unchanged: an agent claim on that path is still refused", async (t) => {
+  const h = await host(t);
+  const r = await fetch(`http://127.0.0.1:${h.cfg.port}/api/drive`, { method: "POST", headers: { "content-type": "application/json", "x-openrig-session": SEAT }, body: "{}" });
+  assert.equal(r.status, 403, "no Origin: the page's rule");
+  assert.deepEqual(h.seen, []);
+});

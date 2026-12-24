@@ -14,7 +14,7 @@ import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
 import { homedir } from "node:os";
-import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveFileReference } from "./file-reference.mjs";
@@ -219,6 +219,9 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     agentPort: Number.isInteger(c.agentPort) && c.agentPort >= 1024 && c.agentPort <= 65535 ? c.agentPort : null,
     daemon: String(c.daemon ?? env.OPENRIG_URL ?? "http://127.0.0.1:7433").replace(/\/$/, ""),
     bearer: c.bearerEnv ? env[c.bearerEnv] ?? "" : "",
+    // The key this machine's OpenRig gives Studio when it starts it, so an agent's app request it carries (rig studio drive|focus|annotate)
+    // is told from anyone else's: the daemon's bearer is the wall in front of it. Empty: no agent's app request is taken.
+    daemonKey: String(env.OPENRIG_STUDIO_DAEMON_KEY ?? ""),
     workspace: String(c.workspace ?? ""),
     lead: c.lead ?? null,                 // member@rig
     customer: c.customer ?? null,         // the person's own seat address (who sends)
@@ -2588,6 +2591,40 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     }
     return toApps(req, res, seat, url, (r, o) => requestGuard(r, cfg, o));
   };
+  /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
+   *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
+   *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
+  const agentWrite = async (req, res, url) => {
+    const key = req.headers["x-openrig-daemon-key"];
+    if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
+    const bad = requestGuard(req, cfg);
+    if (bad) return json(res, 403, { ok: false, why: bad });
+    if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
+    const m = AGENT_WRITE.exec(url.pathname);
+    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    const seat = req.headers["x-openrig-session"];
+    if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
+    const [, app, verb] = m;
+    if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
+    if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
+    const target = new URL(AGENT_VERB_PATH[verb], cfg.sdkRuntime);
+    let body;
+    if (req.method === "POST") {
+      let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
+      if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
+      // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
+      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface: app } : {}), by: seat });
+    } else {
+      for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
+      if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", app);
+    }
+    let r; try {
+      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
+    } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+    const text = await r.text().catch(() => "");
+    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
+    return res.end(text.slice(0, 1024 * 1024));
+  };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
     const url = new URL(req.url, "http://x");
@@ -2630,6 +2667,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
     const url = new URL(req.url, "http://x"), p = url.pathname;
+    if (p.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade) return agentWrite(req, res, url);
     if (p === REACH_PATH && !req.headers?.upgrade) {
       // A cross-origin read from the owner's other Studios and openrig.ai (studio-reach.mjs serveReach). The Host must still be one of this
       // Studio's own origins (requestGuard): a read isn't a write, so its Origin isn't checked, and a page elsewhere can read it. A refusal
@@ -3512,6 +3550,16 @@ export function passHeaders(r, keys) {
   const decoded = Boolean(r.headers.get("content-encoding")), out = {};
   for (const k of keys) { if (decoded && (k === "content-length" || k === "content-range")) continue; const v = r.headers.get(k); if (v) out[k] = v; }
   return out;
+}
+
+/** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
+export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
+/** The same secret, compared in constant time; an empty one is never a match. */
+export function sameSecret(given, want) {
+  if (typeof given !== "string" || typeof want !== "string" || !want) return false;
+  const a = Buffer.from(given), b = Buffer.from(want);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {

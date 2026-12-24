@@ -1,6 +1,6 @@
 import { html } from "hono/html";
 import { studioEntryLocation } from "./domain/studio-startup.js";
-import { fromThisComputer } from "./routes/require-sender-identity.js";
+import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
@@ -385,6 +385,9 @@ export interface AppDeps {
     upstream?: string;
     /** Ready only: "door" when a sign-in door's settings composed it (studio.environment_file), else "local"; and the launched Apps version. */
     mode?: "local" | "door"; apps?: { version: string | null } };
+  /** The key this daemon gave its Studio at start (studio-local-composition.ts daemonKey): an agent's drive, focus and annotations go
+   *  to Studio with it. Absent: none are carried. */
+  studioDaemonKey?: string;
   /** What Core last learned about the owner's Tailscale Serve config for Studio (studio-origins.ts serveWatch); health shows it. */
   studioServeConfig?: () => ServeConfigState | undefined;
   /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
@@ -956,6 +959,33 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.route("/api/rigs", rigsRoutes);
+  // An agent drives, focuses and annotates this machine's apps (rig studio drive|focus|annotate): behind this daemon's bearer, as the seat
+  // its transport header names, carried to Studio's agent-write path with the key Studio was given at start. Studio checks the seat is
+  // live and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
+  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const { app: appId, verb } = c.req.param();
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations"].includes(verb)) {
+        return c.json({ ok: false, why: "Use an app's id and drive, focus or annotations." }, 400);
+      }
+      const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
+      if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
+      const entry = deps.studioEntry;
+      const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
+      if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
+      const query = new URL(c.req.url).search;
+      try {
+        const res = await fetch(`${studio.replace(/\/+$/, "")}/api/studio/agent-write/${appId}/${verb}${query}`, {
+          method: c.req.method,
+          headers: { "content-type": "application/json", "x-openrig-daemon-key": deps.studioDaemonKey, "x-openrig-session": canonicalSenderSession(seat) },
+          ...(c.req.method === "POST" ? { body: await c.req.text() } : {}),
+          signal: AbortSignal.timeout(15_000),
+        });
+        return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });
+      } catch {
+        return c.json({ ok: false, why: "This machine's Studio didn't answer." }, 502);
+      }
+    });
   app.post("/api/studio/extensions/:kind/:id/disable",
     authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
       const { kind, id } = c.req.param();

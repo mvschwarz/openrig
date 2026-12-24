@@ -1,0 +1,74 @@
+// `rig studio drive|focus|annotate`: an agent's app requests, in the app contract's own bodies, to this machine's OpenRig, which carries
+// them to Studio as this seat. A refusal is said in Studio's words and fails the command.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { COMMAND_LOADERS } from "../src/lazy-program.js";
+
+// Loaded in each test, so each one fails on its own assertion before the command exists.
+const load = () => import("../src/commands/studio.js");
+type Client = Parameters<Awaited<ReturnType<typeof load>>["studioCommand"]>[0];
+
+describe("rig studio drive|focus|annotate", () => {
+  let out: string[], err: string[];
+  beforeEach(() => {
+    out = []; err = []; process.exitCode = undefined;
+    vi.spyOn(console, "log").mockImplementation((m: unknown) => { out.push(String(m)); });
+    vi.spyOn(console, "error").mockImplementation((m: unknown) => { err.push(String(m)); });
+  });
+  afterEach(() => { vi.restoreAllMocks(); process.exitCode = undefined; });
+
+  const fake = (reply: { status: number; data: unknown } = { status: 200, data: { ok: true, gen: 4 } }) => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const client = async () => ({
+      get: async <T>(p: string) => { calls.push({ method: "GET", path: p }); return reply as { status: number; data: T }; },
+      post: async <T>(p: string, body?: unknown) => { calls.push({ method: "POST", path: p, body }); return reply as { status: number; data: T }; },
+    });
+    return { calls, client };
+  };
+  const run = async (client: Client, ...args: string[]) => (await load()).studioCommand(client).parseAsync(["node", "studio", ...args]);
+
+  it("is one of the binary's commands", () => {
+    expect(COMMAND_LOADERS.has("studio")).toBe(true);
+  });
+
+  it("sends each verb's body to its daemon path, reads with no body, and prints Studio's answer", async () => {
+    const f = fake();
+    await run(f.client, "drive", "quickstart", '{"open":{"team":"cafe"}}');
+    await run(f.client, "focus", "quickstart", '{"place":"row-3"}');
+    await run(f.client, "annotate", "quickstart", '{"target":"row-3","note":"this one"}');
+    await run(f.client, "focus", "quickstart", "--since", "2");
+    expect(f.calls).toEqual([
+      { method: "POST", path: "/api/studio/apps/quickstart/drive", body: { open: { team: "cafe" } } },
+      { method: "POST", path: "/api/studio/apps/quickstart/focus", body: { place: "row-3" } },
+      { method: "POST", path: "/api/studio/apps/quickstart/annotations", body: { target: "row-3", note: "this one" } },
+      { method: "GET", path: "/api/studio/apps/quickstart/focus?since=2" },
+    ]);
+    expect(out.at(-1)).toBe('{"ok":true,"gen":4}');
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("reads a body from @file, and refuses one that isn't a JSON object before sending anything", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rig-studio-")), file = path.join(dir, "op.json");
+    fs.writeFileSync(file, '{"say":"hi"}');
+    try {
+      expect((await load()).contractBody(`@${file}`)).toEqual({ say: "hi" });
+      const f = fake();
+      await run(f.client, "drive", "quickstart", "[1,2]");
+      expect(err.at(-1)).toBe("The body is a JSON object, as the app contract gives it.");
+      await run(f.client, "drive", "quickstart", "{nope");
+      expect(err.at(-1)).toMatch(/^That isn't JSON: \{nope/);
+      expect(f.calls).toEqual([]);
+      expect(process.exitCode).toBe(1);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("says a refusal in Studio's words and fails", async () => {
+    await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "drive", "quickstart", "{}");
+    expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);
+    process.exitCode = undefined;
+    await run(fake({ status: 200, data: { ok: false, why: "That isn't one of this machine's apps." } }).client, "focus", "nope", "{}");
+    expect([err.at(-1), process.exitCode]).toEqual(["That isn't one of this machine's apps.", 1]);
+  });
+});

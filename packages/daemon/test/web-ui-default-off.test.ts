@@ -104,6 +104,39 @@ describe("web UI default off (ui.enabled)", () => {
     expect(calls).toBe(1);
   });
 
+  // An agent's app request (rig studio drive|focus|annotate): behind the owner's bearer, as the seat its transport header names, carried
+  // to Studio's agent-write path with the key Studio was given, and Studio's answer handed back as it came.
+  it("carries an agent's drive, focus and annotations to Studio with the daemon's key and the seat, behind the bearer", async () => {
+    const seen: Array<{ method?: string; url?: string; key?: string | string[]; seat?: string | string[]; body: string }> = [];
+    const studio = http.createServer((req, res) => {
+      let body = ""; req.on("data", (c: Buffer) => { body += c.toString(); });
+      req.on("end", () => { seen.push({ method: req.method, url: req.url, key: req.headers["x-openrig-daemon-key"], seat: req.headers["x-openrig-session"], body });
+        res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 3 })); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const deps = fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } });
+    const app = createApp(deps);
+    const auth = { Authorization: `Bearer ${TOKEN}`, "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" };
+    const drive = "http://127.0.0.1/api/studio/apps/quickstart/drive";
+    expect((await app.request(drive, { method: "POST", body: "{}" })).status).toBe(401);
+    const r = await app.request(drive, { method: "POST", headers: auth, body: JSON.stringify({ open: { team: "cafe" } }) });
+    expect([r.status, await r.json()]).toEqual([200, { ok: true, gen: 3 }]);
+    expect(seen).toEqual([{ method: "POST", url: "/api/studio/agent-write/quickstart/drive", key: "k-daemon", seat: "dev-impl@team", body: '{"open":{"team":"cafe"}}' }]);
+    await app.request("http://127.0.0.1/api/studio/apps/quickstart/focus?since=2", { headers: auth });
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/studio/agent-write/quickstart/focus?since=2", body: "" });
+    // No seat: asked for, never sent as anyone. Not a contract verb, or not an app id: refused here.
+    const noSeat = await app.request(drive, { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` }, body: "{}" });
+    expect([noSeat.status, (await noSeat.json()).error]).toEqual([400, "actor_required"]);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/quickstart/delete", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
+    expect((await app.request("http://127.0.0.1/api/studio/apps/..%2Fx/drive", { method: "POST", headers: auth, body: "{}" })).status).toBe(400);
+    expect(seen).toHaveLength(2);
+    // Studio not running: said so.
+    deps.studioEntry = { state: "starting" };
+    expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);
+  });
+
   it("does not pass an extension path or unknown family to lifecycle recovery", async () => {
     const deps = fixture({ webUiEnabled: true }); const app = createApp(deps);
     let calls = 0; deps.disableStudioExtension = async () => { calls++; return { archived: "unused", ready: true }; };
