@@ -288,15 +288,21 @@ the home's seats are stopped, like any change of server. A value you set, in
 `config.json` or `OPENRIG_TMUX_SERVER`, always wins. A session that names no home,
 or one that can't be read, doesn't count, and a home with seats already registered
 doesn't move. Native Windows (psmux) has no server of a home's own and is unchanged.
+A home that can't keep a server of its own keeps `inherit` too: its socket path
+would be too long, or it can't create the socket's folder or keep its server
+record. Its kernel launch then says which home's session holds the name.
 
-When a home still shares the server (it had seats there already, or `inherit` was
-set explicitly), its seats can't start under names another home holds. The launch
+When a home still shares the server (it had seats there already, its daemon was
+started with `--no-kernel`, as the TUI's start does, or `inherit` was set
+explicitly), its seats can't start under names another home holds. The launch
 fails and says which home's session holds the name; for the kernel, `rig status`
 shows that reason under `Kernel: bootstrap_failed`, and the daemon log has it on
 its `kernel-boot: tracker-state=bootstrap_failed` line. Isolate that home and
-restart its daemon, and its kernel boots on its own server. A starting daemon
-doesn't take a session that another home started for one of its own seats: that
-seat reads as not on this server.
+restart its daemon, and its kernel boots on its own server; a kernel that already
+existed comes back with `rig up kernel --existing`. A home started with
+`--no-kernel` that still has no seats can isolate itself at a later daemon start
+that boots its kernel. A starting daemon doesn't take a session that another home
+started for one of its own seats: that seat reads as not on this server.
 
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the

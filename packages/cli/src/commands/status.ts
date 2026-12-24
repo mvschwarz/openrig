@@ -14,7 +14,7 @@ import {
 import { readLifecycleDescription } from "../daemon-lifecycle-status.js";
 import { realDeps } from "./daemon.js";
 import { ConfigStore } from "../config-store.js";
-import { attentionLines, checkKernelAttention, kernelSignInConfirmed } from "../seat-attention.js";
+import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } from "../seat-attention.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
 export interface StatusDeps {
@@ -163,7 +163,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       const attention = kernelRes?.status === 200 && kernelRes.data?.kernel_state && (kernelRes.data.kernel_state !== "ready" || signInNote)
         ? await checkKernelAttention(client) : null;
       const kernel = kernelRes && kernelRes.status === 200 && kernelRes.data?.kernel_state
-        ? { state: kernelRes.data.kernel_state, ...(kernelFailure ? { detail: kernelFailure.detail } : {}), lastBootFailure: kernelRes.data.last_boot_failure ?? null,
+        ? { state: kernelRes.data.kernel_state,
+          ...(kernelFailure ? { detail: kernelFailure.detail && (withoutContinueAdvice(kernelFailure.detail, attention?.signIn?.signedOut ?? []) || null) } : {}),
+          lastBootFailure: kernelRes.data.last_boot_failure ?? null,
           ...(tmuxServerNote ? { tmuxServerNote } : {}),
           ...(signInNote ? { claudeSignIn: kernelSignInConfirmed(attention?.signIn) ? "confirmed" : "unconfirmed", signInUnconfirmed: signInNote } : {}),
           ...(attention && (attention.attention.length || attention.unknown.length || attention.signIn) ? { attention } : {}) }
@@ -201,7 +203,12 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       if (signInOpen) console.log(`  ${signInNote}`);
       if (tmuxServerNote) console.log(`  ${tmuxServerNote}`);
       if (kernelFailure) {
-        for (const line of (kernelFailure.detail ?? "The daemon recorded no reason; its log (daemon.log in the OpenRig home) has the boot's lines.").split("\n")) {
+        // As rig start does (#5275): a seat whose Claude sign-in failed gets its one recovery from the seat lines below, so the
+        // reason drops its advice to continue that seat.
+        const detail = kernelFailure.detail === null
+          ? "The daemon recorded no reason; its log (daemon.log in the OpenRig home) has the boot's lines."
+          : withoutContinueAdvice(kernelFailure.detail, check?.signIn?.signedOut ?? []);
+        for (const line of detail.split("\n")) {
           if (line.trim()) console.log(`  ${line.trim()}`);
         }
       }
@@ -252,8 +259,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // OPR.0.3.3.04.2 (AC-1): reinforcing HINT back to the one canonical ordered
     // path - status does not re-author the sequence (that lives in `rig setup`
     // next-steps + docs/reference/getting-started.md).
-    if (kernelFailure && !rigs.some((rig) => rig.name === "kernel")) {
-      // The kernel boots when the daemon starts, so a failed one comes back with a restart, not with `rig up`.
+    if (kernelRes?.status === 200 && kernelStartupFailed(kernelRes.data?.kernel_state) && !rigs.some((rig) => rig.name === "kernel")) {
+      // The kernel boots when the daemon starts, so a failed one comes back with a restart, not with `rig up`. A degraded one
+      // may still be booting, and a restart would interrupt it.
       console.log(`\nNext: deal with the kernel's reason above, then restart the daemon to boot the kernel again: ${DAEMON_RESTART_HINT}.`);
     } else if (rigs.length === 0) {
       console.log("\nNext: launch a rig with `rig up <rig-spec>`. Guided path: `rig setup` output or docs/reference/getting-started.md");

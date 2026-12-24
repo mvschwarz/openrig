@@ -166,6 +166,34 @@ describe.skipIf(process.platform === "win32")("a new home's first kernel boot be
     expect(started).not.toHaveProperty("automatic");
     expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
   });
+
+  it("a home that can't make its own socket's folder starts inheriting; isolation a person chose, or one kept, still stops the start", async () => {
+    // tmux's per-user folder is a file here, so the isolated socket's folder can't be made.
+    const perUser = path.join(root, "tmux-1000");
+    fs.writeFileSync(perUser, "");
+    const started = await firstStart(vi.fn(async () => ({ session: "advisor-lead@kernel", home: otherHome })));
+    expect(started).toMatchObject({ mode: "inherit", executionArgs: [], migrationPending: false });
+    expect(started).not.toHaveProperty("automatic");
+    expect(started).not.toHaveProperty("note");
+    expect(record()).toMatchObject({ mode: "inherit", pinned: false });
+    expect(record()).not.toHaveProperty("automatic");
+    expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
+    const cantMake = { code: expect.stringMatching(/^(EEXIST|ENOTDIR)$/) };
+    await expect(selection.selectTmuxServer({ home, mode: "isolated", registeredSessions: [], platform: "linux", uid: 1000,
+      env: { TMUX_TMPDIR: root } })).rejects.toMatchObject(cantMake);
+
+    // A home that isolated itself keeps that server, so a folder it can't make later stops its start, as chosen isolation does.
+    fs.rmSync(perUser);
+    fs.rmSync(path.join(home, "tmux-server.json"));
+    const chosen = await firstStart(vi.fn(async () => ({ session: "advisor-lead@kernel", home: otherHome })));
+    expect(chosen).toMatchObject({ mode: "isolated", automatic: { otherHome } });
+    fs.rmSync(perUser, { recursive: true });
+    fs.writeFileSync(perUser, "");
+    await expect(selection.selectTmuxServer({ home, mode: "inherit", registeredSessions: ["advisor-lead@kernel"], platform: "linux",
+      uid: 1000, env: { TMUX_TMPDIR: root }, modeIsDefault: true, firstKernelBoot: false,
+      inspect: async () => ({ state: "available", sessions: [{ name: "advisor-lead@kernel", home }] }) } as Parameters<typeof selection.selectTmuxServer>[0]))
+      .rejects.toMatchObject(cantMake);
+  });
 });
 
 describe("native Windows (psmux) keeps its server", () => {

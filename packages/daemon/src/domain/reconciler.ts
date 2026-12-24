@@ -8,7 +8,7 @@ import { lstartToMinTs } from "./codex-thread-id.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
-import { tmuxSessionHome } from "./tmux-server-selection.js";
+import { tmuxSessionHome } from "./tmux-session-home.js";
 import type { Session } from "./types.js";
 
 export interface ReconcileResult {

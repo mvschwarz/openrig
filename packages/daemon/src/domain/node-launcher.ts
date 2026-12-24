@@ -25,7 +25,7 @@ import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./s
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
-import { tmuxSessionHome } from "./tmux-server-selection.js";
+import { tmuxSessionHome } from "./tmux-session-home.js";
 import { tmuxAttachCommand, tmuxOnDaemonServer } from "../adapters/tmux-server.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 

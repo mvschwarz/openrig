@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execArgvCommand } from "../adapters/tmux-exec.js";
 import { exactTarget, tmuxServerArgs } from "../adapters/tmux-server.js";
 import { readPlatformEnv } from "./platform-env.js";
+import { canonical, tmuxSessionHome } from "./tmux-session-home.js";
 
 export type TmuxServerMode = "inherit" | "isolated";
 
@@ -73,52 +74,6 @@ interface SelectionOptions {
   firstKernelBoot?: boolean;
   /** Finds another home's session on a server; injectable for tests. */
   findOtherHome?: (socket: string, home: string) => Promise<{ session: string; home: string } | null>;
-}
-
-function canonical(file: string): string {
-  try { return process.platform === "win32" ? fs.realpathSync.native(file) : fs.realpathSync(file); }
-  catch (error) {
-    const absolute = path.resolve(file), parent = path.dirname(absolute);
-    // New homes still inherit the physical spelling of their existing parent;
-    // otherwise their socket identity changes after the first mkdir.
-    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "ENOENT" && parent !== absolute) {
-      return path.join(canonical(parent), path.basename(absolute));
-    }
-    return absolute;
-  }
-}
-
-/** The same home: the same canonical path, or two paths to the same folder. A case-insensitive volume (macOS's default)
- *  and a firmlink or bind mount keep the spelling they were given through realpath, so the folder's own identity decides.
- *  canonical() itself stays as it is, since it also names a home's isolated socket. */
-function sameHome(a: string, b: string): boolean {
-  if (process.platform === "win32" ? canonical(a).toLowerCase() === canonical(b).toLowerCase() : canonical(a) === canonical(b)) return true;
-  try {
-    const x = fs.statSync(a, { bigint: true }), y = fs.statSync(b, { bigint: true });
-    return x.ino !== 0n && x.dev === y.dev && x.ino === y.ino;
-  } catch { return false; }
-}
-
-export type TmuxSessionHome =
-  | { owner: "this" | "other"; home: string }
-  | { owner: "unknown"; home?: string };
-
-/**
- * Which OpenRig home started a tmux session, from the OPENRIG_HOME in the session's own environment: every seat session
- * OpenRig starts carries it (`new-session -e`), and every home names a seat's session the same way, so on a server two homes
- * share this is what tells their sessions apart. `other` is a different home that exists here; a home path that isn't there
- * (a home since moved) is no other home, since nothing can run from it. A session without the variable (one a person or
- * another program made, or an older OpenRig's), one with a relative or missing home, and one whose environment can't be
- * read are `unknown`. `readEnv` must read the session's own environment only (`show-environment -t`), never the server's
- * global one, which a session without its own value would otherwise seem to carry. Never throws.
- */
-export async function tmuxSessionHome(readEnv: (key: "OPENRIG_HOME") => Promise<string | undefined>, home: string): Promise<TmuxSessionHome> {
-  let value: string | undefined;
-  try { value = (await readEnv("OPENRIG_HOME"))?.trim() || undefined; }
-  catch { return { owner: "unknown" }; }
-  if (!value || !path.isAbsolute(value)) return value ? { owner: "unknown", home: value } : { owner: "unknown" };
-  if (sameHome(value, home)) return { owner: "this", home: value };
-  return fs.existsSync(value) ? { owner: "other", home: value } : { owner: "unknown", home: value };
 }
 
 /** Observation only: the first session on a server that another OpenRig home started, read from each session's own
@@ -346,13 +301,22 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
       + "it applies at a daemon restart once this home's seats are stopped.";
   }
   const executionArgs = mode === "isolated" || migrationPending ? ["-S", socketPath] : [];
+  // A home that would only now isolate itself starts as it would have without it, inheriting, when it can't set up that
+  // server: its socket's folder can't be made, or its record can't be written. Isolation a person chose, or one this home
+  // already runs on, still stops the start.
+  const newlyAutomatic = !!automatic && !previous?.automatic;
   if (executionArgs.length > 0 && !windows) {
     // -S does not create tmux's usual per-user directory. The inherited path
     // keeps tmux's own directory and length handling, as it did before selection.
     if (Buffer.byteLength(socketPath) >= socketLimit) {
       throw new Error("The selected tmux socket path is too long. Use a shorter TMUX_TMPDIR before first enabling isolation.");
     }
-    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+    try { fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 }); }
+    catch (error) {
+      // No pin marker or record has been written yet.
+      if (newlyAutomatic) return selectTmuxServer({ ...options, modeIsDefault: false });
+      throw error;
+    }
   }
   if (options.persist !== false && readableRecord) {
     const pinned = executionArgs.length > 0;
@@ -363,8 +327,8 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
           : previous?.isolatedSocketPath ? { isolatedSocketPath: previous.isolatedSocketPath } : {}),
         ...(automatic ? { automatic } : {}) });
     } catch (error) {
-      // A home that would only now isolate itself starts as it would have without it: inheriting, with no pin left behind.
-      if (automatic && !previous?.automatic) {
+      // A home that would only now isolate itself inherits instead (newlyAutomatic), with no pin left behind.
+      if (newlyAutomatic) {
         try { fs.unlinkSync(path.join(home, "tmux-server.initialized")); } catch { /* none was written */ }
         return selectTmuxServer({ ...options, modeIsDefault: false });
       }

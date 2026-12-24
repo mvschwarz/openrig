@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const server of servers.splice(0)) { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
   vi.restoreAllMocks(); resetFetchAllowlist(); process.exitCode = 0;
 });
-async function run(kernelState?: string, httpStatus = 200, summaryStatus = 200, kernelExtra: Record<string, unknown> = {}, json = false, kernelDetail = "fixture detail", keptDown = false) {
+async function run(kernelState?: string, httpStatus = 200, summaryStatus = 200, kernelExtra: Record<string, unknown> = {}, json = false, kernelDetail = "fixture detail", keptDown = false, summaryRigs?: unknown[]) {
   const received: string[] = [];
   const server = http.createServer((request, response) => {
     received.push(request.url!);
@@ -24,7 +24,7 @@ async function run(kernelState?: string, httpStatus = 200, summaryStatus = 200, 
     response.writeHead(kernel ? httpStatus : request.url === "/api/rigs/summary" ? summaryStatus : 200, { "Content-Type": "application/json" });
     const stopped = { id: "restorable-rig", name: "work", nodeCount: 1, lifecycleState: "recoverable" };
     const payload = kernel ? { kernel_state: kernelState, detail: kernelDetail, ...kernelExtra }
-      : request.url === "/api/rigs/summary" ? (summaryStatus === 200 && !keptDown ? [] : [stopped])
+      : request.url === "/api/rigs/summary" ? (summaryRigs ?? (summaryStatus === 200 && !keptDown ? [] : [stopped]))
       : keptDown && request.url === "/api/rigs/restorable-rig/up" ? { status: "plan", nodes: [] }
       : keptDown && request.url === "/api/rigs/restorable-rig/nodes" ? [{ sessionStatus: "exited", intentionallyStopped: true }]
       : { ok: true };
@@ -71,7 +71,8 @@ describe("rig start kernel wait evidence", () => {
   it.each(["auth_blocked", "spec_missing", "bootstrap_failed"])("retains an actually reported terminal failure: %s", async (state) => {
     const result = await run(state);
     expect(result.errors).toContain(`Kernel failed to start: state=${state}, detail=fixture detail`);
-    expect(result.exitCode).toBe(1); expect(result.received).not.toContain("/api/rigs/summary");
+    // It may read the rig list to choose its Fix line, but never goes on to restore discovery.
+    expect(result.exitCode).toBe(1); expect(result.logs).not.toContain("rigs to restore");
   });
   it.each(["skipped", "ready", "partial_ready"])("retains restore discovery for %s", async (state) => {
     const result = await run(state);
@@ -149,7 +150,7 @@ describe("rig start while daemon start restores an existing kernel", () => {
   it("a first boot that fails still stops before rig restore", async () => {
     const result = await run("bootstrap_failed");
     expect(result.errors).toContain("Cannot proceed to rig restore without a working kernel.");
-    expect(result.received).not.toContain("/api/rigs/summary");
+    expect(result.logs).not.toContain("rigs to restore");
   });
 
   // The daemon boots its kernel when it starts: with the daemon still running, a rerun alone meets the same failed boot.
@@ -158,6 +159,19 @@ describe("rig start while daemon start restores an existing kernel", () => {
     expect(failed.errors).toContain(`Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
     const late = await run("degraded");
     expect(late.errors).toContain("Fix: resolve the kernel issue, then rerun: rig start");
+  });
+
+  // A boot that started some of its seats keeps the kernel rig, and a daemon start doesn't boot a kernel that already exists.
+  it("a failed kernel whose rig is still there points to its seats and rig up kernel --existing; an unreadable rig list keeps the restart", async () => {
+    const kept = await run("bootstrap_failed", 200, 200, {}, false, "fixture detail", false, [{ id: "k1", name: "kernel", nodeCount: 4 }]);
+    expect(kept.errors).toContain("Fix: deal with the kernel's reason above, then check its seats with `rig ps --nodes --rig kernel` and bring "
+      + "them back with `rig up kernel --existing` (its rig is still there, and a kernel that already exists comes back that way, not with a "
+      + "daemon restart), and rerun: rig start");
+    expect(kept.errors).not.toContain(DAEMON_RESTART_HINT);
+    expect(kept.logs).not.toContain("rigs to restore");
+    expect(kept.exitCode).toBe(1);
+    const unreadable = await run("bootstrap_failed", 200, 503);
+    expect(unreadable.errors).toContain(`Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
   });
 });
 
