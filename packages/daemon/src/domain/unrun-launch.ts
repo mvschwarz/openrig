@@ -35,8 +35,9 @@ export async function describePaneTail(
 ): Promise<string> {
   // capturePaneContent answers null when the capture failed (a missing pane or session included); a pane that shows
   // nothing still captures, as blank lines.
+  // Lines the pane wrapped at its edge are joined (`-J`), so a credential longer than the pane is wide reaches the mask whole.
   let screen: string | null = null;
-  try { screen = (await tmux.capturePaneContent?.(target, 40)) ?? null; } catch { screen = null; }
+  try { screen = (await tmux.capturePaneContent?.(target, 40, { joinWrappedLines: true })) ?? null; } catch { screen = null; }
   // The quoted lines go into a launch error that is kept and shown, so a credential the pane printed (a shell startup
   // file that echoes a token, say) is masked first, by the same rule transcripts use, before lines are cut.
   const lines = redactTranscriptContent(screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)

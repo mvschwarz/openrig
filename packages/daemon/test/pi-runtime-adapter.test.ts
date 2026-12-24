@@ -33,7 +33,7 @@ function mockTmux(overrides?: {
   sendText?: (target: string, text: string) => Promise<TmuxResult>;
   sendShellCommand?: (target: string, text: string) => Promise<TmuxResult>;
   sendKeys?: (target: string, keys: string[]) => Promise<TmuxResult>;
-  capturePaneContent?: (target: string, lines?: number) => Promise<string | null>;
+  capturePaneContent?: (target: string, lines?: number, opts?: { joinWrappedLines?: boolean }) => Promise<string | null>;
   hasSession?: (target: string) => Promise<boolean>;
   getPaneCommand?: (target: string) => Promise<string | null>;
 }) {
@@ -484,8 +484,8 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     expect(result).toEqual({ ok: false, recovery: "attention_required",
       error: "pi launch: timed out waiting for the runner to report ready. "
         + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".` });
-    // The pane the launch was typed into.
-    expect(capturePaneContent).toHaveBeenCalledWith("%4", 40);
+    // The pane the launch was typed into, with lines the pane wrapped joined.
+    expect(capturePaneContent).toHaveBeenCalledWith("%4", 40, { joinWrappedLines: true });
   });
 
   it("#5222: a credential the pane printed is masked in that error, and the failure still shows", async () => {
@@ -499,6 +499,21 @@ describe("PiRuntimeAdapter.launchHarness", () => {
       error: "pi launch: timed out waiting for the runner to report ready. "
         + `The pane's last lines: "export GITHUB_TOKEN=[REDACTED]" / "env: 'node': No such file or directory" / "$".` });
     expect(JSON.stringify(result)).not.toContain(token);
+  });
+
+  it("#5222: a credential the pane wrapped at its edge is masked whole, with no piece of it in the error", async () => {
+    const token = ["ghp", "B".repeat(36)].join("_");
+    const line = `export GITHUB_TOKEN=${token}`;
+    // As tmux captures a line wider than a 30-column pane: one row per 30 columns, or the whole line with -J.
+    const rows = line.match(/.{1,30}/g)!;
+    const capturePaneContent = vi.fn(async (_target: string, _lines?: number, opts?: { joinWrappedLines?: boolean }) =>
+      `${opts?.joinWrappedLines ? line : rows.join("\n")}\nenv: 'node': No such file or directory\n$ \n`);
+    const adapter = adapterWith(memFs(), mockTmux({ sendShellCommand: vi.fn(async () => ({ ok: true as const })), capturePaneContent }));
+    const result = await adapter.launchHarness({ tmuxSession: SESSION, tmuxPane: "%4", cwd: "/work" } as never, { name: SESSION });
+    expect(result).toEqual({ ok: false, recovery: "attention_required",
+      error: "pi launch: timed out waiting for the runner to report ready. "
+        + `The pane's last lines: "export GITHUB_TOKEN=[REDACTED]" / "env: 'node': No such file or directory" / "$".` });
+    for (const piece of ["ghp_", "B".repeat(16)]) expect(JSON.stringify(result)).not.toContain(piece);
   });
 });
 

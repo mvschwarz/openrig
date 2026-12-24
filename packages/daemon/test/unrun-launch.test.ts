@@ -5,7 +5,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
-import { describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { describePaneTail, describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -26,7 +26,7 @@ describe("describeUnrunLaunch (#4347)", () => {
       + `"bash: bin/sh: No such file or directory" / "$". Look at the pane with rig capture seat@rig.`);
     expect(said).not.toMatch(NOT_RUN_CLAIM);
     // The pane it reads is the bound one, when there is one.
-    expect(capturePaneContent).toHaveBeenCalledWith("%3", 40);
+    expect(capturePaneContent).toHaveBeenCalledWith("%3", 40, { joinWrappedLines: true });
   });
 
   it("keeps the last five non-blank lines and shortens a long one", async () => {
@@ -159,6 +159,28 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
       expect(said).not.toMatch(NOT_RUN_CLAIM);
     } finally {
       fs.chmodSync(locked, 0o755);
+      try { await f.tm(["kill-server"]); } catch { /* already gone */ }
+      fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  // #5222: a credential printed wider than the pane wraps at its edge, and the tail still masks it whole.
+  it("masks a credential the pane wrapped at its edge, quoting no piece of it", async () => {
+    const f = fixture();
+    const transport = new TmuxAdapter(f.exec);
+    // Built at run time, so no credential-shaped literal sits in the source.
+    const token = ["ghp", "B".repeat(36)].join("_");
+    try {
+      const rc = path.join(f.root, "narrow-rc");
+      fs.writeFileSync(rc, `PS1='ready$ '\nprintf 'export GITHUB_TOKEN=%s\\n' '${token}'\n`);
+      await f.tm(["new-session", "-d", "-s", "narrow", "-x", "30", "-y", "10", `/bin/bash --noprofile --rcfile ${quote(rc)} -i`]);
+      await f.until("narrow", "ready$");
+      // A plain capture shows the 60-character line as two 30-column rows, so the token is split there.
+      expect(await f.screen("narrow")).not.toContain(token);
+      const said = await describePaneTail(transport, "narrow");
+      expect(said).toContain('"export GITHUB_TOKEN=[REDACTED]"');
+      for (const piece of ["ghp_", "B".repeat(16)]) expect(said).not.toContain(piece);
+    } finally {
       try { await f.tm(["kill-server"]); } catch { /* already gone */ }
       fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

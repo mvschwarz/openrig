@@ -672,7 +672,7 @@ describe("SuccessorSessionLauncher", () => {
     expect((res as { message: string }).message).toBe("Successor harness launch failed: omp launch: timed out waiting for the runner to report ready. "
       + `The pane's last lines: "$ /bin/sh '/tmp/launch'" / "env: 'node': No such file or directory" / "$".`);
     // The pane read is the successor's own.
-    expect(capturePaneContent).toHaveBeenCalledWith("%7", 40);
+    expect(capturePaneContent).toHaveBeenCalledWith("%7", 40, { joinWrappedLines: true });
     expect(killSession).not.toHaveBeenCalled();
   });
 
