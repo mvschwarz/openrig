@@ -1530,22 +1530,47 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
       expect(killed).toEqual([seat.sessionName]);
     });
 
-    it("bounds startup-file probe reads without losing auto-hint classification or post-open read errors", async () => {
+    it.each([64, 7])("bounds startup-file probe reads with %i-byte reads without losing auto-hint classification or post-open read errors", async readChunk => {
       const seat = startupSeat();
       const target = seat.files[0]!;
       fs.writeFileSync(target.absolutePath, "x".repeat(65_536));
+      const open = fs.openSync;
+      const read = fs.readSync;
+      const targetFds = new Set<number>();
+      const targetReads: Array<{ end: number; returned: number }> = [];
+      const openSpy = vi.spyOn(fs, "openSync").mockImplementation((...args) => {
+        const fd = open(...args);
+        // A later open can reuse the descriptor for an unrelated input.
+        if (args[0] === target.absolutePath) targetFds.add(fd);
+        else targetFds.delete(fd);
+        return fd;
+      });
       const readFileSpy = vi.spyOn(fs, "readFileSync");
-      const readSyncSpy = vi.spyOn(fs, "readSync");
+      const readSyncSpy = vi.spyOn(fs, "readSync").mockImplementation((...args: unknown[]) => {
+        const [fd, , , length, position] = args;
+        const targetRead = typeof fd === "number" && targetFds.has(fd);
+        if (targetRead) {
+          if (typeof length !== "number" || typeof position !== "number") throw new Error("Probe must name its read range");
+          args[3] = Math.min(length, readChunk);
+        }
+        const returned: unknown = Reflect.apply(read, fs, args);
+        if (typeof returned !== "number") throw new Error("Expected a read byte count");
+        if (targetRead && typeof length === "number" && typeof position === "number") {
+          targetReads.push({ end: position + length, returned });
+        }
+        return returned;
+      });
       try {
         const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
         expect(plan).toMatchObject({ launchable: true, complete: true,
           startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "readable" }]) } });
         expect(readFileSpy.mock.calls.some((call) => call[0] === target.absolutePath || typeof call[0] === "number")).toBe(false);
-        expect(readSyncSpy).toHaveBeenCalled();
-        for (const call of readSyncSpy.mock.calls) {
-          expect(call[3]).toBeLessThanOrEqual(64);
-        }
+        expect(targetReads.length).toBeGreaterThan(0);
+        for (const call of targetReads) expect(call.end).toBeLessThanOrEqual(64);
+        expect(targetReads.reduce((total, call) => total + call.returned, 0)).toBe(64);
+        if (readChunk < 64) expect(targetReads.length).toBeGreaterThan(1);
       } finally {
+        openSpy.mockRestore();
         readFileSpy.mockRestore();
         readSyncSpy.mockRestore();
       }
