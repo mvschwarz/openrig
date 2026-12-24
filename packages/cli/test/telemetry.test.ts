@@ -118,6 +118,7 @@ describe("rig telemetry overhead: the human reading says when a seat was read on
     expect(lines.find((l) => l.includes("lead:"))).toMatch(/partial \(2 unreadable\)$/);
     expect(lines.find((l) => l.includes("impl:"))).toMatch(/partial \(oldest sessions not read\)$/);
     expect(lines.find((l) => l.includes("qa:"))).not.toMatch(/partial/);
-    expect(lines.at(-1)).toMatch(/; 2 read in part$/);
+    expect(lines.find((l) => l.startsWith("coverage:"))).toMatch(/; 2 read in part$/);
+    expect(lines.at(-1)).toMatch(/add --json$/);
   });
 });

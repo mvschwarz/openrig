@@ -66,6 +66,7 @@ export function overheadLines(r: OverheadReading): string[] {
     }
     const partial = r.seats.filter((s) => s.status !== "unknown" && partialOf(s)).length;
     out.push(`coverage: ${r.coverage.measured} measured, ${r.coverage.noCalls} without calls, ${r.coverage.unknown} unknown, of ${r.coverage.seats}${partial ? `; ${partial} read in part` : ""}`);
+    out.push("the whole reading (per-seat tallies, the window's buckets, the method): add --json");
     return out;
 }
 /** Thin, single-page consumer: a printed cursor is never automatically followed. */
