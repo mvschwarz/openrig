@@ -62,7 +62,7 @@ window.harness.run = async () => {
   const rowText = (r) => text($(".or-split-title", r)), rowMeta = (r) => text($(".or-split-meta", r));
   check("a row per decision, newest first", rows.map(rowText).join("|") === "Importer database: SQLite|v0.4 release notes: publish|Laptop review notes: ship", rows.map(rowText).join("|"));
   check("meta: who decided and the day, day first, no cite count", /^Decided by Maya · (Today|Yesterday|\d{1,2} [A-Z][a-z]+( \d{4})?)$/.test(rowMeta(rows[0])), rowMeta(rows[0]));
-  check("a retired one says so", /^RETIRED · Decided by Maya · [^·]+$/.test(rowMeta(rows[2])), rowMeta(rows[2]));
+  check("a retired one says so in words, never by fading", /^RETIRED · Decided by Maya · [^·]+$/.test(rowMeta(rows[2])) && getComputedStyle(rows[2]).opacity === "1", rowMeta(rows[2]));
   check("the newest is selected", rows[0].getAttribute("aria-current") === "page");
   check("each row links to its own page", rows[0].getAttribute("href") === "/decision/decision-20261123-0441-importer-database");
 

@@ -88,15 +88,13 @@ const draw=async(items,r={},{store=null,x={},has=()=>true,agents=null,lead}={})=
   return {html:e.innerHTML,kept};
 };
 
-test('on the page, an open card dims the rest (visual only), shows its path, and Ask stays inside the card',async()=>{
+test('on the page, an open card shows its path, and Ask stays inside the card',async()=>{
   const path={through:[{kind:'agent',name:'builder',address:'builder@team'},{kind:'unknown',address:'lead@team'}],settled:2};
   const {html}=await draw([itemOf('a',{path}),itemOf('b')],{open:'a'});
-  assert.match(html,/class="feed focus"/);
   assert.match(html,/Came up through builder → lead · 2 already settled below you/);
   assert.match(html,/data-tstart="a"[^>]*>Ask lead</,'the owner is asked here, not in another tab (the owner\'s name, no "about this")');
   assert.doesNotMatch(html,/data-ask="a"/);
   const closed=(await draw([itemOf('a',{path}),itemOf('b')])).html;
-  assert.doesNotMatch(closed,/feed focus/,'nothing open: nothing dimmed');
   assert.match(closed,/Came up through builder → lead</,'a closed card says the path without the count');
   assert.doesNotMatch(closed,/already settled/);
   // A Studio-in-Core desk has no network module but does serve conversations, so the thread is
@@ -128,7 +126,7 @@ test('multi-machine: another machine\'s card keys by <machine>/<id>, is asked th
   const remote = itemOf('qitem-20261123000009-99999999', { machine: 'laptop', path: null });
   const { html } = await draw([remote, itemOf('b')], { open: 'laptop/qitem-20261123000009-99999999' });
   assert.match(html, /data-open="laptop\/qitem-20261123000009-99999999"/);
-  assert.match(html, /class="feed focus"/, 'focus works on a remote card too');
+  assert.match(html, /class="ask-card open"/, 'a remote card opens too');
   assert.doesNotMatch(html, /data-tstart="laptop\//, 'home\'s conversations can\'t reach another machine\'s agent');
   assert.match(html, /data-ask="laptop\/qitem-20261123000009-99999999"/);
   assert.doesNotMatch(html.split('data-open="b"')[0], /Came up through/);

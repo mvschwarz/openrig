@@ -135,6 +135,8 @@ export const TOKENS_CSS = `/* OpenRig UI kit: THE token file (kit/tokens.css). A
      series; the green tag ring. Faint (--or-faint, --or-idle) is for dots and rules only, never text: no text is dimmer than
      --or-placeholder. */
   --or-chip-on: #2c2b26; --or-mark: #ffb84d; --or-idle: #5d5b55; --or-ready: #8fb2d6; --or-selected: #262622; --or-selected-ring: #3d3d36; --or-popover: #1d1d1a;
+  /* A text field's border: at least 3:1 (WCAG 1.4.11) on base, panel and raised. Buttons and selects keep the control ring. */
+  --or-field-ring: #6d6b62; --or-field-edge: inset 0 0 0 1px var(--or-field-ring);
   --or-control-ring-open: #4a4a42; --or-guide: #23231f; --or-tile-ring-on: #6d6b62; --or-meter-track: #2c2c28; --or-chart-2: #8fb8de;
   --or-ok-ring: #3d5a2e;
   /* Type: sans-serif only (no serif anywhere in the app); labels, table heads, tags and the terminal in mono capitals. */
