@@ -229,6 +229,9 @@ export function makeWatchdogDeliver(deps: {
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();
       }
+      if (result.reason === "guard_target_changed" && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
+        return unresolved();
+      }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.
       if (result.outcome === "retained") return { status: "retained", sent: result.sent, inputPhase: result.inputPhase, outboxIds: result.outboxIds, continuityActionCompleted, fact, targetSession,

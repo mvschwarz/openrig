@@ -311,6 +311,41 @@ describe("current parked-owner reminders", () => {
     f.db.exec("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('gb','a',2,'g2','fresh')");
   };
 
+  it("retries a guard lease rejection returned before beforeWrite without failed-wake custody", async () => {
+    const f = fixture(undefined, true);
+    await f.enable();
+    const s = await parkedReminder(f);
+    let entered!: () => void, release!: () => void, queued!: () => void;
+    const held = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const waitingSend = new Promise<void>(resolve => { queued = resolve; });
+    const holder = f.guard.operation(seat, async () => { entered(); await wait; replaceOccupant(f); });
+    await held;
+    const operation = f.guard.operation.bind(f.guard);
+    vi.spyOn(f.guard, "operation").mockImplementationOnce((...args) => {
+      const result = operation(...args); queued(); return result;
+    });
+    const attempt = s.tick();
+    await Promise.race([waitingSend, attempt.then(() => { throw new Error("send did not reach the lease barrier"); })]);
+    release(); await holder;
+    const first = await attempt;
+    expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
+    expect(f.pastes).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(false);
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+    expect(s.repo.listTransitions(s.row.qitemId).some(t => t.transitionNote?.startsWith("parked-owner wake delivery failed:"))).toBe(false);
+  });
+
+  it.each(["attempted", "written"] as const)("does not erase a returned guard change with %s input evidence", async inputPhase => {
+    const deliver = makeWatchdogDeliver({ sessionTransport: { send: async () => ({ ok: false, sessionName: seat,
+      reason: "guard_target_changed", sent: false, inputPhase, error: "fixture guard change" }) } as never });
+    const result = await deliver({ targetSession: seat, message: "Reminder" }, { jobId: "guard-result", policy: PARKED_OWNER_POLICY_NAME });
+    expect(result).toMatchObject({ status: "failed", inputPhase });
+    expect(result.recipientUnresolved).not.toBe(true);
+  });
+
   it.each([
     { identity: "successor", count: 1 }, { identity: "unreadable", count: 1 },
     { identity: "successor", count: 2 }, { identity: "unreadable", count: 2 },

@@ -205,12 +205,14 @@ interface WatchdogPolicyEngineDeps {
    * (i-c) FIRE-TIME target-generation gate. Resolve a target session's LIVE occupant-generation (P12
    * `occupant_tenures`) so a GENERATION-bound wake (job.targetGeneration set) can be refused when the
    * target has been handed over to a different generation since the job was armed. Absent → gate off
-   * (jobs fire unchanged). A null return = UNKNOWN → fail-open (deliver): the protective act is
+   * (jobs fire unchanged). A null return = UNKNOWN → fail-open unless separate recorded mismatch evidence exists: the protective act is
    * SKIPPING, so an unknown target-generation must never skip a legitimate wake (note-2 inversion).
    * Also rechecks a policy's sampled target.occupantGeneration at input: a known selection must still match;
    * unreadable identity leaves that attempt unsent so a fresh evaluation can select the current occupant.
    */
   resolveTargetGeneration?: (sessionName: string) => string | null;
+  /** Historical mismatch evidence for generation-bound jobs when current identity is unknown; never occupant credit. */
+  resolveLastRecordedTargetGeneration?: (sessionName: string) => string | null;
   /** Whether an unarchived node still carries this name, even without a recorded tenure. When resolveTargetGeneration is
    *  unknown, a carried name is unresolved (a context watch skips and measures again); one carried by
    *  nothing is a seat that's gone (the watch ends). Absent → gone, as before. */
@@ -385,6 +387,7 @@ export class WatchdogPolicyEngine {
   private readonly deliveryDeferred?: WatchdogPolicyEngineDeps["deliveryDeferred"];
   private readonly policies: Map<string, Policy>;
   private readonly resolveTargetGeneration?: (sessionName: string) => string | null;
+  private readonly resolveLastRecordedTargetGeneration?: WatchdogPolicyEngineDeps["resolveLastRecordedTargetGeneration"];
   private readonly targetNameCarried?: (sessionName: string) => boolean;
   private readonly resolveContextUsage?: WatchdogPolicyEngineDeps["resolveContextUsage"];
   private readonly resolveCompactionReading?: WatchdogPolicyEngineDeps["resolveCompactionReading"];
@@ -411,6 +414,7 @@ export class WatchdogPolicyEngine {
     this.eventBus = deps.eventBus;
     this.deliver = deps.deliver;
     this.resolveTargetGeneration = deps.resolveTargetGeneration;
+    this.resolveLastRecordedTargetGeneration = deps.resolveLastRecordedTargetGeneration;
     this.targetNameCarried = deps.targetNameCarried;
     this.resolveContextUsage = deps.resolveContextUsage;
     this.resolveCompactionReading = deps.resolveCompactionReading;
@@ -538,6 +542,14 @@ export class WatchdogPolicyEngine {
       || (job.policy === "periodic-reminder" && !isQueueWait(job.specYaml));
   }
 
+  private targetGenerationMismatch(session: string, expected: string):
+    { kind: "live"; generation: string } | { kind: "last-recorded"; generation: string } | null {
+    const live = this.resolveTargetGeneration?.(session) ?? null;
+    if (live !== null) return live === expected ? null : { kind: "live", generation: live };
+    const recorded = this.resolveLastRecordedTargetGeneration?.(session) ?? null;
+    return recorded !== null && recorded !== expected ? { kind: "last-recorded", generation: recorded } : null;
+  }
+
   private dispatchTarget(job: WatchdogJob, evaluatedSession: string, checkGeneration = true): string | null {
     if (!this.dispatchRecheckApplies(job)) return evaluatedSession;
     const current = this.jobsRepo.getById(job.jobId);
@@ -550,8 +562,7 @@ export class WatchdogPolicyEngine {
       // evaluation still parses its spec once.
       const session = watchdogJobTarget(current, parseWatchdogSpec(current.specYaml).target).session;
       if (checkGeneration && current.targetGeneration !== null && this.resolveTargetGeneration) {
-        const liveGeneration = this.resolveTargetGeneration(session);
-        if (liveGeneration !== null && liveGeneration !== current.targetGeneration) return null;
+        if (this.targetGenerationMismatch(session, current.targetGeneration)) return null;
       }
       return session;
     } catch {
@@ -838,12 +849,12 @@ export class WatchdogPolicyEngine {
 
     // (i-c) FIRE-TIME target-generation gate. A generation-bound wake (job.targetGeneration set) must
     // not fire at a target handed over to a DIFFERENT live generation since it was armed. Role-bound
-    // jobs (null) skip the gate → fire unchanged. UNKNOWN live generation (null) fails OPEN → deliver
-    // (the protective act is SKIPPING, so unknown never skips — note-2). Only a resolved MISMATCH
-    // skips LOUD (loud reason → recorded + emitted), with a structured audit naming BOTH generations.
+    // jobs (null) skip the gate → fire unchanged. UNKNOWN live generation without recorded mismatch fails OPEN → deliver
+    // Unknown alone never skips. A live or separately recorded mismatch skips LOUD; the audit labels
+    // historical evidence separately instead of treating it as the current occupant's generation.
     if (job.targetGeneration !== null && this.resolveTargetGeneration) {
-      const liveGeneration = this.resolveTargetGeneration(currentDispatchSession);
-      if (liveGeneration !== null && liveGeneration !== job.targetGeneration) {
+      const mismatch = this.targetGenerationMismatch(currentDispatchSession, job.targetGeneration);
+      if (mismatch) {
         const reason = "target_generation_mismatch";
         this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
         this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
@@ -854,7 +865,8 @@ export class WatchdogPolicyEngine {
           skipReason: reason,
           evaluationNotes: {
             armedForGeneration: job.targetGeneration,
-            liveGeneration,
+            liveGeneration: mismatch.kind === "live" ? mismatch.generation : null,
+            ...(mismatch.kind === "last-recorded" ? { lastRecordedGeneration: mismatch.generation } : {}),
             targetSession: currentDispatchSession,
           },
         });

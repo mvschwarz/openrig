@@ -831,7 +831,16 @@ export function resolveExternalCliOccupant(db: Database.Database, name: string):
 
 /** Generation of the addressed seat, shared by watchdog selection and dispatch. Lookup errors remain errors. */
 export function resolveAddressedOccupantGeneration(db: Database.Database, sessions: Pick<SessionRegistry, "currentOccupantTenure">, name: string): string | null {
-  const target = resolveGuardTarget(db, name) ?? resolveExternalCliNode(db, name);
+  const target = resolveAddressedNode(db, name);
   // Preserve address selection, but read the tenure and newest session's unknown mark in one snapshot.
   return target ? sessions.currentOccupantTenure(target.nodeId)?.generationUuid ?? null : null;
+}
+
+/** The ledger's last generation can disprove an older job's target, but cannot identify an unknown occupant. */
+export function resolveAddressedLastRecordedGeneration(db: Database.Database, name: string): string | null {
+  return resolveAddressedNode(db, name)?.occupant ?? null;
+}
+
+function resolveAddressedNode(db: Database.Database, name: string) {
+  return resolveGuardTarget(db, name) ?? resolveExternalCliNode(db, name);
 }

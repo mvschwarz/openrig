@@ -1,10 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createFullTestDb } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { resolveAddressedOccupantGeneration, resolveExternalCliOccupant, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { resolveAddressedLastRecordedGeneration, resolveAddressedOccupantGeneration, resolveExternalCliOccupant, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { EventBus } from "../src/domain/event-bus.js";
 
 // GHOST-STAGE (i-c) WIRING PIN. The fire-time target-generation gate in WatchdogPolicyEngine is INERT
 // unless startup injects the REAL live-generation resolver — with resolveTargetGeneration absent the
@@ -21,6 +25,7 @@ describe("(i-c) wiring pin — startup injects the real target-generation resolv
     expect(src).toMatch(/const resolveWatchdogTargetGeneration = \(sessionName: string\) => \{\s*return resolveAddressedOccupantGeneration\(db, sessionRegistry, sessionName\);\s*\}/);
     expect(src).toMatch(/resolveTargetGeneration:\s*resolveWatchdogTargetGeneration/);
     expect(src).toMatch(/occupantGeneration:\s*resolveWatchdogTargetGeneration/);
+    expect(src).toMatch(/resolveLastRecordedTargetGeneration:\s*sessionName => resolveAddressedLastRecordedGeneration\(db, sessionName\)/);
     // Without it a context watch on an ambiguous name ends for good instead of measuring again once it resolves.
     expect(src).toMatch(/targetNameCarried:\s*\(s\)\s*=>\s*sessionRegistry\.carriesSessionName\(s\)/);
   });
@@ -39,7 +44,7 @@ describe("(i-c) wiring pin — startup injects the real target-generation resolv
 describe("the watchdog's target generation is the addressed seat's, not the newest row's with that name", () => {
   const SEAT = "dev-impl@seat-rig";
   function seed() {
-    const db = createFullTestDb();
+    const db = cloneAllMigrationsTestDb();
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
     const start = (nodeId: string) => { const s = sessions.registerSession(nodeId, SEAT); sessions.updateStatus(s.id, "running");
       sessions.updateBinding(nodeId, { tmuxSession: SEAT, tmuxPane: "%1" }); return s.id; };
@@ -98,7 +103,7 @@ describe("the watchdog's target generation is the addressed seat's, not the newe
     db.close();
   });
 
-  it.each(["guard", "external-cli"] as const)("leaves a %s successor unbound when its tenure mint fails", kind => {
+  it.each(["guard", "external-cli"] as const)("leaves a %s successor unbound when its tenure mint fails", async kind => {
     const { db, rigs, sessions, generation } = seed();
     try {
       const name = kind === "guard" ? SEAT : "work-term@seat-rig";
@@ -108,10 +113,25 @@ describe("the watchdog's target generation is the addressed seat's, not the newe
         : { attachmentType: "external_cli", externalSessionName: name });
       const predecessor = generation(node.id);
       expect(resolveAddressedOccupantGeneration(db, sessions, name)).toBe(predecessor);
+      const jobs = new WatchdogJobsRepository(db);
+      const job = jobs.register({ policy: "periodic-reminder", targetSession: name, intervalSeconds: 60,
+        registeredBySession: "ops@test", targetGenerationUuid: predecessor, specYaml: "message: Old generation's job\n" });
+      sessions.registerSession(node.id, name);
+      const recorded = generation(node.id);
+      expect(recorded).not.toBe(predecessor);
       db.exec("CREATE TRIGGER reject_tenure BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'fixture tenure write failed'); END");
       const successor = sessions.registerSession(node.id, name);
       expect(db.prepare("SELECT occupant_tenure_unknown FROM sessions WHERE id = ?").get(successor.id)).toEqual({ occupant_tenure_unknown: 1 });
       expect(resolveAddressedOccupantGeneration(db, sessions, name)).toBeNull();
+      expect(resolveAddressedLastRecordedGeneration(db, name)).toBe(recorded);
+      let writes = 0;
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: new EventBus(db),
+        resolveTargetGeneration: session => resolveAddressedOccupantGeneration(db, sessions, session),
+        resolveLastRecordedTargetGeneration: session => resolveAddressedLastRecordedGeneration(db, session),
+        deliver: async () => { writes++; return { status: "ok" }; } });
+      expect((await engine.evaluate(job)).history).toMatchObject({ skipReason: "target_generation_mismatch",
+        evaluationNotes: { liveGeneration: null, lastRecordedGeneration: recorded } });
+      expect(writes).toBe(0);
       db.exec("DROP TRIGGER reject_tenure");
       sessions.registerSession(node.id, name);
       expect(resolveAddressedOccupantGeneration(db, sessions, name)).toBe(generation(node.id));
