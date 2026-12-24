@@ -2211,17 +2211,22 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
   if (offered("rig_network_request")) server.registerTool(
     "rig_network_request",
     {
-      description: "Send a request to a peer through a connected seat's network binding. Use a short peer name or full network address; the hub resolves it inside that network. Omit binding to use your own seat. Choose requestId once and retry only with that id. The answer closes the daemon-owned local item: read it with rig_queue_show and qitemId=requestId. Before dispatching a new request, OpenRig creates one ordinary waiting task for the recorded bound local seat, returned as continuationQitemId. When the request finishes, its usual queue wake tells that seat to read the actual outcome and resume its purpose. A wake may mean failure or local cancellation, not an answer; local cancellation does not cancel the hub task. Unknown or unreadable requests stay open. A closed continuation is never reopened. An external MCP conversation is not promised a wake.",
+      description: "Send a request to a peer through a connected seat's or hosted member's network binding. Use a short peer name or full network address; the hub resolves it inside that network. Or, with requesterOf instead of peer, ask the original requester of network work you hold (its qitemId here): on a hub that supports it, that work waits on the question until its answer arrives, and a hub that doesn't writes no question or wait. Give exactly one of peer or requesterOf. Omit binding to use your own seat. Choose requestId once and retry only with that id. The answer closes the daemon-owned local item: read it with rig_queue_show and qitemId=requestId. Before dispatching a new request, OpenRig creates one ordinary waiting task for the recorded bound local seat, returned as continuationQitemId; a hosted member's question to its requester has none, because its work itself waits and returns to it pending. When the request finishes, its usual queue wake tells that seat to read the actual outcome and resume its purpose; a hosted member is rung through its roster wake, if it has one. A wake may mean failure or local cancellation, not an answer; local cancellation does not cancel the hub task. Unknown or unreadable requests stay open. A closed continuation is never reopened. An external MCP conversation is not promised a wake.",
       inputSchema: z.object({
         binding: z.string().optional().describe("Binding id or connected local seat's address; default: this caller's seat"),
-        peer: z.string().describe("The peer's short name or full address in the binding's network"),
+        peer: z.string().optional().describe("The peer's short name or full address in the binding's network; give this or requesterOf"),
+        requesterOf: z.string().optional().describe("Instead of peer: the qitemId of network work you hold, to ask its original requester"),
         requestId: z.string().describe("Your unique id for this request and its local answer item; retry only with this same id"),
         body: z.string().describe("What to do and what to return"),
         summary: z.string().optional().describe("One-line summary"),
       }),
       annotations: ADDITIVE,
     },
-    async ({ binding, peer, requestId, body, summary }) => {
+    async ({ binding, peer, requesterOf, requestId, body, summary }) => {
+      if ((peer === undefined) === (requesterOf === undefined)) {
+        const words = "Give exactly one of peer (whom to ask on the network) or requesterOf (the network work whose requester to ask). Nothing was sent.";
+        return errorResult(words, "invalid_request_route", words);
+      }
       try {
         const sender = await client.senderIdentity();
         const ref = binding ?? sender.session ?? seatOf();
@@ -2239,7 +2244,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const key = conversation ? options.conversationKey?.() ?? null : null;
         const auto = conversation && (!!key || !sender.session);
         const res = await client.post(`/api/network/bindings/${encodeURIComponent(ref)}/requests`, {
-          peer, requestId, body, summary,
+          ...(requesterOf !== undefined ? { requesterOf } : { peer }), requestId, body, summary,
           ...(auto ? { returnRoute: "auto", ...(key ? { tags: [conversationKeyTag(key)] } : {}) } : {}),
         }, { headers: operatorAuthHeaders(), timeoutMs: 45_000 });
         if (res.status >= 400) return mapResult(res);
@@ -2249,7 +2254,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
           + (typeof data.continuationQitemId === "string"
             ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
-            : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
+            : requesterOf !== undefined && data.state !== "refused"
+              ? `No separate waiting task is recorded: ${requesterOf} itself waits on this question. When the question closes, ${requesterOf} returns to you pending: claim it again, read the answer with rig_queue_show and qitemId equal to localQitemId, and finish ${requesterOf}, not a new item. `
+              : "No automatic waiting task is recorded. To wait manually, create and claim a separate task addressed to you, then rig_queue_update it with state blocked and blockedOn equal to localQitemId. Check the request once after blocking; if closed, read the outcome and close your wait. If missing, close your wait and report the outcome as unknown. ")
           + "Existing delivery rules apply; an external MCP client must check again, with no promised wake.";
         return mapResult({ ...res, data: { ...data, followUp } }, (value) => value.state === "refused",
           { structured: true, structuralCode: "network_request_refused" });

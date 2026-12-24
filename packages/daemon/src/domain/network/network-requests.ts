@@ -12,7 +12,8 @@ import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { OPENRIG_SENDER } from "../../lib/pane-envelope.js";
-import { NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { bindingAddress, bindingMember, bindingSeat, memberNotListed, NetworkBindingError, readNetworkCredential, type NetworkBinding,
+  type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamMembers, type HubConnect, type HubItem, type HubSession, type HubTeam } from "./hub-client.js";
 import type { NetworkWait } from "../queue-waiting.js";
 import { networkContinuationBlocker } from "./network-continuation-blocker.js";
@@ -164,13 +165,6 @@ function requesterPrior(tags: readonly string[] | null | undefined): { state: st
   const rest = tag.slice(PRIOR_WAIT.length);
   const at = rest.indexOf(":");
   return at > 0 ? { state: rest.slice(0, at), blockedOn: rest.slice(at + 1) || null } : null;
-}
-
-/** The seat's current address: the node's latest session, as the connector reads it. */
-function currentSession(db: Database.Database, nodeId: string): string | null {
-  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-    .get(nodeId) as { session_name: string } | undefined;
-  return row?.session_name ?? null;
 }
 
 /** The participant's token, once the binding can carry a request: active, with the hub's ids for its participant, its
@@ -400,8 +394,10 @@ function beforeCreate(deps: NetworkRequestDeps, bindingId: string, receipt: Requ
   const local = deps.queueRepo.getById(receipt.local_qitem_id);
   if (local && LOCAL_CLOSED.has(local.state)) return { kind: "stopped", stop: "closed" };
   if (receipt.requester_local_qitem_id) {
+    // The work must still be addressed to this binding's local end. A hosted member's is its seat whether or not a roster
+    // lists it at this moment: a roster that can't be read now never turns a question already recorded into a refusal.
     const work = deps.queueRepo.getById(receipt.requester_local_qitem_id);
-    if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== currentSession(deps.db, receipt.node_id)) {
+    if (!work || LOCAL_CLOSED.has(work.state) || work.destinationSession !== bindingSeat(deps.db, receipt.node_id)) {
       return { kind: "stopped", stop: "requester" };
     }
   }
@@ -532,8 +528,12 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
   };
   peer = onThisNetwork(peer, binding, !!requesterLocal);
-  const session = currentSession(deps.db, binding.nodeId);
-  if (!session) throw new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
+  const session = bindingAddress(deps.db, binding, deps.queueRepo);
+  const member = bindingMember(binding.nodeId);
+  if (!session) {
+    throw member !== null ? new NetworkBindingError("member_not_listed", `${memberNotListed(member)}, so no request is recorded for it.`, 409)
+      : new NetworkBindingError("no_session", `${binding.localSession} has no session here, so there's no seat to record the request for.`, 409);
+  }
   // A request recorded already keeps the hub id it was recorded under, which an earlier derivation may have made: every
   // word about it names that stored id, never one derived again.
   let hubId = networkHubRequestId(binding, requestId);
@@ -551,7 +551,10 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
   const reply = (receipt: RequestRow, state: NetworkRequestState, message: string): NetworkRequestResult => {
     releaseDeadContinuation(deps, receipt);
     const wait = continuation(deps, receipt);
-    const hint = !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
+    const work = receipt.requester_local_qitem_id;
+    const hint = !wait && work && bindingMember(receipt.node_id) !== null
+      ? ` ${work} waits on this question: its answer returns ${work} to ${bindingMember(receipt.node_id)} pending, to claim again and finish. No separate waiting task is recorded.`
+      : !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
       : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
         ? ` Continuation ${wait.qitemId} now waits on ${wait.blockedOn ?? "another dependency"}; this request finishing will not release that wait.`
       : wait.state === "blocked" ? ` Continuation ${wait.qitemId} belongs to ${wait.destinationSession}. OpenRig attempts to wake that seat when the local request finishes; a full held-message quota can prevent the wake even though the result is saved. If no wake arrives, check rig queue show ${wait.qitemId} directly; operators can inspect rig queue undelivered. Read rig queue show ${receipt.local_qitem_id} for the recorded outcome before resuming.`
@@ -648,30 +651,34 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         events.push(created.persistedEvent);
         local = deps.queueRepo.getById(requestId)!;
 
-        const waitId = continuationId(hubId);
-        const waitBody = [
-          `Resume the purpose of your request to ${peer}.`,
-          `Local request: ${requestId}. Continuation: ${waitId}.`,
-          `Network hub: ${shownHubUrl(binding.hubUrl)}, as ${binding.hubSeat}; hub item: ${hubId}.`,
-          `Read rig queue show ${requestId}, including its disposition, resolution and closing note, before deciding the next action.`,
-          "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
-          `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
-        ].join("\n\n");
-        const previous = deps.queueRepo.getById(waitId);
-        // The wait is this request's by its tags: the hub item (derived from the connection), the request and its body. Its
-        // text names the participant's address for display, which a rename moves, so the text isn't compared.
-        if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
-          || !previous.tags?.includes(`network-request-hub:${hubId}`) || !previous.tags.includes(`network-request:${requestId}`)
-          || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
-        if (!previous) {
-          const waiting = deps.queueRepo.createWithinTransaction({
-            qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
-            summary: `Resume network request ${requestId}`, body: waitBody,
-            tags: [`network-request:${requestId}`, `network-request-hub:${hubId}`, `network-request-body:${bodySha}`], nudge: false,
-          });
-          events.push(waiting.persistedEvent);
-          events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: waitId, actorSession: OPENRIG_SENDER,
-            state: "blocked", blockedOn: networkContinuationBlocker(requestId, hubId, id => deps.queueRepo.isPersonAddress(id)), transitionNote: "Waiting for the local network request to finish." }).persistedEvents);
+        // A hosted member's question to its requester gets no separate continuation: the work itself waits on the question,
+        // and the answer returns that work to the member, pending, with its ring. A seat's keeps its own, as before.
+        if (!requesterLocal || member === null) {
+          const waitId = continuationId(hubId);
+          const waitBody = [
+            `Resume the purpose of your request to ${peer}.`,
+            `Local request: ${requestId}. Continuation: ${waitId}.`,
+            `Network hub: ${shownHubUrl(binding.hubUrl)}, as ${binding.hubSeat}; hub item: ${hubId}.`,
+            `Read rig queue show ${requestId}, including its disposition, resolution and closing note, before deciding the next action.`,
+            "Local cancellation does not cancel the hub task. A local close may precede dispatch, and a wake is not proof that a peer answered. Report an unknown or missing result as unknown.",
+            `Original request: ${requestId}${requesterLocal ? ` (about imported work ${requesterLocal})` : ""}. Read its body for the question and context.`,
+          ].join("\n\n");
+          const previous = deps.queueRepo.getById(waitId);
+          // The wait is this request's by its tags: the hub item (derived from the connection), the request and its body. Its
+          // text names the participant's address for display, which a rename moves, so the text isn't compared.
+          if (previous && (previous.sourceSession !== OPENRIG_SENDER || previous.destinationSession !== session
+            || !previous.tags?.includes(`network-request-hub:${hubId}`) || !previous.tags.includes(`network-request:${requestId}`)
+            || !previous.tags.includes(`network-request-body:${bodySha}`))) throw reused();
+          if (!previous) {
+            const waiting = deps.queueRepo.createWithinTransaction({
+              qitemId: waitId, sourceSession: OPENRIG_SENDER, destinationSession: session,
+              summary: `Resume network request ${requestId}`, body: waitBody,
+              tags: [`network-request:${requestId}`, `network-request-hub:${hubId}`, `network-request-body:${bodySha}`], nudge: false,
+            });
+            events.push(waiting.persistedEvent);
+            events.push(...deps.queueRepo.updateWithinTransaction({ qitemId: waitId, actorSession: OPENRIG_SENDER,
+              state: "blocked", blockedOn: networkContinuationBlocker(requestId, hubId, id => deps.queueRepo.isPersonAddress(id)), transitionNote: "Waiting for the local network request to finish." }).persistedEvents);
+          }
         }
       }
       // Recovery keeps the first observed work state, not a dependency the owner selected later.
@@ -944,7 +951,7 @@ function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destinati
 function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, question: QueueItem, error: HubError): string | null {
   const workId = receipt.requester_local_qitem_id;
   if (!workId || !requesterPrior(question.tags)) return null;
-  const session = currentSession(deps.db, receipt.node_id);
+  const session = bindingSeat(deps.db, receipt.node_id);
   try {
     const events = deps.db.transaction(() => {
       const work = deps.queueRepo.getById(workId);

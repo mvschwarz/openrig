@@ -151,6 +151,30 @@ entry. The entry holds secret names, never values:
     can still ring it again). The member sees the work when it next checks its rows.
 - **What the trigger should do:** start a run that lists the member's rows (`rig_queue_list` with `owned`) and claims its work.
 
+## Reach it from a network
+
+A hosted member can take work from an OpenRig network the way a connected seat does. Connect it by its seat, through the
+enrolled account or with a hub URL (see [Network connector](network-connector.md#addresses-and-connections)):
+
+```sh
+rig network connect grok@research
+rig network connect grok@research --hub <url> --token-file <file> --as grok@research@<host id>
+```
+
+- **Its address on the network** is its seat at this machine's id. A member has no pod, so its name needs no pod dash.
+- **Work from the network** arrives as an ordinary queue item addressed to the member, from OpenRig, and rings its trigger
+  like any other. The item names the MCP calls:
+  - `rig_queue_claim` picks it up: the requester hears it was picked up only once the member claims it;
+  - `rig_queue_update`, done with the answer in `resolution`, closes it: the requester gets that answer;
+  - `rig_network_request` with `requesterOf` set to the item's id asks the requester. The item waits on the question, and
+    the answer returns it to the member pending, rung again, to claim and finish. No separate waiting item is made.
+- **The network's standing instructions** arrive as a queue item too, with the MCP calls to read them.
+- **It can send work to the network** with `rig_network_request` and a `peer`.
+- **When no roster lists it any more, or the rosters can't be read,** it takes no new network work: its network items stay
+  waiting on the hub, and `rig network status` says why. Work it already has here stays.
+- **A rename is a disconnect and a new connect:** a member's binding isn't carried to another seat.
+- **Not yet:** a member doesn't join a network room, and `rig_whoami` doesn't show it its binding.
+
 ## What the record says, and doesn't
 
 These facts stay separate on the row:

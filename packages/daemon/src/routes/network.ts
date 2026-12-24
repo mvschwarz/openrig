@@ -34,7 +34,8 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
-  const store = (c: Context) => new NetworkBindingStore(db(c), home);
+  // The queue says whether a seat with no node is a hosted member here, so the account and --hub connects can bind one.
+  const store = (c: Context) => new NetworkBindingStore(db(c), home, undefined, undefined, c.get("queueRepo" as never) as QueueRepository | undefined);
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
     onBindingEnded: (ended) => {
       const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;

@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -14,16 +14,17 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { HELD_QUOTA_COUNT, OutboxHandler } from "../src/domain/outbox-handler.js";
-import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
+import { memberKey, NetworkBindingStore, networkCredentialFile, readNetworkCredential } from "../src/domain/network/network-bindings.js";
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
-import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
+import { carryHeldBinding, checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
 import { listNetworkPeers, networkHubRequestId, networkRequestBlocker, noteEndedBindingRequests, originateNetworkRequest } from "../src/domain/network/network-requests.js";
-import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsState } from "../src/domain/network/network-instructions.js";
+import { currentNetworkInstructions, GUIDANCE_RECHECK_MS, NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey, networkInstructionsState } from "../src/domain/network/network-instructions.js";
+import { hostedMembersAt, hostedWakeFor, isHostedMemberAt } from "../src/domain/rosters.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
@@ -5614,6 +5615,329 @@ describe("network connector", () => {
     for (const code of ["daemon_unreachable", "daemon_timeout", "request_failed"]) expect(failure({ code })).toMatchObject({ kind: "unavailable", code });
     expect(failure({ code: "destination_not_found" })).toMatchObject({ kind: "refused", code: "destination_not_found" });
     expect(parseHubToolResult({ content: [{ type: "text", text: "{\"qitemId\":\"x\"}" }] })).toEqual({ qitemId: "x" });
+  });
+
+  // A hosted member: a roster member with no node and no terminal, such as an outside agent driven through its own MCP grant.
+  // Bound by its roster seat (the key member:<seat>), it takes network work as a seat does: the imported row, its ring, its own
+  // claim and close, and pickup and close reported to the hub. The rosters are real files on this machine, read by the queue's
+  // own roster reader; the ring goes to a fetch stub that answers 202, so no real tool is rung.
+  describe("a hosted member's binding", () => {
+    const SELF = "host-1a2b3c4d";
+    const MEMBER = "planner@my-rig";
+    const ADDRESS = `${MEMBER}@${SELF}`;
+    let rosters: string;
+    let rings: Array<Record<string, unknown>>;
+    /** What the queue typed into a terminal: never anything for a member, which is rung, not typed into. */
+    let typed: string[];
+    let memberRepo: QueueRepository;
+    let memberBindings: NetworkBindingStore;
+    let memberDeps: NetworkConnectorDeps;
+    /** The roster on this machine: each hosted member it lists, rung at a webhook unless `wake` is false. */
+    const roster = (listed: Array<{ seat: string; wake?: boolean }>) => writeFileSync(join(rosters, "team.json"), JSON.stringify({
+      version: 1, id: "my-rig", purpose: "Fixture team", curator: { seat: "lead@my-rig", host: SELF }, updated_at: "2026-12-01T00:00:00.000Z",
+      members: listed.map(({ seat, wake = true }) => ({ seat, host: SELF, capabilities: ["planning"], engagement: ["delegate"], use_when: "planning",
+        why: "fixture", hosted: true, ...(wake ? { wake: { webhook: { url_ref: "MEMBER_WAKE_URL", secrets_env_file: join(home, "member-wake.env") } } } : {}) })) }));
+    /** The queue as the daemon builds it, with the rosters read from this machine's folder and a terminal transport (the
+     *  daemon always has one; without it the queue sends no wake at all). A second one over the same database stands in
+     *  for the daemon after a restart. */
+    const memberQueue = () => new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      transport: { send: async (session: string) => { typed.push(session); return { ok: true, verified: true }; } },
+      isHostedMember: (seat) => isHostedMemberAt(seat, rosters, SELF), hostedWake: (seat) => hostedWakeFor(seat, rosters, SELF),
+      hostedMembers: () => hostedMembersAt(rosters, SELF),
+      hostedWakeFetch: (async (_url: unknown, init?: RequestInit) => { rings.push(JSON.parse(String(init?.body)) as Record<string, unknown>); return new Response(null, { status: 202 }); }) as typeof fetch });
+    beforeEach(() => {
+      rosters = join(home, "rosters");
+      mkdirSync(rosters);
+      writeFileSync(join(home, "member-wake.env"), "MEMBER_WAKE_URL=https://hooks.example/member\n", { mode: 0o600 });
+      roster([{ seat: MEMBER }]);
+      rings = [];
+      typed = [];
+      memberRepo = memberQueue();
+      memberBindings = new NetworkBindingStore(db, home, undefined, undefined, memberRepo);
+      memberDeps = { db, queueRepo: memberRepo, bindings: memberBindings, home, connect: hub.connect };
+      hub.you = { address: ADDRESS, ...IDS };
+    });
+    const bindMember = (over: Record<string, unknown> = {}) => memberBindings.create({ session: MEMBER, hubUrl: "https://hub.example/mcp", hubSeat: ADDRESS, token: "tok-m", ...IDS, ...over });
+    const memberPass = (id: string, on: NetworkConnectorDeps = memberDeps) => runNetworkBindingPass(on, on.bindings.get(id)!);
+    const memberRuns = (hubId: string) => memberRepo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(`network-hub-item:${hubId}`));
+    const ringsFor = (qitemId: string) => rings.filter((r) => r.qitem_id === qitemId);
+    /** A hub item from the peer, its brief apart from its one-line summary, so a ring that carried the brief would show. */
+    const fromPeer = (hubId: string, summary: string, brief: string) => {
+      hub.add(hubId, brief);
+      Object.assign(hub.items.get(hubId)!, { summary, sourceSession: PEER, sourceConnection: PEER_CONNECTION });
+    };
+    /** The peer's side answers a question on the hub. */
+    const answerOnHub = async (hubId: string, resolution: string) =>
+      (await hub.connect("https://hub.example/mcp", "tok-peer")).close(hubId, { state: "done", closureReason: "no-follow-on", resolution });
+
+    it("takes a hub item into the member's queue once, rings it with a pointer, and reports pickup only on the member's claim, then its answer", async () => {
+      const b = bindMember();
+      fromPeer("hub-venue", "Find a venue", "The full brief: forty people, near the station, under budget.");
+      const first = await memberPass(b.id);
+      // Red before: a member couldn't be bound at all, and a pass had no session to give work to.
+      expect(first).toMatchObject({ taken: 1, receives: true });
+      expect(first.error).toBeUndefined();
+      const [local] = memberRuns("hub-venue");
+      expect(local).toMatchObject({ qitemId: networkLocalItemId(b, "hub-venue"), sourceSession: "daemon@kernel", destinationSession: MEMBER, state: "pending",
+        summary: `From ${PEER} via network hub: Find a venue` });
+      // The ring is a pointer to the row, never its brief, and accepted reads accepted: not delivered, not picked up.
+      expect(ringsFor(local!.qitemId)).toEqual([{ source: "openrig.queue", schema_version: 1, event: "work-waiting", qitem_id: local!.qitemId,
+        destination: MEMBER, summary: local!.summary, from: "daemon@kernel" }]);
+      expect(JSON.stringify(rings)).not.toContain("The full brief");
+      expect(memberRepo.getById(local!.qitemId)).toMatchObject({ claimedAt: null,
+        lastNudgeResult: "wake-accepted:webhook (MEMBER_WAKE_URL) answered 202; pickup is the member's claim on this row" });
+      // The network's standing instructions came first, as a row of their own, and rang it the same way, like any row (D9).
+      const notice = currentNetworkInstructions(db, memberBindings.get(b.id)!)!;
+      expect(notice).toMatchObject({ destination: MEMBER, state: "pending" });
+      expect(ringsFor(notice.id)).toHaveLength(1);
+      // The hub hears it's queued, not that anyone has it: the connector's hub claim is custody.
+      expect(hub.items.get("hub-venue")).toMatchObject({ state: "in-progress", notes: ["Queued for the connected agent. Not picked up yet."] });
+      expect(await memberPass(b.id)).toMatchObject({ taken: 0, pickupsSent: 0 });
+
+      memberRepo.claim({ qitemId: local!.qitemId, destinationSession: MEMBER });
+      const claimedAt = memberRepo.getById(local!.qitemId)!.claimedAt!;
+      expect(await memberPass(b.id)).toMatchObject({ pickupsSent: 1 });
+      expect(hub.items.get("hub-venue")!.notes.at(-1)).toBe(`Picked up by the connected agent at ${claimedAt}.`);
+      await memberRepo.update({ qitemId: local!.qitemId, actorSession: MEMBER, state: "done", closureReason: "no-follow-on", resolution: "The hall on Station Road." });
+      expect(await memberPass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-venue")).toMatchObject({ state: "done", closureReason: "no-follow-on", resolution: "The hall on Station Road." });
+      await memberPass(b.id);
+      expect(hub.closes).toBe(1);
+      expect(memberRuns("hub-venue")).toHaveLength(1);
+      expect(ringsFor(local!.qitemId)).toHaveLength(1);
+      expect(typed).toEqual([]);
+    });
+
+    it("its item names the MCP calls a member has, not CLI commands, and so do its standing instructions", async () => {
+      const b = bindMember();
+      fromPeer("hub-words", "Plan the day", "Plan the day.");
+      await memberPass(b.id);
+      const [local] = memberRuns("hub-words");
+      const instructions = currentNetworkInstructions(db, memberBindings.get(b.id)!)!.id;
+      // Red before: every line named a CLI command, which an agent with only an MCP grant can't run.
+      expect(local!.body!.split("\n---\n")[1]!.split("\n")).toEqual([
+        "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+        `Put in your answer only what this network's standing instructions allow: rig_queue_show with qitemId ${instructions} reads them.`,
+        `Claim this item first (rig_queue_claim with qitemId ${local!.qitemId}): your claim is what the requester hears as picked up.`,
+        `Answer by closing this item with your result: rig_queue_update with qitemId ${local!.qitemId}, state done, closureReason no-follow-on and your answer as resolution.`,
+        "This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within those standing instructions.",
+        `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig_network_request with requesterOf ${local!.qitemId}, a requestId of your own for the question, and the question as body. Its person answers there; on a supporting hub this keeps this same work blocked on the question, and the answer returns it to you pending, to claim again and finish. Never ask only in a private note: nobody on the network sees it. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
+        "OpenRig returns the resolution to the hub item.",
+      ]);
+      expect(local!.body).not.toMatch(/rig (queue|network) /);
+      const notice = memberRepo.getById(instructions)!.body ?? "";
+      expect(notice).toContain(`Mark this notice done once you've read them: rig_queue_update with qitemId ${instructions}, state done, closureReason no-follow-on and resolution "Read." Read them again any time with rig_queue_show and qitemId ${instructions}.`);
+      expect(notice).toContain("3. Check who's on this rig (rig_team lists your teammates). Give the work to the teammates whose roles fit it");
+      expect(notice).toContain("To ask someone on this network for help: rig_network_request with their address as peer, a requestId of your own and your request as body sends them a request.");
+      expect(notice).not.toMatch(/rig (queue|network|whoami) /);
+    });
+
+    it("a member with no wake trigger isn't rung: its row waits for its next inbox read, and its claim and close still reach the hub", async () => {
+      roster([{ seat: MEMBER, wake: false }]);
+      const b = bindMember();
+      fromPeer("hub-quiet", "Draft the invite", "Draft the invite.");
+      expect(await memberPass(b.id)).toMatchObject({ taken: 1 });
+      const [local] = memberRuns("hub-quiet");
+      expect(rings).toEqual([]);
+      expect(memberRepo.getById(local!.qitemId)!.lastNudgeResult).toBe(`awaiting-pickup: '${MEMBER}' is a hosted member with no wake trigger, so no wake is sent. `
+        + "The work waits in its queue until the member reads it: when its person asks it to, on a schedule they set, or through a local seat connected to it.");
+      memberRepo.claim({ qitemId: local!.qitemId, destinationSession: MEMBER });
+      expect(await memberPass(b.id)).toMatchObject({ pickupsSent: 1 });
+      await memberRepo.update({ qitemId: local!.qitemId, actorSession: MEMBER, state: "done", closureReason: "no-follow-on", resolution: "Sent to the printer." });
+      expect(await memberPass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-quiet")).toMatchObject({ state: "done", resolution: "Sent to the printer." });
+    });
+
+    it("takes no new work, and records no new request, while no roster lists it or the rosters can't be read, and says why; listed again, it takes the work", async () => {
+      const b = bindMember();
+      fromPeer("hub-later", "Book the bus", "Book the bus.");
+      const words = `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so its hub items stay pending until a roster lists it again.`;
+      for (const unlisted of [() => roster([]), () => writeFileSync(join(rosters, "team.json"), "{not json")]) {
+        unlisted();
+        expect(await memberPass(b.id)).toMatchObject({ taken: 0, error: "not_listed", receives: false });
+        expect(hub.items.get("hub-later")!.state).toBe("pending");
+        expect(memberBindings.get(b.id)).toMatchObject({ state: "active", lastError: words });
+        expect(memberRuns("hub-later")).toHaveLength(0);
+        await expect(originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { peer: PEER, requestId: "req-unlisted", body: "Any ideas?" }))
+          .rejects.toMatchObject({ code: "member_not_listed", status: 409,
+            message: `${MEMBER} isn't listed as a hosted member on this machine now (no roster here lists it, or the rosters can't be read), so no request is recorded for it.` });
+        expect(memberRepo.getById("req-unlisted")).toBeNull();
+      }
+      expect(hub.creates).toBe(0);
+      roster([{ seat: MEMBER }]);
+      expect(await memberPass(b.id)).toMatchObject({ taken: 1, receives: true });
+      expect(memberBindings.get(b.id)!.lastError).toBeNull();
+      expect(memberRuns("hub-later")[0]).toMatchObject({ destinationSession: MEMBER });
+    });
+
+    it("asks its requester: one question on the hub, the work waits on it with no separate waiting row, and the answer returns the work to it with a ring", async () => {
+      // The released work's ring is a durable wake intent, which goes through the queue's outbox, as on a running daemon.
+      memberRepo.attachOutbox(new OutboxHandler(db));
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-deposit", "Book the hall", "Book the hall; ask me before paying a deposit.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-deposit")[0]!;
+      await vi.waitFor(() => expect(ringsFor(work.qitemId)).toHaveLength(1));
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      const claimedAt = memberRepo.getById(work.qitemId)!.claimedAt;
+      const question = networkHubRequestId(b, "q-deposit");
+      // The create lands, and its answer is lost: retried by the same id, it's the same one question.
+      hub.loseCreateAnswer.add(question);
+      const ask = () => originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-deposit", body: "May I pay the deposit?" });
+      const lost = await ask();
+      expect(lost.state).toBe("unknown");
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "q-deposit" });
+      const sent = await ask();
+      expect(sent).toMatchObject({ state: "sent", hubQitemId: question });
+      expect(hub.creates).toBe(1);
+      expect(hub.items.get(question)).toMatchObject({ requesterOf: "hub-deposit", destinationSession: PEER });
+      // Red before (D5): a member also got a "Resume network request" row, so one answer brought two rows and two rings.
+      expect(sent.continuationQitemId).toBeUndefined();
+      expect(memberRepo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes("network-request:q-deposit"))).toEqual([]);
+      expect(sent.message).toContain(`${work.qitemId} waits on this question: its answer returns ${work.qitemId} to ${MEMBER} pending, to claim again and finish. No separate waiting task is recorded.`);
+      expect(memberRepo.getById("q-deposit")).toMatchObject({ sourceSession: MEMBER, destinationSession: "daemon@kernel", state: "blocked" });
+      // The hub sees the work's wait on the question.
+      await memberPass(b.id);
+      expect(hub.items.get("hub-deposit")).toMatchObject({ state: "blocked", blockedOn: question });
+      expect(ringsFor(work.qitemId)).toHaveLength(1);
+
+      await answerOnHub(question, "Yes, up to 200.");
+      await memberPass(b.id);
+      expect(memberRepo.getById("q-deposit")).toMatchObject({ state: "done", resolution: "Yes, up to 200." });
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "pending", claimedAt });
+      await vi.waitFor(() => expect(ringsFor(work.qitemId)).toHaveLength(2));
+      expect(typed).toEqual([]);
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      await memberRepo.update({ qitemId: work.qitemId, actorSession: MEMBER, state: "done", closureReason: "no-follow-on", resolution: "Booked; deposit of 150 paid." });
+      expect(await memberPass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-deposit")).toMatchObject({ state: "done", resolution: "Booked; deposit of 150 paid." });
+      expect(memberRuns("hub-deposit")).toHaveLength(1);
+      expect(hub.creates).toBe(1);
+    });
+
+    it("control: a seat's question to its requester still gets its separate waiting row", async () => {
+      hub.requesterQuestions = true;
+      const b = bind();
+      fromPeer("hub-seat", "Pick the audience", "Ask me before choosing the audience.");
+      await runNetworkBindingPass(deps, bindings.get(b.id)!);
+      const work = runs("hub-seat")[0]!;
+      repo.claim({ qitemId: work.qitemId, destinationSession: "dev-impl@lab" });
+      const sent = await originateNetworkRequest(deps, bindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-seat", body: "Which audience?" });
+      expect(sent.state).toBe("sent");
+      expect(repo.getById(sent.continuationQitemId!)).toMatchObject({ summary: "Resume network request q-seat", destinationSession: "dev-impl@lab", state: "blocked", blockedOn: "q-seat" });
+    });
+
+    it("can start network work of its own: a request to a peer, with its own waiting row (permitted by default)", async () => {
+      const b = bindMember();
+      const sent = await originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { peer: PEER, requestId: "req-ideas", body: "Any venue ideas?" });
+      expect(sent).toMatchObject({ state: "sent", peer: PEER });
+      expect(memberRepo.getById("req-ideas")).toMatchObject({ sourceSession: MEMBER, destinationSession: "daemon@kernel", state: "blocked" });
+      expect(memberRepo.getById(sent.continuationQitemId!)).toMatchObject({ destinationSession: MEMBER, state: "blocked", blockedOn: "req-ideas" });
+      expect(hub.items.get(sent.hubQitemId)).toMatchObject({ sourceSession: ADDRESS, destinationSession: PEER, destinationConnection: PEER_CONNECTION });
+    });
+
+    it("a restart and replay make no second row for one hub item, and startup recovery doesn't ring an accepted ring again", async () => {
+      memberRepo.attachOutbox(new OutboxHandler(db));
+      const b = bindMember();
+      fromPeer("hub-once", "Confirm the date", "Confirm the date.");
+      await memberPass(b.id);
+      const [local] = memberRuns("hub-once");
+      await vi.waitFor(() => expect(ringsFor(local!.qitemId)).toHaveLength(1));
+      await vi.waitFor(() => expect(memberRepo.getById(local!.qitemId)!.lastNudgeWireResult).toMatch(/^wake-accepted:webhook \(MEMBER_WAKE_URL\) answered 202/));
+      // The daemon restarts: a new queue and binding store over the same database, and its passes run again.
+      const restarted = memberQueue();
+      restarted.attachOutbox(new OutboxHandler(db));
+      const after = { ...memberDeps, queueRepo: restarted, bindings: new NetworkBindingStore(db, home, undefined, undefined, restarted) };
+      await memberPass(b.id, after);
+      await memberPass(b.id, after);
+      expect(memberRuns("hub-once")).toHaveLength(1);
+      expect(db.prepare("SELECT count(*) AS n FROM network_receipts WHERE hub_qitem_id = 'hub-once'").get()).toEqual({ n: 1 });
+      await restarted.drainPendingWakeIntents();
+      expect(ringsFor(local!.qitemId)).toHaveLength(1);
+    });
+
+    it("a new binding for the same member and connection takes over its receipts and its open question, after the ended one's notes", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-handover", "Choose the menu", "Choose the menu; ask me about allergies.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-handover")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      const sent = await originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "q-allergies", body: "Any allergies?" });
+      await memberPass(b.id);
+      memberBindings.disconnect(b.id);
+      noteEndedBindingRequests(memberDeps, memberBindings.get(b.id)!);
+      expect(memberRepo.listTransitions("q-allergies").at(-1)?.transitionNote).toBe("The network binding this request was sent through has ended, so its answer can't "
+        + "be read here. The outcome is unknown; this item stays open, and a new binding for the same seat and connection picks it up again.");
+      const replacement = bindMember({ token: "tok-m2" });
+      expect(replacement.nodeId).toBe(b.nodeId);
+      await memberPass(replacement.id);
+      expect(db.prepare("SELECT binding_id AS id FROM network_receipts WHERE local_qitem_id = ?").get(work.qitemId)).toEqual({ id: replacement.id });
+      expect(db.prepare("SELECT binding_id AS id FROM network_requests WHERE local_qitem_id = 'q-allergies'").get()).toEqual({ id: replacement.id });
+      await answerOnHub(sent.hubQitemId, "One guest is vegan.");
+      await memberPass(replacement.id);
+      expect(memberRepo.getById("q-allergies")).toMatchObject({ state: "done", resolution: "One guest is vegan." });
+      expect(memberRepo.getById(work.qitemId)).toMatchObject({ state: "pending", destinationSession: MEMBER });
+      expect(memberRuns("hub-handover")).toHaveLength(1);
+      expect(hub.creates).toBe(1);
+    });
+
+    it("a member's derived ids are stable, follow its key, and never equal a node's", () => {
+      const key = memberKey(MEMBER);
+      const node = (db.prepare("SELECT node_id FROM sessions WHERE session_name = 'dev-impl@lab'").get() as { node_id: string }).node_id;
+      const derived = (nodeId: string) => [networkLocalItemId({ nodeId, connectionId: CONNECTION }, "hub-1"), networkHubRequestId({ nodeId, connectionId: CONNECTION }, "req-1"),
+        networkInstructionsKey({ nodeId, connectionId: CONNECTION, networkId: NETWORK })];
+      expect(derived(key)).toEqual(derived(key));
+      expect(derived(bindMember().nodeId)).toEqual(derived(key));
+      derived(key).forEach((id, i) => expect(id).not.toBe(derived(node)[i]));
+      // A node id is a ULID, which has no colon, so the key is never one; and nothing in nodes or sessions joins it.
+      expect(node).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+      expect(db.prepare("SELECT count(*) AS n FROM nodes WHERE id = ?").get(key)).toEqual({ n: 0 });
+      expect(db.prepare("SELECT count(*) AS n FROM sessions WHERE node_id = ?").get(key)).toEqual({ n: 0 });
+    });
+
+    it("carrying a member's binding to another seat, or a held seat's binding to a member, is refused in words and moves nothing", async () => {
+      const installation = { id: "neti-0123456789abcdef0123", name: MEMBER, account: "acct-1" };
+      const installations = { resync: async () => ({ resynced: [] as string[], problems: [] as string[] }) };
+      const mine = bindMember({ hubUrl: "https://hub.example/n/team/mcp", installation });
+      await expect(carryHeldBinding({ ...memberDeps, installations }, { session: "dev-impl@lab", binding: mine.id })).rejects.toMatchObject({ code: "member_not_carried", status: 409,
+        message: `${mine.id} is the hosted member ${MEMBER}'s binding, and a hosted member's binding isn't carried to another seat: it stays with the seat its roster names. `
+          + `To connect dev-impl@lab instead, run rig network disconnect ${mine.id}, then rig network connect dev-impl@lab. Its open network work stays with ${MEMBER} until it's handled.` });
+      expect(memberBindings.get(mine.id)).toMatchObject({ nodeId: memberKey(MEMBER), state: "active" });
+      memberBindings.disconnect(mine.id);
+      const seatBinding = memberBindings.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/n/team/mcp", hubSeat: PARTICIPANT, token: "tok-s",
+        connection: "con_other", network: NETWORK, installation: { ...installation, name: "dev-impl@lab" } });
+      await expect(carryHeldBinding({ ...memberDeps, installations }, { session: MEMBER, binding: seatBinding.id })).rejects.toMatchObject({ code: "member_not_carried",
+        message: `${MEMBER} is a hosted member, and a binding isn't carried to one: a hosted member connects as its roster seat with its own binding. Run rig network connect ${MEMBER} to connect it; ${seatBinding.id} stays where it is.` });
+      expect(memberBindings.get(seatBinding.id)).toMatchObject({ localSession: "dev-impl@lab", member: null });
+    });
+
+    // D2: a member has no pod, so its network name needs no pod dash. Bound with --hub through the route, the hub never sees
+    // the local name, only the address it assigned; a dashless member reaches the hub and gets work exactly as a dashed one.
+    it.each([MEMBER, "trip-planner@my-rig"])("a member named %s connects with --hub as its seat at this machine's id, learns its ids from the hub, and gets work", async (seat) => {
+      roster([{ seat }]);
+      const app = new Hono();
+      app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); c.set("queueRepo" as never, memberRepo as never); await next(); });
+      app.route("/api/network", networkRoutes({ home, selfHostId: () => SELF, hubConnect: hub.connect }));
+      const res = await app.request("/api/network/bindings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session: seat, hubUrl: "https://hub.example/mcp", hubSeat: `${seat}@${SELF}`, token: "tok-m" }) });
+      expect(res.status).toBe(201);
+      const made = await res.json() as { id: string };
+      hub.you = { address: `${seat}@${SELF}`, ...IDS };
+      fromPeer("hub-named", "Plan the route", "Plan the route.");
+      expect(await memberPass(made.id)).toMatchObject({ taken: 1, receives: true });
+      expect(memberBindings.get(made.id)).toMatchObject({ member: seat, hubSeat: `${seat}@${SELF}`, connectionId: CONNECTION, networkId: NETWORK, lastError: null });
+      const [local] = memberRuns("hub-named");
+      expect(local).toMatchObject({ destinationSession: seat });
+      expect(ringsFor(local!.qitemId)).toHaveLength(1);
+      memberRepo.claim({ qitemId: local!.qitemId, destinationSession: seat });
+      await memberRepo.update({ qitemId: local!.qitemId, actorSession: seat, state: "done", closureReason: "no-follow-on", resolution: "Take the coast road." });
+      expect(await memberPass(made.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-named")).toMatchObject({ state: "done", resolution: "Take the coast road." });
+      expect(hub.items.get("hub-named")!.notes).toEqual(["Queued for the connected agent. Not picked up yet.",
+        `Closed on the connected OpenRig. It was picked up at ${memberRepo.getById(local!.qitemId)!.claimedAt}.`]);
+    });
   });
 });
 

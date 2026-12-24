@@ -14,7 +14,7 @@ import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { displayLine, displayText } from "../text-cut.js";
 import { resolveRigRepresentativeNodeId } from "../queue-owner.js";
-import { NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
+import { bindingMember, bindingSeat, NetworkBindingError, readPrivateToken, writePrivateToken, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 
 /** The account's network an enrollment belongs to: its id (the key), its handle (the network's address) and its label
  *  (the person's renamable name for it). Null until an answer from the account names it. */
@@ -95,22 +95,29 @@ const renameInSpec = (part: string, bound: boolean) => bound
   ? `A rename of its ${part} in its rig spec makes a new seat; rig network connect <new seat> --binding <binding id> moves this binding and work there.`
   : `A rename of its ${part} in its rig spec, then launching the rig again, makes a new seat to connect with rig network connect <new seat>.`;
 
-/** The seat's current session name: the node's latest session, as the connector reads it. */
-function currentSessionOf(db: Database.Database, nodeId: string): string | null {
-  const row = db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-    .get(nodeId) as { session_name: string } | undefined;
-  return row?.session_name ?? null;
+/** A hosted member joins as its roster seat, `<name>@<rig>`: a member has no pod, so the seat rule's pod dash doesn't apply,
+ *  and the rest of it does. Its name is lowercase letters and digits with at most one dash, its rig as a seat's. */
+const MEMBER_LOCAL = /^[a-z0-9]+(?:-[a-z0-9]+)?@[A-Za-z0-9_-]+$/;
+const MEMBER_RULE = "A hosted member's name on a network is its roster seat, name@rig: its name is lowercase letters and digits (a-z, 0-9) with at most one dash, and its rig is letters, digits, dashes and underscores, at most 128 characters in all.";
+
+/** The name a hosted member joins a network as: its roster seat, when it keeps the member rule. */
+function memberLocalOf(seat: string): { ok: true; local: string } | { ok: false; message: string } {
+  if (seat.length <= NETWORK_LOCAL_MAX && MEMBER_LOCAL.test(seat)) return { ok: true, local: seat };
+  return { ok: false, message: `${seat} can't join the network: ${MEMBER_RULE} Its seat is the one its roster names; a member under a seat that keeps the rule is connected with rig network connect <seat>.` };
 }
 
 /** The name a seat joins a network as, read from Core's own records of its node: the pod's namespace and the member id
  *  (the node's logical id is `<pod>.<member>`), never split from the session string, where a dashed member can't be told
  *  from a dashed pod. It must be the seat's canonical session name. Otherwise why not, in words that name the seat, the
  *  part that breaks the rule and the rule itself. `bound`: the words are for a seat's binding here, so a rename's remedy
- *  carries that binding; otherwise it connects the renamed seat. */
+ *  carries that binding; otherwise it connects the renamed seat. A hosted member's key (`member:<seat>`) gives its roster
+ *  seat under the member rule (memberLocalOf). */
 export function networkLocalOf(db: Database.Database, nodeId: string, bound = false): { ok: true; local: string } | { ok: false; message: string } {
+  const hosted = bindingMember(nodeId);
+  if (hosted !== null) return memberLocalOf(hosted);
   const row = db.prepare(`SELECT n.logical_id AS logicalId, p.namespace AS pod, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id
     LEFT JOIN pods p ON p.id = n.pod_id WHERE n.id = ?`).get(nodeId) as { logicalId: string; pod: string | null; rig: string } | undefined;
-  const session = currentSessionOf(db, nodeId);
+  const session = bindingSeat(db, nodeId);
   const seat = session ?? row?.logicalId ?? nodeId;
   const refuse = (why: string, rename: string | null) => ({ ok: false as const,
     message: `${seat} can't join the network: ${why} ${POD_MEMBER_RULE}${rename ? ` ${renameInSpec(rename, bound)}` : ""}` });

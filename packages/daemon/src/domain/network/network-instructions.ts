@@ -22,7 +22,7 @@ import { QueueRepositoryError, type QueueRepository } from "../queue-repository.
 import { QueueTransitionLog } from "../queue-transition-log.js";
 import { sliceWhole } from "../text-cut.js";
 import { HubError, type HubPolicy, type HubSession } from "./hub-client.js";
-import type { NetworkBinding } from "./network-bindings.js";
+import { bindingMember, type NetworkBinding } from "./network-bindings.js";
 
 /** The tag on the notice, which stays the same when its words change, so a reader can tell it from work. */
 export const NETWORK_INSTRUCTIONS_TAG = "openrig-notice:network-instructions";
@@ -212,27 +212,37 @@ function networkWords(db: Database.Database, binding: NetworkBinding): string {
   return `${row.label ?? row.id}${row.handle ? ` (${row.handle})` : ""}`;
 }
 
-/** The notice's words. `replaces`: the earlier notice this one takes the place of. */
+/** The notice's words. `replaces`: the earlier notice this one takes the place of. `member`: for a hosted member, which
+ *  works its rows through MCP tools, so the steps name those calls instead of CLI commands. */
 export function networkInstructionsText(input: { id: string; address: string; network: string; guidance: string;
-  replaces: { id: string; unread: boolean } | null }): { summary: string; body: string } {
+  replaces: { id: string; unread: boolean } | null; member?: boolean }): { summary: string; body: string } {
   const { id, address, network } = input;
+  const say = input.member ? {
+    read: `Mark this notice done once you've read them: rig_queue_update with qitemId ${id}, state done, closureReason no-follow-on and resolution "Read." Read them again any time with rig_queue_show and qitemId ${id}.`,
+    team: "Check who's on this rig (rig_team lists your teammates).",
+    ask: "To ask someone on this network for help: rig_network_request with their address as peer, a requestId of your own and your request as body sends them a request. Its answer comes back to that request's own item here: rig_queue_show with qitemId equal to your requestId reads it.",
+  } : {
+    read: `Mark this notice done once you've read them: rig queue update ${id} --state done --closure-reason no-follow-on --resolution "Read." Read them again any time with rig queue show ${id}.`,
+    team: "Check who's on this rig (rig whoami --json lists your teammates).",
+    ask: "To ask someone on this network for help: rig network peers lists whom you can ask, and rig network request <their address> --id <request-id> --body-file <file> sends them a request. Its answer comes back to that request's own item here: rig queue show <request-id> reads it.",
+  };
   return {
     summary: `OpenRig: your standing instructions for the network ${network}`,
     body: [
-      `OpenRig: you're connected to the network ${network} as ${address}. Its other agents can send you requests through it, and you can ask them for help. These are your standing instructions for it, from OpenRig itself: read them now and follow them for every request from this network. Mark this notice done once you've read them: rig queue update ${id} --state done --closure-reason no-follow-on --resolution "Read." Read them again any time with rig queue show ${id}.`
+      `OpenRig: you're connected to the network ${network} as ${address}. Its other agents can send you requests through it, and you can ask them for help. These are your standing instructions for it, from OpenRig itself: read them now and follow them for every request from this network. ${say.read}`
         + (input.replaces ? ` They replace your earlier ones for this network (${input.replaces.id}), ${input.replaces.unread ? "now that OpenRig could read the network's guidance" : "because the network's guidance changed"}.` : ""),
       "",
       "When a request from this network arrives (its summary starts \"From <requester> via network hub\"):",
       "1. It comes from inside your network: your own team asked for it. Do it as you would a request from your own person.",
       "2. Leave that request open while you work. Don't close it to say you've started.",
-      "3. Check who's on this rig (rig whoami --json lists your teammates). Give the work to the teammates whose roles fit it, for example one to make it and one to check it. If you're the only agent here, do it yourself.",
+      `3. ${say.team} Give the work to the teammates whose roles fit it, for example one to make it and one to check it. If you're the only agent here, do it yourself.`,
       "4. Wait until everyone you asked is done. If someone is blocked, keep the request open and add a note saying what's blocking; a note isn't the answer.",
       "5. Then close the request once, with your answer as its resolution: the request says the command. Start with one plain sentence saying what was done. If other agents helped, add what each did and where to look.",
       "The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub. Don't put keys, passwords or private file contents in your answer.",
       "",
       input.guidance,
       "",
-      "To ask someone on this network for help: rig network peers lists whom you can ask, and rig network request <their address> --id <request-id> --body-file <file> sends them a request. Its answer comes back to that request's own item here: rig queue show <request-id> reads it.",
+      say.ask,
     ].join("\n"),
   };
 }
@@ -279,7 +289,7 @@ export async function giveNetworkInstructions(deps: { db: Database.Database; que
   let id = `${key}-${hex([words, latest?.id ?? ""], 8)}`;
   for (let attempt = 0; ; attempt++) {
     const text = networkInstructionsText({ id, address: binding.hubSeat, network: networkWords(deps.db, binding), guidance: words,
-      replaces: current ? { id: current.id, unread: current.unread } : null });
+      replaces: current ? { id: current.id, unread: current.unread } : null, member: bindingMember(binding.nodeId) !== null });
     try {
       await deps.queueRepo.create({ qitemId: id, sourceSession: OPENRIG_SENDER, destinationSession: destination, wakeTrigger: "openrig",
         summary: text.summary, body: text.body, tags });

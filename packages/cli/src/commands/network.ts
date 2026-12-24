@@ -327,7 +327,7 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
 
   cmd.command("connect")
     .description("Connect a local seat to its network: through the enrolled account, as its own name, or with a hub URL and token file. With --binding, carry a held seat's binding to it")
-    .argument("<seat>", "The local seat to connect (its name, pod-seat@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
+    .argument("<seat>", "The local seat to connect (its name, pod-seat@rig), or a hosted member a roster on this machine lists (its seat, name@rig). Its address on the network is that name at this machine's id, pod-seat@rig@location")
     .option("--as <address>", "With --hub only: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id")
     .option("--hub <url>", "The hub's MCP URL, to connect without the account (with --token-file and --as)")
     .option("--token-file <path>", "A file holding the participant's token (with --hub)")

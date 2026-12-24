@@ -1079,3 +1079,58 @@ describe("each listed seat's runtime", () => {
     expect(account.calls).toBe(calls);
   });
 });
+
+// A hosted member through the account (D3): a roster member with no node or terminal is listed by its roster seat, the name
+// it joins as. A member has no pod, so its name needs no pod dash (D2): a dashless one is listed and bound exactly as a dashed
+// one is, beside a seat, and the account's names refusal keeps its words.
+describe("a hosted member connected through the account", () => {
+  const hostedSeats = new Set(["planner@my-rig", "trip-planner@my-rig", "scout@my-rig"]);
+  let withQueue: Hono;
+  beforeEach(() => {
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, isHostedMember: (s) => hostedSeats.has(s) });
+    withQueue = new Hono();
+    withQueue.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await next(); });
+    withQueue.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "box-1",
+      osDisplayName: async () => null }));
+  });
+  const connectMember = async (session: string) => {
+    const res = await withQueue.request("/api/network/bindings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+    return { status: res.status, data: await res.json() as Record<string, any> };
+  };
+  const byName = (list: Sent[]) => [...list].sort((a, b) => (a.local ?? "").localeCompare(b.local ?? ""));
+
+  it("is listed by its roster seat, with or without a dash, and bound as the account answers it, beside a seat", async () => {
+    seat("dev", "a");
+    const enrolled = await enroll();
+    // Red before: seat_not_found, before the account was asked.
+    const dashless = await connectMember("planner@my-rig");
+    expect(dashless).toMatchObject({ status: 201, data: { member: "planner@my-rig", localSession: "planner@my-rig", hubUrl: "https://account.example/mcp",
+      hubSeat: "planner@my-rig@host-a", connectionId: "con_1", networkId: "net7f3a9c", installationId: enrolled.data.id, participantName: "planner@my-rig", state: "active" } });
+    expect(readNetworkCredential(home, dashless.data.id)).toBe("bear-planner-1");
+    const dashed = await connectMember("trip-planner@my-rig");
+    expect(dashed).toMatchObject({ status: 201, data: { member: "trip-planner@my-rig", hubSeat: "trip-planner@my-rig@host-a", participantName: "trip-planner@my-rig",
+      connectionId: "con_2", state: "active" } });
+    expect(await connectMember("dev-a@lab")).toMatchObject({ status: 201, data: { member: null, hubSeat: "dev-a@lab@host-a", connectionId: "con_3" } });
+    // Each goes by its own name, the members as their seats, with its connection once it has one. A member is no rig's lead
+    // and has no node runtime, so it's in neither list.
+    expect(byName(account.puts.at(-1)!)).toEqual([{ local: "dev-a@lab" }, { local: "planner@my-rig", connection: "con_1" }, { local: "trip-planner@my-rig", connection: "con_2" }]);
+    expect(account.leadLists.at(-1)).toEqual([]);
+    expect(account.runtimeLists.at(-1)).toEqual({ "dev-a@lab": "claude-code" });
+    // A second connect of a member that's connected is refused as a seat's is.
+    expect(await connectMember("planner@my-rig")).toMatchObject({ status: 409, data: { error: "seat_already_connected" } });
+  });
+
+  it("a names refusal of a member keeps today's words, keeps the enrollment and connects nothing", async () => {
+    const enrolled = await enroll();
+    account.participantsAnswer = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
+    const refused = await connectMember("scout@my-rig");
+    expect(refused).toMatchObject({ status: 400, data: { error: "bad_names" } });
+    expect(refused.data.message).toBe(`The account refused scout@my-rig: "Names are lowercase letters, digits and inner dashes." `
+      + "scout@my-rig keeps OpenRig's network name rule, as does every name sent with it, so the account's network hub may not be updated "
+      + `for this version of OpenRig yet. scout@my-rig isn't connected, and this machine's enrollment (${enrolled.data.id}) is kept. If `
+      + "that's the cause, connect again once the hub is updated.");
+    expect((await status()).bindings).toEqual([]);
+    account.participantsAnswer = null;
+    expect(await connectMember("scout@my-rig")).toMatchObject({ status: 201, data: { member: "scout@my-rig", participantName: "scout@my-rig", state: "active" } });
+  });
+});
