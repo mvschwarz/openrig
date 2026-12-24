@@ -102,7 +102,7 @@ transport or inventory. Failed runs preserve already written output; inspect
 `unavailable`, `remaining`, call count and stop reason rather than treating a file
 as proof of success.
 
-From 0.7.2, `rig project wake --experiment` records its attempts under
+From 0.7.1, `rig project wake --experiment` records its attempts under
 `<classifier-version>+experiment`. `rig stream show` labels its classifications
 `experiment`, not intake's, and its abstentions don't keep an item from the typed
 decisions path below. It still creates no work.
