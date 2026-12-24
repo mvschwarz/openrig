@@ -15,13 +15,13 @@ const ICON_ON = "studio:icon-badge";
 export const titlePrefixFor = (v) => (typeof v === "number" && v > 0) || (typeof v === "string" && (v === "?" || /^\d+\+$/.test(v))) ? `(${v}) ` : "";
 
 /** One value, both surfaces: the prefix added to (never replacing) whatever the page's title is, and the icon's shape —
- *  a partial count a plain mark, an unread one the last badge left as it was, a confirmed nothing cleared.
+ *  a partial count its numeric portion, an unread one the last badge left as it was, a confirmed nothing cleared.
  *  @param {any} v @param {string} title @returns {{ title: string, icon: { act: "set" | "clear" | "keep", n?: number } }} */
 export function titleAndIcon(v, title = "") {
   // undefined is "not read yet" (the boot draw, before any read answers): the icon keeps its last badge — only a confirmed
   // nothing clears it, and the viewer-change reset clears it explicitly. "?" (an unread or failed read) keeps it too.
   const icon = typeof v === "number" && v > 0 ? { act: "set", n: v }
-    : typeof v === "string" && /^\d+\+$/.test(v) ? { act: "set" }
+    : typeof v === "string" && /^\d+\+$/.test(v) ? { act: "set", n: +v.slice(0, -1) }
     : (v === "?" || v === undefined) ? { act: "keep" }
     : { act: "clear" };
   return { title: titlePrefixFor(v) + String(title ?? "").replace(PREFIX_RE, ""), icon };
@@ -36,7 +36,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
   const doc = win.document, nav = win.navigator;
   const flag = (v) => { try { win.localStorage?.setItem(ICON_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false; try { on = win.localStorage?.getItem(ICON_ON) === "1"; } catch { /* as above */ }
-  let value = undefined, lastRead = 0, pending = null;
+  let value = undefined, lastRead = 0, pending = null, choice = 0;
   const supported = typeof nav?.setAppBadge === "function" && typeof nav?.clearAppBadge === "function";
 
   const apply = (v = value) => {
@@ -44,7 +44,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
     const { title, icon } = titleAndIcon(v, doc?.title);
     if (doc) doc.title = title;
     if (!on || !supported) return;   // off (or nowhere to put it): the title alone, and no badge calls at all
-    if (icon.act === "set") Promise.resolve(nav.setAppBadge(icon.n)).catch(() => {});   // the number, or a plain mark when the count is only "n+"
+    if (icon.act === "set") Promise.resolve(nav.setAppBadge(icon.n)).catch(() => {});   // the number, the numeric portion of a partial count
     else if (icon.act === "clear") Promise.resolve(nav.clearAppBadge()).catch(() => {});
     // "keep": an unread or not-yet-read value never zeroes the icon's last badge
   };
@@ -75,9 +75,10 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
      *  (Notification permission on some macOS browsers); refused puts it back off, with the why. Turning it off clears the
      *  badge it had set — leaving it would outlive the choice. @param {boolean} v @returns {Promise<{ ok: boolean, why?: string }>} */
     setIconOn: async (v) => {
+      const seq = ++choice; const stale = () => seq !== choice;   // a later choice supersedes an in-flight permission ask
       // Every refusal leaves the choice off in both places — memory and storage — or a persisted "1" from
       // before would keep the switch checked through a refusal that never granted anything (and survive a reload).
-      const refuse = (why) => { on = false; flag("0"); return { ok: false, why }; };
+      const refuse = (why) => { if (stale()) return { ok: false, why: "" }; on = false; flag("0"); return { ok: false, why }; };
       if (!v) { on = false; flag("0"); try { await nav?.clearAppBadge?.(); } catch { /* already gone */ } return { ok: true }; }
       if (!supported) return refuse("This browser doesn't support an app-icon badge.");
       const set = () => nav.setAppBadge();
@@ -87,7 +88,11 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
           try { await set(); } catch { return refuse("The browser refused the app-icon badge."); }
         } else return refuse("The browser refused the app-icon badge.");
       }
-      on = true; flag("1"); apply(); return { ok: true };
+      if (stale()) return { ok: false, why: "" };   // the choice changed while the permission ask was out: its answer commits nothing
+      on = true; flag("1");
+      if (titleAndIcon(value).icon.act === "keep") Promise.resolve(nav.clearAppBadge()).catch(() => {});   // a plain mark from the permission probe is not this page state
+      else apply();
+      return { ok: true };
     },
   };
 }

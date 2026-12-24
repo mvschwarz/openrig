@@ -70,8 +70,10 @@ window.harness.run = async () => {
   const on = await title.setIconOn(true);
   c("turning the icon on applies the current count", on.ok && calls.set.some((a) => a[0] === 9), JSON.stringify(calls.set));
   c("the choice is kept", fakeStore.get("studio:icon-badge") === "1", String(fakeStore.get("studio:icon-badge")));
+  const before4 = calls.set.length;
   title.apply("4+");
-  c("a partial count badges the icon plainly, never with the number", calls.set.some((a) => a.length === 1) && !calls.set.some((a) => a[0] === 4), JSON.stringify(calls.set));
+  const mine4 = calls.set.slice(before4);
+  c("a partial count badges the icon with its numeric portion", mine4.length === 1 && mine4[0][0] === 4, JSON.stringify(mine4));
   title.apply("?");
   const setBeforeKeep = calls.set.length;
   title.apply("?");

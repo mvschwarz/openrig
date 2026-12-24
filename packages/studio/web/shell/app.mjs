@@ -25,6 +25,7 @@ const S = { col: false, sideless: false, routeKey: "", info: { workspace: "", le
 // Taps feel instant: every place reads through one shared stale-while-revalidate cache (./cache.mjs), so a
 // place it has seen draws at once from its last good answer, and a changed answer redraws the view, unless the person is typing there.
 let redrawSoon = null;
+let viewerAt = 0;   // the title read's view of who is viewing: bumped on every viewer change, so a read the previous viewer started commits nothing
 const cache = swrCache(api, { onChange: (path) => {
   if (!S.read?.seen.has(path) || redrawSoon) return;
   // Never under the person's hands: not while they type or hold a draft, nor once they've touched the view since it drew.
@@ -246,8 +247,8 @@ function drawStrip() {
 // events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
 // stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
 const title = titleSync({
-  read: () => { const p = PLACES.find((x) => x.id === "needs");
-    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+  read: () => { const at = viewerAt; const p = shownPlaces().find((x) => x.id === "needs");
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
   live: liveClient(globalThis),
 });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
@@ -462,7 +463,7 @@ document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.
 // People's "Add me" made this browser's person (the host set the Viewing as pick): read who's viewing again for the header and badges, in
 // place, never a remount (People keeps its own line that says so).
 document.addEventListener("studio-person-changed", async () => {
-  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; title.reset();
+  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; viewerAt++; title.reset();
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
@@ -489,7 +490,7 @@ document.addEventListener("click", (e) => {
     api("/api/studio/person", { method: "POST", body: { person: t.dataset.personDefault ? null : t.dataset.person } }).then(async (r) => {
       if (r.ok === false) { const m = app.querySelector("#peoplemsg"); if (m) m.textContent = r.why; return; }
       cache.reset();   // another person's view: nothing read for the last one is reused
-      S.badges = {}; S.badgesAt = -Infinity;
+      S.badges = {}; S.badgesAt = -Infinity; title.reset(); viewerAt++;
       S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed(); render();
     }); return;
   }

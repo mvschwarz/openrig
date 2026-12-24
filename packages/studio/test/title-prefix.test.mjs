@@ -33,8 +33,8 @@ test("the viewer change is the reset: the prefix drops and the icon clears, what
   assert.equal(calls.cleared, 1, "the reset clears the icon (the boot draw's keep never survives a viewer change)");
 });
 
-test("a partial count keeps its plus in the title and gives the icon a plain mark, never the number", () => {
-  assert.deepEqual(titleAndIcon("3+", "OpenRig Studio"), { title: "(3+) OpenRig Studio", icon: { act: "set" } });
+test("a partial count keeps its plus in the title and gives the icon its numeric portion", () => {
+  assert.deepEqual(titleAndIcon("3+", "OpenRig Studio"), { title: "(3+) OpenRig Studio", icon: { act: "set", n: 3 } });
   assert.equal(titlePrefixFor("12+"), "(12+) ");
 });
 
@@ -56,4 +56,41 @@ test("a viewer change resets to the plain title whatever the value was (the rese
 
 test("only our own prefix shape is ever stripped: a title that merely starts with parentheses keeps its words", () => {
   assert.equal(titleAndIcon(null, "(just words) OpenRig Studio").title, "(just words) OpenRig Studio");
+});
+
+test("turning the switch on with a value not yet read leaves no plain mark on the icon", async () => {
+  const calls = { set: 0, cleared: 0 };
+  const win = { document: { title: "OpenRig Studio" }, navigator: { setAppBadge: () => { calls.set++; return Promise.resolve(); }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } }, localStorage: { getItem: () => "0", setItem: () => {} } };
+  const t = titleSync({ read: async () => undefined, live: null, win });
+  await t.setIconOn(true);
+  assert.equal(t.isOn(), true);
+  assert.equal(calls.set, 1, "the permission probe set the badge once");
+  assert.equal(calls.cleared, 1, "the probe's plain mark is cleared: the value is not read yet, so the icon keeps whatever it had");
+});
+
+test("an unread value (?) turns the switch on without leaving the probe's plain mark either", async () => {
+  const calls = { set: 0, cleared: 0 };
+  const win = { document: { title: "(?) OpenRig Studio" }, navigator: { setAppBadge: () => { calls.set++; return Promise.resolve(); }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } }, localStorage: { getItem: () => "0", setItem: () => {} } };
+  const t = titleSync({ read: async () => "?", live: null, win });
+  t.apply("?");
+  await t.setIconOn(true);
+  assert.equal(calls.set, 1);
+  assert.equal(calls.cleared, 1, "the unread value keeps the icon as it was, not the probe's mark");
+});
+
+test("an enable that settles after a later off stays off (a stale completion commits nothing)", async () => {
+  const calls = { set: 0, cleared: 0 };
+  const store = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const win = { document: { title: "(3) OpenRig Studio" }, navigator: { setAppBadge: () => { calls.set++; return gate; }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } }, localStorage: { getItem: () => "0", setItem: (k, v) => store.push(v) } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  const enabling = t.setIconOn(true);   // the permission probe is out
+  const off = t.setIconOn(false);       // a later off: the latest choice governs
+  await off;
+  release();                            // the enable's probe finally answers
+  assert.deepEqual(await enabling, { ok: false, why: "" }, "the stale enable reports a bare refusal, never a permission why");
+  assert.equal(t.isOn(), false, "the off stands");
+  assert.deepEqual(store, ["0"], "only the off is persisted");
+  assert.equal(calls.set, 1, "one probe set, never a second");
 });
