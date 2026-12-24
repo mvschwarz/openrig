@@ -1022,7 +1022,7 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
   const moved: NetworkCarry["moved"] = [];
   let collectedFrom: string | null = null;
   const stopped = (qitemId: string, error: unknown) => new NetworkBindingError("carry_stopped",
-    `${qitemId} couldn't be moved to ${session} (${error instanceof Error ? error.message : String(error)})${from ? `, so ${binding.id} stays on ${from} for now` : ""}${moved.length ? `; ${moved.map((m) => m.from).join(", ")} moved already` : ""}. Run the same command again.`,
+    `${qitemId} couldn't be moved to ${session} (${error instanceof Error ? error.message : String(error)})${from ? `, so ${binding.id} stays on ${from} for now` : ""}${moved.length ? `; ${moved.map((m) => m.wake ? `${m.from} (${m.wake})` : m.from).join("; ")} moved already` : ""}. Run the same command again.`,
     error instanceof QueueRepositoryError ? 409 : 500);
   /** A moved item's entry: with what became of its wake when it couldn't go as it was (KeptWake `replaced`). */
   const entry = (from: string, to: string, wake: KeptWake | null): NetworkCarry["moved"][number] => wake?.kind !== "replaced" ? { from, to }

@@ -574,6 +574,24 @@ describe("posted asks follow settlement outside Slack", () => {
     expect(postCount).toBe(1);
   });
 
+  // A reroute that leaves the row with a person moved the work on. The reserved human seat counts as a person, as the queue
+  // reads one, even when no registered entity has its name. Red before: only a registered entity counted, so the card stayed open.
+  it("settles a person's park as Handled when its row is rerouted to the reserved human seat, human@kernel, which no registered entity names", async () => {
+    const item = await repo.create({ sourceSession: "author@rig", destinationSession: "worker@rig", summary: "Work", body: "Work", nudge: false });
+    repo.update({ qitemId: item.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+      summary: "May I proceed?", evidenceRef: "https://example.com/proof" });
+    const ports = makeQueuePorts(repo, { loadHumanRegistry: () => registry });
+    const [alert] = await ports.listHumanAlerts({});
+    expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(repo.currentHumanRequiredEpisode(item.qitemId)?.receipt?.messageTs).toBe("1.000001"));
+    expect(registry.entities.some((entity) => entity.entityId === "human")).toBe(false);
+    repo.routeToFallbackKeepingWait(item.qitemId, "human@kernel", "moved to the operator", { expectState: "blocked" });
+    // A restart revisits every posted ask, so the card is read with the reroute in place.
+    wire.stop(); start();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    expect(messages[0]!.text).toMatch(/^Handled/);
+  });
+
   it("does not let six permanent read failures starve an ordinary primary", async () => {
     const bad = [await postAsk(), await postAsk(), await postAsk(), await postAsk(), await postAsk(), await postAsk()];
     const good = await postAsk();

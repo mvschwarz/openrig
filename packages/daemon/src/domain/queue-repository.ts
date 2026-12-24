@@ -5079,7 +5079,9 @@ export class QueueRepository {
       // keepWait: the source's wait, read before the source leaves its park (which ends its timer below). A wait on a row
       // that has closed is over, so the successor is pending then, as that row's close would have left it. So is one on a
       // person: its ask, and the person's answer to it, are the source's (move such a row in place to keep them).
-      const blocker = input.keepWait && source.state === "blocked" && source.blockedOn ? this.getById(source.blockedOn) : undefined;
+      // A typed gate is never an item, even one whose id spells it, as update() reads it.
+      const blocker = input.keepWait && source.state === "blocked" && source.blockedOn && !isTypedGateBlocker(source.blockedOn)
+        ? this.getById(source.blockedOn) : undefined;
       const kept: { blockedOn: string; plan: KeptWakePlan } | null =
         input.keepWait && source.state === "blocked" && source.blockedOn && (!blocker || isBlockerLive(blocker.state))
           && !this.isPersonAddress(source.blockedOn)
@@ -10388,11 +10390,12 @@ export class QueueRepository {
       : occurrence ? `its timer ${job.jobId} fired, and its wake is on its way to ${owner}`
       : `its timer ${job.jobId} can't be set for ${destination} as it is`;
     // Due when it was next due: one that fired already is due again at once, its interval counted back from the fire (or
-    // from now, when the fire's time isn't on the job).
+    // from now, when the fire's time isn't on the job). The scheduler's cadence is the scan interval when the job has one.
+    const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
     const startedAt = wake.phase === "fired"
-      ? new Date(Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now()) - job.intervalSeconds * 1000).toISOString()
+      ? new Date(Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now()) - cadence * 1000).toISOString()
       : job.lastEvaluationAt ?? job.registeredAt;
-    return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
+    return { kind: "replace", reason, intervalSeconds: cadence, startedAt };
   }
 
   /** A keptWakePlan's writes, on the transition that moved the row (inside the move's transaction), and what they made of
