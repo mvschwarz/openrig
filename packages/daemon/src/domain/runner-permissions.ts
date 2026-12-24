@@ -1001,9 +1001,10 @@ export class RunnerPermissions {
     }
   }
 
-  /** An agent's decision on a request its person answered (`rig seat decide-permission`): one of the options the agent
-   *  offered, recorded on the row that holds the request now, with who decided and why. A request that's no longer
-   *  pending (decided, withdrawn or stale) returns as it is and nothing is written, so deciding twice changes nothing. */
+  /** A decision on a pending request (`rig seat decide-permission`), usually one its person answered, though an answer
+   *  isn't required: one of the options the agent offered, recorded on the row that holds the request now, with who
+   *  decided and why, and the person's words when there are any. `decider` is recorded, not checked. A request that's no
+   *  longer pending (decided, withdrawn or stale) returns as it is and nothing is written, so deciding twice changes nothing. */
   decide(askId: string, optionId: string, decider: string, reason: string, relayed: { relay?: boolean; personSaid?: string } = {}):
     ReadResult | { ok: false; code: "invalid_option" | "not_recorded" | "relay_unsupported"; message: string } {
     // One authority check for the whole decision, shared with its read. A second check could prove the seat current after

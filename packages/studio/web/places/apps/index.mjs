@@ -6,6 +6,7 @@
 // in its frame. The list is the host's (registered apps + archive state). Nothing is invented: the registry holds no usage, owners, ratings,
 // versions or update times, so none are drawn.
 import { html, render, nothing, repeat, mount, trusted } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 import { markdown } from "../../shell/markdown.mjs";
 import { ICONS } from "../../kit/icons.mjs";
 
@@ -132,8 +133,9 @@ export const SECTION_OVER = 9;
  * @param {{ apps: any[], href: (key: string) => string, aboutHref?: (a: any) => string }} o */
 export function placeTpl({ apps, href, aboutHref }) {
   const groups = groupsOf(apps), n = groups.reduce((s, g) => s + g.items.length, 0);
+  const keeper = namesOf(apps.map((/** @type {any} */ x) => x?.by).filter((x) => typeof x === "string" && x));   // the cards' keepers, read apart
   const card = (a) => html`<article class="or-card link ap-card" data-app=${keyOf(a, apps)}><div class="or-card-thumb ap-thumb">${bigMark(a)}</div><div class="or-card-body"><div class="ap-cardhead"><h2 class="ap-name"><a class="or-card-link" href=${href(keyOf(a, apps))}><span class="or-cover-text">${a.name}</span></a></h2><span class="ap-cat">${folderOf(a)}</span></div>${
-    cardLine(a) ? html`<p class="ap-desc">${cardLine(a)}</p>` : nothing}<div class="ap-foot"><span class="ap-kept">${a.by ? AWORDS.keptBy(short(a.by)) : a.url ? html`<span class="ap-url">${shownAddress(a.url)}</span>` : nothing}</span>${
+    cardLine(a) ? html`<p class="ap-desc">${cardLine(a)}</p>` : nothing}<div class="ap-foot"><span class="ap-kept">${a.by ? AWORDS.keptBy(keeper(a.by)) : a.url ? html`<span class="ap-url">${shownAddress(a.url)}</span>` : nothing}</span>${
     a.readme === true && aboutHref ? html`<a class="or-link ap-about" href=${aboutHref(a)} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}<span class="ap-go" aria-hidden="true">${AWORDS.open} →</span></div></div></article>`;
   // The board's sweet spot (a screen of cards) is one grid; a larger set is a grid per group, headed as the sidebar is, so it scans.
   const sectioned = n > SECTION_OVER && groups.length > 1;

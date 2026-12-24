@@ -304,6 +304,11 @@ export function makeQueuePorts(
     const content = receipt?.transitionNote?.split(/\s+/).find((field) => field.startsWith("content="))?.slice("content=".length);
     return content && content === askContentKey(item) ? { askedAt: transition.ts } : null;
   };
+  /** A listing's row reads share one registry load, however many rows it covers. Each row's read (getById) otherwise
+   *  loads it again from its files, so a backlog of thousands of open rows to a person held the daemon's one thread for
+   *  that many registry loads. */
+  const onePass = <T>(run: () => Promise<T>): Promise<T> =>
+    typeof queueRepo.withMemoizedHumanRegistry === "function" ? queueRepo.withMemoizedHumanRegistry(run) : run();
   /** #4401: rows their sender closed before they were posted, still owed to their person as closed notices. */
   const closedNotices = (): QueueItem[] => {
     const people = registeredPeople((opts.loadHumanRegistry ?? (() => loadHumanRegistry()))());
@@ -363,13 +368,13 @@ export function makeQueuePorts(
       return (created as unknown as { qitemId: string }).qitemId;
     },
     async listHumanAlerts(filter: AlertFilterOpts): Promise<QueueItem[]> {
-      return filterHumanAlerts([...(currentEpisodes(false) ?? []).map(({ item }) => item), ...closedNotices()], filter);
+      return onePass(async () => filterHumanAlerts([...(currentEpisodes(false) ?? []).map(({ item }) => item), ...closedNotices()], filter));
     },
     /** Every open ask (a human-required episode, posted or not, at any level), each marked posted and eligible. */
     async listOpenAsks(filter: AlertFilterOpts): Promise<OpenAskEpisode[]> {
-      return (currentEpisodes(true) ?? [])
+      return onePass(async () => (currentEpisodes(true) ?? [])
         .filter(({ item }) => item.ownerNotificationKind === "human-required")
-        .map(({ item, posted }) => ({ item, posted, eligible: filterHumanAlerts([item], filter).length === 1 }));
+        .map(({ item, posted }) => ({ item, posted, eligible: filterHumanAlerts([item], filter).length === 1 })));
     },
   };
 }

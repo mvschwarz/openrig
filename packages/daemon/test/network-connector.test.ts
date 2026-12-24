@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -23,7 +23,7 @@ import { NetworkBindingStore, networkCredentialFile, readNetworkCredential } fro
 import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { Hono } from "hono";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { connectMcpHub, HubError, hubFailure, parseHubToolResult, readHubPolicy, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
+import { connectMcpHub, HubError, hubAttachments, hubFailure, parseHubToolResult, readHubPolicy, type HubAttachment, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "../src/domain/network/hub-client.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { networkRoutes } from "../src/routes/network.js";
 import { checkNetworkInbound, NetworkConnectorService, networkBindingsReadyAfter, networkClosedElsewhere, networkLocalItemId, runNetworkBindingPass, type NetworkConnectorDeps } from "../src/domain/network/network-connector.js";
@@ -45,6 +45,8 @@ const IDS = { connection: CONNECTION, network: NETWORK };
 /** Another agent on the participant's network, which the participant may send to, and its connection. */
 const PEER = PARTICIPANT.replace(/^alex/, "sam");
 const PEER_CONNECTION = "con_sam";
+/** A PNG's first bytes, which the network hub types an image by. */
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 class FakeHub {
   readonly items = new Map<string, HubItem & { notes: string[] }>();
@@ -101,6 +103,32 @@ class FakeHub {
   /** Runs while a rig_policy read waits on the hub, before it answers. */
   duringPolicy: (() => void) | null = null;
   policyCalls = 0;
+  /** A hub whose rig_queue_update declares attachments: it keeps one file with an answer, as the network hub does (images
+   *  by their first bytes, up to 2 MiB, the same bytes on the same item as one file), after the close itself lands. */
+  takesFiles = false;
+  /** The files kept with each item, as rig_queue_show lists them, with their bytes. */
+  readonly files = new Map<string, Array<HubAttachment & { data: Buffer }>>();
+  /** What each close sent as files, by item. */
+  readonly closeFiles = new Map<string, Array<{ name: string; data: string }> | undefined>();
+  /** A file this hub refuses whatever it is, with this code and these words. */
+  refuseFile: { code: string; message: string } | null = null;
+
+  private keepFiles(id: string, sent: Array<{ name: string; data: string }>): HubCloseResult {
+    const result: HubCloseResult = { attachments: [], attachmentsRefused: [] };
+    for (const file of sent) {
+      const data = Buffer.from(file.data, "base64");
+      if (this.refuseFile) { result.attachmentsRefused.push({ name: file.name, ...this.refuseFile }); continue; }
+      if (data.length > 2 * 1024 * 1024) { result.attachmentsRefused.push({ name: file.name, code: "file_too_large", message: `${file.name} is too big. The answer went without it.` }); continue; }
+      if (!data.subarray(0, 8).equals(PNG_SIGNATURE)) { result.attachmentsRefused.push({ name: file.name, code: "file_kind", message: `${file.name} can't travel with an answer yet. The answer went without it.` }); continue; }
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      const kept = this.files.get(id) ?? [];
+      if (!kept.some((f) => f.sha256 === sha256)) kept.push({ id: `att-${sha256.slice(0, 16)}`, name: file.name, mimeType: "image/png", size: data.length, sha256, data });
+      this.files.set(id, kept);
+      const { data: _data, ...record } = kept.find((f) => f.sha256 === sha256)!;
+      result.attachments.push(record);
+    }
+    return result;
+  }
 
   private get self(): { address: string; connection: string; network: string } {
     return this.you ?? { address: PARTICIPANT, ...IDS };
@@ -149,7 +177,8 @@ class FakeHub {
           await new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(new HubError("unavailable", "The hub couldn't be reached: closed")), { once: true }));
         }
         const { notes: _notes, ...item } = get(id);
-        return { ...item };
+        const kept = this.files.get(id);
+        return { ...item, ...(kept?.length ? { attachments: kept.map(({ data: _data, ...record }) => record) } : {}) };
       },
       note: async (id, note) => {
         if (this.failNote.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
@@ -172,7 +201,11 @@ class FakeHub {
         for (const waiting of this.items.values()) if (waiting.state === "blocked" && waiting.blockedOn === id) {
           Object.assign(waiting, { state: this.beforeBlocks.get(waiting.qitemId) ?? "in-progress", blockedOn: null });
         }
+        this.closeFiles.set(id, input.attachments);
+        // The close lands first; then the files are kept or refused, and the answer says which.
+        const files = this.takesFiles && input.attachments?.length ? this.keepFiles(id, input.attachments) : undefined;
         if (this.loseCloseAnswer.delete(id)) throw new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        return files;
       },
       // Asked without a rig, as the connector asks: the members the participant may address, each with its connection, and
       // the participant itself.
@@ -218,7 +251,7 @@ class FakeHub {
       },
       offers: async (_tool, property) => {
         if (this.failToolList) throw new HubError("unavailable", "The hub couldn't be reached: tools/list failed");
-        return property === undefined || (property === "requesterOf" && this.requesterQuestions);
+        return property === undefined || (property === "requesterOf" && this.requesterQuestions) || (property === "attachments" && this.takesFiles);
       },
       ...(this.guidance !== undefined || this.guidanceFails || this.guidanceHangs ? { policy: async () => {
         this.policyCalls++;
@@ -254,6 +287,16 @@ describe("a refused hub call's explanation", () => {
       expect(error.message).not.toContain("{");
     }
     expect(refused("").message).toBe("The hub refused this call.");
+  });
+});
+
+describe("the files a hub names with an answer", () => {
+  it("are the records with an id and a sha256, read as the hub gives them; anything else is left out", () => {
+    const record = { id: "att-0123456789abcdef", name: "chart.png", mimeType: "image/png", size: 300, sha256: "a".repeat(64), createdAt: "2026-12-23T18:00:00.000Z" };
+    expect(hubAttachments([record, { name: "no-id.png" }, null, "x", { id: "att-1" }]))
+      .toEqual([{ id: record.id, name: "chart.png", mimeType: "image/png", size: 300, sha256: record.sha256 }]);
+    expect(hubAttachments(undefined)).toEqual([]);
+    expect(hubAttachments({ id: "att-1", sha256: "b" })).toEqual([]);
   });
 });
 
@@ -363,6 +406,499 @@ describe("network connector", () => {
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
+  });
+
+  describe("a file with an answer", () => {
+    let root: string;
+    let outside: string;
+    /** A PNG of `size` bytes in `dir`. */
+    const png = (dir: string, name: string, size = 64) => {
+      const file = join(dir, name);
+      writeFileSync(file, Buffer.concat([PNG_SIGNATURE, Buffer.alloc(Math.max(0, size - PNG_SIGNATURE.length), 7)]));
+      return file;
+    };
+    beforeEach(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-root-")));
+      outside = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-outside-")));
+      deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }];
+    });
+    afterEach(() => {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    });
+    /** Take one hub item, and close its local item as the seat is told to, naming this file (or none). */
+    const answer = async (bindingId: string, hubId: string, evidenceRef: string | null) => {
+      hub.add(hubId);
+      await pass(bindingId);
+      const [local] = runs(hubId);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on",
+        resolution: "The chart is attached.", ...(evidenceRef ? { evidenceRef } : {}) });
+      return local!.qitemId;
+    };
+    const lastNote = (qitemId: string) => repo.listTransitions(qitemId).at(-1);
+
+    it("on a hub that keeps files, new work says how to send one image, and the close sends only the file it names, which the seat hears went", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      hub.add("hub-f1");
+      await pass(b.id);
+      const [local] = runs("hub-f1");
+      const after = local!.body!.split("\n---\n")[1]!.split("\n");
+      expect(after[0]).toBe("The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub.");
+      expect(after[3]).toBe("To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.");
+      // Another image beside it, which the close doesn't name, never goes.
+      png(root, "other.png");
+      const chart = png(root, "chart.png", 300);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The chart is attached.", evidenceRef: chart });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-f1")).toMatchObject({ state: "done", resolution: "The chart is attached." });
+      const sent = hub.closeFiles.get("hub-f1")!;
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.name).toBe("chart.png");
+      expect(Buffer.from(sent[0]!.data, "base64").equals(readFileSync(chart))).toBe(true);
+      const kept = hub.files.get("hub-f1")!;
+      expect(kept.map((f) => f.name)).toEqual(["chart.png"]);
+      expect(lastNote(local!.qitemId)).toMatchObject({ actorSession: "daemon@kernel", state: "done",
+        transitionNote: `chart.png went with the answer (image/png, 300 bytes, ${kept[0]!.id}).` });
+      // A file that goes adds nothing to the answer or the close's own note.
+      expect(hub.items.get("hub-f1")!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+      // Settled once: a later pass sends nothing more.
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+    });
+
+    it("the answer goes whatever becomes of the file, the seat hears why one didn't go, and the requester reads why by the file's name", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      mkdirSync(join(root, "dir"));
+      symlinkSync(outside, join(root, "dir", "out"));
+      // The seat's note, then the line the requester reads at the end of the answer on the hub item (none for a link).
+      const cases: Array<[string, string | null, string, string | null]> = [
+        ["hub-g1", png(outside, "secret.png"), "The answer went without secret.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).",
+          "secret.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it."],
+        ["hub-g2", (png(outside, "private.png"), join(root, "dir", "out", "private.png")), "The answer went without private.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).",
+          "private.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it."],
+        ["hub-g3", (writeFileSync(join(root, "PROOF.md"), "# proof"), join(root, "PROOF.md")), "The answer went without PROOF.md: only a PNG, JPEG, GIF or WebP image can go with an answer.",
+          "PROOF.md didn't go: only PNG, JPEG, GIF and WebP images can travel with an answer. The answer went without it."],
+        ["hub-g4", png(root, "big.png", 2 * 1024 * 1024 + 1), `The answer went without big.png: ${2 * 1024 * 1024 + 1} bytes is over the ${2 * 1024 * 1024}-byte attachment cap.`,
+          "big.png didn't go: it's 2.1 MB, and a file can travel with an answer up to 2 MB. The answer went without it."],
+        ["hub-g5", join(root, "missing.png"), "The answer went without missing.png: it's missing or can't be read.",
+          `missing.png didn't go: it couldn't be read on host-1a2b3c4d. The answer went without it.`],
+        ["hub-g6", "https://example.com/chart.png", "The answer went without chart.png: it isn't an absolute path to a file on this machine.", null],
+        // Named .png, but text: told by its first bytes, as rig_artifact_read tells them, and never sent. Red before: it went
+        // in the close's attachments, for the hub to refuse.
+        ["hub-g8", (writeFileSync(join(root, "notes.png"), "These are notes, not a picture."), join(root, "notes.png")),
+          "The answer went without notes.png: its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name).",
+          "notes.png didn't go: it's named like an image, but it isn't a PNG, JPEG, GIF or WebP image. The answer went without it."],
+      ];
+      // All taken in one pass and closed before the next, so that one pass reports every result.
+      for (const [hubId] of cases) hub.add(hubId);
+      await pass(b.id);
+      const locals = cases.map(([hubId]) => runs(hubId)[0]!.qitemId);
+      for (const [index, [, ref]] of cases.entries()) {
+        await repo.update({ qitemId: locals[index]!, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on",
+          resolution: "The chart is attached.", ...(ref ? { evidenceRef: ref } : {}) });
+      }
+      expect(await pass(b.id)).toMatchObject({ resultsSent: cases.length });
+      cases.forEach(([hubId, , words, reader], index) => {
+        // Red before: the answer said nothing of the file.
+        expect(hub.items.get(hubId)).toMatchObject({ state: "done", resolution: reader ? `The chart is attached.\n\n${reader}` : "The chart is attached." });
+        // Closed, and with no file.
+        expect(hub.closeFiles.has(hubId)).toBe(true);
+        expect(hub.closeFiles.get(hubId)).toBeUndefined();
+        expect(lastNote(locals[index]!)).toMatchObject({ actorSession: "daemon@kernel", transitionNote: words });
+        expect(hub.items.get(hubId)!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+        // The requester never reads a path on this machine.
+        for (const text of [...hub.items.get(hubId)!.notes, hub.items.get(hubId)!.resolution ?? ""]) expect(text).not.toContain(root);
+      });
+      expect(hub.files.size).toBe(0);
+      // A close that names no file gets no note about one, here or on the hub.
+      const plain = await answer(b.id, "hub-g7", null);
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-g7")).toBeUndefined();
+      expect(lastNote(plain)!.transitionNote ?? "").not.toMatch(/went with|went without/);
+      expect(hub.items.get("hub-g7")).toMatchObject({ resolution: "The chart is attached." });
+      expect(hub.items.get("hub-g7")!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+    });
+
+    it("with no shared roots, no file goes; a hub that doesn't keep files gets the answer alone, in the old words", async () => {
+      const b = bind();
+      hub.add("hub-h1");
+      await pass(b.id);
+      const [local] = runs("hub-h1");
+      expect(local!.body).toContain("The connector does not copy other notes, unrelated items or files to the hub.");
+      expect(local!.body).not.toContain("--evidence-ref");
+      const chart = png(root, "chart.png");
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done.", evidenceRef: chart });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closeFiles.has("hub-h1")).toBe(true);
+      expect(hub.closeFiles.get("hub-h1")).toBeUndefined();
+      expect(lastNote(local!.qitemId)!.transitionNote).toBe("The answer went without chart.png: this network's hub doesn't take files with answers.");
+      // The requester's answer is the seat's own: that seat was told files don't go on this hub, so no line about one is added.
+      // Red before: it ended with "chart.png didn't go: this network doesn't take files with answers yet."
+      expect(hub.items.get("hub-h1")!.resolution).toBe("Done.");
+      hub.takesFiles = true;
+      deps.filesAllowlist = () => [];
+      const none = await answer(b.id, "hub-h2", png(root, "chart2.png"));
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-h2")).toBeUndefined();
+      expect(lastNote(none)!.transitionNote).toBe("The answer went without chart2.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
+      expect(hub.items.get("hub-h2")!.resolution).toBe("The chart is attached.\n\nchart2.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it.");
+    });
+
+    it("a file the hub refuses still lets the answer land, and the seat hears the hub's own words, cut at 500 characters", async () => {
+      hub.takesFiles = true;
+      hub.refuseFile = { code: "files_full", message: "chart.png didn't go: this network already holds the most files it can keep with answers. The answer went without it." };
+      const b = bind();
+      const local = await answer(b.id, "hub-r1", png(root, "chart.png"));
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-r1")).toMatchObject({ state: "done", resolution: "The chart is attached." });
+      expect(hub.closeFiles.get("hub-r1")).toHaveLength(1);
+      expect(lastNote(local)!.transitionNote).toBe(hub.refuseFile.message);
+      // The file was sent; the hub's own refusal is the hub's to explain, so the answer and the close's note add nothing.
+      expect(hub.items.get("hub-r1")!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+      hub.refuseFile = { code: "file_kind", message: "x".repeat(700) };
+      const long = await answer(b.id, "hub-r2", png(root, "chart2.png"));
+      await pass(b.id);
+      expect(lastNote(long)!.transitionNote).toBe("x".repeat(500));
+    });
+
+    /** Take a hub item and park its local item on a wait that names a screenshot, as a wait on the seat's person must. */
+    const waitWithScreenshot = async (bindingId: string, hubId: string, shot: string) => {
+      hub.add(hubId);
+      await pass(bindingId);
+      const [local] = runs(hubId);
+      await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:person-check", evidenceRef: shot });
+      expect(repo.getById(local!.qitemId)).toMatchObject({ evidenceRef: shot });
+      expect(repo.getById(local!.qitemId)!.closeEvidenceRef).toBeUndefined();
+      return local!.qitemId;
+    };
+
+    it("(1) a screenshot named on an earlier wait doesn't go with a close that names no file; the item keeps it as evidence", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const shot = png(root, "screenshot.png", 90);
+      const local = await waitWithScreenshot(b.id, "hub-e1", shot);
+      await repo.update({ qitemId: local, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done." });
+      expect(repo.getById(local)).toMatchObject({ state: "done", evidenceRef: shot });
+      expect(repo.getById(local)!.closeEvidenceRef).toBeUndefined();
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      // Red before: the screenshot went with the answer.
+      expect(hub.items.get("hub-e1")).toMatchObject({ state: "done", resolution: "Done." });
+      expect(hub.closeFiles.has("hub-e1")).toBe(true);
+      expect(hub.closeFiles.get("hub-e1")).toBeUndefined();
+      expect(hub.files.size).toBe(0);
+      expect(lastNote(local)!.transitionNote ?? "").not.toMatch(/went with|went without/);
+    });
+
+    it("(2) a close that names another image sends that image, and naming the earlier one again sends it", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const shot = png(root, "screenshot.png", 90);
+      const chart = png(root, "chart.png", 120);
+      const other = await waitWithScreenshot(b.id, "hub-e2", shot);
+      await repo.update({ qitemId: other, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The chart.", evidenceRef: chart });
+      expect(repo.getById(other)).toMatchObject({ closeEvidenceRef: chart });
+      const again = await waitWithScreenshot(b.id, "hub-e3", shot);
+      await repo.update({ qitemId: again, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The screenshot.", evidenceRef: shot });
+      await pass(b.id);
+      expect(hub.closeFiles.get("hub-e2")!.map((f) => f.name)).toEqual(["chart.png"]);
+      expect(hub.closeFiles.get("hub-e3")!.map((f) => f.name)).toEqual(["screenshot.png"]);
+      expect(lastNote(other)!.transitionNote).toBe(`chart.png went with the answer (image/png, 120 bytes, ${hub.files.get("hub-e2")![0]!.id}).`);
+    });
+
+    it("(3) a retry sends the close's own selection, not evidence the item was given after the close, and a note doesn't change it", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 120);
+      const later = png(root, "later.png", 70);
+      const local = await answer(b.id, "hub-e4", chart);
+      // The close never reaches the hub on this pass.
+      hub.down = true;
+      await pass(b.id);
+      expect(hub.closes).toBe(0);
+      // Later evidence on the closed item, and a note on it, before the retry.
+      db.prepare("UPDATE queue_items SET evidence_ref = ? WHERE qitem_id = ?").run(later, local);
+      await repo.update({ qitemId: local, actorSession: "dev-impl@lab", transitionNote: "One more thing." });
+      expect(repo.getById(local)).toMatchObject({ evidenceRef: later, closeEvidenceRef: chart });
+      hub.down = false;
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closeFiles.get("hub-e4")!.map((f) => f.name)).toEqual(["chart.png"]);
+    });
+
+    it("a close's selection is cleared when the item reopens, and a new close keeps its own", async () => {
+      const chart = png(root, "chart.png", 120);
+      const b = bind();
+      const local = await answer(b.id, "hub-e5", chart);
+      expect(repo.getById(local)).toMatchObject({ closeEvidenceRef: chart });
+      await repo.update({ qitemId: local, actorSession: "dev-impl@lab", reopen: true, state: "in-progress", transitionNote: "Not done yet." });
+      expect(repo.getById(local)!.closeEvidenceRef).toBeUndefined();
+      await repo.update({ qitemId: local, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done now." });
+      expect(repo.getById(local)!.closeEvidenceRef).toBeUndefined();
+      expect(repo.getById(local)!.evidenceRef).toBe(chart);
+    });
+
+    it("a scoped writer's evidence goes only from the roots recorded for it: one in another shared root isn't sent", async () => {
+      hub.takesFiles = true;
+      const other = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-other-")));
+      try {
+        deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }, { name: "proof", canonicalPath: other }];
+        const b = bind();
+        const local = await answer(b.id, "hub-s1", png(other, "chart.png"));
+        // The writer's grant named only the workspace root when its close was recorded.
+        db.prepare("UPDATE queue_items SET close_evidence_ref_roots = ? WHERE qitem_id = ?").run(JSON.stringify(["workspace"]), local);
+        expect(repo.getById(local)!.closeEvidenceRefRoots).toEqual(["workspace"]);
+        await pass(b.id);
+        expect(hub.items.get("hub-s1")).toMatchObject({ state: "done" });
+        expect(hub.closeFiles.get("hub-s1")).toBeUndefined();
+        expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png: it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them).");
+        expect(hub.items.get("hub-s1")!.resolution).toBe("The chart is attached.\n\nchart.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it.");
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it("on a hub that doesn't take files, evidence that couldn't go anyway (a document, a link) gets no note, here or on the hub", async () => {
+      const b = bind();
+      writeFileSync(join(root, "PROOF.md"), "# proof");
+      const doc = await answer(b.id, "hub-n1", join(root, "PROOF.md"));
+      const link = await answer(b.id, "hub-n2", "https://example.com/report");
+      await pass(b.id);
+      for (const id of [doc, link]) {
+        expect(repo.getById(id)).toMatchObject({ state: "done" });
+        expect(lastNote(id)!.transitionNote ?? "").not.toMatch(/went with|went without/);
+      }
+      for (const hubId of ["hub-n1", "hub-n2"]) {
+        expect(hub.items.get(hubId)).toMatchObject({ resolution: "The chart is attached." });
+        expect(hub.items.get(hubId)!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+      }
+    });
+
+    it("a close whose answer was lost is read back on the next pass, file included, and never sent twice", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-l1", png(root, "chart.png", 100));
+      hub.loseCloseAnswer.add("hub-l1");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      expect(lastNote(local)!.transitionNote ?? "").not.toMatch(/went with/);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l1")!;
+      expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${kept[0]!.id}).`);
+    });
+
+    it("a close whose answer was lost, with its file gone before the retry, says what the hub lists rather than that the file didn't go", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-l4", chart);
+      hub.loseCloseAnswer.add("hub-l4");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      rmSync(chart);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l4")!;
+      expect(kept).toHaveLength(1);
+      // Red before: "The answer went without chart.png: missing or unreadable.", though the hub kept it. The bytes can't be
+      // matched now, so the note says what the hub lists and that this OpenRig couldn't check it.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't check that it's the file it sent: it's missing or can't be read.");
+      // The requester's answer is the first close's, with no line about the file.
+      expect(hub.items.get("hub-l4")!.resolution).toBe("The chart is attached.");
+    });
+
+    it("a close whose answer was lost, with its file replaced by another image before the retry, says what the hub lists, not that it doesn't list it", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-l5", chart);
+      hub.loseCloseAnswer.add("hub-l5");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      // A different, valid PNG at the same path: it's read and is an image, but its sha256 isn't the hub's copy's.
+      png(root, "chart.png", 120);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l5")!;
+      expect(kept).toHaveLength(1);
+      // Red before: "The answer went without chart.png: the hub's copy of the answer doesn't list it.", though it does.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't check that it's the file it sent: chart.png here now has different bytes.");
+      expect(hub.items.get("hub-l5")!.resolution).toBe("The chart is attached.");
+    });
+
+    it("a lost close's retry that can't read the hub's tool list still finds the file the hub kept", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-l6", png(root, "chart.png", 100));
+      hub.loseCloseAnswer.add("hub-l6");
+      await pass(b.id);
+      hub.failToolList = true;
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      // Red before: "The answer went without chart.png: this OpenRig couldn't read the hub's tool list…", though the hub kept it.
+      expect(lastNote(local)!.transitionNote).toBe(`chart.png went with the answer (image/png, 100 bytes, ${hub.files.get("hub-l6")![0]!.id}).`);
+    });
+
+    it("a lost close's retry that can't read the hub's tool list, with its file replaced by another image, says what the hub lists", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-l7", png(root, "chart.png", 100));
+      hub.loseCloseAnswer.add("hub-l7");
+      await pass(b.id);
+      png(root, "chart.png", 120);
+      hub.failToolList = true;
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      const kept = hub.files.get("hub-l7")!;
+      // Red before: "The answer went without chart.png: this OpenRig couldn't read the hub's tool list…", though the hub lists it.
+      expect(lastNote(local)!.transitionNote).toBe(`The hub lists chart.png with the answer (image/png, 100 bytes, ${kept[0]!.id}), `
+        + "but this OpenRig couldn't check that it's the file it sent: chart.png here now has different bytes.");
+    });
+
+    it("a scoped close that repeats a path another writer recorded attaches only from the closing writer's own roots", async () => {
+      hub.takesFiles = true;
+      const other = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-other-")));
+      try {
+        deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }, { name: "proof", canonicalPath: other }];
+        const b = bind();
+        for (const [hubId, dir] of [["hub-s2", other], ["hub-s3", root]] as const) {
+          hub.add(hubId);
+          await pass(b.id);
+          const [local] = runs(hubId);
+          const shot = png(dir, `${hubId}.png`);
+          // A writer with no root limit records the path as the item's evidence; a writer limited to the workspace root then closes
+          // naming the same path.
+          await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: "external:person-check", evidenceRef: shot });
+          await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "The chart is attached.",
+            evidenceRef: shot, evidenceRefRoots: ["workspace"] });
+          expect(repo.getById(local!.qitemId)!.closeEvidenceRefRoots).toEqual(["workspace"]);
+        }
+        await pass(b.id);
+        // Red before: the close kept no root limit, so the image in the proof root went too.
+        expect(hub.closeFiles.get("hub-s2")).toBeUndefined();
+        expect(hub.items.get("hub-s2")!.resolution).toBe("The chart is attached.\n\nhub-s2.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it.");
+        expect(hub.closeFiles.get("hub-s3")!.map((f) => f.name)).toEqual(["hub-s3.png"]);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it("the file is the path exactly as the close named it, never a trimmed one", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png");
+      const local = await answer(b.id, "hub-p1", `${chart} `);
+      await pass(b.id);
+      // Red before: the trimmed path named chart.png, which went.
+      expect(hub.closeFiles.get("hub-p1")).toBeUndefined();
+      expect(lastNote(local)!.transitionNote).toBe("The answer went without chart.png : only a PNG, JPEG, GIF or WebP image can go with an answer.");
+    });
+
+    it("an answer closed elsewhere with another line after the same words isn't taken for this OpenRig's", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      for (const [hubId, ref] of [["hub-x1", null], ["hub-x2", png(root, "chart.png")]] as const) {
+        await answer(b.id, hubId, ref);
+        Object.assign(hub.items.get(hubId)!, { state: "done", closureReason: "no-follow-on", resolution: "The chart is attached.\n\nDo not deploy; verification failed." });
+      }
+      await pass(b.id);
+      // Red before: both read as this OpenRig's answer, and status hid the other one.
+      expect(networkClosedElsewhere(db, b.id).map((x) => x.hubItem).sort()).toEqual(["hub-x1", "hub-x2"]);
+    });
+
+    it("a close reopened while the pass waits on the hub isn't sent; the close that replaces it is, with its own file", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-r9", png(root, "chart.png"));
+      // The shared roots are read only as the pass reads the close's file: the item is reopened at that moment, after the close was read.
+      let reopened = false;
+      deps.filesAllowlist = () => {
+        if (!reopened) { reopened = true; void repo.update({ qitemId: local, actorSession: "dev-impl@lab", reopen: true, state: "in-progress", transitionNote: "Not done yet." }); }
+        return [{ name: "workspace", canonicalPath: root }];
+      };
+      await pass(b.id);
+      // Red before: the reopened close went, image and all.
+      expect(hub.closes).toBe(0);
+      expect(hub.closeFiles.has("hub-r9")).toBe(false);
+      await repo.update({ qitemId: local, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "A new answer, no picture." });
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      // The answer is the item's resolution as the queue holds it after the second close (it keeps the first close's words above).
+      expect(hub.items.get("hub-r9")).toMatchObject({ state: "done", resolution: repo.getById(local)!.resolution });
+      expect(hub.items.get("hub-r9")!.resolution).toContain("A new answer, no picture.");
+      expect(hub.closeFiles.get("hub-r9")).toBeUndefined();
+    });
+
+    it("a close replaced while the pass waits on the hub, by one with the same words and path, sends the new close's file", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const chart = png(root, "chart.png", 100);
+      const local = await answer(b.id, "hub-r10", chart);
+      // While the pass waits on the hub (after it read the file), the seat reopens the item, replaces the image, and closes again
+      // naming the same path with no new resolution, so the queue keeps the first close's words.
+      let replaced = false;
+      hub.duringShow = async (id) => {
+        if (id !== "hub-r10" || replaced) return;
+        replaced = true;
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", reopen: true, state: "in-progress", transitionNote: "Wrong chart." });
+        png(root, "chart.png", 120);
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", evidenceRef: chart });
+      };
+      await pass(b.id);
+      // Red before: the first close's image (100 bytes) went with the answer.
+      expect(hub.closes).toBe(0);
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      const sent = hub.closeFiles.get("hub-r10")!;
+      expect(sent.map((f) => Buffer.from(f.data, "base64").length)).toEqual([120]);
+      expect(hub.items.get("hub-r10")!.resolution).toBe(repo.getById(local)!.resolution);
+    });
+
+    it("a note on a closed item after its close doesn't hold its answer back", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      const local = await answer(b.id, "hub-r11", png(root, "chart.png", 100));
+      let noted = false;
+      hub.duringShow = async (id) => {
+        if (id !== "hub-r11" || noted) return;
+        noted = true;
+        await repo.update({ qitemId: local, actorSession: "dev-impl@lab", transitionNote: "Checked the chart again." });
+      };
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closeFiles.get("hub-r11")!.map((f) => Buffer.from(f.data, "base64").length)).toEqual([100]);
+    });
+
+    it("a file name with a line break is said on one line, and the close still counts as this OpenRig's", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      await answer(b.id, "hub-l3", png(outside, "two\nlines.png"));
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.items.get("hub-l3")!.resolution)
+        .toBe("The chart is attached.\n\ntwo lines.png didn't go: it isn't in a folder shared on host-1a2b3c4d. The answer went without it.");
+      // Red before: the line held the name's break, and the readback took its own close for someone else's.
+      expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+    });
+
+    it("a close whose answer was lost still counts as this OpenRig's when its file line differs on the retry", async () => {
+      hub.takesFiles = true;
+      const b = bind();
+      await answer(b.id, "hub-l2", png(root, "chart.png", 100));
+      // The first pass can't read the hub's tool list, so the answer goes with a line saying the file didn't, and the
+      // close's result is lost.
+      hub.failToolList = true;
+      hub.loseCloseAnswer.add("hub-l2");
+      await pass(b.id);
+      expect(hub.closes).toBe(1);
+      expect(hub.items.get("hub-l2")!.resolution)
+        .toBe(`The chart is attached.\n\nchart.png didn't go: host-1a2b3c4d couldn't check whether this network takes files with answers. The answer went without it.`);
+      // The retry reads the tool list, so its own line would differ; the hub's answer is still ours.
+      hub.failToolList = false;
+      expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
+      expect(hub.closes).toBe(1);
+      // An exact match on the resolution would take it for someone else's close.
+      expect(networkClosedElsewhere(db, b.id)).toEqual([]);
+    });
   });
 
   it("a claim whose answer was lost: the next pass finds the item it holds and makes its one local item", async () => {
@@ -1155,6 +1691,24 @@ describe("network connector", () => {
     await service.stop();
     expect(existsSync(networkCredentialFile(home, b.id))).toBe(false);
     expect(lines).toEqual([`network connector: removed the credentials of ended bindings ${b.id}`]);
+  });
+
+  it("a credential that can't be removed under a long home path still records why and how to retry", async () => {
+    const { chmodSync } = await import("node:fs");
+    // The system error repeats the credential's path, so a long home fills the recorded error twice over.
+    const longHome = join(home, "h".repeat(200));
+    bindings = new NetworkBindingStore(db, longHome);
+    deps = { ...deps, bindings, home: longHome };
+    const b = bind();
+    hub.revoked = true;
+    const secrets = join(longHome, "network-secrets", b.id);
+    chmodSync(secrets, 0o500);
+    try {
+      expect(await pass(b.id)).toMatchObject({ error: "revoked" });
+      expect(bindings.get(b.id)!.lastError).toContain(`couldn't be removed (EACCES). Run \`rig network disconnect ${b.id}\` again to retry.`);
+    } finally {
+      chmodSync(secrets, 0o700);
+    }
   });
 
   it("a plain-http binding with its recorded choice is used pass after pass, and one without a choice sends no token", async () => {
@@ -3865,6 +4419,37 @@ describe("network connector", () => {
       expect(runs("hub-in-41")).toHaveLength(0);
     });
 
+    it("a tool list the hub can't serve doesn't stop a close that names a file: it lands without the file and says why, and the answers are still read", async () => {
+      hub.takesFiles = true;
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "openrig-answer-c1-")));
+      try {
+        deps.filesAllowlist = () => [{ name: "workspace", canonicalPath: root }];
+        const chart = join(root, "chart.png");
+        writeFileSync(chart, Buffer.concat([PNG_SIGNATURE, Buffer.alloc(32, 7)]));
+        const b = bind();
+        hub.add("hub-in-f1");
+        await pass(b.id);
+        const [local] = runs("hub-in-f1");
+        await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done.", evidenceRef: chart });
+        const hubId = networkHubRequestId(b, "req-f1");
+        expect((await send(b.id, "req-f1")).state).toBe("sent");
+        answer(hubId, { state: "done", closureReason: "no-follow-on", resolution: "Reviewed." });
+        hub.failToolList = true;
+        await pass(b.id);
+        // Red before: the failed tool list ended reporting at this close, and the answer below was never read.
+        expect(hub.items.get("hub-in-f1")).toMatchObject({ state: "done",
+          resolution: `Done.\n\nchart.png didn't go: host-1a2b3c4d couldn't check whether this network takes files with answers. The answer went without it.` });
+        expect(hub.closeFiles.has("hub-in-f1")).toBe(true);
+        expect(hub.closeFiles.get("hub-in-f1")).toBeUndefined();
+        expect(repo.listTransitions(local!.qitemId).at(-1)!.transitionNote)
+          .toBe("The answer went without chart.png: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.");
+        expect(hub.items.get("hub-in-f1")!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
+        expect(repo.getById("req-f1")).toMatchObject({ state: "done", resolution: "Reviewed." });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it("a new request whose create the hub refuses with 401 is refused: nothing was ever accepted; refused already at the peer's lookup, nothing is recorded", async () => {
       const b = bind();
       // The credential is refused at the create: the peer's lookup, the first connection, got through.
@@ -4083,6 +4668,41 @@ describe("network connector", () => {
       expect(await pass(direct.id)).toMatchObject({ error: "revoked" });
       expect(bindings.get(direct.id)).toMatchObject({ state: "revoked", awaitingReconnectAt: null });
       expect(bindings.listed()).toEqual([]);
+    });
+
+    it("an account binding whose refused key can't be removed isn't told to disconnect: it keeps waiting, and the sweep removes the key", async () => {
+      const { chmodSync } = await import("node:fs");
+      const b = enrolled(podSeat("dev", "alex"), IDS);
+      hub.revoked = true;
+      const secrets = join(home, "network-secrets", b.id);
+      chmodSync(secrets, 0o500);
+      try {
+        expect(await pass(b.id)).toMatchObject({ error: "revoked" });
+      } finally {
+        chmodSync(secrets, 0o700);
+      }
+      // `rig network disconnect` would end the wait, and with it the owner's Reconnect.
+      const { lastError } = bindings.get(b.id)!;
+      expect(lastError).toContain("couldn't be removed (EACCES). It still waits for its owner's Reconnect, and OpenRig retries the removal by itself.");
+      expect(lastError).not.toContain("rig network disconnect");
+      expect(bindings.sweepCredentials()).toEqual({ removed: [b.id], failed: [] });
+      expect(existsSync(networkCredentialFile(home, b.id))).toBe(false);
+      expect(bindings.get(b.id)).toMatchObject({ state: "disconnected", awaitingReconnectAt: expect.any(String) });
+    });
+
+    it("a refusal that arrives after a disconnect doesn't say the binding still waits when its key can't be removed", async () => {
+      const { chmodSync } = await import("node:fs");
+      const b = enrolled(podSeat("dev", "alex"), IDS);
+      const secrets = join(home, "network-secrets", b.id);
+      chmodSync(secrets, 0o500);
+      try {
+        const retry = expect.objectContaining({ code: "credential_cleanup_failed", message: expect.stringContaining(`Run \`rig network disconnect ${b.id}\` again to retry.`) });
+        expect(() => bindings.disconnect(b.id)).toThrow(retry);
+        expect(() => bindings.awaitReconnect(b.id, "refused")).toThrow(retry);
+        expect(bindings.get(b.id)!.awaitingReconnectAt).toBeNull();
+      } finally {
+        chmodSync(secrets, 0o700);
+      }
     });
 
     it("takes the work addressed to its connection, never work at its address for another connection, and says when the hub sends work without connection ids", async () => {
