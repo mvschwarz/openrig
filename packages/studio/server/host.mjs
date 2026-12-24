@@ -438,6 +438,10 @@ export function appReadme(cfg, id, { readFile = (f) => fs.readFileSync(f), stat 
   }
   return { ok: false, code: "none" };
 }
+/** The shell contract's two frame rules an app may declare (shell-protocol.md, "Surface lifecycle"): unmountOnBlur (its frame goes when
+ *  another app is shown, and starts again on return) and popout (it opens in a new tab, never in a frame). Read from its manifest row,
+ *  at the top or under "surface"; only a true is passed on. */
+export const frameRules = (m) => Object.fromEntries(["unmountOnBlur", "popout"].filter((k) => m?.[k] === true || m?.surface?.[k] === true).map((k) => [k, true]));
 export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")) {
   if (!cfg.studioDir) return null;
   const j = (f) => { try { return JSON.parse(readFile(f)); } catch { return null; } };
@@ -505,7 +509,7 @@ export function registeredApps(cfg, readFile = (f) => fs.readFileSync(f, "utf8")
     // The team made it: installed under <studioDir>/extensions/apps (where a lead's install-app puts its apps) or one of the team's mounted
     // extensions, and not a shipped built-in the profile keeps. Shipped surfaces carry no field.
     const made = (fromExtension || team.has(id)) && !(shipped.has(id) && kept.has(id) && !fromExtension);
-    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}) });
+    out.push({ id: String(id), name: String(m?.name ?? id), sub: String(m?.summary ?? ""), folder: String(m?.category ?? ""), ...(cfg.sdkRuntime && surface ? { frame: surface } : {}), ...(m ? {} : { sub: "Its description couldn't be read" }), ...appMark(m), ...(made ? { made: true } : {}), ...(readmeNameOf(m) ? { readme: true } : {}), ...frameRules(m) });
   }
   return out;
 }
@@ -2619,7 +2623,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       let b = null; try { b = JSON.parse(await readBody(req, 256 * 1024) || "{}"); } catch { b = null; }
       if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, why: "Send the app contract's request as a JSON object." });
       // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+      // A mark names its agent (the contract's optional `by`): this seat goes on each agent mark that has none yet; a mark that has one keeps it.
+      const records = verb === "annotations" && Array.isArray(b.records)
+        ? { records: b.records.map((/** @type {any} */ r) => (r && typeof r === "object" && r.source === "agent" && !(typeof r.by === "string" && r.by) ? { ...r, by: seat } : r)) } : {};
+      body = JSON.stringify({ ...b, ...records, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
@@ -2977,7 +2984,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // The team made it (registeredApps): Home's Today lists only these.
             ...(x.made === true ? { made: true } : {}),
             // It ships an About page (its README): the card's About link and the open app's About button.
-            ...(x.readme === true ? { readme: true } : {}) };
+            ...(x.readme === true ? { readme: true } : {}),
+            // Its frame rules (frameRules): the Apps place drops its frame when another app is shown, or opens it in a new tab.
+            ...(x.unmountOnBlur === true ? { unmountOnBlur: true } : {}), ...(x.popout === true ? { popout: true } : {}) };
         }),
           archive: arch.ok ? { state: "available" } : { state: "unknown", why: arch.why },
           ...(appsList.length ? {} : { why: "No apps are registered on this machine yet." }) });
@@ -3532,11 +3541,12 @@ export function attachHost(server, handler) {
 // Plus the few root-level files the shipped app pages load by absolute path (/signal.js came back as Studio's own page,
 // a module MIME error). An exact list, never a pattern: Studio's own routes stay Studio's. /team/ (Herdr) and /terminal/ (the Terminal
 // app's ttyd) are the SDK's terminal pages; their sockets go through teamUpgrade and shellUpgrade.
-export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/surfaces.json", "/canvas-license.json"]);
+// /annotations.js and /annotations.css are the SDK's annotation layer, which Apps mounts over the open app (web/places/apps/annotations-host.mjs).
+export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/annotations.js", "/annotations.css", "/surfaces.json", "/canvas-license.json"]);
 // /api/studio/place is the SDK's (it holds the verified role, the label, the account link and the desktop): Apps pages framed here ask for
 // it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours, and so are
 // /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
-export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
+export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer|annotations)\.js$|annotations\.css$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */

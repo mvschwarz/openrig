@@ -30,6 +30,10 @@ export const AWORDS = Object.freeze({
   // About this app: its README, how to get the most out of it (only where the app ships one).
   about: "About", aboutKind: "About", aboutNone: "This app has no About page here.", aboutTooLarge: "This app’s About page is too large to show here.",
   aboutUnread: "Its About page couldn’t be read just now.",
+  // An agent's conversation beside the open app (the drawer): "Talk to <name>", or a choice when no one in particular was asked for.
+  chatKind: "Talk to", chatPick: "an agent", chatPickLine: "Who would you like to talk to?", chatNone: "No agent here has a conversation to show yet.",
+  chatUnread: "Your agents couldn’t be read just now.", chatNoConv: (/** @type {string} */ name) => `${name}’s conversation isn’t available here.`,
+  chatOpenPage: "Open its page", openApp: (/** @type {string} */ name) => `Open ${name}`,
 });
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
 
@@ -67,27 +71,58 @@ const ARCHIVE_UNKNOWN = "The archive list couldn’t be read. Some apps may appe
 //   - window.top.__collabShellPanel, the classic shell's one operator panel ("Say hello", "Ask your operator"), becomes the lead's
 //     conversation. There's no introduction to request (no begin()), so the person says hello there; Set up ticks on the lead's reply.
 // The SDK's header contract (contract/shell-protocol.md, "The header splits in half", "at most SIX actions"): an app
-// DECLARES its half of the header with {t:"header", title?, crumb?, actions?:[{id,label,on?}]}; the shell renders it and returns a click as
-// {t:"header-action", id}. Every field is optional and an absent one keeps the default (the manifest's name and hint); an absent crumb is not
-// an empty one. More than six actions: the first six show, a console warning names the dropped ids, and {t:"header-overflow"} goes back.
+// DECLARES its half of the header with {t:"header", title?, crumb?, actions?:[{id,label,on?,title?,disabled?}]}; the shell renders it and
+// returns a click as {t:"header-action", id}. Every field is optional and an absent one keeps what the app declared before (mergeHeader), else
+// the default (the manifest's name and hint); an absent crumb is not an empty one. An action's title is its tooltip; a disabled one shows
+// but can't be pressed. More than six actions: the first six show, a console warning names the dropped ids, and {t:"header-overflow"}
+// goes back. Only the app on screen writes the header, and a switch to another app starts from that app's own declaration.
 export const HEADER_ACTIONS_MAX = 6;
-/** A header message's state, or null if it isn't one: { title?, crumb?, actions, dropped, declared }. Malformed entries are skipped. */
+/** A header message's state, or null if it isn't one: { title?, crumb?, actions, dropped, declared }. Malformed entries are skipped. An action
+ *  carries title only when it has one and disabled only when it's true. */
 export function headerState(data) {
   if (!data || typeof data !== "object" || data.t !== "header") return null;
-  const out = /** @type {{ title?: string, crumb?: string, actions: {id: string, label: string, on: boolean}[], dropped: string[], declared: number }} */ ({ actions: [], dropped: [], declared: 0 });
+  const out = /** @type {{ title?: string, crumb?: string, actions: {id: string, label: string, on: boolean, title?: string, disabled?: true}[], dropped: string[], declared: number }} */ ({ actions: [], dropped: [], declared: 0 });
   if (typeof data.title === "string") out.title = data.title.slice(0, 120);
   if (typeof data.crumb === "string") out.crumb = data.crumb.slice(0, 200);
   const all = Array.isArray(data.actions) ? data.actions.filter((x) => x && typeof x.id === "string" && x.id && typeof x.label === "string" && x.label)
-    .map((x) => ({ id: x.id.slice(0, 64), label: x.label.slice(0, 40), on: x.on === true })) : [];
+    .map((x) => ({ id: x.id.slice(0, 64), label: x.label.slice(0, 40), on: x.on === true,
+      ...(typeof x.title === "string" && x.title ? { title: x.title.slice(0, 120) } : {}), ...(x.disabled === true ? { disabled: /** @type {true} */ (true) } : {}) })) : [];
   out.declared = all.length; out.actions = all.slice(0, HEADER_ACTIONS_MAX); out.dropped = all.slice(HEADER_ACTIONS_MAX).map((x) => x.id);
   return out;
 }
+/** An app's header so far, with a new message's fields over it: a later message with only a crumb keeps the title and actions it declared
+ *  before. Only the three header fields are kept. */
+export function mergeHeader(prev, data) {
+  const out = { t: "header" };
+  for (const k of ["title", "crumb", "actions"]) { if (data?.[k] !== undefined) out[k] = data[k]; else if (prev?.[k] !== undefined) out[k] = prev[k]; }
+  return out;
+}
 
-/** Where an app's open-surface message goes: { app } for a listed app, { missing } otherwise, null if it isn't one. */
+// Open an app at a place (the contract's open-surface hash): '#' then letters, digits and %._~!*'()=&-, at most 1024 characters in all. Never a
+// URL, a query or markup; anything else is ignored.
+const PLACE = /^#[A-Za-z0-9%._~!*'()=&-]{0,1023}$/;
+/** The place an open-surface message asks for: the fragment when it's a safe one, else null. */
+export const fragmentOf = (h) => (typeof h === "string" && PLACE.test(h) ? h : null);
+/** An app's frame address at a place (its own fragment replaced), or as it is without one. */
+export const atPlace = (src, place) => (place ? String(src ?? "").split("#")[0] + place : String(src ?? ""));
+/** Where an app's open-surface message goes: { app, hash? } for a listed app, { missing } otherwise, { ignored: why } for a place that
+ *  isn't a safe fragment (the whole message is ignored, as the contract says), null if it isn't one. */
 export function surfaceTarget(apps, data) {
   if (!data || typeof data !== "object" || data.t !== "open-surface") return null;
   const id = String(data.id ?? "");
-  return (apps ?? []).some((x) => x.id === id) ? { app: id } : { missing: id };
+  if (!(apps ?? []).some((x) => x.id === id)) return { missing: id };
+  if (data.hash === undefined) return { app: id };
+  const hash = fragmentOf(data.hash);
+  return hash ? { app: id, hash } : { ignored: "the place isn't a safe fragment ('#' then letters, digits and %._~!*'()=&-, at most 1024)" };
+}
+// Each kind of refusal is said once in the console, not on every message.
+const saidOnce = new Set();
+const warnOnce = (why) => { if (!saidOnce.has(why)) { saidOnce.add(why); console.warn(`Apps: open-surface ignored: ${why}`); } };
+
+/** The agent an app's {t:"open-agent", seat?} (or its Talk to) opens beside it: the seat it names, else the app's keeper, else this Studio's
+ *  lead. A seat this Studio doesn't list still opens the conversation, with no one picked (chatOf). "-" when there's no one to name. */
+export function chatRef(seat, app, lead) {
+  return typeof seat === "string" && seat.trim() ? seat.trim().slice(0, 200) : app?.by || lead || "-";
 }
 /** The project app's sign-in round trip: the SDK project-app server's existing
  *  /_openrig/auth-return completes the app's sign-in at TOP level on the app's own host, then 303s back to <studio origin>/?s=<app> (only to the
@@ -119,6 +154,111 @@ export function appFor(apps, key, { returning = false } = {}) {
 export function operatorPanel(ctx) {
   return { ready: Promise.resolve(), roster: () => ({ defaults: { "*": ctx.lead } }),
     openOn: async () => { if (!ctx.lead) return false; ctx.go(ctx.href({ agent: ctx.lead })); return true; } };
+}
+
+/** An app's frame, as it's drawn in the open app or kept in the stage. */
+const frameTpl = (a, src) => html`<iframe title=${a.name} src=${src} allow=${a.own ? "clipboard-read; clipboard-write" : nothing} style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>`;
+/** Move an open frame to a place: its own page's fragment, without a reload (replace, so the frame adds no history entry of its own). A frame
+ *  this page can't reach into (another origin), or one still loading, gets the address with the place instead. */
+export function placeFrame(f, src, place) {
+  try {
+    const w = f.contentWindow, cur = String(w.location.href).split("#")[0];
+    if (cur === "about:blank") throw new Error("not loaded");
+    w.location.replace(cur + place);
+  } catch { f.src = atPlace(src, place); }
+}
+// What each open app declared for its half of the header (mergeHeader), so a kept app that declared once on load keeps its header when the
+// person comes back to it. It goes with the app's frame.
+const declared = new Map();
+/** The frames of the apps opened in this visit to Apps, kept in one stage element: an app's frame is made on its first open and kept (hidden)
+ *  when another is shown, so it keeps its state and keeps polling for what an agent asks of it. The contract's opt-out: an app with
+ *  unmountOnBlur loses its frame when another is shown, and starts again on its return. make(a, src) makes a frame element.
+ *  @param {HTMLElement} stage @param {(a: any, src: string) => HTMLIFrameElement} make */
+export function frameStage(stage, make) {
+  /** @type {Map<string, { el: HTMLIFrameElement, frame: string, unmount: boolean }>} */ const frames = new Map();
+  const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); };
+  return {
+    stage, frames, drop,
+    frameOf: (/** @type {string} */ id) => frames.get(id)?.el ?? null,
+    /** Whether a window is one of these frames' own. */
+    owns: (/** @type {any} */ win) => !!win && [...frames.values()].some((f) => f.el.contentWindow === win),
+    /** Show this app's frame (made now, at the place if one is asked for; or kept, moved to the place) and hide the rest. -> { el, isNew } */
+    show(/** @type {any} */ a, /** @type {string | null} */ place = null) {
+      for (const [id, f] of [...frames]) if (id !== a.id && f.unmount) drop(id);
+      let f = frames.get(a.id), isNew = false;
+      if (f && f.frame !== a.frame) { drop(a.id); f = undefined; }   // the host frames it at another address now
+      if (!f) {
+        const el = make(a, atPlace(a.frame, place)); stage.append(el);
+        f = { el, frame: a.frame, unmount: a.unmountOnBlur === true }; frames.set(a.id, f); isNew = true;
+      } else if (place) placeFrame(f.el, a.frame, place);
+      for (const [id, x] of frames) x.el.hidden = id !== a.id;
+      return { el: f.el, isNew };
+    },
+    /** None shown (the Apps page, or an app with no frame here): the kept ones wait hidden; the ones that asked to be dropped go. */
+    hideAll() { for (const [id, f] of [...frames]) { if (f.unmount) drop(id); else f.el.hidden = true; } },
+    /** Apps this Studio no longer lists, or frames at another address now, lose their frames. */
+    prune(/** @type {any[]} */ apps) {
+      const now = new Map((apps ?? []).filter((x) => x?.frame).map((x) => [x.id, x.frame]));
+      for (const [id, f] of [...frames]) if (now.get(id) !== f.frame) drop(id);
+    },
+    clear() { for (const id of [...frames.keys()]) drop(id); stage.remove(); },
+  };
+}
+/** @type {ReturnType<typeof frameStage> | null} */ let kept = null;
+/** The stage for an open app's frame: one element beside the main area (after .vmain), because the shell redraws the main area on every
+ *  address and a frame taken out of the page loses its state. Laid over the open app's frame area (follow). Null where there's no main area
+ *  to sit beside; the frame is then drawn in place, as before. @param {HTMLElement} el */
+function keptStage(el) {
+  const host = /** @type {HTMLElement | null} */ (el.closest?.(".vmain") ?? null); if (!host?.parentElement) return null;
+  if (kept?.stage.isConnected && kept.stage.parentElement === host.parentElement) return kept;
+  kept?.clear();
+  const doc = el.ownerDocument, stage = doc.createElement("div"); stage.className = "ap-stage"; stage.style.left = stage.style.top = "0px"; host.after(stage);
+  return (kept = frameStage(stage, (a, src) => { const box = doc.createElement("div"); render(frameTpl(a, src), box); return /** @type {HTMLIFrameElement} */ (box.querySelector("iframe")); }));
+}
+/** Keep the stage over the open app's frame area (ph) while it's shown: its size and place follow the page's layout (the window, the sidebar,
+ *  the conversation beside it, a note above it). Measured against where the stage really is (it starts at its box's corner, 0 0), so it
+ *  holds whatever box it's placed in.
+ *  @param {HTMLElement} stage @param {HTMLElement} ph @param {AbortSignal} signal */
+function follow(stage, ph, signal) {
+  const s = stage.style;
+  const sync = () => {
+    if (signal.aborted || !ph.isConnected) return;
+    const r = ph.getBoundingClientRect(), o = stage.getBoundingClientRect();
+    s.left = `${(parseFloat(s.left) || 0) + r.left - o.left}px`; s.top = `${(parseFloat(s.top) || 0) + r.top - o.top}px`; s.width = `${r.width}px`; s.height = `${r.height}px`;
+  };
+  sync();
+  const ro = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : null; ro?.observe(ph);
+  globalThis.addEventListener?.("resize", sync, { signal });
+  ph.closest(".vmain")?.addEventListener("scroll", sync, { signal, passive: true });
+  signal.addEventListener("abort", () => ro?.disconnect(), { once: true });
+}
+// A place asked for by an app's open-surface, for the app it opens (read once by that app's next draw).
+/** @type {{ id: string, hash: string } | null} */ let wantPlace = null;
+// A popout app opened from a click (its new tab) isn't opened again by a redraw of the same page a moment later.
+let popped = { id: "", at: 0 };
+// The annotation layer (another module; this place works without it): loaded once, on the first open app.
+/** @type {Promise<any> | null} */ let annotations = null;
+const annotationsHost = () => (annotations ??= import("./annotations-host.mjs").catch(() => null));
+/** Tests: the annotation module this place loads (a stand-in), or null to load the real one again. */
+export const _useAnnotations = (/** @type {any} */ mod) => { annotations = mod ? Promise.resolve(mod) : null; };
+/** The frame messages that belong to the annotation layer: passed to it from the app on screen, nothing else done with them. */
+const LAYER_MESSAGES = new Set(["annotation-context", "annotation-target", "annotation-refresh", "open-markup"]);
+
+/** An agent's conversation beside an open app (the drawer's app-agent peek), from this Studio's agents: { head, agent, canSend } when ref is
+ *  one of them, else { head, tpl }: a choice of the agents that keep a conversation (an unknown seat opens it with no one picked, never an
+ *  error), or why there's none. Null if aborted. */
+export async function chatOf(ref, ctx, signal) {
+  const r = await Promise.resolve(ctx.api("/api/studio/agents", { signal })).catch(() => null); if (signal?.aborted) return null;
+  const pickHead = { kind: AWORDS.chatKind, name: AWORDS.chatPick };
+  if (!r || r.ok === false || !Array.isArray(r.agents)) return { head: pickHead, tpl: html`<p class="v2-sub" role="status" data-app-chat-unread>${AWORDS.chatUnread}</p>` };
+  const a = r.agents.find((/** @type {any} */ x) => x?.id === ref);
+  if (a && a.capabilities?.conversation) return { head: { kind: AWORDS.chatKind, name: a.name ?? a.id, fullHref: ctx.href({ agent: a.id }) }, agent: a, canSend: r.canSend === true };
+  if (a) return { head: { kind: AWORDS.chatKind, name: a.name ?? a.id, fullHref: ctx.href({ agent: a.id }) },
+    tpl: html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNoConv(a.name ?? a.id)} <a class="or-link" href=${ctx.href({ agent: a.id })}>${AWORDS.chatOpenPage}</a></p>` };
+  const can = r.agents.filter((/** @type {any} */ x) => x?.capabilities?.conversation);
+  return { head: pickHead, tpl: can.length
+    ? html`<div class="ap-chatpick" data-app-chat-pick><p class="v2-sub">${AWORDS.chatPickLine}</p>${repeat(can, (/** @type {any} */ x) => x.id, (/** @type {any} */ x) => html`<button class="or-btn small" type="button" data-app-chat-agent=${x.id} @click=${() => ctx.peek?.({ kind: "app-agent", ref: x.id })}>${x.name ?? x.id}</button>`)}</div>`
+    : html`<p class="v2-sub" role="status" data-app-chat-none>${AWORDS.chatNone}</p>` };
 }
 
 /** What a card says under the name: the summary; the product app's own note when its summary only repeats its group. */
@@ -156,8 +296,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
   href(r = {}) { return r.app ? `/${encodeURIComponent(r.app)}` : ""; },
   // About this app: its README in the Studio's one drawer, beside whatever is open (?peek=app-about:<id>). Markdown is rendered
   // escape-first, as Files renders it, with no links into this machine's files or apps (it's the app's text, not the person's).
-  peekKinds: ["app-about"],
+  // Talk to <keeper> (and an app's own open-agent): that agent's conversation in the same drawer, beside the app, so the person talks to it
+  // while it changes the app (?peek=app-agent:<agent id>). It's the Agents page's own Conversation, not a second chat. The drawer leaves
+  // the page as it is, so the app's frame keeps running; at desktop width the app gives the drawer its room (studio.css), and on a phone the
+  // drawer is a sheet whose Close goes back to the app.
+  peekKinds: ["app-about", "app-agent"],
   async peek(el, target, ctx, signal) {
+    if (target?.kind === "app-agent") {
+      const v = await chatOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;
+      if (!v.agent) { render(v.tpl, el); return v.head; }
+      const agents = await import("../agents/index.mjs"); if (signal.aborted) return null;
+      const box = el.ownerDocument.createElement("div"); box.className = "ap-chat"; box.dataset.appChat = v.agent.id; el.replaceChildren(box);
+      await agents.conversation(box, v.agent, {}, ctx, signal, { canSend: v.canSend });   // its first read; a failure is the drawer's to say
+      return signal.aborted ? null : v.head;
+    }
     const v = await aboutOf(String(target?.ref ?? ""), ctx, signal); if (!v || signal.aborted) return null;
     render(v.tpl, el);
     return v.head;
@@ -197,15 +349,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // The shell marks a /?s=<app> return for this place (web/shell/app.mjs boot). Read and cleared FIRST, before any await, so an aborted or
     // failed draw can never leave it for a later ordinary visit to /apps/<that id>.
     const mark = ctx.store.get("return"); if (mark !== null) ctx.store.set("return", null);
+    // A place an app asked to open another app at (open-surface's hash): read and cleared here too, so only this draw can use it.
+    const want = wantPlace; wantPlace = null;
+    // Leaving Apps for another place lets the kept frames go (they're kept only while the person stays in Apps).
+    signal.addEventListener("abort", () => { if (kept && !/^\/apps(\/|$)/.test(globalThis.location?.pathname ?? "")) { kept.clear(); kept = null; } }, { once: true });
     const head = html`<header class="v2-head"><div class="v2-headtext"><h1 class="v2-title">${AWORDS.title}</h1></div></header>`;
     const { apps, why, archive, failed } = await list(ctx, signal); if (signal.aborted) return;
-    if (failed) { fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${LOAD_FAILED}</p><button class="or-btn small ap-again" type="button" data-apps-again="1">Check again</button></div>`); /** @type {HTMLButtonElement} */ (el.querySelector("[data-apps-again]")).onclick = () => ctx.go(location.pathname + location.search, { replace: true }); return; }
+    if (failed) { kept?.hideAll(); fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${LOAD_FAILED}</p><button class="or-btn small ap-again" type="button" data-apps-again="1">Check again</button></div>`); /** @type {HTMLButtonElement} */ (el.querySelector("[data-apps-again]")).onclick = () => ctx.go(location.pathname + location.search, { replace: true }); return; }
+    kept?.prune(apps);
     // The place: every live app as a card.
-    if (!route.app) { fresh(el, apps.length ? placeTpl({ apps, href: (key) => ctx.href({ app: key }), aboutHref: (a) => ctx.href({ app: "", peek: { kind: "app-about", ref: a.id } }) }) : html`<div class="v2-page ap-page">${head}${emptyTpl(ctx)}</div>`); return; }
+    if (!route.app) { kept?.hideAll(); fresh(el, apps.length ? placeTpl({ apps, href: (key) => ctx.href({ app: key }), aboutHref: (a) => ctx.href({ app: "", peek: { kind: "app-about", ref: a.id } }) }) : html`<div class="v2-page ap-page">${head}${emptyTpl(ctx)}</div>`); return; }
     const returning = mark === route.app;
     const a = appFor(apps, route.app, { returning });
-    if (a && keyOf(a, apps) !== route.app) { ctx.go(ctx.href({ app: keyOf(a, apps) }), { replace: true }); return; }   // its own address
-    if (!a) { fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${why || AWORDS.gone}</p></div>`); return; }
+    if (a && keyOf(a, apps) !== route.app) { if (want) wantPlace = want; ctx.go(ctx.href({ app: keyOf(a, apps) }), { replace: true }); return; }   // its own address
+    if (!a) { kept?.hideAll(); fresh(el, html`<div class="v2-page ap-page">${head}<p class="v2-sub">${why || AWORDS.gone}</p></div>`); return; }
     // A project app on its own origin can't finish its sign-in inside the frame (a blank frame used to show until
     // 'Sign in to …' was clicked). As the SDK shell does (shell.html projectAuth), the first open in this tab makes the round trip
     // at top level by itself, once per app per tab, and comes back here signed in. No sessionStorage: no automatic trip. Only where navigation
@@ -225,40 +382,90 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
     const by = a.by ? short(a.by) : "";
-    fresh(el, html`<div class="ap-open"><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
-      by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span>${
+    // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running.
+    const talkHref = by ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: a.by } }) : "";
+    // An app that asks to open in its own tab (the contract's popout) has no frame here: its page says so, with the way to open it.
+    const popout = a.popout === true ? String(a.url || a.frame || "") : "";
+    // The place this draw opens the app at: one its own open-surface asked for (wantPlace), for this app only.
+    const place = want?.id === a.id ? want.hash : null;
+    // Its frame, kept in the stage beside the page (frameStage) so it outlives a switch to another app; drawn in place only where there's
+    // no stage (no main area to sit beside).
+    const st = a.frame && !popout ? keptStage(el) : null;
+    if (!st) kept?.hideAll();
+    fresh(el, html`<div class="ap-open" data-staged=${st ? "" : nothing}><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
+      by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      by ? html`<a class="or-btn small" href=${ctx.href({ agent: a.by })} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}${
+      by ? html`<a class="or-btn small" href=${talkHref} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        by ? html`<a role="menuitem" href=${ctx.href({ agent: a.by })} data-app-talk-menu>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
+        by ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
-      a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${a.frame ? html`<iframe title=${a.name} src=${a.frame} allow=${a.own ? "clipboard-read; clipboard-write" : nothing} style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>` : html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
-    el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); if (f) { f.style.colorScheme = "normal"; f.src = a.frame; } });
+      a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
+      !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
+      : popout ? html`<p class="v2-sub ap-empty" data-app-popout>${AWORDS.ownTab} <a class="or-link" href=${popout} target="_blank" rel="noopener">${AWORDS.openApp(a.name)}</a></p>`
+      : st ? nothing : frameTpl(a, atPlace(a.frame, place))}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
+    // Opened by a click (a card, the sidebar, a link): the new tab opens now, as the click asked; a redraw of this page or a visit by
+    // Back or a reload never opens one by itself.
+    if (popout && globalThis.navigator?.userActivation?.isActive && !(popped.id === a.id && Date.now() - popped.at < 10_000)) {
+      popped = { id: a.id, at: Date.now() }; globalThis.open?.(popout, "_blank", "noopener");
+    }
+    let frame = /** @type {HTMLIFrameElement | null} */ (null), isNew = false;
+    if (st) {
+      ({ el: frame, isNew } = st.show(a, place));
+      follow(st.stage, /** @type {HTMLElement} */ (el.querySelector(".ap-frame")), signal);
+    } else { frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); isNew = true; }
+    el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = frame; if (f) { f.style.colorScheme = "normal"; f.src = a.frame; } });
+    el.querySelector("[data-app-talk-menu]")?.addEventListener("click", (e) => /** @type {HTMLElement} */ (e.target)?.closest?.("details")?.removeAttribute("open"));
     const btn = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn")), msg = el.querySelector("#archmsg");
-    const frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe"));
     // No white flash while an app loads: until its page arrives the frame is transparent over the theme's background (a loading page has
     // the normal colour scheme, and a dark frame around it would paint it an opaque white). Once loaded, the frame takes the page's dark
     // scheme again, so an app that doesn't say it's dark still gets the white page it was drawn on, and a dark app shows its own colours.
-    frame?.addEventListener("load", () => { frame.style.colorScheme = ""; });
+    // A kept frame already has its listener.
+    if (isNew) frame?.addEventListener("load", () => { frame.style.colorScheme = ""; });
+    // The annotation layer, once loaded (below): the app on screen's annotation messages go to it.
+    let layer = /** @type {any} */ (null);
     if (frame && !a.own) {   // the project app is another origin and never speaks to the shell
       const titleEl = el.querySelector("#apptitle"), crumbEl = el.querySelector("#appcrumb"), actionsEl = el.querySelector("#appactions");
       const reply = (m) => frame.contentWindow?.postMessage(m, location.origin);
+      const drawHead = (/** @type {NonNullable<ReturnType<typeof headerState>>} */ h) => {
+        titleEl.textContent = h.title ?? a.name; crumbEl.textContent = h.crumb !== undefined ? h.crumb : (a.sub ?? "");
+        render(html`${repeat(h.actions, (x) => x.id, (x) => html`<button class="or-btn small" type="button" data-header-action=${x.id} title=${x.title ?? nothing} ?disabled=${x.disabled === true} aria-pressed=${x.on ? "true" : nothing} @click=${() => reply({ t: "header-action", id: x.id })}>${x.label}</button>`)}`, actionsEl);
+      };
+      // This page starts with no app actions (the last app's are gone with its page), then what this app declared before, if it did.
+      if (declared.has(a.id)) drawHead(headerState(declared.get(a.id)));
+      // Only this Studio's own app frames are heard: any of them may open an app; only the one on screen writes the header or the rest.
+      const ours = (/** @type {any} */ w) => (st ? st.owns(w) : w === frame.contentWindow);
       const onMsg = (e) => {
+        if (e.origin !== location.origin || !ours(e.source) || !e.data || typeof e.data !== "object") return;
+        const to = surfaceTarget(apps, e.data);
+        if (to) {
+          if (to.ignored) { warnOnce(to.ignored); return; }
+          const t = to.app ? apps.find((x) => x.id === to.app) : null;
+          if (!t) { msg.textContent = "That app isn’t available on this machine."; return; }
+          if (t.popout === true) { globalThis.open?.(atPlace(t.url || t.frame, to.hash ?? null), "_blank", "noopener"); return; }
+          if (t.id === a.id) { if (to.hash) placeFrame(frame, a.frame, to.hash); return; }   // already on screen: only its place moves
+          if (to.hash) wantPlace = { id: t.id, hash: to.hash };
+          ctx.go(ctx.href({ app: keyOf(t, apps) }));
+          return;
+        }
         if (e.source !== frame.contentWindow || e.origin !== location.origin) return;
         const h = headerState(e.data);
         if (h) {
-          titleEl.textContent = h.title ?? a.name; crumbEl.textContent = h.crumb !== undefined ? h.crumb : (a.sub ?? "");
-          render(html`${repeat(h.actions, (x) => x.id, (x) => html`<button class="or-btn small" type="button" data-header-action=${x.id} aria-pressed=${x.on ? "true" : nothing} @click=${() => reply({ t: "header-action", id: x.id })}>${x.label}</button>`)}`, actionsEl);
+          const m = mergeHeader(declared.get(a.id), e.data); declared.set(a.id, m); drawHead(headerState(m));
           if (h.dropped.length) {
             console.warn(`${a.name}: the header shows at most ${HEADER_ACTIONS_MAX} actions; dropped ${h.dropped.join(", ")}`);
             reply({ t: "header-overflow", limit: HEADER_ACTIONS_MAX, declared: h.declared, dropped: h.dropped });
           }
           return;
         }
-        const to = surfaceTarget(apps, e.data); if (!to) return;
-        if (to.app) ctx.go(ctx.href({ app: to.app })); else msg.textContent = "That app isn’t available on this machine.";
+        // Its agent's conversation beside it, in the drawer (already open on that agent: nothing to do).
+        if (e.data.t === "open-agent") {
+          const ref = chatRef(e.data.seat, a, ctx.lead);
+          if (new URL(location.href).searchParams.get("peek") !== `app-agent:${ref}`) ctx.peek?.({ kind: "app-agent", ref });
+          return;
+        }
+        if (LAYER_MESSAGES.has(e.data.t)) layer?.message?.(e.data, e.source);
       };
       window.addEventListener("message", onMsg);
       // The classic shell's property is the panel's PROMISE (Set up does `await window.top.__collabShellPanel`, never calls it).
@@ -293,6 +500,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     const btn2 = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn2"));
     if (btn2) btn2.onclick = () => { if (!btn.disabled) btn.click(); };   // the menu's Archive is the row's Archive
+    // The annotation layer, over the frame on screen: its MARKUP toggle goes in the header's slot. A missing or failing layer leaves the app
+    // as it is. It's attached for this page and let go when the page goes. The page is drawn without waiting for it.
+    if (frame) void (async () => {
+      const mod = await annotationsHost(); if (signal.aborted || typeof mod?.attachAnnotations !== "function") return;
+      // The layer draws its button into the slot it's handed (this page's; a new page hands a new one).
+      const slot = /** @type {HTMLElement | null} */ (el.querySelector("#appmarkup"));
+      const onMarkupButton = (/** @type {(el: HTMLElement | null) => void} */ draw) => { draw(slot); };
+      try {
+        const made = await mod.attachAnnotations({ stage: st ? st.stage : el.querySelector(".ap-frame"), frameOf: (/** @type {string} */ id) => (st ? st.frameOf(id) : id === a.id ? frame : null),
+          activeId: () => a.id, onMarkupButton, ctx, signal });
+        if (!made) return;
+        if (signal.aborted) { made.destroy?.(); return; }
+        layer = made; made.setActive?.(a.id);
+        signal.addEventListener("abort", () => { try { made.destroy?.(); } catch { /* the layer's own */ } }, { once: true });
+      } catch (e) { console.warn("Apps: the annotation layer couldn't start", e); }
+    })();
   },
 });
 

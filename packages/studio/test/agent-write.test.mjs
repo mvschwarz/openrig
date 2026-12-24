@@ -106,6 +106,15 @@ test("the project app's drive with no surface goes to its own surface, not its c
   assert.equal(own.seen.at(-1).body.surface, "site", "a preview with its own address: its registered surface");
 });
 
+// A mark names the agent that made it (the contract's optional `by`, stamped when the mark gets its id and kept across replacements): an
+// agent's write of a board stamps this seat on each of its own marks that has no `by` yet, and leaves every other mark as it came.
+test("annotations: each agent mark with no `by` gets this seat; a mark that has one keeps it; a person's mark is untouched", async (t) => {
+  const h = await host(t);
+  await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [
+    { id: "m1", source: "agent", note: "new" }, { id: "m2", source: "agent", by: "reviewer@team", note: "kept" }, { id: "m3", source: "human", note: "a person's" }] } });
+  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, r.by]), [["m1", SEAT], ["m2", "reviewer@team"], ["m3", undefined]]);
+});
+
 test("a runtime answer cut off after its headers is a failure, not an empty success", async (t) => {
   const h = await host(t, { cut: true });
   const r = await h.send("/api/studio/agent-write/quickstart/focus", { body: { selection: "row-3" } });
