@@ -5,6 +5,7 @@ import http from "node:http";
 import { Command } from "commander";
 import { statusCommand, type StatusDeps } from "../src/commands/status.js";
 import { DaemonClient } from "../src/client.js";
+import { DAEMON_RESTART_HINT } from "../src/daemon-restart-hint.js";
 import {
   STATE_FILE,
   type LifecycleDeps,
@@ -256,6 +257,36 @@ describe("rig status", () => {
         expect(output).toContain("  Recovered from an earlier boot failure (bootstrap_failed at 2026-10-08T12:00:00.000Z): startup gate timed out after 30s");
       } finally {
         await recovered.close();
+      }
+    });
+
+    it("a kernel that failed to boot shows the daemon's reason and the restart that boots it again, in text and --json", async () => {
+      const reason = "all node launches/startups failed — advisor.lead: tmux session \"advisor-lead@kernel\" already exists on this daemon's tmux server, started by another OpenRig home (/home/me/.openrig-a).";
+      const failed = createDaemonServer([], { available: false },
+        { code: 200, body: { kernel_state: "bootstrap_failed", detail: reason, agents: [] } }, { "/api/ps": [] });
+      const failedPort = await failed.listen();
+      try {
+        const deps = (): StatusDeps => ({
+          lifecycleDeps: mockLifecycleDeps({
+            exists: vi.fn((p: string) => p === STATE_FILE),
+            readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(runningState(failedPort)) : null)),
+            fetch: vi.fn(async () => ({ ok: true })),
+          }),
+          clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+        });
+        const run = async (args: string[]) => {
+          const program = new Command();
+          program.addCommand(statusCommand(deps()));
+          return (await captureLogs(() => program.parseAsync(["node", "rig", "status", ...args]))).join("\n");
+        };
+        const output = await run([]);
+        expect(output).toContain(`Kernel: bootstrap_failed (boots on daemon-start; distinct from daemon health)\n  ${reason}`);
+        // The kernel boots when the daemon starts: with no kernel rig left, `rig up` isn't the way back.
+        expect(output).toContain(`Next: deal with the kernel's reason above, then restart the daemon to boot the kernel again: ${DAEMON_RESTART_HINT}.`);
+        expect(output).not.toContain("Next: launch a rig");
+        expect(JSON.parse(await run(["--json"])).kernel).toMatchObject({ state: "bootstrap_failed", detail: reason });
+      } finally {
+        await failed.close();
       }
     });
 

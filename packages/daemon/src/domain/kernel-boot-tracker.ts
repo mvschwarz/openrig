@@ -87,6 +87,9 @@ export interface KernelBootTrackerDeps {
    *  shorter values; daemon startup honors the OPENRIG_KERNEL_DEGRADED_MS
    *  env override resolved by startup.ts. */
   degradedTimeoutMs?: number;
+  /** Where the boot's outcome is logged (the daemon log): a boot that fails, or doesn't reach ready in time, says so
+   *  there, with its detail. The line at startup only ever reads booting, since the boot runs in the background. */
+  log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
 export class KernelBootTracker {
@@ -233,6 +236,7 @@ export class KernelBootTracker {
       this.state = "bootstrap_failed";
       this.detail = result.errors.join("; ");
       this.failedAt = new Date().toISOString();
+      this.logOutcome("error", `kernel-boot: tracker-state=bootstrap_failed: ${this.detail}`);
       return;
     }
     // Bootstrap returned cleanly. State transitions to ready /
@@ -253,6 +257,11 @@ export class KernelBootTracker {
     this.state = "bootstrap_failed";
     this.detail = err instanceof Error ? err.message : String(err);
     this.failedAt = new Date().toISOString();
+    this.logOutcome("error", `kernel-boot: tracker-state=bootstrap_failed: ${this.detail}`);
+  }
+
+  private logOutcome(level: "warn" | "error", message: string): void {
+    try { this.deps.log?.(level, message); } catch { /* logging must never throw */ }
   }
 
   private aggregateReadinessFromAgents(
@@ -378,6 +387,9 @@ export class KernelBootTracker {
     this.degradedEmitted = true;
     this.state = "degraded";
     this.failedAt = new Date().toISOString();
+    const waited = this.deps.degradedTimeoutMs ?? 90_000;
+    this.logOutcome("warn", `kernel-boot: tracker-state=degraded: no kernel seat was ready ${waited >= 1000 ? `${Math.round(waited / 1000)} s` : `${waited} ms`} after the boot began`
+      + `${this.detail ? `: ${this.detail}` : ""}. rig ps --nodes --rig kernel shows each seat.`);
     try {
       this.deps.eventBus.emit({
         type: "kernel.agent.degraded",

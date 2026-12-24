@@ -5,6 +5,7 @@ import { DaemonClient } from "../client.js";
 import {
   getDaemonStatus,
   getDaemonUrl,
+  kernelStartupFailed,
   type LifecycleDeps,
   statusBearerChecks,
   statusGuardMessage,
@@ -14,6 +15,7 @@ import { readLifecycleDescription } from "../daemon-lifecycle-status.js";
 import { realDeps } from "./daemon.js";
 import { ConfigStore } from "../config-store.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed } from "../seat-attention.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 
 export interface StatusDeps {
   lifecycleDeps: LifecycleDeps;
@@ -131,6 +133,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       client.get<{ available: boolean }>("/api/adapters/cmux/status").catch(() => null),
       client.get<{
         kernel_state?: string;
+        detail?: string | null;
         error?: string;
         last_boot_failure?: { state: string; detail: string | null; at: string | null } | null;
         sign_in_unconfirmed?: string;
@@ -139,6 +142,9 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // The kernel started Claude while its sign-in check couldn't decide: its seats having started doesn't show they can work.
     const signInNote = kernelRes?.status === 200 && typeof kernelRes.data?.sign_in_unconfirmed === "string" && kernelRes.data.sign_in_unconfirmed
       ? kernelRes.data.sign_in_unconfirmed : null;
+    // A kernel that failed to boot, or hasn't reached ready in time, keeps the daemon's reason: the state alone doesn't say why.
+    const kernelFailure = kernelRes?.status === 200 && (kernelStartupFailed(kernelRes.data?.kernel_state) || kernelRes.data?.kernel_state === "degraded")
+      ? { detail: typeof kernelRes.data?.detail === "string" && kernelRes.data.detail ? kernelRes.data.detail : null } : null;
 
     if (json) {
       let workspaceRoot: { value: string | number | boolean; source: string } | null = null;
@@ -153,7 +159,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
       const attention = kernelRes?.status === 200 && kernelRes.data?.kernel_state && (kernelRes.data.kernel_state !== "ready" || signInNote)
         ? await checkKernelAttention(client) : null;
       const kernel = kernelRes && kernelRes.status === 200 && kernelRes.data?.kernel_state
-        ? { state: kernelRes.data.kernel_state, lastBootFailure: kernelRes.data.last_boot_failure ?? null,
+        ? { state: kernelRes.data.kernel_state, ...(kernelFailure ? { detail: kernelFailure.detail } : {}), lastBootFailure: kernelRes.data.last_boot_failure ?? null,
           ...(signInNote ? { claudeSignIn: kernelSignInConfirmed(attention?.signIn) ? "confirmed" : "unconfirmed", signInUnconfirmed: signInNote } : {}),
           ...(attention && (attention.attention.length || attention.unknown.length || attention.signIn) ? { attention } : {}) }
         : { state: kernelRes && kernelRes.status === 503 ? "not_tracked" : "unknown", lastBootFailure: null };
@@ -188,6 +194,11 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ? `Kernel: started, Claude sign-in unconfirmed (kernel_state=${kernelRes.data.kernel_state}; boots on daemon-start; distinct from daemon health)`
         : `Kernel: ${kernelRes.data.kernel_state} (boots on daemon-start; distinct from daemon health)`);
       if (signInOpen) console.log(`  ${signInNote}`);
+      if (kernelFailure) {
+        for (const line of (kernelFailure.detail ?? "The daemon recorded no reason; its log (daemon.log in the OpenRig home) has the boot's lines.").split("\n")) {
+          if (line.trim()) console.log(`  ${line.trim()}`);
+        }
+      }
       // #1042: a boot failure every kernel seat has since recovered from is history, shown apart from the state.
       const failure = kernelRes.data.last_boot_failure;
       if (failure) {
@@ -235,7 +246,10 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
     // OPR.0.3.3.04.2 (AC-1): reinforcing HINT back to the one canonical ordered
     // path - status does not re-author the sequence (that lives in `rig setup`
     // next-steps + docs/reference/getting-started.md).
-    if (rigs.length === 0) {
+    if (kernelFailure && !rigs.some((rig) => rig.name === "kernel")) {
+      // The kernel boots when the daemon starts, so a failed one comes back with a restart, not with `rig up`.
+      console.log(`\nNext: deal with the kernel's reason above, then restart the daemon to boot the kernel again: ${DAEMON_RESTART_HINT}.`);
+    } else if (rigs.length === 0) {
       console.log("\nNext: launch a rig with `rig up <rig-spec>`. Guided path: `rig setup` output or docs/reference/getting-started.md");
     }
   });

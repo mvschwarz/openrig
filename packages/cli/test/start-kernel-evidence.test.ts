@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { startCommand } from "../src/commands/start.js";
 import { DaemonClient } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import { DAEMON_RESTART_HINT } from "../src/daemon-restart-hint.js";
 import { allowFetchTarget, resetFetchAllowlist } from "./fetch-guard.js";
 
 // Keep the real waiter and HTTP path; only shorten the command's 60s test budget.
@@ -149,6 +150,14 @@ describe("rig start while daemon start restores an existing kernel", () => {
     const result = await run("bootstrap_failed");
     expect(result.errors).toContain("Cannot proceed to rig restore without a working kernel.");
     expect(result.received).not.toContain("/api/rigs/summary");
+  });
+
+  // The daemon boots its kernel when it starts: with the daemon still running, a rerun alone meets the same failed boot.
+  it("a kernel that failed to start names the daemon restart that boots it again; one that's only late keeps the rerun", async () => {
+    const failed = await run("bootstrap_failed");
+    expect(failed.errors).toContain(`Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
+    const late = await run("degraded");
+    expect(late.errors).toContain("Fix: resolve the kernel issue, then rerun: rig start");
   });
 });
 

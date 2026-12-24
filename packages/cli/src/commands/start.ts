@@ -18,6 +18,7 @@ import { shouldAutoStartDaemon } from "../daemon-reachability.js";
 import { freshSeatCommand, launchFreshSeat } from "../fresh-seat-command.js";
 import { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice, type AttentionCheck } from "../seat-attention.js";
 import { realDeps } from "./daemon.js";
+import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
 import type { StatusDeps } from "./status.js";
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
@@ -364,7 +365,10 @@ ever run). Left-out rigs don't change the exit code.
           console.error(`${terminalFailure ? "Kernel failed to start" : "Kernel did not report ready before the deadline"}: state=${kernelResult.kernelState ?? "unknown"}, detail=${detail}`);
           for (const line of lines) console.error(line);
           console.error("Cannot proceed to rig restore without a working kernel.");
-          console.error("Fix: resolve the kernel issue, then rerun: rig start");
+          // A running daemon boots its kernel only when it starts, so after a failed boot a rerun alone meets the same failure.
+          console.error(terminalFailure
+            ? `Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`
+            : "Fix: resolve the kernel issue, then rerun: rig start");
           process.exitCode = 1;
           return;
         }

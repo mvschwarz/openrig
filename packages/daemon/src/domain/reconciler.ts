@@ -8,6 +8,7 @@ import { lstartToMinTs } from "./codex-thread-id.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
+import { tmuxSessionHome } from "./tmux-server-selection.js";
 import type { Session } from "./types.js";
 
 export interface ReconcileResult {
@@ -34,6 +35,10 @@ export interface ReconcileResult {
    *  from. The tmux session is still there, but the seat's bound pane holds nothing but that shell. The session is left as
    *  it is. `pane` is the bound pane. */
   agentExited?: { sessionId: string; sessionName: string; pane: string }[];
+  /** With `home`: sessions whose name tmux shows, but whose tmux session another OpenRig home started (`home` here is that
+   *  home). Session names are the same in every home, so it isn't this home's seat: the session is read as not on this
+   *  server, so it lands in `unseen` or is detached like any other session this server doesn't show. */
+  otherHome?: { sessionId: string; sessionName: string; home: string }[];
   errors: { sessionId: string; error: string }[];
 }
 
@@ -118,7 +123,10 @@ export class Reconciler {
    *  nothing for a seat with a recorded process. Without it, an unreachable tmux counts as gone, as at boot. */
   async reconcile(
     rigId: string,
-    opts?: { nodeIds?: readonly string[]; absenceProof?: "positive" },
+    opts?: { nodeIds?: readonly string[]; absenceProof?: "positive";
+      /** This daemon's OpenRig home. A session tmux shows is checked for the home that started it (tmuxSessionHome), and
+       *  another home's same-named session isn't taken for this home's seat (`otherHome`). Startup passes it. */
+      home?: string },
   ): Promise<ReconcileResult> {
     const only = opts?.nodeIds ? new Set(opts.nodeIds) : null;
     // A seat joined with `rig attach` as an external CLI runs in someone else's program: OpenRig neither launches nor stops
@@ -139,6 +147,7 @@ export class Reconciler {
     const errors: { sessionId: string; error: string }[] = [];
     const provenAbsent: string[] = [];
     const agentExited: NonNullable<ReconcileResult["agentExited"]> = [];
+    const otherHome: NonNullable<ReconcileResult["otherHome"]> = [];
     const positive = opts?.absenceProof === "positive";
     let table: Promise<ProcessTableRow[] | null> | null = null;
     const processes = () => (table ??= this.readProcesses().catch(() => null));
@@ -208,6 +217,15 @@ export class Reconciler {
         alive = observed.state === "present";
         provenGone = observed.state === "absent" || probeShowsNoServer(observed);
         checked++;
+        // Every home names a seat's session the same way, so on a tmux server two homes share, the session tmux shows can be
+        // another home's. That one isn't this seat, and it isn't proof this seat's session is gone either.
+        if (alive && opts?.home) {
+          const started = await tmuxSessionHome((key) => this.tmuxAdapter.getSessionEnv(session.sessionName, key), opts.home);
+          if (started.owner === "other") {
+            alive = false;
+            otherHome.push({ sessionId: session.id, sessionName: session.sessionName, home: started.home });
+          }
+        }
         // A pending stop is confirmed only on proof that the session is gone, at boot too; and so is any fall when the
         // caller asked for positive proof. An unreachable socket proves nothing: the row stays as it is.
         if (!alive && !provenGone && (requested || positive)) {
@@ -308,7 +326,8 @@ export class Reconciler {
 
     return {
       checked, detached, detachedSessionIds, ...(stopsConfirmed.length ? { stopsConfirmed } : {}), unseen,
-      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent, agentExited } : {}), errors,
+      ...(positive || undetermined.length ? { undetermined } : {}), ...(positive ? { provenAbsent, agentExited } : {}),
+      ...(otherHome.length ? { otherHome } : {}), errors,
     };
   }
 }

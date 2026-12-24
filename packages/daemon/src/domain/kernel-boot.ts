@@ -94,6 +94,7 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
     sessionRegistry: deps.sessionRegistry,
     rigRepo: deps.rigRepo,
     degradedTimeoutMs: deps.degradedTimeoutMs,
+    log,
   });
 
   const kernels = deps.rigRepo.findUnarchivedRigsByName("kernel");

@@ -64,6 +64,32 @@ function canonical(file: string): string {
   }
 }
 
+function sameHome(a: string, b: string): boolean {
+  return process.platform === "win32" ? canonical(a).toLowerCase() === canonical(b).toLowerCase() : canonical(a) === canonical(b);
+}
+
+export type TmuxSessionHome =
+  | { owner: "this" | "other"; home: string }
+  | { owner: "unknown"; home?: string };
+
+/**
+ * Which OpenRig home started a tmux session, from the OPENRIG_HOME in the session's own environment: every seat session
+ * OpenRig starts carries it (`new-session -e`), and every home names a seat's session the same way, so on a server two homes
+ * share this is what tells their sessions apart. `other` is a different home that exists here; a home path that isn't there
+ * (a home since moved) is no other home, since nothing can run from it. A session without the variable (one a person or
+ * another program made, or an older OpenRig's), one with a relative or missing home, and one whose environment can't be
+ * read are `unknown`. `readEnv` must read the session's own environment only (`show-environment -t`), never the server's
+ * global one, which a session without its own value would otherwise seem to carry. Never throws.
+ */
+export async function tmuxSessionHome(readEnv: (key: "OPENRIG_HOME") => Promise<string | undefined>, home: string): Promise<TmuxSessionHome> {
+  let value: string | undefined;
+  try { value = (await readEnv("OPENRIG_HOME"))?.trim() || undefined; }
+  catch { return { owner: "unknown" }; }
+  if (!value || !path.isAbsolute(value)) return value ? { owner: "unknown", home: value } : { owner: "unknown" };
+  if (sameHome(value, home)) return { owner: "this", home: value };
+  return fs.existsSync(value) ? { owner: "other", home: value } : { owner: "unknown", home: value };
+}
+
 /** TMUX appends two numeric fields; a socket path itself may contain commas. */
 export function inheritedTmuxSocket(env: NodeJS.ProcessEnv, uid: number): string {
   const inherited = env.TMUX?.replace(/,\d+,\d+$/, "");

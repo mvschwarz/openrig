@@ -1257,8 +1257,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const detachedAtStart = new Set<string>();
   for (const rig of rigs) {
     try {
-      const result = await reconciler.reconcile(rig.id);
+      const result = await reconciler.reconcile(rig.id, { home: OPENRIG_HOME });
       reconcileChecked += result.checked;
+      for (const other of result.otherHome ?? []) {
+        try {
+          // eslint-disable-next-line no-console
+          console.warn(`startup reconcile: the tmux session ${other.sessionName} on this daemon's tmux server was started by another OpenRig`
+            + ` home (${other.home}), so it isn't this home's seat; this home's seat is treated as not on this server. Every home uses the`
+            + ` same session names, so two homes on one tmux server can't both run this seat. Give this home its own tmux server:`
+            + ` rig config set terminal.tmux_server isolated, then restart the daemon.`);
+        } catch { /* logging must never throw */ }
+      }
       reconcileDetached += result.detached;
       for (const id of result.detachedSessionIds) detachedAtStart.add(id);
       reconcileUnseen += result.unseen.length;

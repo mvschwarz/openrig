@@ -25,6 +25,9 @@ import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./s
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
+import { tmuxSessionHome } from "./tmux-server-selection.js";
+import { tmuxAttachCommand, tmuxOnDaemonServer } from "../adapters/tmux-server.js";
+import { shellQuote } from "../adapters/shell-quote.js";
 
 import type { Session, Binding } from "./types.js";
 
@@ -298,7 +301,9 @@ export class NodeLauncher {
     // #4372: a failure after this point still reports the warnings collected before it.
     const terminalWarnings = failedLaunchWarnings(tmuxResult).warnings ?? [];
     if (!tmuxResult.ok) {
-      return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
+      const message = tmuxResult.code === "duplicate_session" && !opts?.keepPane
+        ? await existingSessionMessage(this.tmuxAdapter, sessionName, this.sessionEnv.OPENRIG_HOME) : tmuxResult.message;
+      return { ok: false, code: tmuxResult.code, message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
         ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
         ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes, ...terminalWarnings] }) };
@@ -536,6 +541,30 @@ export class NodeLauncher {
     }
     return failed;
   }
+}
+
+/** tmux refused the seat's new session: one of that name is already on this daemon's tmux server. Every OpenRig home names a
+ *  seat's session the same way, so it can be another home's, this home's own from an earlier run, or anyone's; the OPENRIG_HOME
+ *  in its own environment tells which (tmuxSessionHome), and the message says what to do. The session itself is left as it is. */
+async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: string | undefined): Promise<string> {
+  const started = home ? await tmuxSessionHome((key) => tmux.getSessionEnv(name, key), home) : { owner: "unknown" as const };
+  const lead = `tmux session "${name}" already exists on this daemon's tmux server`;
+  const look = `Look at it with \`${tmuxAttachCommand(name)}\`; if it isn't needed, stop it with `
+    + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\`, then try again.`;
+  // psmux, on native Windows, has no server of a home's own, so the isolation step isn't offered there.
+  const isolate = "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon";
+  if (started.owner === "other") {
+    return `${lead}, started by another OpenRig home (${started.home}). Every home uses the same session names, so two homes on `
+      + `one tmux server can't both run this seat; the other home's session was left alone. `
+      + (tmux.isNativeWindows ? "Run one of the two homes at a time on this machine." : `Give this home its own tmux server: ${isolate}.`);
+  }
+  if (started.owner === "this") {
+    return `${lead}. This OpenRig home started it, but no seat in its records is bound to it, so it's left from an earlier run `
+      + `(from before the home's database was reset, say). It was left running. ${look}`;
+  }
+  return `${lead}, and it doesn't name the OpenRig home that started it (you or another program may have made it, or an older `
+    + `OpenRig). It was left running. ${look}`
+    + (tmux.isNativeWindows ? "" : ` To keep this home's seats apart from other sessions, give it its own tmux server: ${isolate}.`);
 }
 
 /** #3870: the terminal step's warnings (a kept-pane takeover's folder warning) for a launch that then fails. Reads the field

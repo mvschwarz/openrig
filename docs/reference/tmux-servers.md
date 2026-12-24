@@ -269,6 +269,18 @@ Use the same instance-specific environment for every subsequent command, includi
 reuse a database between these homes. Other inherited `OPENRIG_*` variables still
 apply; start from a shell without selectors for another running instance.
 
+Without isolation, two homes started from the same environment (two plain shells,
+or two shells in one tmux) share one tmux server, and every home names a seat's
+session the same way: each home's kernel has an `advisor-lead@kernel`. The second
+home's seats then can't start there. The launch fails and says which home's
+session holds the name; for the kernel, `rig status` shows that reason under
+`Kernel: bootstrap_failed`, and the daemon log has it on its
+`kernel-boot: tracker-state=bootstrap_failed` line. Isolate that home and restart
+its daemon, and its kernel boots on its own server; the other home's seats aren't
+touched. Every seat session OpenRig starts carries its home's `OPENRIG_HOME` in its
+own tmux environment, and a starting daemon doesn't take a session that another
+home started for one of its own seats: that seat reads as not on this server.
+
 The operating-system home, provider credentials and provider conversation history
 remain shared unless configured separately. This setting does not isolate the
 filesystem or network. Both inherited and isolated servers support the opt-in
