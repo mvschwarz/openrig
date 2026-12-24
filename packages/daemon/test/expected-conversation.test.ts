@@ -12,6 +12,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DRAFT_HELD_ELIGIBLE_TAG, OutboxHandler } from "../src/domain/outbox-handler.js";
+import { scrubAgedSendLogText } from "../src/domain/queue-retention.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { CodexThreadIdResolver } from "../src/domain/codex-thread-id.js";
@@ -2264,6 +2265,88 @@ describe("a checked send under one delivery id", () => {
   });
 });
 
+/** The send log removes an aged message's text: its send time moves 91 days back, the first archive window is over, and the
+ *  retention step runs. The receipt keeps the input's digest. */
+function ageOutText(f: ReturnType<typeof fixture>, id: string) {
+  const now = Date.now();
+  f.db.prepare("UPDATE outbox_entries SET ts_dispatched=? WHERE outbox_id=?").run(new Date(now - 91 * 86_400_000).toISOString(), id);
+  f.db.prepare("UPDATE schema_migrations SET applied_at=? WHERE name='239_outbox_text_scrubbed.sql'").run(new Date(now - 30 * 86_400_000).toISOString());
+  expect(scrubAgedSendLogText(f.db, { nowIso: new Date(now).toISOString() }).scrubbedRows).toBe(1);
+  const aged = f.db.prepare("SELECT body, text_scrubbed_at, guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { body: string; text_scrubbed_at: string | null; guard_delivery: string };
+  expect(aged.body).toBe("");
+  expect(aged.text_scrubbed_at).not.toBeNull();
+  expect(JSON.parse(aged.guard_delivery).inputDigest ?? "").toMatch(/^[0-9a-f]{64}$/);
+}
+function withoutIdentityProof(f: ReturnType<typeof fixture>): () => void {
+  const proof = f.db.prepare("SELECT * FROM seat_identity_verdicts WHERE node_id=?").all(f.node.id) as Record<string, unknown>[];
+  f.db.prepare("DELETE FROM seat_identity_verdicts WHERE node_id=?").run(f.node.id);
+  return () => {
+    for (const saved of proof) {
+      const columns = Object.keys(saved);
+      f.db.prepare(`INSERT INTO seat_identity_verdicts (${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(c => saved[c]));
+    }
+  };
+}
+
+// After the send log removes a checked send's text, its delivery id still names the same input, by the digest its receipt keeps:
+// an identical retry of a failed send goes once and the record has its text again; different text is a conflict; nothing empty is typed.
+describe("a checked send whose text the send log removed", () => {
+  const pastes = (f: ReturnType<typeof fixture>) => f.commands.filter(command => command.includes("paste-buffer")).length;
+  const record = (f: ReturnType<typeof fixture>, id: string) =>
+    f.db.prepare("SELECT delivery_state, body, text_scrubbed_at FROM outbox_entries WHERE outbox_id=?").get(id) as { delivery_state: string; body: string; text_scrubbed_at: string | null };
+
+  for (const runtime of ["claude-code", "codex"] as const) {
+    it(`a retry of a failed send under its delivery id goes once, with its text back; different text is a conflict (${runtime})`, async () => {
+      const f = fixture(runtime);
+      const restoreProof = withoutIdentityProof(f);
+      const first = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-once" } as never);
+      expect(first).toMatchObject({ ok: false, sent: false, reason: "expected_identity_unavailable" });
+      expect(record(f, "aged-once").delivery_state).toBe("failed");
+      ageOutText(f, "aged-once");
+      restoreProof();
+      const changed = await f.transport.send(f.expected.sessionName, "for B", { expectedIdentity: f.expected, deliveryId: "aged-once" } as never);
+      expect(changed).toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+      expect(pastes(f)).toBe(0);
+      expect(record(f, "aged-once")).toMatchObject({ delivery_state: "failed", body: "" });
+      const retry = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-once" } as never);
+      expect(retry.ok, JSON.stringify(retry)).toBe(true);
+      expect(pastes(f)).toBe(1);
+      expect(record(f, "aged-once")).toEqual({ delivery_state: "delivered", body: "for A", text_scrubbed_at: null });
+      // Delivered now, it's answered and not typed again. It keeps its first send time, so the next step removes its text again.
+      expect((await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-once" } as never)).reason)
+        .toBe("delivery_already_attempted");
+      expect(scrubAgedSendLogText(f.db, { nowIso: new Date().toISOString() }).scrubbedRows).toBe(1);
+      expect(pastes(f)).toBe(1);
+    });
+  }
+
+  it("an empty retry of a failed send whose text was removed conflicts and reaches no pane", async () => {
+    const f = fixture("codex");
+    const restoreProof = withoutIdentityProof(f);
+    expect(await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-empty" } as never))
+      .toMatchObject({ ok: false, sent: false, reason: "expected_identity_unavailable" });
+    expect(await f.transport.send(f.expected.sessionName, "", { expectedIdentity: f.expected, deliveryId: "aged-empty" } as never))
+      .toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+    ageOutText(f, "aged-empty");
+    restoreProof();
+    expect(await f.transport.send(f.expected.sessionName, "", { expectedIdentity: f.expected, deliveryId: "aged-empty" } as never))
+      .toMatchObject({ ok: false, sent: false, reason: "delivery_identity_conflict" });
+    expect(pastes(f)).toBe(0);
+    expect(f.commands.some(command => command.includes("send-keys") && command.includes("Enter"))).toBe(false);
+    expect(record(f, "aged-empty")).toMatchObject({ delivery_state: "failed", body: "" });
+  });
+
+  it("a repeat of a delivered send is answered, and nothing, its empty text included, is typed again", async () => {
+    const f = fixture();
+    expect((await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-delivered" } as never)).ok).toBe(true);
+    ageOutText(f, "aged-delivered");
+    const repeat = await f.transport.send(f.expected.sessionName, "for A", { expectedIdentity: f.expected, deliveryId: "aged-delivered" } as never);
+    expect(repeat).toMatchObject({ ok: false, sent: false, reason: "delivery_already_attempted" });
+    expect(pastes(f)).toBe(1);
+    expect(record(f, "aged-delivered")).toMatchObject({ delivery_state: "delivered", body: "" });
+  });
+});
+
 // Two daemons: this machine's transport route relays a person's checked send to another machine's real transport route,
 // conditional send and outbox (the fixture), through the fetch boundary. One process holds both, so the machine id each one
 // reads is switched while the other machine answers.
@@ -2400,6 +2483,27 @@ describe("a checked send relayed from another machine", () => {
     expect(retry.status, JSON.stringify(retry.data)).toBe(200);
     expect(retry.data.ok).toBe(true);
     expect(pastes(f)).toBe(1);
+  });
+
+  it("after the send log removed a failed relayed send's text, a later-minute retry of the same message goes once; a different one conflicts", async () => {
+    const T0 = pinMinute();
+    const f = fixture(); const { send } = relayTo(f);
+    const restoreProof = withoutIdentityProof(f);
+    const first = await send("studio-9");
+    expect(first.data).toMatchObject({ outcome: "refused", remote: { reason: "expected_identity_unavailable", sent: false } });
+    ageOutText(f, "studio-9");
+    restoreProof();
+    vi.setSystemTime(new Date(T0.getTime() + 61_000));
+    const other = await send("studio-9", "Which deadline?");
+    expect(other.data).toMatchObject({ outcome: "refused", remote: { reason: "delivery_identity_conflict" } });
+    expect(pastes(f)).toBe(0);
+    const retry = await send("studio-9");
+    expect(retry.status, JSON.stringify(retry.data)).toBe(200);
+    expect(pastes(f)).toBe(1);
+    const sent = row(f, "studio-9");
+    expect(sent.delivery_state).toBe("delivered");
+    expect(sent.body).toContain("Which audience?");
+    expect(sent.body).toContain(`Sent: ${retry.data.sentLine.slice("Sent: ".length)}`);
   });
 
   it("a different message under the same delivery id is still a conflict, in any minute", async () => {

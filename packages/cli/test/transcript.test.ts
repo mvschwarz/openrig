@@ -74,6 +74,12 @@ describe("Transcript CLI", () => {
       } else if (url.startsWith("/api/transcripts/dev-impl@paragraph-rig/tail")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ content: "\n# Result\n\nFirst paragraph.\n\n\nSecond paragraph.\n```python\nx = 1\n\nprint(x)\n```\nDone.\n" }));
+      } else if (url === "/api/transcripts/dev-impl@my-rig/grep?pattern=") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ session: "dev-impl@my-rig", pattern: "", matches: ["first line", "last line"] }));
+      } else if (url === "/api/transcripts/dev-impl@older-rig/grep?pattern=") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Missing required query parameter: pattern" }));
       } else if (url.startsWith("/api/transcripts/dev-impl@my-rig/grep")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ session: "dev-impl@my-rig", pattern: "decision", matches: ["decision made", "decision final"] }));
@@ -178,6 +184,22 @@ describe("Transcript CLI", () => {
       await makeCmd().parseAsync(["node", "rig", "transcript", "dev-impl@my-rig"]);
     });
     expect(logs.join("\n")).toContain("only 3 line(s) captured");
+  });
+
+  it("an empty --grep still takes precedence over --tail", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["transcript", "dev-impl@my-rig", "--grep", "", "--tail", "1"], { from: "user" });
+    });
+    expect(exitCode).toBeUndefined();
+    expect(logs).toEqual(["first line", "last line"]);
+  });
+
+  it("surfaces an older daemon's 400 for an empty --grep", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["transcript", "dev-impl@older-rig", "--grep", ""], { from: "user" });
+    });
+    expect(exitCode).toBe(1);
+    expect(logs).toEqual(["Missing required query parameter: pattern"]);
   });
 
   it("--grep prints matching lines", async () => {

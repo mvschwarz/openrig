@@ -408,6 +408,10 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
   st.get(`UPDATE queue_items SET body = '', summary = NULL, resolution = NULL, tags = NULL, blocked_on = NULL,
       chain_of_record = NULL, evidence_ref = NULL, evidence_ref_roots = NULL, human_detail = NULL, human_questions = NULL, human_answers = NULL, relayed_answers = NULL,
       delegated_decision = NULL, last_nudge_input_box = NULL, content_erased_at = @now WHERE qitem_id IN ${IDS}`).run({ ...params, now: nowIso });
+  // The evidence a close named (migration 239) goes with the rest of the content.
+  if (st.hasColumn("queue_items", "close_evidence_ref")) {
+    st.get(`UPDATE queue_items SET close_evidence_ref = NULL, close_evidence_ref_roots = NULL WHERE qitem_id IN ${IDS}`).run(params);
+  }
   for (const table of ["queue_transitions", "queue_transitions_archive"]) {
     // A delivery record keeps its destination, host and successor id (and no other text): without them a retry or another handoff of a
     // source that kept its state couldn't tell what was already delivered.
