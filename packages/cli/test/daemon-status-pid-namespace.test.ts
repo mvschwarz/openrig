@@ -298,4 +298,20 @@ describe("locateInPidNamespace", () => {
     expect(locateInPidNamespace(DAEMON_NAMESPACE, 17, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBeUndefined();
     expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, proc(INITIAL_NAMESPACE, HOST_VIEW, false))).toBe(2781157);
   });
+
+  // A process in the recorded namespace whose status can't be read, or names no NSpid (a kernel without it gives none for
+  // any process), may be the daemon itself. That isn't absence, so status still says it couldn't connect from this shell.
+  it("can't tell when a process in the recorded namespace has a status it can't read, or one without NSpid", async () => {
+    const unreadable = proc(INITIAL_NAMESPACE, { ...HOST_VIEW, "2781157": { ns: DAEMON_NAMESPACE } });
+    const withoutNSpid = { ...proc(INITIAL_NAMESPACE, HOST_VIEW), statusOf: (entry: string) => (entry in HOST_VIEW ? "Name:\tnode\n" : undefined) };
+    for (const view of [unreadable, withoutNSpid]) {
+      expect(locateInPidNamespace(DAEMON_NAMESPACE, 16, view)).toBeUndefined();
+      const status = await getDaemonStatus(deps(recorded({ pid: 16 }), {
+        pidNamespace: () => INITIAL_NAMESPACE, locatePid: (namespace, pid) => locateInPidNamespace(namespace, pid, view),
+      }));
+      expect(status.state).toBe("unverified");
+      expect(status.pidUnseen).toBe(true);
+      expect(statusGuardMessage(status).action).toMatch(/don't start another daemon/i);
+    }
+  });
 });

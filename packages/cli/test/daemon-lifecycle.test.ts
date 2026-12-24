@@ -3356,11 +3356,13 @@ describe("a start in Claude Code's own command namespace", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it("is named only for Claude Code's command in a nested namespace that can't see Claude Code's own process", () => {
-    const hidden = () => false, seen = () => true;
+    const hidden = () => "dead" as const, seen = () => "alive" as const;
     const claude = { CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) };
     expect(inClaudeCodeCommandNamespace(claude, SANDBOX, hidden)).toBe(true);
     // Claude Code in the same namespace (in a container, without the scrub) is visible: the daemon outlives the command.
     expect(inClaudeCodeCommandNamespace(claude, SANDBOX, seen)).toBe(false);
+    // Claude Code's process there but not one this command may signal (EPERM) is unknown, not gone: nothing is said.
+    expect(inClaudeCodeCommandNamespace(claude, SANDBOX, () => "unknown")).toBe(false);
     // The host's own namespace, an OS without pid namespaces and an unreadable namespace say nothing.
     expect(inClaudeCodeCommandNamespace(claude, "pid:[4026531836]", hidden)).toBe(false);
     expect(inClaudeCodeCommandNamespace(claude, "host", hidden)).toBe(false);
@@ -3371,11 +3373,11 @@ describe("a start in Claude Code's own command namespace", () => {
     expect(inClaudeCodeCommandNamespace({ CLAUDECODE: "1", CLAUDE_PID: "not-a-pid" }, SANDBOX, hidden)).toBe(false);
   });
 
-  async function startIn(env: Record<string, string>, claudeVisible: boolean) {
+  async function startIn(env: Record<string, string>, claudeVisible: boolean, over: Partial<LifecycleDeps> = {}) {
     for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const deps = startableDeps({ pidNamespace: () => SANDBOX, isProcessAlive: vi.fn((pid: number) => pid === 12345 || (claudeVisible && pid === CLAUDE)) });
+      const deps = startableDeps({ pidNamespace: () => SANDBOX, isProcessAlive: vi.fn((pid: number) => pid === 12345 || (claudeVisible && pid === CLAUDE)), ...over });
       const state = await startDaemon({ port: 7433 }, deps);
       return { state, said: errors.mock.calls.map((args) => args.join(" ")) };
     } finally {
@@ -3394,5 +3396,14 @@ describe("a start in Claude Code's own command namespace", () => {
     expect((await startIn({ CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) }, true)).said).not.toContain(CLAUDE_CODE_NAMESPACE_WARNING);
     vi.unstubAllEnvs();
     expect((await startIn({ CLAUDECODE: "", CLAUDE_PID: String(CLAUDE) }, false)).said).not.toContain(CLAUDE_CODE_NAMESPACE_WARNING);
+  });
+
+  // A process this command may not signal (EPERM) is not alive to the boolean check, but of unknown liveness to the
+  // three-state one. Claude Code's process may be there, so nothing is said; one that is gone still gets the warning.
+  it("says nothing when Claude Code's process can't be signalled from the command, and still warns when it's gone", async () => {
+    const claude = { CLAUDECODE: "1", CLAUDE_PID: String(CLAUDE) };
+    const liveness = (ofClaude: "unknown" | "dead") => vi.fn((pid: number) => (pid === 12345 ? "alive" as const : pid === CLAUDE ? ofClaude : "dead" as const));
+    expect((await startIn(claude, false, { processLiveness: liveness("unknown") })).said).not.toContain(CLAUDE_CODE_NAMESPACE_WARNING);
+    expect((await startIn(claude, false, { processLiveness: liveness("dead") })).said).toContain(CLAUDE_CODE_NAMESPACE_WARNING);
   });
 });

@@ -102,18 +102,20 @@ const INITIAL_PID_NAMESPACE = "pid:[4026531836]";
  *  CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set (Claude Code 2.1.98 and later), and what the command started ends with the
  *  command, a detached daemon too: with Claude Code 2.1.356 the daemon stopped as its start command returned. Claude Code
  *  sets CLAUDECODE in its commands and gives its own pid as CLAUDE_PID, which a command in such a namespace can't see.
- *  Anything unknown reads as no, so nothing more is said than before. */
-export function inClaudeCodeCommandNamespace(env: NodeJS.ProcessEnv, namespace: string | undefined, isProcessAlive: (pid: number) => boolean): boolean {
+ *  Anything unknown reads as no, so nothing more is said than before: a process there that this command may not signal
+ *  is unknown, not gone. */
+export function inClaudeCodeCommandNamespace(env: NodeJS.ProcessEnv, namespace: string | undefined, liveness: (pid: number) => ProcessLiveness): boolean {
   if (!env.CLAUDECODE || !namespace || namespace === "host" || namespace === INITIAL_PID_NAMESPACE) return false;
   const claudePid = Number(env.CLAUDE_PID);
-  return Number.isSafeInteger(claudePid) && claudePid > 0 && !isProcessAlive(claudePid);
+  return Number.isSafeInteger(claudePid) && claudePid > 0 && liveness(claudePid) === "dead";
 }
 
 /** A process recorded in another pid namespace, in this shell's numbering. Only the host's own pid namespace sees every
  *  process, with its number in each namespace (`NSpid`, the last being its own namespace's), and this user's processes
  *  with their namespace too (`/proc/<pid>/ns/pid`), so only there can a recorded daemon be found, or shown not to be
  *  running. Even there it can't tell when another user's process has the recorded number in a namespace of its own (its
- *  namespace can't be read), or when another user wrote the record (its daemon may be one /proc doesn't list, under
+ *  namespace can't be read), when a process in the recorded namespace has a status that can't be read or names no
+ *  `NSpid` (it may be the daemon), or when another user wrote the record (its daemon may be one /proc doesn't list, under
  *  `hidepid`). Nor can it anywhere else (another sandbox, an OS without pid namespaces). */
 export function locateInPidNamespace(namespace: string, pid: number, proc: {
   ownNamespace(): string | undefined; list(): string[] | undefined; namespaceOf(entry: string): string | undefined; statusOf(entry: string): string | undefined;
@@ -128,7 +130,8 @@ export function locateInPidNamespace(namespace: string, pid: number, proc: {
     const entryNamespace = proc.namespaceOf(entry);
     if (entryNamespace !== undefined && entryNamespace !== namespace) continue;
     const ids = proc.statusOf(entry)?.match(/^NSpid:\s+(.+)$/m)?.[1]?.trim().split(/\s+/);
-    if (!ids || Number(ids[ids.length - 1]) !== pid) continue;
+    if (!ids) { if (entryNamespace === namespace) unreadableMatch = true; continue; }
+    if (Number(ids[ids.length - 1]) !== pid) continue;
     if (entryNamespace === namespace) return Number(entry);
     if (ids.length > 1) unreadableMatch = true;
   }
@@ -1197,7 +1200,9 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
       throw error;
     }
     for (const warning of databaseWarnings) console.error(`Warning: ${warning}`);
-    if (inClaudeCodeCommandNamespace(process.env, namespace, deps.isProcessAlive)) console.error(CLAUDE_CODE_NAMESPACE_WARNING);
+    if (inClaudeCodeCommandNamespace(process.env, namespace, deps.processLiveness ?? ((pid) => deps.isProcessAlive(pid) ? "alive" : "dead"))) {
+      console.error(CLAUDE_CODE_NAMESPACE_WARNING);
+    }
     if (unverifiedSecondary) {
       console.error(`Warning: daemon started (pid ${pid}), but its listener on ${unverified!.join(", ")} could not be verified: the check got no clear answer, not a refusal. Check /healthz on that address before relying on it.`);
     }
@@ -1405,15 +1410,17 @@ async function finishPendingStart(opts: StartOptions, deps: LifecycleDeps): Prom
   const existingRaw = deps.exists(stateFile) ? deps.readFile(stateFile) : null;
   if (existingRaw === null && deps.exists(stateFile)) return not("daemon.json is present but unreadable");
   let existing: DaemonState | undefined;
-  // A daemon.json naming another process that is positively gone, numbered in this shell's pid namespace, is an earlier
-  // daemon's leftover (a crash, a kill, a power loss), not a step this launch completed: as an ordinary start does, the
-  // finish publishes over it, and only while its bytes are still the ones read here. A live or uninspectable PID, or
-  // one from another namespace, still declines.
+  // A daemon.json naming another process that is positively gone, as status reads it (recordedPidLiveness: by its number
+  // in this shell's pid namespace, or, recorded in another, by a lookup there that read every candidate and found none),
+  // is an earlier daemon's leftover (a crash, a kill, a power loss), not a step this launch completed: as an ordinary
+  // start does, the finish publishes over it, and only while its bytes are still the ones read here. A live or
+  // uninspectable PID, or one from another namespace that can't be looked up, still declines.
   let leftover: DaemonState | undefined;
   if (existingRaw !== null) {
     try { existing = JSON.parse(existingRaw) as DaemonState; } catch { return not("daemon.json is present but unreadable"); }
-    if (existing && typeof existing === "object" && existing.pid !== r.childPid && Number.isSafeInteger(existing.pid)
-      && existing.pid > 0 && liveness(existing.pid) === "dead" && sharesPidNamespace(existing, deps)) {
+    const recorded = existing && typeof existing === "object" && existing.pid !== r.childPid && Number.isSafeInteger(existing.pid)
+      && existing.pid > 0 ? recordedPidLiveness(existing, deps) : undefined;
+    if (recorded?.liveness === "dead" && recorded.conclusive) {
       leftover = existing;
       existing = undefined;
     } else {

@@ -253,6 +253,28 @@ describe("an ordinary start finishes a start that ended pending", () => {
     expectUntouched(f, await start(f.deps), reservation(), /daemon\.json names PID 6262, not child PID 5151/, state);
   });
 
+  // A daemon a Claude Code command started records that command's pid namespace. Status looks such a record up there
+  // (locatePid): found gone, it reads stale, and a start may launch a replacement. When that replacement's start ends
+  // pending, the finish reads the old record the same way: while the lookup can't tell it declines, and once the lookup
+  // shows it gone the next start finishes the replacement over it.
+  it("publishes over a daemon.json from another pid namespace once the lookup there shows it gone, not while it can't tell", async () => {
+    const OTHER = "pid:[4026532309]";
+    const old = descriptor({ pid: 16, startedAt: "2026-11-27T22:00:00.000Z", pidNamespace: OTHER });
+    const f = setup({ state: old });
+    const locatePid = vi.fn((): number | null | undefined => undefined);
+    f.deps.locatePid = locatePid;
+    expectUntouched(f, await start(f.deps), reservation(), /daemon\.json names PID 16, not child PID 5151/, old);
+    locatePid.mockImplementation(() => null);
+    const outcome = await start(f.deps);
+    expect(outcome).not.toBeInstanceOf(Error);
+    expect(locatePid).toHaveBeenCalledWith(OTHER, 16, STATE_FILE);
+    const state = outcome as Awaited<ReturnType<typeof startDaemon>>;
+    expect(state.finished).toMatchObject({ publication: "written", replacedPid: 16, reservation: { retired: expect.stringContaining(".finished-") } });
+    expect(JSON.parse(f.files.get(STATE_FILE)!)).toEqual({ pid: CHILD, port: 7433, host: "127.0.0.1", db: DB, startedAt: "2026-11-28T03:30:00.000Z" });
+    expect(f.deps.spawn).not.toHaveBeenCalled();
+    expect(f.deps.kill).not.toHaveBeenCalled();
+  });
+
   it("changes nothing when a leftover daemon.json changes before publication", async () => {
     const leftover = descriptor({ pid: 6262 });
     const f = setup({ state: leftover });
