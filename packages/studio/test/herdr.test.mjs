@@ -251,3 +251,12 @@ test("terminalLayout is bounded: odd nodes are blanks, a ratio outside (0,1) is 
   assert.doesNotThrow(() => terminalLayout("team", [{ root: deep }], [[{ seat: "team-lead@team", label: "team.lead" }]]));
   assert.equal(terminalLayout("team", Array.from({ length: 30 }, () => ({ root: null })), []).pages.length, 20, "at most 20 pages");
 });
+
+test("the Herdr app on this Studio: /api/studio/terminal/herdr says app, beside where Herdr itself opens; a Studio without it says nothing", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-app-")); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "studio.json"), JSON.stringify({ apps: ["files", "herdr"] }));
+  const on = await desk(t, { herdr: { available: false, alive: false }, extra: { studioDir: dir } });
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${on.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: null, app: true });
+  const off = await desk(t);
+  assert.deepEqual(await (await fetch(`http://127.0.0.1:${off.cfg.port}/api/studio/terminal/herdr`)).json(), { herdr: "desktop" }, "no Studio folder: no app flag");
+});
