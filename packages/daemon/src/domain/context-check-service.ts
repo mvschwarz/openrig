@@ -294,7 +294,10 @@ function takesEffect(ctx: SeatContext, file?: string): string {
   // shown the change. A block's source reaches the seat only when a launch or a restore rewrites the block: an in-place restart
   // (rig seat restart) starts the same conversation again without reapplying the rig's startup files, so the old block stays.
   if (file && file === ctx.guidanceFile) {
-    const restart = ctx.seat.session ? ` (rig seat restart ${ctx.seat.session} --keep-conversation --reason "<why>")` : "";
+    // A Claude seat's in-place restart does nothing when its plan finds nothing to change (claude-restart-in-place's
+    // nothing_to_change), as after a guidance-file edit: --restart-anyway restarts it (a walk on a Linux test machine, 12-24).
+    const anyway = ctx.seat.runtime === "claude-code" ? " --restart-anyway" : "";
+    const restart = ctx.seat.session ? ` (rig seat restart ${ctx.seat.session} --keep-conversation${anyway} --reason "<why>")` : "";
     return `${who} reads the change for certain at its next start${restart}; its running session may or may not be shown it sooner.`;
   }
   const into = ctx.guidanceFile ? nodePath.basename(ctx.guidanceFile) : "startup";

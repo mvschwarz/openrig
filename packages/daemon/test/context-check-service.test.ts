@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { applyRepair, checkRig, checkSeat, libraryResolver, readRepair, repairAsk, repairsDir, undoRepair } from "../src/domain/context-check-service.js";
 import { decideManagedBlock, managedBlockRecords } from "../src/domain/managed-block-records.js";
@@ -125,6 +126,17 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Your notes: ${home}/notes/archive/today.md`);
     // The runtime reads the seat's own file directly: no claim that the running session can't see it.
     expect(applied.ok && applied.takesEffect).toBe("dev1.impl reads the change for certain at its next start; its running session may or may not be shown it sooner.");
+  });
+
+  // a walk on a Linux test machine, 12-24: after a guidance-file edit, `rig seat restart <seat> --keep-conversation` on a Claude seat said
+  // "Nothing to change; the seat was not restarted", so the command named for "for certain at its next start" started nothing.
+  it("names the restart that really restarts a Claude seat (--restart-anyway)", () => {
+    const sessions = new SessionRegistry(db);
+    const node = db.prepare("SELECT id FROM nodes WHERE logical_id = ?").get("dev1.impl") as { id: string };
+    sessions.updateStatus(sessions.registerSession(node.id, "dev1-impl@acme").id, "running");
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    const applied = applyRepair(deps(), id);
+    expect(applied.ok && applied.takesEffect).toBe("dev1-impl@acme reads the change for certain at its next start (rig seat restart dev1-impl@acme --keep-conversation --restart-anyway --reason \"<why>\"); its running session may or may not be shown it sooner.");
   });
 
   it("refuses a file that changed after the check, and a second accept of an applied repair is a no-op that still says it's gone", () => {
