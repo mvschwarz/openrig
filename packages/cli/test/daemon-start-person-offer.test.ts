@@ -36,9 +36,11 @@ beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.join(" ")); });
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); process.exitCode = undefined; });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); process.exitCode = undefined; alive = true; });
 
-const start = () => daemonCommand({} as never).parseAsync(["start"], { from: "user" });
+// The started daemon's liveness, read only when Studio's state is unknown (no /healthz answer for the whole wait).
+let alive = true;
+const start = () => daemonCommand({ isProcessAlive: () => alive } as never).parseAsync(["start"], { from: "user" });
 
 it("with nobody registered, daemon start ends with the offer to register the person, and registers no one", async () => {
   await start();
@@ -91,13 +93,29 @@ it("says why Studio could not start and the command that fixes it; without a rea
 });
 
 it("a Studio still starting or unconfirmed leaves the start's exit status 0 too, and makes no offer while Studio isn't ready", async () => {
-  for (const state of ["starting", "unknown"] as const) {
+  for (const state of ["starting", "stopping", "unknown"] as const) {
     logs = [];
     vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state } as never);
     await start();
     expect(process.exitCode).toBeUndefined();
     expect(logs).toEqual([...STARTED]);
   }
+});
+
+it("a daemon that exited after it started (no /healthz answer for the whole wait) fails the start, and says so without 'Core is running'", async () => {
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "unknown" });
+  alive = false;
+  await start();
+  expect(process.exitCode).toBe(1);
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["The daemon (pid 4242) exited after it started; see the daemon log."]);
+  expect(logs).toEqual([...STARTED]);
+  // Still running, its Studio unconfirmed: the start succeeded, with the words as before.
+  process.exitCode = undefined; logs = [];
+  vi.mocked(waitForStudioReady).mockResolvedValueOnce({ state: "unknown" });
+  alive = true;
+  await start();
+  expect(process.exitCode).toBeUndefined();
+  expect(vi.mocked(console.error).mock.calls.at(-1)).toEqual(["Core is running, but Studio readiness could not be confirmed. See the daemon log for its result; Core remains available."]);
 });
 
 it("says what Core changed to get Studio ready", async () => {

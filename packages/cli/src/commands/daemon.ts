@@ -350,8 +350,13 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         const studio = await waitForStudioReady(
           `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`, getDeps(),
         );
+        // No /healthz answer for the whole wait can mean the daemon exited after it started: then the start failed after all.
+        const daemonExited = studio.state === "unknown" && !getDeps().isProcessAlive(state.pid);
         const studioNotReady = studio.state !== "ready" && studio.state !== "not-configured";
-        if (studio.state === "ready") console.log(`Studio ready at ${studio.url}${studio.notice ? `\n${studio.notice}` : ""}`);
+        if (daemonExited) {
+          console.error(`The daemon (pid ${state.pid}) exited after it started; see the daemon log.`);
+          process.exitCode = 1;
+        } else if (studio.state === "ready") console.log(`Studio ready at ${studio.url}${studio.notice ? `\n${studio.notice}` : ""}`);
         else if (studioNotReady) {
           const what = studio.state === "starting" ? "is still starting" : studio.state === "failed" ? "could not start" : studio.state === "stopping" ? "is stopping" : "readiness could not be confirmed";
           // What Core already changed (a rollback) comes first, then why Studio still can't start.
