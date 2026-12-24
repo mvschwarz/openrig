@@ -83,6 +83,8 @@ export async function promptsOf(get) {
 }
 // The network's two answers, by their fixed openings.
 export const EMAILED = /^Emailed the owner\./, COULDNT = /^Couldn't email the owner just now;/;
+// The interruption budget held this notice for the daily email. It is final, without claiming that mail was sent.
+export const HELD = /^The owner has had today's notices,/;
 
 /** This Studio's own https address for the link, or null (no link, no mail). Never an origin Core marks public (`publicOrigins`: Tailscale
  *  Funnel's open-internet addresses, which are never reported to openrig.ai), never loopback. The addresses this Studio reports first (its
@@ -173,6 +175,7 @@ export async function notifyPass({ cfg, get, net, now = Date.now, store = storeF
     if (!row || row === "missing") continue;
     const said = typeof row.resolution === "string" ? row.resolution : "";
     if (row.state === "done" && EMAILED.test(said)) cards[id] = { ...c, outcome: { state: "emailed", at: row.tsUpdated ?? iso, final: true } };
+    else if (row.state === "done" && HELD.test(said)) cards[id] = { ...c, outcome: { state: "held", at: row.tsUpdated ?? iso, final: true } };
     else if (["done", "canceled", "failed", "denied"].includes(row.state) || COULDNT.test(said)) cards[id] = { ...c, outcome: { state: "couldnt", at: row.tsUpdated ?? iso, final: (c.sent.attempt ?? 1) >= MAX_ATTEMPTS } };
   }
   const openIds = new Set(open.map((o) => o.id));
@@ -263,7 +266,7 @@ const pick = (/** @type {Record<string, any>} */ o, /** @type {string[]} */ ks) 
 const trim = (/** @type {Record<string, any>} */ cards, /** @type {Set<string>} */ open = new Set()) => Object.fromEntries(Object.entries(cards)
   .sort((x, y) => Number(open.has(y[0])) - Number(open.has(x[0])) || String(y[1]?.seen ?? "").localeCompare(String(x[1]?.seen ?? ""))).slice(0, CARDS_MAX));
 
-/** What each card shows about its mail, from this Studio's record (one read): Map id -> { state: "sending" | "emailed" | "couldnt", at }. */
+/** What each card shows about its mail, from this Studio's record (one read): Map id -> { state: "sending" | "emailed" | "couldnt" | "held", at }. */
 export function mailsOf(cfg, person) {
   const r = storeFor(cfg).read("notify"), out = new Map();
   if (!r.ok || !person) return out;

@@ -125,6 +125,7 @@ export type CurrentSeatSessionFollow =
  * conversation to return to, so an explicit launch starts it as before (after a stop before its first start, or a first
  * start that failed).
  * The same session whose Claude resume rotated away from the id the snapshot saved is resumed at its recorded rotation.
+ * `recorded` is the rig's `readFreshOccupantRelations`; a caller following many seats reads it once and passes it.
  */
 export function followCurrentSeatSession(
   db: Database.Database,
@@ -134,9 +135,9 @@ export function followCurrentSeatSession(
   snapshotSourceId: string | null,
   runtime: string | null | undefined,
   snapshotSourceToken?: string | null,
+  recorded: Record<string, string | null> = readFreshOccupantRelations(db, rigId),
 ): CurrentSeatSessionFollow {
   const rows = rigSessions.filter(row => row.nodeId === nodeId && row.status !== "superseded");
-  const recorded = readFreshOccupantRelations(db, rigId);
   let current: Session | null;
   if (Object.prototype.hasOwnProperty.call(recorded, nodeId)) {
     const named = recorded[nodeId] ? rows.find(row => row.id === recorded[nodeId]) : undefined;

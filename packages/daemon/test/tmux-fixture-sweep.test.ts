@@ -247,6 +247,19 @@ describe("tmux fixture sweep", () => {
       fs.rmSync(socketPath, { force: true });
     }
   });
+
+  // The conformance check names its server for its own pid. One that was killed outright (SIGKILL) can't end it.
+  it("the startup reap ends a dead runner check's server and leaves a live one", async () => {
+    const dead = `openrig-runner-check-${deadPid}`;
+    const live = `openrig-runner-check-${process.pid}`;
+    try {
+      await startServer(dead);
+      await startServer(live);
+      sweepStaleTmuxServers();
+      expect(await serverAlive(dead)).toBe(false);
+      expect(await serverAlive(live)).toBe(true);
+    } finally { await cleanup(dead, live); }
+  });
 });
 
 // killServer's unlink rule, driven through a stub tmux on PATH so each probe outcome is exact.
