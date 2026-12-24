@@ -885,3 +885,20 @@ test("Sent: an older request to this workspace's own seat, recorded by address o
     ["to-twin", `lead on the second computer (${ADDRESS_ONLY})`, twin, true],
   ]);
 });
+
+test("Sent: a request recorded with this workspace's own seat's connection, at an address its binding doesn't hold, stays listed by name with no link; one to the binding's own address stays left out", async () => {
+  // The hub lists the binding's seat (its connection con_lead01) under its renamed address, where a request was sent to it.
+  const team = { ...TEAM_082, seats: TEAM_082.seats.map((x) => (x.connection === "con_lead01" ? { ...x, session: A_LEAD_RENAMED } : x)) };
+  const row = (id, dest, connection, created) => ({ qitemId: `qitem-sent-${id}`, sourceSession: ME, destinationSession: dest, destinationConnection: connection,
+    state: "pending", tsCreated: created, tsUpdated: created, summary: id });
+  const rows = [row("to-own", A_LEAD_RENAMED, "con_lead01", "2026-12-06T07:30:00Z"), row("to-own-bound", A_LEAD, "con_lead01", "2026-12-06T07:25:00Z"),
+    row("to-twin", A_TWIN, "con_twin01", "2026-12-06T07:20:00Z")];
+  const net = createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(team), rig_queue_list: () => ok(rows) } }).fetchImpl, log: () => {},
+    ownSeats: () => [A_LEAD], ownConnections: () => ["con_lead01"] });
+  const twin = (await net.agents()).agents.find((a) => a.address === A_TWIN).id;
+  // Red before: the request to the renamed address was left out of Sent, though it was sent there and the base listed it.
+  assert.deepEqual((await net.sent()).sent.map((q) => [q.summary, q.agentName, q.agentId ?? null, q.addressOnly ?? false]), [
+    ["to-own", "lead", null, false],
+    ["to-twin", "lead on the second computer", twin, false],
+  ]);
+});

@@ -432,16 +432,16 @@ export default function createNetwork(cfg, deps = {}) {
       // A row that records its recipient's connection is that agent's: listed, or not on the list now (its last known name, no link). It
       // never falls back to whoever holds the row's address since. Only a row with no connection is matched by its address, and when that
       // finds an agent the network keys by connection, its name says it was matched by address only.
+      // This workspace's own seat, found by either lookup (its connection is the binding's): the row keeps its name but gets no link,
+      // since resolve() refuses that id and the link would open on "This network agent isn't available here."
+      const linked = (who, shown) => ownMember(own, conns, who.agentAddress, who.connection)
+        ? { agentId: null, agentName: shown.agentName, agentApp: null, ...(shown.addressOnly ? { addressOnly: true } : {}) } : shown;
       const recipientOf = (q) => {
         const c = memberConnection(q.destinationConnection);
-        if (c) { const who = listedConnections.get(c); return who ? { ...who } : { agentId: null, agentName: unlistedName(knownName(key, c)), agentApp: null }; }
+        if (c) { const who = listedConnections.get(c); return who ? linked(who, { ...who }) : { agentId: null, agentName: unlistedName(knownName(key, c)), agentApp: null }; }
         const who = listed.get(q.destinationSession);
         if (!who) return null;
-        const shown = who.connection ? { ...who, agentName: `${who.agentName} (${ADDRESS_ONLY})`, addressOnly: true } : { ...who };
-        // The address the hub now lists for this workspace's own seat (its connection is the binding's): the row keeps its name but
-        // gets no link, since resolve() refuses that id and the link would open on "This network agent isn't available here."
-        return ownMember(own, conns, who.agentAddress, who.connection)
-          ? { agentId: null, agentName: shown.agentName, agentApp: null, ...(shown.addressOnly ? { addressOnly: true } : {}) } : shown;
+        return linked(who, who.connection ? { ...who, agentName: `${who.agentName} (${ADDRESS_ONLY})`, addressOnly: true } : { ...who });
       };
       const r = await tool(key, "rig_queue_list", { mine: true, all: true, limit: REQUESTS_MAX }, until);
       if (r.refused) return { sent: [], why: words(r) };
@@ -451,7 +451,9 @@ export default function createNetwork(cfg, deps = {}) {
       // agent's connection, which is what it's matched by (its recipient by connection, below).
       const mine = rows.slice(0, REQUESTS_MAX).filter((q) => q?.sourceSession === b.seat && typeof q.qitemId === "string" && !hubNotice(q)
         && (onThisNetwork(q.destinationSession) || (!!memberConnection(q.destinationConnection) && typeof q.destinationSession === "string" && q.destinationSession.includes("@")))
-        && q.destinationSession !== b.seat && !ownMember(own, ownConnections(), q.destinationSession, q.destinationConnection)
+        // A request to one of this workspace's own seats at the address its binding holds is left out, as in agents(). One sent to the seat
+        // under an address the binding doesn't hold stays: it's listed without a link (linked(), above).
+        && q.destinationSession !== b.seat && !own.has(q.destinationSession)
         && !(memberConnection(q.destinationConnection) ? studioConnections.has(q.destinationConnection) : studios.has(q.destinationSession)))
         .sort((a, c) => (Date.parse(c.tsCreated) || 0) - (Date.parse(a.tsCreated) || 0));
       // The 12 newest sent rows get a summary from the same bounded detail read requests() uses (one
