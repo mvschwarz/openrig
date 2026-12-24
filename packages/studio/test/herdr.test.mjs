@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
-import { createHost, herdrForwarded, SDK_PATH, teamUpgrade } from "../server/host.mjs";
+import { createHost, herdrForwarded, SDK_PATH, teamUpgrade, terminalLayout } from "../server/host.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -74,7 +74,7 @@ test("a viewer the host didn't admit gets 403 on /team/ws and never reaches the 
 // On the owner's OWN computer, "Open all terminals" asks Core to open every rig in Herdr on this
 // desktop (POST /api/terminal/open-all, the terminal token). Only the local Studio, only a browser at a loopback name with nothing proxying it, only
 // while Core says Herdr is there and running.
-async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0 } = {}) {
+async function desk(t, { herdr = { available: true, alive: true }, openAll = { ok: true, provider: "herdr", rigs: [{ rig: "team", opened: ["a", "b"], absent: [] }] }, extra = {}, strict = false, statusDelay = 0, preview = null } = {}) {
   const seen = [];
   const core = http.createServer(async (req, res) => {
     let body = ""; for await (const c of req) body += c;
@@ -83,6 +83,7 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
     if (strict && req.url.startsWith("/api/terminal/") && req.headers.authorization !== "Bearer term-token") {
       res.writeHead(401, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "unauthorized" }));
     }
+    if (req.url.startsWith("/api/terminal/preview")) { res.writeHead(preview === "fail" ? 503 : 200, { "content-type": "application/json" }); return res.end(preview === "fail" ? "{}" : JSON.stringify(preview ?? PREVIEW)); }
     res.writeHead(200, { "content-type": "application/json" });
     if (req.url.startsWith("/api/terminal/status")) { if (statusDelay) await new Promise((r) => setTimeout(r, statusDelay)); return res.end(JSON.stringify({ providers: [{ name: "herdr", status: { available: herdr.available }, liveness: { alive: herdr.alive } }] })); }
     if (req.url === "/api/terminal/open-all") return res.end(JSON.stringify(openAll));
@@ -100,7 +101,8 @@ async function desk(t, { herdr = { available: true, alive: true }, openAll = { o
   const info = async (headers = {}) => await (await fetch(`${origin()}/api/studio/agents/team-lead%40team/terminal`, { headers })).json();
   const open = async (headers = {}, body = "{}") => { const r = await fetch(`${origin()}/api/studio/terminal/open-all`, { method: "POST", headers: { "content-type": "application/json", origin: origin(), ...headers }, body }); return { status: r.status, body: await r.json() }; };
   const where = async (headers = {}) => (await (await fetch(`${origin()}/api/studio/terminal/herdr`, { headers })).json()).herdr;
-  return { info, open, where, seen, cfg };
+  const layout = async (rig) => { const r = await fetch(`${origin()}/api/studio/terminal/layout?${new URLSearchParams({ rig })}`); return { status: r.status, body: await r.json() }; };
+  return { info, open, where, layout, seen, cfg };
 }
 
 test("desk + a browser on this computer + Herdr running: 'desktop'; open-all goes to Core with the TERMINAL token and says what opened", async (t) => {
@@ -196,4 +198,56 @@ test("a gzip answer from the SDK (ttyd's index.html) arrives whole through /team
   const raw = await new Promise((ok) => http.get({ host: "127.0.0.1", port: cfg.port, path: "/team/", headers: { host: `127.0.0.1:${cfg.port}` } }, (res) => { let b = ""; res.setEncoding("utf8"); res.on("data", (c) => { b += c; }); res.on("end", () => ok({ headers: res.headers, body: b })); }));
   assert.equal(raw.body, HTML, "the whole decoded page");
   assert.notEqual(raw.headers["content-length"], String(gz.length), "never the compressed length");
+});
+
+// Core's own terminal plan for a rig, as the daemon's preview answers it (a 3-seat rig: a 2x2 grid with one blank; each pane's tmux
+// command is Core's, and must never reach the page).
+const pane = (label) => ({ type: "pane", label, command: ["sh", "-c", `env HERDR_AGENT=claude tmux -u attach -t =${label}`] });
+const PREVIEW = {
+  provider: "herdr", view: "rig:rig-01", planId: "plan-abc", rigViewer: true,
+  composed: { pages: [[{ seat: "team-lead@team", label: "team.lead", runtime: "claude-code", paneCommand: "tmux attach -t =team-lead@team", readOnly: false },
+    { seat: "team-r1@team", label: "team.r1", runtime: "codex", paneCommand: "tmux attach", readOnly: false },
+    { seat: "team-qa@team", label: "team.qa", runtime: "claude-code", paneCommand: "ssh -t box tmux attach", readOnly: true, host: "box-1" }]],
+    absent: [{ seat: "team-gone@team", host: null, reason: "no live tmux session" }] },
+  grids: [{ root: { type: "split", direction: "down", ratio: 0.5, first: { type: "split", direction: "right", ratio: 0.5, first: pane("team.lead"), second: pane("team.r1") },
+    second: { type: "split", direction: "right", ratio: 0.5, first: pane("team.qa"), second: { type: "pane", label: "", command: ["sh"] } } }, blanks: 1, columns: 2, rows: 2 }],
+  status: { provider: "herdr", available: false },
+};
+
+test("a rig's terminals in Herdr's layout: Core's own plan (provider herdr, the terminal token), each leaf a seat or a blank, and no tmux command reaches the page", async (t) => {
+  const w = await desk(t, { strict: true, herdr: { available: false, alive: false } });
+  const r = await w.layout("team");
+  assert.equal(r.status, 200);
+  const call = w.seen.find((x) => x.url.startsWith("/api/terminal/preview"));
+  assert.equal(call.auth, "Bearer term-token", "Core's plan is read with the terminal token");
+  assert.deepEqual(Object.fromEntries(new URL(call.url, "http://x").searchParams), { view: "rig:rig-01", provider: "herdr" }, "the rig's id from Core's own list, Herdr's plan whether or not Herdr runs");
+  assert.deepEqual(r.body, {
+    ok: true, rig: "team", planId: "plan-abc",
+    pages: [{ columns: 2, rows: 2, root: { type: "split", direction: "down", ratio: 0.5,
+      first: { type: "split", direction: "right", ratio: 0.5, first: { type: "pane", seat: "team-lead@team", label: "team.lead", runtime: "claude-code", readOnly: false, remote: false }, second: { type: "pane", seat: "team-r1@team", label: "team.r1", runtime: "codex", readOnly: false, remote: false } },
+      second: { type: "split", direction: "right", ratio: 0.5, first: { type: "pane", seat: "team-qa@team", label: "team.qa", runtime: "claude-code", readOnly: true, remote: true }, second: { type: "blank" } } } }],
+    absent: [{ seat: "team-gone@team", why: "no live tmux session" }],
+  });
+  assert.doesNotMatch(JSON.stringify(r.body), /"command"|attach|ssh |HERDR_AGENT/, "the plan's commands stay on the host");
+});
+
+test("the layout route says what's wrong and asks Core nothing it shouldn't: a bad name, a rig that isn't here, Core's plan unread", async (t) => {
+  const w = await desk(t);
+  const bad = await w.layout("../etc");
+  assert.equal(bad.status, 400); assert.match(bad.body.why, /isn't a rig/);
+  assert.ok(!w.seen.some((x) => x.url.startsWith("/api/terminal/preview")), "a bad name never reaches Core");
+  const none = await w.layout("nope");
+  assert.equal(none.status, 404); assert.match(none.body.why, /isn't a rig on this machine/);
+  const down = await desk(t, { preview: "fail" });
+  const r = await down.layout("research");
+  assert.equal(r.status, 503); assert.match(r.body.why, /couldn't be read just now/);
+});
+
+test("terminalLayout is bounded: odd nodes are blanks, a ratio outside (0,1) is 0.5, a label not in the page is a blank", () => {
+  const out = terminalLayout("team", [{ root: { type: "split", direction: "sideways", ratio: 7, first: { type: "pane", label: "nobody" }, second: null }, columns: 2, rows: 1 }],
+    [[{ seat: "team-lead@team", label: "team.lead" }]], { planId: "p" });
+  assert.deepEqual(out.pages[0].root, { type: "split", direction: "down", ratio: 0.5, first: { type: "blank" }, second: { type: "blank" } });
+  let deep = { type: "pane", label: "team.lead" }; for (let i = 0; i < 60; i++) deep = { type: "split", direction: "right", ratio: 0.5, first: deep, second: { type: "pane", label: "" } };
+  assert.doesNotThrow(() => terminalLayout("team", [{ root: deep }], [[{ seat: "team-lead@team", label: "team.lead" }]]));
+  assert.equal(terminalLayout("team", Array.from({ length: 30 }, () => ({ root: null })), []).pages.length, 20, "at most 20 pages");
 });

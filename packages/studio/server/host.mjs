@@ -72,6 +72,28 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
   });
 }
 
+/** Core's terminal plan for one rig (GET /api/terminal/preview?view=rig:<id>&provider=herdr), as a page may see it: per page, the grid's
+ *  split tree (direction right|down, the ratio) with each leaf a seat's pane ({ seat, label, runtime, readOnly, remote }) or a blank
+ *  filler. The panes' tmux commands never leave the host. Bounded: 20 pages, a tree depth of 40, seats and labels at 240 characters. */
+export function terminalLayout(rig, grids, pages, body = {}) {
+  const text = (v) => String(v ?? "").slice(0, 240);
+  const out = grids.slice(0, 20).map((g, i) => {
+    const byLabel = new Map((Array.isArray(pages[i]) ? pages[i] : []).filter((x) => x && typeof x.seat === "string" && x.seat).map((x) => [x.label, x]));
+    const node = (n, depth) => {
+      if (!n || typeof n !== "object" || depth > 40) return { type: "blank" };
+      if (n.type === "split") {
+        const ratio = Number(n.ratio);
+        return { type: "split", direction: n.direction === "right" ? "right" : "down", ratio: Number.isFinite(ratio) && ratio > 0 && ratio < 1 ? ratio : 0.5, first: node(n.first, depth + 1), second: node(n.second, depth + 1) };
+      }
+      const x = typeof n.label === "string" && n.label ? byLabel.get(n.label) : null;
+      return x ? { type: "pane", seat: text(x.seat), label: text(x.label), runtime: text(x.runtime), readOnly: x.readOnly === true, remote: typeof x.host === "string" && !!x.host } : { type: "blank" };
+    };
+    return { root: node(g?.root, 0), columns: Number(g?.columns) || 1, rows: Number(g?.rows) || 1 };
+  });
+  const absent = Array.isArray(body?.composed?.absent) ? body.composed.absent : [];
+  return { rig: text(rig), planId: text(body?.planId), pages: out, absent: absent.slice(0, 100).filter((a) => a && typeof a.seat === "string").map((a) => ({ seat: text(a.seat), why: text(a.reason) })) };
+}
+
 export function inlineDisposition(name) {
   const ascii = String(name).replace(/[^\x20-\x7e]|["\\]/g, "_");
   const utf8 = encodeURIComponent(String(name)).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
@@ -3040,6 +3062,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const opened = rigs.reduce((n, x) => n + (Array.isArray(x?.opened) ? x.opened.length : 0), 0), absent = rigs.reduce((n, x) => n + (Array.isArray(x?.absent) ? x.absent.length : 0), 0);
         if (r.status !== 200 || r.body?.ok !== true) return json(res, 200, { ok: false, why: String(r.body?.error ?? r.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
         return json(res, 200, { ok: true, opened, absent });
+      }
+      // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
+      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // shape and each pane's seat go to the page: the plan's tmux commands stay here.
+      if (p === "/api/studio/terminal/layout" && req.method === "GET") {
+        const one = url.searchParams.get("rig") ?? "";
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
+        const ps = await daemon("/api/ps");
+        const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
+        if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
+        const v = await daemon(`/api/terminal/preview?${new URLSearchParams({ view: `rig:${rig.rigId}`, provider: "herdr" })}`);
+        const grids = Array.isArray(v.body?.grids) ? v.body.grids : null, pages = Array.isArray(v.body?.composed?.pages) ? v.body.composed.pages : null;
+        if (v.status !== 200 || !grids || !pages) return json(res, 503, { ok: false, why: "Core's layout for this rig couldn't be read just now." });
+        return json(res, 200, { ok: true, ...terminalLayout(one, grids, pages, v.body) });
       }
       // After a sign-in on Accounts: agents that were waiting at that runtime's login don't
       // come up on their own; each sat at 'Not logged in' and had lost its start-up message. Accounts asks here once it sees the sign-in
