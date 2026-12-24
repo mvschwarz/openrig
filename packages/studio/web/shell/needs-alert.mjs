@@ -20,11 +20,12 @@ const SEEN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;   // the drafts' bound: a set that
 /** One read's alerts and the set it leaves. The set's stamps are signed: positive is a real acknowledgement (the
  *  person was told); negative is a reopen's silent swallow (a page or viewer newly arriving over a stored set - never the
  *  same person's owed re-enable) - a key counts as already-alerted only on a positive stamp, so another tab watching a
- *  reopened item still hears it, and its own read then overwrites the stamp positive.
+ *  reopened item still hears it, and its own read then overwrites the stamp positive. A negative stamp the calling
+ *  page itself wrote (mine) is silent for that page - only another tab delivers it.
  *  @param {any} d the Needs-you items read (the list response's shape)
  *  @param {{ seen: Map<string, number> | null, chosen?: string | null, viewerChanged?: boolean, now?: number }} o
  *  @returns {{ alerts: string[], seen: Map<string, number>, baseline: boolean }} */
-export function alertable(d, { seen, chosen = null, viewerChanged = false, reopened = false, now = Date.now() } = {}) {
+export function alertable(d, { seen, chosen = null, viewerChanged = false, reopened = false, mine = null, now = Date.now() } = {}) {
   // An incomplete read keeps everything as it was: nothing stored stays nothing (an empty set written here would read as
   // "the person has nothing waiting" on the next complete read and replay the backlog), and a stored set is handed back
   // untouched. The incomplete marker tells the impure side to save nothing and consume no viewer change.
@@ -49,7 +50,7 @@ export function alertable(d, { seen, chosen = null, viewerChanged = false, reope
     // establishment (no set stored, the setOn union's own case) and the same person's owed re-enable stamp positive like
     // a deliberate act, or the read after them would replay the whole backlog / the off-window.
     present.set(k, seen && reopened ? (was > 0 ? was : -now) : now);
-    if (!baseline && !(was > 0)) alerts.push(k);
+    if (!baseline && !(was > 0) && !mine?.has(k)) alerts.push(k);   // mine: this page's own swallow - silent here, still delivered by any other watching tab
   }
   if (baseline) return { alerts: [], seen: present, baseline: true };
   return { alerts, seen: present, baseline: false };

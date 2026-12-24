@@ -8,8 +8,8 @@ import { keyOf } from "../places/needs/index.mjs";
 export const ALERTS_ON = "studio:needs-alerts";
 
 /** @param {{ watch: any, read: () => any, go: (href: string) => void, openHref: (key: string) => string, viewer: () => any,
- *            isOnNeeds: () => boolean, win?: any, store?: Storage }} o */
-export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win = globalThis, store }) {
+ *            isOnNeeds: () => boolean, win?: any, store?: Storage, writes?: () => any }} o */
+export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win = globalThis, store, writes = () => 0 }) {
   const doc = win.document, nav = win.navigator;
   // The page's own localStorage unless a stand-in is handed in: the person's choice and their seen set must survive the
   // page (the whole point of the baseline and the per-person key). Access itself can throw in the most private modes — every
@@ -22,6 +22,8 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   const supported = typeof win.Notification === "function" && win.isSecureContext !== false;
   const flag = (v) => { try { ls.setItem(ALERTS_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false, why = "", setOnSeq = 0;
+  let gen = 0;   // the meaning of "on" and "whose": a check queued across a choice change or a viewer reset writes and delivers nothing
+  const mySwallows = new Set();   // the keys THIS page's own reopen baseline swallowed: silent here, still delivered by any other watching tab
   try { on = ls.getItem(ALERTS_ON) === "1"; } catch { /* as above */ }
   // A choice kept from before is only as good as the platform now: an unsupported browser, or a permission denied since the
   // choice was made, puts it back off with the why — in memory and in storage, the same as a refusal at turn-on, so neither
@@ -49,27 +51,31 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // duplicate a lock-less browser still lets through, so a person never hears the same item twice.
   const check = async (d) => {
     if (!on) return;   // the watch keeps reading while Needs is mounted: only the opt-in decides what is stored or delivered
-    const v = viewer(), changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
+    const v = viewer(), g = gen, changed = v !== lastViewer || pendingBaseline;   // an owed baseline reads as a change: the first complete read after a re-enable is silent
     if (readViewer !== undefined && readViewer !== v) return;   // a person change happened mid-read: the response is the previous person's, and the next read judges the change itself
+    if (writes() !== startGen) return;   // the response predates the person's own write (a move, an answer): the page rejects exactly such reads, and so does the desktop path
     const run = () => {
+      if (g !== gen) return null;   // queued across a choice change or a viewer reset: the captured state is void
       // No coalescing here: a missing stored set must reach alertable as null — that null IS the baseline signal
       // ("nothing stored for this person yet"), and `?? new Map()` would silently erase it.
       const seen = loadSeen(v);
-      const r = alertable(d, { seen, chosen: v, viewerChanged: changed, reopened: v !== lastViewer });   // a reopen (a page or viewer newly arriving) signs its swallow; the same person's owed re-enable does not
+      const r = alertable(d, { seen, chosen: v, viewerChanged: changed, reopened: v !== lastViewer, mine: mySwallows });   // a reopen (a page or viewer newly arriving) signs its swallow; the same person's owed re-enable does not
       if (!r.incomplete) saveSeen(v, r.seen);   // an incomplete read keeps what was stored as it was — nothing stays nothing
       return r;
     };
     const r = nav.locks?.request ? await nav.locks.request("openrig-needs-alert", run).catch(() => null) : run();
     if (!r || r.incomplete) return;   // and it consumes no viewer change: the next complete read judges the change itself
+    if (g !== gen) return;   // the lock's wait crossed a choice change or a viewer reset: nothing is written, nothing delivered
+    if (r.baseline) for (const [k, stamp] of r.seen) if (stamp < 0) mySwallows.add(k);   // OUR swallow: silent here, still alertable for a watching sibling
     lastViewer = v;
     pendingBaseline = false;   // this read settled whatever baseline was owed
     // Quiet exactly when the person is looking at the Needs place: on it, the tab visible, the window focused. Anywhere
     // else — another place with focus, or a hidden tab — the alert sounds; the keys are added either way.
     const quiet = isOnNeeds() && doc?.visibilityState === "visible" && (doc?.hasFocus?.() ?? false);
-    if (!quiet) for (const k of r.alerts) { const item = (Array.isArray(d?.items) ? d.items : []).find((x) => keyOf(x) === k); notify(k, item); }
+    if (!quiet) for (const k of r.alerts) { mySwallows.delete(k); const item = (Array.isArray(d?.items) ? d.items : []).find((x) => keyOf(x) === k); notify(k, item); }   // delivered: the read already overwrote the stamp positive
   };
-  let readViewer;   // the viewer the in-flight read started under: a response answers for the person it was read for
-  const offStart = watch.onStart?.(() => { readViewer = viewer(); });
+  let readViewer, startGen = 0;   // the viewer and the write generation the in-flight read started under: a response answers for the person it was read for, at the writes it left
+  const offStart = watch.onStart?.(() => { readViewer = viewer(); startGen = writes(); });
   const offWatch = watch.add((d) => void check(d));
   watch.arm(on);
 
@@ -78,7 +84,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     /** The switch: the one place a permission may be asked. Denied, unsupported or not a secure context: off, with the why. */
     setOn: async (v) => {
       const seq = ++setOnSeq; const stale = () => seq !== setOnSeq;   // a later choice supersedes an in-flight permission ask
-      if (!v) { on = false; flag("0"); why = ""; watch.arm(false); return { ok: true }; }
+      if (!v) { on = false; flag("0"); why = ""; gen++; watch.arm(false); return { ok: true }; }
       if (!supported) { why = "This browser doesn't support desktop alerts here."; return { ok: false, why }; }
       const p = win.Notification.permission;
       if (p === "denied") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
@@ -90,7 +96,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
         if (asked !== "granted") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
       }
       if (stale()) return { ok: false, why: "", superseded: true };
-      on = true; why = ""; flag("1");
+      on = true; why = ""; flag("1"); gen++;
       try { const probe = "studio:needs-alerts.probe"; ls.setItem(probe, "1"); const roundTrip = ls.getItem(probe) === "1"; ls.removeItem(probe); if (!roundTrip) throw new Error("unreadable"); }
       catch { ls = memoryStore(); }   // a store that exists but refuses every write: this page's memory only, like the private-mode precedent
       pendingBaseline = true;   // this enable owes a baseline: the read below commits it, or the next complete read does if that one is incomplete
@@ -129,7 +135,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
     /** The viewed person changed hands: the next read is their baseline, not the last one's continuation — even over a
      *  set they stored earlier. Forcing lastViewer unknown makes the next check's own changed flag do it; clearing the
      *  stored set would not be enough (a stored set would otherwise read as "continuing"). */
-    reset() { lastViewer = undefined; },
+    reset() { lastViewer = undefined; gen++; mySwallows.clear(); },
     stop() { offWatch(); offStart?.(); },
   };
 }

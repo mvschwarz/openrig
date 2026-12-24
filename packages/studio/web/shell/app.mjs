@@ -282,6 +282,7 @@ const alerts = needsAlerts({
   openHref: (k) => href({ needs: { open: k } }),   // the same href the place's own open-card links take (ctx.href({ needs: { open } }))
   viewer: () => S.info.person?.id ?? null,
   isOnNeeds: () => parse().place?.id === "needs",
+  writes: () => cache.gen(),   // the same write generation the shared cache uses: a watch response predating the person's own write is discarded here too
 });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
 // It reads a file (Files) or any kind a place declares in peekKinds (knowledge, decisions, results). Its head is

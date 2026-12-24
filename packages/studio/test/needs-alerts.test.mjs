@@ -494,3 +494,134 @@ test("a store that exists but refuses every write still enables, deduping within
   await new Promise((res) => setImmediate(res));
   assert.equal(notifs.length, 1, "the page-local dedupe holds: no repeat");
 });
+
+test("a check queued across an off writes nothing and delivers nothing", async () => {
+  const subs = [], notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map([["studio:needs-alerts", "1"]]);
+  let releaseLock; const gate = new Promise((r) => { releaseLock = r; });
+  const locks = { request: async (name, fn) => { await gate; return await fn(); } };   // the check waits for the lock before its work runs
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+    read: async () => ({}),
+    go: () => {}, openHref: () => "/n", viewer: () => "a", isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: { locks } },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));   // the check starts and queues behind the lock
+  await new Promise((res) => setImmediate(res));
+  assert.equal((await a.setOn(false)).ok, true);   // the choice changes while the check is queued
+  releaseLock(null);   // the lock answers; the check resumes
+  await new Promise((res) => setImmediate(res));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the queued check delivered nothing");
+  assert.ok(!store.has("openrig.needs.seen:a"), "the queued check wrote no seen set");
+});
+
+test("a check queued across a viewer reset writes nothing and delivers nothing", async () => {
+  const subs = [], notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map([["studio:needs-alerts", "1"], ["openrig.needs.seen:a", JSON.stringify({ q1: 123 })]]);
+  let releaseLock; const gate = new Promise((r) => { releaseLock = r; });
+  const locks = { request: async (name, fn) => { await gate; return await fn(); } };
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+    read: async () => ({}),
+    go: () => {}, openHref: () => "/n", viewer: () => "a", isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: { locks } },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // q2 would alert
+  await new Promise((res) => setImmediate(res));
+  a.reset();   // the viewer changes hands while the check is queued (on stays true)
+  releaseLock(null);
+  await new Promise((res) => setImmediate(res));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the queued check delivered nothing for the previous state");
+  const stored = JSON.parse(store.get("openrig.needs.seen:a"));
+  assert.ok(!("q2" in stored), "the stale check's key never entered the set");
+});
+
+test("a check whose lock's wait crossed a choice change delivers nothing (the post-lock guard)", async () => {
+  const subs = [], notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map([["studio:needs-alerts", "1"], ["openrig.needs.seen:a", JSON.stringify({ q1: 123 })]]);
+  let releaseLock; const gate = new Promise((r) => { releaseLock = r; });
+  const locks = { request: async (name, fn) => { const r = await fn(); await gate; return r; } };   // the work ran; the answer is held
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+    read: async () => ({}),
+    go: () => {}, openHref: () => "/n", viewer: () => "a", isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: { locks } },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // the work runs (q2 alerts computed), the answer waits
+  await new Promise((res) => setImmediate(res));
+  a.reset();   // the viewer changes while the answer is held
+  releaseLock(null);
+  await new Promise((res) => setImmediate(res));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the notify loop never ran for the stale answer");
+});
+
+test("the tab that swallowed its own reopen baseline stays silent on its next read (the mine-set)", async () => {
+  const viewer = () => "a";
+  const store = new Map([["studio:needs-alerts", "1"]]);
+  const mk = () => {
+    const subs = [], notifs = [];
+    class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+    Notification.permission = "granted";
+    const a = needsAlerts({
+      watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+      read: async () => ({}),
+      go: () => {}, openHref: (k) => `/needs?open=${k}`, viewer, isOnNeeds: () => false,
+      win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+      store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    });
+    return { a, subs, notifs };
+  };
+  const first = mk();   // the watching tab
+  first.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));   // its first read establishes q1
+  await new Promise((res) => setImmediate(res));
+  const second = mk();   // a tab reopened later
+  second.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // its reopen baseline swallows q2
+  await new Promise((res) => setImmediate(res));
+  assert.equal(second.notifs.length, 0, "the reopened tab baselined silently");
+  assert.ok(JSON.parse(store.get("openrig.needs.seen:a"))["q2"] < 0, "q2 carries the negative swallow stamp");
+  second.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // its own next read
+  await new Promise((res) => setImmediate(res));
+  assert.equal(second.notifs.length, 0, "the swallowing tab does not deliver its own swallow one read later");
+  first.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // the watching tab reads after the swallow was re-stamped positive
+  await new Promise((res) => setImmediate(res));
+  assert.equal(first.notifs.length, 0, "once the swallowing tab's own read re-stamped q2 positive, the race is settled: no late alert");
+});
+
+test("a watch response that predates the person's own write is discarded (no save, no notify)", async () => {
+  const starts = [], subs = [], notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map([["studio:needs-alerts", "1"]]);
+  let wgen = 0;
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: (fn) => { starts.push(fn); return () => {}; } },
+    read: async () => ({}),
+    go: () => {}, openHref: () => "/n", viewer: () => "a", isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    writes: () => wgen,
+  });
+  starts.forEach((fn) => fn());   // the read starts at generation 0
+  wgen = 1;   // the person's own write (a move, an answer) lands before the response arrives
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "no notify for a pre-write response");
+  assert.ok(!store.has("openrig.needs.seen:a"), "no seen write either");
+  starts.forEach((fn) => fn());   // a fresh read starts at generation 1
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the fresh-start read baselines silently");
+  assert.ok(store.has("openrig.needs.seen:a"), "the fresh read writes its set");
+});

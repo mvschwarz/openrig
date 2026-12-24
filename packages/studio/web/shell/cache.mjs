@@ -61,7 +61,7 @@ export function swrCache(api, { onChange = () => {}, now = () => Date.now(), min
     read.seen = seen; read.missed = 0;
     return read;
   }
-  return { reader, reset() { gen++; good.clear(); }, has: (path) => good.has(path), size: () => good.size };
+  return { reader, reset() { gen++; good.clear(); }, has: (path) => good.has(path), size: () => good.size, gen: () => gen };   // gen: the write generation, for readers that must reject answers predating a write
 }
 
 /** True while the person is typing in the view, or has an unsent draft there: a redraw would lose it. */
