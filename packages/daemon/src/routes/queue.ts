@@ -3307,6 +3307,9 @@ export function queueRoutes(opts: {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
+      // The request's own fetch: a machine that dials in (reverse-channel.ts) is reached only over its channel, which this fetch carries,
+      // as read-through's and mission-control's do. Without it, that machine read as unreachable and its questions never reached Needs you.
+      fetchImpl: c.get("remoteFetchImpl" as never) as typeof fetch | undefined,
     }, c.req.query("host"));
     return c.json(payload);
   });
