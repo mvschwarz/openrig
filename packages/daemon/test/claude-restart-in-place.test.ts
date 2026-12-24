@@ -712,6 +712,16 @@ describe("rig seat restart --keep-conversation, Claude: MCP plan", () => {
     expect(effects(w.calls)).toEqual([]);
   });
 
+  it("warns that an unmarked strict empty map survives an in-place restart", async () => {
+    const w = world({ launchRecord: {}, runningOptions: ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'] });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "nothing_to_change", warnings: expect.arrayContaining([
+      expect.stringContaining("older OpenRig opt-out"),
+      expect.stringContaining("stop"), expect.stringContaining("same conversation"),
+    ]) });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
   it.each([true, false])("restarts for an opt-out-only change (selected=%s)", async selected => {
     const w = world({ launchRecord: {}, ...(selected ? {} : { openrigMcpOptOut: true }),
       runningOptions: selected ? [] : ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'] });

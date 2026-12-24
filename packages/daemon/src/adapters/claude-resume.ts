@@ -6,7 +6,7 @@ import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs, claudeMcpLaunchEnv, type ClaudeMcp } from "../domain/claude-mcp.js";
-import { claudeRoleMcpLaunchError, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
+import { claudeRoleMcpLaunchError, legacyClaudeMcpOptOutWarning, reconcileClaudeRoleMcp, type RoleMcpReader } from "../domain/role-mcp.js";
 import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TmuxAdapter } from "./tmux.js";
@@ -186,7 +186,11 @@ export class ClaudeResumeAdapter {
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules] : [],
       replacedRosterRules);
-    if (continuation?.args) nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, claudeMcp, continuation.openrigMcpOptOut);
+    if (continuation?.args) {
+      const warning = legacyClaudeMcpOptOutWarning(continuation.args, claudeMcp, continuation.openrigMcpOptOut);
+      if (warning) tokenWarnings.push(warning);
+      nativeArgs = reconcileClaudeRoleMcp(nativeArgs, roleMcp.args, claudeMcp, continuation.openrigMcpOptOut);
+    }
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model,

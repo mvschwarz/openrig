@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
-import { claudeRoleMcpLaunchError, compileRoleMcp, roleMcpReader } from "../src/domain/role-mcp.js";
+import { claudeRoleMcpLaunchError, compileRoleMcp, legacyClaudeMcpOptOutWarning, roleMcpReader } from "../src/domain/role-mcp.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true }); });
@@ -14,6 +14,20 @@ const document = JSON.stringify({ mcpServers: {
 } });
 
 describe("role MCP native configuration", () => {
+  it("warns only about an unmarked, no-longer-selected strict empty map in actual MCP options", () => {
+    const args = ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'];
+    expect(legacyClaudeMcpOptOutWarning(args)).toContain("older OpenRig opt-out");
+    expect(legacyClaudeMcpOptOutWarning(["--strict-mcp-config=true", '--mcp-config={"mcpServers": { }}'])).toBeDefined();
+    expect(legacyClaudeMcpOptOutWarning(args, "none")).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(args, undefined, true)).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(args.slice(1))).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(["--strict-mcp-config=false", ...args.slice(1)])).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(["--", ...args])).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(["--system-prompt", ...args])).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(["--strict-mcp-config", "--mcp-config", "native.json"])).toBeUndefined();
+    expect(legacyClaudeMcpOptOutWarning(["--strict-mcp-config", "--mcp-config", document])).toBeUndefined();
+  });
+
   it("reserves a smaller launch budget on Windows", () => {
     const role = compileRoleMcp({ text: JSON.stringify({ mcpServers: { docs: { type: "stdio", command: "x".repeat(9000) } } }),
       resourceId: "role", runtime: "claude-code" });
@@ -50,6 +64,31 @@ describe("role MCP native configuration", () => {
     expect(JSON.stringify(tables)).toContain('"env_http_headers":{"X-Tenant":"TENANT"}');
     expect(Object.keys(map)).toEqual(tables.flatMap(table => Object.keys(table.mcp_servers ?? {})));
     expect(claude.warnings.join(" ")).toContain("not verified");
+  });
+
+  it.each(["claude-code", "codex"] as const)("keeps non-loopback HTTP credential references visible with a warning for %s", runtime => {
+    const result = compileRoleMcp({ text: JSON.stringify({ mcpServers: {
+      bearer: { type: "http", url: "http://service.invalid/mcp", bearer_token_env_var: "TOKEN" },
+      header: { type: "http", url: "http://100.64.0.1/mcp", headers_env: { "X-Key": "KEY" } },
+      https: { type: "http", url: "https://service.invalid/mcp", bearer_token_env_var: "TOKEN" },
+      localhost: { type: "http", url: "http://localhost/mcp", bearer_token_env_var: "TOKEN" },
+      ipv4: { type: "http", url: "http://127.0.0.1/mcp", headers_env: { "X-Key": "KEY" } },
+      ipv6: { type: "http", url: "http://[::1]/mcp", bearer_token_env_var: "TOKEN" },
+      anonymous: { type: "http", url: "http://service.invalid/mcp", headers_env: {} },
+    } }), resourceId: "role", runtime });
+    const servers = runtime === "claude-code" ? Object.values(JSON.parse(result.args[1]!).mcpServers)
+      : result.args.filter((_, index) => index % 2).flatMap(text => Object.values(parse(text).mcp_servers ?? {}));
+    expect(servers).toHaveLength(7);
+    const warnings = result.warnings.filter(warning => warning.includes("unencrypted"));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("role/bearer:");
+    expect(warnings[1]).toContain("role/header:");
+    for (const warning of warnings) {
+      expect(warning).toContain("tailnet");
+      expect(warning).toContain("https://");
+      expect(warning).not.toContain("TOKEN");
+      expect(warning).not.toContain("KEY");
+    }
   });
 
   it.each(["claude-code", "codex"] as const)("the %s reader uses only the seat's saved selection and leaves synthetic account bytes alone", runtime => {

@@ -510,6 +510,10 @@ a bearer reference with an Authorization header reference. Supply the variables
 through the runtime's existing launch environment; keep credentials out of this
 file, command arguments and URLs. OpenRig translates references, without reading
 or copying their values or an account's authentication records.
+Non-loopback `http://` servers with bearer or header references remain configured,
+with a warning: those values travel unencrypted unless the network itself is
+encrypted, such as a tailnet. Use `https://` otherwise. `localhost`, `127.0.0.1`
+and `::1` need no such warning.
 
 Claude receives native `--mcp-config` arguments; Codex receives native `-c`
 overrides. Existing native settings remain loaded. A role declaration is never
@@ -543,6 +547,12 @@ its opt-out in the launched process so a later continuation or restart can remov
 that suppression when the seat choice is cleared. Unmarked captured strict MCP
 configuration is kept as native configuration: older launches carry no evidence
 that distinguishes an OpenRig opt-out from a deliberately supplied native one.
+When those unmarked arguments contain a strict empty map and the seat no longer
+selects `claude_mcp: none`, continuation and restart warn that an older opt-out
+may be keeping native MCP restricted. An in-place restart preserves them.
+Stopping the seat with `rig seat stop`, then starting it through `rig launch`,
+builds arguments from current settings; with resumable history it keeps the same
+conversation. Confirm the intended history in the launch plan.
 With nonempty MCP configuration, conversation identity currently requires exact
 OS argument boundaries; flattened process text alone remains unproved.
 Manually running a runtime, including a printed native recovery command, does

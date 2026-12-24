@@ -203,6 +203,7 @@ describe("Claude MCP launch and identity", () => {
       expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
       expect(f.args().includes("--strict-mcp-config")).toBe(!owned);
       expect(f.args().includes(EMPTY)).toBe(!owned);
+      expect(result.warnings?.some(warning => warning.includes("older OpenRig opt-out")) ?? false).toBe(!owned);
     }
   });
 

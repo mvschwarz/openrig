@@ -91,6 +91,13 @@ export function compileRoleMcp(input: { text: string; resourceId: string; runtim
       warnings.push(`${input.resourceId}/${name}: conflicting authorization references; server not configured.`);
       continue;
     }
+    if (result.data.type === "http") {
+      const url = new URL(result.data.url);
+      if (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+        && (result.data.bearer_token_env_var || Object.keys(result.data.headers_env ?? {}).length)) {
+        warnings.push(`${input.resourceId}/${name}: referenced credential/header values are sent unencrypted unless the network itself is encrypted, such as a tailnet; use https:// otherwise. Server remains configured.`);
+      }
+    }
     servers[alias] = nativeServer(result.data, input.runtime);
     warnings.push(`${input.resourceId}/${name}: declared as ${alias} for ${input.runtime}; connection and authentication are not verified by configuration delivery.`);
   }
@@ -102,7 +109,7 @@ export function compileRoleMcp(input: { text: string; resourceId: string; runtim
 }
 
 /** MCP option values only, following the exact-argv grammar so another option's value stays opaque. */
-export function claudeMcpConfiguration(args: string[]): string {
+function claudeMcpOptions(args: string[]): { configs: string[]; strict: string[] } {
   const configs: string[] = [], strict: string[] = [];
   for (let at = 0; at < args.length; at++) {
     const arg = args[at]!;
@@ -117,8 +124,26 @@ export function claudeMcpConfiguration(args: string[]): string {
     if (end === null) break;
     if (end !== undefined) at = end;
   }
-  // Compare only MCP options: moving the same options past --model is not a configuration change.
-  return JSON.stringify({ configs, strict });
+  return { configs, strict };
+}
+
+/** Compare only MCP options: moving the same options past --model is not a configuration change. */
+export function claudeMcpConfiguration(args: string[]): string {
+  return JSON.stringify(claudeMcpOptions(args));
+}
+
+/** A warning only: unmarked native arguments never establish OpenRig ownership. */
+export function legacyClaudeMcpOptOutWarning(args: string[], optOut?: ClaudeMcp, previousOpenrigOptOut?: true): string | undefined {
+  if (optOut || previousOpenrigOptOut) return undefined;
+  const { configs, strict } = claudeMcpOptions(args);
+  if (!strict.some(arg => arg === "--strict-mcp-config" || arg === "--strict-mcp-config=true")) return undefined;
+  const empty = configs.some(value => {
+    let parsed: unknown;
+    try { parsed = JSON.parse(value); } catch { return false; }
+    const document = documentSchema.safeParse(parsed);
+    return document.success && Object.keys(document.data.mcpServers).length === 0;
+  });
+  return empty ? "Claude's unmarked --strict-mcp-config with an empty MCP map was kept. It may come from an older OpenRig opt-out. Stop the seat with rig seat stop, then launch it with rig launch to rebuild arguments from current settings; with resumable history this keeps the same conversation. An in-place restart keeps these unmarked arguments." : undefined;
 }
 
 /** Refresh only reserved role maps in captured Claude arguments. Native files and unrelated inline servers stay intact. */
