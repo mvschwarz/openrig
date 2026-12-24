@@ -6415,6 +6415,13 @@ describe("network connector", () => {
       expect(memberRepo.getById("req-ferry")).toBeNull();
       expect(hub.creates).toBe(0);
       expect(typed).toEqual([]);
+      // By that name (a disconnect, or the member's own request through its default binding), the seat is found first and
+      // has no binding: the member's binding isn't handed over, and the words name it by its id.
+      const byName = `${seat} is now also a local seat's name, and that seat has no network binding here. The hosted member ${seat}'s binding is ${b.id}, `
+        + "which takes no new network work while a local seat has its name: name it by that id. rig network status says what to do.";
+      expect(() => memberBindings.find(seat)).toThrow(expect.objectContaining({ code: "member_name_taken", status: 409, message: byName }));
+      expect(() => memberBindings.disconnect(seat)).toThrow(expect.objectContaining({ code: "member_name_taken" }));
+      expect(memberBindings.find(b.id)).toMatchObject({ id: b.id, state: "active" });
     });
 
     it("asks its requester: one question on the hub, the work waits on it with no separate waiting row, and the answer returns the work to it with a ring", async () => {

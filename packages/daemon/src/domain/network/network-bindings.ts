@@ -363,7 +363,15 @@ export class NetworkBindingStore {
     if (rows.length > 1) {
       throw new NetworkBindingError("binding_ambiguous", `${ref} is the address of more than one active binding here (${rows.map((r) => r.id).join(", ")}), so it names neither. Use the binding's id.`, 409);
     }
-    return rows[0] ? this.project(rows[0]) : null;
+    if (rows[0]) return this.project(rows[0]);
+    // A hosted member's binding answers to its seat only while no local seat has that name (ofSeat): the name is the seat's
+    // now, so the binding is never handed to whoever names it, and the words say where it is.
+    const shadowed = ref ? this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(memberKey(ref)) as { id: string } | undefined : undefined;
+    if (shadowed) {
+      throw new NetworkBindingError("member_name_taken", `${ref} is now also a local seat's name, and that seat has no network binding here. The hosted member `
+        + `${ref}'s binding is ${shadowed.id}, which takes no new network work while a local seat has its name: name it by that id. rig network status says what to do.`, 409);
+    }
+    return null;
   }
 
   /** Bind a local seat to a hub participant with that participant's token. The credential is written first, exclusively

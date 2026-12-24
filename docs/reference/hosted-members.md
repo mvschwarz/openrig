@@ -176,8 +176,9 @@ rig network connect grok@research --hub <url> --token-file <file> --as grok@rese
 - **When no roster lists it any more, or the rosters can't be read,** it takes no new network work: its network items stay
   waiting on the hub, and `rig network status` says why. Work it already has here stays.
 - **When a local seat takes its name after it's connected,** it takes no new network work, which would reach that seat:
-  its network items stay waiting on the hub, and `rig network status` says why and what to do. Work it took before then
-  is addressed to that name, so the queue gives it to the seat too.
+  its network items stay waiting on the hub, and `rig network status` says why and what to do. Work it took, and answers
+  to requests it made, before then are addressed to that name, so the queue gives them to the seat too. By that name,
+  `rig network disconnect` and a request find the seat, not the member's binding, and say so: name the binding by its id.
 - **A rename is a disconnect and a new connect:** a member's binding isn't carried to another seat.
 - **Not yet:** a member doesn't join a network room, and `rig_whoami` doesn't show it its binding.
 

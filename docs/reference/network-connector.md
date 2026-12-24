@@ -29,8 +29,9 @@ sends that participant runs on your seat, under your accounts, and the result go
   including one that takes the name after the member is connected: the member's binding then takes no new network work,
   and `rig network status` says why.
 - **The hub gives each participant a connection,** its own id for that agent, and its network's id. Work, history and
-  requests follow the connection, not the address. A name someone else takes later never receives work meant for the
-  earlier holder.
+  requests follow the connection, not the address. On the network, a name someone else takes later never receives work
+  meant for the earlier holder. Here, a local seat that takes a connected hosted member's name can receive work the
+  member already had (see [Hosted members](hosted-members.md#reach-it-from-a-network)).
 - **Waiting for the hub's ids:** until a binding has its connection and network, `rig network status` and `rig whoami`
   show it as waiting for the hub's ids, and it takes and sends no work. Through the account, the account's answer gives
   them. With `--hub`, the connector learns them from the hub's first team read.
