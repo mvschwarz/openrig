@@ -16,7 +16,7 @@ import { migrate } from "../src/db/migrate.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { OutboxHandler, OutboxHandlerError } from "../src/domain/outbox-handler.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { SeatDeliveryGuard, resolveAddressedOccupantGeneration, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
@@ -51,7 +51,7 @@ function frame(body: string): ComposerSnapshot {
 }
 
 /** One draft-aware seat on a fake tmux whose only effect is recording what was pasted and submitted. */
-function fixture(saved?: Buffer) {
+function fixture(saved?: Buffer, withReceipts = false) {
   const db = saved ? new Database(saved) : cloneAllMigrationsTestDb();
   if (!saved) {
     db.exec(`INSERT INTO rigs(id,name) VALUES ('rig','test');
@@ -91,7 +91,7 @@ function fixture(saved?: Buffer) {
   transport.guardedDelivery!.recover();
   const outbox = new OutboxHandler(db);
   const deliveryDeps = { sessionTransport: transport, hasPendingPostCompactStage: (session: string) => hooks.pendingStage?.(session) ?? false };
-  const deliver = makeWatchdogDeliver(deliveryDeps);
+  const deliver = makeWatchdogDeliver({ ...deliveryDeps, ...(withReceipts ? { outbox } : {}) });
   cleanup.push(async () => { await transport.guardedDelivery!.stop(); db.close(); });
   return { db, outbox, deliver, transport, guard, submissions, pastes, pasteTargets, hooks, hold: () => guard.set("a", { mode: "hold" }, "human@test", "hold input"),
     setQueueOnly: () => guard.set("a", { mode: "queue-only" }, "human@test", "a person types here"), setInput: (text: string) => { body = text; }, enable: () => guard.set("a", { mode: "draft-aware" }, "human@test", "keep draft") };
@@ -253,7 +253,7 @@ describe("watchdog reminders reach the recipient despite earlier delivery record
 
 /** Production queue/policy/engine/delivery/transport; only terminal input is inert and recorded. */
 async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "false" | "throw",
-  readGeneration = () => resolveGuardTarget(f.db, seat)?.occupant ?? null) {
+  readGeneration = () => resolveAddressedOccupantGeneration(f.db, new SessionRegistry(f.db), seat)) {
   const s = scheduled(f);
   const row = await s.repo.create({ sourceSession: seat, destinationSession: seat, body: "Current owned work", nudge: false });
   s.repo.claim({ qitemId: row.qitemId, destinationSession: seat });
@@ -314,11 +314,12 @@ describe("current parked-owner reminders", () => {
   it.each([
     { identity: "successor", count: 1 }, { identity: "unreadable", count: 1 },
     { identity: "successor", count: 2 }, { identity: "unreadable", count: 2 },
-  ] as const)("retries a $identity recipient's $count rows without transferring wake custody", async ({ identity, count }) => {
-    const f = fixture();
+  ].flatMap(test => [false, true].map(withReceipts => ({ ...test, withReceipts }))))("retries a $identity recipient's $count rows without transferring wake custody (receipts=$withReceipts)", async ({ identity, count, withReceipts }) => {
+    const f = fixture(undefined, withReceipts);
     await f.enable();
     let readable = true;
     const s = await parkedReminder(f, undefined, () => readable ? resolveGuardTarget(f.db, seat)?.occupant ?? null : null);
+    const before = s.jobs.getByIdOrThrow(s.job.jobId);
     if (count === 2) s.rows.push(await s.repo.create({ sourceSession: seat, destinationSession: seat,
       body: "Other current work", nudge: false }));
     let selected!: () => void, release!: () => void;
@@ -345,6 +346,7 @@ describe("current parked-owner reminders", () => {
     expect(f.pastes).toEqual([]);
     expect(f.submissions).toEqual([]);
     expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+    expect(s.jobs.getByIdOrThrow(s.job.jobId)).toMatchObject({ lastEvaluationAt: before.lastEvaluationAt, lastFireAt: before.lastFireAt });
 
     // A fresh evaluation can select and account for the actual current occupant.
     readable = true;
@@ -359,18 +361,52 @@ describe("current parked-owner reminders", () => {
     }
     expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, current)).toMatchObject({ deliveryStatus: "ok",
       evaluationNotes: { occupantGeneration: current } });
+    expect(s.history.listForJob(s.job.jobId).some(entry => entry.outcome === "failed"
+      && entry.evaluationNotes?.["deliveryRecipientUnresolved"] === true)).toBe(true);
     if (identity === "successor") expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
   });
 
-  it("rechecks a known generation at the last pre-paste step", async () => {
-    const f = fixture();
+  it.each([false, true])("rechecks a known generation at the last pre-paste step (receipts=%s)", async withReceipts => {
+    const f = fixture(undefined, withReceipts);
     await f.enable();
     let readable = true;
     const s = await parkedReminder(f, undefined, () => readable ? "g1" : null);
     f.hooks.stage = async () => { readable = false; };
-    expect((await s.tick()).delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    const first = await s.tick();
+    expect(first.delivery).toMatchObject({ status: "failed", sent: false, inputPhase: "not_reached" });
+    expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
     expect(f.pastes).toEqual([]);
     expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+  });
+
+  it.each(["selection", "refresh", "pre-paste"] as const)("retries a throwing generation read at %s without failed-wake custody", async phase => {
+    const f = fixture(undefined, true);
+    await f.enable();
+    let fail = phase === "selection";
+    const s = await parkedReminder(f, undefined, () => {
+      if (fail) throw new Error("fixture identity read failed");
+      return "g1";
+    });
+    const evaluate = s.policy.evaluate.bind(s.policy);
+    vi.spyOn(s.policy, "evaluate").mockImplementationOnce(async job => {
+      const outcome = await evaluate(job);
+      if (phase === "refresh") fail = true;
+      return outcome;
+    });
+    if (phase === "pre-paste") f.hooks.stage = async () => { fail = true; };
+    const first = await s.tick();
+    if (phase === "selection") expect(first.outcome).toMatchObject({ action: "skip", reason: "all-parked-owners-deferred" });
+    else expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
+    expect(f.pastes).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(false);
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+    fail = false;
+    f.hooks.stage = undefined;
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+    expect(s.repo.listTransitions(s.row.qitemId).some(t => t.transitionNote?.startsWith("parked-owner wake delivery failed:"))).toBe(false);
+    expect(s.repo.getById(s.row.qitemId, { waiting: false })?.lastNudgeResult ?? "").not.toMatch(/^failed:/);
   });
 
   it.each(["known", "unknown"] as const)("delivers an unchanged %s selection without inventing an identity", async identity => {
@@ -382,6 +418,32 @@ describe("current parked-owner reminders", () => {
     const notes = s.history.listForJob(s.job.jobId, 1)[0]!.evaluationNotes;
     if (identity === "known") expect(notes).toMatchObject({ occupantGeneration: "g1" });
     else expect(notes).not.toHaveProperty("occupantGeneration");
+  });
+
+  it("stops a known sample when its addressed registration becomes unknown before paste", async () => {
+    const f = fixture(undefined, true);
+    await f.enable();
+    const s = await parkedReminder(f);
+    f.hooks.stage = async () => { f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE node_id = 'a'").run(); };
+    expect((await s.tick()).history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryRecipientUnresolved: true, deliveryInputPhase: "not_reached" } });
+    expect(f.pastes).toEqual([]);
+    f.hooks.stage = undefined;
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(1);
+    expect(s.history.listForJob(s.job.jobId, 1)[0]!.evaluationNotes).not.toHaveProperty("occupantGeneration");
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
+  });
+
+  it("does not give an unknown successor its predecessor's accepted reminder credit", async () => {
+    const f = fixture(undefined, true);
+    await f.enable();
+    const s = await parkedReminder(f);
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).not.toBeNull();
+    f.db.prepare("UPDATE sessions SET occupant_tenure_unknown = 1 WHERE node_id = 'a'").run();
+    expect((await s.tick()).delivery).toMatchObject({ status: "ok" });
+    expect(f.submissions).toHaveLength(2);
+    expect(s.history.listForJob(s.job.jobId, 1)[0]!.evaluationNotes).not.toHaveProperty("occupantGeneration");
   });
 
   it("does not relabel input already pasted to the sampled occupant as having no effect", async () => {

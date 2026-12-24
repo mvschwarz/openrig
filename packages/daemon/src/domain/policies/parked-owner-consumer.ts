@@ -572,7 +572,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+            let generation: string | null;
+            try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
+            catch {
+              // A failed lookup is not an initially unknown occupant: defer this seat instead of sending unbound.
+              skipped.push({ seat: seat.sessionName, why: "occupant-generation-unreadable" });
+              return undefined;
+            }
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);

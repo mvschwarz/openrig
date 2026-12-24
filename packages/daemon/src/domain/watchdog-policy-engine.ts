@@ -8,7 +8,7 @@ import { edgeArtifactRequiredPolicy } from "./policies/edge-artifact-required.js
 import { periodicReminderPolicy } from "./policies/periodic-reminder.js";
 import { contextUsageThresholdPolicy } from "./policies/context-usage-threshold.js";
 import { PARK_WAKE_GUIDANCE, parkContinuationPreview, withContinuationPreview } from "./park-wake-text.js";
-import { isRefusedInteractive } from "./policies/parked-owner-consumer.js";
+import { isRefusedInteractive, PARKED_OWNER_POLICY_NAME } from "./policies/parked-owner-consumer.js";
 import {
   isGeneratedContinuityWatch,
   sameSpecApartFromRecipient,
@@ -948,7 +948,9 @@ export class WatchdogPolicyEngine {
       if (!session || this.deliveryDeferred?.(job.jobId, session)) return null;
       // The delivery adapter calls this again under the seat lease, at the last pre-paste step. Notes and input
       // therefore refer to the same sampled occupant; a fresh evaluation, never this attempt, can select a successor.
-      return sampledGeneration === undefined || this.resolveTargetGeneration?.(session) === sampledGeneration ? session : null;
+      if (sampledGeneration === undefined) return session;
+      try { return this.resolveTargetGeneration?.(session) === sampledGeneration ? session : null; }
+      catch { return null; }
     } : undefined;
     const source: WatchdogDeliverySource = { jobId: job.jobId, policy: job.policy, occurrenceId, ...(queueRowOccurrenceId ? { queueRowOccurrenceId } : {}) };
     if (refreshTarget) Object.defineProperty(source, "resolveTarget", { value: refreshTarget, enumerable: false });
@@ -1183,7 +1185,9 @@ export class WatchdogPolicyEngine {
     const { job, outcome, evaluatedAt, deliverySchedule, delivery, isContextUsageThreshold, digest, sentMessage } = input;
     const actualTarget = delivery.targetSession ?? outcome.target.session;
     const actualOutcome = actualTarget === outcome.target.session ? outcome : { ...outcome, target: { ...outcome.target, session: actualTarget } };
-    if (delivery.deferred) {
+    const unresolvedParkedOwner = job.policy === PARKED_OWNER_POLICY_NAME
+      && delivery.recipientUnresolved === true && delivery.inputPhase === "not_reached";
+    if (delivery.deferred && !unresolvedParkedOwner) {
       this.jobsRepo.deliveryAccounted(job.jobId);
       return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history: null, delivery, meaningful: false };
     }
@@ -1223,6 +1227,8 @@ export class WatchdogPolicyEngine {
       if (delivery.terminalReason) this.jobsRepo.markTerminal(job.jobId, delivery.terminalReason);
     };
     const account = () => {
+      // Keep the no-input rejection in history, without spending an attempt or giving failed-wake recovery custody.
+      if (unresolvedParkedOwner) return;
       // The fire stamp and queue wake receipt/one-shot retirement commit together. A crash here leaves
       // the old occurrence identity, whose durable positive receipt can finish accounting without input.
       if (input.notice) this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
@@ -1265,6 +1271,10 @@ export class WatchdogPolicyEngine {
       const report = this.backOffAccounting(job, actualOutcome, evaluatedAt, delivery, err);
       if (report) throw report;
       return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome: actualOutcome, history, delivery, meaningful: false };
+    }
+    if (unresolvedParkedOwner) {
+      this.jobsRepo.deliveryAccounted(job.jobId);
+      return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history, delivery, meaningful: false };
     }
     this.accountingBackoff.delete(job.jobId);
     // OPR.0.5.8.1 S2 — a policy's condition receipt is banked ONLY on positive

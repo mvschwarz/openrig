@@ -1,5 +1,5 @@
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
-import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress } from "./session-registry.js";
+import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress, type SessionRegistry } from "./session-registry.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -827,4 +827,11 @@ export function resolveExternalCliNode(db: Database.Database, name: string): { n
 /** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
 export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
   return resolveExternalCliNode(db, name)?.occupant ?? null;
+}
+
+/** Generation of the addressed seat, shared by watchdog selection and dispatch. Lookup errors remain errors. */
+export function resolveAddressedOccupantGeneration(db: Database.Database, sessions: Pick<SessionRegistry, "currentOccupantTenure">, name: string): string | null {
+  const target = resolveGuardTarget(db, name) ?? resolveExternalCliNode(db, name);
+  // Preserve address selection, but read the tenure and newest session's unknown mark in one snapshot.
+  return target ? sessions.currentOccupantTenure(target.nodeId)?.generationUuid ?? null : null;
 }
