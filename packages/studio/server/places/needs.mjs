@@ -768,9 +768,11 @@ export async function handle(req, res, args) {
     let rec = !hasRecovery ? await recP : await Promise.race([recP, needsClock.wait(RECOVERY_GRACE_MS).then(() => RECOVERY_LATE)]);
     const conditionsRefreshing = rec === RECOVERY_LATE;
     if (conditionsRefreshing) rec = await Promise.resolve(args.recovery(c, { keptOnly: true })).catch(() => null);
-    // Still being read with nothing kept: the badge's count is partial (n+), so neither it nor Home says a sure "nothing" without them.
-    const conditionsUnknown = conditionsRefreshing && rec == null;
     const recNow = (Array.isArray(rec?.current) ? rec.current : []).filter((x) => !askedAlready(x, w.items)), recCleared = Array.isArray(rec?.cleared) ? rec.cleared : [];
+    // Conditions the badge can't vouch for make its count partial (n+), so neither it nor Home says a sure "nothing" without them: none
+    // read (failed, or still being read with nothing kept), this machine's roster unread (rec.unread), or still being read past the grace
+    // with none kept. A kept count above 0 stays as it was while its read runs; a clearing shows at the next read.
+    const conditionsUnknown = hasRecovery && (rec == null || rec.unread === true || (conditionsRefreshing && recNow.length === 0));
     // One card per thing waiting: a machine's own "sign in" ask is its current Sign-in card, never a second card or count.
     let own = w.items.filter((i) => !signinAskFolded(i, recNow));
     // An open update (Core's intent 'update') is for the person's information, not waiting on them: it lists under FYI and is counted
@@ -1595,7 +1597,12 @@ async function reply(c, body, { daemon, json, res }) {
   const it = now.item, actor = writerFor(c, whose ? forOf({}, whose) : null), pid = pidOf(c);
   if (!it.open) return json(res, 409, { ok: false, outcome: "refused", why: `This is ${it.stateWords?.toLowerCase() ?? "closed"} now, so a note can't be added to it.` });
   // Bound to the version the person saw. A changed item refuses (the draft stays) rather than land on what they didn't read.
-  if (!sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your reply wasn't sent. Read it again, then send." });
+  // An open update joins the list from rows that carry no revision, so its card has nothing to compare, and a plain note on it is harmless.
+  // Anything else (a park that now waits on this person, another machine's row, a non-update) keeps the check.
+  const resumes = !machine && now.row?.state === "blocked" && typeof now.row.blockedOn === "string"
+    && (PERSON_ADDR.test(now.row.blockedOn) || [actor, personAddress(c.person)].includes(now.row.blockedOn)) && now.row.destinationSession !== now.row.blockedOn;
+  const plainUpdateNote = revision === null && !machine && !resumes && it.ask?.intent === "update";
+  if (!plainUpdateNote && !sawCurrent(revision, it, now, machine)) return json(res, 409, { ok: false, outcome: "changed", why: "This changed since you opened it, so your reply wasn't sent. Read it again, then send." });
   const rec = { id, kind: "note", fingerprint, title: it.title ?? null, preview: text.trim().slice(0, 140), ...(machine ? { machine } : {}) };
   // Reserve the operation id first (one store write), so two sends of it never both reach Core.
   const reserved = await c.store.update("sent", (d) => {
@@ -1620,8 +1627,6 @@ async function reply(c, body, { daemon, json, res }) {
   // resolve, which un-parks the row to in-progress with the person's words as its note and nudges the agent with them. Annotate tells
   // nobody, so the agent never heard a reply here. Another machine's park keeps the note until resolve's forwarding
   // there is proved.
-  const resumes = !machine && now.row?.state === "blocked" && typeof now.row.blockedOn === "string"
-    && (PERSON_ADDR.test(now.row.blockedOn) || [actor, personAddress(c.person)].includes(now.row.blockedOn)) && now.row.destinationSession !== now.row.blockedOn;
   const r = resumes
     ? relayed(await daemon.post("/api/mission-control/action", { verb: "resolve", qitemId: id, actorSession: actor, decision: text.trim(), auditNotes: { operationId, ...(c.actedBy ? { actedBy: c.actedBy } : {}) } }))
     : relayed(await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: id, actorSession: actor, annotation: text.trim(), auditNotes: { operationId, ...(c.actedBy ? { actedBy: c.actedBy } : {}) }, ...(machine ? { hostId: machine } : {}) }), machine, machine ? machinesPlace.names(daemon).get(machine) ?? null : null);

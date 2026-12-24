@@ -68,7 +68,8 @@ async function stopWhileTerminalIsUnreadable(saved: SavedKernel): Promise<SavedK
 }
 
 async function observeNextBoot({ image, rigId, snapshotId, terminals }: SavedKernel, change?:
-  "stop-request" | "release" | "replacement" | "present" | "unknown" | "invalid-progress" | "legacy" | "interrupt-again") {
+  "stop-request" | "release" | "replacement" | "present" | "unknown" | "invalid-progress" | "legacy" | "interrupt-again",
+  probeRuntimes: KernelBootDeps["probeRuntimes"] = async () => ({ claudeCode: "ok", codex: "ok" })) {
   const db = new Database(image);
   const fixture = kernelRuntimeFixture(change === "interrupt-again" ? { at: "create", heldSeat: advisor } : undefined);
   const { tmux, adapter, listProcesses, live } = fixture;
@@ -122,13 +123,13 @@ async function observeNextBoot({ image, rigId, snapshotId, terminals }: SavedKer
       detachedAtStart: new Set(reconcile.detachedSessionIds),
       specsDir: tmpdir(),
       cwdOverride: tmpdir(),
-      probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }),
+      probeRuntimes,
       log,
       restoreLostKernel: restore,
       probeKernelSession: name => tmux.probeSession(name),
     });
     try {
-      const { kernelState: state, detail } = tracker.getStatus();
+      const { kernelState: state, detail, signInUnconfirmed } = tracker.getStatus();
       let nextInterruption: SavedKernel | undefined;
       if (change === "interrupt-again" && restore.mock.calls.length > 0) {
         await fixture.atGate;
@@ -142,7 +143,7 @@ async function observeNextBoot({ image, rigId, snapshotId, terminals }: SavedKer
       const after = app.sessionRegistry.getSessionsForRig(rigId).map(session => ({
         name: session.sessionName, status: session.status, binding: app.sessionRegistry.getBindingForNode(session.nodeId)?.tmuxSession ?? null,
       }));
-      return { before, after, attempts, state, detail, log, restore, outcome, live: [...live], nextInterruption };
+      return { before, after, attempts, state, detail, signInUnconfirmed, log, restore, outcome, live: [...live], nextInterruption };
     } finally {
       fixture.release();
       tracker.stop();
@@ -169,6 +170,16 @@ describe("a second daemon start after kernel recovery is interrupted", () => {
     expect(result.attempts).toEqual([
       { type: "restore.started", snapshotId }, { type: "restore.started", snapshotId }, { type: "restore.completed", snapshotId },
     ]);
+    expect(result.signInUnconfirmed).toBeUndefined();
+  });
+
+  it("#5275: a continued attempt gets the first boot's Claude sign-in check, and reports a sign-in it can't confirm", async () => {
+    const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+    const result = await observeNextBoot(await snapshotAtInterruption(), undefined,
+      async () => ({ claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note }));
+    expect(result.restore).toHaveBeenCalledOnce();
+    expect(result.outcome).toEqual({ errors: [] });
+    expect(result.signInUnconfirmed).toBe(note);
   });
 
   it.each([

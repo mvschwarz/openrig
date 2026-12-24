@@ -159,7 +159,7 @@ test("an example ask opens the Conversation ready to send: the box takes focus o
   // Both composers read it: the first one (before a conversation is recorded) and the full one (not a wall tile, not about an item).
   assert.ok(WEB.includes("const arrival = takeArrival(ctx, a.id);"));
   assert.ok(WEB.includes("let arrival = about || !v2 ? null : takeArrival(ctx, a.id);"));
-  assert.ok(WEB.includes("if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {") && WEB.includes("arrival = null; focusEnd(form.text);"), "focus once the box can send");
+  assert.ok(WEB.includes("if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {") && WEB.includes("arrival = null; focusEnd(form.text);"), "focus once the box can send, after its first read has answered");
   // Home's "Ask your team" (send: true) is sent on arrival by both composers, once, never over the person's own words.
   stored.set("draft:" + JSON.stringify([LEAD, ""]), "");
   assert.equal(setConversationDraft(ctx, LEAD, "Build a page", { send: true }), true);
@@ -170,9 +170,9 @@ test("an example ask opens the Conversation ready to send: the box takes focus o
   assert.deepEqual(takeArrival(ctx, LEAD), { kept: true, send: false }, "the person's own words are never sent by an ask");
   // The full Conversation sends it through its own send, once nothing is still on its way (it waits, never drops it), and
   // only while the box still holds the asked words (another tab's or the person's edit waits for their Send).
-  assert.ok(WEB.includes("if (arrival && !form.text.disabled && !(arrival.send && state.pending)) {"), "an ask waits for a send in flight");
+  assert.ok(WEB.includes("if (arrival && readSettled && !form.text.disabled && !(arrival.send && state.pending)) {"), "an ask waits for a send in flight (and for the first read)");
   assert.ok(WEB.includes('const words = form.text.value.trim(), go = arrival.send === true && !arrival.kept && words === String(arrival.words ?? "").trim();'), "only the asked words");
-  assert.ok(WEB.includes("if (go && words) send(words, true);"));
+  assert.ok(WEB.includes("if (go && words) { if (onlyRequest) form.requestSubmit?.(); else send(words, true); }"), "an arrived ask on a request-only box submits, so it goes as a request");
   assert.equal(WEB.match(/arrival = null; focusEnd\(form\.text\);/g).length, 1, "consumed in one place, after the wait");
   const HOME = fs.readFileSync(new URL("../web/places/home/index.mjs", import.meta.url), "utf8");
   assert.ok(HOME.includes("setConversationDraft(ctx, askTo, words, { send: true });"), "Today's Ask your team asks to send");
