@@ -14,11 +14,11 @@ const options = (signIn: Partial<LocalStudioCompositionOptions["signIn"]> = {}):
 });
 
 describe("local Studio composition", () => {
-  it("activates and keeps Files, Writing and Terminal in a new Studio, and enables accounts for Sign-ins without listing it", () => {
+  it("activates and keeps Files, Writing, Terminal, Observatory and Rig Architect in a new Studio, and enables accounts for Sign-ins without listing it", () => {
     const config = localStudioInitialConfig({ project: "/work" });
     // accounts requires the Sign-ins and 1Password calls, which is what makes the Studio SDK start those providers.
-    expect(config.apps).toEqual(["files", "content", "terminal", "accounts"]);
-    expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
+    expect(config.apps).toEqual(["files", "content", "terminal", "observatory", "rig-architect", "accounts"]);
+    expect(config.profileKeep).toEqual(["files", "content", "terminal", "observatory", "rig-architect"]);
   });
 
   it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
