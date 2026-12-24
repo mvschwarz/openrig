@@ -217,7 +217,6 @@ export interface SeatRefusal {
     | "startup_context_malformed"
     | "startup_context_runtime_mismatch"
     | "startup_file_missing"
-    | "startup_file_unknown"
     | "runtime_adapter_missing"
     | "launch_unavailable"
     | "launch_failed"
@@ -2158,9 +2157,14 @@ export class SeatLifecycleService {
       if (!takesFilesystem && file.deliveryHint !== "auto" && file.deliveryHint !== "send_text") continue;
       let fd: number | undefined;
       try {
-        // Do not wait for a FIFO writer; inspect and read the same opened target.
+        // Leave special sources unopened: opening a FIFO can release its one-shot writer.
+        const type = fs.statSync(file.absolutePath);
+        if (!type.isFile() && !type.isDirectory()) throw new Error("Startup input is not a regular file");
+        // Still use non-blocking open and inspect that target in case it changed after stat.
         fd = fs.openSync(file.absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-        if (!fs.fstatSync(fd).isFile()) throw new Error("Startup input is not a regular file");
+        const stat = fs.fstatSync(fd);
+        if (stat.isDirectory()) throw Object.assign(new Error("Startup input is a directory"), { code: "EISDIR" });
+        if (!stat.isFile()) throw new Error("Startup input is not a regular file");
         const content = fs.readFileSync(fd, "utf8");
         if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, content, file.orientation) !== "send_text") continue;
         checks.push({ path: file.path, status: "readable" });
@@ -2168,17 +2172,20 @@ export class SeatLifecycleService {
         // Partition legacy auto files as delivery does when its safe read fails.
         if (!takesFilesystem && file.deliveryHint === "auto" && resolveConcreteHint(file.path, "", file.orientation) !== "send_text") continue;
         const missing = error !== null && typeof error === "object" && "code" in error
-          && (error.code === "ENOENT" || error.code === "ENOTDIR");
+          && (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR");
         checks.push({ path: file.path, status: missing ? "missing" : "unknown" });
-      } finally { if (fd !== undefined) fs.closeSync(fd); }
+      } finally {
+        // A close failure must not replace the availability result.
+        try { if (fd !== undefined) fs.closeSync(fd); } catch { /* Keep the file's result. */ }
+      }
     }
     return checks;
   }
 
   private freshStartupFileRefusal(checks: FreshStartupFileCheck[]): SeatRefusal | null {
-    const file = checks.find(file => file.status === "missing") ?? checks.find(file => file.status === "unknown");
-    return file ? { ok: false, code: file.status === "missing" ? "startup_file_missing" : "startup_file_unknown",
-      message: `Required startup file "${file.path}" is ${file.status === "missing" ? "missing" : "unreadable"}; fresh launch cannot proceed.` } : null;
+    const file = checks.find(file => file.status === "missing");
+    return file ? { ok: false, code: "startup_file_missing",
+      message: `Required startup file "${file.path}" is missing or is a directory. Restore the file, or start the team from its current spec.` } : null;
   }
 
   async planFresh(input: { seatRef: string; fresh: boolean; stop?: boolean }) {
@@ -2198,10 +2205,10 @@ export class SeatLifecycleService {
     let complete = true;
     const fileChecks = this.freshStartupFileChecks(startup, adapter);
     for (const file of fileChecks) {
-      if (file.status === "missing") blockers.push({ code: "startup_file_missing", message: `Required startup file "${file.path}" is missing.` });
+      if (file.status === "missing") blockers.push({ code: "startup_file_missing", message: `Required startup file "${file.path}" is missing or is a directory. Restore the file, or start the team from its current spec.` });
       if (file.status === "unknown") {
         complete = false;
-        warnings.push(`Required startup file "${file.path}" is unreadable; its availability is unknown.`);
+        warnings.push(`Required startup file "${file.path}" could not be verified; its availability is unknown.`);
       }
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
@@ -2290,7 +2297,16 @@ export class SeatLifecycleService {
     const prepared = this.resolveFreshLaunch(resolved, input.seatRef);
     if ("code" in prepared) return prepared;
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
-    const checkStartupFiles = () => this.freshStartupFileRefusal(this.freshStartupFileChecks(startup, adapter));
+    const viewWarnings: string[] = [];
+    const checkStartupFiles = () => {
+      const checks = this.freshStartupFileChecks(startup, adapter);
+      for (const file of checks) {
+        if (file.status !== "unknown") continue;
+        const warning = `Required startup file "${file.path}" could not be verified; proceeding with startup delivery.`;
+        if (!viewWarnings.includes(warning)) viewWarnings.push(warning);
+      }
+      return this.freshStartupFileRefusal(checks);
+    };
     const startupFileRefusal = checkStartupFiles();
     if (startupFileRefusal) return startupFileRefusal;
     // Chosen before the new session's row exists, so it's always an earlier session.
@@ -2318,7 +2334,7 @@ export class SeatLifecycleService {
 
     // #3395: a fresh launch of an existing seat starts from its stored settings: a stored pool block that can't be used
     // is reported once, from the node.
-    const viewWarnings: string[] = [...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(node.id))];
+    viewWarnings.push(...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(node.id)));
     const canonicalSeen: { probe?: SessionProbe } = {};
     let canonicalProbe = await this.probeLiveness(
       canonicalSessionName,
@@ -3050,7 +3066,7 @@ export class SeatLifecycleService {
       : beforeEffect
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
-    if (!kill.ok && beforeStop && (kill.code === "startup_file_missing" || kill.code === "startup_file_unknown")) {
+    if (!kill.ok && beforeStop && kill.code === "startup_file_missing") {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
       const kept = !partialEffect && !undoRequest();
       return { ok: false, code: kill.code, message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };

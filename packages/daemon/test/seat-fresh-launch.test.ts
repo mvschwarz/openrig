@@ -3,6 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
 import { ensureSeatSkillPlugin, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
 import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { prepareSeatLaunchAdditions } from "../src/domain/seat-launch-additions.js";
@@ -1265,31 +1266,115 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         blockers: expect.arrayContaining([{ code: "startup_file_missing", message: expect.stringContaining(`${layer}.md`) }]) });
       expect(JSON.stringify(plan)).not.toContain("PRIVATE_STARTUP_CONTENT");
       expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
-        .toMatchObject({ ok: false, code: "startup_file_missing" });
+        .toMatchObject({ ok: false, code: "startup_file_missing",
+          message: expect.stringMatching(/restore the file.*start the team from its current spec/i) });
       expectSameBytes(db.serialize(), before);
       expect(killed).toEqual([]);
       expect(livePanes.get(seat.sessionName)).toBe("%old");
       expect(launchBinding).toBeNull();
     });
 
-    it.skipIf(process.platform === "win32")("refuses a required device file before replacing the occupant", async () => {
+    it.skipIf(process.platform === "win32").each(["device", "FIFO"])("warns and proceeds with a required %s", async kind => {
       const seat = startupSeat();
       fs.unlinkSync(seat.files[0]!.absolutePath);
-      fs.symlinkSync("/dev/null", seat.files[0]!.absolutePath);
+      if (kind === "device") fs.symlinkSync("/dev/null", seat.files[0]!.absolutePath);
+      else execFileSync("mkfifo", [seat.files[0]!.absolutePath]);
       const before = db.serialize();
       expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
         .toMatchObject({ complete: false, launchable: null, startup: {
           fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]),
         } });
+      expectSameBytes(db.serialize(), before);
+      // The delivery adapter is a fixture: this checks admission, not a FIFO read with no writer.
       expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
-        .toMatchObject({ ok: false, code: "startup_file_unknown" });
+        .toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("agent.md")]) });
+      expect(killed).toEqual([seat.sessionName]);
+      expect(livePanes.get(seat.sessionName)).toBe("%fresh");
+    });
+
+    it.skipIf(process.platform === "win32").each(["control", "preview", "replacement"])(
+      "preserves a finite pipe's contents for delivery after %s", async action => {
+        const seat = startupSeat();
+        const file = seat.files[0]!.absolutePath;
+        const ready = `${file}.writer-ready`;
+        const done = `${file}.writer-done`;
+        fs.unlinkSync(file);
+        execFileSync("mkfifo", [file]);
+        const writer = spawn(process.execPath, ["-e", `
+          const fs = require("node:fs");
+          fs.writeFileSync(process.argv[2], "ready");
+          fs.writeFileSync(process.argv[1], "PIPE_CONTENT");
+          fs.writeFileSync(process.argv[3], "done");
+        `, file, ready, done], { stdio: "ignore" });
+        const closed = new Promise<number | null>(resolve => writer.once("close", resolve));
+        let writerError: Error | undefined;
+        writer.on("error", error => { writerError = error; });
+        const open = fs.openSync;
+        const spy = vi.spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+          const fd = open(...args);
+          if (args[0] === file) {
+            // Hold a preflight reader open until the real writer finishes. This makes the destructive
+            // open/close interleaving deterministic; after repair, preflight never opens the pipe.
+            const until = Date.now() + 3000;
+            while (!fs.existsSync(done) && Date.now() < until) {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            }
+            if (!fs.existsSync(done)) {
+              fs.closeSync(fd);
+              throw new Error("The finite writer did not finish while the preflight descriptor was open");
+            }
+          }
+          return fd;
+        });
+        const read = () => execFileSync(process.execPath,
+          ["-e", 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', file],
+          { encoding: "utf8", timeout: 3000 });
+        try {
+          await vi.waitFor(() => expect(fs.existsSync(ready)).toBe(true), { timeout: 3000 });
+          if (action === "preview") {
+            expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+              .toMatchObject({ complete: false, launchable: null });
+          }
+          if (action === "replacement") {
+            let delivered: string | undefined;
+            adapter.deliverStartup = async files => {
+              if (files.some(source => source.absolutePath === file)) delivered = read();
+              return { delivered: files.length, failed: [] };
+            };
+            expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+              .toMatchObject({ ok: true });
+            expect(delivered).toBe("PIPE_CONTENT");
+          } else expect(read()).toBe("PIPE_CONTENT");
+          expect(await closed).toBe(0);
+          expect(writerError).toBeUndefined();
+        } finally {
+          spy.mockRestore();
+          writer.kill("SIGKILL");
+          await closed;
+        }
+      });
+
+    it.each(["directory", "non-directory parent"])("blocks a required file that is a %s", async kind => {
+      const seat = startupSeat();
+      const file = seat.files[0]!;
+      if (kind === "directory") {
+        fs.unlinkSync(file.absolutePath);
+        fs.mkdirSync(file.absolutePath);
+      } else {
+        file.absolutePath = path.join(file.absolutePath, "child.md");
+        seat.save();
+      }
+      const before = db.serialize();
+      expect(await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true }))
+        .toMatchObject({ launchable: false, wouldStop: false });
+      expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
+        .toMatchObject({ ok: false, code: "startup_file_missing" });
       expectSameBytes(db.serialize(), before);
       expect(killed).toEqual([]);
       expect(livePanes.get(seat.sessionName)).toBe("%old");
-      expect(launchBinding).toBeNull();
     });
 
-    it("names an unreadable required file as unknown, without exposing the read error or changing the occupant", async () => {
+    it("warns and proceeds with an unreadable required file, without exposing its read error", async () => {
       const seat = startupSeat();
       const unreadable = seat.files[0]!;
       const open = fs.openSync;
@@ -1303,11 +1388,25 @@ ${follows ? "      on_restore: follow_source\n" : ""}profiles:
         expect(plan).toMatchObject({ ok: true, complete: false, launchable: null, wouldStop: null,
           startup: { fileChecks: expect.arrayContaining([{ path: "agent.md", status: "unknown" }]) } });
         expect(JSON.stringify(plan)).not.toContain("PRIVATE_READ_ERROR");
-        expect(await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" }))
-          .toMatchObject({ ok: false, code: "startup_file_unknown" });
         expectSameBytes(db.serialize(), before);
-        expect(killed).toEqual([]);
-        expect(launchBinding).toBeNull();
+        const result = await service.launchFresh({ seatRef: seat.sessionName, fresh: true, stop: true, reason: "replace" });
+        expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([expect.stringContaining("agent.md")]) });
+        expect(JSON.stringify(result)).not.toContain("PRIVATE_READ_ERROR");
+        expect(killed).toEqual([seat.sessionName]);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps the file check result when closing its descriptor fails", async () => {
+      const seat = startupSeat();
+      const close = fs.closeSync;
+      const spy = vi.spyOn(fs, "closeSync").mockImplementationOnce(fd => {
+        close(fd);
+        throw new Error("PRIVATE_CLOSE_ERROR");
+      });
+      try {
+        const plan = await service.planFresh({ seatRef: seat.sessionName, fresh: true, stop: true });
+        expect(plan).toMatchObject({ launchable: true, complete: true });
+        expect(JSON.stringify(plan)).not.toContain("PRIVATE_CLOSE_ERROR");
       } finally { spy.mockRestore(); }
     });
 

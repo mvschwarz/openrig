@@ -368,10 +368,15 @@ The plan does not construct or display the launch command.
 
 A required startup file that would be delivered on a fresh start is checked for readability,
 including saved inherited rig, pod, member and culture files. A missing required file is a named
-blocker; an unreadable one is named as unknown. Optional and inapplicable files retain delivery's
+blocker, as is a directory; an unreadable or non-regular source is named as unknown. Execution warns
+and proceeds for unknown sources; only a missing file or directory blocks it. Restore the file, or
+start the team from its current spec. Optional and inapplicable files retain delivery's
 existing rules. Execution repeats this check before stopping the current occupant, including
 at the guarded stop's effects; a later delivery failure is still possible if a file changes afterward.
 This does not recreate or migrate the stored startup recipe.
+The warning does not fix the existing delivery hang on a FIFO with no writer.
+The check inspects a source's type first and leaves known special sources unopened, so a preview does not
+release a pipe's waiting writer before delivery. An opened regular-file target is checked again for races.
 
 A preview is a snapshot, not a reservation or a native-readiness check. Unreadable files or tmux produce
 `complete: false` and `launchable: null` (unknown), unless a known blocker already proves
