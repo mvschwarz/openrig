@@ -85,6 +85,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
       try { await set(); } catch (/** @type {any} */ e) {
         if (e?.name === "NotAllowedError" && typeof win.Notification?.requestPermission === "function") {
           if (await win.Notification.requestPermission() !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
+          if (stale()) return { ok: false, why: "" };   // a later choice (an off, typically) landed while the permission ask was out: the retry would re-mark the badge the off already cleared
           try { await set(); } catch { return refuse("The browser refused the app-icon badge."); }
         } else return refuse("The browser refused the app-icon badge.");
       }

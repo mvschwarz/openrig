@@ -237,6 +237,20 @@ function drawHeader() {
     (dest ?? sh.shadowRoot?.querySelector('[part="switcher-button"]'))?.focus({ preventScroll: true });
   }
 }
+/** The account menu's icon switch after a choice: updated in place where it stands - a header redraw rebuilds
+ *  header-actions, which would close the very menu the person just used. */
+function refreshIconBadgeSwitch() {
+  const input = shell()?.querySelector("input[data-icon-badge]");
+  if (!input) { drawHeader(); return; }   // no switch drawn (unsupported, or the header has yet to draw): a redraw is safe there
+  input.checked = title.isOn();
+  const label = input.closest("label");
+  const note = label?.parentElement?.querySelector(':scope > .st-mnote[data-icon-badge-note]') ?? null;
+  if (S.iconBadgeWhy) {
+    const p = note ?? document.createElement("p");
+    p.className = "st-mnote"; p.dataset.iconBadgeNote = ""; p.textContent = S.iconBadgeWhy;
+    if (!note) label?.after(p);
+  } else note?.remove();
+}
 function drawStrip() {
   const cur = parse().place.id, sh = shell();
   for (const el of [...sh.querySelectorAll(':scope > [slot="tools"]')]) el.remove();
@@ -245,10 +259,13 @@ function drawStrip() {
 }
 // The title's Needs-you prefix (title.mjs): one more reader of the same badge read the strip uses, woken by the live stream's queue
 // events (the place's own floor, so a burst is one fetch) and by the person's return to the tab — a hidden tab still hears the
-// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset.
+// stream, so the count moves without a timer. A viewer change empties S.badges and re-renders, which is its reset. The badge
+// read goes to the host directly, never through the tap cache: a cache hit would answer with the last value at once while the
+// background revalidation updates only the cache, so this publisher (the title and icon) would keep a stale count until some
+// other read happened to come through.
 const title = titleSync({
   read: () => { const at = viewerAt; const p = shownPlaces().find((x) => x.id === "needs");
-    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, cache.reader()), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
+    return p?.badge ? Promise.resolve(p.badge(ctxFor(p, api), new AbortController().signal)).then((n) => { if (viewerAt !== at) return undefined; if (n !== S.badges.needs) { S.badges.needs = n; drawStrip(); } return n; }) : Promise.resolve(null); },
   live: liveClient(globalThis),
 });
 // The one drawer: reading is beside the page (the kit's <or-drawer mode="beside">; a full-screen sheet on a phone).
@@ -471,7 +488,7 @@ document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-acco
 // back off and the menu says why.
 document.addEventListener("change", (e) => {
   const t = e.target?.closest?.("[data-icon-badge]"); if (!t || !app.contains(t)) return;
-  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+  void title.setIconOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.iconBadgeWhy = r.ok ? "" : (r.why ?? ""); refreshIconBadgeSwitch(); });
 });
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;

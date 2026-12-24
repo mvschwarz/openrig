@@ -94,3 +94,21 @@ test("an enable that settles after a later off stays off (a stale completion com
   assert.deepEqual(store, ["0"], "only the off is persisted");
   assert.equal(calls.set, 1, "one probe set, never a second");
 });
+
+test("the permission retry after a later off never re-marks the badge (the retry is stale-guarded)", async () => {
+  const calls = { set: 0, cleared: 0 };
+  const store = [];
+  let grant;
+  const ask = new Promise((r) => { grant = r; });
+  const win = { document: { title: "OpenRig Studio" }, navigator: { setAppBadge: () => { calls.set++; const e = new Error("denied"); e.name = "NotAllowedError"; return Promise.reject(e); }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } }, localStorage: { getItem: () => "0", setItem: (k, v) => store.push(v) }, Notification: { requestPermission: () => ask } };
+  const t = titleSync({ read: async () => null, live: null, win });
+  const enabling = t.setIconOn(true);   // setAppBadge refuses: the permission ask goes out
+  const off = t.setIconOn(false);      // the person switches it off while the ask is out
+  await off;
+  grant("granted");                     // the ask comes back granted
+  assert.deepEqual(await enabling, { ok: false, why: "" }, "the stale enable reports a bare refusal");
+  assert.equal(t.isOn(), false, "the off stands");
+  assert.equal(calls.set, 1, "the refused probe only - the granted retry never re-marks the badge the off cleared");
+  assert.equal(calls.cleared, 1, "the off's own clear");
+  assert.deepEqual(store, ["0"], "only the off is persisted");
+});

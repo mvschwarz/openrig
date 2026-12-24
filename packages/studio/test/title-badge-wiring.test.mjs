@@ -51,3 +51,21 @@ test("the account menu's switch is reachable by the keyboard like any menu item"
   assert.match(menu, /querySelectorAll\('\[role="menuitem"\], \[role="menuitemcheckbox"\]'\)/, "the menu's keyboard walk includes checkbox items");
   assert.match(menu, /: '\[role="menuitem"\]'\)\) close\(false\)/, "choosing a checkbox still keeps the menu open");
 });
+
+test("the icon switch is named for the typeahead and updated in place after a choice", () => {
+  const frame = src("../web/shell/frame.mjs");
+  const app = src("../web/shell/app.mjs");
+  const menu = src("../web/kit/menu.mjs");
+  assert.match(frame, /data-icon-badge aria-label=/, "the switch input carries its visible words as aria-label");
+  assert.match(frame, /data-icon-badge-note/, "the refusal note is findable in place, not only at draw time");
+  assert.match(app, /function refreshIconBadgeSwitch\(\)/, "a choice updates the switch where it stands");
+  assert.match(app, /S\.iconBadgeWhy = r\.ok \? "" : \(r\.why \?\? ""\); refreshIconBadgeSwitch\(\)/, "the switch's own handler refreshes it in place");
+  assert.doesNotMatch(app, /\(r\.why \?\? ""\); drawHeader\(\); \}\)/, "never a full header redraw off the switch's choice - it would close the open menu");
+  assert.match(menu, /aria-label/, "the kit's itemName reads an item's aria-label first");
+});
+
+test("the title's badge read goes to the host, never the tap cache", () => {
+  const app = src("../web/shell/app.mjs");
+  assert.match(app, /p\.badge\(ctxFor\(p, api\)/, "the title read uses the host api directly");
+  assert.doesNotMatch(app, /ctxFor\(p, cache\.reader\(\)\)\), new AbortController/, "a cache hit would answer with the last value while the revalidation updates only the cache, not this publisher");
+});
