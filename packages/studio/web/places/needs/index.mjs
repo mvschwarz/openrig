@@ -1876,8 +1876,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     el.addEventListener("focusin", (e) => { if (refocus && !(/** @type {Element} */ (e.target)).matches?.(`[data-open="${CSS.escape(refocus)}"]`)) refocus = null; });
   },
 
-  // A failed read is "?" (the unread zero), never no badge: no badge means nothing is waiting.
-  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); return d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null; },
+  // A failed read is "?" (the unread unknown), never no badge: no badge means nothing is waiting.
+  async badge(ctx) { const d = await ctx.api("/api/places/needs/badge"); return d?.ok === false || d?.unread === true ? "?" : typeof d?.count !== "number" ? null : d.partial ? atLeast(d.count, true) : d.count > 0 ? d.count : null; },
 });
 
 /** 'Your replies': what you sent from here, with what happened next as Core records it. */

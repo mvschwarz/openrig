@@ -18,9 +18,11 @@ export const titlePrefixFor = (v) => (typeof v === "number" && v > 0) || (typeof
  *  a partial count a plain mark, an unread one the last badge left as it was, a confirmed nothing cleared.
  *  @param {any} v @param {string} title @returns {{ title: string, icon: { act: "set" | "clear" | "keep", n?: number } }} */
 export function titleAndIcon(v, title = "") {
+  // undefined is "not read yet" (the boot draw, before any read answers): the icon keeps its last badge — only a confirmed
+  // nothing clears it, and the viewer-change reset clears it explicitly. "?" (an unread or failed read) keeps it too.
   const icon = typeof v === "number" && v > 0 ? { act: "set", n: v }
     : typeof v === "string" && /^\d+\+$/.test(v) ? { act: "set" }
-    : v === "?" ? { act: "keep" }
+    : (v === "?" || v === undefined) ? { act: "keep" }
     : { act: "clear" };
   return { title: titlePrefixFor(v) + String(title ?? "").replace(PREFIX_RE, ""), icon };
 }
@@ -42,9 +44,9 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
     const { title, icon } = titleAndIcon(v, doc?.title);
     if (doc) doc.title = title;
     if (!on || !supported) return;   // off (or nowhere to put it): the title alone, and no badge calls at all
-    if (icon.act === "set") nav.setAppBadge(icon.n);   // the number, or a plain mark when the count is only "n+"
-    else if (icon.act === "clear") nav.clearAppBadge();
-    // "keep": an unread count never zeroes the icon's last badge
+    if (icon.act === "set") Promise.resolve(nav.setAppBadge(icon.n)).catch(() => {});   // the number, or a plain mark when the count is only "n+"
+    else if (icon.act === "clear") Promise.resolve(nav.clearAppBadge()).catch(() => {});
+    // "keep": an unread or not-yet-read value never zeroes the icon's last badge
   };
 
   const refresh = async () => { lastRead = Date.now(); try { apply(await read()); } catch { apply("?"); } };
@@ -58,6 +60,13 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
 
   return {
     apply,
+    /** The viewer changed hands: the whole state is the next person's, so the prefix drops and the icon clears — never the
+     *  boot draw's "not read yet" keep. */
+    reset() {
+      value = undefined;
+      if (doc) doc.title = String(doc?.title ?? "").replace(PREFIX_RE, "");
+      if (on && supported) Promise.resolve(nav.clearAppBadge()).catch(() => {});
+    },
     refresh,
     /** A needs badge read made outside this sync (the shell's own 30 s loop): it counts toward the visibility floor too. */
     markRead: () => { lastRead = Date.now(); },

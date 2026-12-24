@@ -2,7 +2,7 @@
 // and a counting navigator. The page's own title ("Harness base") is not the product's, on purpose: the prefix must ride
 // whatever the title is, never replace it.
 import { titleSync } from "/web/shell/title.mjs";
-import { movesNeeds } from "/web/places/needs/index.mjs";
+import needs, { movesNeeds } from "/web/places/needs/index.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const listeners = [];
@@ -76,6 +76,14 @@ window.harness.run = async () => {
   const setBeforeKeep = calls.set.length;
   title.apply("?");
   c("an unread count leaves the icon's last badge as it was", calls.set.length === setBeforeKeep, `${calls.set.length}`);
+
+  // A failed badge read is the same unread "?" — the place's own mapping, driven end to end through the title and the icon:
+  // a count is on the icon, the read fails, and neither the number nor the badge is lost as if nothing were waiting.
+  const failedValue = await needs.badge({ api: async () => ({ ok: false, why: "the page can't reach Studio" }) });
+  title.apply(5);
+  const setBeforeFailed = calls.set.length;
+  title.apply(failedValue);
+  c("a failed badge read maps to ? and keeps the icon's last badge", failedValue === "?" && document.title === "(?) Harness base" && calls.set.length === setBeforeFailed, `${failedValue}|${document.title}|${calls.set.length}`);
   const off = await title.setIconOn(false);
   c("turning it off clears the badge it had set", off.ok && calls.cleared > 0, `${calls.cleared} clears`);
 

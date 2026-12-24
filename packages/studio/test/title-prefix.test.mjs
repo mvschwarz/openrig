@@ -3,7 +3,7 @@
 // title is — a number or a symbol only, never "you": with nobody chosen, nothing claims the count is the viewer's.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { titleAndIcon, titlePrefixFor } from "../web/shell/title.mjs";
+import { titleAndIcon, titlePrefixFor, titleSync } from "../web/shell/title.mjs";
 
 test("an exact count prefixes the title and sets the icon to that number", () => {
   assert.deepEqual(titleAndIcon(3, "OpenRig Studio"), { title: "(3) OpenRig Studio", icon: { act: "set", n: 3 } });
@@ -14,6 +14,23 @@ test("a confirmed zero or no badge removes the prefix and clears the icon", () =
   assert.deepEqual(titleAndIcon(null, "(3) OpenRig Studio"), { title: "OpenRig Studio", icon: { act: "clear" } });
   assert.deepEqual(titleAndIcon(0, "OpenRig Studio"), { title: "OpenRig Studio", icon: { act: "clear" } });
   assert.equal(titlePrefixFor(null), "");
+});
+
+test("a value not yet read keeps the icon as it was (the boot draw clears nothing)", () => {
+  assert.deepEqual(titleAndIcon(undefined, "OpenRig Studio"), { title: "OpenRig Studio", icon: { act: "keep" } }, "the first draw, before any read answers, leaves the icon's last badge alone");
+  assert.equal(titlePrefixFor(undefined), "", "no prefix either");
+});
+
+test("the viewer change is the reset: the prefix drops and the icon clears, whatever the value was", async () => {
+  const calls = { set: [], cleared: 0 };
+  const win = { document: { title: "(3) OpenRig Studio" }, navigator: { setAppBadge: (...a) => { calls.set.push(a); return Promise.resolve(); }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } }, localStorage: { getItem: () => "1", setItem: () => {} } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  t.apply(3);
+  assert.equal(win.document.title, "(3) OpenRig Studio");
+  t.reset();
+  assert.equal(win.document.title, "OpenRig Studio", "the reset drops the prefix");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.cleared, 1, "the reset clears the icon (the boot draw's keep never survives a viewer change)");
 });
 
 test("a partial count keeps its plus in the title and gives the icon a plain mark, never the number", () => {

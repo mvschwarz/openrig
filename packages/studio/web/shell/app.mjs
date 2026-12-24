@@ -462,7 +462,7 @@ document.addEventListener("or-drawer-close", (e) => { if (!S.closingDrawer && e.
 // People's "Add me" made this browser's person (the host set the Viewing as pick): read who's viewing again for the header and badges, in
 // place, never a remount (People keeps its own line that says so).
 document.addEventListener("studio-person-changed", async () => {
-  cache.reset(); S.badges = {}; S.badgesAt = -Infinity;
+  cache.reset(); S.badges = {}; S.badgesAt = -Infinity; title.reset();
   S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed();
 });
 document.addEventListener("toggle", (e) => { if (e.target?.matches?.("[data-account-menu]") && e.target.open && S.info.choosable) { loadPeople(); drawYouMenu(); } }, true);
