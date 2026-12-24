@@ -473,7 +473,9 @@ export class ClaudeInPlaceRestart {
       }
       progress.stage = "respawn";
       recordLaunch();
-      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId });
+      // A restart command built for a shell runs with that shell, not whichever default shell tmux would give the pane now.
+      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId,
+        ...(observed.launchShell ? { shell: observed.launchShell } : {}) });
       if (!respawned.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";

@@ -242,6 +242,7 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
+  const respawnOpts: Array<Record<string, unknown> | undefined> = [];
   const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string; launchShell?: string }> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
@@ -352,8 +353,8 @@ function world(options: WorldOptions = {}) {
     restorePaneOption: async (_pane: string, _option: string, value: string | null): Promise<TmuxResult> => {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
-    respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
-      calls.push(`respawn ${command}`);
+    respawnPane: async (_pane: string, command?: string, opts?: Record<string, unknown>): Promise<TmuxResult> => {
+      calls.push(`respawn ${command}`); respawnOpts.push(opts);
       runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
       relaunch();
@@ -455,7 +456,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, node, session, sessionRegistry, calls, respawnOpts, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks, siblingReads };
@@ -684,6 +685,21 @@ describe("rig seat restart --keep-conversation, Claude: a seat on its own accoun
       expect(w.builds).toHaveLength(1);
       expect(w.builds[0]).toMatchObject({ launchShell: shell });
     });
+
+  // tmux runs a one-argument respawn with the session's default shell, which a session can set apart from the global one
+  // the restart command was checked against before Claude was stopped.
+  it("a direct_native pane's respawn runs the restart command with the shell it was built for", async () => {
+    const w = world({ shape: "direct_native", accountHome: "/home/u/.claude-seat", launchRecord: {} });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(w.respawnOpts).toEqual([expect.objectContaining({ shell: "/bin/bash" })]);
+  });
+
+  it("a direct_native pane with no account home and no launch wrapper is respawned with no shell named, as before", async () => {
+    const w = world({ shape: "direct_native", launchRecord: {} });
+    expect(await planThenRun(w, { restartAnyway: true })).toMatchObject({ ok: true, outcome: "restarted" });
+    expect(w.respawnOpts).toHaveLength(1);
+    expect(w.respawnOpts[0]).not.toHaveProperty("shell");
+  });
 
   it("when the shell that will run it can't be read, it's refused before anything is stopped", async () => {
     const w = world({ shape: "direct_native", accountHome: "/home/u/.claude-seat", defaultShell: "", launchRecord: {} });

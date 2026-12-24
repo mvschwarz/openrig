@@ -1449,9 +1449,10 @@ export class TmuxAdapter {
    *  (#80) puts the seat beneath its rig's slice when the rig groups its seats, with or without a limit: the command runs
    *  as the pane's default shell would run it, inside a new seat scope, with the bus and runtime directory the pane would
    *  get from tmux. Recovery only: where the scope can't be made, the respawn goes on without it (or ungrouped), with a
-   *  warning. `keepLimit` false: only the grouping (the seat's limit is not kept by this respawn). */
+   *  warning. `keepLimit` false: only the grouping (the seat's limit is not kept by this respawn). `pinnedShell`: the shell
+   *  the caller checked, which runs the command in place of the default shell. */
   private async keptScopeCommand(nodeId: string, pane: string, command: string | undefined, warnings: string[],
-    notices: ScopeNotices, keepLimit = true): Promise<string[] | null> {
+    notices: ScopeNotices, keepLimit = true, pinnedShell?: string): Promise<string[] | null> {
     const lookup = keepLimit ? this.seatLimitsLookup(nodeId) : undefined;
     const grouping = this.launchGrouping(nodeId, notices, warnings);
     if (!lookup && !grouping.slice) return null;
@@ -1482,7 +1483,7 @@ export class TmuxAdapter {
     }
     try {
       if (!command) throw new Error("a kept scope needs the respawn's command");
-      const shell = await this.getDefaultShell();
+      const shell = pinnedShell ?? await this.getDefaultShell();
       if (!shell) throw new Error("Default shell unavailable");
       const restore = restoreEnvArgv({
         DBUS_SESSION_BUS_ADDRESS: await this.paneStartEnv(pane, "DBUS_SESSION_BUS_ADDRESS"),
@@ -3026,7 +3027,10 @@ export class TmuxAdapter {
        *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
       launchEnv?: Record<string, string>;
       /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
-      seatEnvironment?: SeatEnvironmentReconciliation },
+      seatEnvironment?: SeatEnvironmentReconciliation;
+      /** A bare respawn's command runs with this shell, the one the caller checked before it stopped the pane's process,
+       *  rather than with the tmux default shell read when the respawn starts (a session can set its own). */
+      shell?: string },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       const warnings: string[] = [];
@@ -3069,7 +3073,7 @@ export class TmuxAdapter {
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
       groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
-      retryLoginShell?: string }): Promise<TmuxResult> {
+      retryLoginShell?: string; shell?: string }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget);
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
@@ -3086,12 +3090,13 @@ export class TmuxAdapter {
     const bareSeat = opts?.env ? undefined : opts?.keepLimitOf ?? opts?.groupSeatOf;
     try {
       scopedCommand = bareSeat
-        ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
+        ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf), opts?.shell)
         : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices, (file, recoveryEnv) => { bootstrap = file; Object.assign(launchEnv, recoveryEnv); });
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
-    // A configured command remains one argument for tmux's shell. An explicit login shell on retry
-    // replaces the failed wrapper even when the scoped launch environment could not be prepared.
-    const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
+    // A configured command remains one argument for tmux's shell, unless the caller names the shell that runs it. An explicit
+    // login shell on retry replaces the failed wrapper even when the scoped launch environment could not be prepared.
+    const launchArgv = scopedCommand ?? (command ? (opts?.shell ? [opts.shell, "-c", command] : [command])
+      : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
     for (const [key, value] of Object.entries(launchEnv)) argv.push("-e", `${key}=${value}`);
     argv.push(...launchArgv);
     const quote = paneEnv && Object.keys(paneEnv).length ? tmuxConfigQuote : shellQuote;

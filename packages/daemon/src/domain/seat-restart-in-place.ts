@@ -228,6 +228,8 @@ interface Observed {
   ok: true; report: InPlaceRestartReport; codexPid: number; codexStartedAt: string | null; panePid: number;
   relaunch: { command: string; core: string; appliedLaunch?: AppliedLaunchObservation }; priorRemainOnExit: string | null;
   cwd: string; oldExe: string | null;
+  /** The shell the relaunch was built and checked for, when it needed one; a direct-native respawn runs it with that shell. */
+  launchShell?: string;
 }
 
 interface RestartProgress { stage: string; paneHeld: InPlaceRestartReport["paneHeld"] }
@@ -314,7 +316,7 @@ export class CodexInPlaceRestart {
 
   /** The restart after its started event. Updates `progress` so a throw is reported at its stage. */
   private async restart(target: InPlaceRestartTarget, observed: Observed, progress: RestartProgress): Promise<InPlaceRestartReport> {
-    const { report, codexPid, codexStartedAt, panePid, relaunch, priorRemainOnExit, cwd, oldExe } = observed;
+    const { report, codexPid, codexStartedAt, panePid, relaunch, priorRemainOnExit, cwd, oldExe, launchShell } = observed;
     const { sessionName } = target;
     const pane = report.pane;
     // What resumes the original by hand: the exact relaunch command, without the seat environment wrapper.
@@ -378,11 +380,13 @@ export class CodexInPlaceRestart {
     if (!terminated.ok) return this.afterFailedStop(target, report, observed, held, recoveryCommand, terminated.message, progress);
     await this.upgradeCorePlugin(target, report, progress);
     // Respawn the dead pane WITHOUT -k (scrollback stays) with the resume command as its own command. #3328: the
-    // replacement gets the folder it runs in as its launch dir; the session's copy can be an earlier launch's.
+    // replacement gets the folder it runs in as its launch dir; the session's copy can be an earlier launch's. A relaunch
+    // built for a shell runs with that shell, not whichever default shell tmux would give the pane now.
     progress.stage = "respawn";
     const respawned = await this.deps.tmux.respawnPane(pane, relaunch.command,
       { cwd, groupSeatOf: target.seat.nodeId, launchEnv: launchDirEnv(cwd),
-        ...(keepPlan?.keep ? { keepLimitOf: target.seat.nodeId, processLimitsMode: "recovery" as const } : {}) });
+        ...(keepPlan?.keep ? { keepLimitOf: target.seat.nodeId, processLimitsMode: "recovery" as const } : {}),
+        ...(launchShell ? { shell: launchShell } : {}) });
     if (!respawned.ok) {
       return this.afterFailedStop(target, report, observed, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
     }
@@ -701,7 +705,8 @@ export class CodexInPlaceRestart {
       // The relaunch's own notes, such as what it can't establish about leaving the conversation plugin out.
       warnings: [...(relaunch.warnings ?? [])],
     };
-    return { ok: true, report, codexPid: top.pid, codexStartedAt: top.startedAt ?? null, panePid, relaunch, priorRemainOnExit, cwd, oldExe: facts.exe };
+    return { ok: true, report, codexPid: top.pid, codexStartedAt: top.startedAt ?? null, panePid, relaunch, priorRemainOnExit, cwd, oldExe: facts.exe,
+      ...(launchShell ? { launchShell } : {}) };
   }
 
   /** Refuses while a restart of this seat is in flight under THIS daemon, or ran while the request waited.

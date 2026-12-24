@@ -2388,6 +2388,21 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         expect(launched).not.toContain("isolated account launch unavailable");
       });
 
+    // tmux runs a one-argument respawn with the session's default shell, which a session can set apart from the global one
+    // the relaunch was checked against before the stop.
+    it("direct_native: the respawn runs the relaunch with the shell it was built for, not whichever default shell tmux gives the pane then", async () => {
+      const w = world({ shape: "direct_native", paneCommandBefore: "codex", accountHome: HOME, realResumeBuilder: "env", remainOnExit: null, defaultShell: "/bin/bash" });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "account restart on its own home" })).toMatchObject({ ok: true });
+      expect(w.respawnOpts).toEqual([expect.objectContaining({ shell: "/bin/bash" })]);
+    });
+
+    it("direct_native, with neither an account home nor a wrapper: the respawn names no shell, as before", async () => {
+      const w = world({ shape: "direct_native", remainOnExit: "off" });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x" })).not.toMatchObject({ outcome: "not_started" });
+      expect(w.respawnOpts).toHaveLength(1);
+      expect(w.respawnOpts[0]).not.toHaveProperty("shell");
+    });
+
     it("a default shell that can't be read is refused while planning, before anything is stopped", async () => {
       const w = world({ shape: "direct_native", remainOnExit: null, defaultShell: null, accountHome: HOME, realResumeBuilder: "env" });
       expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
