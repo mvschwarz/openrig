@@ -27,9 +27,21 @@ import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 // outside a bracketed paste) logged with the text it submitted.
 
 let nativeAvailable = process.platform !== "win32";
+let tmuxVersion = "";
 for (const tool of ["tmux", "python3"]) {
-  try { execFileSync(tool, [tool === "tmux" ? "-V" : "--version"], { timeout: 2000, stdio: "ignore" }); } catch { nativeAvailable = false; }
+  try {
+    const out = execFileSync(tool, [tool === "tmux" ? "-V" : "--version"], { timeout: 2000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    if (tool === "tmux") tmuxVersion = out.trim();
+  } catch { nativeAvailable = false; }
 }
+/** The write fence needs tmux 3.1 or later, where a command's own client reads load-buffer's file (fencedWrite in
+ *  tmux-exec.ts). Before 3.1 the server reads it, so the fence is a no-op and a write whose client was ended can still
+ *  run when the server resumes, by design. A version it can't read counts as before 3.1. */
+function fenceSupported(version: string): boolean {
+  const release = /^tmux (?:next-)?(\d+)\.(\d+)/.exec(version);
+  return release !== null && (Number(release[1]) > 3 || (Number(release[1]) === 3 && Number(release[2]) >= 1));
+}
+const fenced = fenceSupported(tmuxVersion);
 
 const DEADLINE_MS = 1_500;
 const CLI_GIVES_UP_MS = 2 * DEADLINE_MS;
@@ -151,7 +163,10 @@ const shown = (r: SendResult) => ({ ok: r.ok, sent: r.sent, inputPhase: r.inputP
   error: r.error?.split("\n")[0], warning: r.warning });
 
 describe.skipIf(!nativeAvailable)("a seat whose tmux server stops answering", () => {
-  beforeAll(() => { vi.stubEnv("TMUX", undefined); setTmuxExecTimeoutMs(DEADLINE_MS); });
+  beforeAll(() => {
+    vi.stubEnv("TMUX", undefined); setTmuxExecTimeoutMs(DEADLINE_MS);
+    console.log(`[frozen-tmux] ${tmuxVersion}: the write fence is ${fenced ? "supported" : "a no-op"}`);
+  });
   afterEach(() => {
     for (const reach of trackers.splice(0)) reach.stop();
     for (const { name, pid } of servers.splice(0)) {
@@ -181,7 +196,14 @@ describe.skipIf(!nativeAvailable)("a seat whose tmux server stops answering", ()
     const evidence = { first: shown(first), second: shown(second), ran: s.ran, reads: s.reads(), submissions: s.submissions() };
     console.log(`[frozen-tmux] symptom 2 evidence: ${JSON.stringify(evidence, null, 2)}`);
 
-    expect(s.submissions().filter(text => text.includes("pong1v4") && text.includes("pong2v4")), "two asks in one submission").toEqual([]);
+    const glued = s.submissions().filter(text => text.includes("pong1v4") && text.includes("pong2v4"));
+    if (!fenced) {
+      // Unfenced (tmux before 3.1), the killed paste can still run when the server resumes, and ask 2 can join it. Then
+      // the second send has to say so.
+      if (glued.length > 0) expect(second.warning ?? "", "ask 2 joined ask 1 without a word").toContain("may have joined");
+      return;
+    }
+    expect(glued, "two asks in one submission").toEqual([]);
     // Ask 1 is either submitted on its own, or its send never claimed it was delivered (and it doesn't land later).
     expect(s.submissions().includes(ask1) || (first.ok === false && !s.reads().some(read => read.includes("pong1v4"))),
       "ask 1 neither arrived on its own nor stayed undelivered as its send said").toBe(true);
@@ -230,7 +252,10 @@ describe.skipIf(!nativeAvailable)("a seat whose tmux server stops answering", ()
     await until(() => s.submissions().length > 0, 5_000);
     console.log(`[frozen-tmux] exec fence evidence: ${JSON.stringify({ late: late === "ran" ? "ran" : (late as Error).message.split("\n")[0], reads: s.reads(), submissions: s.submissions() }, null, 2)}`);
     expect(late).not.toBe("ran");
-    expect(s.submissions()).toEqual(["LIVE-KEYS"]);
+    // Unfenced (tmux before 3.1), the ended write can still land on resume, ahead of the live one: only the live write is
+    // checked there.
+    if (fenced) expect(s.submissions()).toEqual(["LIVE-KEYS"]);
+    else expect(s.submissions().at(-1) ?? "", "the live write").toMatch(/LIVE-KEYS$/);
   }, 30_000);
 
   // A starved host: every tmux call answers, but in 1.2-1.8x the time a quick check waits. The server is slow, not

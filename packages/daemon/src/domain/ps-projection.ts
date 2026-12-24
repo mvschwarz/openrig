@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { NodeInventoryEntry, NodeLifecycleState, RigLifecycleState } from "./types.js";
-import { identityVerdictConfirmsExecutorStopped } from "./types.js";
+import { identityVerdictConfirmsExecutorStopped, identityVerdictNotAnswering } from "./types.js";
 import {
   countAssignedWorkForEntry,
   isUnlaunchedHeldWithoutWork,
@@ -144,8 +144,8 @@ export function deriveRigLifecycleFromInventory(
  *
  * Only positive `session_missing` or `pane_exited` evidence excludes an executor, and restore's own marker for a pane
  * it left as a bare shell (startup `attention_required` with the current session's `harness_not_started` failure).
- * A seat whose tmux server doesn't answer (lifecycle `not_answering`) isn't counted running either, and the rig's
- * status says `not_answering` rather than inventing `stopped`.
+ * A seat whose tmux server doesn't answer (lifecycle `not_answering`, or its verdict's reason where attention outranks
+ * that lifecycle) isn't counted running either, and the rig's status says `not_answering` rather than inventing `stopped`.
  * `pane_pid_gone` / `mismatch` / `tmux_unavailable` and an absent or
  * inapplicable (null) verdict all stay running: an ambiguous or non-fatal
  * identity signal must never fabricate `stopped` (it down-ranks lifecycle to
@@ -163,8 +163,15 @@ export function isEffectivelyRunning(node: NodeInventoryEntry): boolean {
   if (node.startupStatus === "attention_required" && node.latestErrorStage === "harness_not_started") return false;
   if (identityVerdictConfirmsExecutorStopped(node.identityVerdict)) return false;
   // Its tmux server doesn't answer: recorded running, not stopped, but not running as far as anyone can reach it.
-  if (node.lifecycleState === "not_answering") return false;
+  if (terminalNotAnswering(node)) return false;
   return true;
+}
+
+/** A recorded-running seat whose tmux server doesn't answer. Its lifecycle reads `not_answering` unless attention
+ *  outranks it there (a startup prompt, say), so the verdict's reason is read too. */
+function terminalNotAnswering(node: NodeInventoryEntry): boolean {
+  return node.lifecycleState === "not_answering"
+    || (node.sessionStatus === "running" && identityVerdictNotAnswering(node.identityVerdict));
 }
 
 /**
@@ -277,7 +284,7 @@ export class PsProjectionService {
 
       const status: PsEntry["status"] =
         r.node_count === 0 ? "stopped"
-        : inventory.some((node) => node.lifecycleState === "not_answering") ? "not_answering"
+        : inventory.some(terminalNotAnswering) ? "not_answering"
         : effectiveRunningCount === r.node_count ? "running"
         : effectiveRunningCount > 0 ? "partial"
         : "stopped";

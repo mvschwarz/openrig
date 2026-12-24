@@ -274,4 +274,14 @@ describe("rig ps while the seat's tmux server doesn't answer", () => {
     await new SeatIdentityReconciler({ db: live, tmux: answering }).reconcileAll();
     expect((await activity(live, lastIdle)).entry.lifecycleState).toBe("running");
   });
+
+  it("doesn't count a seat that also needs startup attention as running: the rig reads not answering", async () => {
+    const db = fixture();
+    db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = 'session'").run();
+    await new SeatIdentityReconciler({ db, tmux: silentServer() }).reconcileAll();
+    // Attention still decides the seat's lifecycle; the status and the running count say its server doesn't answer.
+    expect((await activity(db, lastIdle)).entry).toMatchObject({ sessionStatus: "running", lifecycleState: "attention_required" });
+    const [rig] = new PsProjectionService({ db }).getEntries();
+    expect(rig).toMatchObject({ status: "not_answering", lifecycleState: "attention_required", runningCount: 0 });
+  });
 });

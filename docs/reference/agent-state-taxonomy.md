@@ -32,13 +32,15 @@ record is running but the LIFECYCLE is `attention_required` (for example, the se
 attention, or OpenRig can't confirm the pane's process as the seat's runtime, such as a bare shell), its human
 output reads `Session: needs attention`, as `rig ps` reads `att`.
 A recorded-running seat whose tmux server doesn't answer (a tmux call got no answer, and a 5 s check got none
-either) has the LIFECYCLE `not_answering`. `rig ps` shows its rig's STATUS and LIFECYCLE as `not answering`
-and doesn't count it as RUNNING. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
+either) has the LIFECYCLE `not_answering`, unless it also needs attention, which keeps `attention_required`.
+`rig ps` doesn't count it as RUNNING and shows its rig's STATUS as `not answering`, and its LIFECYCLE too unless a
+seat needs attention. The node views show `no answer` in their narrow cells, `not answering` as the REASON,
 and a `Terminal` line, and `rig seat status` reads `Session: not answering`. It isn't evidence that the seat stopped.
-While it lasts, a send that hasn't typed anything yet ends and says so, a send that meets it while typing says its
-paste or Enter is unconfirmed (for a Claude Code or Codex seat, the next send reads its input box before it types),
-and queued work waits until the server answers. A slow server whose calls keep getting answers within about 10 s
-doesn't read as not answering.
+While it lasts, a send that hasn't typed anything yet ends and says so, and a send that meets it while typing says its
+paste or Enter is unconfirmed. For an ordinary message typed to a Claude Code or Codex seat, the next send reads its
+input box before it types; for any other send, check the input box (`rig capture`) before sending again. Queued work
+waits until the server answers. A slow server whose calls keep getting answers within about 10 s doesn't read as not
+answering.
 Beside the LIFECYCLE, a recorded-running agent seat whose current identity check saw a shell as the pane's foreground
 command, without verifying the seat's agent there, serves `agentLiveness` (`agent_liveness` in `rig seat status`):
 `{ state: "not_verified", reason: "shell_foreground", command, observedAt }`, once its startup is no longer pending. It
