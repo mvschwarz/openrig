@@ -948,6 +948,8 @@ openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
   #viewer .vh3 > .vback{display:inline-flex;min-height:40px}
   #viewer .vh3 > .vback + .vhk{flex:1 1 auto;min-width:0}
   #viewer .vh3:has(> .vback) #vx{display:none}
+  /* The app's chat on a phone: just the agent's name ("Talk to" cut it to "TALK TO desig…"); the way back already says whose app. */
+  #studio #viewer[data-peek^="app-agent:"] #viewer-title > .lab{display:none}
 }
 /* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
    numbers). At 390 it ran 11 px past the page and was cut off. */

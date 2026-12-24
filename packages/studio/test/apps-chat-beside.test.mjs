@@ -149,4 +149,6 @@ test("on a phone the conversation's way back reads \u2039 <app name> in place of
   assert.match(app, /<button class="or-drawer-back vback" type="button" data-drawer-close>\u2039 \$\{esc\(h\.back\)\}<\/button>/, "the kit's drawer back, closing through the drawer's own close");
   assert.match(css, /@media \(max-width: 767px\)\{\n\s+#viewer \.vh3 > \.vback\{display:inline-flex;min-height:40px\}[\s\S]*?#viewer \.vh3:has\(> \.vback\) #vx\{display:none\}/, "a phone: the way back in place of \u2715");
   assert.match(css, /#viewer \.vh3 > \.vback\{display:none;flex:none;margin:0\}/, "wider, the \u2715 as before");
+  // The app's chat on a phone: just the agent's name; "Talk to" cut it to "TALK TO desig…", and the way back already names the app.
+  assert.match(css, /@media \(max-width: 767px\)\{[\s\S]*?#studio #viewer\[data-peek\^="app-agent:"\] #viewer-title > \.lab\{display:none\}[\s\S]*?\n\}/, "a phone: the chat's title is the agent's name alone");
 });
