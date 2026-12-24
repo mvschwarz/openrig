@@ -744,6 +744,8 @@ export const CWORDS = Object.freeze({
   requestOnly: (/** @type {string} */ _name) => "Answers show in Work",
 });
 export async function conversation(el, a, route, ctx, signal, opts = {}) {
+  // The thread keeps itself current (its own poll). A shell redraw would rebuild it at the end, under a person reading back (#5340).
+  ctx.live?.();
   const about = aboutOf(route);
   const key = JSON.stringify([a.id, about?.item ?? (about ? `${about.kind}:${about.folder.root}:${about.folder.path}` : "")]);
   const state = conversations.get(key) ?? { pending: false, status: "" };
@@ -1269,6 +1271,8 @@ const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this l
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
+  // The open terminal keeps itself current (its socket). A shell redraw would reconnect it and lose its scrollback (#5340).
+  ctx.live?.();
   const infoPath = paired?.info ?? `/api/studio/agents/${encodeURIComponent(a.id)}/terminal`;
   // A paired machine's terminal always opens in Watch; Type is a choice each time: a one-shot flag the agent page's mount
   // took before its first await (place.main) and hands down as paired.typed. A local terminal keeps the browser's choice.
@@ -1641,6 +1645,8 @@ export function followAddress(el, address, { tabHref, refHref, backHref }) {
 }
 export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const tab = NET_TABS.some(([t]) => t === route.tab) ? route.tab : "conv";
+  // Its thread keeps itself current (its own poll), as a local agent's does: not redrawn under a person reading back (#5340).
+  if (tab === "conv") ctx.live?.();
   // The page's address names the agent by its address (net:<address>, what a person sees and copies): it's resolved to the agent's id
   // (keyed by its connection) through the network's current list, before anything is read by that id. An address no agent has now (a
   // renamed agent's old one) opens the not-found state below: no redirect, no alias. Studio's own id (net:<id>) is taken as it is.
