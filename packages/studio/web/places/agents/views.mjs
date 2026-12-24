@@ -15,7 +15,8 @@ import { installGraph } from "../../kit/graph.mjs";
 import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph view: a diagram on a canvas you move and zoom
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
-import { HOSTED_RIG, herdrAppHref } from "./agent-page.mjs";
+import { HOSTED_RIG } from "./agent-page.mjs";
+import { herdrAppHref } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
 import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
