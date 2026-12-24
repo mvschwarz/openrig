@@ -45,7 +45,8 @@ import { zoneOf } from "./places/lib/press-read.mjs";
 import { protectedSeats, readProtected, watchFrame } from "./places/lib/protected-seats.mjs";
 import { wsInputFilter } from "./places/lib/ws-input-filter.mjs";
 import { studioServer } from "./http-server.mjs";
-import { kernelMember } from "./kernel-team.mjs";
+import { kernelMember } from "../web/places/agents/kernel-team.mjs";
+import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // What this host is, for agents on the box (a read-only, decisive signal: GET /api/studio/info from the box's own shell).
@@ -857,7 +858,7 @@ function serveStatic(req, res, p, pageHeaders = () => SEC) {
   const f = path.resolve(WEB, "." + rel);
   // Static files come only from the app's own folders (the shell, the places and the UI kit); every other path is a place (a file path in
   // Files can end in .md).
-  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html";
+  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || rel === "/live.mjs" || rel === "/live-log.mjs";
   const page = () => { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "no-cache", ...pageHeaders() }); res.end(indexHtml()); };
   if (rel === "/index.html") return page();
   // The O mark (kit mark.mjs): the tab's icon, the phone's home-screen icon and the manifest, the same on every OpenRig surface.
@@ -1178,6 +1179,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const homeTmux = path.join(homedir(), "tmux");
   const tmuxDir = () => cfg.tmuxTmpdir || process.env.TMUX_TMPDIR || (fs.existsSync(homeTmux) ? homeTmux : undefined);
   const geometryOfSeat = (seat) => (typeof cfg.paneGeometry === "function" ? cfg.paneGeometry : paneGeometry)(seat, { tmpdir: tmuxDir() });
+  // Live's one upstream to the daemon's events (live.mjs): opened only while a Live, Work or Needs you page is subscribed.
+  const live = createLiveHub({ daemon: cfg.daemon, bearer: cfg.bearer, fetchImpl });
   const daemon = async (p, timeoutMs = 15000) => {
     // Core's /api/terminal/* answers only the TERMINAL token (terminalAuth), as open-all below (with the operator bearer,
     // Herdr's status read answers 401, so "Open all terminals" would never show).
@@ -1188,7 +1191,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/network/bindings" && out.status === 200) lastBindings = { at: now(), r: out };
       return out;
     } catch { return { status: 503, body: null }; }
-  };  // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
+  };
+  // Live's reads beside the stream (live.mjs): what's usual (cached), bounded pages of the log, and where the viewer left off.
+  const liveReads = createLiveReads({ daemon, file: cfg.dataDir ? path.join(cfg.dataDir, "live-seen.json") : null, readFile: fs.readFileSync, writeFile: fs.writeFileSync });
+  // The one daemon write place servers may make: mission-control actions. Every other path is refused here.
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
@@ -2153,7 +2159,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // ready only on "ready" (every kernel node has a session and its agents are ready), and says it's starting only while it is (kernelStarting).
   // unread: Core didn't answer (no answer, a timeout or a 5xx), so nothing is known about the kernel. Never the same as a Core that answered
   // with no kernel state (an older Core, say), which says nothing about a team.
-  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
+  // signInUnconfirmed: Core started Claude while its sign-in check couldn't decide (sign_in_unconfirmed), so its seats having started
+  // doesn't show they can work: Home makes no "ready" claim for the kernel then.
+  let kernelKept = /** @type {{ at: number, v: KernelBlock, state: string | null, agents: any[] | null, unread: boolean, signInUnconfirmed: boolean } | null} */ (null), kernelFlight = /** @type {Promise<KernelBlock> | null} */ (null);
   const kernelBlocked = async () => {
     if (kernelKept && now() - kernelKept.at < 10_000) return kernelKept.v;
     return (kernelFlight ??= (async () => {
@@ -2170,7 +2178,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const chosen = raw && raw.filter((x) => x === "claude" || x === "codex");
         v = { why: "auth", providers: !raw ? null : !raw.length ? [] : chosen?.length ? [...new Set(chosen)] : null };
       }
-      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500 };
+      kernelKept = { at: now(), v, state, agents, unread: !r || !r.status || r.status >= 500,
+        signInUnconfirmed: r?.status === 200 && typeof r.body?.sign_in_unconfirmed === "string" && r.body.sign_in_unconfirmed !== "" };
       return v;
     })().finally(() => { kernelFlight = null; }));
   };
@@ -2672,6 +2681,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const bad = requestGuard(req, cfg, { write: req.method !== "GET" && req.method !== "HEAD" });
     if (bad) return json(res, 403, { ok: false, why: bad });
     const viewer = viewerOf(req, cfg);
+    // Live (live.mjs): a person's view through the door, never the agent port or the local socket (both answered above).
+    if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
+    if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
+    if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
+    if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
+    if (p === "/api/live/seen" && req.method === "PUT") {
+      let b; try { b = JSON.parse(await readBody(req, 256) || "{}"); } catch { b = null; }
+      return liveReads.setSeen(b?.seq) ? json(res, 200, liveReads.seen()) : json(res, 400, { ok: false, why: "That isn't a point in the log." });
+    }
     try {
       if (p === "/api/studio/info" && req.method === "GET") {
         // Server-Timing says where this read's time went, for the next measurement.
@@ -2805,7 +2825,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const id = /** @type {any} */ (r)?.network?.id;
           return typeof id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : null;
         };
-        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
+        const done = await handle(req, res, { path: pm[2] ?? "/", viewer: v, netName, netId, netAddress, daemon: pm[1] === "settings" ? settingsCore : { get: daemon, post: daemonPost }, protect, ...(pm[1] === "machines" ? { deskNetwork } : {}), ...(pm[1] === "work" ? { stuckRead: () => liveReads.stuck() } : {}), ...(pm[1] === "needs" ? { recovery: (/** @type {any} */ _c, /** @type {{ keptOnly?: boolean }} */ o = {}) => recoveryFor(viewer, o),
           dismissRecovery: (/** @type {string} */ id, /** @type {string | null} */ by) => { const r = conditionHistory.dismiss(id, by); if (r.ok) recoveryKept = null; return r; } } : {}), ...(pm[1] === "home" ? { pressDue: () => duties.firstDue(), pressMissed: () => duties.missed(), pressOff: () => duties.off(), canTurnOn: cfg.writes === true } : {}), json: (code, obj) => {
           if (pm[1] === "needs" && pm[2] === "/items" && Array.isArray(obj?.items)) {
             const addresses = obj.items.filter((x) => x.layer === "current").flatMap((x) => [x.from, x.asker]).filter((x) => x?.kind === "agent" && typeof x.address === "string").map((x) => x.address);
@@ -2885,7 +2905,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             // read's time (asOf).
             const id = typeof r?.network?.id === "string" && /^[a-z0-9][a-z0-9-]{1,62}$/.test(r.network.id) ? r.network.id : null;
             const sentAs = typeof r?.sentAs === "string" && r.sentAs && !/@|\bcus-/.test(r.sentAs) ? splitRosterName(r.sentAs).name || r.sentAs : null;
-            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
+            // The binding's own seat address on the network (pod-seat@rig@location): the page reads it apart from a network agent with the same short name.
+            const sentAsAddress = sentAs && typeof r?.sentAsAddress === "string" && /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/.test(r.sentAsAddress) ? r.sentAsAddress : null;
+            return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), ...(sentAsAddress ? { sentAsAddress } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
               ...(r?.ended && typeof r.ended === "object" ? { ended: { state: String(r.ended.state ?? "").slice(0, 20), at: iso(r.ended.at) } } : {}), ...(iso(r?.asOf) ? { asOf: iso(r.asOf) } : {}),
               // The hub couldn't be read: these are the last good read's agents, as of asOf (core.mjs lastGood), so the page greys them.
               ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
@@ -2971,7 +2993,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // served roster. A read still on its way leaves readiness unsaid (its answer is kept for the next request when it lands).
         const leadRead = cfg.lead && listed && !leadEntry && !kernelLead ? await within(leadRuntime(), 1500).then(() => true, () => false) : true;
         const kr = kernelLead ? await kernelReadiness() : null, ks = kr?.state ?? null;
-        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? true : kernelStarting(ks) === true ? false : null)
+        const leadUp = !cfg.lead ? null : kernelLead ? (ks === "ready" ? (kernelKept?.signInUnconfirmed ? null : true) : kernelStarting(ks) === true ? false : null)
           : leadEntry ? startupUp(leadEntry.about ?? {})
           : leadRead && leadRt.lead === String(cfg.lead) && typeof leadRt.up === "boolean" ? leadRt.up : null;
         // Core's own reason when its team couldn't start: no coding agent signed in (kernelBlocked above). Only with no agent listed.
@@ -3304,12 +3326,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           let [code, t] = await curtain(a);
           const b = await fresher(code); if (b) { a = b; [code, t] = await curtain(a); }
           if (code !== 200 || typeof t?.text !== "string") return json(res, 200, { ok: false, why: t?.reason ?? "This agent's terminal couldn't be read." });
+          // No Herdr read here (its status probe waits up to 3 s behind the terminal's attach): the Terminal tab's Herdr button
+          // takes its answer from /api/studio/terminal/herdr — the read the Agents page already keeps for a minute — once the terminal
+          // is open, so attach never waits for Herdr (#5241).
           // No shell on this machine and the agent has dropped to its shell: watch only (typing "gone"); its socket drops keys and text too.
           // There the page asks again while it types (typingAt), so a tab open in Type goes back to Watch once the agent exits.
           const typing = await typingOf(a.seat), blocked = typing !== "on";
           return json(res, 200, { watch: true, type: cfg.terminalWs === true && !blocked, ...(blocked ? { typing } : {}),
             ...(cfg.noShell === true ? { typingAt: `/api/studio/agents/${encodeURIComponent(a.seat)}/typing` } : {}), ws: cfg.terminalWs === true ? `/api/studio/agents/${encodeURIComponent(a.seat)}/terminal/ws` : null, session: a.seat, text: t.text.slice(-64 * 1024),
-            geometry: await geometryOfSeat(a.seat), herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : cfg.sdkRuntime ? "not-yet" : null });
+            geometry: await geometryOfSeat(a.seat) });
         }
         // Whether the open Terminal tab may still type (no shell on this machine: not once the agent's pane has dropped to its shell). Read
         // whatever the roster says of the agent, since Core may already list it as not running.
@@ -3499,8 +3524,9 @@ export function attachHost(server, handler) {
 // app's ttyd) are the SDK's terminal pages; their sockets go through teamUpgrade and shellUpgrade.
 export const SDK_ROOT_FILES = Object.freeze(["/signal.js", "/file-viewer.js", "/surfaces.json", "/canvas-license.json"]);
 // /api/studio/place is the SDK's (it holds the verified role, the label, the account link and the desktop): Apps pages framed here ask for
-// it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours.
-export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
+// it (Files, Desktop, Connections, Home), so it goes to the SDK like the rest of its API. Every other /api/studio/* is ours, and so are
+// /api/places/* and Live's /api/live/* (answered below the SDK check, so they must never match it).
+export const SDK_PATH = /^\/(team\/|terminal\/|surfaces\/[A-Za-z0-9._-]+\.html|vendor\/|[a-z0-9-]+-assets\/|api\/(?:studio\/place$|(?!(?:studio|places|live)\/))|(?:signal|file-viewer)\.js$|(?:surfaces|canvas-license)\.json$)/;
 // Request headers a forward may carry: plain request metadata only. x-openrig-conversation is a conversation key, not an identity.
 export const SDK_FORWARD = ["accept", "accept-language", "content-type", "range", "if-none-match", "if-modified-since", "origin", "x-openrig-conversation"];
 /** Headers for a forward, from an allowlist: one string value per allowed name (a repeated header is dropped, never joined). */

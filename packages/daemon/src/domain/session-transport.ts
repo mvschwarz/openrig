@@ -596,14 +596,14 @@ function claudeFrameClose(lines: string[], start: number, indent: number, limit:
   return -1;
 }
 
-/** Whether the rule at `open` closes a framed Claude prompt above it: a "❯" row at the same indent under its own
- * aligned top rule, with only blank or continuation rows between it and `open`. */
-function closesFramedPromptAbove(lines: string[], open: number, indent: number, promptClass: string): boolean {
+/** Whether the rule at `open` closes a framed prompt above it: the same glyph and indent under its own
+ * aligned top rule, with only blank or continuation rows between it and `open`. Defaults to Claude's "❯". */
+function closesFramedPromptAbove(lines: string[], open: number, indent: number, promptClass: string, glyph = "❯"): boolean {
   for (let q = open - 1; q > 0; q--) {
     const line = lines[q]!;
     if (alignedRuleAt(line, indent)) return false;
     const prompt = readComposerPromptLine(line, promptClass);
-    if (prompt?.glyph !== "❯" || prompt.indent.length !== indent || !alignedRuleAt(lines[q - 1]!, indent)) continue;
+    if (prompt?.glyph !== glyph || prompt.indent.length !== indent || !alignedRuleAt(lines[q - 1]!, indent)) continue;
     return lines.slice(q + 1, open).every(row => !row.trim() || row.startsWith(" ".repeat(prompt.prefix)));
   }
   return false;
@@ -1702,7 +1702,9 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   let last = lines.length - 1;
   while (last >= 0 && !lines[last]!.trim()) last--;
   let footerStart = last;
-  while (footerStart > 0 && lines[footerStart - 1]!.trim()) footerStart--;
+  // #5213: Codex 0.179 puts a closing rule directly above this same footer. Only a column-zero rule can
+  // bound that shape; indented rules can be draft text or a status line's wrapped rows.
+  while (footerStart > 0 && lines[footerStart - 1]!.trim() && !alignedRuleAt(lines[footerStart - 1]!, 0)) footerStart--;
   const footer = lines.slice(footerStart, last + 1);
   // The hint row is the footer's last; rows between it and the status line's first are that line's own wrapped rows
   // (#14): Codex 0.171 wraps a status line wider than the pane over the rows its area allows, so an unattached seat's
@@ -1717,13 +1719,24 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
     || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
     || !(codexStatusLine(footer[0]!, allowNativePath) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
-  return separator >= 1 && !lines[separator]!.trim() ? separator : -1;
+  if (separator < 1) return -1;
+  if (!lines[separator]!.trim()) return separator;
+  // The rule is close authority only for a complete native frame (#5213): an opening rule directly above
+  // the prompt, then only indented continuations through this closing rule. Do not truncate a longer draft
+  // at a typed rule, or borrow an indented quoted frame or numbered selector from the transcript.
+  const promptClass = composerPromptClassForRuntime("codex");
+  const inputAt = findComposerInputLineIndex(lines.slice(0, separator), promptClass);
+  const prompt = readComposerPromptLine(lines[inputAt] ?? "", promptClass);
+  if (!prompt || prompt.indent || numbered.test(lines[inputAt]!) || !alignedRuleAt(lines[inputAt - 1] ?? "", 0)
+    || closesFramedPromptAbove(lines, inputAt - 1, 0, promptClass, prompt.glyph)
+    || lines.slice(inputAt + 1, separator).some((row) => rule(row) || (row.trim() && !row.startsWith(" ".repeat(prompt.prefix))))) return -1;
+  return separator;
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)
  *  and where its prompt row is, or null when the layout is not the recognized one (another footer, a selector, no
- *  blank separator, an older TUI). */
-function codexInputBox(pane: string, allowNativePath = true): { text: string; rows: string[]; lines: string[]; inputAt: number } | null {
+ *  blank separator or complete frame, an older TUI). */
+function codexInputBox(pane: string, allowNativePath = true): { text: string; rows: string[]; lines: string[]; inputAt: number; frameAt: number } | null {
   const lines = pane.split("\n");
   const separator = codexFooterSeparator(lines, allowNativePath);
   if (separator < 0) return null;
@@ -1733,10 +1746,12 @@ function codexInputBox(pane: string, allowNativePath = true): { text: string; ro
   const rows = lines.slice(inputAt, separator);
   // Only indented continuation rows belong to the input; anything else is not an input box.
   if (rows.slice(1).some((row) => row.trim() && !/^\s/.test(row))) return null;
+  // Status/queue readers look above the whole box: #5213's opening rule is decoration, not pending input.
+  const frameAt = lines[separator]!.trim() ? inputAt - 1 : inputAt;
   if (CODEX_EMPTY_COMPOSER_PATTERN.test(rows[0]!.trimStart()) && rows.slice(1).every((row) => !row.trim())) {
-    return { text: "", rows: [], lines, inputAt };
+    return { text: "", rows: [], lines, inputAt, frameAt };
   }
-  return { text: rows.join("\n").trimStart().slice(1).replace(/\s+/g, ""), rows: stripBoxGlyph(rows), lines, inputAt };
+  return { text: rows.join("\n").trimStart().slice(1).replace(/\s+/g, ""), rows: stripBoxGlyph(rows), lines, inputAt, frameAt };
 }
 
 /** A box's rows with the prompt glyph taken off the first row (`❯`, `›`), as composerRegion does for its body. */
@@ -1844,7 +1859,7 @@ function codexTurnStatusAt(box: { lines: string[]; inputAt: number }): number {
 function codexCurrentSelectionLines(pane: string): string[] | null {
   if (readInputBox(pane, "codex", "") !== "empty") return null;
   const box = codexInputBox(pane)!;
-  let status = box.inputAt - 1;
+  let status = box.frameAt - 1;
   while (status >= 0 && !box.lines[status]!.trim()) status--;
   if (status < 0 || !CODEX_TURN_STATUS_PATTERN.test(box.lines[status]!)) return null;
   return trimPaneLines(box.lines.slice(status).join("\n"));
@@ -1855,7 +1870,7 @@ export function isCodexLiveWorkingFrame(pane: string): boolean {
   if (namesAnotherClientVersion(pane, "codex")) return false;
   const box = codexInputBox(pane, true);
   if (!box || box.text) return false;
-  let status = box.inputAt - 1;
+  let status = box.frameAt - 1;
   while (status >= 0 && !box.lines[status]!.trim()) status--;
   return status >= 0 && CODEX_LIVE_WORKING_FRAME_PATTERN.test(box.lines[status]!);
 }
@@ -2121,7 +2136,7 @@ function codexSeatIdle(pane: string): boolean {
   let hint = lines.length - 1;
   while (hint >= 0 && !lines[hint]!.trim()) hint--;
   if (!SEAT_IDLE_SHAPES.codex.hints.some((row) => row.test(lines[hint]!.trim()))) return false;
-  let above = box.inputAt - 1;
+  let above = box.frameAt - 1;
   while (above >= 0 && !lines[above]!.trim()) above--;
   return Object.values(SEAT_IDLE_SHAPES.codex.above).some((shape) => shape(lines, above));
 }
@@ -2183,8 +2198,8 @@ export function readInputBox(pane: string | null, runtime: "claude-code" | "code
     if (!box.text) {
       const before = beforeEnter ? codexInputBox(beforeEnter) : null;
       const status = codexTurnStatusAt(box);
-      const rowsBehindTurn = status >= 0 && box.lines.slice(status + 1, box.inputAt).some((row) => row.trim());
-      const pendingInput = box.lines.slice(0, box.inputAt).some((row) => CODEX_PENDING_INPUT_ROW.test(row.trim()));
+      const rowsBehindTurn = status >= 0 && box.lines.slice(status + 1, box.frameAt).some((row) => row.trim());
+      const pendingInput = box.lines.slice(0, box.frameAt).some((row) => CODEX_PENDING_INPUT_ROW.test(row.trim()));
       return pendingInput || rowsBehindTurn || (before !== null && codexTurnStatusAt(before) >= 0) ? "queued" : "empty";
     }
     if (CODEX_COLLAPSED_PASTE.test(box.text)) return "hidden";

@@ -1375,6 +1375,21 @@ export class SessionRegistry {
     return rows.map((r) => this.rowToSession(r));
   }
 
+  /** The sessions of these seats of the rig, in getSessionsForRig's order: exactly its rows for these seats, read
+   *  through the per-seat index instead of every session the rig ever had. */
+  getSessionsForNodes(rigId: string, nodeIds: readonly string[]): Session[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.* FROM sessions s
+         JOIN nodes n ON s.node_id = n.id
+         WHERE n.rig_id = ? AND s.node_id IN (SELECT value FROM json_each(?))
+         ORDER BY s.created_at, s.rowid`
+      )
+      .all(rigId, JSON.stringify(nodeIds)) as SessionRow[];
+
+    return rows.map((r) => this.rowToSession(r));
+  }
+
   /** OPR.0.4.3.20 FR-4 — the latest session PER NODE, filtered to live statuses
    *  (running / idle / unknown), with the fields the resume-metadata refresher
    *  needs. Lifted from rig-teardown so both the teardown pre-down path and the
