@@ -150,7 +150,11 @@ attention stays unknown while its existing prompt, startup and error hints remai
   with a non-blank name) and no recorded wake is an event-only HELD. Its owner chose to wait on something outside, so it is healthy:
   it stays on the held view and in `rig parked` with its blocker and last update, and no
   reminder fires for it. `rig queue resolve <id> --decision "<what happened>"` ends it.
-  Other typed gates, custom blockers and plain holds read as before.
+  Other typed gates, custom blockers and plain holds read as before. When a positively idle seat's only work is healthy
+  HELD row(s) waiting on another open agent task, the seat still reads healthy and not parked; the existing parked-owner
+  reminder may send one neutral reminder per unchanged wait showing the dependency, continuation, dependency state, and
+  assigned agent's activity (leaving both tasks, the dependency, and any review requirement unchanged, and skipping waits
+  on people, external events or other gates, and seats at an input prompt).
 - **DONE-UNSEEN** — finished work whose completion nobody consumed (herdr derives it as
   idle ∧ unseen). Declared as a concept only; no surface computes it yet.
 

@@ -331,6 +331,10 @@ const QUIET_SKIP_REASONS = new Set<string>([
   // #3076: a queue-only seat's pending gate row (idle-gate-qitem) or open rows (parked-owner consumer) are its own
   // reminder; the hold is recorded once, not every scan.
   "queue_only_seat_unchanged",
+  // #5289: an idle seat whose only work waits on another open task already received its one reminder for that wait;
+  // mixed quiet skips across seats stay quiet too.
+  "dependency_wait_unchanged",
+  "all-parked-owners-quiet",
   // OPR.0.5.6.24 — the parked-owner consumer's clean-scan no-op: nothing
   // parked, nothing closed, nothing deferred. Suppressed so a routine rig
   // scan writes no history (the loud, audited signals are the SENT wake,

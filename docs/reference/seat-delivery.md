@@ -664,3 +664,20 @@ so a held input cannot starve another owner. Interactive prompts stay with the e
 Its own reminders wait while managed compaction owes the turn boundary, restore or audit, including a fresh check
 at the paste and Enter boundary. A stage that begins after paste leaves an honest partial-input result; OpenRig
 does not erase or replay that text. Peer messages and unrelated reminder policies keep their existing behavior.
+
+The same parked-owner reminder also covers a positively idle seat whose only work is healthy `blocked` rows waiting on
+another open agent task, using the existing waiting view and reminder cadence (idle grace, `owner_min_interval_s`,
+compaction/background-shell/sign-out/queue-only/terminal guards). It names the waiting task, its dependency and
+recorded continuation, the dependency's known state, and the activity of the agent assigned to it (keeping unknown
+activity as `unknown`), and asks whether anything can go ahead while the dependency remains. Judgment stays with the
+agent: the reminder makes no claim that the dependency is unnecessary, that the seat is unhealthy, or that work can
+proceed, and leaves both tasks, the dependency, and any required review unchanged. The dependency's assigned agent need
+not be idle. It sends at most one reminder per unchanged wait once delivery reaches the seat or writes/attempts input
+(`ok`, `written`, or `attempted`); if a soft attempt is held back or fails before input reaches the seat (`retained` or
+`not_reached`), it waits `owner_min_interval_s` before trying again (activity or open-state changes on the dependency
+alone, or re-blocking on the same dependency and continuation, do not re-trigger a sent reminder). When a cadence or
+delivery guard defers or excludes a healthy waiting seat (sign-out, compaction, terminal seat, unchanged retention
+quota, idle/background-shell grace, or `owner_min_interval_s`), the scan stays quiet without writing per-scan history
+rows. It uses its own dependency-wait row notes rather than parked-owner wake-failure notes, does not start the
+ordinary parked-owner minimum interval or feed unclaimed-row escalation once a waiting task unblocks, and skips waits
+on people, external events or other recorded gates, and seats waiting at an input prompt or with unknown activity.
