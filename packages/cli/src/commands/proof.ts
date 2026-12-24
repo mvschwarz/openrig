@@ -8,6 +8,7 @@ import { DaemonClient } from "../client.js";
 import { ConfigStore } from "../config-store.js";
 import { findSlice, readProjectMissionsRoot, resolveMissionsRoot } from "../lib/scope/scope-fs.js";
 import { ScopeCliError, type SliceInfo } from "../lib/scope/types.js";
+import { markdownSectionBody } from "../lib/scope/markdown-section.js";
 
 /** findSlice, then, for an absolute slice path the configured tree doesn't own, the catalogued project whose root holds it
  *  (chosen as work-install chooses one for a working folder), read under that project's missions root. A tree named with
@@ -114,13 +115,8 @@ export function validateC1Header(header: Partial<C1Header>): C1ValidationResult 
  * when the slice declares no contract (tier-1 degrade — zero noise).
  */
 export function parseProofContract(prdContent: string): string[] | null {
-  const lines = prdContent.split("\n");
-  const start = lines.findIndex((l) => /^##\s+Proof contract\s*$/i.test(l.trim()));
-  if (start === -1) return null;
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^##\s/.test(lines[i]!)) { end = i; break; } // next section
-  }
+  const body = markdownSectionBody(prdContent, /^\s*##\s+Proof contract\s*$/i, /^##\s/);
+  if (body === null) return null;
   // KI-5.3-2 — ONE grammar: the review composer's logical-checkbox relation
   // (CHECKBOX rows only, deeper continuations JOINED). This makes a 1-based
   // evidence index name the SAME promise here and at render — no phantom bare
@@ -128,7 +124,7 @@ export function parseProofContract(prdContent: string): string[] | null {
   // NOT filtered here: the pristine-scaffold second-face check below needs to
   // see them; the canonical index filters them per-item after that check,
   // exactly as the composer's extractProofContract does.
-  return parseLogicalCheckboxes(lines.slice(start + 1, end).join("\n")).map((it) => it.rawText);
+  return parseLogicalCheckboxes(body).map((it) => it.rawText);
 }
 
 function isVideoFile(filePath: string): boolean {
