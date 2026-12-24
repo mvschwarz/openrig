@@ -1148,22 +1148,6 @@ export class ClaudeCompactionEnforcer {
   private readonly pendingPostCompactRestore = new Map<string, PendingPostCompactStage>();
   /** #5231: when the seat's current pending restore stage first became pending (epoch ms). */
   private readonly pendingStageSince = new Map<string, number>();
-  /** #5231: attempts whose one-shot pending-restore-over-threshold notice callback is currently in flight. */
-  private readonly pendingThresholdNoticeInFlight = new Map<string, {
-    sessionName: string;
-    conversation: string;
-    sampleMs: number;
-    thresholdPercent: number;
-    superseded: boolean;
-    replacement?: {
-      stage: PendingPostCompactStage;
-      conversation: string;
-      notice: RestorePendingThresholdExceeded;
-      isObservationCurrent?: () => boolean;
-    };
-  }>();
-  /** #5231: captured qualifying threshold notice awaiting retry after a transient callback failure, scoped to one attempt and stage. */
-  private readonly pendingThresholdRetry = new Map<string, { attemptId: string; stage: PendingPostCompactStage; conversation: string; notice: RestorePendingThresholdExceeded }>();
   // OPR.0.4.3.14 — per-seat manual-trigger surfaced state (AC-3). In-memory,
   // non-persisted (a daemon restart reset is the safe-failure direction).
   private readonly manualCompactionState = new Map<string, ManualCompactionStatus>();
@@ -1338,7 +1322,6 @@ export class ClaudeCompactionEnforcer {
     if (input.runtime === "claude-code") this.noteTranscriptPath(input);
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
-    this.noteThresholdSample(input);
     const gated = await this.endedAttemptGate(input);
     // Every sampled poll of a Claude seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
     // An unsampled poll re-checks in drainPendingPreparedCompact.
@@ -1361,7 +1344,7 @@ export class ClaudeCompactionEnforcer {
     // The gate holds a fresh request, not the record of the one that ended: count it now, so a seat that doesn't read idle
     // again still opens its preparation notice (sends nothing; the guarded poll's own count is then a no-op).
     try {
-      const policy = this.resolvePolicyForSeat(session);
+      const policy = this.settingsStore.resolveClaudeCompactionPolicy();
       if (isValidThresholdPercent(policy.thresholdPercent)) await this.noteEndedPreparation(input, policy);
     } catch { /* the guarded poll counts it */ }
     const ended = this.lastEnded.get(session);
@@ -1375,7 +1358,7 @@ export class ClaudeCompactionEnforcer {
       return null;
     }
     let policy: ClaudeCompactionPolicy;
-    try { policy = this.resolvePolicyForSeat(session); } catch { return null; }
+    try { policy = this.settingsStore.resolveClaudeCompactionPolicy(); } catch { return null; }
     if (!policy.enabled || !isValidThresholdPercent(policy.thresholdPercent) || input.usedPercentage < policy.thresholdPercent) return null;
     if (this.pendingPostCompactRestore.has(session)) return null;
     const attempt = this.pendingPreCompactPrep.get(session);
@@ -1533,7 +1516,6 @@ export class ClaudeCompactionEnforcer {
     if (input.runtime === "claude-code") this.noteTranscriptPath(input);
     const { fallbackSessionId, identityConflict, ...observation } = input;
     const unsampled: EnforcerInput = { ...observation, usedPercentage: null };
-    this.noteThresholdSample(unsampled);
     const observe = (): EnforcerOutcome | undefined => {
       if (unsampled.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
       if (!this.pendingPostCompactRestore.has(unsampled.sessionName)) {
@@ -1548,7 +1530,7 @@ export class ClaudeCompactionEnforcer {
     };
     return this.withDeliveryGuard(unsampled, async (onDrain) => {
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
-      const policy = this.resolvePolicyForSeat(unsampled.sessionName);
+      const policy = this.settingsStore.resolveClaudeCompactionPolicy();
       if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
       return (await this.drainPendingStage(unsampled, policy, onDrain)) ?? { triggered: false, reason: "no_pending_stage" };
     }, observe);
@@ -1586,7 +1568,7 @@ export class ClaudeCompactionEnforcer {
       const attempt = this.pendingPreCompactPrep.get(input.sessionName);
       if (input.runtime !== "claude-code" || attempt !== pending || attempt?.mode !== "automatic" || attempt.status !== "waiting"
         || attempt.delivery === "pending") return { triggered: false, reason: "no_pending_stage" };
-      const threshold = this.resolvePolicyForSeat(input.sessionName).thresholdPercent;
+      const threshold = this.settingsStore.resolveClaudeCompactionPolicy().thresholdPercent;
       if (!isValidThresholdPercent(threshold)) return { triggered: false, reason: "invalid_policy" };
       const otherConversation = !!attempt.sessionId && !!input.sessionId && attempt.sessionId !== input.sessionId;
       // Another conversation, known on both sides, ends an armed or held map, as on the fresh path, also one whose map isn't
@@ -1739,86 +1721,16 @@ export class ClaudeCompactionEnforcer {
       const awaitingFallback = lastDelivery?.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
       const failureEscalation = !!lastDelivery && lastDelivery !== activePrevious
         && ((lastDelivery.failures >= 2 && !awaitingFallback) || deliveredUnreadable);
-      const threshold = this.pendingThresholdNotice(input, activeStage, activeRecord, outcome);
-      const pendingOverThreshold = threshold?.notice;
+      const pendingOverThreshold = this.pendingThresholdNotice(input, activeStage, activeRecord, outcome);
       if (activeRecord && lastDelivery && (failureEscalation || pendingOverThreshold) && this.onRestoreDeliveryFailure) {
         const targetRecord = activeRecord;
         const targetStage = activeStage;
         const attemptId = targetRecord.record.attemptId;
-        let dispatchedThreshold = false;
-        const inFlight: {
-          sessionName: string;
-          conversation: string;
-          sampleMs: number;
-          thresholdPercent: number;
-          superseded: boolean;
-          replacement?: {
-            stage: PendingPostCompactStage;
-            conversation: string;
-            notice: RestorePendingThresholdExceeded;
-            isObservationCurrent?: () => boolean;
-          };
-        } | undefined = pendingOverThreshold && threshold
-          ? {
-            sessionName: input.sessionName,
-            conversation: threshold.conversation,
-            sampleMs: Date.parse(pendingOverThreshold.sampledAt),
-            thresholdPercent: pendingOverThreshold.thresholdPercent,
-            superseded: false,
-          }
-          : undefined;
-        const promoteInFlightReplacement = () => {
-          const replacement = inFlight?.replacement;
-          if (replacement && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
-            && this.pendingPostCompactRestore.get(input.sessionName) === replacement.stage
-            && targetRecord.record.thresholdNoticeReportedAt === undefined
-            && (!replacement.isObservationCurrent || replacement.isObservationCurrent())) {
-            this.pendingThresholdRetry.set(input.sessionName, {
-              attemptId, stage: replacement.stage, conversation: replacement.conversation, notice: replacement.notice,
-            });
-          } else if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-            this.pendingThresholdRetry.delete(input.sessionName);
-          }
-        };
-        if (inFlight) this.pendingThresholdNoticeInFlight.set(attemptId, inFlight);
         void Promise.resolve().then(async () => {
           const current = this.records.get(input.sessionName);
           if ((current !== targetRecord && !(deliveredUnreadable && !current && !this.pendingPostCompactRestore.has(input.sessionName)))
             || targetRecord.record.lastDelivery !== lastDelivery
             || (!deliveredUnreadable && this.pendingPostCompactRestore.get(input.sessionName) !== targetStage)) return false;
-          let thresholdInvalidated = false;
-          let thresholdStale = false;
-          if (pendingOverThreshold) {
-            if (inFlight?.superseded) {
-              thresholdInvalidated = true;
-            } else {
-              try {
-                const livePolicy = this.resolvePolicyForSeat(input.sessionName);
-                const operatorManual = targetRecord.record.mode === "manual" && targetRecord.record.operatorInitiated === true;
-                if ((!livePolicy.enabled && !operatorManual)
-                  || !isValidThresholdPercent(livePolicy.thresholdPercent)
-                  || livePolicy.thresholdPercent !== pendingOverThreshold.thresholdPercent) {
-                  thresholdInvalidated = true;
-                }
-              } catch {
-                thresholdStale = true;
-              }
-            }
-            if (!thresholdInvalidated && input.isObservationCurrent && !input.isObservationCurrent()) {
-              thresholdStale = true;
-            }
-          }
-          if (pendingOverThreshold && (thresholdInvalidated || thresholdStale)) {
-            if (thresholdInvalidated) promoteInFlightReplacement();
-            if (!failureEscalation) return false;
-            await this.onRestoreDeliveryFailure!({
-              sessionName: input.sessionName, attemptId, mapPath: targetRecord.record.mapPath,
-              markerPath: path.join(this.openrigHome, "compaction", "restore-pending", `${sanitizeSessionKey(input.sessionName)}.json`),
-              lastDelivery,
-            });
-            return false;
-          }
-          if (pendingOverThreshold) dispatchedThreshold = true;
           await this.onRestoreDeliveryFailure!({
             sessionName: input.sessionName, attemptId, mapPath: targetRecord.record.mapPath,
             markerPath: path.join(this.openrigHome, "compaction", "restore-pending", `${sanitizeSessionKey(input.sessionName)}.json`),
@@ -1826,35 +1738,12 @@ export class ClaudeCompactionEnforcer {
           });
           return true;
         }).then((sent) => {
-          if (inFlight) {
-            if (this.pendingThresholdNoticeInFlight.get(attemptId) === inFlight) {
-              this.pendingThresholdNoticeInFlight.delete(attemptId);
-            }
-            if (sent && dispatchedThreshold) {
-              if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-                this.pendingThresholdRetry.delete(input.sessionName);
-              }
-              if (this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
-                && targetRecord.record.thresholdNoticeReportedAt === undefined) {
-                this.persist(input.sessionName, attemptId, { thresholdNoticeReportedAt: this.now() });
-              }
-            } else if (!sent && inFlight.superseded) {
-              promoteInFlightReplacement();
-            }
+          if (sent && pendingOverThreshold
+            && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
+            && targetRecord.record.thresholdNoticeReportedAt === undefined) {
+            this.persist(input.sessionName, attemptId, { thresholdNoticeReportedAt: this.now() });
           }
         }, error => {
-          if (inFlight) {
-            if (this.pendingThresholdNoticeInFlight.get(attemptId) === inFlight) {
-              this.pendingThresholdNoticeInFlight.delete(attemptId);
-            }
-            if (inFlight.superseded) {
-              promoteInFlightReplacement();
-            } else if (dispatchedThreshold && threshold && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
-              && targetStage !== undefined && this.pendingPostCompactRestore.get(input.sessionName) === targetStage
-              && targetRecord.record.thresholdNoticeReportedAt === undefined) {
-              this.pendingThresholdRetry.set(input.sessionName, { attemptId, stage: targetStage, conversation: threshold.conversation, notice: pendingOverThreshold! });
-            }
-          }
           if (this.records.get(input.sessionName) === targetRecord && targetRecord.record.lastDelivery === lastDelivery && this.pendingPostCompactRestore.get(input.sessionName) === targetStage) {
             lastDelivery.noticeErrorClass = error instanceof Error ? error.name : typeof error;
             this.persist(input.sessionName, attemptId, { lastDelivery });
@@ -1864,154 +1753,24 @@ export class ClaudeCompactionEnforcer {
     }
   }
 
-  /** Invalidate an in-flight or retained threshold notice for `attemptId` when policy is disabled or its threshold changed. */
-  private invalidateThresholdRetryForPolicy(sessionName: string, attemptId: string | undefined, thresholdPercent?: number): void {
-    if (!attemptId) return;
-    const inFlight = this.pendingThresholdNoticeInFlight.get(attemptId);
-    const retry = this.pendingThresholdRetry.get(sessionName);
-    const activeRetry = retry?.attemptId === attemptId ? retry : undefined;
-    if (!inFlight && !activeRetry) return;
-    if (thresholdPercent === undefined) {
-      if (inFlight) {
-        inFlight.superseded = true;
-        inFlight.replacement = undefined;
-      }
-      if (activeRetry) this.pendingThresholdRetry.delete(sessionName);
-      return;
-    }
-    if (inFlight) {
-      if (thresholdPercent !== inFlight.thresholdPercent) {
-        inFlight.superseded = true;
-        if (activeRetry) this.pendingThresholdRetry.delete(sessionName);
-      }
-      if (inFlight.replacement && thresholdPercent !== inFlight.replacement.notice.thresholdPercent) {
-        inFlight.replacement = undefined;
-      }
-    }
-    if (activeRetry && thresholdPercent !== activeRetry.notice.thresholdPercent) {
-      this.pendingThresholdRetry.delete(sessionName);
-    }
-  }
-
   private isOperatorInitiatedAttempt(sessionName: string, attemptId: string): boolean {
     const rec = this.records.get(sessionName)?.record;
     return rec?.attemptId === attemptId && rec.mode === "manual" && rec.operatorInitiated === true;
   }
 
-  /** Apply a global compaction policy snapshot to all in-flight and retained threshold notices across seats. */
-  private applyPolicyToThresholdNotices(policy: ClaudeCompactionPolicy): void {
-    const validThreshold = isValidThresholdPercent(policy.thresholdPercent) ? policy.thresholdPercent : null;
-    for (const [session, retry] of [...this.pendingThresholdRetry]) {
-      if (!policy.enabled && !this.isOperatorInitiatedAttempt(session, retry.attemptId)) {
-        this.invalidateThresholdRetryForPolicy(session, retry.attemptId);
-      } else if (validThreshold !== null) {
-        this.invalidateThresholdRetryForPolicy(session, retry.attemptId, validThreshold);
-      }
-    }
-    for (const [attemptId, inFlight] of this.pendingThresholdNoticeInFlight) {
-      const session = inFlight.sessionName;
-      if (!policy.enabled && !this.isOperatorInitiatedAttempt(session, attemptId)) {
-        this.invalidateThresholdRetryForPolicy(session, attemptId);
-      } else if (validThreshold !== null) {
-        this.invalidateThresholdRetryForPolicy(session, attemptId, validThreshold);
-      }
-    }
-  }
-
-  /** Read the current compaction policy and invalidate any stale in-flight or retained threshold notice
-   *  when compaction is disabled or its threshold changed. */
-  private resolvePolicyForSeat(_sessionName: string): ClaudeCompactionPolicy {
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
-    this.applyPolicyToThresholdNotices(policy);
-    return policy;
-  }
-
-  /** Record a newer current same-conversation reading or policy threshold change against any in-flight or retained
-   *  threshold notice before awaiting restore work so a later rejection cannot resurrect a superseded figure. */
-  private noteThresholdSample(input: EnforcerInput): void {
-    if (input.runtime !== "claude-code") return;
-    const record = this.records.get(input.sessionName);
-    if (!record) return;
-    const attemptId = record.record.attemptId;
-    const inFlight = this.pendingThresholdNoticeInFlight.get(attemptId);
-    const retry = this.pendingThresholdRetry.get(input.sessionName);
-    const activeRetry = retry?.attemptId === attemptId ? retry : undefined;
-    if (!inFlight && !activeRetry) return;
-    let policy: ClaudeCompactionPolicy | null = null;
-    try {
-      policy = this.resolvePolicyForSeat(input.sessionName);
-    } catch { /* ignore policy read failure here; normal evaluation handles it */ }
-    if (input.usedPercentage == null || !Number.isFinite(input.usedPercentage) || typeof input.sampledAt !== "string") return;
-    if (input.isObservationCurrent && !input.isObservationCurrent()) return;
-    const sampleMs = Date.parse(input.sampledAt);
-    if (!Number.isFinite(sampleMs)) return;
-    if (inFlight && !record.record.conversationIdentityUnresolved && input.sessionId === inFlight.conversation && sampleMs > inFlight.sampleMs) {
-      inFlight.superseded = true;
-      inFlight.sampleMs = sampleMs;
-      inFlight.replacement = undefined;
-      if (activeRetry) this.pendingThresholdRetry.delete(input.sessionName);
-      const stage = this.pendingPostCompactRestore.get(input.sessionName);
-      const pendingSinceMs = stage ? this.pendingStageSinceMs(input.sessionName) : null;
-      if (stage && pendingSinceMs !== null && !this.awaitingCompactSignal.has(input.sessionName)
-        && record.record.thresholdNoticeReportedAt === undefined
-        && policy && (policy.enabled || this.isOperatorInitiatedAttempt(input.sessionName, attemptId))
-        && isValidThresholdPercent(policy.thresholdPercent)) {
-        const sequenceBaseline = record.record.compactSignalSeenAt ?? record.record.restoreOwedSince ?? pendingSinceMs;
-        const baseline = stage === "turn_boundary" ? sequenceBaseline : Math.max(sequenceBaseline, pendingSinceMs);
-        if (sampleMs > baseline && input.usedPercentage >= policy.thresholdPercent) {
-          inFlight.replacement = {
-            stage,
-            conversation: inFlight.conversation,
-            notice: {
-              stage,
-              pendingSince: new Date(pendingSinceMs).toISOString(),
-              pendingMs: Math.max(0, this.now() - pendingSinceMs),
-              usedPercentage: input.usedPercentage,
-              thresholdPercent: policy.thresholdPercent,
-              sampledAt: input.sampledAt,
-            },
-            ...(input.isObservationCurrent ? { isObservationCurrent: input.isObservationCurrent } : {}),
-          };
-        }
-      }
-    }
-    if (activeRetry && input.sessionId === activeRetry.conversation) {
-      const retrySampleMs = Date.parse(activeRetry.notice.sampledAt);
-      if (Number.isFinite(retrySampleMs) && sampleMs > retrySampleMs) {
-        this.pendingThresholdRetry.delete(input.sessionName);
-      }
-    }
-  }
-
   /** #5231: when a restore step stays pending and a fresh post-compact reading from the same conversation reaches the
-   *  threshold, return the once-per-sequence payload for the existing restore-delivery notice (or retry a captured reading
-   *  whose notice callback failed transiently while this sequence and conversation remain current). */
+   *  threshold, return the once-per-sequence payload for the existing restore-delivery notice. */
   private pendingThresholdNotice(
     input: EnforcerInput,
     stage: PendingPostCompactStage | undefined,
     record: { file: string; record: CompactionRecord } | undefined,
     outcome: EnforcerOutcome | undefined,
-  ): { conversation: string; notice: RestorePendingThresholdExceeded } | undefined {
+  ): RestorePendingThresholdExceeded | undefined {
     if (!stage || !record || this.records.get(input.sessionName) !== record
       || this.pendingPostCompactRestore.get(input.sessionName) !== stage
       || this.awaitingCompactSignal.has(input.sessionName)) return undefined;
-    const attemptId = record.record.attemptId;
-    if (this.pendingThresholdNoticeInFlight.has(attemptId)) {
-      this.noteThresholdSample(input);
-      return undefined;
-    }
-    if (!outcome || outcome.triggered || PENDING_THRESHOLD_EXCLUDED_REASONS.has(outcome.reason)) {
-      if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-        this.noteThresholdSample(input);
-      }
-      return undefined;
-    }
-    if (input.isObservationCurrent && !input.isObservationCurrent()) {
-      if (this.pendingThresholdRetry.get(input.sessionName)?.attemptId === attemptId) {
-        this.noteThresholdSample(input);
-      }
-      return undefined;
-    }
+    if (!outcome || outcome.triggered || PENDING_THRESHOLD_EXCLUDED_REASONS.has(outcome.reason)) return undefined;
+    if (input.isObservationCurrent && !input.isObservationCurrent()) return undefined;
     if (record.record.thresholdNoticeReportedAt !== undefined) return undefined;
     if (record.record.conversationIdentityUnresolved) return undefined;
     const conversation = this.pendingPreCompactPrep.get(input.sessionName)?.sessionId ?? record.record.sessionId;
@@ -2019,54 +1778,26 @@ export class ClaudeCompactionEnforcer {
     const pendingSinceMs = this.pendingStageSinceMs(input.sessionName);
     if (pendingSinceMs === null) return undefined;
     let policy: ClaudeCompactionPolicy;
-    try { policy = this.resolvePolicyForSeat(input.sessionName); } catch { return undefined; }
-    if (!policy.enabled && !this.isOperatorInitiatedAttempt(input.sessionName, attemptId)) {
+    try { policy = this.settingsStore.resolveClaudeCompactionPolicy(); } catch { return undefined; }
+    if (!policy.enabled && !this.isOperatorInitiatedAttempt(input.sessionName, record.record.attemptId)) {
       return undefined;
     }
     const thresholdPercent = policy.thresholdPercent;
     if (!isValidThresholdPercent(thresholdPercent)) return undefined;
-    const retry = this.pendingThresholdRetry.get(input.sessionName);
-    if (retry && (retry.attemptId !== attemptId || retry.stage !== stage || retry.conversation !== conversation
-      || retry.notice.thresholdPercent !== thresholdPercent)) {
-      this.pendingThresholdRetry.delete(input.sessionName);
-    }
-    const freshUsed = input.usedPercentage != null && Number.isFinite(input.usedPercentage) ? input.usedPercentage : null;
-    if (freshUsed !== null && input.sessionId === conversation && typeof input.sampledAt === "string") {
-      const sampleMs = Date.parse(input.sampledAt);
-      const sequenceBaseline = record.record.compactSignalSeenAt ?? record.record.restoreOwedSince ?? pendingSinceMs;
-      const baseline = stage === "turn_boundary" ? sequenceBaseline : Math.max(sequenceBaseline, pendingSinceMs);
-      if (Number.isFinite(sampleMs) && sampleMs > baseline) {
-        if (freshUsed < thresholdPercent) {
-          this.pendingThresholdRetry.delete(input.sessionName);
-          return undefined;
-        }
-        return {
-          conversation,
-          notice: {
-            stage,
-            pendingSince: new Date(pendingSinceMs).toISOString(),
-            pendingMs: Math.max(0, this.now() - pendingSinceMs),
-            usedPercentage: freshUsed,
-            thresholdPercent,
-            sampledAt: input.sampledAt,
-          },
-        };
-      }
-    }
-    const retained = this.pendingThresholdRetry.get(input.sessionName);
-    if (retained && retained.attemptId === attemptId && retained.stage === stage && retained.conversation === conversation
-      && (!input.sessionId || input.sessionId === conversation)
-      && (freshUsed === null || freshUsed >= thresholdPercent)) {
-      return {
-        conversation,
-        notice: {
-          ...retained.notice,
-          pendingSince: new Date(pendingSinceMs).toISOString(),
-          pendingMs: Math.max(0, this.now() - pendingSinceMs),
-        },
-      };
-    }
-    return undefined;
+    if (input.usedPercentage == null || !Number.isFinite(input.usedPercentage)
+      || input.sessionId !== conversation || typeof input.sampledAt !== "string") return undefined;
+    const sampleMs = Date.parse(input.sampledAt);
+    const sequenceBaseline = record.record.compactSignalSeenAt ?? record.record.restoreOwedSince ?? pendingSinceMs;
+    const baseline = stage === "turn_boundary" ? sequenceBaseline : Math.max(sequenceBaseline, pendingSinceMs);
+    if (!Number.isFinite(sampleMs) || sampleMs <= baseline || input.usedPercentage < thresholdPercent) return undefined;
+    return {
+      stage,
+      pendingSince: new Date(pendingSinceMs).toISOString(),
+      pendingMs: Math.max(0, this.now() - pendingSinceMs),
+      usedPercentage: input.usedPercentage,
+      thresholdPercent,
+      sampledAt: input.sampledAt,
+    };
   }
 
   private recordRestoreFailure(
@@ -2137,15 +1868,9 @@ export class ClaudeCompactionEnforcer {
     const attempt = this.pendingPreCompactPrep.get(input.sessionName);
     const stageGen = this.pendingStageGeneration.get(input.sessionName);
     const attemptId = this.records.get(input.sessionName)?.record.attemptId;
-    if (!policy.enabled && (!attemptId || !this.isOperatorInitiatedAttempt(input.sessionName, attemptId))) {
-      this.invalidateThresholdRetryForPolicy(input.sessionName, attemptId);
-    } else if (isValidThresholdPercent(policy.thresholdPercent)) {
-      this.invalidateThresholdRetryForPolicy(input.sessionName, attemptId, policy.thresholdPercent);
-    }
     const isCurrent = () => {
       const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
-      const livePolicy = this.resolvePolicyForSeat(input.sessionName);
-      const enabled = livePolicy.enabled
+      const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
         || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
       return enabled
         && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
@@ -2238,7 +1963,6 @@ export class ClaudeCompactionEnforcer {
       const restorePendingSince = this.now();
       this.pendingPostCompactRestore.set(input.sessionName, "restore_prompt");
       this.pendingStageSince.set(input.sessionName, restorePendingSince);
-      this.pendingThresholdRetry.delete(input.sessionName);
       this.persistStage(input.sessionName, "restore_prompt", undefined, this.overUnreadableDelivery("turn_boundary", boundary), restorePendingSince);
       return { triggered: true };
     }
@@ -2283,7 +2007,6 @@ export class ClaudeCompactionEnforcer {
       const compliancePendingSince = this.now();
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.pendingStageSince.set(input.sessionName, compliancePendingSince);
-      this.pendingThresholdRetry.delete(input.sessionName);
       this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore), compliancePendingSince);
       this.restoreCarry.delete(input.sessionName);
       // OPR.0.4.3.14 — surface manual-trigger progress (no-op for auto seats).
@@ -2319,7 +2042,6 @@ export class ClaudeCompactionEnforcer {
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
       this.pendingPostCompactRestore.delete(input.sessionName);
       this.pendingStageSince.delete(input.sessionName);
-      this.pendingThresholdRetry.delete(input.sessionName);
       this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
       const doneAt = this.now();
       this.persistStageFields(input.sessionName, { doneAt });
@@ -2366,14 +2088,6 @@ export class ClaudeCompactionEnforcer {
       return { triggered: false, reason: "preparation_stopped" };
     }
     if (this.conversationIdentityHeld(input, contrary)) return { triggered: false, reason: "conversation_identity_unknown" };
-    // Reconcile an already-confirmed compaction under custody so a typing hold doesn't hide pending elapsed time or notices.
-    if (this.pendingPostCompactRestore.get(input.sessionName) === "turn_boundary" && this.awaitingCompactSignal.has(input.sessionName)) {
-      let enabled = false;
-      try { enabled = this.resolvePolicyForSeat(input.sessionName).enabled; } catch { /* unreadable policy */ }
-      if (enabled || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true) {
-        this.releaseConfirmedCompactSignal(input.sessionName);
-      }
-    }
     return undefined;
   }
 
@@ -2381,7 +2095,7 @@ export class ClaudeCompactionEnforcer {
   private observeAutoCompact(input: EnforcerInput): EnforcerOutcome | undefined {
     if (input.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
     if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
-    const policy = this.resolvePolicyForSeat(input.sessionName);
+    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
     if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
     // An owed restore takes precedence over usage bookkeeping, as in the writing phase.
     if (this.pendingPostCompactRestore.has(input.sessionName)) return this.observePendingStageIdentity(input);
@@ -2446,7 +2160,7 @@ export class ClaudeCompactionEnforcer {
       return { triggered: false, reason: "no_usage_data" };
     }
 
-    const policy = this.resolvePolicyForSeat(input.sessionName);
+    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
     // Defense in depth: the CLI + daemon set() paths reject invalid
     // threshold values, but a hand-edited ~/.openrig/config.json could
     // still inject 0, 101, NaN, or a non-integer. The enforcer treats
@@ -3114,30 +2828,6 @@ export class ClaudeCompactionEnforcer {
     return { ok: true };
   }
 
-  /** Release `awaitingCompactSignal` once a matching SessionStart or transcript compact_boundary has already arrived.
-   *  Custody-safe: never expires the wait or sends terminal input. */
-  private releaseConfirmedCompactSignal(session: string): { released: true } | { released: false; evidence?: CompactTranscriptEvidence } {
-    const wait = this.awaitingCompactSignal.get(session);
-    if (!wait || !this.compactSignalSince) return { released: true };
-    const signal = this.matchingCompactSignal(session, wait);
-    if (signal) {
-      const pendingSince = this.now();
-      this.awaitingCompactSignal.delete(session);
-      this.pendingStageSince.set(session, pendingSince);
-      this.persistStageFields(session, { compactSignalSeenAt: signal.observedAt, stagePendingSince: pendingSince, restoreOwedSince: pendingSince });
-      return { released: true };
-    }
-    const evidence = this.transcriptEvidence(session, wait);
-    if (evidence.state === "compacted") {
-      const pendingSince = this.now();
-      this.awaitingCompactSignal.delete(session);
-      this.pendingStageSince.set(session, pendingSince);
-      this.persistStageFields(session, { compactSignalSeenAt: evidence.observedAt, compactConfirmedBy: "transcript", stagePendingSince: pendingSince, restoreOwedSince: pendingSince });
-      return { released: true };
-    }
-    return { released: false, evidence };
-  }
-
   /** #3389, #5053: may the first post-compaction step go?
    *  - `released`: the seat reported its compaction (a SessionStart with source compact, from this occupant, at or after
    *    this attempt's /compact write), or its transcript shows a compact_boundary after the write.
@@ -3148,9 +2838,22 @@ export class ClaudeCompactionEnforcer {
   private compactSignalGate(session: string): "pending" | "released" | "failed" {
     const wait = this.awaitingCompactSignal.get(session);
     if (!wait || !this.compactSignalSince) return "released";
-    const confirmed = this.releaseConfirmedCompactSignal(session);
-    if (confirmed.released) return "released";
-    const evidence = confirmed.evidence!;
+    const signal = this.matchingCompactSignal(session, wait);
+    if (signal) {
+      const pendingSince = this.now();
+      this.awaitingCompactSignal.delete(session);
+      this.pendingStageSince.set(session, pendingSince);
+      this.persistStageFields(session, { compactSignalSeenAt: signal.observedAt, stagePendingSince: pendingSince, restoreOwedSince: pendingSince });
+      return "released";
+    }
+    const evidence = this.transcriptEvidence(session, wait);
+    if (evidence.state === "compacted") {
+      const pendingSince = this.now();
+      this.awaitingCompactSignal.delete(session);
+      this.pendingStageSince.set(session, pendingSince);
+      this.persistStageFields(session, { compactSignalSeenAt: evidence.observedAt, compactConfirmedBy: "transcript", stagePendingSince: pendingSince, restoreOwedSince: pendingSince });
+      return "released";
+    }
     const now = this.now();
     if (now - wait.writeAt < this.compactSignalWaitMs) return "pending";
     if (evidence.state === "ran_without_boundary" && now - evidence.observedAt < this.compactRunGraceMs) return "pending";
@@ -3218,7 +2921,6 @@ export class ClaudeCompactionEnforcer {
       compactEvidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined });
     this.pendingPostCompactRestore.delete(session);
     this.pendingStageSince.delete(session);
-    this.pendingThresholdRetry.delete(session);
     this.pendingStageGeneration.delete(session);
     this.afterUncertainCompact.delete(session);
     this.records.delete(session);
@@ -3331,7 +3033,6 @@ export class ClaudeCompactionEnforcer {
     this.triggeredAboveThreshold.add(session);
     this.pendingPostCompactRestore.set(session, "turn_boundary");
     this.pendingStageSince.set(session, pendingSince);
-    this.pendingThresholdRetry.delete(session);
     this.pendingStageGeneration.set(session, watch.generation);
     this.persistStageFields(session, { phase: "turn_boundary", reason: undefined, compactSignalSeenAt: seenAt, lateSignalWatchUntil: undefined,
       stagePendingSince: pendingSince, restoreOwedSince: pendingSince, thresholdNoticeReportedAt: undefined,
@@ -3508,17 +3209,8 @@ export class ClaudeCompactionEnforcer {
       }
       if (!held.holder.dirty) this.unsavedCancels.delete(file);
     }
-    if (this.pendingPreCompactPrep.size === 0) {
-      if (this.pendingThresholdRetry.size > 0 || this.pendingThresholdNoticeInFlight.size > 0) {
-        try {
-          this.applyPolicyToThresholdNotices(this.settingsStore.resolveClaudeCompactionPolicy());
-        } catch { /* unreadable config must not escape reconciliation when no prep is pending */ }
-      }
-      return;
-    }
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
-    this.applyPolicyToThresholdNotices(policy);
-    const enabled = policy.enabled;
+    if (this.pendingPreCompactPrep.size === 0) return;
+    const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled;
     for (const [session, attempt] of this.pendingPreCompactPrep) {
       if (attempt.status === "stopped" || attempt.status === "compact-sent") continue;
       const generation = this.resolveOccupantGeneration?.(session)
@@ -3995,7 +3687,6 @@ export class ClaudeCompactionEnforcer {
       this.lateCompactSignal.delete(session);
       this.pendingPostCompactRestore.delete(session);
       this.pendingStageSince.delete(session);
-      this.pendingThresholdRetry.delete(session);
       this.pendingStageGeneration.delete(session);
       this.restoreCarry.delete(session);
       this.afterUncertainCompact.delete(session);
@@ -4075,7 +3766,6 @@ export class ClaudeCompactionEnforcer {
     this.pendingPreCompactPrep.delete(sessionName);
     this.pendingPostCompactRestore.delete(sessionName);
     this.pendingStageSince.delete(sessionName);
-    this.pendingThresholdRetry.delete(sessionName);
     this.awaitingCompactSignal.delete(sessionName);
     this.lateCompactSignal.delete(sessionName);
     this.unconfirmed.delete(sessionName);
