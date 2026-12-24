@@ -184,6 +184,34 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(store.appended.some((a) => a.note.startsWith(RESERVE_PREFIX))).toBe(true);
   });
 
+  it("#4712: a held row whose blocker waits in a loop is named with its loop and how to break it", async () => {
+    const store = new RowStore();
+    store.openIds = () => ["qitem-loop-x"];
+    const seat = parkedSeat({
+      obligations: {
+        items: [],
+        held: [{ qitemId: "qitem-loop-x", healthy: false, blockedOn: "qitem-loop-y",
+          wake: { kind: "blocker", ref: "qitem-loop-y", live: false, unconsumed: false,
+            blockerLoop: ["qitem-loop-y", "qitem-loop-x", "qitem-loop-y"] } }],
+      },
+    });
+    const result = await makeParkedOwnerConsumerPolicy(makeDeps([seat], store)).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).toContain("qitem-loop-x is in a blocker loop (qitem-loop-y -> qitem-loop-x -> qitem-loop-y)");
+    expect(result.message).toContain("Close one row in the loop, or re-park it");
+  });
+
+  it("a held row without a loop gets no loop note", async () => {
+    const store = new RowStore();
+    store.openIds = () => ["qitem-held-unhealthy-1"];
+    const seat = parkedSeat({ obligations: { items: [], held: [{ qitemId: "qitem-held-unhealthy-1", healthy: false }] } });
+    const result = await makeParkedOwnerConsumerPolicy(makeDeps([seat], store)).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).not.toContain("blocker loop");
+  });
+
   it("emits the stable wake-or-escalate capability name without historical slice shorthand", async () => {
     const result = await makeParkedOwnerConsumerPolicy(
       makeDeps([parkedSeat()], new RowStore()),
