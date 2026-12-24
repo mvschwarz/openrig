@@ -236,13 +236,42 @@ describe("Broadcast CLI", () => {
       "c@held-rig: FAILED — send failed",
       "1/3 delivered, 1 held",
     ]);
-    // The failed recipient sets the exit code; a held one alone doesn't, as with rig send.
     expect(exitCode).toBe(1);
+    // A held recipient alone exits 1 too, as with rig send: it wasn't delivered. Red before: exit 0.
     const heldOnly = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "broadcast", "--rig", "held-only-rig", "hello"]);
     });
     expect(heldOnly.stdout.at(-1)).toBe("1/2 delivered, 1 held");
-    expect(heldOnly.exitCode ?? 0).toBe(0);
+    expect(heldOnly.exitCode).toBe(1);
+  });
+
+  // A held recipient makes the broadcast exit 1 on every path, local and --host, plain and --json. It counts as held, not as
+  // delivered or failed, the delivered recipient's send stands, and the broadcast is one request. Red before: exit 0.
+  const heldOnlyAnswer = { total: 2, sent: 1, retained: 1, failed: 0, results: [
+    { ok: true, sessionName: "a@rig", outcome: "delivered" },
+    { ok: true, sessionName: "b@rig", outcome: "retained", sent: false, reason: "typing_guard_enabled", outboxIds: ["outbox-held-broadcast"] },
+  ] };
+  it.each([false, true].flatMap((host) => [false, true].map((json) => ({ host, json }))))("a held recipient exits 1, counted as held; a fully delivered broadcast exits 0 (%j)", async ({ host, json }) => {
+    const run = async (data: Record<string, unknown>) => {
+      const { posts, deps } = crossHostBcast(data);
+      const prog = new Command(); prog.exitOverride();
+      prog.addCommand(broadcastCommand(deps));
+      const result = await captureLogs(() => prog.parseAsync(["node", "rig", "broadcast", ...(host ? ["--host", "vm-a"] : []), "--rig", "my-rig", "hi team", ...(json ? ["--json"] : [])]));
+      return { ...result, broadcasts: posts.filter((p) => p.path.includes("/api/transport/broadcast")) };
+    };
+    const held = await run(heldOnlyAnswer);
+    expect(held.exitCode).toBe(1);
+    expect(held.broadcasts).toHaveLength(1);
+    if (json) {
+      const encoded = JSON.parse(held.stdout[0]!);
+      expect(host ? encoded.result.data : encoded).toEqual(heldOnlyAnswer);
+    } else {
+      expect(held.stdout).toContain("b@rig: retained, not delivered; inspect with rig seat held-messages");
+      expect(held.stdout.at(-1)).toBe("1/2 delivered, 1 held");
+    }
+    // Control: every recipient delivered still exits 0.
+    const delivered = await run({ total: 2, sent: 2, failed: 0, results: [{ ok: true, sessionName: "a@rig" }, { ok: true, sessionName: "b@rig" }] });
+    expect(delivered.exitCode ?? 0).toBe(0);
   });
 
   it("broadcast --rig prints per-target summary", async () => {

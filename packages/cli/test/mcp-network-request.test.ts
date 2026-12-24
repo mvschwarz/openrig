@@ -152,6 +152,23 @@ describe("MCP network request through the existing daemon route", () => {
     expect(creates).toBe(1);
   });
 
+  // Red before: a retry after the waiting task was handed on (as a carry to a renamed seat hands it) told the caller to use the
+  // original task, which is closed, and said nothing of the request's recorded state.
+  it("a retry after the waiting task was handed on names the request's recorded state and the task it goes on as", async () => {
+    const { call } = await connect();
+    const sent = await call("rig_network_request", request);
+    Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
+    await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
+    const { created } = await queue.handoff({ qitemId: sent.data.continuationQitemId, fromSession: SEAT, toSession: "agent-two@lab", nudge: false });
+    const again = await call("rig_network_request", request);
+    expect(again.error).toBe(false);
+    expect(again.data).toMatchObject({ state: "sent", localState: "done", continuationQitemId: sent.data.continuationQitemId,
+      continuationSuccessorQitemId: created.qitemId });
+    expect(again.data.message).toContain(`Continuation ${sent.data.continuationQitemId} was handed on to ${created.qitemId}, now pending for agent-two@lab: resume from ${created.qitemId}.`);
+    expect(again.data.followUp).toContain(`The bound local seat's waiting task is ${created.qitemId};`);
+    expect(creates).toBe(1);
+  });
+
   it("keeps a recorded MCP caller distinct from the binding seat", async () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "caller@lab");
     const { call } = await connect();

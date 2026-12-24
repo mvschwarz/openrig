@@ -395,12 +395,39 @@ read, and the answer may join or submit what is there.
 it does not clear anything and may join or submit existing text. Human typing
 can still race a capture and paste; the check is not atomic.
 
+Exit status:
+  0  The message was typed into the seat, including "Typed into <seat>,
+     unconfirmed".
+  1  It was refused. Or it reached no seat's terminal and was kept only in
+     the outbox ("Recorded, not delivered"; the Destination status line says
+     why: no seat or rig by that name, an archived rig, a hosted member, a
+     conversation that reads the queue, or a status that couldn't be read).
+     Or the seat's own typing setting held it ("Retained, not delivered"):
+     it's saved with its reason and outbox ids, and rig seat held-messages
+     lists it. Or, with --verify or a native receipt, its effect isn't
+     confirmed. Or a daemon couldn't be reached, or its answer was lost: a
+     lost answer may still have delivered the message, so check with rig
+     capture before resending. With --to, --pod or --rig, one held or failed
+     recipient makes the command exit 1; the summary counts held ones apart
+     ("1/2 delivered, 1 held"), and the other recipients' sends stand.
+  2  This machine's daemon answered with a server error (HTTP 5xx). A
+     native receipt's server error, a --json fan-out's and a --host send's
+     exit 1.
+Exit 0 alone doesn't prove the agent took the message: it doesn't tell "Sent
+to <seat>" from "Typed into <seat>, unconfirmed". Read the printed result, or
+the JSON outcome.
+A nonzero exit is not blanket permission to resend: a lost response may have
+delivered, and a retained draft-only attempt may still have recovery pending.
+Inspect the recorded outcome before deciding what to do.
+
 --host sends on a remote host declared in ~/.openrig/hosts.yaml. The host
 entry's transport decides the path: ssh hosts run the same command via
 single-hop ssh (SSH success is NOT verify success: the remote rig's
 'Verified: yes/no' line is what counts and is surfaced verbatim); http hosts
 (e.g. pair-registered) go CLI-direct to the remote daemon's send route — the
-result and verify verdict are the REMOTE's, verbatim. A target
+result and verify verdict are the REMOTE's, verbatim. That direct call doesn't
+go through this machine's daemon, so a typing_off list this machine keeps for
+that host (rig host edit --typing-off) doesn't apply to it. A target
 pod-seat@rig@location names the seat at a machine: this machine when the
 location is its id; else the registered host whose machine id it is (declared,
 or learned by rig host doctor); else the host with that name in hosts.yaml,
@@ -630,10 +657,13 @@ different hosts is an error).`)
       if (res.data["outcome"] === "retained") {
         console.log(opts.json ? JSON.stringify(res.data) : `Retained, not delivered to ${session}. ${String(res.data["warning"] ?? "")}`);
         if (!opts.json) printContextNotices(console.log);
+        // Held: saved for the seat as it is, with its reason and outbox ids, but not delivered, so it exits 1, as rig walk stops
+        // on it. Only the exit status says so: nothing here retries, retires or changes the saved message.
+        process.exitCode = 1;
         return;
       }
 
-      if (printRecordedSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) return;
+      if (printRecordedSend(res.data, session, Boolean(opts.json), crossHostHint)) return;
       if (printNativeSend(res.data, session, Boolean(opts.json), Boolean(opts.verify))) {
         if (!opts.json) printContextNotices(console.log);
         if (res.status >= 400) process.exitCode = 1;
@@ -982,6 +1012,9 @@ async function runCrossHostSend(
     if (result.stderr) process.stderr.write(result.stderr);
     return;
   }
+  // The remote `rig send` ran and exited nonzero (a refusal, "Recorded, not delivered", an unconfirmed --verify): its own
+  // result lines come first, verbatim, before the one-line failure.
+  if (result.failedStep === "remote-command-failed" && result.stdout) process.stdout.write(result.stdout);
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, opts.json);
 }
 
@@ -1066,7 +1099,9 @@ async function runHttpHostSend(
       ...(opts.verify ? { effectCheck: { checked: false, why: "cross-host http — the pane-effect check does not run cross-host" } } : {}),
       ...(!result.ok && hint ? { hint } : {}),
     }));
-    if (!result.ok || (opts.verify && (result.data as Record<string, unknown> | undefined)?.["outcome"] === "recorded")) process.exitCode = 1;
+    // The remote's HTTP answer succeeded either way (result.ok); recorded and held sends weren't delivered, so they exit 1.
+    const outcome = (result.data as Record<string, unknown> | undefined)?.["outcome"];
+    if (!result.ok || outcome === "recorded" || outcome === "retained") process.exitCode = 1;
     return;
   }
 
@@ -1091,9 +1126,10 @@ async function runHttpHostSend(
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
   const data = (result.data ?? {}) as Record<string, unknown>;
-  if (printRecordedSend(data, session, false, Boolean(opts.verify))) return;
+  if (printRecordedSend(data, session, false, hint)) return;
   if (data["outcome"] === "retained") {
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
+    process.exitCode = 1; // held on the remote, as a local held send exits
     return;
   }
   console.log(submissionReceipt(session, data["submission"]));
@@ -1146,10 +1182,15 @@ function printNativeSend(data: Record<string, unknown>, session: string, json: b
   return true;
 }
 
-function printRecordedSend(data: Record<string, unknown>, session: string, json: boolean, verify: boolean): boolean {
+/** The daemon found no terminal to type into (no seat or rig by that name, an archived rig, a hosted member, a conversation
+ *  that reads the queue, or a status it couldn't read; the Destination status line says which). The message reached no
+ *  terminal and is kept only in the outbox, so it exits 1, as a refusal does, with or without --verify. The target's
+ *  near-miss host hint rides it, as it rides the other failures. */
+function printRecordedSend(data: Record<string, unknown>, session: string, json: boolean, hint?: string): boolean {
   if (data["outcome"] !== "recorded") return false;
   console.log(json ? JSON.stringify(data) : `Recorded, not delivered to ${session}. ${String(data["warning"] ?? "")}`);
-  if (verify) process.exitCode = 1;
+  if (!json && hint) console.error(`hint: ${hint}`);
+  process.exitCode = 1;
   return true;
 }
 
@@ -1275,7 +1316,7 @@ async function runFanOutSend(params: {
       ? { ...res.data, results: encodedResults, sent: encodedSent, failed: encodedResults.filter(r => !r.ok).length, retained: encodedResults.filter(r => r.outcome === "retained").length, effectChecks: effects }
       : res.data));
     if (res.status >= 400 || (res.data["indeterminateNative"] as number) > 0 || rawResults.some((r) => !r.ok || r.runnerReceipt && nativeEffectUnknown(r.runnerReceipt))) process.exitCode = 1;
-    if (unresolvedCount > 0) process.exitCode = 1;
+    if (unresolvedCount > 0 || anyHeld(rawResults)) process.exitCode = 1;
     return;
   }
 
@@ -1336,7 +1377,7 @@ async function runFanOutSend(params: {
   if (fanoutAdvisory) {
     console.log(`Advisory: ${fanoutAdvisory}`);
   }
-  if (unresolvedCount > 0) process.exitCode = 1;
+  if (unresolvedCount > 0 || anyHeld(results)) process.exitCode = 1;
   if ((data["failed"] as number) > 0 || (data["indeterminateNative"] as number) > 0 || results.some((r) => !r.ok)) {
     process.exitCode = 1;
   }
@@ -1346,6 +1387,13 @@ async function runFanOutSend(params: {
 export function heldSuffix(results: Array<{ outcome?: string }>): string {
   const held = results.filter((r) => r.outcome === "retained").length;
   return held > 0 ? `, ${held} held` : "";
+}
+
+/** Whether any target was held. A held one wasn't delivered, so it makes `rig send` to several seats and `rig broadcast` exit
+ *  1, as a held single send does; it still counts as held (heldSuffix), not as delivered or failed, and the other targets'
+ *  sends stand. */
+export function anyHeld(results: ReadonlyArray<{ outcome?: string }>): boolean {
+  return results.some((r) => r.outcome === "retained");
 }
 
 function parseWaitForIdleMs(value: string | undefined): number | undefined | null {

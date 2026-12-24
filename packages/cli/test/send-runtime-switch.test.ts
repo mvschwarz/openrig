@@ -44,12 +44,13 @@ async function send(answer: { status: number; data: unknown }) {
 }
 
 describe("rig send to a seat that is switching runtime", () => {
-  it("is held at once, and the sender is told why and until when, in one request", async () => {
+  // Held, not delivered: it exits 1, as every held send does. Red before: exit 0.
+  it("is held at once, and the sender is told why and until when, in one request; it exits 1", async () => {
     const { requests, stdout, exitCode } = await send({ status: 200, data: { ok: true, sessionName: "dev-impl@my-rig", outcome: "retained", sent: false,
       reason: "runtime_switch_in_progress", warning: "dev-impl@my-rig is switching runtime (codex -> claude-code, switch 01SW) until about 2026-10-24T03:00:00Z. Send it again after the switch; it then reaches whoever holds the seat." } });
     expect(requests).toEqual(["POST /api/transport/send"]);
     expect(stdout).toBe("Retained, not delivered to dev-impl@my-rig. dev-impl@my-rig is switching runtime (codex -> claude-code, switch 01SW) until about 2026-10-24T03:00:00Z. Send it again after the switch; it then reaches whoever holds the seat.");
-    expect(exitCode).toBeFalsy();
+    expect(exitCode).toBe(1);
   });
 
   it("a send that waited while the seat moved says nothing was typed and to send again", async () => {
