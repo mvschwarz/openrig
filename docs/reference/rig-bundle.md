@@ -332,7 +332,7 @@ installed straight from a GitHub link carries no project, and carries a context 
 
 The create command:
 1. Validates the rig spec, and refuses a spec that differs from the running rig of the same name (see `--allow-drift`)
-2. Collects the culture file, docs files, and rig-, pod- and member-level startup files
+2. Collects the culture file, docs files, rig-, pod- and member-level startup files, and each member's `agent_file`, `append_system_prompt_file` and `plugin_dirs` folders
 3. Resolves all `agent_ref` paths and their imports, vendors the agent specs and their resources, and rewrites the refs to bundle-relative `local:` paths
 4. Adds the author's `bundle.yaml` contents (preconditions, skills, plugins, workflow specs, context packs, agent images), the carried packs and project, and the configuration and assembler stamps
 5. Computes per-file integrity hashes, refusing sensitive paths (such as `.env`, `*.pem`, `*.key`, `*.p12`, `credentials.*` and `tokens.*`), and writes the manifest (`bundle.yaml`)
@@ -399,7 +399,7 @@ rig bundle install <bundle-path-or-github-link> [--plan] [--yes] [--target <root
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
 | `<bundle-path-or-github-link>` | yes | — | Path to the `.rigbundle` file, or a GitHub folder link. |
-| `--plan` | no | `false` | Preview without installing or launching. Not side-effect free: it records a bootstrap run and runs the preflight, which for a pod-aware bundle runs `pi --version` or `omp --version` for Pi or OMP seats and `codex -p <profile> mcp list` for a Codex seat that names a `codex_config_profile`. It writes nothing to the target. |
+| `--plan` | no | `false` | Preview without installing or launching. Not side-effect free: it records a bootstrap run and runs the preflight, which for a pod-aware bundle runs `pi --version` or `omp --version` for Pi or OMP seats `codex -p <profile> mcp list` for a Codex seat that names a `codex_config_profile`, and, for each Codex seat, a login-shell lookup (`$SHELL -lc 'command -v rig'`) that only warns. It writes nothing to the target. |
 | `--yes` | no | `false` | Auto-approve trusted actions during apply mode. |
 | `--target <root>` | yes in apply mode, for an archive path | the current directory for a link | Directory the bundle is installed into and launched from. Required for an archive path unless `--plan` is used. |
 | `--cwd <dir>` | no | — | Working directory for every launched member, for this install only (for example, the repository the rig works on). Does not change the install target. |
@@ -558,6 +558,7 @@ steps 5-7:
    - Docs files (if `docs` array is set) — **required: missing docs fail assembly**
    - Rig-level startup files
    - Pod-level and member-level startup files
+   - Each member's `agent_file`, `append_system_prompt_file` and `plugin_dirs` folders, at their spec-relative paths — **required: a missing one fails assembly**
 3. **For each member's `agent_ref`:**
    - Resolve the ref to an agent spec directory
    - Copy the agent spec and all its resources (skills, guidance, hooks, startup, runtime resources)
@@ -613,7 +614,7 @@ The manifest validator doesn't check `integrity`; unpack does (below).
 1. Rig spec must validate
 2. All `agent_ref` paths must resolve to valid agent specs
 3. All declared `docs` files must exist on disk (missing docs fail assembly)
-4. Culture file and startup files are collected best-effort (missing = skipped)
+4. Culture file and startup files are collected best-effort (missing = skipped); a member's declared `agent_file`, `append_system_prompt_file` or `plugin_dirs` folder that is missing fails assembly
 5. A declared skill that's missing or unreadable is a warning, written into the manifest's provenance notes; it
    doesn't stop the build
 6. Sensitive paths ("Sensitive paths detected in bundle") and content that can't be shipped publicly ("Public artifact
