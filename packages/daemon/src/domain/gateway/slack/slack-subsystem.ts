@@ -668,14 +668,15 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         const arrival = threadAtChainEnd(item.qitemId);
         const root = arrival ? threadMap.resolveByThread(arrival.threadTs, arrival.channel) : null;
         // #871: a thread in the person's own DM that OpenRig has no root for: they wrote in it, so the answer goes there. An
-        // item a handoff created has no thread of its own: the item it was handed off from names the thread and who wrote.
+        // item a handoff created names who wrote through the item it was handed off from, even when it posted its own question
+        // in that thread; the thread is the first one found walking back.
         let origin = item;
         let at = arrival;
-        for (let hops = 0; !at && origin.handedOffFrom && hops < MAX_REPLY_TO_CHAIN; hops++) {
+        for (let hops = 0; origin.handedOffFrom && hops < MAX_REPLY_TO_CHAIN; hops++) {
           const from = opts.queueRepo.getById(origin.handedOffFrom);
           if (!from || from.replyTo) break;
           origin = from;
-          at = threadAtChainEnd(origin.qitemId);
+          at ??= threadAtChainEnd(origin.qitemId);
         }
         if (at && !threadMap.resolveByThread(at.threadTs, at.channel) && isDirectMessageChannel(at.channel) && at.channel === channel
           && origin.sourceSession === (p.destinationSession ?? "")) return { kind: "thread", threadTs: at.threadTs };
@@ -1061,9 +1062,12 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
     ? Object.assign((decision: Parameters<SubsystemDeliverFn>[0]) => {
         const opening = openPersonDirectMessage(decision);
         // A run stopped while the DM opened posts nothing: after a restart, the replay owns the post.
-        return opening ? opening.then((failed) => failed ?? (runCtl.signal.aborted
-          ? { ok: false as const, class: "stopped", detail: "the Slack gateway stopped while the DM was opening; not posted" }
-          : slackDeliver(decision))) : slackDeliver(decision);
+        return opening ? opening.then((failed) => {
+          if (failed) return failed;
+          if (!runCtl.signal.aborted) return slackDeliver(decision);
+          log(`slack post ${(decision.payload as OutboundPostPayload | undefined)?.qitemId ?? decision.decisionId} NOT posted: the Slack gateway stopped while the DM was opening; the replay after a restart owns it`);
+          return { ok: false as const, class: "stopped", detail: "the Slack gateway stopped while the DM was opening; not posted" };
+        }) : slackDeliver(decision);
       }, {
         landing: slackDeliver.landing, unfinished: slackDeliver.unfinished, attempted: slackDeliver.attempted,
       })
@@ -1687,8 +1691,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
       recordArrivalThread: (input) => {
         try {
           opts.queueRepo.update({ qitemId: input.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: formatArrivalThread(input) });
+          return true;
         } catch (e) {
           log(`arrival thread record failed for ${input.qitemId}: ${(e as Error).message}`);
+          return false;
         }
       },
       resolveHumanReply: opts.resolveHumanReply,

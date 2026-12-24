@@ -20,7 +20,8 @@ import type { WsLike } from "../src/domain/gateway/slack/socket-inbound.js";
 import { DEFAULT_CONFIG, saveConfig, type SlackConnectorConfig } from "../src/domain/gateway/slack/config.js";
 import { resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { ThreadSeatMap } from "../src/domain/gateway/slack/thread-seat-map.js";
-import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
+import { DeadLetterStore, SeenStore } from "../src/domain/gateway/slack/state-store.js";
+import { formatArrivalThread } from "../src/domain/reply-to-choice.js";
 import { makeThreadRouteResolver } from "../src/domain/gateway/slack/thread-routing.js";
 import { InboundRouter, type SlackEvent } from "../src/domain/gateway/slack/inbound.js";
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
@@ -109,6 +110,8 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
   let wire: ReturnType<typeof buildSlackGatewayWire> | undefined;
   let sockets: WsLike[];
   let envelopes = 0;
+  /** What the gateway logged, across restarts. */
+  let logs: string[] = [];
   const stops: Array<() => void> = [];
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-dm-"));
@@ -117,6 +120,7 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
     repo = new QueueRepository(db, bus, { loadHumanRegistry: () => registry });
     slack = new FakeSlack();
     wire = undefined;
+    logs = [];
   });
   afterEach(() => { for (const stop of stops.splice(0)) stop(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
@@ -137,6 +141,7 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       inboundMaxConnects: 1,
       wsFactory: () => { const ws: WsLike = { send: () => {}, close: () => {}, onopen: null, onmessage: null, onclose: null, onerror: null }; sockets.push(ws); return ws; },
       fetchImpl: slack.fetchImpl,
+      log: (m) => logs.push(m),
     });
     wire = built;
     stops.push(() => built.stop());
@@ -163,6 +168,8 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
     await vi.waitFor(() => expect(new SeenStore(join(home, "state", "slack-inbound-seen.jsonl")).load().has(`${channel}:${ts}`)).toBe(true));
     return repo.getById(inboundId(channel, ts))!;
   }
+  /** The person's messages kept for the retry of retained messages (a failed landing). */
+  const deadLetters = () => new DeadLetterStore<SlackEvent>(join(home, "state", "slack-inbound-deadletter.jsonl")).readAll();
   /** What the outbound driver does for one item: dispatch its pending post. */
   async function dispatch(qitemId: string): Promise<void> {
     const alert = (await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({})).find((q) => q.qitemId === qitemId);
@@ -442,7 +449,8 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       await vi.waitFor(() => expect(slack.opened).toEqual(["UBOB"]));
       wire!.stop(); // a restart or disable while conversations.open is still in flight
       answerOpen();
-      await new Promise((r) => setTimeout(r, 50));
+      // The delivery saw the stop once the DM opened, and said so: only then is "nothing posted" an answer.
+      await vi.waitFor(() => expect(logs.some((l) => l.includes(`slack post ${forBob.qitemId} NOT posted: the Slack gateway stopped while the DM was opening`))).toBe(true));
       expect(slack.posts).toEqual([]);
       expect(repo.getById(forBob.qitemId)?.deliveryOutcome).not.toBe("posted");
 
@@ -579,6 +587,40 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
     });
 
+    it("a reply that answered neither of two open questions still answers neither when it's retried after one of them closes", async () => {
+      await start();
+      const { inThread: [first, second] } = await aliceThread(["It's the linter", "And the tests time out"]);
+      park(first!.qitemId, "Turn the linter rule off");
+      await deliver(first!.qitemId, "Turn the linter rule off");
+      park(second!.qitemId, "Raise the test timeout");
+      await deliver(second!.qitemId, "Raise the test timeout");
+      // The queue write for the reply fails once, so the reply is kept for the retry of retained messages.
+      const words = inboundId(DM.UALICE!, "5000.000001");
+      const create = repo.create.bind(repo);
+      let failed = false;
+      vi.spyOn(repo, "create").mockImplementation(async (input, ...rest) => {
+        if (!failed && input.qitemId === words) { failed = true; throw new Error("database is locked"); }
+        return create(input, ...rest);
+      });
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      await vi.waitFor(() => expect(deadLetters()).toHaveLength(1));
+      expect(repo.getById(words)).toBeNull();
+      // Before the retry, the agent settles the first question in words, so only the second is still open.
+      repo.update({ qitemId: first!.qitemId, actorSession: LEAD, state: "in-progress", transitionNote: "handled in words" });
+
+      await start(); // the retry of retained messages, at the next connect
+      const row = await landed(DM.UALICE!, "5000.000001");
+      // The person didn't choose a question when they wrote, so the retry doesn't choose one for them.
+      expect(row).toMatchObject({ sourceSession: ALICE, destinationSession: LEAD, replyTo: null });
+      expect(row.tags).not.toContain("human-answer");
+      expect(row.body).toContain(`Open questions in this thread when this reply arrived: ${first!.qitemId}, ${second!.qitemId}.`);
+      expect(repo.getHumanAnswer(second!.qitemId, ALICE)).toBeNull();
+      expect(repo.getById(second!.qitemId)?.state).toBe("blocked");
+      expect(repo.arrivalThreadFor(words)).toEqual({ threadTs: "100.000001", channel: DM.UALICE });
+      expect(slack.postsOf("2 questions are open in this thread")).toEqual([expect.objectContaining({ channel: DM.UALICE, thread_ts: "100.000001" })]);
+      await vi.waitFor(() => expect(deadLetters()).toEqual([]));
+    });
+
     it("the seat the work was handed to asks in the same thread, and the person's reply answers its question and reaches it", async () => {
       await start();
       const { inThread: [reply] } = await aliceThread(["It's the linter"]);
@@ -641,6 +683,53 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       const reply = await answer(created.qitemId, "Here is the context", HELPER);
       expect(await deliver(reply.qitemId, "Here is the context")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
       expect(String(slack.postsOf("Here is the context")[0]!.text)).toContain(`From ${HELPER}`);
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
+    it("after a handoff, the seat the work went to asks in that DM thread OpenRig has no root for, and its answer to the person's reply stays in that thread", async () => {
+      await start();
+      say("UALICE", DM.UALICE!, "100.000009", "About that old message", "999.000001");
+      const stray = await landed(DM.UALICE!, "100.000009");
+      const { created } = await repo.handoff({ qitemId: stray.qitemId, fromSession: LEAD, toSession: HELPER, nudge: false });
+      park(created.qitemId, "Should I also bump the version", HELPER);
+      expect(await deliver(created.qitemId, "Should I also bump the version")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
+      say("UALICE", DM.UALICE!, "5000.000001", "yes, bump it", "999.000001");
+      await vi.waitFor(() => expect(repo.getById(created.qitemId)?.state).toBe("in-progress"));
+      const answerRow = await landed(DM.UALICE!, "5000.000001");
+      expect(answerRow).toMatchObject({ sourceSession: ALICE, destinationSession: HELPER, replyTo: created.qitemId });
+      // The handed item posted its own question in the thread; the person who wrote there is still the one this answer is for.
+      const followUp = await answer(answerRow.qitemId, "Version bumped", HELPER);
+      expect(await deliver(followUp.qitemId, "Version bumped")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
+      expect(repo.getById(followUp.qitemId)?.replyToFallback).toBeNull();
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
+    it("when the DM thread a reply arrived in can't be recorded, the reply is retried until it is, and the agent's answer still goes back to that thread", async () => {
+      await start(); // direct messages off: without the record, the answer would post in the channel
+      // The record of the thread the reply arrived in fails once; the reply's row is written.
+      const update = repo.update.bind(repo);
+      let failed = false;
+      vi.spyOn(repo, "update").mockImplementation((input) => {
+        if (!failed && input.transitionNote === formatArrivalThread({ threadTs: "999.000001", channel: DM.UALICE! })) {
+          failed = true;
+          throw new Error("database is locked");
+        }
+        return update(input);
+      });
+      say("UALICE", DM.UALICE!, "100.000009", "About that old message", "999.000001");
+      const strayId = inboundId(DM.UALICE!, "100.000009");
+      await vi.waitFor(() => expect(deadLetters()).toHaveLength(1));
+      expect(new SeenStore(join(home, "state", "slack-inbound-seen.jsonl")).load().has(`${DM.UALICE}:100.000009`)).toBe(false);
+      expect(repo.getById(strayId)).not.toBeNull(); // the agent already has the reply
+      expect(repo.arrivalThreadFor(strayId)).toBeNull();
+
+      await start(); // the retry of retained messages, at the next connect
+      const stray = await landed(DM.UALICE!, "100.000009");
+      expect(repo.arrivalThreadFor(stray.qitemId)).toEqual({ threadTs: "999.000001", channel: DM.UALICE });
+      expect(itemsFrom(ALICE)).toBe(1); // the retry found the same row; no second one
+      await vi.waitFor(() => expect(deadLetters()).toEqual([]));
+      const reply = await answer(stray.qitemId, "Here is the context");
+      expect(await deliver(reply.qitemId, "Here is the context")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
       expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
     });
   });
@@ -845,5 +934,50 @@ describe("thread-scoped answer binding: the routing rules (#871)", () => {
       container: { message_ts: "200.000001", thread_ts: "100.000001", channel_id: D }, message: { ts: "200.000001", thread_ts: "100.000001" },
       actions: [{ block_id: "or-q:q1", action_id: "or-opt:yes", value: "yes", action_ts: "800.000001" }] });
     expect(recorded).toEqual(["q-first"]);
+  });
+
+  it("through the inbound router, a reply that answered none of several open questions answers none on every retry, whichever attempt saw them", async () => {
+    const memory = new Map<string, string>();
+    const fsOps = { readFileSync: (f: string) => { if (!memory.has(f)) throw new Error("ENOENT"); return memory.get(f)!; },
+      appendFileSync: (f: string, d: string) => memory.set(f, (memory.get(f) ?? "") + d), writeFileSync: (f: string, d: string) => memory.set(f, d),
+      rename: (a: string, b: string) => { memory.set(b, memory.get(a) ?? ""); memory.delete(a); }, mkdirp: () => {} };
+    const dead = new DeadLetterStore<SlackEvent>("/dead.jsonl", fsOps);
+    const answersNone: ReturnType<typeof resolve> = { destination: LEAD, tags: ["founder-slack", "inbound", "thread", "open-questions"],
+      arrivalThread: { threadTs: "100.000001", channel: D }, openQuestions: ["q-first", "q-second"], routeClass: "existing-thread" };
+    // Once q-first closes, routing the reply again would take it as q-second's answer.
+    const bound: ReturnType<typeof resolve> = { destination: LEAD, tags: ["founder-slack", "inbound", "thread", "reply-to:q-second"],
+      correlationQitemId: "q-second", routeClass: "thread-question" };
+    let route = answersNone;
+    let failCreate = false;
+    let failRecord = false;
+    const created: Array<{ inReplyTo?: string; body: string }> = [];
+    const router = new InboundRouter({
+      queue: { createQitem: async (input) => { if (failCreate) throw new Error("database is locked"); created.push(input); return input.qitemId!; },
+        getQitem: () => ({ state: "blocked" }) as never },
+      seen: new SeenStore("/seen.jsonl", fsOps), deadLetter: dead, destination: LEAD,
+      resolveSender: () => ({ admitted: true, source: ALICE }), resolveRoute: () => route, recordArrivalThread: () => !failRecord,
+    });
+    const answeredNone = (c: { inReplyTo?: string; body: string }) =>
+      [c.inReplyTo ?? null, c.body.includes("Open questions in this thread when this reply arrived: q-first, q-second.")];
+
+    // The live attempt saw both open; its row was written, but the thread it arrived in wasn't recorded.
+    failRecord = true;
+    expect(await router.route(reply("500.000001"))).toMatchObject({ disposition: "dead-lettered" });
+    failRecord = false;
+    route = bound;
+    await router.retryDeadLetters();
+    expect(created.map(answeredNone)).toEqual([[null, true], [null, true]]);
+
+    // A reply kept for retry without its route: the retry that sees both open, and fails, keeps it for the next one.
+    created.length = 0;
+    dead.append(reply("500.000002"), 1);
+    route = answersNone;
+    failCreate = true;
+    await router.retryDeadLetters();
+    route = bound;
+    failCreate = false;
+    await router.retryDeadLetters();
+    expect(created.map(answeredNone)).toEqual([[null, true]]);
+    expect(dead.readAll()).toEqual([]);
   });
 });

@@ -58,6 +58,10 @@ export interface SlackEvent {
    *  the post lands later without being charged again, across the hour and a rewire. handleEnvelope clears
    *  it from Slack's payload. */
   botAdmitted?: boolean;
+  /** Internal (#871): the route a typed reply took when it arrived amid more than one open question, so it answered none
+   *  of them. Kept on a dead-letter copy so its retry answers none of them too, as the live attempt decided, even once
+   *  only one is still open. handleEnvelope clears it from Slack's payload. */
+  answeredNoneRoute?: ReturnType<NonNullable<InboundDeps["resolveRoute"]>>;
 }
 
 /** #193 — the parts of a Socket Mode `block_actions` payload (a button click) we read. */
@@ -220,8 +224,9 @@ export interface InboundDeps {
    *  `--reply-to` reply and later updates land under it. Absent: nothing is minted. */
   mintThread?: (m: { threadTs: string; channel: string; human: string; seat: string; conversationId: string }) => void;
   /** Record the thread a reply arrived in without correlating it to a human gate, so the seat's
-   *  `--reply-to` answer returns there. Absent: nothing is recorded. */
-  recordArrivalThread?: (input: { qitemId: string; threadTs: string; channel: string }) => void;
+   *  `--reply-to` answer returns there. Absent: nothing is recorded. False: the record wasn't written, so the message
+   *  stays owed and is retried; the retry finds the same row and records the thread again. */
+  recordArrivalThread?: (input: { qitemId: string; threadTs: string; channel: string }) => boolean | void;
   /** Continue an exact human gate through the existing Mission Control resolve primitive. */
   /** `typedReply`: a typed thread reply, whose words a decision parked on its person stores as its answer; a click's return never does.
    *  `identityPrincipal`: the replying person's registered entity id, which a direct ask's close records. */
@@ -338,6 +343,8 @@ export class InboundRouter {
     reason?: "dup" | "inflight" | "inactive" | "create_failed" | "resolve_failed" | "unregistered";
     correlationQitemId?: string;
     replyResolution?: "resolved" | "resolved-uncertain" | "already-resolved" | "not-applicable";
+    /** The route this attempt took, on a failure after routing that leaves the event owed. */
+    route?: ReturnType<NonNullable<InboundDeps["resolveRoute"]>>;
   }> {
     const ts = ev.ts ?? "";
     const eventId = this.inboundEventId(ev);
@@ -387,8 +394,9 @@ export class InboundRouter {
         }
       }
       if (!isCurrent()) return { landed: false, reason: "inactive" };
-      // S10 — deterministic route (thread map) when wired; static destination otherwise.
-      const route = this.deps.resolveRoute?.(ev) ?? { destination: this.deps.destination };
+      // S10 — deterministic route (thread map) when wired; static destination otherwise. A retried reply that answered
+      // none of several open questions keeps that route (#871).
+      const route = ev.answeredNoneRoute ?? this.deps.resolveRoute?.(ev) ?? { destination: this.deps.destination };
       const { summary, body: incomingBody, attachments } = this.summaryOf(ev, who.source, transfer, route.correlationQitemId, who.sharedChannel?.envelope);
       // A person's top-level message (not a reply in a thread) becomes the root its answer lands under.
       const mintsRoot = Boolean(this.deps.mintThread && ev.channel && (!ev.thread_ts || ev.thread_ts === ev.ts));
@@ -427,8 +435,9 @@ export class InboundRouter {
               recovering: recovering || Boolean(selection && !questionId)
                 || this.deps.deadLetter.readAll().some(entry => this.inboundEventId(entry.ev) === eventId),
               ...(attachments ? { attachments: { body: attachments, tag: `${SLACK_ATTACHMENTS_TAG_PREFIX}${attachments.length}` } } : {}) } });
-          if (correction.replyQitemId && route.arrivalThread) {
-            this.deps.recordArrivalThread?.({ qitemId: correction.replyQitemId, ...route.arrivalThread });
+          if (correction.replyQitemId && route.arrivalThread
+            && this.deps.recordArrivalThread?.({ qitemId: correction.replyQitemId, ...route.arrivalThread }) === false) {
+            return { landed: false, qitemId: correction.replyQitemId, reason: "resolve_failed", correlationQitemId: route.correlationQitemId };
           }
           this.deps.seen.mark(eventId, "landed");
           return { landed: true, qitemId: correction.replyQitemId ?? undefined, correlationQitemId: route.correlationQitemId };
@@ -482,11 +491,13 @@ export class InboundRouter {
         });
       } catch (e) {
         this.deps.log?.(`qitem create failed ts=${ts}: ${(e as Error).message}`);
-        return { landed: false, reason: "create_failed" };
+        return { landed: false, reason: "create_failed", route };
       }
-      // Recorded before any notice below: the row's agent was already told, and its answer must find this thread.
-      if (!replayedAnswer && route.arrivalThread) {
-        this.deps.recordArrivalThread?.({ qitemId, threadTs: route.arrivalThread.threadTs, channel: route.arrivalThread.channel });
+      // Recorded before any notice below: the row's agent was already told, and its answer must find this thread. A record
+      // that wasn't written leaves the event owed: its retry creates the same id, gets this row, and records it again.
+      if (!replayedAnswer && route.arrivalThread
+        && this.deps.recordArrivalThread?.({ qitemId, threadTs: route.arrivalThread.threadTs, channel: route.arrivalThread.channel }) === false) {
+        return { landed: false, qitemId, reason: "resolve_failed", route };
       }
       let replyResolution: "resolved" | "resolved-uncertain" | "already-resolved" | "not-applicable" | undefined;
       if (!closed && route.correlationQitemId && this.deps.resolveHumanReply && answerable && !correlated?.relayedAnswers) {
@@ -564,7 +575,7 @@ export class InboundRouter {
   }> {
     const r = await this.attemptLand(ev, isCurrent, attempts > 0);
     if (!r.landed && (r.reason === "create_failed" || r.reason === "resolve_failed")) {
-      this.deps.deadLetter.append(ev, attempts + 1);
+      this.deps.deadLetter.append(r.route?.openQuestions?.length ? { ...ev, answeredNoneRoute: r.route } : ev, attempts + 1);
       this.deps.log?.(`dead-lettered ts=${ev.ts} (attempt ${attempts + 1})`);
     }
     const disposition = r.landed ? "accepted" : r.reason === "unregistered" ? "refused" : (r.reason === "dup" || r.reason === "inflight" || r.reason === "inactive") ? "ignored" : "dead-lettered";
@@ -1118,8 +1129,9 @@ export class InboundRouter {
       if (e.ev.ts && seen.has(this.inboundEventId(e.ev))) continue; // already landed → recovered, drop from set
       const r = await this.attemptLand(e.ev, undefined, true);
       if (r.landed) landed++;
-      else if (r.reason === "create_failed" || r.reason === "resolve_failed") stillFailing.push({ ev: e.ev, at: e.at, attempts: e.attempts + 1 });
-      else if (r.reason === "inflight") stillFailing.push(e); // owner has not proved durable landing yet
+      else if (r.reason === "create_failed" || r.reason === "resolve_failed") {
+        stillFailing.push({ ev: r.route?.openQuestions?.length ? { ...e.ev, answeredNoneRoute: r.route } : e.ev, at: e.at, attempts: e.attempts + 1 });
+      } else if (r.reason === "inflight") stillFailing.push(e); // owner has not proved durable landing yet
     }
     if (!this.deps.deadLetter.replaceBatch(entries, stillFailing)) { // atomic; newer appends stay owed
       this.deps.log?.("dead-letter file couldn't be read again: left as it was for the next retry pass");
@@ -1183,7 +1195,7 @@ export async function handleEnvelope(
   }
   if (env.type !== "events_api") return { status: "ignored", reason: "envelope-type" };
   // Only history admission supplies recovery provenance; only the envelope names the receiving app.
-  const ev = { ...env.payload?.event, recoveredAfterGap: undefined, recoveredThreadReply: undefined, receivingAppId: env.payload?.api_app_id, botAdmitted: undefined };
+  const ev = { ...env.payload?.event, recoveredAfterGap: undefined, recoveredThreadReply: undefined, receivingAppId: env.payload?.api_app_id, botAdmitted: undefined, answeredNoneRoute: undefined };
   // A bot's post in the bot inbox; every other bot post stays dropped by ingestDecision.
   if (ev.bot_id && router.hearsBotsIn(ev.channel)) return router.routeBot(ev);
   const decision = ingestDecision(ev);
