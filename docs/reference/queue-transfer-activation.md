@@ -65,10 +65,10 @@ The fence restricts daemon dispatch only. Work already running at the source has
 |---|---|
 | `pending` | `pending`, with a wake intent if the destination resolves |
 | `in-progress` | `pending`, unclaimed, the body prefixed with an instruction to reconcile partial work at the origin |
-| `blocked` | `blocked`, its source continuation kept current |
+| `blocked` | `blocked`; its source continuation is restored when a disposition names it or it waits on a local item or seat, otherwise it is reported as `transferred_blocked` with `wait_without_continuation` |
 | terminal | the same state |
 
-Source transitions and mission-control actions are imported as history, not destination activity. Wake evidence stays attached to the imported transitions; active wake readers ignore it and no timer is scheduled from it. Each item gets the tag `transferred:<operationId>`.
+Source transitions and mission-control actions are imported as history, not destination activity. Wake evidence stays attached to the imported transitions; active wake readers ignore it and no timer is scheduled from it. Each item gets the tag `transferred:<operationId>`, except a row whose content was erased.
 
 Activation is two commits. A crash between them leaves an `activating` ledger row and the staged manifest; the same call again resumes it. A crash after both is an exact retry.
 
