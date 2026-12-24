@@ -2470,13 +2470,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const renewedLoop = c.kind === "blocker-loop" && !!sharedRow
         && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
         && evidenceIsNewer(c.evidenceAt, lastLoopReport ?? "");
-      // #5218: a closed finding about a claim covers that claim, not a later one. A claim made after it opened is a new
-      // episode, however late the finding closed (its parent's disposition, or the sweep's own once the old claim moved).
-      // Kept in custody, it would hold the new claim's stall until the row changed after that closing, and tell no one.
-      const claimKinds = ["stalled-after-claim", "overdue-claim"];
-      const renewedClaim = claimKinds.includes(c.kind) && !!sharedRow && isFindingRow(sharedRow)
-        && !["pending", "in-progress", "blocked"].includes(sharedRow.state)
-        && claimKinds.includes(findingKindOf(sharedRow) ?? "") && claimedAfterOpened(deps.db, c.row, sharedRow);
+      // #5218: a closed finding covers what it was opened about, not a claim made after it. That claim is a new episode,
+      // whatever the finding's kind and however late it closed: a stall finding its parent closed or the sweep closed once
+      // the old claim moved, or a failed wake's or unclaimed finding the sweep closes because the item was claimed. Kept
+      // in custody, it would hold the claim's stall until the row changed after that closing, and tell no one.
+      const renewedClaim = (c.kind === "stalled-after-claim" || c.kind === "overdue-claim") && !!sharedRow && isFindingRow(sharedRow)
+        && !["pending", "in-progress", "blocked"].includes(sharedRow.state) && claimedAfterOpened(deps.db, c.row, sharedRow);
       const renewed = renewedDeadline || renewedLoop || renewedClaim;
       if (shared && !renewed) {
         if (keptOnBoundedRead(c) && ["pending", "in-progress", "blocked"].includes(shared.state)) continue;

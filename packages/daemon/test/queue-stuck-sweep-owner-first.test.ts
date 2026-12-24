@@ -217,6 +217,26 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(fresh[0]!.qitemId).not.toBe(first!.qitemId);
   });
 
+  it("#5218: a failed wake's finding, closed once the item was claimed, doesn't cover that claim's stall", async () => {
+    const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work", nudge: false });
+    db.prepare("UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = 'failed:tmux session not found' WHERE qitem_id = ?")
+      .run(minutesAgo(5), row.qitemId);
+    await sweep();
+    const [wake] = open(await findingsFor(row.qitemId));
+    expect(wake!.tags).toContain(`stuck-sweep:undelivered-wake:${row.qitemId}`);
+    // The owner claims the item: the next pass closes the failed wake's finding, after that claim.
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    await sweep();
+    expect(repo.getById(wake!.qitemId)).toMatchObject({ state: "done" });
+    // The claim stalls, with no change on the item since.
+    stallCurrentClaim(row.qitemId);
+    await sweep();
+    const fresh = open(await findingsFor(row.qitemId));
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toMatchObject({ destinationSession: "worker@r" });
+    expect(fresh[0]!.tags).toContain(`stuck-sweep:stalled-after-claim:${row.qitemId}`);
+  });
+
   it("#5218: with no new claim, a finding its parent closed still covers the claim it was about", async () => {
     const row = await stalledClaim();
     await sweep();
