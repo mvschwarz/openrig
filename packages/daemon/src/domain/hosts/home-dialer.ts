@@ -78,10 +78,13 @@ export function createLinkToken(envToken: string | null, home: () => string = ge
         await createPrivateTextFileAsync(file, `${randomBytes(32).toString("hex")}\n`);
         return { ok: true };
       } catch (error) {
-        // Made meanwhile by another link: that one is used. One that's there but unreadable is said, never replaced.
+        // Made meanwhile by another link: that one is used. One that's there but unreadable is said, never replaced: it may hold the
+        // token an earlier link handed a home, so the words don't send the person to remove it.
         if (read()) return { ok: true };
         return { ok: false, why: (error as NodeJS.ErrnoException).code === "EEXIST"
-          ? `${file} is there but holds no token OpenRig can read; remove it and run the same command again.`
+          ? `${file} is there, but OpenRig can't read a token from it. If it's unreadable, make it readable by the user OpenRig runs as; `
+            + "if it's empty, remove it. Then run the same command again. Removing a file that holds a token, or setting a different "
+            + "OPENRIG_AUTH_BEARER_TOKEN, means any home that already holds that token needs linking again."
           : `OpenRig couldn't make this machine's link token at ${file} (${(error as Error).message}).` };
       }
     },

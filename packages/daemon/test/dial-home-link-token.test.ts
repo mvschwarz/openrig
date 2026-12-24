@@ -257,10 +257,12 @@ describe("the link token, read live", () => {
     writeFileSync(file, "the-persons-own-token\n", { mode: 0o600 });
     expect(await link.make()).toEqual({ ok: true });
     expect(readFileSync(file, "utf8")).toBe("the-persons-own-token\n");
-    // One there with nothing usable in it is said, and left alone.
+    // One there with nothing usable in it is said, and left alone. The words ask for it to be made readable, since it may hold a
+    // token a home relies on, and say what removing it costs.
     writeFileSync(file, "\n", { mode: 0o600 });
     const unusable = await link.make();
-    expect(unusable).toEqual({ ok: false, why: expect.stringContaining("holds no token OpenRig can read") });
+    expect(unusable).toEqual({ ok: false, why: expect.stringContaining("OpenRig can't read a token from it. If it's unreadable, make it readable by the user OpenRig runs as") });
+    expect(unusable).toEqual({ ok: false, why: expect.stringContaining("any home that already holds that token needs linking again") });
     expect(readFileSync(file, "utf8")).toBe("\n");
   });
 });
@@ -274,18 +276,20 @@ describe("the link token stays out of shareable bundles", () => {
     walkFiles: (dir: string) => { const r: string[] = []; const w = (d: string, pre: string) => { for (const e of readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(join(d, e.name), pre ? `${pre}/${e.name}` : e.name); else r.push(pre ? `${pre}/${e.name}` : e.name); } }; w(dir, ""); return r; },
   };
 
-  it("a bundle that would carry an OpenRig home's link token is refused, as other credential files are; a file merely named so elsewhere isn't", async () => {
+  it("a bundle that would carry an OpenRig home's link token is refused, as other credential files are; a file merely named so elsewhere isn't", () => {
     const staging = tempDir("link-token-bundle-");
-    // An agent folder that is (or holds) an OpenRig home, with its link token made.
+    // An agent folder that is (or holds) an OpenRig home, with its link token in place. The path is written out rather than taken
+    // from linkTokenFile, so where the refusal is missing this fails on the refusal itself.
+    const carried = "agents/office/secrets/link-token";
     const carriedHome = join(staging, "agents", "office");
-    mkdirSync(carriedHome, { recursive: true });
+    mkdirSync(join(carriedHome, "secrets"), { recursive: true });
     writeFileSync(join(carriedHome, "agent.yaml"), "name: office\n");
-    expect(await createLinkToken(null, () => carriedHome).make()).toEqual({ ok: true });
-    const carried = relative(staging, linkTokenFile(carriedHome)).split("\\").join("/");
-    expect(carried).toBe("agents/office/secrets/link-token");
-    expect(isSensitivePath(carried)).toBe(true);
+    writeFileSync(join(staging, ...carried.split("/")), "a-carried-link-token\n", { mode: 0o600 });
     expect(() => computeIntegrity(staging, fsOps)).toThrow(/Sensitive paths detected in bundle: agents\/office\/secrets\/link-token/);
     // `rig bundle check` and bundle create share isSensitivePath; a project's own file of that name outside secrets/ isn't flagged.
+    expect(isSensitivePath(carried)).toBe(true);
     expect(isSensitivePath("docs/link-token")).toBe(false);
+    // The written-out path is where OpenRig makes the file in a home.
+    expect(relative(carriedHome, linkTokenFile(carriedHome)).split("\\").join("/")).toBe("secrets/link-token");
   });
 });
