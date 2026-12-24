@@ -1,7 +1,7 @@
 # Agent Startup Guide
 
 Last validated: 2026-10-05, against main `9b88b118`
-Applies to: OpenRig 0.6.8
+Applies to: OpenRig 0.8.4
 
 This guide teaches you how to think about what goes into an agent's startup experience — what files to write, where to put them, and how the layering model delivers them. It is an authoring guide, not a schema reference. For field-level details, see `rig-spec.md` and `agent-spec.md`.
 
@@ -228,11 +228,11 @@ Startup content is merged additively through layers. Each layer adds to what the
 4. Rig layer       — from the RigSpec's top-level startup block
 5. Pod layer       — from the pod's startup block
 6. Member layer    — from the member's startup block in the RigSpec
-7. Operator layer  — added by OpenRig: openrig-start.md, openrig-context-entry.md and, on a fresh start, the onboarding pack
+7. Operator layer  — added by OpenRig: openrig-start.md, openrig-context-entry.md, on a fresh start the onboarding pack, and the seat-skills files
 ```
 
 A member with a `starter_ref` gets that agent starter's files in front of the agent layer. Terminal seats
-(`builtin:terminal`) skip the agent and profile layers.
+(`builtin:terminal`) skip the agent, profile and operator layers.
 
 ### What Each Layer Is For
 
@@ -244,9 +244,10 @@ A member with a `starter_ref` gets that agent starter's files in front of the ag
 | Rig | Rig spec author | Rig-wide context for all agents | Project documentation |
 | Pod | Rig spec author | Pod-specific coordination context | Pod SOP, intra-pod workflow |
 | Member | Rig spec author | Individual member overrides | Member-specific instructions, cwd-specific context |
-| Operator | OpenRig system | System-injected runtime content | `openrig-start.md` (optional delivery); `openrig-context-entry.md`, a pointer to the skills router, help and declared context, for every seat; on a fresh start, `openrig-onboarding-01.md` and `-02.md` when the RigSpec's `default_onboarding_pack` is `true`, or when it is omitted and the daemon's `onboarding.default_pack.enabled` is `true` |
+| Operator | OpenRig system | System-injected runtime content | `openrig-start.md` (optional delivery); `openrig-context-entry.md`, a pointer to the skills router, help and declared context, for every agent seat; on a fresh start, `openrig-onboarding-01.md` and `-02.md` when the RigSpec's `default_onboarding_pack` is `true`, or when it is omitted and the daemon's `onboarding.default_pack.enabled` is `true`; for a Claude or Codex seat with its own skill storage, the seat-skills line (`openrig-seat-skills.md`, merged into `CLAUDE.md` or `AGENTS.md` only once the person has said yes, `skills.router_line.enabled`) and, for Codex, the seat's skill catalog as `send_text` |
 
-After the files, OpenRig sends a session-identity message (rig, pod, member, logical ID) once the seat is ready.
+OpenRig also sends a session-identity message (rig, pod, member, logical ID) once the seat is ready. On a fresh launch
+it leads the first message (see below).
 
 Restore uses the seat's saved guidance selection, including its onboarding pages if selected at launch. An exact resume preserves the conversation and can put back missing guidance without sending it into the conversation again.
 
@@ -271,6 +272,10 @@ Restore uses the seat's saved guidance selection, including its onboarding pages
 | `skill_install` | Before harness boot | Copied to runtime's skill directory | Skills |
 | `send_text` | After harness is ready | Sent as text to agent's terminal via tmux | Boot-time grounding, identity hints, instructions to read skills |
 
+`auto` checks one rule before the others: a seat's own role file (marked `orientation: role`, or at `guidance/role.md`)
+is `send_text`, so a seat's role never merges into an `AGENTS.md` or `CLAUDE.md` its pod-mates share. For the same
+reason, give a role file `send_text`, not `guidance_merge`.
+
 ### Delivery Timing Matters
 
 Files delivered via `guidance_merge` and `skill_install` happen BEFORE the agent's harness boots. The agent sees them immediately when it starts — they're part of the initial context.
@@ -280,8 +285,9 @@ Files delivered via `send_text` happen AFTER the harness is ready. The agent rec
 - Instructions to load skills (the files are already projected, the message tells the agent to read them)
 - Context that should feel like an operator briefing, not pre-loaded content
 
-On a fresh launch the first message is one turn: the session identity, the first `send_text` file and, when a startup
-proof is selected, its challenge (below).
+On a fresh launch the first message is one turn: the session identity, then each `send_text` file in declared order
+while the message stays within 48 KiB (the first file always goes in), and, when a startup proof is selected, its
+challenge (below). A file that doesn't fit, and every file after it, is typed afterwards, in order.
 
 A file's `required` field defaults to `true`: a required file that can't be delivered fails startup, and an optional
 one is dropped without a message.
@@ -525,7 +531,7 @@ running seat only through the action in the last column.
 | Launch environment (`env:`) | `rig seat set-env <seat> KEY=VALUE` (`--unset KEY` removes the seat's declaration). The result includes rig defaults and any selected account home. A runtime can override individual values. | The environment it started with | Its next managed launch, restore or handover ([details](rig-spec.md#launch-environment)) |
 | Working directory | `rig seat set-cwd`, shown by `rig seat status` as **Working directory for future launches** | The directory it started in | `rig seat launch --fresh --stop` (a blank conversation) or `rig handover --source rebuild` (durable context); [details](#change-an-existing-seats-working-directory) |
 | Runtime home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) of an existing seat | `rig seat record-runtime-home`, shown by `rig seat runtime-home` | The home it started with; whether a running process uses the recorded one isn't checked | Its next resume, restore or launch; [details](#record-where-an-existing-seats-conversation-lives) |
-| Launch wrapper (`launch_wrapper`) | Member `launch_wrapper` in `rig.yaml` (`pi`, `codex` and `claude-code` only; `launch_wrapper: []` clears, omitting retains on existing-seat apply; surfaced as `launchWrapper` in `rig ps --nodes --json` when set; no live `rig seat` edit verb) | The literal wrapper argv that prefixes the resolved Codex entry or Claude executable (preserving TTY stdio) or the resolved Pi child executable inside OpenRig's host runner (preserving RPC pipes and runner lifecycle) when that session launched; a configured prefix is not proof of isolation, tooling, memory or governance | Supported spec create/recreate/apply flow, then the seat's next managed launch, resume, restore or handover (fails closed when wrapper support is unavailable; never falls back to bare child launch; [details](rig-spec.md#launch-wrapper-runtime-pi-and-codex)) |
+| Launch wrapper (`launch_wrapper`) | Member `launch_wrapper` in `rig.yaml` (`pi`, `omp-tui`, `codex`, `claude-code` and community harnesses other than `openshell-claude`; `launch_wrapper: []` clears, omitting retains on existing-seat apply; surfaced as `launchWrapper` in `rig ps --nodes --json` when set), or for an existing seat `rig seat set-launch-wrapper <seat> --argv-file <json> --reason <text>` (`--clear` removes it) | The literal wrapper argv that prefixes the resolved Codex entry or Claude executable (preserving TTY stdio) or the resolved Pi child executable inside OpenRig's host runner (preserving RPC pipes and runner lifecycle) when that session launched; a configured prefix is not proof of isolation, tooling, memory or governance | Supported spec create/recreate/apply flow, then the seat's next managed launch, resume, restore or handover (fails closed when wrapper support is unavailable; never falls back to bare child launch; [details](rig-spec.md#launch-wrapper-runtime-pi-and-codex)) |
 | Process limits (`process_limits`) | Member `process_limits: { tasks_max: N, memory_max: <size> }` in `rig.yaml` (Linux/systemd hosts only; opt-in per seat and per key, no default; `{}` clears, omitting retains on existing-seat apply) | The task limit (`TasksMax=N`) and the memory limit (`MemoryMax=<bytes>`) it asked for, of the systemd user scope the seat's own pane starts in, outside the terminal server's scope; other seats, the daemon and the terminal server stay outside it | The seat's next fresh launch, relaunch, restore, resume, handover or runtime switch; a running seat is never moved. A fresh launch the host can't cap is not started and says why; a restore, resume, handover, runtime switch or restart in place goes ahead without the limit, with a warning ([details](rig-spec.md#process-limits-linuxsystemd)) |
 | Startup files and skills | The spec's startup files, skills and actions | What its conversation read when it started; editing a file afterwards doesn't reach it | A fresh launch or a handover delivers them again; for the running seat, send or walk the change (`rig walk <seat> --through <files>`) |
 | Guidance blocks (`CLAUDE.md`, `AGENTS.md`) | The seat's startup selection, which OpenRig merges into its guidance file as managed blocks at each start and restore | `rig seat status` **Guidance**: when OpenRig wrote each of its blocks, before or after the session's recorded startup finish (for a claimed session, when OpenRig recorded it). That's chronology, not what the agent has: the harness reads the file earlier in startup, Claude Code reloads it after `/compact` or `/clear`, Codex reads it at session start, and the agent can read it, or be sent it, at any time. OpenRig doesn't record what an agent read | Claude: its next compaction, `/clear` or restart. Codex: its next start. Without either, [tell it](#new-guidance-for-a-running-seat) |
@@ -586,8 +592,8 @@ The AgentSpec and RigSpec allow declaring deterministic environment configuratio
 ### What the Spec Supports
 
 **Hooks** ship inside plugins: declare the plugin under `resources.plugins[]`. AgentSpec validation refuses
-`resources.hooks`. OpenRig loads one plugin's hooks into a seat itself: the shipped `openrig-core` plugin, for a Claude seat
-that selects it (see [the refocus channel](refocus-channel.md#the-mechanism)). The folder a declared plugin is projected into
+`resources.hooks`. OpenRig loads one plugin's hooks into a seat itself: the shipped `openrig-core` plugin, for a Claude or Codex seat
+that selects it; for Codex, OpenRig installs it through Codex's own plugin commands (see [the refocus channel](refocus-channel.md#the-mechanism)). The folder a declared plugin is projected into
 is not one Claude Code or Codex loads, so a plugin of your own does not get its hooks run by that projection.
 
 **Runtime resources** (in `resources.runtime_resources`):
