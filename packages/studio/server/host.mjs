@@ -3639,7 +3639,9 @@ const STATUS = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Se
 // text are dropped, decided per message, so an open socket loses typing as soon as the list says so. Core's relay drops them too.
 // A local agent goes through the same filter: before a key or text, its seat must still be a running agent in this Studio's roster
 // (read again at most every recheckMs), so an agent that quit to its shell since the socket opened never gets keys into that shell.
-export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, { recheckMs = 750 } = {}) {
+// Only a read that says the seat isn't available stops keys: a read that fails, or takes longer than readMs, keeps the last known state,
+// so a busy machine never swallows keystrokes and a slow read never holds a key for long.
+export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, { recheckMs = 750, readMs = 300 } = {}) {
   const refuse = (socket, code, why) => { try { socket.end(`HTTP/1.1 ${code} ${why}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
   return async (req, socket, head) => {
     const pathname = new URL(req.url, "http://x").pathname;
@@ -3657,8 +3659,12 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       let seen = { at: Date.now(), running: true };
       const running = async () => {
         if (Date.now() - seen.at < recheckMs) return seen.running;
-        let now = false;
-        try { now = !!(await roster(viewer, id))?.list?.find((x) => x.seat === id)?.available; } catch { now = false; }
+        const read = Promise.resolve().then(() => roster(viewer, id)).then((r) => !!r?.list?.find((x) => x.seat === id)?.available, () => null);
+        let timer;
+        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), readMs); });
+        const now = await Promise.race([read, late]).finally(() => clearTimeout(timer));
+        // null: no answer in time, or the read failed. The last known state stands, and the next key reads again.
+        if (now === null) return seen.running;
         seen = { at: Date.now(), running: now };
         return now;
       };

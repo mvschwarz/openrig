@@ -26,7 +26,7 @@ async function through({ path, typing, head = Buffer.alloc(0), later = [], betwe
       const cfg = { port: 1234, origins: ["http://127.0.0.1:1234"], terminalWs: true, owner: { name: "Fixture" }, daemon: `http://127.0.0.1:${srv.address().port}` };
       let first = true;
       const upgrade = terminalUpgrade(cfg, async () => ({ list: [{ seat: "lead@lab", available: first ? (first = false, true) : await available() }] }), undefined,
-        async (id, seat) => ({ ok: true, seat, machine: { id } }), typing, { recheckMs: 0 });
+        async (id, seat) => ({ ok: true, seat, machine: { id } }), typing, { recheckMs: 0, readMs: 60 });
       const client = new PassThrough();
       await upgrade({ url: path, headers: { host: "127.0.0.1:1234", origin: "http://127.0.0.1:1234", "sec-websocket-key": "abcdefghijklmnop" } }, client, head);
       await new Promise((r) => setTimeout(r, 80));
@@ -82,7 +82,17 @@ test("a local agent that quit to its shell since the socket opened gets no more 
   assert.ok(has(got, SCROLL), "scroll-back still reaches Core");
 });
 
-test("a roster that can't be read is no typing for a local agent too", async () => {
-  const got = await through({ path: LOCAL, available: async () => { throw new Error("roster down"); }, later: [TEXT, SCROLL] });
-  assert.ok(!has(got, TEXT) && has(got, SCROLL));
+test("a roster read that fails or is slow keeps the last known state: a busy machine never swallows a running agent's keys", async () => {
+  const failed = await through({ path: LOCAL, available: async () => { throw new Error("roster down"); }, later: [TEXT, SCROLL] });
+  assert.ok(has(failed, TEXT) && has(failed, SCROLL), "a failed read keeps 'running'");
+  const slow = await through({ path: LOCAL, available: () => new Promise(() => {}), later: [KEYS] });
+  assert.ok(has(slow, KEYS), "a read that never answers doesn't hold the key past the bound");
+});
+
+test("after a quit is seen, a failed read keeps 'not running': keys stay out of the shell", async () => {
+  let step = 0;
+  const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "echo AFTER" });
+  const got = await through({ path: LOCAL, later: [before, KEYS, after],
+    available: async () => { step++; if (step === 1) return false; throw new Error("roster down"); } });
+  assert.ok(!has(got, before) && !has(got, KEYS) && !has(got, after), "once not running, an unreadable roster never lets keys back in");
 });
