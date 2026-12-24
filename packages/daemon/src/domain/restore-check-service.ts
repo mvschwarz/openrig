@@ -1142,8 +1142,9 @@ export class RestoreCheckService {
         // A member outside the restore snapshot's roster (joined later with `rig attach --self`, say) isn't restored:
         // restore leaves it attached as it is, so its saved conversation isn't tried.
         // #5224, as restore does: a tokenless built-in Pi seat whose own launch named a session file Pi has written resumes
-        // that file the same way, with no saved startup plan either.
-        const writtenFile = !seatResumes(node) && !!this.deps.writtenPiConversation?.(node);
+        // that file the same way, with no saved startup plan either. Only where restore takes that path, under the resume
+        // policy, as restoreFate reads it (restoreStopsWithoutResumeToken).
+        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node);
         if ((seatResumes(node) || writtenFile) && notRestored?.has(node.nodeId)) {
           return {
             check: {

@@ -1494,6 +1494,18 @@ describe("RestoreCheckService", () => {
     expect(startupCheck(false).status).toBe("red");
   });
 
+  it.each(["relaunch_fresh", "checkpoint_only"])("doesn't read a %s seat's missing startup context as resuming its written file: restore resumes it only under the resume policy (#5224)", policy => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, restorePolicy: policy });
+    const written = vi.fn(() => true);
+    const check = (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+      writtenPiConversation: written })).check({ noQueue: true, noHooks: true }) as any)
+      .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.evidence).not.toContain("resumes the session file Pi wrote");
+    expect(check.status).toBe("red");
+    expect(written).not.toHaveBeenCalled();
+  });
+
   it("preserves independent red and unknown causes alongside a stale selection", () => {
     const overrides = { getDesiredClaudeActivityHooks: () => ({ status: "known" as const, selected: true }) };
     // A stopped seat restore can't bring back (no saved startup context, no resume token) stays red.
