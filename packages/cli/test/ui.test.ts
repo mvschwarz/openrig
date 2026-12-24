@@ -514,6 +514,12 @@ describe("rig ui disable-extension", () => {
         const logs = await runIn(port, ["/abs/releases"]);
         expect(logs).toContain("app.json: entry \"dist/app.js\" does not exist");
         expect(process.exitCode).toBe(1);
+        // --json: the refusal is one JSON line, so an agent parsing the answer gets one.
+        process.exitCode = undefined;
+        const json = await runIn(port, ["/abs/releases", "--json"]);
+        expect(json.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)).toContainEqual(
+          { state: "refused", status: 422, error: "app_refused", message: "app.json: entry \"dist/app.js\" does not exist" });
+        expect(process.exitCode).toBe(1);
       });
     });
   });

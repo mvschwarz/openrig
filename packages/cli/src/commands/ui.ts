@@ -243,7 +243,9 @@ export function uiCommand(depsOverride?: UiDeps): Command {
           "/api/studio/apps/install", { source: resolve(dir), ...(options.provider ? { provider: resolve(options.provider) } : {}), ...(options.replace ? { replace: true } : {}) },
           { headers: operatorAuthHeaders(), timeoutMs: 180_000 });
         const data = response.data;
-        if (response.status !== 200 || !data?.state) throw new Error(data?.message ?? `Adding the app returned HTTP ${response.status}`);
+        if (response.status !== 200 || !data?.state) {
+          throw Object.assign(new Error(data?.message ?? `Adding the app returned HTTP ${response.status}`), { status: response.status, code: data?.error });
+        }
         if (options.json) console.log(JSON.stringify(data));
         else if (data.state === "active") console.log(`${data.name} is in Studio's Apps.`);
         else if (data.state === "failed") console.log(`${data.name} was added but didn't start: ${data.error ?? "the Studio gave no reason"}`
@@ -251,7 +253,11 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         else console.log(`${data.name} was added; the Studio hasn't reported on it yet. Open Apps in a moment.`);
         if (data.state === "failed") process.exitCode = 1;
       } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        const { status, code } = (error ?? {}) as { status?: number; code?: string };
+        // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse.
+        if (options.json) console.log(JSON.stringify({ state: "refused", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        else console.error(message);
         process.exitCode = 1;
       }
     });
