@@ -146,6 +146,9 @@ interface SeatStatusError {
   processLimits?: Record<string, unknown>;
   /** #3915: a failed handover's warnings, raised before it failed. */
   warnings?: string[];
+  /** Stop progress returned by Core when a later launch check refuses. */
+  stopPhase?: string;
+  partialEffect?: boolean;
 }
 
 interface SeatHandoverPlan {
@@ -652,6 +655,12 @@ function printHumanSwitchClient(r: SeatSwitchClientResponse): void {
 
 function printSeatError(error: SeatStatusError, fallback: string): void {
   console.error(error.message ?? error.error ?? fallback);
+  if (error.stopPhase !== undefined || error.partialEffect !== undefined) {
+    console.error(`Stop phase: ${error.stopPhase ?? "unknown"}; partial effect: ${error.partialEffect ?? "unknown"}.`);
+  }
+  if (error.partialEffect === true) {
+    console.error("Detached clients may need their terminal view reopened.");
+  }
   if (error.guidance) {
     console.error(error.guidance);
   }
