@@ -1655,9 +1655,12 @@ function promptAnswerStaged(pane: string | null, answer: string, runtime: string
   const inputIndex = findComposerInputLineIndex(lines, promptClass);
   // A numbered choice (`.` or `)`), e.g. `» 1)` or `❯ 1.`, is a menu selection, never the answer.
   if (inputIndex >= 0 && composerNumberedChoicePattern(promptClass).test(lines[inputIndex]!.trimStart())) return "not_staged";
-  // Where the input ends: Codex closes the composer on a blank line, Claude Code on a rule line.
-  const end = inputIndex < 0 ? -1 : lines.findIndex((line, index) => index > inputIndex && (runtime === "codex"
-    ? line.trim() === "" : /^[─═-]{10,}$/.test(line.trim())));
+  // Where the input ends: a recognized Codex box's own blank boundary, since a draft can hold a blank row; otherwise
+  // Codex's first blank line, or Claude Code's rule line. A framed box left as drawn (codexFrameRulesAsBlank) ends at a
+  // rule, so it keeps the first-blank search.
+  const boxEnd = runtime === "codex" ? codexFooterSeparator(lines) : -1;
+  const end = inputIndex < 0 ? -1 : boxEnd > inputIndex && !lines[boxEnd]!.trim() ? boxEnd
+    : lines.findIndex((line, index) => index > inputIndex && (runtime === "codex" ? line.trim() === "" : /^[─═-]{10,}$/.test(line.trim())));
   if (end <= inputIndex) return currentMenuKeyHint(lines) ? "not_staged" : "unrecognized";
   return lines.slice(inputIndex, end).join("\n").trimStart().slice(1).trim() === answer.trim() ? "staged" : "not_staged";
 }
@@ -1751,12 +1754,15 @@ function codexBoxPromptRow(lines: string[], separator: number): number {
 /** The rows with a complete framed Codex box's two rules read as the blank rows they replace (#5213): the closing rule
  *  codexFooterSeparator accepts, and the opening rule directly above the box's prompt row that it requires. Readers that
  *  look at the screen's last rows, or at the row above the box, then read either layout alike. Any other screen, and a
- *  rule that isn't a complete frame's, is returned as it is. */
+ *  rule that isn't a complete frame's, is returned as it is. So is a box with a row below its prompt row that itself
+ *  starts with a prompt glyph: those readers take the last such row as the prompt, so they read that box as before
+ *  (codexInputBox still reads it as the person's draft). */
 export function codexFrameRulesAsBlank(lines: string[]): string[] {
   const close = codexFooterSeparator(lines);
   if (close < 0 || !lines[close]!.trim()) return lines;
-  const open = codexBoxPromptRow(lines, close) - 1;
-  return lines.map((line, i) => (i === open || i === close ? "" : line));
+  const promptAt = codexBoxPromptRow(lines, close);
+  if (findComposerInputLineIndex(lines.slice(promptAt + 1, close)) >= 0) return lines;
+  return lines.map((line, i) => (i === promptAt - 1 || i === close ? "" : line));
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)

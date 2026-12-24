@@ -134,6 +134,27 @@ describe("explicit prompt answer delivery", () => {
     expect(f.state.commands.some(a => a[1] === "send-keys")).toBe(false);
   });
 
+  it("withholds Enter when the answer is only a framed Codex draft's second row, one that starts with ›", async () => {
+    const f = fixture("text", "codex");
+    // The box's prompt row is the column-0 one. The indented row under it is the person's draft, not the prompt.
+    f.state.capture = `${"─".repeat(40)}\n› existing draft\n  › green please\n${"─".repeat(40)}\n  test-model · ~/example`;
+    const result = await f.transport.send(f.name, "green please", { dangerouslyInteract: true, reason: "Codex framed draft" });
+    expect(result.promptInteraction).toBe("unverified");
+    expect(f.state.commands.some(a => a[1] === "send-keys")).toBe(false);
+  });
+
+  it.each([
+    ["framed", `${"─".repeat(40)}\n› green please\n\n  more draft\n${"─".repeat(40)}\n  test-model · ~/example`],
+    ["unframed", "› green please\n\n  more draft\n\n  test-model · ~/example"],
+  ])("withholds Enter when a Codex draft holds the answer, a blank row, then more (%s)", async (_label, capture) => {
+    const f = fixture("text", "codex");
+    // The box ends at its own boundary, not at the blank row inside the draft.
+    f.state.capture = capture;
+    const result = await f.transport.send(f.name, "green please", { dangerouslyInteract: true, reason: "Codex draft with a blank row" });
+    expect(result.promptInteraction).toBe("unverified");
+    expect(f.state.commands.some(a => a[1] === "send-keys")).toBe(false);
+  });
+
   it.each([".", ")"]) ("withholds Enter for a Codex `»` numbered choice (%s)", async separator => {
     const f = fixture("choice", "codex");
     // The choice body equals the answer, so only the numbered-choice exclusion

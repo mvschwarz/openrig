@@ -70,6 +70,14 @@ describe("a framed Codex draft whose second row starts with `›` (#5213)", () =
     expect(readInputBox(pane, "codex", "anything")).toBe("other");
   });
 
+  it.each(RUNTIMES)("a draft whose last row is a bare prompt glyph doesn't read idle, with %s", (_label, options) => {
+    for (const glyph of ["›", "❯"]) {
+      const draft = codexFramedComposer(`unsent draft\n${glyph}`);
+      expect(codexFrameRulesAsBlank(draft.split("\n"))).toEqual(draft.split("\n"));
+      expect(classifyPaneActivity(draft, options).state).not.toBe("agent_idle");
+    }
+  });
+
   it("control: a numbered second row still reads unrecognized, as before", () => {
     expect(readInputBox(codexFramedComposer("pick one\n› 1. Yes"), "codex", "pick one")).toBe("unrecognized");
   });
