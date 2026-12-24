@@ -484,6 +484,10 @@ export class InboundRouter {
         this.deps.log?.(`qitem create failed ts=${ts}: ${(e as Error).message}`);
         return { landed: false, reason: "create_failed" };
       }
+      // Recorded before any notice below: the row's agent was already told, and its answer must find this thread.
+      if (!replayedAnswer && route.arrivalThread) {
+        this.deps.recordArrivalThread?.({ qitemId, threadTs: route.arrivalThread.threadTs, channel: route.arrivalThread.channel });
+      }
       let replyResolution: "resolved" | "resolved-uncertain" | "already-resolved" | "not-applicable" | undefined;
       if (!closed && route.correlationQitemId && this.deps.resolveHumanReply && answerable && !correlated?.relayedAnswers) {
         try {
@@ -537,9 +541,6 @@ export class InboundRouter {
           // The row is delivered; only threading its answer is lost, so say so and carry on.
           this.deps.log?.(`thread root not recorded for ${qitemId} (ts=${ts}): ${(e as Error).message}; its reply will post top-level`);
         }
-      }
-      if (!replayedAnswer && route.arrivalThread) {
-        this.deps.recordArrivalThread?.({ qitemId, threadTs: route.arrivalThread.threadTs, channel: route.arrivalThread.channel });
       }
       this.deps.seen.mark(eventId, "landed"); // durable qitem exists → safe to mark
       this.deps.log?.(`qitem ${qitemId} -> ${route.destination} (ts=${ts})`);

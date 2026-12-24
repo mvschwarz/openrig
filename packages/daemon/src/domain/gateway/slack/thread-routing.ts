@@ -100,28 +100,30 @@ export function makeThreadRouteResolver(opts: {
   // it's one of those questions: the reply answers it, as a reply in its own thread would. More than one: it answers none,
   // and reaches the agent with them named and its thread recorded (so the agent's answer comes back here). Null: none of
   // those questions is open, so the root decides, as before.
-  const threadQuestion = (ev: SlackEvent, threadTs: string, mapping: { channel: string; conversationId: string }, rootAnswers: boolean, rootDestination: string): InboundRoute | null => {
+  // A thread with no root (in a person's DM) has no `conversationId`.
+  const threadQuestion = (ev: SlackEvent, threadTs: string, mapping: { channel: string; conversationId?: string }, rootAnswers: boolean, rootDestination: string): InboundRoute | null => {
     const replied = slackMicros(ev.ts);
     if (!opts.openAsk || replied === null) return null;
-    const asks = opts.map.othersPostedInThread(threadTs, mapping.channel, mapping.conversationId).filter((a) => {
+    const root = mapping.conversationId;
+    const asks = opts.map.othersPostedInThread(threadTs, mapping.channel, root ?? "").filter((a) => {
       const posted = slackMicros(a.firstMessageTs);
       if (posted === null || posted >= replied) return false; // written before the question posted: not its answer
       const where = opts.map.currentThreadOf(a.conversationId);
       return where?.threadTs === threadTs && where.channel === mapping.channel && opts.openAsk!(a.conversationId);
     });
     if (asks.length === 0) return null;
-    const rootOpen = rootAnswers && opts.openAsk(mapping.conversationId);
+    const rootOpen = rootAnswers && root !== undefined && opts.openAsk(root);
     if (asks.length === 1 && !rootOpen) {
       const ask = asks[0]!;
       const destination = readerOf(ask.seat, mapping.channel);
       log(`inbound routed thread_ts=${threadTs} -> ${destination} (the one open question here: ${ask.conversationId})`);
       return { destination, tags: [...BASE_TAGS, "thread", `reply-to:${ask.conversationId}`], correlationQitemId: ask.conversationId, routeClass: "thread-question" };
     }
-    const openQuestions = [...(rootOpen ? [mapping.conversationId] : []), ...asks.map((a) => a.conversationId)];
+    const openQuestions = [...(rootOpen && root ? [root] : []), ...asks.map((a) => a.conversationId)];
     const seats = new Set([...(rootOpen ? [rootDestination] : []), ...asks.map((a) => readerOf(a.seat, mapping.channel))]);
     const destination = seats.size === 1 ? [...seats][0]! : rootDestination;
     log(`inbound thread_ts=${threadTs} -> ${destination}: ${openQuestions.length} open questions here (${openQuestions.join(", ")}), so it answers none`);
-    return { destination, tags: [...BASE_TAGS, "thread", `reply-to:${mapping.conversationId}`, "open-questions"],
+    return { destination, tags: [...BASE_TAGS, "thread", ...(root ? [`reply-to:${root}`] : []), "open-questions"],
       arrivalThread: { threadTs, channel: mapping.channel }, openQuestions, routeClass: "existing-thread" };
   };
   return (ev) => {
@@ -175,10 +177,16 @@ export function makeThreadRouteResolver(opts: {
           routeClass,
         };
       }
+      // #871: in a person's DM, a typed reply here can answer a question OpenRig posted into this thread, as under a root.
+      const dm = ev.type !== "reaction_added" && ev.channel && isDirectMessageChannel(ev.channel) ? ev.channel : null;
+      if (dm) {
+        const bound = threadQuestion(ev, threadTs, { channel: dm }, false, opts.unroutedDestination);
+        if (bound) return bound;
+      }
       // #899 — a reaction on a message that isn't an ask is ignored by its caller, not sent here.
       if (ev.type !== "reaction_added") log(`inbound UNMAPPED thread_ts=${threadTs} -> unrouted-signal to ${opts.unroutedDestination} (never dropped, never guessed)`);
       // #871: in a person's DM, the thread is still recorded with the item, so an answer to it goes back to that DM.
-      const dmArrival = ev.type !== "reaction_added" && ev.channel && isDirectMessageChannel(ev.channel) ? { arrivalThread: { threadTs, channel: ev.channel } } : {};
+      const dmArrival = dm ? { arrivalThread: { threadTs, channel: dm } } : {};
       return { destination: opts.unroutedDestination, tags: [...BASE_TAGS, "unrouted-signal"], ...dmArrival, routeClass: "unmapped-thread" };
     }
     const channelDestination = opts.resolveChannelDestination?.(ev.channel) ?? null;

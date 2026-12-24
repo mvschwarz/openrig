@@ -667,9 +667,18 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
         // #871: or the thread OpenRig posted this item into (a question in a thread the person chose).
         const arrival = threadAtChainEnd(item.qitemId);
         const root = arrival ? threadMap.resolveByThread(arrival.threadTs, arrival.channel) : null;
-        // #871: a thread in the person's own DM that OpenRig has no root for: they wrote in it, so the answer goes there.
-        if (!root && arrival && isDirectMessageChannel(arrival.channel) && arrival.channel === channel
-          && item.sourceSession === (p.destinationSession ?? "")) return { kind: "thread", threadTs: arrival.threadTs };
+        // #871: a thread in the person's own DM that OpenRig has no root for: they wrote in it, so the answer goes there. An
+        // item a handoff created has no thread of its own: the item it was handed off from names the thread and who wrote.
+        let origin = item;
+        let at = arrival;
+        for (let hops = 0; !at && origin.handedOffFrom && hops < MAX_REPLY_TO_CHAIN; hops++) {
+          const from = opts.queueRepo.getById(origin.handedOffFrom);
+          if (!from || from.replyTo) break;
+          origin = from;
+          at = threadAtChainEnd(origin.qitemId);
+        }
+        if (at && !threadMap.resolveByThread(at.threadTs, at.channel) && isDirectMessageChannel(at.channel) && at.channel === channel
+          && origin.sourceSession === (p.destinationSession ?? "")) return { kind: "thread", threadTs: at.threadTs };
         if (root) {
           if (root.state === "closed") return { kind: "fallback", reason: "root-closed", threadTs: root.threadTs };
           if (root.human !== (p.destinationSession ?? "")) return { kind: "fallback", reason: "root-other-human", threadTs: root.threadTs };
@@ -1051,7 +1060,10 @@ export function buildSlackGatewayWire(opts: SlackWireOpts): GatewayWire {
   const deliver = slackDeliver
     ? Object.assign((decision: Parameters<SubsystemDeliverFn>[0]) => {
         const opening = openPersonDirectMessage(decision);
-        return opening ? opening.then((failed) => failed ?? slackDeliver(decision)) : slackDeliver(decision);
+        // A run stopped while the DM opened posts nothing: after a restart, the replay owns the post.
+        return opening ? opening.then((failed) => failed ?? (runCtl.signal.aborted
+          ? { ok: false as const, class: "stopped", detail: "the Slack gateway stopped while the DM was opening; not posted" }
+          : slackDeliver(decision))) : slackDeliver(decision);
       }, {
         landing: slackDeliver.landing, unfinished: slackDeliver.unfinished, attempted: slackDeliver.attempted,
       })

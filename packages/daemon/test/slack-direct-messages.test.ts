@@ -53,6 +53,8 @@ class FakeSlack {
   readonly dmRefused = new Map<string, string>();
   /** How the next post is answered: posted, posted with an unreadable answer, or refused. */
   postOutcome: (body: Record<string, unknown>) => "ok" | "unreadable" | { error: string; status?: number } = () => "ok";
+  /** A call Slack hasn't answered yet: it's answered when the returned promise settles. */
+  hold: (method: string, body: Record<string, unknown>) => Promise<void> | undefined = () => undefined;
   private n = 0;
   readonly fetchImpl: FetchImpl = async (url, init) => {
     const u = new URL(url);
@@ -61,6 +63,8 @@ class FakeSlack {
     if (method === "conversations.open") {
       const users = String((JSON.parse(String(init?.body)) as { users?: unknown }).users);
       this.opened.push(users);
+      const held = this.hold(method, { users });
+      if (held) await held;
       const refused = this.dmRefused.get(users);
       return reply(refused ? { ok: false, error: refused } : { ok: true, channel: { id: DM[users] } });
     }
@@ -75,6 +79,8 @@ class FakeSlack {
     if (method === "chat.postMessage") {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       this.posts.push(body);
+      const held = this.hold(method, body);
+      if (held) await held;
       const outcome = this.postOutcome(body);
       if (typeof outcome === "object") return reply({ ok: false, error: outcome.error }, outcome.status ?? 200);
       const ts = `${1000 + ++this.n}.000100`;
@@ -425,6 +431,26 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       await vi.waitFor(() => expect(repo.getById(forBob.qitemId)?.deliveryOutcome).toBe("posted"));
       expect(slack.posts.map((p) => p.channel)).toEqual([DM.UBOB]);
     });
+
+    it("with direct messages on, a gateway stopped while the DM is opening posts nothing; the question is kept and posts once after the restart", async () => {
+      await start({ directMessages: "on" }, { inbound: false });
+      let answerOpen!: () => void;
+      const openHeld = new Promise<void>((r) => { answerOpen = r; });
+      slack.hold = (method) => (method === "conversations.open" ? openHeld : undefined);
+      const forBob = await ask("Approve the budget", BOB);
+      await dispatch(forBob.qitemId);
+      await vi.waitFor(() => expect(slack.opened).toEqual(["UBOB"]));
+      wire!.stop(); // a restart or disable while conversations.open is still in flight
+      answerOpen();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(slack.posts).toEqual([]);
+      expect(repo.getById(forBob.qitemId)?.deliveryOutcome).not.toBe("posted");
+
+      slack.hold = () => undefined;
+      await start({ directMessages: "on" }, { inbound: false });
+      await vi.waitFor(() => expect(repo.getById(forBob.qitemId)?.deliveryOutcome).toBe("posted"));
+      expect(slack.posts.map((p) => p.channel)).toEqual([DM.UBOB]);
+    });
   });
 
   describe("ordinary channels are unchanged", () => {
@@ -531,6 +557,28 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
     });
 
+    it("with two questions open, the reply's thread is recorded before the person is told, so an answer sent while that notice waits comes back there", async () => {
+      await start();
+      const { inThread: [first, second] } = await aliceThread(["It's the linter", "And the tests time out"]);
+      park(first!.qitemId, "Turn the linter rule off");
+      await deliver(first!.qitemId, "Turn the linter rule off");
+      park(second!.qitemId, "Raise the test timeout");
+      await deliver(second!.qitemId, "Raise the test timeout");
+      let answerNotice!: () => void;
+      const noticeHeld = new Promise<void>((r) => { answerNotice = r; });
+      // Slack holds the notice (as through a rate-limit retry); the agent already has the row.
+      slack.hold = (method, body) => method === "chat.postMessage" && String(body.text).includes("questions are open in this thread") ? noticeHeld : undefined;
+      say("UALICE", DM.UALICE!, "5000.000001", "yes", "100.000001");
+      await vi.waitFor(() => expect(slack.postsOf("questions are open in this thread")).toHaveLength(1));
+      const words = inboundId(DM.UALICE!, "5000.000001");
+      expect(repo.arrivalThreadFor(words)).toEqual({ threadTs: "100.000001", channel: DM.UALICE });
+      const clarify = await answer(words, "Which one did you mean");
+      expect(await deliver(clarify.qitemId, "Which one did you mean")).toMatchObject({ channel: DM.UALICE, thread_ts: "100.000001" });
+      answerNotice();
+      await landed(DM.UALICE!, "5000.000001");
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
     it("the seat the work was handed to asks in the same thread, and the person's reply answers its question and reaches it", async () => {
       await start();
       const { inThread: [reply] } = await aliceThread(["It's the linter"]);
@@ -582,6 +630,17 @@ describe("Slack DMs: two people, one app, one shared rig (#871)", () => {
       expect(repo.arrivalThreadFor(stray.qitemId)).toEqual({ threadTs: "999.000001", channel: DM.UALICE });
       const reply = await answer(stray.qitemId, "Here is the context");
       expect(await deliver(reply.qitemId, "Here is the context")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
+      expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
+    });
+
+    it("after a handoff, the seat the work went to answers in that DM thread OpenRig has no root for, replying to the item it was handed", async () => {
+      await start();
+      say("UALICE", DM.UALICE!, "100.000009", "About that old message", "999.000001");
+      const stray = await landed(DM.UALICE!, "100.000009");
+      const { created } = await repo.handoff({ qitemId: stray.qitemId, fromSession: LEAD, toSession: HELPER, nudge: false });
+      const reply = await answer(created.qitemId, "Here is the context", HELPER);
+      expect(await deliver(reply.qitemId, "Here is the context")).toMatchObject({ channel: DM.UALICE, thread_ts: "999.000001" });
+      expect(String(slack.postsOf("Here is the context")[0]!.text)).toContain(`From ${HELPER}`);
       expect(slack.posts.filter((p) => p.channel === CHANNEL)).toEqual([]);
     });
   });
@@ -746,6 +805,26 @@ describe("thread-scoped answer binding: the routing rules (#871)", () => {
     expect(old.arrivalThread).toEqual({ threadTs: "100.000001", channel: D });
     expect(resolve(reply("700.000002", "999.000001")).arrivalThread).toEqual({ threadTs: "999.000001", channel: D });
     expect(resolve(reply("700.000003", "999.000001", "C-TEST")).arrivalThread).toBeUndefined();
+  });
+
+  it("in a DM thread OpenRig has no root for, a typed reply answers the one open question posted there", () => {
+    map.recordPart({ messageTs: "900.000001", channel: D, threadTs: "999.000001", seat: LEAD, conversationId: "q-dm" });
+    open.add("q-dm");
+    expect(resolve(reply("950.000001", "999.000001"))).toMatchObject({ correlationQitemId: "q-dm", destination: LEAD, routeClass: "thread-question" });
+    // Written before the question posted: not its answer, so the thread is only recorded, as before.
+    expect(resolve(reply("850.000001", "999.000001"))).toMatchObject({ routeClass: "unmapped-thread", arrivalThread: { threadTs: "999.000001", channel: D } });
+  });
+
+  it("in a DM thread OpenRig has no root for, with two questions open there a typed reply answers neither, and names both", () => {
+    map.recordPart({ messageTs: "900.000001", channel: D, threadTs: "999.000001", seat: LEAD, conversationId: "q-dm" });
+    map.recordPart({ messageTs: "900.000002", channel: D, threadTs: "999.000001", seat: HELPER, conversationId: "q-dm-second" });
+    open.add("q-dm");
+    open.add("q-dm-second");
+    const both = resolve(reply("950.000001", "999.000001"));
+    expect(both.correlationQitemId).toBeUndefined();
+    expect(both).toMatchObject({ openQuestions: ["q-dm", "q-dm-second"], arrivalThread: { threadTs: "999.000001", channel: D } });
+    expect(both.tags).toContain("open-questions");
+    expect(both.tags.filter((t) => t.startsWith("reply-to:"))).toEqual([]);
   });
 
   it("through the inbound router, a click inside the thread records its answer on the clicked question only", async () => {

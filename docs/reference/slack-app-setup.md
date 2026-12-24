@@ -197,6 +197,9 @@ How a DM conversation works:
   undelivered with the reason on it, where `rig queue undelivered` and `--verify` show it, and the post is retried with
   OpenRig's other undelivered posts. When Slack didn't confirm whether a post went through, OpenRig looks for it in the DM
   before trying again, so it isn't posted twice; if the DM can't be read back, the retry says it may be a repeat.
+  Turning direct messages off changes this only for a new ask or notice that was never sent toward the DM (for example,
+  its DM couldn't be opened, or the person couldn't be looked up): once the connector picks the setting up, it posts to
+  the channel, as new asks do then. One already sent toward the DM, and anything in a DM conversation, stays in the DM.
 - **Handoffs and restarts.** Where a post goes comes from the conversation it belongs to, which OpenRig records with the
   queue items, not from whichever conversation was most recent. A seat the work was handed to answers in the same DM, and
   so does any seat after a daemon restart.
