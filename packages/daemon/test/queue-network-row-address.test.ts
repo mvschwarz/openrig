@@ -699,6 +699,35 @@ describe("the queue write route and the network address", () => {
     expect(hub.creates).toEqual([]);
   });
 
+  // A retry of a request already recorded here skips the check where requests are recorded, so the push note is read again
+  // just before the answer: a same-id push noted while the hub was asked is named in the advisory, and nothing is refused.
+  it("a retry of a recorded request names a same-id push noted while the hub was asked, in the advisory only", async () => {
+    connect(SENDER);
+    let failCreate = true;
+    let onShow: (() => void) | null = null;
+    hubAnswers((session) => ({
+      create: async (input) => {
+        if (failCreate) throw new HubError("unavailable", "The hub couldn't be reached: connection reset");
+        return session.create(input);
+      },
+      show: async (id) => { onShow?.(); return session.show(id); },
+    }));
+    const first = await create({ hostId: ELSEWHERE, qitemId: "req-resumed-push" });
+    expect(first.status).toBe(201);
+    expect(await first.json()).toMatchObject({ localQitemId: "req-resumed-push", state: "unknown" });
+    failCreate = false;
+    onShow = () => { onShow = null; noteHostForward(db, "req-resumed-push", ELSEWHERE); };
+    const retried = await create({ hostId: ELSEWHERE, qitemId: "req-resumed-push" });
+    // Red before: 201 with no advisory, because the push note was read only before the hub was asked.
+    expect(retried.status).toBe(201);
+    const answer = await retried.json();
+    expect(answer).toMatchObject({ localQitemId: "req-resumed-push", state: "sent" });
+    expect(duplicateAdvisory(answer)?.message)
+      .toContain(`qitem req-resumed-push was pushed from here to host '${ELSEWHERE}' earlier, and whether that push arrived there isn't known`);
+    expect(hub.creates).toHaveLength(1);
+    expect(forwarded).toEqual([]);
+  });
+
   it("a network request and its same-id retry are unchanged: one hub item, and the retry says where it stands", async () => {
     connect(SENDER);
     const first = await create({ hostId: ELSEWHERE, qitemId: "req-net-retry" });

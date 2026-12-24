@@ -38,9 +38,9 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
   send it again. When its message says this id was already sent from here another way (through the network, to a host
   that answered with its item, or staged for one), it's this same request: read it where the message says, and use a new
   id only for a different request.
-- **If a create's answer carries a `possible_duplicate` advisory,** it was sent, and its message names work it may
-  duplicate: an item already there under its id, or an earlier push of this id to a host, whose outcome isn't known.
-  Tell your person what it says, and don't send it again under a new id.
+- **If a create's answer carries a `possible_duplicate` advisory,** it names work this may duplicate: an item already
+  there under its id, or an earlier push of this id to a host, whose outcome isn't known. Whether this request was sent
+  is its `state` and message. Tell your person, and don't send it again under a new id.
 
 ## Following a request
 
@@ -78,7 +78,7 @@ this update recorded a timer (`parkTimerRecorded`). An attached app checks its i
 | `out_of_scope` | your connection's grant doesn't reach it | say so |
 | `createWarning`: `qitem_body_not_saved` | the id was an earlier request's; nothing new was sent | read the returned item; follow it if it's the same request, and use a new id only for a different request |
 | `qitem_id_reuse` | the id is taken by another item, or this request was already sent from here another way (the message says where) | choose a new id and send again; if it was already sent, read it where the message says instead |
-| `possible_duplicate` in a create's `advisories` | it was sent, and may duplicate the work its message names | tell your person; don't send it again under a new id |
+| `possible_duplicate` in a create's `advisories` | it names work this may duplicate; whether this request was sent is its `state` and message | tell your person; don't send it again under a new id |
 | `fair_use_retry_later` | a limit on new work held this create back, and this call wrote nothing | retry after `retryAfterSeconds` with the same id; work you already have continues. With `earlierAttempt: "unknown"`, an earlier try with this id may have landed: `rig_queue_show` it first |
 | a timeout, or an error after sending | the create's outcome is unknown | `rig_queue_show` that id first; retry only with the same id |
 | `requestsAdvisory` on a create | the recipient takes no requests, or whether it does is unknown | tell your person, and send it to someone else if they want |

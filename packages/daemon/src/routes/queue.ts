@@ -1723,9 +1723,18 @@ export function queueRoutes(opts: {
         ];
         const optionWords = notCarried.length > 0
           ? { optionsNotCarried: `Network requests carry only their body, summary and id, so these options aren't carried: ${notCarried.join("; ")}.` } : {};
-        // A push this may duplicate, as the check last read it (where the request was recorded, for a new one), unless the
-        // hub refused this request, so nothing went this way.
-        const pushAdvisory = earlierPush.advisory && result.state !== "refused" ? { advisories: [earlierPush.advisory] } : {};
+        // A push this may duplicate, read again now, unless the hub refused this request, so nothing went this way. A retry
+        // of a request already recorded here skips the check where requests are recorded, so a push noted or settled while
+        // the hub was asked would otherwise be missed. Only the advisory is rebuilt here: the request already stands, so
+        // nothing here refuses it. A note that can't be read now keeps what the check last read.
+        let latestPush = earlierPush.advisory;
+        try {
+          const pushed = hostForwardOf(getRepo(c).db, createId);
+          latestPush = pushed ? { code: "possible_duplicate", message: hostForwardAdvisory(pushed, hostRegisteredHere(c, pushed.host)) } : null;
+        } catch (err) {
+          console.warn(`[queue] The push note for ${String(createId)} couldn't be read again before answering, so the answer keeps what it read earlier: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const pushAdvisory = latestPush && result.state !== "refused" ? { advisories: [latestPush] } : {};
         return c.json({ ...result, network: { bindingId: networkRow.binding.id, networkId: networkRow.network, address: networkRow.address }, ...routeWords, ...optionWords,
           ...pushAdvisory }, 201);
       } catch (error) {
