@@ -537,3 +537,17 @@ test("asking again to add a workstream that exists sends its own code, so Studio
   assert.deepEqual(sent.map((b) => [b.id, b.code, b.by]), [["ops", "OPS", "advisor-lead@kernel"], ["docs", "DOCS", "advisor-lead@kernel"]]);
   assert.match(said[0], /Set up the Ops workstream \(ops, OPS\)/);
 });
+
+test("one journal per workstream in the front page's notes: today's, never the day before's late correction that falls in today's band", { skip }, () => {
+  const dir = tmp(), today = "2030-01-15", J = (date, at, title) => page({ kind: "journal", date, author: "core-lead@demo", workstream: "core", title, summary: title, at });
+  // Yesterday's journal, corrected one minute after yesterday's page closed (07:00 in Los Angeles is 15:00Z): inside today's band.
+  assert.ok(filePage(dir, J(DAY, `${DAY}T14:00:00Z`, "Core: all clear"), "journal", press).file);
+  assert.ok(filePage(dir, J(DAY, `${DAY}T15:01:00Z`, "Core: all clear, corrected"), "journal", press).file);
+  assert.ok(filePage(dir, J(today, `${today}T14:50:00Z`, "Core: one warning"), "journal", press).file);
+  const fp = draftFrontPage(dir, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press);
+  assert.deepEqual(fp.journals.map((j) => [j.id, j.date, j.title]), [["core", today, "Core: one warning"]], "today's journal for the core desk, with today's link");
+  // With no journal today, the late correction is still news on today's page.
+  const lone = tmp();
+  assert.ok(filePage(lone, J(DAY, `${DAY}T15:01:00Z`, "Core: all clear, corrected"), "journal", press).file);
+  assert.deepEqual(draftFrontPage(lone, { date: today, author: "top@demo", timeZone: "America/Los_Angeles", until: Date.parse(`${today}T15:00:00Z`) }, press).journals.map((j) => [j.id, j.date]), [["core", DAY]]);
+});

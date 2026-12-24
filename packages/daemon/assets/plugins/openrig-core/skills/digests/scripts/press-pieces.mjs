@@ -526,9 +526,15 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
   const inBand = (x) => { const t = Date.parse(x.at ?? ""); return Number.isFinite(t) && t > from && t <= to; };   // (from, to]: a piece at the cutoff is on one page
   const read = (d, sub) => readDay(pressDir, d, sub, press);
   const jd = [read(prev, "journals"), read(date, "journals")], pd = [read(prev, "posts"), read(date, "posts")];
-  const journals = jd.flatMap((r) => r.pieces).filter(inBand), posts = pd.flatMap((r) => r.pieces).filter(inBand);
-  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>.
-  const used = new Set(journals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
+  const inBandJournals = jd.flatMap((r) => r.pieces).filter(inBand), posts = pd.flatMap((r) => r.pieces).filter(inBand);
+  // One journal per workstream: the newest day's (this morning's over the day before's), then the newest written that day. The day
+  // before's journal corrected just after its own page closed falls in this band too, and must never stand beside today's, or in its place.
+  const desk = new Map();
+  for (const j of inBandJournals) { const had = desk.get(j.slug); if (!had || j.date > had.date || (j.date === had.date && Date.parse(j.at ?? "") > Date.parse(had.at ?? ""))) desk.set(j.slug, j); }
+  const journals = [...desk.values()];
+  // A journal's drewOn names its own day's posts by id and the day before's as <that day>/<id>. Every journal in the band counts, so a post
+  // the set-aside one used isn't told again as another post.
+  const used = new Set(inBandJournals.flatMap((x) => (x.drewOn ?? []).map((id) => (String(id).includes("/") ? String(id) : `${x.date}/${id}`))));
   const other = posts.filter((x) => !used.has(`${x.date}/${x.slug}`));
   // What's waiting on people: every open Needs you item (its title and workstream), plus any ref the band's pieces link that isn't open now.
   const byRef = new Map(open.map((n) => [n.ref, n]));
