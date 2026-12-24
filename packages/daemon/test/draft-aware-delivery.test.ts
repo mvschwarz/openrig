@@ -4,6 +4,7 @@ import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import nativePaste from "./fixtures/claude-paste-footer.json";
+import permissionFrames from "./fixtures/claude-permission-auto-mode.json";
 import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-enforcer.js";
@@ -740,6 +741,31 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(next.sent).not.toBe(true);
     expect(f.submissions).toEqual(["one line"]);
     expect(f.bodies.a).toBe("");
+  });
+
+  // A prompt that opens while a message is typed must not take its Enter (#5318), but the screen isn't read for it again
+  // on a seat the readiness check read idle. The guard's Enter on its own leftover starts a turn after that reading, and
+  // the turn can open a permission prompt: here Claude Code 2.1.316 draws one in place of the input box as this message
+  // is pasted. The send then says so, as for a busy seat.
+  it("a prompt that opens as the next message is pasted, after the guard submitted its own leftover, gets no Enter (#2429)", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    await leaveOwnPaste(f, "one line");
+    let prompt = false;
+    f.hooks.paste = () => { prompt = true; };
+    const snapshot = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+    const pane = vi.mocked(f.tmux.capturePaneContent).getMockImplementation()!;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => prompt
+      ? { screen: permissionFrames["2.1.316"], cursor: { x: 0, y: 0, width: 240, height: 60 }, inMode: false } : snapshot(...args));
+    vi.mocked(f.tmux.capturePaneContent).mockImplementation(async (...args) => prompt ? permissionFrames["2.1.316"] : pane(...args));
+    const readiness = vi.spyOn(f.transport as never as { classifySendReadiness: () => Promise<{ state: string }> }, "classifySendReadiness");
+    const next = await f.send("next-wake", "next work", { verify: false });
+    expect(readiness).toHaveBeenCalled();
+    for (const reading of readiness.mock.results) expect(await reading.value).toMatchObject({ state: "idle" });
+    expect(f.submissions).toEqual(["one line"]);
+    expect(f.writes.filter(write => write.startsWith("keys:"))).toHaveLength(1);
+    expect(next).toMatchObject({ ok: false, sent: true, inputPhase: "written", reason: "target_needs_input", ownPasteSubmitted: true,
+      activity: { state: "needs_input", reason: "permission_prompt" } });
+    readiness.mockRestore();
   });
 
   it.each(["a different label", "human input", "an unrecorded label"])("keeps the next wake held when its unreadable leftover isn't provably its own: %s (#2429)", async condition => {
