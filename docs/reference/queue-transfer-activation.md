@@ -1,10 +1,10 @@
 # Queue transfer activation (proposed)
 
-A [staged queue import](queue-transfer-staging.md) can be made runnable on a destination once the source has given the work up. This is the active transfer in [#3094](https://github.com/mvschwarz/openrig/issues/3094): contract §2.1 steps 5-9. Until `activate` runs, a staged archive changes nothing at the destination and restricts nothing at the source.
+A [staged queue import](queue-transfer-staging.md) can be made runnable on a destination once the source has given the work up. This is the active transfer in [#3094](https://github.com/mvschwarz/openrig/issues/3094): contract §2.1 steps 5-9. A staged archive alone changes nothing at the destination and restricts nothing at the source: `relinquish` restricts the source and `activate` makes the work runnable.
 
 ## Sequence
 
-Outside a managed seat, supply `--actor <name>` to each write command, including `activate` and `reconcile`; it does not carry over from earlier commands.
+Outside a managed seat, supply `--actor <name>` to each write command in this sequence, including `activate` and `reconcile`; it does not carry over from earlier commands.
 
 ```sh
 # destination
@@ -28,11 +28,11 @@ The order matters. An authorization binds the digest of the staged archive to on
 | `relinquish` | source daemon | ledger, fence, a receipt file |
 | `attest` | no daemon | a receipt file |
 | `activate <importId>` | destination daemon | live queue rows, a result file |
-| `reconcile` | source daemon | ledger, a report file |
-| `replay <file>` | either daemon | fence rows only, on the origin |
+| `reconcile` | source daemon | ledger, superseded source rows, a report file |
+| `replay <file>` | either daemon | ledger and fence rows on the origin; nothing on the destination |
 | `status` | either daemon | nothing |
 
-`authorize`, `attest` and `activate` take no `--host`: they run against the destination's daemon. `relinquish`, `reconcile`, `replay` and `status` accept `--host <registered host>`, which calls that host's daemon directly with its registered bearer, as the other queue verbs do. No verb chooses a host on its own.
+`authorize`, `attest` and `activate` take no `--host`: `authorize` and `activate` run against the destination's daemon, and `attest` against none. `relinquish`, `reconcile`, `replay` and `status` accept `--host <registered host>`, which calls that host's daemon directly with its registered bearer, as the other queue verbs do. No verb chooses a host on its own.
 
 An unreachable source replaces `relinquish` with `attest`, and `--intervention-kind operator-attestation` on `authorize`. The attestation says the source was isolated by the operator; its receipt reports the source's workflow state as unknown, because nothing could read it. Such a transfer cannot be reconciled afterwards: `reconcile` accepts only the result of an online handshake.
 
