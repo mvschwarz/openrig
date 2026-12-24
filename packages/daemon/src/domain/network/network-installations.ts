@@ -746,7 +746,7 @@ export class NetworkInstallationStore {
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
           // A stop or an archive of this seat, then another seat attached under the same name, can move the name while the
           // account answers. stillNamed gives the seat to bind, and the store checks the name still gives it as it writes.
-          const seat = this.stillNamed(session, nodeId, local);
+          const seat = this.stillNamed(session, nodeId, local, current);
           return bindings.create({ session: input.session, nodeId: seat, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
             token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
         } catch (error) {
@@ -801,8 +801,9 @@ export class NetworkInstallationStore {
   /** The seat a connect binds: the one its session name gives now, when that seat joins as `local`, the name the account
    *  was told. That's the seat the connect started with, or a new generation of it (its rig launched again with the same
    *  rig, pod and member names). Another seat is refused in words, and nothing is bound. A name that gives no seat now is
-   *  left to the bind, which refuses it as it always has. */
-  private stillNamed(session: string, nodeId: string, local: string): string {
+   *  left to the bind, which refuses it as it always has. The remedy names the enrollment this connect used when there are
+   *  several, since a bare connect would choose by the seat's latest connection instead. */
+  private stillNamed(session: string, nodeId: string, local: string, enrollment: NetworkInstallation): string {
     const now = resolveSessionNodeId(this.db, session);
     if (!now || now === nodeId) return nodeId;
     const named = networkLocalOf(this.db, now);
@@ -813,8 +814,11 @@ export class NetworkInstallationStore {
     const which = other ? `, ${other.logicalId.replace(/\./g, "-")}@${other.rig}` : "";
     // Its own current session name is offered only while it still gives this seat, so the remedy never connects the other.
     const current = currentSessionOf(this.db, nodeId);
+    const among = this.list();
+    // The selector compares by the listed record, so this connect's enrollment is taken from the same list.
+    const through = among.length > 1 ? ` --network ${selector(among.find((i) => i.id === enrollment.id) ?? enrollment, among)}` : "";
     const remedy = current && resolveSessionNodeId(this.db, current) === nodeId
-      ? `To connect ${local}, run rig network connect ${current}.` : "Connect the seat you mean by its current session name.";
+      ? `To connect ${local}, run rig network connect ${current}${through}.` : "Connect the seat you mean by its current session name.";
     throw new NetworkBindingError("seat_changed",
       `${local} wasn't connected: while the account answered, the session name ${session} moved to another seat here${which}, so nothing was bound. ${remedy}`, 409);
   }
