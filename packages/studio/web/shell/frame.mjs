@@ -200,7 +200,7 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
     + (iconBadge?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-icon-badge${iconBadge.on ? " checked" : ""}><span>${WORDS.iconBadge}</span></label>${iconBadge.why ? `<p class="st-mnote">${esc(iconBadge.why)}</p>` : ""}` : "")
-    + (needsAlerts?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-needs-alerts${needsAlerts.on ? " checked" : ""}><span>${WORDS.needsAlerts}</span></label>${needsAlerts.why ? `<p class="st-mnote">${esc(needsAlerts.why)}</p>` : ""}` : "")
+    + (needsAlerts?.supported ? `<label class="st-mswitch"><input type="checkbox" role="menuitemcheckbox" data-needs-alerts aria-label="${esc(WORDS.needsAlerts)}"${needsAlerts.on ? " checked" : ""}><span>${WORDS.needsAlerts}</span></label>${needsAlerts.why ? `<p class="st-mnote" data-needs-alerts-note>${esc(needsAlerts.why)}</p>` : ""}` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

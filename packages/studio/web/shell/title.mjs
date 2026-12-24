@@ -34,7 +34,7 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
   const doc = win.document, nav = win.navigator;
   const flag = (v) => { try { win.localStorage?.setItem(ICON_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false; try { on = win.localStorage?.getItem(ICON_ON) === "1"; } catch { /* as above */ }
-  let value = undefined, lastRead = 0, pending = null, gen = 0;
+  let value = undefined, lastRead = 0, pending = null, gen = 0, choice = 0;
   const supported = typeof nav?.setAppBadge === "function" && typeof nav?.clearAppBadge === "function";
 
   // apply() re-applies the last read (the switch turning on); apply(undefined) is a reset (a viewer change emptied the
@@ -69,9 +69,10 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
      *  (Notification permission on some macOS browsers); refused puts it back off, with the why. Turning it off clears the
      *  badge it had set — leaving it would outlive the choice. @param {boolean} v @returns {Promise<{ ok: boolean, why?: string }>} */
     setIconOn: async (v) => {
+      const seq = ++choice; const stale = () => seq !== choice;   // a later choice supersedes an in-flight permission ask
       // Every refusal leaves the choice off in both places — memory and storage — or a persisted "1" from
       // before would keep the switch checked through a refusal that never granted anything (and survive a reload).
-      const refuse = (why) => { on = false; flag("0"); return { ok: false, why }; };
+      const refuse = (why) => { if (stale()) return { ok: false, why: "" }; on = false; flag("0"); return { ok: false, why }; };
       if (!v) { on = false; flag("0"); try { await nav?.clearAppBadge?.(); } catch { /* already gone */ } return { ok: true }; }
       if (!supported) return refuse("This browser doesn't support an app-icon badge.");
       const set = () => nav.setAppBadge();
@@ -79,10 +80,15 @@ export function titleSync({ read, live, moves = movesNeeds, minMs = NEEDS_EVENT_
         if (e?.name === "NotAllowedError" && typeof win.Notification?.requestPermission === "function") {
           let asked; try { asked = await win.Notification.requestPermission(); } catch { asked = "denied"; }
           if (asked !== "granted") return refuse("The browser said no to the badge's permission, so it stays off.");
+          if (stale()) return { ok: false, why: "" };   // a later choice landed while the ask was out: the retry would re-mark the badge it already cleared
           try { await set(); } catch { return refuse("The browser refused the app-icon badge."); }
         } else return refuse("The browser refused the app-icon badge.");
       }
-      on = true; flag("1"); apply(); return { ok: true };
+      if (stale()) return { ok: false, why: "" };   // the choice changed while the permission ask was out: its answer commits nothing
+      on = true; flag("1");
+      if (titleAndIcon(value).icon.act === "keep") Promise.resolve(nav.clearAppBadge()).catch(() => {});   // a plain mark from the permission probe is not this page state
+      else apply();
+      return { ok: true };
     },
   };
 }

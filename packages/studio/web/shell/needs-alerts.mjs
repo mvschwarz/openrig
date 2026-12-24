@@ -2,7 +2,7 @@
 // seen set that makes one alert per item. The rules live in needs-alert.mjs (pure) and the triggers in needs-watch.mjs; this
 // module is the impure side that binds them to a page. A permission is asked exactly once — when the switch is turned on —
 // and a denied, unsupported or insecure platform leaves Studio exactly as it is, with the one-line why.
-import { alertable, seenKey } from "./needs-alert.mjs";
+import { alertable, seenKey, completeRead, countsAsYours } from "./needs-alert.mjs";
 import { keyOf } from "../places/needs/index.mjs";
 
 export const ALERTS_ON = "studio:needs-alerts";
@@ -29,7 +29,6 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
 
   const loadSeen = (v) => { try { const raw = JSON.parse(ls.getItem(seenKey(v)) ?? "null"); return raw && typeof raw === "object" ? new Map(Object.entries(raw).map(([k, at]) => [k, Number(at) || 0])) : null; } catch { return null; } };
   const saveSeen = (v, seen) => { try { ls.setItem(seenKey(v), JSON.stringify(Object.fromEntries(seen))); } catch { /* no storage: this page's set only */ } };
-  const clearSeen = (v) => { try { ls.removeItem(seenKey(v)); } catch { /* as above */ } };
 
   // The viewer state starts unknown on purpose: the first complete read after Studio opens (or reopens) is the baseline,
   // whether or not a person is chosen — the info read can land after the first items read — and navigation within Studio
@@ -89,12 +88,33 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       }
       if (stale()) return { ok: false, why: "" };
       on = true; why = ""; flag("1");
-      clearSeen(viewer());   // turning alerts on starts from a baseline, never replays the backlog
       watch.arm(true);
       // The baseline read is awaited, not fired and forgotten: "on" must mean the baseline is established (or the read
       // answered and failed, keeping nothing stored) — a check racing a subscriber's read made the first item's alert
-      // depend on microtask order.
-      try { readViewer = viewer(); const d = await read(); if (d != null) await check(d); } catch { /* the turn-on read is best effort */ }
+      // depend on microtask order. The baseline is a UNION, never a replacement: a sibling tab's stored acknowledgements
+      // for items no longer present survive the turn-on (re-alerting them here would be noise the person already
+      // dismissed elsewhere), while everything present ends up seen, so nothing alerts on this read either way.
+      try {
+        readViewer = viewer(); const d = await read();
+        if (d != null) {
+          const v = viewer();
+          if (readViewer === v) {
+            const union = () => {
+              if (!completeRead(d)) return;   // an incomplete read keeps whatever was stored, exactly as it was
+              const seen = loadSeen(v) ?? new Map();
+              for (const it of Array.isArray(d?.items) ? d.items : []) {
+                if (it?.layer !== "current" || !countsAsYours(it, v)) continue;
+                const k = keyOf(it);
+                if (k != null) seen.set(k, Date.now());
+              }
+              saveSeen(v, seen);
+              lastViewer = v;
+            };
+            if (nav.locks?.request) await nav.locks.request("openrig-needs-alert", union).catch(() => null);
+            else union();
+          }
+        }
+      } catch { /* the turn-on read is best effort */ }
       return { ok: true };
     },
     /** The viewed person changed hands: the next read is their baseline, not the last one's continuation — even over a

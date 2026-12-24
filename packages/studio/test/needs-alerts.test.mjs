@@ -285,3 +285,60 @@ test("an enable that settles after a later off stays off (a stale permission ans
   assert.equal(a.isOn(), false, "the off stands");
   assert.ok(!armed.includes(true), "the stale enable never re-arms");
 });
+
+test("turning alerts on unions the baseline: a sibling's acknowledgements survive, nothing alerts, and the next new item does", async () => {
+  const viewer = "a";
+  const starts = [], subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map();
+  store.set("openrig.needs.seen:a", JSON.stringify({ "gone/old": 123 }));   // a sibling tab's ack for an item this read no longer lists
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: (fn) => { starts.push(fn); return () => {}; } },
+    read: async () => ({ known: true, items: [{ id: "q1", layer: "current" }] }),
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  await a.setOn(true);
+  assert.equal(notifs.length, 0, "the turn-on baseline never alerts");
+  const seen = JSON.parse(store.get("openrig.needs.seen:a"));
+  assert.ok(seen["gone/old"], "the sibling's acknowledgement for the absent item survives the turn-on");
+  assert.equal(Object.keys(seen).length, 2, "everything present ends up seen alongside it");
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "an item that arrives after the turn-on alerts - the union left the set continuing, not re-baselining");
+});
+
+test("a read started for a person, landing after their change, writes nothing for the new person", async () => {
+  let viewer = "a";
+  const starts = [], subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map();
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: (fn) => { starts.push(fn); return () => {}; } },
+    read: async () => ({ known: true, items: [{ id: "q1", layer: "current" }] }),
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  await a.setOn(true);
+  assert.ok(store.has("openrig.needs.seen:a"), "the turn-on baseline stored a's set");
+  starts.forEach((fn) => fn());               // a read begins under a
+  viewer = "b"; a.reset();                    // the person changes while the read is out
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q9", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "no alerts from the stale response");
+  assert.ok(!store.has("openrig.needs.seen:b"), "the stale response is not consumed: no baseline write for b");
+  starts.forEach((fn) => fn());               // b's own read begins
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q9", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "b's first read is their baseline (silent)");
+  assert.ok(store.has("openrig.needs.seen:b"), "b's own read wrote their baseline");
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q9", layer: "current" }, { id: "q10", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "a new item under b alerts");
+});

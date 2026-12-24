@@ -63,3 +63,22 @@ test("a rejected badge-permission ask refuses with the why, never a hanging prom
   assert.match(r.why, /said no/);
   assert.equal(t.isOn(), false);
 });
+
+test("an icon enable that settles after a later off stays off (a stale permission answer commits nothing)", async () => {
+  let releaseAsk; const askGate = new Promise((r) => { releaseAsk = r; });
+  const calls = { set: 0, cleared: 0 };
+  const win = { document: { title: "OpenRig Studio" },
+    navigator: { setAppBadge: () => { calls.set++; return Promise.reject(Object.assign(new Error("no badge"), { name: "NotAllowedError" })); }, clearAppBadge: () => { calls.cleared++; return Promise.resolve(); } },
+    localStorage: { getItem: () => "0", setItem: () => {} },
+    Notification: { requestPermission: () => askGate } };
+  const t = titleSync({ read: async () => 3, live: null, win });
+  const enabling = t.setIconOn(true);   // the ask is out
+  const off = await t.setIconOn(false);  // a later off: the latest choice governs
+  assert.equal(off.ok, true);
+  releaseAsk("granted");                // the ask resolves granted anyway
+  const r = await enabling;
+  assert.deepEqual(r, { ok: false, why: "" }, "the stale enable reports a bare refusal, never a why");
+  assert.equal(t.isOn(), false, "the off stands");
+  assert.equal(calls.set, 1, "the refused probe only - the granted retry never re-marks the badge the off cleared");
+  assert.equal(calls.cleared, 1, "the off's own clear");
+});
