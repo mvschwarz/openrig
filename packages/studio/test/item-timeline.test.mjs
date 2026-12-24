@@ -186,9 +186,11 @@ test("a poll asks without the Timeline: no chain reads, and no Timeline in the a
 test("the item page's poll asks for the item without its Timeline", async () => {
   const { followItem } = await import("../web/places/work/index.mjs");
   const asked = [], ac = new AbortController();
+  // followItem unrefs its poll timer, so nothing else holds the event loop open: Node 22's runner would end the file mid-await.
+  const hold = setTimeout(() => {}, 10_000);
   await new Promise((done) => followItem(C, { open: true, state: "in-progress", updatedAt: "t1" },
     { api: async (p) => { asked.push(p); done(); return { item: { open: true, state: "in-progress", updatedAt: "t1" } }; } },
-    ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, everyMs: 1, maxMs: 1 }));
+    ac.signal, () => {}, { win: { document: { visibilityState: "visible" } }, everyMs: 1, maxMs: 1 })).finally(() => clearTimeout(hold));
   ac.abort();
   assert.equal(asked[0], `/api/places/work/item/${encodeURIComponent(C)}?timeline=0`);
 });
