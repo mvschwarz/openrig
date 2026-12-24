@@ -721,6 +721,10 @@ describe("rig seat status", () => {
       ["(saved): none", "(last launch, observed): unknown (that launch read --settings from a file OpenRig can't check); unknown whether it matches saved"], undefined],
     [{ saved: { state: "none" }, lastLaunch: { state: "unknown" }, matchesLastLaunch: null, notes: [] },
       ["(saved): none", "(last launch, observed): unknown; unknown whether it matches saved"], undefined],
+    [{ saved: { state: "none" }, lastLaunch: { state: "handwritten", names: ["hand", "made"] }, matchesLastLaunch: false, notes: ["The kept note."] },
+      ["(saved): none", '(last launch, observed): kept, not sent by OpenRig: "hand", "made"; differs from saved'], "  The kept note."],
+    [{ saved: { state: "recorded", names: ["github"] }, lastLaunch: { state: "handwritten" }, matchesLastLaunch: false, notes: [] },
+      ['(saved): "github"', "(last launch, observed): kept, not sent by OpenRig; differs from saved"], undefined],
   ])("prints a Claude seat's denied MCP servers, saved against last sent (%#)", async (claudeDeniedMcpServers, lines, note) => {
     const account = { summary: "Next launch: --permission-mode auto.", overrides: [], unknown: [], openRigAdds: { claudeAllow: [], claudeAsk: [], notes: [] }, controls: [] };
     // Status prints with the daemon's permission account, and without it from an older daemon.

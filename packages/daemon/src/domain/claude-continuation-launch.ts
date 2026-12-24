@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { basename } from "node:path";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
-import type { ClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
+import type { AppliedClaudeDeniedMcpServers, ClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { lastClaudeSettingsEntry, ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
 import { shellWords } from "../adapters/shell-quote.js";
 
@@ -12,7 +12,10 @@ import { shellWords } from "../adapters/shell-quote.js";
 export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
   /** What the running launch had that isn't carried: each unmapped option by name (never its value), and "positional
    *  startup input" for a prompt. */
-  dropped?: string[] }
+  dropped?: string[];
+  /** The applied-launch record's deny list for the Claude these arguments came from, which tells OpenRig's own
+   *  `deniedMcpServers` from a hand-written one. */
+  appliedDeniedMcpServers?: AppliedClaudeDeniedMcpServers }
 const exec = promisify(execFile);
 const identity = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--fork-session", "--from-pr"]);
 
@@ -77,19 +80,18 @@ function settingsValues(args: string[], seat?: ClaudeSettingsSeat): { at: number
   return found;
 }
 
-/** Sets one saved setting (null: none) in captured arguments, keeping every other key.
- *  Undefined for a foreign or changed settings file, whose contents OpenRig can't see or change. */
+/** Sets one saved setting (null: none) in the last --settings value of captured arguments, the only one Claude reads,
+ *  keeping every other key and every earlier value as captured. Undefined when that last one is a foreign or changed settings file, whose contents OpenRig can't see or change. */
 function withManagedSetting(args: string[], key: string, value: unknown | null, seat?: ClaudeSettingsSeat): string[] | undefined {
   const found = settingsValues(args, seat);
-  if (found.some(entry => !entry.value)) return undefined;
-  if (!found.length) return value !== null ? [...args, "--settings", JSON.stringify({ [key]: value })] : args;
+  const last = found.at(-1);
+  if (!last) return value !== null ? [...args, "--settings", JSON.stringify({ [key]: value })] : args;
+  if (!last.value) return undefined;
+  const rest = { ...last.value };
+  delete rest[key];
+  const json = JSON.stringify(value !== null ? { ...rest, [key]: value } : rest);
   const result = [...args];
-  found.forEach((entry, index) => {
-    const rest = { ...entry.value! };
-    delete rest[key];
-    const json = JSON.stringify(value !== null && index === found.length - 1 ? { ...rest, [key]: value } : rest);
-    if (entry.inline) result[entry.at] = `--settings=${json}`; else result[entry.at + 1] = json;
-  });
+  if (last.inline) result[last.at] = `--settings=${json}`; else result[last.at + 1] = json;
   return result;
 }
 
@@ -231,6 +233,23 @@ export function sentClaudeDeniedMcpServers(args: string[], seat?: ClaudeSettings
   return sent.map(entry => entry["serverName"] as string);
 }
 
+/** Whether a `deniedMcpServers` value is exactly these names as OpenRig writes them: no other field, entry or order. */
+function isWrittenList(sent: unknown, names: unknown): names is ClaudeDeniedMcpServers {
+  return Array.isArray(names) && JSON.stringify(sent) === JSON.stringify(names.map(serverName => ({ serverName })));
+}
+
+/** What to record for re-sent captured arguments: the names when they are exactly `record`, which OpenRig wrote, and
+ *  `handwritten` for any other key. Null for no key, undefined when a settings file makes it unknown. */
+export function appliedClaudeDeniedMcpServers(args: string[], seat?: ClaudeSettingsSeat, record?: AppliedClaudeDeniedMcpServers): AppliedClaudeDeniedMcpServers | undefined {
+  const found = settingsValues(args, seat).at(-1);
+  if (found && !found.value) return undefined;
+  const sent = sentManagedSetting(args, "deniedMcpServers", seat);
+  if (sent === null) return null;
+  if (isWrittenList(sent, record)) return record;
+  const names = sentClaudeDeniedMcpServers(args, seat);
+  return { handwritten: isWrittenList(sent, names) ? names : null };
+}
+
 function sentManagedSetting(args: string[], key: string, seat?: ClaudeSettingsSeat): unknown | null | undefined {
   // Claude reads only the last --settings value.
   const last = settingsValues(args, seat).at(-1);
@@ -281,7 +300,10 @@ export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefi
   const captured = withoutAllowRules(launch.args, replacedAllows, seat);
   const ruled = policy === undefined ? captured : withPermissions(captured, policy, seat) ?? captured;
   const withAuto = autoMode === undefined ? ruled : withManagedSetting(ruled, "autoMode", autoMode, seat) ?? ruled;
-  const args = deniedMcpServers === undefined ? withAuto : withManagedSetting(withAuto, "deniedMcpServers",
+  // With no saved list, only the list OpenRig itself sent is removed: a hand-written key stays as captured.
+  const keptDenied = deniedMcpServers === null
+    && !isWrittenList(sentManagedSetting(withAuto, "deniedMcpServers", seat), launch.appliedDeniedMcpServers);
+  const args = deniedMcpServers === undefined || keptDenied ? withAuto : withManagedSetting(withAuto, "deniedMcpServers",
     deniedMcpServers?.map(serverName => ({ serverName })) ?? null, seat) ?? withAuto;
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {

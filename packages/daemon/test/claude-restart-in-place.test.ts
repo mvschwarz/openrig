@@ -495,6 +495,16 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
     expect(store.readCurrent(w.node.id)?.value).toBe(result === "not-sent" ? "auto" : "acceptEdits");
   });
 
+  // The builder records a captured list as OpenRig's own only when it matches what the last launch sent.
+  it("gives the builder the denied MCP names the current record says were sent", async () => {
+    const w = world();
+    const generation = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    new AppliedLaunchObservationStore(w.db).recordGeneration(generation,
+      { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: ["claude-in-chrome", "serena"] });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(w.builds).toEqual([expect.objectContaining({ appliedDeniedMcpServers: ["claude-in-chrome", "serena"] })]);
+  });
+
   it("creates no observation when the restart launches without a prior record", async () => {
     const decision = { decision: "kept_custom", layer: "local", collectorAdded: false } as const;
     const w = world({ statusLineDecision: decision });

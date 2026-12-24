@@ -1436,7 +1436,7 @@ export class SeatLifecycleService {
       const to = value === null ? null : validateClaudeDeniedMcpServers(value);
       let persisted: PersistedEvent | null = null;
       const result = this.db.transaction(() => {
-        const row = this.db.prepare("SELECT claude_denied_mcp_servers_json FROM nodes WHERE id = ? AND runtime = 'claude-code'").get(seat.nodeId) as { claude_denied_mcp_servers_json: string | null } | undefined;
+        const row = this.db.prepare("SELECT claude_denied_mcp_servers_json, claude_mcp FROM nodes WHERE id = ? AND runtime = 'claude-code'").get(seat.nodeId) as { claude_denied_mcp_servers_json: string | null; claude_mcp: string | null } | undefined;
         if (!row) throw new Error("Seat runtime changed; denied MCP servers were not changed.");
         let from: unknown = null;
         try { from = readClaudeDeniedMcpServers(this.db, seat.nodeId) ?? null; }
@@ -1447,7 +1447,9 @@ export class SeatLifecycleService {
           persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_denied_mcp_servers_changed", rigId: seat.rigId,
             nodeId: seat.nodeId, from, to, actor, reason, effect: "future_launches_only" });
         }
-        return { ok: true as const, seat, from, to, changed, advisories: [] as string[],
+        // \`rig spec validate\`'s words for the same combination.
+        const advisories = to !== null && row.claude_mcp === "none" ? ["claude_mcp: none starts no MCP servers, so there is nothing to deny"] : [];
+        return { ok: true as const, seat, from, to, changed, advisories,
           effect: "The saved list applies at the next managed launch or resume. The current process and permission mode are unchanged." };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);

@@ -815,6 +815,7 @@ describe("StartupOrchestrator forkSource integration", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "forked",
+      claudeDeniedMcpServersLaunched: null,
     });
   });
 
@@ -872,7 +873,7 @@ describe("StartupOrchestrator forkSource integration", () => {
     const s = seed();
     const orch = createOrch();
     const result = await orch.startNode(makeInput(s));
-    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh", claudeDeniedMcpServersLaunched: null });
   });
 
   it("resume path (resumeToken set) is unchanged: continuityOutcome=resumed", async () => {
@@ -882,7 +883,7 @@ describe("StartupOrchestrator forkSource integration", () => {
       resumeToken: "stored-token-xyz",
       isRestore: true,
     }));
-    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "resumed" });
+    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "resumed", claudeDeniedMcpServersLaunched: null });
     expect(db.prepare("SELECT status, startup_status, resume_type, resume_token, resume_provenance FROM sessions WHERE id = ?").get(s.sessionId)).toEqual({
       status: "running", startup_status: "ready", resume_type: "claude_id",
       resume_token: "stored-token-xyz", resume_provenance: "scrape",

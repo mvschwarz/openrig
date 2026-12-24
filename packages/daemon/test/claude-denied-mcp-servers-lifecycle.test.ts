@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { RigExpansionService } from "../src/domain/rig-expansion-service.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -204,6 +205,39 @@ describe("saved denied MCP server names", () => {
     expect(status(names)).toMatchObject({ saved: { state: "unavailable" }, matchesLastLaunch: null, notes: [] });
   });
 
+  const keptNote = "The last launch kept a deniedMcpServers that OpenRig didn't send. A saved list replaces it at the next managed launch or resume.";
+  it.each([
+    ["with nothing saved", undefined, ["hand"], false],
+    ["with a different list saved", names, ["hand"], false],
+    ["with the same list saved", names, names, true],
+    ["with a saved list that can't be read", "unreadable", ["hand"], null],
+    ["without names", names, null, false],
+    ["without names and nothing saved", undefined, null, false],
+  ] as const)("status shows a kept hand-written list %s", async (_case, saved, kept, matches) => {
+    const f = fixture(), generation = f.sessions.currentOccupantTenure(f.claude.id)!.generationUuid;
+    if (Array.isArray(saved)) await f.update(saved);
+    if (saved === "unreadable") f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE id=?").run(f.claude.id);
+    new AppliedLaunchObservationStore(f.db).recordGeneration(generation,
+      { ...observeClaudePermission("--permission-mode auto"), claudeDeniedMcpServers: { handwritten: kept } } as never);
+    const shown = (new SeatStatusService({ rigRepo: f.rigRepo }).getStatus("dev-claude@deny-test") as unknown as
+      { status: { permissions: { claudeDeniedMcpServers?: unknown } } }).status.permissions.claudeDeniedMcpServers;
+    expect(shown).toMatchObject({ lastLaunch: kept ? { state: "handwritten", names: kept } : { state: "handwritten" },
+      matchesLastLaunch: matches, notes: matches === true ? [] : [keptNote] });
+    if (!kept) expect((shown as { lastLaunch: object }).lastLaunch).not.toHaveProperty("names");
+  });
+
+  it.each([
+    ["a list set on a seat with claude_mcp none", "none", names, ["claude_mcp: none starts no MCP servers, so there is nothing to deny"]],
+    ["a list cleared on a seat with claude_mcp none", "none", null, []],
+    ["a list set on a seat without claude_mcp", undefined, names, []],
+  ] as const)("advises on %s", async (_case, claudeMcp, list, advisories) => {
+    const f = fixture();
+    const node = f.rigRepo.addNode(f.claude.rigId, "dev.quiet", { runtime: "claude-code", cwd: "/project", ...(claudeMcp ? { claudeMcp } : {}) });
+    f.sessions.updateStatus(f.sessions.registerSession(node.id, "dev-quiet@deny-test").id, "running");
+    if (list === null) await f.update(names, "dev-quiet@deny-test");
+    expect(await f.update(list, "dev-quiet@deny-test")).toMatchObject({ ok: true, changed: true, advisories });
+  });
+
   it("status shows no list for a seat on another runtime", async () => {
     const f = fixture();
     await f.update(names);
@@ -389,24 +423,106 @@ describe("saved denied MCP server names", () => {
     const retry = (list: string[] | undefined, changed: Record<string, unknown> = {}) => setup.app.request(`/api/rigs/${rig.id}/nodes/dev.impl/launch`, { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ retryStartupFrom: { member: { ...member(list), ...changed }, rigRoot: root } }) });
     const stored = () => (db.prepare("SELECT claude_denied_mcp_servers_json AS json FROM nodes WHERE rig_id = ? AND logical_id = 'dev.impl'").get(rig.id) as { json: string | null }).json;
-    return { db, retry, stored, launchHarness };
+    const save = (list: string[] | null) => db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json=? WHERE rig_id = ? AND logical_id = 'dev.impl'")
+      .run(list ? JSON.stringify(list) : null, rig.id);
+    return { db, retry, stored, save, launchHarness, adapter, tmux };
   }
 
+  const retryAdvice = "`rig seat set-permissions dev-impl@retry-denied --denied-mcp-servers <names...> --reason \"<why>\"`";
+  const keptSaved = `The retry kept this seat's saved claude_denied_mcp_servers, which differs from the member's. To change it on purpose, run ${retryAdvice} or \`rig seat set-permissions dev-impl@retry-denied --clear-denied-mcp-servers --reason "<why>"\`.`;
+  const noneSaved = `This seat has no saved claude_denied_mcp_servers, so the retry launched without the member's list and did not save it. To set it on purpose, run ${retryAdvice}.`;
+  const retryWarnings = (body: { warnings?: string[] }) => (body.warnings ?? [])
+    .filter(warning => warning.includes("saved claude_denied_mcp_servers"));
+  const given = (f: { launchHarness: ReturnType<typeof vi.fn> }) => (f.launchHarness.mock.calls[0]![0] as { claudeDeniedMcpServers?: unknown }).claudeDeniedMcpServers;
+
   it.each([
-    ["a different list", names, ["slack"]],
-    ["no list while one is saved", names, undefined],
-    ["a list while none is saved", undefined, names],
-    ["the same names in another order", names, [...names].reverse()],
-  ])("refuses a first-start retry given %s", async (_case, saved, given) => {
+    ["a different list", names, ["slack"], [keptSaved]],
+    ["no list while one is saved", names, undefined, [keptSaved]],
+    ["a list while none is saved", undefined, names, [noneSaved]],
+    ["the same names in another order", names, [...names].reverse(), [keptSaved]],
+    ["the same list", names, names, []],
+    ["no list while none is saved", undefined, undefined, []],
+  ])("retries a first start given %s with the saved list, and says when they differ", async (_case, saved, member, warnings) => {
     try {
       const f = await failedFirstStart(saved);
       const before = f.stored();
-      const response = await f.retry(given);
-      expect(await response.json()).toMatchObject({ code: "first_start_retry_refused",
-        message: "Member source disagrees with the retained seat identity or policy." });
-      expect(f.launchHarness).not.toHaveBeenCalled();
+      const response = await f.retry(member);
+      expect(response.status, await response.clone().text()).toBe(201);
+      expect(given(f)).toEqual(saved);
       expect(f.stored()).toBe(before);
+      expect(retryWarnings(await response.json() as never)).toEqual(warnings);
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ["a different list", ["slack"], (launch: string[]) => [...launch, keptSaved]],
+    ["the same list", names, (launch: string[]) => launch],
+  ])("keeps the launch's own warnings on a retry given %s", async (_case, member, expected) => {
+    try {
+      const f = await failedFirstStart(names);
+      f.launchHarness.mockImplementationOnce(async () => ({ ok: true as const, warnings: ["a launch warning"] }));
+      const response = await f.retry(member);
+      expect(response.status, await response.clone().text()).toBe(201);
+      // The fixture's own advisories are dropped, and the event id the daemon puts before a launch's warning.
+      const own = (await response.json() as { warnings?: string[] }).warnings!
+        .filter(warning => !/team_skills_need_claude|Startup submission unverified/.test(warning))
+        .map(warning => warning.replace(/^[0-9A-Z]{26}: /, ""));
+      expect(own).toEqual(expected(["a launch warning"]));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("answers a retry whose launch fails with the launch's status as its code", async () => {
+    try {
+      const f = await failedFirstStart(names);
+      f.launchHarness.mockImplementationOnce(async () => ({ ok: false as const, error: "no Claude here" }) as never);
+      const response = await f.retry(names);
+      expect(await response.json()).toMatchObject({ ok: false, code: "failed" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ["to the member's list while the session is checked", names, ["slack"], "probe", ["slack"], ["slack"], []],
+    ["away from the member's list while the session is checked", names, names, "probe", ["slack"], ["slack"], [keptSaved]],
+    ["to the member's list during the launch", names, ["slack"], "launch", ["slack"], names, [keptSaved]],
+    ["away from the member's list during the launch", names, names, "launch", ["slack"], names, []],
+  ] as const)("compares the list the retry launched with when it is changed %s", async (_case, saved, member, when, changed, launched, warnings) => {
+    try {
+      const f = await failedFirstStart([...saved]);
+      const change = () => { f.save([...changed]); };
+      if (when === "probe") f.tmux.probeSession = vi.fn(async () => { change(); return { state: "absent" as const }; });
+      else f.launchHarness.mockImplementationOnce(async () => { change(); return { ok: true as const }; });
+      const response = await f.retry([...member]);
+      expect(response.status, await response.clone().text()).toBe(201);
+      expect(given(f)).toEqual(launched);
+      expect(f.stored()).toBe(JSON.stringify(changed));
+      expect(retryWarnings(await response.json() as never)).toEqual(warnings);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  type Failure = "attention" | "failed launch" | "failed readiness" | "failed record";
+  it.each([
+    ["attention", ["slack"], 409, "harness needs a person", true],
+    ["attention", names, 409, "harness needs a person", false],
+    ["failed launch", ["slack"], null, "Harness launch failed: no binary", false],
+    ["failed readiness", ["slack"], null, "Readiness check error: pane gone", true],
+    ["failed record", ["slack"], null, "record failed", true],
+  ] as [Failure, string[], number | null, string, boolean][])("a retry that ends in %s with member list %j says what it launched with", async (failure, member, status, error, warned) => {
+    const record = failure === "failed record"
+      ? vi.spyOn(StartupOrchestrator.prototype as never, "recordClaudeLaunch" as never).mockImplementation((async () => { throw new Error("record failed"); }) as never)
+      : undefined;
+    try {
+      const f = await failedFirstStart(names);
+      if (failure === "attention") f.launchHarness.mockResolvedValueOnce({ ok: false, recovery: "attention_required", error: "harness needs a person" } as never);
+      if (failure === "failed launch") f.launchHarness.mockResolvedValueOnce({ ok: false, error: "no binary" } as never);
+      if (failure === "failed readiness") f.adapter.checkReady = async () => { throw new Error("pane gone"); };
+      const response = await f.retry(member);
+      const body = await response.json() as { code?: string; message?: string };
+      expect(response.status).not.toBe(201);
+      if (status) expect(response.status).toBe(status);
+      expect(body.message).toContain(error);
+      if (warned) expect(body.message).toContain(keptSaved);
+      else expect(body.message).not.toContain("claude_denied_mcp_servers");
+    } finally { record?.mockRestore(); vi.unstubAllEnvs(); }
   });
 
   it("still refuses a first-start retry whose process limit differs, though the list matches", async () => {
@@ -422,12 +538,19 @@ describe("saved denied MCP server names", () => {
   it("retries a seat whose saved list can't be read, without comparing or replacing it", async () => {
     try {
       const f = await failedFirstStart(names);
+      // The adapter repeats the unreadable message it is given, as the real one does.
+      f.launchHarness.mockImplementationOnce((async (binding: { claudeDeniedMcpServers?: { unreadable?: string } }) =>
+        ({ ok: true as const, warnings: [binding.claudeDeniedMcpServers!.unreadable!] })) as never);
       f.db.pragma("ignore_check_constraints = ON");
       f.db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json='broken' WHERE logical_id='dev.impl'").run();
       const response = await f.retry(["slack"]);
       expect(response.status, await response.clone().text()).toBe(201);
       expect(f.launchHarness.mock.calls[0]![0]).toMatchObject({ claudeDeniedMcpServers: { unreadable: expect.stringContaining("claude_denied_mcp_servers can't be read") } });
       expect(f.stored()).toBe("broken");
+      const { warnings } = await response.json() as { warnings: string[] };
+      expect(warnings.join(" ")).toContain("claude_denied_mcp_servers can't be read");
+      expect(warnings).not.toContain(keptSaved);
+      expect(warnings).not.toContain(noneSaved);
     } finally { vi.unstubAllEnvs(); }
   });
 });

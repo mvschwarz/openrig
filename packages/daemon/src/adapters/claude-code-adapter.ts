@@ -1,7 +1,7 @@
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
@@ -42,7 +42,7 @@ import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.
 import { claudeStrictTrustRoot } from "../domain/claude-git-trust-root.js";
 import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
-import { claudeDeniedMcpServersForLaunch, type AppliedClaudeDeniedMcpServers } from "../domain/claude-denied-mcp-servers.js";
+import { claudeDeniedMcpServersForLaunch, keptClaudeDeniedMcpServersWarning, type AppliedClaudeDeniedMcpServers } from "../domain/claude-denied-mcp-servers.js";
 import { automaticPermissionFallbackWarning, NativePermissionSupportUnavailable, unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { seatStartExecutable, type ClaudeLaunchRecord } from "../domain/claude-launch-record.js";
@@ -765,7 +765,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = sentNative ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const sentDenied = sentNative ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
+    // Captured arguments sent again can hold a key OpenRig didn't send, which is recorded as such.
+    const sentDenied = continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedMcpServers.names)
+      : sentNative ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
+    if (sentDenied && "handwritten" in sentDenied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(opts.name, !!deniedMcpServers.warning));
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
     const launchApplied = appliedWith(sentAutoMode === undefined ? { unknown: "settings_file" } : sentAutoMode,
       sentDenied === undefined ? { unknown: "settings_file" } : sentDenied);
@@ -825,7 +828,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  launch of this seat. No saved choice is laid over the arguments. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string;
+    /** The current occupant's recorded deny list, for what a fallback records. */
+    appliedDeniedMcpServers?: AppliedClaudeDeniedMcpServers }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: import("../domain/types.js").StatusLineDecision | null; appliedLaunch?: import("../domain/permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const session = binding.tmuxSession;
     const warnings: string[] = [];
@@ -874,7 +879,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (fellBack) {
       const autoMode = sentClaudeAutoMode(nativeArgs, settingsSeat);
-      const denied = sentClaudeDeniedMcpServers(nativeArgs, settingsSeat);
+      const denied = appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, opts.appliedDeniedMcpServers);
       appliedLaunch = { ...observeClaudePermission(claudePostureFlag(process.env, binding.launchPosture)),
         claudeAutoMode: autoMode === undefined ? { unknown: "settings_file" } : autoMode,
         claudeDeniedMcpServers: denied === undefined ? { unknown: "settings_file" } : denied };

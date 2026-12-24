@@ -426,11 +426,18 @@ back to Claude.
   worked in our terminal checks on 2.1.331 and 2.1.357; other session types weren't checked.
 - **Clearing only stops the list.** `--clear-denied-mcp-servers` only stops OpenRig passing a list.
 - **The saved record decides.** A relaunch that keeps the conversation reuses the running Claude's
-  settings, but a `deniedMcpServers` added to them by hand is replaced by the saved list, or removed
-  when none is saved. There is one exception. When a relaunch keeps a `--settings` file that isn't
-  OpenRig's own, or that changed since OpenRig wrote it, OpenRig can't replace or remove that file's
-  `deniedMcpServers`. It warns, and `rig seat status` shows the sent list as unknown until the next
-  ordinary launch.
+  arguments. OpenRig sets or removes `deniedMcpServers` in the last `--settings` value only, which is
+  the only one Claude reads. A saved list replaces the whole key there, including entries added by
+  hand with `serverUrl` or `serverCommand`. With no saved list, OpenRig removes only the list it sent
+  itself: a `deniedMcpServers` written by hand is kept with a warning, so clearing a list that was
+  never saved doesn't remove it. There is one exception. When that last `--settings` is a file that
+  isn't OpenRig's own, or that changed since OpenRig wrote it, OpenRig can't replace or remove the
+  file's `deniedMcpServers`. It warns, and `rig seat status` shows the sent list as unknown until the
+  next ordinary launch.
+- **A first-start retry keeps the saved list.** It launches with the seat's saved list, doesn't save
+  the member's, and warns when the two differ.
+- **`claude_mcp: none` leaves nothing to deny.** `rig spec validate` says so, and so does
+  `rig seat set-permissions` when it saves a list on such a seat.
 - **An in-place restart doesn't apply a new list.** `rig seat restart --keep-conversation` reuses
   the launch-time arguments. `rig seat status` shows the saved list and the list the current
   occupant's launch sent, so the two differ until the next managed launch or restore.

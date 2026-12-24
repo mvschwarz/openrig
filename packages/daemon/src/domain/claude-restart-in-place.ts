@@ -1,4 +1,5 @@
 import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import type { AppliedClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import type { StatusLineDecision } from "./types.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -50,7 +51,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string; appliedDeniedMcpServers?: AppliedClaudeDeniedMcpServers }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[]; statusLineDecision?: StatusLineDecision | null; appliedLaunch?: import("./permission-drift.js").AppliedLaunchObservation } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -398,7 +399,8 @@ export class ClaudeInPlaceRestart {
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}),
+      appliedDeniedMcpServers: new AppliedLaunchObservationStore(this.deps.db).readCurrent(target.seat.nodeId)?.claudeDeniedMcpServers });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }

@@ -1,7 +1,9 @@
 import type Database from "better-sqlite3";
 
 export type ClaudeDeniedMcpServers = string[];
-export type AppliedClaudeDeniedMcpServers = ClaudeDeniedMcpServers | null | { unknown: "settings_file" };
+/** What a launch sent. `handwritten` is a key OpenRig didn't send and a relaunch kept (its names, or null when an entry
+ *  holds more than a serverName), so that a later relaunch doesn't take it for OpenRig's own and remove it. */
+export type AppliedClaudeDeniedMcpServers = ClaudeDeniedMcpServers | null | { unknown: "settings_file" } | { handwritten: string[] | null };
 export interface UnreadableClaudeDeniedMcpServers { unreadable: string }
 export type ClaudeDeniedMcpServersChoice = ClaudeDeniedMcpServers | UnreadableClaudeDeniedMcpServers;
 
@@ -24,6 +26,11 @@ export function claudeDeniedMcpServersForLaunch(choice: ClaudeDeniedMcpServersCh
   return { names: choice };
 }
 
+export function keptClaudeDeniedMcpServersWarning(seat: string, unreadable: boolean): string {
+  const saved = unreadable ? "this seat's saved claude_denied_mcp_servers can't be read" : "this seat has no saved claude_denied_mcp_servers";
+  return `The running Claude's --settings has a deniedMcpServers that OpenRig didn't send, and ${saved}, so the relaunch kept it. To replace it, run \`rig seat set-permissions ${seat} --denied-mcp-servers <names...> --reason "<why>"\`.`;
+}
+
 export function readClaudeDeniedMcpServers(db: Database.Database, nodeId: string): ClaudeDeniedMcpServers | undefined {
   let seat = nodeId;
   try {
@@ -42,7 +49,8 @@ export function readClaudeDeniedMcpServersForLaunch(db: Database.Database, nodeI
 
 export interface ClaudeDeniedMcpServersStatus {
   saved: { state: "recorded"; names: string[] } | { state: "none" } | { state: "unavailable"; error: string };
-  lastLaunch: { state: "sent"; names: string[] } | { state: "none" } | { state: "unknown"; reason?: "settings_file" };
+  lastLaunch: { state: "sent"; names: string[] } | { state: "none" } | { state: "unknown"; reason?: "settings_file" }
+    | { state: "handwritten"; names?: string[] };
   matchesLastLaunch: boolean | null;
   notes: string[];
 }
@@ -55,11 +63,17 @@ export function claudeDeniedMcpServersStatus(db: Database.Database, nodeId: stri
     saved = names === undefined ? { state: "none" } : { state: "recorded", names };
   } catch (error) { saved = { state: "unavailable", error: (error as Error).message }; }
   const lastLaunch: ClaudeDeniedMcpServersStatus["lastLaunch"] = applied === undefined ? { state: "unknown" }
-    : applied === null ? { state: "none" } : "unknown" in applied ? { state: "unknown", reason: applied.unknown } : { state: "sent", names: applied };
-  if (saved.state === "none" && lastLaunch.state !== "sent" && !(lastLaunch.state === "unknown" && lastLaunch.reason)) return undefined;
+    : applied === null ? { state: "none" } : Array.isArray(applied) ? { state: "sent", names: applied }
+      : "unknown" in applied ? { state: "unknown", reason: applied.unknown }
+        : { state: "handwritten", ...(applied.handwritten ? { names: applied.handwritten } : {}) };
+  if (saved.state === "none" && (lastLaunch.state === "none" || (lastLaunch.state === "unknown" && !lastLaunch.reason))) return undefined;
   const matchesLastLaunch = saved.state === "unavailable" || lastLaunch.state === "unknown" ? null
-    : JSON.stringify(saved.state === "recorded" ? saved.names : null) === JSON.stringify(lastLaunch.state === "sent" ? lastLaunch.names : null);
+    // A kept key is never the absence of a list, so with nothing saved it doesn't match.
+    : lastLaunch.state === "handwritten" ? saved.state === "recorded" && JSON.stringify(saved.names) === JSON.stringify(lastLaunch.names)
+      : JSON.stringify(saved.state === "recorded" ? saved.names : null) === JSON.stringify(lastLaunch.state === "sent" ? lastLaunch.names : null);
   const notes: string[] = [];
-  if (matchesLastLaunch === false) notes.push("The saved list differs from the last launch's; it applies at the next managed launch or resume.");
+  if (lastLaunch.state === "handwritten") {
+    if (matchesLastLaunch !== true) notes.push("The last launch kept a deniedMcpServers that OpenRig didn't send. A saved list replaces it at the next managed launch or resume.");
+  } else if (matchesLastLaunch === false) notes.push("The saved list differs from the last launch's; it applies at the next managed launch or resume.");
   return { saved, lastLaunch, matchesLastLaunch, notes };
 }

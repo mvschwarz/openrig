@@ -348,7 +348,7 @@ import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { planProjection, projectionRejections, claudeConflictTargetPath, projectionConflictWarnings, filterProtectedProjections, isClaudeFragmentEntry,
   type ProjectionPlan, type ResolveClaudeFragments } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
-import { StartupOrchestrator } from "./startup-orchestrator.js";
+import { StartupOrchestrator, type StartupResult } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
 import { PodRepository } from "./pod-repository.js";
 import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
@@ -1536,15 +1536,11 @@ export class PodRigInstantiator {
     // #3253: a stored limit that can't be read is not compared, and the retry never writes over it (not even with `{}`):
     // it stays as stored, and the launch reports it `process_limits_invalid`.
     const limitsReadable = !node.processLimitsError;
-    // The same holds for a saved deny list: one that can't be read is not compared, and the launch reports it.
-    const savedDenied = readClaudeDeniedMcpServersForLaunch(this.db, nodeId);
-    const deniedReadable = savedDenied === undefined || Array.isArray(savedDenied);
     if (`${pod.id}.${member.id}` !== node.logicalId || !same(member.agentRef, node.agentRef) || !same(member.profile, node.profile)
       || !same(member.runtime, node.runtime) || !same(member.role, node.role) || !same(member.label, node.label) || !same(member.codexConfigProfile, node.codexConfigProfile)
       || !same(member.permissionPolicy, node.permissionPolicy) || !same(member.claudeMcp, node.claudeMcp)
       || !same(member.claudeRemoteControl, node.claudeRemoteControl) || !sameLaunchWrapper(member.launchWrapper, node.launchWrapper)
-      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))
-      || (deniedReadable && JSON.stringify(member.claudeDeniedMcpServers) !== JSON.stringify(savedDenied))) return refuse("Member source disagrees with the retained seat identity or policy.");
+      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))) return refuse("Member source disagrees with the retained seat identity or policy.");
     const resolved = resolveAgentRef(member.agentRef, rigRoot, this.deps.fsOps);
     if (!resolved.ok) return refuse(resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error);
     if (!node.resolvedSpecHash || resolved.resolved.hash !== node.resolvedSpecHash) return refuse("Agent source hash differs from the failed first start.");
@@ -1577,8 +1573,17 @@ export class PodRigInstantiator {
     const launchMember = limitsReadable ? member : { ...member, processLimits: undefined };
     const result = await this.launchExistingAgentMember({ rigId, nodeId, qualifiedId: node.logicalId, rigSpec, rigRoot, pod, member: launchMember,
       resolveResult: resolved, configResult: launchConfig, keepRecordedAdditions: true, createCwd: true });
+    // The launch takes the saved deny list, not the member's, so a difference is said, from what the launch was given: the
+    // saved list can change at any point here. An unreadable one has the launch's own warning.
+    const launched = result.claudeDeniedMcpServersLaunched;
+    const deniedNotice = launched === undefined || (launched !== null && !Array.isArray(launched))
+      || JSON.stringify(member.claudeDeniedMcpServers) === JSON.stringify(launched ?? undefined) ? undefined
+      : launched ? `The retry kept this seat's saved claude_denied_mcp_servers, which differs from the member's. To change it on purpose, run \`rig seat set-permissions ${result.sessionName} --denied-mcp-servers <names...> --reason "<why>"\` or \`rig seat set-permissions ${result.sessionName} --clear-denied-mcp-servers --reason "<why>"\`.`
+        : `This seat has no saved claude_denied_mcp_servers, so the retry launched without the member's list and did not save it. To set it on purpose, run \`rig seat set-permissions ${result.sessionName} --denied-mcp-servers <names...> --reason "<why>"\`.`;
     if (result.status !== "launched") {
-      return { ok: false, code: result.code ?? result.status, message: result.error ?? "First-start retry did not reach readiness.",
+      // The CLI prints only the message of a refusal, so a harness that did launch is reported there.
+      const message = result.error ?? "First-start retry did not reach readiness.";
+      return { ok: false, code: result.code ?? result.status, message: deniedNotice ? `${message} ${deniedNotice}` : message,
         ...(result.retryable !== undefined ? { retryable: result.retryable } : {}),
         ...(result.processLimits ? { processLimits: result.processLimits } : {}) };
     }
@@ -1586,7 +1591,8 @@ export class PodRigInstantiator {
     // #3395: the retry launches from the seat's stored settings (the fragment can't carry `pool`), so a stored pool
     // block that can't be used is reported from the node, as the first start does.
     const warnings = [...agentSpecAdvisoryWarnings(node.logicalId, resolved),
-      ...storedPoolAdvisories(node.logicalId, this.deps.rigRepo.getNodePool(nodeId)), ...(result.warnings ?? [])];
+      ...storedPoolAdvisories(node.logicalId, this.deps.rigRepo.getNodePool(nodeId)), ...(result.warnings ?? []),
+      ...(deniedNotice ? [deniedNotice] : [])];
     return { ok: true, rigId, nodeId, logicalId: node.logicalId, status: "launched", sessionName: result.sessionName, warnings: warnings.length ? warnings : result.warnings };
   }
 
@@ -2872,7 +2878,8 @@ export class PodRigInstantiator {
     /** The selected retained terminal name, paired with keepPane. */
     sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
-    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true }> {
+    retryable?: boolean; processLimits?: LaunchLimits; seatCatalogScanned?: true;
+    claudeDeniedMcpServersLaunched?: StartupResult["claudeDeniedMcpServersLaunched"] }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingAgentMember(input));
@@ -3351,6 +3358,8 @@ export class PodRigInstantiator {
     }
     // #4475: said to the caller too, so a restore's delegated fresh launch drops its own early notes on the same rule.
     const scanned = startupResult.seatCatalogScanned ? { seatCatalogScanned: true as const } : {};
+    const denied = startupResult.claudeDeniedMcpServersLaunched !== undefined
+      ? { claudeDeniedMcpServersLaunched: startupResult.claudeDeniedMcpServersLaunched } : {};
 
     // Bump fork_count only on launch success. lastUsedAt already
     // updated optimistically in the agent_image dispatch branch above.
@@ -3392,7 +3401,7 @@ export class PodRigInstantiator {
     if (startupResult.ok) {
       return {
         status: "launched",
-        sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
+        sessionName: canonicalSessionName, ...limitsNotice, ...scanned, ...denied,
         warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
       };
     }
@@ -3400,7 +3409,7 @@ export class PodRigInstantiator {
       status: startupResult.startupStatus === "attention_required" ? "attention_required" : "failed",
       error: startupResult.errors.join("; "),
       evidence: startupResult.evidence,
-      sessionName: canonicalSessionName, ...limitsNotice, ...scanned,
+      sessionName: canonicalSessionName, ...limitsNotice, ...scanned, ...denied,
       warnings: startupResult.warnings?.length ? [...(launchResult.warnings ?? []), ...startupResult.warnings] : launchResult.warnings,
     };
   }

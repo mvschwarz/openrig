@@ -1,7 +1,7 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, appliedClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
-import { claudeDeniedMcpServersForLaunch, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
+import { claudeDeniedMcpServersForLaunch, keptClaudeDeniedMcpServersWarning, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
@@ -213,7 +213,10 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const sentDenied = managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
+    // Captured arguments sent again can hold a key OpenRig didn't send, which is recorded as such.
+    const sentDenied = continuation?.args && sentNative ? appliedClaudeDeniedMcpServers(nativeArgs, settingsSeat, deniedMcpServers.names)
+      : managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
+    if (sentDenied && "handwritten" in sentDenied) tokenWarnings.push(keptClaudeDeniedMcpServersWarning(tmuxSessionName, !!deniedMcpServers.warning));
     if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
     const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}),
       claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,

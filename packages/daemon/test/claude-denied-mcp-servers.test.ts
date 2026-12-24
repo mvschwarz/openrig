@@ -4,7 +4,7 @@ import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/clau
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
-import { resumedClaudeArguments, sentClaudeDeniedMcpServers } from "../src/domain/claude-continuation-launch.js";
+import { resumedClaudeArguments, sentClaudeAutoMode, sentClaudeDeniedMcpServers } from "../src/domain/claude-continuation-launch.js";
 
 const names = ["claude.ai Gmail", "github"];
 const rig = (runtime: string, list: unknown, mcp?: string) => ({
@@ -96,7 +96,7 @@ describe("a Claude seat's denied MCP servers", () => {
     const launch = { args: ["--settings", JSON.stringify({ keep: true, deniedMcpServers: [{ serverName: "old" }] })], warnings: [] };
     const withList = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], names);
     expect(settings(withList)).toEqual({ keep: true, deniedMcpServers: names.map(serverName => ({ serverName })) });
-    const cleared = resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], null);
+    const cleared = resumedClaudeArguments({ ...launch, appliedDeniedMcpServers: ["old"] } as never, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], null);
     expect(settings(cleared)).toEqual({ keep: true });
     const file = { args: ["--settings", "/tmp/foreign-settings.json"], warnings: [] };
     expect(resumedClaudeArguments(file, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], names))
@@ -108,15 +108,54 @@ describe("a Claude seat's denied MCP servers", () => {
     expect(settings(resumedClaudeArguments(launch, [], "same"))).toEqual({ keep: true, deniedMcpServers: [{ serverName: "old" }] });
   });
 
-  it("puts the list in the last of two settings values, and in a new one when there is none", () => {
+  it("changes only the last of two settings values, and adds one when there is none", () => {
     const args = (launch: string[], list: string[] | null) =>
       resumedClaudeArguments({ args: launch, warnings: [] }, [], "same", undefined, undefined, undefined, undefined, undefined, [], [], list);
     const two = args(["--settings", JSON.stringify({ first: 1, deniedMcpServers: [{ serverName: "old" }] }), `--settings=${JSON.stringify({ second: 2 })}`], names);
-    expect(JSON.parse(two[1]!)).toEqual({ first: 1 });
+    expect(two[1]).toBe(JSON.stringify({ first: 1, deniedMcpServers: [{ serverName: "old" }] }));
     expect(JSON.parse(two[2]!.slice("--settings=".length))).toEqual({ second: 2, deniedMcpServers: names.map(serverName => ({ serverName })) });
     expect(sentClaudeDeniedMcpServers(two)).toEqual(names);
     expect(settings(args(["--model", "opus"], names))).toEqual({ deniedMcpServers: names.map(serverName => ({ serverName })) });
     expect(args(["--model", "opus"], null)).toEqual(["--model", "opus", "--resume", "same"]);
+    // Clearing a setting that no --settings holds adds none.
+    expect(resumedClaudeArguments({ args: ["--model", "opus"], warnings: [] }, [], "same", undefined, undefined, null))
+      .toEqual(["--model", "opus", "--resume", "same"]);
+  });
+
+  const managedKeys = [
+    { key: "deniedMcpServers", old: [{ serverName: "old" }], next: names.map(serverName => ({ serverName })),
+      write: (args: string[], set: boolean) => resumedClaudeArguments({ args, warnings: [], appliedDeniedMcpServers: ["old"] } as never, [], "same",
+        undefined, undefined, undefined, undefined, undefined, [], [], set ? names : null),
+      sent: (args: string[]) => sentClaudeDeniedMcpServers(args), saved: names as unknown },
+    { key: "autoMode", old: { soft_deny: ["old"] }, next: { soft_deny: ["new"] },
+      write: (args: string[], set: boolean) => resumedClaudeArguments({ args, warnings: [] }, [], "same",
+        undefined, undefined, set ? { soft_deny: ["new"] } as never : null),
+      sent: (args: string[]) => sentClaudeAutoMode(args), saved: { soft_deny: ["new"] } as unknown },
+  ];
+  describe.each(managedKeys)("$key beside an unreadable settings value", ({ key, old, next, write, sent, saved }) => {
+    const inline = JSON.stringify({ keep: true, [key]: old });
+    const file = "/custom/settings.json";
+
+    it.each([true, false])("writes the last value after a file (set: %s)", set => {
+      const result = write(["--settings", file, "--settings", inline], set);
+      expect(result.slice(0, 3)).toEqual(["--settings", file, "--settings"]);
+      expect(JSON.parse(result[3]!)).toEqual(set ? { keep: true, [key]: next } : { keep: true });
+      expect(sent(result)).toEqual(set ? saved : null);
+    });
+
+    it.each([true, false])("can't write when the last value is a file (set: %s)", set => {
+      const args = ["--settings", inline, "--settings", file];
+      const result = write(args, set);
+      expect(result.slice(0, 4)).toEqual(args);
+      expect(sent(result)).toBeUndefined();
+    });
+
+    it.each([true, false])("leaves an earlier inline value byte for byte (set: %s)", set => {
+      const first = `{ "first": 1, "${key}": ${JSON.stringify(old)} }`;
+      const result = write(["--settings", first, "--settings", inline], set);
+      expect(result[1]).toBe(first);
+      expect(JSON.parse(result[3]!)).toEqual(set ? { keep: true, [key]: next } : { keep: true });
+    });
   });
 
   it("reports a sent list as unknown when it isn't a list of server names", () => {
@@ -154,15 +193,17 @@ describe("what a launch sends and records for denied MCP servers", () => {
   const binding = { id: "b1", nodeId: "n1", tmuxSession: "seat", tmuxWindow: null, tmuxPane: null, cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/project" };
   const running = JSON.stringify({ keep: true, deniedMcpServers: [{ serverName: "old" }] });
   const fileWarning = "can't set or check its denied MCP server list";
+  const keptStart = "has a deniedMcpServers that OpenRig didn't send";
+  const keptWarning = "The running Claude's --settings has a deniedMcpServers that OpenRig didn't send, and this seat has no saved claude_denied_mcp_servers, so the relaunch kept it. To replace it, run `rig seat set-permissions seat --denied-mcp-servers <names...> --reason \"<why>\"`.";
   type Launched = { ok: boolean; warnings?: string[]; appliedLaunch?: { claudeDeniedMcpServers?: unknown; claudeAutoMode?: unknown } };
-  type Input = { list?: unknown; captured?: string[]; managed: boolean };
+  type Input = { list?: unknown; captured?: string[]; recorded?: unknown; managed: boolean };
 
   const launch = async (input: Input) => {
     const command = vi.fn((_args: string[]) => "private-launch"), terminal = tmux();
     const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {},
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const result = await adapter.launchHarness({ ...binding, ...(input.managed ? { permissionMode: "auto" } : {}), claudeDeniedMcpServers: input.list,
-      ...(input.captured ? { claudeExecutable: "/native/claude", claudeLaunch: { args: input.captured, configDir: null, warnings: [] } } : {}) } as never,
+      ...(input.captured ? { claudeExecutable: "/native/claude", claudeLaunch: { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded } } : {}) } as never,
     { name: "seat", ...(input.captured ? { resumeToken: "same" } : {}) }) as unknown as Launched;
     return { result, sent: input.managed ? command.mock.calls[0]![0].join(" ") : JSON.stringify([vi.mocked(terminal.sendText).mock.calls, vi.mocked(terminal.sendShellCommand).mock.calls]) };
   };
@@ -172,7 +213,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
       ...(input.managed ? { claudeManagedLaunch: { prepare: async () => ({ command, assertCurrent: () => {}, warnings: [] }) } as never } : {}) });
     const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
     if (input.managed) { args[6] = "auto"; args[7] = "n1"; }
-    if (input.captured) { args[16] = "/native/claude"; args[19] = { args: input.captured, configDir: null, warnings: [] } as never; }
+    if (input.captured) { args[16] = "/native/claude"; args[19] = { args: input.captured, configDir: null, warnings: [], appliedDeniedMcpServers: input.recorded } as never; }
     args[26] = input.list as never;
     const result = await adapter.resume(...args) as unknown as Launched;
     return { result, sent: input.managed ? command.mock.calls[0]![0].join(" ") : JSON.stringify([vi.mocked(terminal.sendText).mock.calls, vi.mocked(terminal.sendShellCommand).mock.calls]) };
@@ -189,7 +230,7 @@ describe("what a launch sends and records for denied MCP servers", () => {
     });
 
     it.each([true, false])("strips the running list and records none when the seat saves none (managed: %s)", async managed => {
-      const { result, sent } = await start({ captured: ["--settings", running], managed });
+      const { result, sent } = await start({ captured: ["--settings", running], recorded: ["old"], managed });
       expect(sent).not.toContain("deniedMcpServers");
       expect(sent).toContain("keep");
       expect(result.appliedLaunch!.claudeDeniedMcpServers).toBeNull();
@@ -200,6 +241,115 @@ describe("what a launch sends and records for denied MCP servers", () => {
       expect(sent).not.toContain("github");
       expect(result.appliedLaunch).toMatchObject({ claudeDeniedMcpServers: { unknown: "settings_file" }, claudeAutoMode: { unknown: "settings_file" } });
       expect(result.warnings!.join(" ")).toContain(fileWarning);
+    });
+
+    describe.each([true, false])("with a settings file among the captured values (managed: %s)", managed => {
+      const file = "/custom/settings.json";
+      const last = JSON.stringify({ keep: true, deniedMcpServers: [{ serverName: "old" }], autoMode: { soft_deny: ["old"] } });
+
+      it.each([["sets", names], ["clears", undefined]] as const)("%s the last inline value after a file", async (_case, list) => {
+        const { result, sent } = await start({ list, captured: ["--settings", file, "--settings", last], recorded: ["old"], managed });
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        expect(sent).toContain(file);
+        expect(sent).toContain("keep");
+        expect(sent).not.toContain("old");
+        for (const name of list ?? []) expect(sent).toContain(name);
+        expect(result.appliedLaunch).toMatchObject({ claudeDeniedMcpServers: list ?? null, claudeAutoMode: null });
+        expect((result.warnings ?? []).join(" ")).not.toContain("can't set or check");
+      });
+
+      it.each([["set", names], ["clear", undefined]] as const)("can't %s the list when a file is last", async (_case, list) => {
+        const { result, sent } = await start({ list, captured: ["--settings", last, "--settings", file], recorded: ["old"], managed });
+        expect(sent).toContain("old");
+        expect(result.appliedLaunch).toMatchObject({ claudeDeniedMcpServers: { unknown: "settings_file" }, claudeAutoMode: { unknown: "settings_file" } });
+        expect(result.warnings!.join(" ")).toContain(fileWarning);
+        expect(result.warnings!.join(" ")).not.toContain(keptStart);
+      });
+    });
+
+    describe.each([true, false])("a list OpenRig didn't send (managed: %s)", managed => {
+      const hand = [{ serverName: "hand" }];
+      const holding = (deniedMcpServers: unknown) => ["--settings", JSON.stringify({ keep: true, deniedMcpServers })];
+
+      it.each([
+        ["differs from the record", hand, ["old"], ["hand"]],
+        ["has no record", hand, undefined, ["hand"]],
+        ["has a record of none", hand, null, ["hand"]],
+        ["has an unknown record", hand, { unknown: "settings_file" }, ["hand"]],
+        ["has a record of a kept list", hand, { handwritten: ["hand"] }, ["hand"]],
+        ["is the record in another order", [{ serverName: "b" }, { serverName: "a" }], ["a", "b"], ["b", "a"]],
+        ["is the record with an extra field", [{ serverName: "hand", note: 1 }], ["hand"], null],
+        ["names a server by URL", [{ serverUrl: "https://example.test/mcp" }], ["hand"], null],
+        ["names a server by command", [{ serverName: "hand" }, { serverCommand: ["npx", "server"] }], ["hand"], null],
+      ])("that %s is kept, warned about once and recorded as hand-written", async (_case, list, recorded, kept) => {
+        const { result, sent } = await start({ captured: holding(list), recorded, managed });
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        expect(sent).toContain("deniedMcpServers");
+        expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual({ handwritten: kept });
+        expect((result.warnings ?? []).filter(warning => warning.includes(keptStart))).toEqual([keptWarning]);
+        expect(result.warnings!.join(" ")).not.toContain("can't set or check");
+      });
+
+      it("that matches the record is removed without a warning", async () => {
+        const { result, sent } = await start({ captured: holding(hand), recorded: ["hand"], managed });
+        expect(sent).not.toContain("deniedMcpServers");
+        expect(result.appliedLaunch!.claudeDeniedMcpServers).toBeNull();
+        expect((result.warnings ?? []).join(" ")).not.toContain("deniedMcpServers");
+      });
+
+      it("is replaced by a saved list", async () => {
+        const { result, sent } = await start({ list: names, captured: holding(hand), managed });
+        expect(sent).not.toContain("hand");
+        expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual(names);
+        expect((result.warnings ?? []).join(" ")).not.toContain(keptStart);
+      });
+
+      it("counts an unreadable saved list as none: a recorded list is removed", async () => {
+        const { result, sent } = await start({ list: { unreadable: "the saved list is broken" }, captured: holding(hand), recorded: ["hand"], managed });
+        expect(sent).not.toContain("deniedMcpServers");
+        expect(result.warnings).toContain("the saved list is broken");
+        expect(result.warnings!.join(" ")).not.toContain(keptStart);
+      });
+
+      it("counts an unreadable saved list as none: a hand-written list is kept, with the kept warning second", async () => {
+        const { result, sent } = await start({ list: { unreadable: "the saved list is broken" }, captured: holding(hand), managed });
+        expect(sent).toContain("hand");
+        expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual({ handwritten: ["hand"] });
+        const unreadableKept = keptWarning.replace("this seat has no saved claude_denied_mcp_servers", "this seat's saved claude_denied_mcp_servers can't be read");
+        expect(result.warnings!.filter(warning => warning === "the saved list is broken" || warning.includes(keptStart)))
+          .toEqual(["the saved list is broken", unreadableKept]);
+      });
+
+      it("isn't mentioned when the captured arguments are not sent again", async () => {
+        // Neither managed nor with a captured executable: the launch composes its own arguments.
+        const terminal = tmux(), command = vi.fn((_args: string[]) => "private-launch");
+        const adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {} });
+        const launched = await adapter.launchHarness({ ...binding, claudeLaunch: { args: holding(hand), configDir: null, warnings: [] } } as never,
+          { name: "seat", resumeToken: "same" }) as unknown as Launched;
+        const resumer = new ClaudeResumeAdapter(tmux(), { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+        const args: Parameters<ClaudeResumeAdapter["resume"]> = ["seat", "claude_id", "same", "/project"];
+        args[19] = { args: holding(hand), configDir: null, warnings: [] } as never;
+        const resumed = await resumer.resume(...args) as unknown as Launched;
+        for (const result of [launched, resumed]) {
+          expect(result.appliedLaunch!.claudeDeniedMcpServers).toBeNull();
+          expect((result.warnings ?? []).join(" ")).not.toContain(keptStart);
+        }
+        expect(command).not.toHaveBeenCalled();
+      });
+    });
+
+    it.each([true, false])("removes a saved list that was sent and then cleared (managed: %s)", async managed => {
+      const first = await start({ list: names, captured: ["--settings", JSON.stringify({ keep: true })], managed });
+      const next = await start({ captured: ["--settings", JSON.stringify({ keep: true, deniedMcpServers: names.map(serverName => ({ serverName })) })],
+        recorded: first.result.appliedLaunch!.claudeDeniedMcpServers, managed });
+      expect(next.sent).not.toContain("deniedMcpServers");
+      expect(next.result.appliedLaunch!.claudeDeniedMcpServers).toBeNull();
+    });
+
+    it.each([true, false])("still removes a hand-written auto mode block when none is saved (managed: %s)", async managed => {
+      const { result, sent } = await start({ captured: ["--settings", JSON.stringify({ keep: true, autoMode: { soft_deny: ["hand"] } })], managed });
+      expect(sent).not.toContain("autoMode");
+      expect(result.appliedLaunch!.claudeAutoMode).toBeNull();
     });
 
     it("without captured arguments records the list it sends", async () => {
@@ -219,6 +369,21 @@ describe("what a launch sends and records for denied MCP servers", () => {
     });
   });
 
+  it.each([
+    ["has no record", undefined, [{ serverName: "hand" }], ["hand"]],
+    ["differs from the record", ["old"], [{ serverName: "hand" }], ["hand"]],
+    ["names a server by URL", ["old"], [{ serverUrl: "https://example.test/mcp" }], null],
+  ])("an automatic permission fallback's restart leaves a list that %s, and records it as hand-written", async (_name, applied, list, kept) => {
+    const adapter = new ClaudeCodeAdapter({ tmux: tmux(), fsOps: files, sleep: async () => {} });
+    const result = await adapter.buildRestartCommand({ ...binding, permissionMode: "auto",
+      automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } } as never,
+    { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: ["--settings", JSON.stringify({ deniedMcpServers: list })],
+      configDir: null, appliedDeniedMcpServers: applied } as never) as unknown as Launched & { command: string };
+    expect(result.command).toContain("deniedMcpServers");
+    expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual({ handwritten: kept });
+    expect((result.warnings ?? []).join(" ")).not.toContain("denied");
+  });
+
   it.each([[names, names], [undefined, null]])("a forked conversation's launch records its own list (%j)", async (list, recorded) => {
     const terminal = tmux(), adapter = new ClaudeCodeAdapter({ tmux: terminal, fsOps: files, sleep: async () => {} });
     const result = await adapter.launchHarness({ ...binding, claudeDeniedMcpServers: list } as never,
@@ -236,7 +401,8 @@ describe("what a launch sends and records for denied MCP servers", () => {
     const adapter = new ClaudeCodeAdapter({ tmux: tmux(), fsOps: files, sleep: async () => {} });
     const result = await adapter.buildRestartCommand({ ...binding, permissionMode: "auto",
       automaticPermissionFallback: { kernelAuthority: false, teamPermissionDefault: true } } as never,
-    { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: ["--settings", value], configDir: null } as never) as unknown as Launched;
+    { resumeToken: "11111111-2222-4333-8444-555555555555", executable: "claude", args: ["--settings", value], configDir: null,
+      appliedDeniedMcpServers: ["old"] } as never) as unknown as Launched;
     expect(result.ok, JSON.stringify(result)).toBe(true);
     expect(result.appliedLaunch!.claudeDeniedMcpServers).toEqual(recorded);
     expect(result.appliedLaunch!.claudeAutoMode).toEqual(value.startsWith("{") ? null : recorded);

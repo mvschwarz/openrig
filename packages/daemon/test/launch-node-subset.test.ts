@@ -17,6 +17,10 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission } from "../src/domain/permission-drift.js";
+import { shellWords } from "../src/adapters/shell-quote.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -1333,6 +1337,70 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         expect(JSON.stringify(db.prepare("SELECT * FROM snapshots").all())).not.toContain("transient-only");
       } finally { child.kill("SIGTERM"); await once(child, "close"); fs.rmSync(root, { recursive: true, force: true }); }
     }, 15_000);
+
+    it.skipIf(!["darwin", "linux"].includes(process.platform))("keeps a hand-written denied MCP server list across two relaunches that save none, and removes the one OpenRig sent", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-handwritten-"));
+      const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
+      fs.writeFileSync(executable, '#!/bin/sh\nprintf "  --settings <file>  Settings\\n  --resume <id>  Resume\\n"\n', { mode: 0o755 });
+      fs.writeFileSync(script, 'console.log("ready");setInterval(()=>{},1000)');
+      const children: ReturnType<typeof spawn>[] = [];
+      // Each running Claude is a real owned child with the arguments the launch before it sent; only the pane is simulated.
+      const run = async (args: string[]) => {
+        const child = spawn(process.execPath, [script, ...args], { env: { PATH: process.env.PATH!, HOME: root }, stdio: ["ignore", "pipe", "ignore"] });
+        children.push(child);
+        await once(child.stdout!, "data");
+        tmux.getPanePid.mockResolvedValue(child.pid! as never);
+        processes = [{ pid: child.pid!, ppid: process.pid, pgid: child.pid!, tpgid: child.pid!, command: `${executable} --session-id original`,
+          executableName: "claude", startedAt: "Fri Oct 9 07:00:00 2026" }];
+      };
+      try {
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        sessionRegistry.updateResumeToken(live.id, "claude_id", "original");
+        // A snapshot of the live seat, so the relaunch resumes its conversation with the captured arguments.
+        new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore: new CheckpointStore(db) }).captureSnapshot(rigId, "manual");
+        const sent: string[] = [];
+        const send = vi.fn(async (_target: string, text: string) => { sent.push(text); return { ok: true as const }; });
+        Object.assign(tmux, { sendText: send, sendShellCommand: send, sendKeys: vi.fn(async () => ({ ok: true as const })),
+          setSessionEnv: vi.fn(async () => {}), differingSessionEnv: vi.fn(async () => []),
+          signalPaneProcess: vi.fn(async () => { processes = []; return { ok: true }; }) });
+        const claude = new ClaudeCodeAdapter({ tmux: tmux as any, sleep: async () => {},
+          fsOps: { readFile: (file: string) => { throw new Error(`Not found: ${file}`); }, writeFile: () => {}, exists: () => false,
+            mkdirp: () => {}, copyFile: () => {}, listFiles: () => [] } as never });
+        const adapter = { ...readyAdapter("claude-code"),
+          launchHarness: vi.fn((...input: Parameters<ClaudeCodeAdapter["launchHarness"]>) => claude.launchHarness(...input)) };
+        const list = [{ serverName: "hand-written" }];
+        const launches = new AppliedLaunchObservationStore(db);
+        const generation = () => sessionRegistry.currentOccupantTenure(nodeIds[0]!)!.generationUuid;
+        let args = ["--settings", JSON.stringify({ deniedMcpServers: list })];
+        for (const relaunch of [1, 2]) {
+          await run(args);
+          sent.length = 0;
+          const result = await orchestrator.launchSingleNode(rigId, "dev.driver",
+            { adapters: { "claude-code": adapter as never }, keepPane: true, keepClaudeLaunch: true });
+          const words = sent.flatMap(text => shellWords(text) ?? []);
+          const at = words.indexOf("--settings");
+          expect(at, `relaunch ${relaunch}: ${JSON.stringify({ sent, result })}`).toBeGreaterThan(-1);
+          expect(JSON.parse(words[at + 1]!).deniedMcpServers, `relaunch ${relaunch}`).toEqual(list);
+          expect((result.warnings ?? []).join(" "), `relaunch ${relaunch}`).toContain("has a deniedMcpServers that OpenRig didn't send");
+          args = ["--settings", words[at + 1]!];
+        }
+        // The same running list, recorded as the one OpenRig sent: with none saved, the relaunch removes it.
+        expect(launches.recordGeneration(generation(), { ...observeClaudePermission("--permission-mode auto"),
+          claudeDeniedMcpServers: ["hand-written"] })).toBe(true);
+        await run(args);
+        sent.length = 0;
+        const result = await orchestrator.launchSingleNode(rigId, "dev.driver",
+          { adapters: { "claude-code": adapter as never }, keepPane: true, keepClaudeLaunch: true });
+        expect(sent.join(" "), JSON.stringify(result)).toContain("--resume");
+        expect(sent.join(" ")).not.toContain("hand-written");
+        expect((result.warnings ?? []).join(" ")).not.toContain("denied MCP server");
+      } finally {
+        for (const child of children) { child.kill("SIGTERM"); }
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }, 30_000);
 
     it("keeps a seat's Claude MCP opt-out beside the retained executable on the continuation", async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-executable-"));

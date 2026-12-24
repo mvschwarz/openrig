@@ -354,6 +354,7 @@ describe("StartupOrchestrator rebuild integration", () => {
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "rebuilt",
+      claudeDeniedMcpServersLaunched: null,
     });
   });
 
@@ -410,7 +411,7 @@ describe("StartupOrchestrator rebuild integration", () => {
     const s = seed();
     const orch = createOrch();
     const result = await orch.startNode(makeInput(s));
-    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh" });
+    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "fresh", claudeDeniedMcpServersLaunched: null });
   });
 
   it("fork path (forkSource set) is unchanged by rebuild plumbing: continuityOutcome=forked", async () => {
@@ -426,7 +427,7 @@ describe("StartupOrchestrator rebuild integration", () => {
       adapter,
       forkSource: { kind: "native_id", value: "PARENT-FORK-TOKEN" },
     }));
-    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "forked" });
+    expect(result).toEqual({ ok: true, startupStatus: "ready", continuityOutcome: "forked", claudeDeniedMcpServersLaunched: null });
   });
 });
 

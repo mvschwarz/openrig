@@ -84,7 +84,8 @@ interface SeatStatusResponse {
     };
     claudeDeniedMcpServers?: {
       saved: { state: "recorded"; names: string[] } | { state: "none" } | { state: "unavailable"; error: string };
-      lastLaunch: { state: "sent"; names: string[] } | { state: "none" } | { state: "unknown"; reason?: "settings_file" };
+      lastLaunch: { state: "sent"; names: string[] } | { state: "none" } | { state: "unknown"; reason?: "settings_file" }
+        | { state: "handwritten"; names?: string[] };
       matchesLastLaunch: boolean | null; notes: string[];
     };
     error?: string;
@@ -325,6 +326,7 @@ function printClaudeDeniedMcpServers(m: SeatDeniedMcpServersStatus): void {
   const saved = m.saved.state === "recorded" ? list(m.saved.names) : m.saved.state === "none" ? "none" : `unavailable: ${m.saved.error}`;
   const last = m.lastLaunch.state === "sent" ? list(m.lastLaunch.names)
     : m.lastLaunch.state === "none" ? "none"
+    : m.lastLaunch.state === "handwritten" ? `kept, not sent by OpenRig${m.lastLaunch.names ? `: ${list(m.lastLaunch.names)}` : ""}`
     : m.lastLaunch.reason === "settings_file" ? "unknown (that launch read --settings from a file OpenRig can't check)" : "unknown";
   const match = m.matchesLastLaunch === true ? "same as saved" : m.matchesLastLaunch === false ? "differs from saved" : "unknown whether it matches saved";
   console.log(`  Claude denied MCP servers (saved): ${saved}`);

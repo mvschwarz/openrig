@@ -318,6 +318,8 @@ export type StartupResult = {
   /** #4475 r2: startup's own final seat-catalog scan ran, so its rejection notes are in `warnings`. An early failure, or a
    *  catalog write that throws, leaves it unset. */
   seatCatalogScanned?: true;
+  /** The deny list a Claude harness launch was given (null: none), absent when nothing launched. */
+  claudeDeniedMcpServersLaunched?: NonNullable<NodeBinding["claudeDeniedMcpServers"]> | null;
 } & (
   | { ok: true; startupStatus: "ready"; continuityOutcome: "resumed" | "fresh" | "forked" | "rebuilt"; submission?: { status: "unverified" | "staged"; reasons: string[]; warning?: string; diagnostics?: StartupSubmissionDiagnostic[] };
     /** OPR.0.7.0.13 (router): what happened to the one-line bootstrap at this start, when the seat has one. */
@@ -334,6 +336,9 @@ export type StartupResult = {
   | { ok: false; startupStatus: "attention_required" | "failed"; errors: string[]; evidence?: string; recovery?: string; missingConversation?: true;
     claudeForkUnavailable?: true;
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence });
+
+/** What one start gathers on the way, whichever way it returns. */
+interface StartupScan { ran: boolean; deniedLaunched?: StartupResult["claudeDeniedMcpServersLaunched"] }
 
 interface StartupOrchestratorDeps {
   db: Database.Database;
@@ -512,16 +517,17 @@ export class StartupOrchestrator {
 
   async startNode(input: StartupInput): Promise<StartupResult> {
     const warnings: string[] = [];
-    const scan = { ran: false };
+    const scan: StartupScan = { ran: false };
     const guidance: CodexGuidanceObservation | undefined = input.adapter.runtime === "codex" && !input.binding.codexGuidance ? {} : undefined;
     if (guidance) input = { ...input, binding: { ...input.binding, codexGuidance: guidance } };
     const result = await this.startNodeWithWarnings(input, warnings, scan);
     const guidanceWarning = guidance && codexGuidanceWarning(guidance);
     if (guidanceWarning) warnings.push(`${input.nodeId}: ${guidanceWarning}`);
-    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}), ...(scan.ran ? { seatCatalogScanned: true as const } : {}) };
+    return { ...result, ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}), ...(scan.ran ? { seatCatalogScanned: true as const } : {}),
+      ...(scan.deniedLaunched !== undefined ? { claudeDeniedMcpServersLaunched: scan.deniedLaunched } : {}) };
   }
 
-  private async startNodeWithWarnings(input: StartupInput, warnings: string[], scan: { ran: boolean } = { ran: false }): Promise<StartupResult> {
+  private async startNodeWithWarnings(input: StartupInput, warnings: string[], scan: StartupScan = { ran: false }): Promise<StartupResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.startNodeWithWarnings(input, warnings, scan));
@@ -939,6 +945,10 @@ export class StartupOrchestrator {
             ...(fork ? { observeClaudeReopen: true } : {}),
             ...(input.forkSource && !launchResumeToken ? { forkSource: input.forkSource } : {}),
           });
+          // Kept from here, so a failure after a launch that left the harness running still reports what it was given.
+          if (input.adapter.runtime === "claude-code" && (launchResult.ok || launchResult.recovery === "attention_required")) {
+            scan.deniedLaunched = input.binding.claudeDeniedMcpServers ?? null;
+          }
           if (fork) {
             const rejected = !launchResult.ok && launchResult.claudeReopenRejected === true;
             recordForkReopen(this.db, fork, input.sessionId, forkGeneration, rejected ? "unavailable" : "unknown");

@@ -2572,6 +2572,7 @@ describe("StartupOrchestrator", () => {
     }));
 
     expect(result).toEqual({
+      claudeDeniedMcpServersLaunched: null,
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "fresh",
@@ -2603,6 +2604,7 @@ describe("StartupOrchestrator", () => {
     }));
 
     expect(result).toEqual({
+      claudeDeniedMcpServersLaunched: null,
       ok: true,
       startupStatus: "ready",
       continuityOutcome: "resumed",
@@ -3509,6 +3511,7 @@ describe("StartupOrchestrator", () => {
     const result = await orch.startNode(makeInput(seed, { adapter, skipHarnessLaunch: true }));
     expect(result.ok).toBe(true);
     expect(launchSpy).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty("claudeDeniedMcpServersLaunched");
   });
 
   // NS-T04: launchHarness failure → startup_failed
