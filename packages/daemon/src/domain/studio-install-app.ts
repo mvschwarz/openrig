@@ -69,11 +69,12 @@ export async function installStudioApp(opts: {
   for (let waited = 0; marker && waited <= waitMs; waited += pollMs) {
     const status = readJson(path.join(workspace, ".runtime", "extensions-status.json"));
     if (status?.marker === marker && (status.state === "active" || status.state === "failed")) {
-      const missing = Array.isArray(status.missing) ? status.missing.map(String) : [];
-      // The runtime can be active while it lists this app as missing (its files aren't where studio.json says): the app isn't running.
-      const gone = status.state === "active" && missing.includes(id);
-      return { id, name, state: gone ? "failed" : status.state,
-        ...(status.error ? { error: String(status.error) } : gone ? { error: "the Studio couldn't find this app's files" } : {}),
+      const missing: string[] = Array.isArray(status.missing) ? status.missing.map(String) : [];
+      // The runtime can be active while it left this app out: its own entries say "<id>: no app.json at …" or "<id>: surface entry missing
+      // (…)". Then the app isn't running, and that entry is the reason. Another "<id>: …" entry (a provider conflict) leaves it running.
+      const left = status.state === "active" ? missing.find((m) => m.startsWith(`${id}: no app.json at`) || m.startsWith(`${id}: surface entry missing`)) : undefined;
+      return { id, name, state: left ? "failed" : status.state,
+        ...(status.error ? { error: String(status.error) } : left ? { error: left } : {}),
         ...(missing.length ? { missing } : {}), output };
     }
     await sleep(pollMs);

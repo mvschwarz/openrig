@@ -90,15 +90,23 @@ describe("installStudioApp", () => {
     expect(seen).toEqual([[source, "--enable"], [source, "--enable", "--force"]]);
   });
 
-  it("an active report that lists this app as missing is a failed start: the app isn't running", async () => {
+  it("an active report whose missing list left this app out is a failed start, with the runtime's own words; a provider conflict isn't", async () => {
     const workspace = studio(), source = appFolder({ id: "releases", name: "Releases" });
-    const run: RunInstaller = async () => {
+    const report = (missing: string[]) => async () => {
       writeJson(path.join(workspace, ".studio-release", "extensions.json"), { marker: "m-3" });
-      writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-3", state: "active", missing: ["releases"] });
+      writeJson(path.join(workspace, ".runtime", "extensions-status.json"), { marker: "m-3", state: "active", missing });
       return { code: 0, stdout: "", stderr: "" };
     };
-    expect(await installStudioApp({ workspace, source, run, sleep: noSleep })).toEqual(
-      { id: "releases", name: "Releases", state: "failed", error: "the Studio couldn't find this app's files", missing: ["releases"], output: "" });
+    const surface = "releases: surface entry missing (surfaces/releases.html)";
+    expect(await installStudioApp({ workspace, source, run: report(["files: no app.json at /x", surface]), sleep: noSleep })).toEqual(
+      { id: "releases", name: "Releases", state: "failed", error: surface, missing: ["files: no app.json at /x", surface], output: "" });
+    const noManifest = `releases: no app.json at ${workspace}/extensions/apps/releases`;
+    expect((await installStudioApp({ workspace, source, run: report([noManifest]), sleep: noSleep })).error).toBe(noManifest);
+    // A provider conflict names the app too, but it's composed and runs: still active.
+    const conflict = "releases: declares ffmpeg entry dist/a.js but files declared dist/b.js";
+    expect((await installStudioApp({ workspace, source, run: report([conflict]), sleep: noSleep })).state).toBe("active");
+    // Another app's entry never fails this one.
+    expect((await installStudioApp({ workspace, source, run: report(["releases-old: surface entry missing (x)"]), sleep: noSleep })).state).toBe("active");
   });
 
   it("an enable that fails after the copy names --replace, not the installer's own flags", async () => {
