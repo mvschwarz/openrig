@@ -14,6 +14,7 @@ import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECO
 // An image's type by its first bytes, never its name: the same rule the network connector checks a file by before it goes.
 import { imageTypeOf } from "@openrig/daemon/local-reading";
 import { readOpenRigEnv } from "./openrig-compat.js";
+import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
 import { CLI_VERSION } from "./version.js";
@@ -2294,7 +2295,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
         lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
-        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
+        returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address, and on a front door with a seat and no such key, auto does too."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
@@ -2425,7 +2426,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         ? !inManagedSeat() && (await client.senderIdentity()).session === seatOf()
         : returnRoute.trim() === "auto");
       const key = wantsKey ? options.conversationKey?.() ?? null : null;
-      const route = returnRoute ?? (key ? "auto" : undefined);
+      const asked = returnRoute ?? (key ? "auto" : undefined);
+      // A front door (--front-door, as Claude Desktop's chat runs it) with a seat and no conversation key: nothing would read
+      // an address issued for it, since no hooks run there and this server acts as its seat. So auto takes the seat's own
+      // address, where this front door lists the team's questions each turn. A seat that isn't an agent's queue address
+      // (member@rig) keeps auto.
+      const seat = seatOf();
+      const route = asked?.trim() === "auto" && !key && options.frontDoor === true && !access && !target.remote && !inManagedSeat()
+        && !!seat && !/\s/.test(seat) && seat.split("@").length === 2 && parseSessionName(seat).kind === "canonical" && !isHumanSeatSessionRef(seat)
+        && (await client.senderIdentity()).session === seat ? "self" : asked;
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
       const sentTags = callerTags(tags, !!access?.external);

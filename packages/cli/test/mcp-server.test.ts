@@ -529,6 +529,31 @@ describe("MCP Server", () => {
     }
   });
 
+  it("a front door with a seat and no conversation key sends auto as self, unless its seat isn't an agent's queue address", async () => {
+    try {
+      vi.stubEnv("RIGGED_SESSION_NAME", "");
+      vi.stubEnv("OPENRIG_NODE_ID", "");
+      vi.stubEnv("RIGGED_NODE_ID", "");
+      const creates: Array<Record<string, unknown>> = [];
+      const post = vi.fn(async (route: string, body?: unknown) => {
+        if (route !== "/api/queue/create") return { status: 200, data: { ok: true } };
+        creates.push(body as Record<string, unknown>);
+        return { status: 201, data: { qitemId: (body as { qitemId: string }).qitemId, state: "pending" } };
+      });
+      // A person's address isn't a return route the daemon takes as self, so auto goes as it did.
+      for (const [seat, sent] of [["claude-app@my-rig", "self"], ["human-pat@kernel", "auto"], ["pat@external", "auto"]] as const) {
+        vi.stubEnv("OPENRIG_SESSION_NAME", seat);
+        await setup({ post }, { frontDoor: true, conversationKey: () => null });
+        const result = await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "lead@my-rig", body: "Check the build.", returnRoute: "auto" } });
+        expect(result.isError, seat).toBeFalsy();
+        expect(creates.at(-1), seat).toMatchObject({ returnRoute: sent });
+        await cleanup();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   // The builder measured Claude Code's 4,096-character cut; 512/2,048 are conservative placement targets here,
   // not live measurements of other clients. Main had 5,731 characters, with turn-start/approval/wake guidance past 4,096.
   it("keeps the front door's must-reach lines inside their placement budgets and the whole inside 4096", async () => {

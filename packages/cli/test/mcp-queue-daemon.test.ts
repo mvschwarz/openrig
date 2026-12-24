@@ -533,8 +533,8 @@ describe("MCP queue tools on the daemon's queue routes", () => {
   });
 
   /** The plugin's stdio server in a conversation whose key is `key`, as `rig mcp serve` derives it. */
-  async function conversationServer(key: string | null) {
-    const mcp = createMcpServer(new DaemonClient(url), { conversationKey: () => key });
+  async function conversationServer(key: string | null, extra: Parameters<typeof createMcpServer>[1] = {}) {
+    const mcp = createMcpServer(new DaemonClient(url), { conversationKey: () => key, ...extra });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "conversation", version: "1.0.0" });
     await mcp.connect(serverTransport);
@@ -682,6 +682,63 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     // Who answered, and through which route: the conversation's issued address, as the plugin's server records it.
     expect(repo.listTransitions(question.qitemId).slice(-2).map((t) => t.actorSession)).toEqual([address, address]);
     expect(repo.getById(work.qitemId)?.state).toBe("pending");
+  });
+
+  // A front door (rig mcp serve --front-door, as Claude Desktop's chat runs it) with a seat and no conversation key: no
+  // hooks read an address issued there, and the server acts as its seat, so the team's questions to an issued address
+  // reached no one. Its auto takes the seat's own address instead, where the front door lists them each turn.
+  it("gives a front door with a seat and no conversation key its own seat for auto, so the team's question is on its list and it answers there", async () => {
+    const seat = "claude-app@team";
+    process.env.OPENRIG_SESSION_NAME = seat;
+    const front = await conversationServer(null, { frontDoor: true });
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const created = await front.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: "Report alpha or beta", returnRoute: "auto" } });
+    expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+    const work = repo.getById(createdId(created))!;
+    expect(work).toMatchObject({ sourceSession: seat, returnRoute: seat, returnRouteBasis: "caller" });
+    expect(work.tags?.some((tag) => tag.startsWith("conversation-key:")) ?? false).toBe(false);
+    const question = await repo.create({ sourceSession: "dev-build@team", destinationSession: work.returnRoute!, body: "Which word: alpha or beta?" });
+    const listed = await front.callTool({ name: "rig_queue_list", arguments: { owned: true } });
+    expect(JSON.stringify(listed.content)).toContain(question.qitemId);
+    expect((await front.callTool({ name: "rig_queue_claim", arguments: { qitemId: question.qitemId } })).isError).toBeFalsy();
+    expect((await front.callTool({ name: "rig_queue_update",
+      arguments: { qitemId: question.qitemId, state: "done", closureReason: "no-follow-on", resolution: "beta" } })).isError).toBeFalsy();
+    expect(repo.getById(question.qitemId)).toMatchObject({ state: "done", resolution: "beta" });
+  });
+
+  it("keeps every other auto as it was: a keyed, seatless, launched-seat or plain-server auto is still issued, and self and a named route stay as asked", async () => {
+    const repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const make = async (mcp: Awaited<ReturnType<typeof conversationServer>>, returnRoute: string) => {
+      const created = await mcp.callTool({ name: "rig_queue_create", arguments: { destination: "dev-build@team", body: `Route ${returnRoute}`, returnRoute } });
+      expect(created.isError, JSON.stringify(created.content)).toBeFalsy();
+      return repo.getById(createdId(created))!;
+    };
+    const issued = /^conversation-[0-9a-f]{12}@kernel$/;
+    process.env.OPENRIG_SESSION_NAME = "claude-app@team";
+    // A front door whose conversation has a key (Claude Code or Codex) keeps its issued, keyed route.
+    const keyed = await make(await conversationServer("claude:conversation-1:4242", { frontDoor: true }), "auto");
+    expect(keyed).toMatchObject({ sourceSession: "claude-app@team", returnRouteBasis: "issued" });
+    expect(keyed.returnRoute).toMatch(issued);
+    expect(keyed.tags?.some((tag) => tag.endsWith(":claude:conversation-1:4242"))).toBe(true);
+    // A server that isn't a front door, with the same seat and no key, is unchanged.
+    const plain = await make(await conversationServer(null), "auto");
+    expect(plain).toMatchObject({ sourceSession: "claude-app@team", returnRouteBasis: "issued" });
+    expect(plain.returnRoute).toMatch(issued);
+    // On the front door, self and a named route are as asked.
+    const front = await conversationServer(null, { frontDoor: true });
+    expect(await make(front, "self")).toMatchObject({ returnRoute: "claude-app@team", returnRouteBasis: "caller" });
+    expect(await make(front, "dev-qa@team")).toMatchObject({ returnRoute: "dev-qa@team", returnRouteBasis: "named" });
+    // Under a seat OpenRig launched, the front door's auto is still issued.
+    process.env.OPENRIG_NODE_ID = "01KXTESTNODE";
+    const launched = await make(front, "auto");
+    expect(launched.returnRoute).toMatch(issued);
+    delete process.env.OPENRIG_NODE_ID;
+    // A seatless front door (Claude Desktop with no seat set, a server of its own) keeps its issued address as sender and route.
+    delete process.env.OPENRIG_SESSION_NAME;
+    const seatless = await make(await conversationServer(null, { frontDoor: true }), "auto");
+    expect(seatless).toMatchObject({ returnRouteBasis: "issued-actor" });
+    expect(seatless.returnRoute).toMatch(issued);
+    expect(seatless.sourceSession).toBe(seatless.returnRoute);
   });
 
   it("keeps today's refusal for any other item, for another server's issued address, and for a server that isn't a conversation", async () => {
