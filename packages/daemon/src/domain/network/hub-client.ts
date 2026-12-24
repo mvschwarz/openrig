@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import type { HumanQuestion } from "@openrig/work-rules/human-questions";
 
 export interface HubItem {
   qitemId: string;
@@ -104,8 +105,12 @@ export interface HubSession {
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
    *  item, and `createWarning` when the retry's body wasn't saved. */
-  create(input: { qitemId: string; body: string; summary?: string | null } &
-    ({ destination: string; requesterOf?: never } | { requesterOf: string; destination?: never })): Promise<HubItem & { createWarning?: string }>;
+  create(input: { qitemId: string; body: string; summary?: string | null;
+    /** A person question's 1-4 choices, and the tags the caller gave it; sent only on a person question. */
+    humanQuestions?: readonly HumanQuestion[]; tags?: readonly string[] } &
+    ({ destination: string; requesterOf?: never; personQuestion?: never } | { requesterOf: string; destination?: never; personQuestion?: never }
+      /** A standalone question to this participant's own person: no destination, and the hub routes it to that person. */
+      | { personQuestion: true; destination?: never; requesterOf?: never })): Promise<HubItem & { createWarning?: string }>;
   /** Reflect one explicit requester-question dependency; the hub owns its eventual release. */
   block(qitemId: string, blockedOn: string): Promise<void>;
   /** Whether the hub offers this participant the tool, as its tool list says. A grant offers only the tools its
@@ -279,8 +284,10 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     },
     create: async (input) => {
       const created = await call("rig_queue_create", { qitemId: input.qitemId,
-        ...(input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }), body: input.body,
-        ...(input.summary ? { summary: input.summary } : {}) }) as Record<string, unknown>;
+        ...(input.personQuestion ? {} : input.requesterOf !== undefined ? { requesterOf: input.requesterOf } : { destination: input.destination }),
+        body: input.body, ...(input.summary ? { summary: input.summary } : {}),
+        ...(input.personQuestion && input.humanQuestions?.length ? { humanQuestions: input.humanQuestions } : {}),
+        ...(input.personQuestion && input.tags?.length ? { tags: input.tags } : {}) }) as Record<string, unknown>;
       const warning = (created?.createWarning ?? null) as { code?: unknown } | null;
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },
