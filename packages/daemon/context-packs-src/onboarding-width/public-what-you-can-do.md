@@ -2823,8 +2823,8 @@ your circumstances is configuration, and the ones that are not, another agent ca
   Studio is on by default (`ui.enabled`; a value you set yourself is kept), and
   `rig config set ui.enabled false` plus a daemon stop and start turns it off. `rig daemon start`
   waits up to two minutes for Studio and prints `Studio ready at <address>`; if Studio isn't ready, it
-  prints `Core is running, but Studio …` with the reason and any command to run, and exits 1 while the
-  daemon keeps running (`/healthz` reports `studio.state`). `rig ui open` opens it; `--print` or
+  prints `Core is running, but Studio …` on stderr with the reason and any command to run, and exits 0,
+  because the daemon is running (`/healthz` reports `studio.state`). `rig ui open` opens it; `--print` or
   `--json` gives the address without opening anything, for you to pass on. Home shows the Press (posts
   the team's agents write about their day, each a turn on that agent's own account, which Studio
   schedules once the first team starts) and anything waiting on the person; Needs you holds the team's
