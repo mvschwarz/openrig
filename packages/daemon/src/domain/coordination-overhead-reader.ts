@@ -22,7 +22,8 @@ export type SeatOverheadStatus = "measured" | "no_calls" | "unknown";
 export type SeatOverheadUnknownReason =
   | "runtime_not_measured"     // a runtime whose transcripts this method doesn't read (terminal, pi, omp, ...)
   | "no_transcript_recorded"   // no transcript on disk for the window yet (a seat that hasn't taken a prompt; Claude saves on the first)
-  | "transcript_unreadable";   // a record Core knows of couldn't be found or read, or isn't the conversation Core recorded for it
+  | "transcript_unreadable"    // a record Core knows of couldn't be found or read, or isn't the conversation Core recorded for it
+  | "no_cost_recorded";        // measured: calls were counted, but none carried a cost, so there is no share to give
 
 export interface SeatOverhead {
   nodeId: string;
@@ -302,10 +303,13 @@ export async function readRigOverhead(db: Database.Database, rigRef: string, cac
       continue;
     }
     const shares = sharesOf(tally);
-    const series = seatBuckets ? seatBuckets.map((t, i) => { teamBuckets![i] = mergeTallies(teamBuckets![i]!, t);
+    // One inclusion rule for the team's totals and its buckets: a seat with counted calls is in both, even when they carry no cost
+    // (a call recorded without usage); its share is then unknown, said as no cost recorded, never as "no calls".
+    const included = tally.calls.P + tally.calls.C + tally.calls.O + tally.calls.H > 0;
+    const series = seatBuckets ? seatBuckets.map((t, i) => { if (included) teamBuckets![i] = mergeTallies(teamBuckets![i]!, t);
       return { calls: t.calls.P + t.calls.C + t.calls.O + t.calls.H, cost: { ...t.weight.cost } }; }) : null;
-    seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares, series });
-    if (shares) { team = mergeTallies(team, tally); seatsMeasured += 1; if (base.rough) seatsRough += 1; }
+    seats.push({ ...base, status: included ? "measured" : "no_calls", reason: included && !shares ? "no_cost_recorded" : null, transcripts, tally, shares, series });
+    if (included) { team = mergeTallies(team, tally); seatsMeasured += 1; if (base.rough) seatsRough += 1; }
   }
 
   cache.trim(needed);

@@ -62,7 +62,7 @@ export function overheadLines(r: OverheadReading): string[] {
         if (s.shares)
             out.push(`  ${s.logicalId}: ${pct(s.shares.overhead)} (C ${pct(s.shares.C)}, O ${pct(s.shares.O)}, P ${pct(s.shares.P)}, H ${pct(s.shares.H)}) ${callsOf(s.tally)} calls${s.rough ? ", rough" : ""}${partialOf(s) ? `, ${partialOf(s)}` : ""}`);
         else
-            out.push(`  ${s.logicalId}: ${s.status === "no_calls" ? "no model calls in this window" : `not measurable (${s.reason ?? "unknown"})`}${s.status !== "unknown" && partialOf(s) ? `, ${partialOf(s)}` : ""}`);
+            out.push(`  ${s.logicalId}: ${s.status === "no_calls" ? "no model calls in this window" : s.status === "measured" ? `${callsOf(s.tally)} calls, no cost recorded` : `not measurable (${s.reason ?? "unknown"})`}${s.status !== "unknown" && partialOf(s) ? `, ${partialOf(s)}` : ""}`);
     }
     const partial = r.seats.filter((s) => s.status !== "unknown" && partialOf(s)).length;
     out.push(`coverage: ${r.coverage.measured} measured, ${r.coverage.noCalls} without calls, ${r.coverage.unknown} unknown, of ${r.coverage.seats}${partial ? `; ${partial} read in part` : ""}`);
