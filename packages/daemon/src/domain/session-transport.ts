@@ -4891,10 +4891,13 @@ export class SessionTransport {
       if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
         const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
           ...(boxBefore ? { screen: boxBefore.pane } : {}) });
+        // As after the prompt-override read above: a binding that changed during this read means it wasn't of the pane the
+        // Enter would go to, whatever it showed.
+        if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
         if (dialog) {
-          if (rechecksBinding && bindingChanged()) return observe(changedRecipient(true));
+          // Wait evidence keeps its waitedMs and attempts; the activity is the dialog's, not what the wait ended on.
           return observe({ ok: false, sessionName, reason: "target_needs_input", outcome: "failed", inputPhase: "written", sent: true,
-            activity: dialog, ...(waitMode ? waitEvidence : {}),
+            ...(waitMode ? waitEvidence : {}), activity: dialog,
             error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
         }
       }

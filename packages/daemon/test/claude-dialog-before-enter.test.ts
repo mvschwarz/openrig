@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { SessionTransport, writtenFact } from "../src/domain/session-transport.js";
+import { SessionTransport, writtenFact, type SendOpts } from "../src/domain/session-transport.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -22,8 +22,10 @@ const typed = JSON.parse(readFileSync(new URL("./fixtures/claude-2.1.356-typed-u
   Record<string, { text: string; screen: string }>;
 
 /** A send to a Claude seat whose PreToolUse hook just arrived (or another hook): the readiness check reads a running tool
- *  and an empty input box, and every read after the paste reads `after`. */
-async function sendWhileTyping(after: string, text = TEXT, hookEvent = "PreToolUse") {
+ *  and an empty input box, and every read after the paste reads `after`. `rebindOnRead` binds the seat to another pane
+ *  while a read after the paste is under way. */
+async function sendWhileTyping(after: string, text = TEXT, hookEvent = "PreToolUse",
+  { opts, rebindOnRead = false }: { opts?: SendOpts; rebindOnRead?: boolean } = {}) {
   const db = createFullTestDb();
   try {
     const repo = new RigRepository(db), registry = new SessionRegistry(db), rig = repo.createRig("dialog-enter");
@@ -45,14 +47,20 @@ async function sendWhileTyping(after: string, text = TEXT, hookEvent = "PreToolU
     const paste = vi.fn(async () => { pasted = true; return { ok: true as const }; });
     const keys = vi.fn(async () => ({ ok: true as const }));
     let readsAfterPaste = 0;
-    const capture = vi.fn(async () => { if (pasted) readsAfterPaste++; return pasted ? after : screen("❯ "); });
+    const capture = vi.fn(async () => {
+      if (pasted) {
+        readsAfterPaste++;
+        if (rebindOnRead) registry.updateBinding(node.id, { tmuxSession: name, tmuxPane: "%2" });
+      }
+      return pasted ? after : screen("❯ ");
+    });
     const adapter = { hasSession: async () => true, probeSession: async () => ({ state: "present" as const }),
       getPaneCommand: async () => "claude", getPanePid: async () => null, listPanes: async () => [],
       hasSessionEnv: async () => false, capturePaneContent: capture, sendText: paste, sendKeys: keys,
     } as unknown as TmuxAdapter;
     const transport = new SessionTransport({ db, rigRepo: repo, sessionRegistry: registry, tmuxAdapter: adapter,
       agentActivityStore: store, now: () => now, sleep: async () => undefined, activityEndpointFile: () => null });
-    const result = await transport.send(name, text);
+    const result = await transport.send(name, text, opts);
     return { result, pastes: paste.mock.calls.length, enters: keys.mock.calls.filter((c) => JSON.stringify(c).includes("Enter")).length,
       readsAfterPaste };
   } finally { db.close(); }
@@ -90,6 +98,26 @@ describe("a dialog drawn while a message is being typed doesn't take its Enter",
     const sent = await sendWhileTyping(typed.dialogOverText!.screen, "A different message");
     expect(sent.enters).toBe(0);
     expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", activity: { reason: "permission_prompt" } });
+  });
+
+  // A send that waited for the seat first (here an owed restore's wait, which ends on an unknown reading) keeps its wait's
+  // time and attempts, and reports the dialog found before the Enter as the seat's activity, not what the wait ended on.
+  it("after a wait that ended on an unknown reading, the withheld Enter reports the dialog as the activity", async () => {
+    const sent = await sendWhileTyping(frames["2.1.316"]!, TEXT, "SessionStart", { opts: { waitForIdleMs: 1_000, allowUnknownWhileIdle: true } });
+    expect(sent.pastes).toBe(1);
+    expect(sent.enters).toBe(0);
+    expect(sent.result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", sent: true,
+      activity: { state: "needs_input", reason: "permission_prompt" }, waitedMs: expect.any(Number), attempts: expect.any(Number) });
+  });
+
+  // The Enter goes to the pane the seat is bound to when it's pressed. A binding that changed while the screen was read
+  // before it means that read wasn't of that pane, whatever it showed.
+  it("the seat bound to another pane during the read before the Enter, with no dialog seen: Enter is withheld", async () => {
+    const sent = await sendWhileTyping(screen(`❯ ${TEXT}`), TEXT, "PreToolUse", { rebindOnRead: true });
+    expect(sent.pastes).toBe(1);
+    expect(sent.readsAfterPaste).toBe(1);
+    expect(sent.enters).toBe(0);
+    expect(sent.result).toMatchObject({ ok: false, sent: true, reason: "target_runtime_conflict" });
   });
 
   // The read before the Enter is skipped only for a seat the readiness check read idle.
