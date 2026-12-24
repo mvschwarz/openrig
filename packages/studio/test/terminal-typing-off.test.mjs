@@ -1,6 +1,6 @@
 // A paired machine's agent this Studio doesn't type into: its terminal socket still reaches Core (the screen streams), but the viewer's
 // keys and text never do, including bytes sent with the upgrade request and on a socket opened before the list changed. Another agent's
-// socket, and the local terminal, pass everything.
+// socket passes everything, and so does a local agent's while it is running; one that quit to its shell gets no keys.
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
@@ -17,15 +17,16 @@ const has = (hay, needle) => hay.indexOf(needle) >= 0;
 
 /** Opens a socket through terminalUpgrade to a fake Core; `typing` decides. Writes `head` with the upgrade and `later` after it.
  *  Returns every byte Core received. */
-async function through({ path, typing, head = Buffer.alloc(0), later = [], between = async () => {} }) {
+async function through({ path, typing, head = Buffer.alloc(0), later = [], between = async () => {}, available = async () => true }) {
   return await new Promise((resolve, reject) => {
     const got = [];
     const srv = net.createServer((s) => { s.on("data", (d) => got.push(d)); });
     const late = setTimeout(() => { srv.close(); reject(new Error("never reached Core")); }, 4000);
     srv.listen(0, "127.0.0.1", async () => {
       const cfg = { port: 1234, origins: ["http://127.0.0.1:1234"], terminalWs: true, owner: { name: "Fixture" }, daemon: `http://127.0.0.1:${srv.address().port}` };
-      const upgrade = terminalUpgrade(cfg, async () => ({ list: [{ seat: "lead@lab", available: true }] }), undefined,
-        async (id, seat) => ({ ok: true, seat, machine: { id } }), typing);
+      let first = true;
+      const upgrade = terminalUpgrade(cfg, async () => ({ list: [{ seat: "lead@lab", available: first ? (first = false, true) : await available() }] }), undefined,
+        async (id, seat) => ({ ok: true, seat, machine: { id } }), typing, { recheckMs: 0 });
       const client = new PassThrough();
       await upgrade({ url: path, headers: { host: "127.0.0.1:1234", origin: "http://127.0.0.1:1234", "sec-websocket-key": "abcdefghijklmnop" } }, client, head);
       await new Promise((r) => setTimeout(r, 80));
@@ -65,7 +66,23 @@ test("the open socket asks with stale: true, so a slow list read never holds a k
   assert.ok(asked.length > 0 && asked.every((o) => o?.stale === true));
 });
 
-test("the local terminal is unchanged: no filter, every frame passes", async () => {
-  const got = await through({ path: "/api/studio/agents/lead%40lab/terminal/ws", typing: async () => "off", later: [TEXT] });
-  assert.match(got.toString("latin1"), /^GET \/api\/terminal\/lead%40lab HTTP\/1\.1\r\n/); assert.ok(has(got, TEXT));
+const LOCAL = "/api/studio/agents/lead%40lab/terminal/ws";
+test("a local agent that's running gets every frame (paired typing doesn't apply to it)", async () => {
+  const got = await through({ path: LOCAL, typing: async () => "off", head: KEYS, later: [TEXT, SCROLL] });
+  assert.match(got.toString("latin1"), /^GET \/api\/terminal\/lead%40lab HTTP\/1\.1\r\n/); assert.ok(has(got, KEYS) && has(got, TEXT) && has(got, SCROLL));
+});
+
+test("a local agent that quit to its shell since the socket opened gets no more keys or text; scroll-back still passes", async () => {
+  let running = true, n = 0;
+  const before = frame({ type: "text", text: "BEFORE" }), after = frame({ type: "text", text: "echo AFTER" });
+  const got = await through({ path: LOCAL, available: async () => running, later: [before, after, KEYS, SCROLL],
+    between: async () => { if (++n === 1) running = false; } });
+  assert.ok(has(got, before), "typed while it ran");
+  assert.ok(!has(got, after) && !has(got, KEYS), "nothing typed reaches the shell it left behind");
+  assert.ok(has(got, SCROLL), "scroll-back still reaches Core");
+});
+
+test("a roster that can't be read is no typing for a local agent too", async () => {
+  const got = await through({ path: LOCAL, available: async () => { throw new Error("roster down"); }, later: [TEXT, SCROLL] });
+  assert.ok(!has(got, TEXT) && has(got, SCROLL));
 });

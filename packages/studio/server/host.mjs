@@ -3637,7 +3637,9 @@ const STATUS = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Se
 // typing(id, seat), for a paired machine's agent: "on", or "off"/"unknown" (its machine's list says this Studio doesn't type into it, or
 // can't be read now). Then the viewer's side goes through wsInputFilter: the screen streams as before, scroll-back passes, and keys and
 // text are dropped, decided per message, so an open socket loses typing as soon as the list says so. Core's relay drops them too.
-export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null) {
+// A local agent goes through the same filter: before a key or text, its seat must still be a running agent in this Studio's roster
+// (read again at most every recheckMs), so an agent that quit to its shell since the socket opened never gets keys into that shell.
+export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, { recheckMs = 750 } = {}) {
   const refuse = (socket, code, why) => { try { socket.end(`HTTP/1.1 ${code} ${why}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
   return async (req, socket, head) => {
     const pathname = new URL(req.url, "http://x").pathname;
@@ -3652,6 +3654,16 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       if (!a && rosterReadWhy(r, id)) return refuse(socket, 503, "Service Unavailable");
       if (!a || !a.available) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
+      let seen = { at: Date.now(), running: true };
+      const running = async () => {
+        if (Date.now() - seen.at < recheckMs) return seen.running;
+        let now = false;
+        try { now = !!(await roster(viewer, id))?.list?.find((x) => x.seat === id)?.available; } catch { now = false; }
+        seen = { at: Date.now(), running: now };
+        return now;
+      };
+      filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
+      filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -3678,7 +3690,8 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
     up.on("connect", () => {
       if (socket.destroyed) return up.destroy();
       up.write(`GET ${target} HTTP/1.1\r\nHost: ${d.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n${cfg.terminalBearer ? `Authorization: Bearer ${cfg.terminalBearer}\r\n` : ""}\r\n`);
-      // A paired agent's viewer side goes through its filter, the bytes that came with the upgrade request first.
+      // The viewer's side goes through its filter (every local agent; a paired one when typing is known), the bytes that came with the
+      // upgrade request first.
       const toCore = filter ?? up;
       if (filter) filter.pipe(up);
       if (head?.length) toCore.write(head);
