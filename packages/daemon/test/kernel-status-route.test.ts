@@ -4,10 +4,15 @@
 // tracker's state via a stable JSON envelope and 503s cleanly when no
 // tracker is wired.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { kernelStatusRoutes } from "../src/routes/kernel-status.js";
 import { KernelBootTracker } from "../src/domain/kernel-boot-tracker.js";
+import { kernelBootRetry, type KernelBootRetry } from "../src/domain/kernel-boot.js";
+import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import type { EventBus } from "../src/domain/event-bus.js";
 import type { SessionRegistry } from "../src/domain/session-registry.js";
 import type { RigRepository } from "../src/domain/rig-repository.js";
@@ -135,5 +140,106 @@ describe("GET /api/kernel/status", () => {
     expect(body.detail).toBeNull();
     expect(body.last_boot_failure).toMatchObject({ state: "bootstrap_failed", detail: "startup gate timed out after 30s" });
     tracker.stop();
+  });
+});
+
+// After a sign-in: the boot again on the running daemon, the same tracker, the TUI kernel setup's lock.
+describe("POST /api/kernel/boot", () => {
+  let specsDir: string;
+  beforeEach(() => {
+    specsDir = mkdtempSync(join(tmpdir(), "kernel-boot-route-"));
+    mkdirSync(join(specsDir, "rigs/launch/kernel"), { recursive: true });
+    for (const variant of ["rig.yaml", "rig-claude-only.yaml", "rig-codex-only.yaml"]) writeFileSync(join(specsDir, "rigs/launch/kernel", variant), "name: kernel\n");
+  });
+  afterEach(() => { rmSync(specsDir, { recursive: true, force: true }); });
+
+  // The route takes its lock on the daemon's database, as the startup routes do, so the context carries a rigRepo.
+  const lockDb = {};
+  function mount(tracker: KernelBootTracker | undefined, retry: KernelBootRetry | undefined, terminalBearerToken: string | null = null) {
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("kernelBootTracker" as never, tracker);
+      c.set("retryKernelBoot" as never, retry);
+      c.set("rigRepo" as never, { db: lockDb });
+      c.set("terminalBearerToken" as never, terminalBearerToken);
+      await next();
+    });
+    app.route("/api/kernel", kernelStatusRoutes);
+    return app;
+  }
+
+  /** A tracker the daemon booted at auth_blocked, and the retry wired to it, with a probe the test controls. */
+  async function authBlocked(probe: () => Promise<{ claudeCode: "ok" | "unavailable"; codex: "ok" | "unavailable" }>) {
+    const bootstrap = { bootstrap: vi.fn(() => new Promise(() => {})) } as unknown as BootstrapOrchestrator;
+    const tracker = makeTracker();
+    tracker.setAuthBlocked("Error: Kernel rig cannot boot — no AI runtime is authenticated.");
+    const retry = kernelBootRetry({
+      tracker, rigRepo: { listRigs: () => [], findUnarchivedRigsByName: () => [], getKernelVariantFromBootstrap: () => null } as unknown as RigRepository,
+      sessionRegistry: { getSessionsForRig: () => [] } as unknown as SessionRegistry, eventBus: { emit: () => undefined } as unknown as EventBus,
+      bootstrapOrchestrator: bootstrap, specsDir, cwdOverride: specsDir, probeRuntimes: probe, log: () => {}, degradedTimeoutMs: 0,
+    });
+    return { tracker, retry, bootstrap: (bootstrap as unknown as { bootstrap: ReturnType<typeof vi.fn> }).bootstrap };
+  }
+  const post = (app: Hono, headers: Record<string, string> = {}) => app.request("/api/kernel/boot", { method: "POST", headers });
+
+  it("from auth_blocked, runs the boot again and answers 200 with the status it moved to", async () => {
+    const { tracker, retry, bootstrap } = await authBlocked(async () => ({ claudeCode: "ok", codex: "unavailable" }));
+    const res = await post(mount(tracker, retry));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ started: true, kernel_state: "booting", variant: "rig-claude-only.yaml", detail: null });
+    expect(bootstrap).toHaveBeenCalledOnce();
+    // The status read is the same tracker's.
+    expect((await (await mount(tracker, retry).request("/api/kernel/status")).json()).kernel_state).toBe("booting");
+    tracker.stop();
+  });
+
+  it("answers Core's reason when the probe still finds no one signed in", async () => {
+    const { tracker, retry, bootstrap } = await authBlocked(async () => ({ claudeCode: "unavailable", codex: "unavailable" }));
+    const body = await (await post(mount(tracker, retry))).json();
+    expect(body).toMatchObject({ started: true, kernel_state: "auth_blocked" });
+    expect(body.detail).toMatch(/^Error: Kernel rig cannot boot/);
+    expect(bootstrap).not.toHaveBeenCalled();
+  });
+
+  it("when the kernel isn't auth_blocked, answers its status with started: false and runs nothing", async () => {
+    const probe = vi.fn(async () => ({ claudeCode: "ok", codex: "ok" } as const));
+    const { tracker, retry, bootstrap } = await authBlocked(probe);
+    tracker.startBooting("rig.yaml", new Promise(() => {}));
+    const res = await post(mount(tracker, retry));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ started: false, kernel_state: "booting" });
+    expect(probe).not.toHaveBeenCalled();
+    expect(bootstrap).not.toHaveBeenCalled();
+    tracker.stop();
+  });
+
+  it("a second request while one runs gets 409, and only one boot runs", async () => {
+    let answer!: () => void;
+    const { tracker, retry, bootstrap } = await authBlocked(() => new Promise((resolve) => {
+      answer = () => resolve({ claudeCode: "ok", codex: "ok" });
+    }));
+    const app = mount(tracker, retry);
+    const first = post(app);
+    await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+    const second = await post(app);
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ ok: false, code: "operation_in_progress" });
+    answer();
+    expect(await (await first).json()).toMatchObject({ started: true, kernel_state: "booting" });
+    expect(bootstrap).toHaveBeenCalledOnce();
+    tracker.stop();
+  });
+
+  it("is gated by the terminal bearer check, like the startup writes", async () => {
+    const { tracker, retry } = await authBlocked(async () => ({ claudeCode: "unavailable", codex: "unavailable" }));
+    const app = mount(tracker, retry, "terminal-token");
+    expect((await post(app)).status).toBe(401);
+    expect((await post(app, { Authorization: "Bearer terminal-token" })).status).toBe(200);
+  });
+
+  it("returns 503 with a clear error when no tracker is wired", async () => {
+    const res = await post(mount(undefined, undefined));
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toBe("kernel_boot_tracker_unavailable");
   });
 });

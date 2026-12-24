@@ -138,6 +138,22 @@ export class KernelBootTracker {
     this.firstUnreadySince = null;
   }
 
+  /** The boot stopped at auth_blocked and no bootstrap is running: the one state a retry of the boot acts on. */
+  waitingOnSignIn(): boolean {
+    return this.state === "auth_blocked" && !this.bootstrapInFlight;
+  }
+
+  /** A kernel bootstrap this tracker follows is still running (it returns only once its seats are launched). The TUI's
+   *  kernel setup waits for it, so it never prepares a second kernel beside one still being created. */
+  bootstrapRunning(): boolean {
+    return this.bootstrapInFlight;
+  }
+
+  /** observeManagedKernel was called: the status follows the existing kernel's seats. */
+  followsManagedKernel(): boolean {
+    return this.managedKernelLive;
+  }
+
   /** Spec-missing terminal. Path is in detail for ops triage. */
   setSpecMissing(specPath: string): void {
     this.cancelTimer();

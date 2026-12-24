@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
-import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, openRigUrlRefusalProblem } from "./client.js";
+import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders, openRigUrlRefusalProblem, terminalAuthHeaders } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { readHostHeaders, redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
@@ -953,6 +953,53 @@ async function awaitOwnedReadiness(input: {
   return { healthy, verified, unverified, lastProbe, databaseWarnings };
 }
 
+/** A start found this home's daemon already running: its daemon.json names a live process that answers on its port. */
+export class DaemonAlreadyRunningError extends Error {
+  constructor(readonly running: DaemonState) {
+    super(`Daemon already running (pid ${running.pid} on port ${running.port})`);
+  }
+}
+
+/** What asking a running daemon to start its team did: the boot's answer (whether it ran again, and the kernel's state
+ *  after, null when the answer gave none), `busy` when another start or setup of its kernel held the request off (the
+ *  daemon's 409), or `failed` when the request itself didn't get an answer (`status` 0 when nothing came back). */
+export type RunningDaemonKernelStart =
+  | { kind: "answered"; started: boolean; kernelState: string | null; detail: string | null }
+  | { kind: "busy" }
+  | { kind: "failed"; status: number; message: string | null };
+
+/** For `rig daemon start` against a running daemon: when its kernel reads auth_blocked (no coding agent was signed in when
+ *  it started), ask it to run the kernel boot again (POST /api/kernel/boot), which starts the team once one is. null when
+ *  the kernel reads anything else, or its status can't be read: nothing was asked. While another start or setup holds it
+ *  off, `busyWaitMs` asks again every `pollMs` until it answers or that time is up. */
+export async function startKernelOnRunningDaemon(baseUrl: string, opts: { busyWaitMs?: number; pollMs?: number } = {}): Promise<RunningDaemonKernelStart | null> {
+  const client = new DaemonClient(baseUrl);
+  try {
+    const status = await client.get<{ kernel_state?: unknown }>("/api/kernel/status");
+    if (status.status !== 200 || status.data?.kernel_state !== "auth_blocked") return null;
+  } catch {
+    return null;
+  }
+  const deadline = Date.now() + (opts.busyWaitMs ?? 0);
+  const text = (value: unknown) => typeof value === "string" && value ? value : null;
+  for (;;) {
+    try {
+      // The boot probes each provider's sign-in (up to 5 s each) before it answers.
+      const res = await client.post<{ started?: unknown; kernel_state?: unknown; detail?: unknown; message?: unknown; error?: unknown }>(
+        "/api/kernel/boot", {}, { headers: terminalAuthHeaders(), timeoutMs: 30_000 });
+      if (res.status === 200) {
+        return { kind: "answered", started: res.data?.started === true, kernelState: text(res.data?.kernel_state), detail: text(res.data?.detail) };
+      }
+      if (res.status !== 409) return { kind: "failed", status: res.status, message: text(res.data?.message) ?? text(res.data?.error) };
+    } catch (error) {
+      return { kind: "failed", status: 0, message: error instanceof Error ? error.message : String(error) };
+    }
+    const pollMs = opts.pollMs ?? 500;
+    if (Date.now() + pollMs > deadline) return { kind: "busy" };
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
 export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
   // A start that ended pending left its child running and its reservation naming it: finish that start first.
@@ -1002,7 +1049,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     }
     if (pidState === "openrig") {
       // Our daemon is running (possibly unhealthy, but alive on our port)
-      throw new Error(`Daemon already running (pid ${existing.pid} on port ${existing.port})`);
+      throw new DaemonAlreadyRunningError(existing);
     }
     if (pidState === "unresponsive") {
       throw new Error(`Existing daemon process (pid ${existing.pid} on port ${existing.port}) is unresponsive — recover it before starting a new daemon.`);

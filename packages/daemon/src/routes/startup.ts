@@ -41,6 +41,9 @@ import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { CLAUDE_DEFAULT_MODE, NativePermissionStore } from "../domain/native-permission-store.js";
 import { readSeatEffort, resolveSeatEffort } from "../domain/seat-effort.js";
+import { exclusive } from "./operation-lock.js";
+import type { KernelBootRetry } from "../domain/kernel-boot.js";
+import type { KernelBootTracker } from "../domain/kernel-boot-tracker.js";
 
 export const startupRoutes = new Hono();
 startupRoutes.use("*", async (c, next) => {
@@ -51,7 +54,6 @@ startupRoutes.use("*", async (c, next) => {
     message: "This TUI cannot authenticate to the selected daemon. Check the instance and its terminal-token access, then refresh. No seat was started." }, 401);
   return response;
 });
-const active = new WeakMap<Database.Database, Set<string>>();
 function dep<T>(c: Context, key: string): T { return c.get(key as never) as T; }
 function repo(c: Context) { return dep<RigRepository>(c, "rigRepo"); }
 function sessions(c: Context) { return dep<SessionRegistry>(c, "sessionRegistry"); }
@@ -63,15 +65,6 @@ export function startupRevision(db: Database.Database, node: Node): string {
   const history = db.prepare("SELECT id, status, resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(node.id);
   const context = db.prepare("SELECT runtime, projection_entries_json, resolved_files_json, startup_actions_json FROM node_startup_context WHERE node_id = ?").get(node.id);
   return createHash("sha256").update(JSON.stringify({ node: currentNode, history, context })).digest("hex");
-}
-
-async function exclusive(c: Context, key: string, action: () => Promise<Response>): Promise<Response> {
-  const db = repo(c).db;
-  let locks = active.get(db);
-  if (!locks) { locks = new Set(); active.set(db, locks); }
-  if (locks.has(key)) return c.json({ ok: false, code: "operation_in_progress", message: "This operation is already running. Refresh to reconcile its result." }, 409);
-  locks.add(key);
-  try { return await action(); } finally { locks.delete(key); }
 }
 
 function currentSnapshot(c: Context, rig: RigWithRelations) {
@@ -299,6 +292,9 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
   const existing = repo(c).findRigsByName("kernel");
   if (existing.length > 1) return c.json({ ok: false, message: "More than one kernel exists; select an exact rig before continuing." }, 409);
   if (existing.length === 1) return c.json({ ok: true, rigId: existing[0]!.id, reused: true });
+  // The daemon's own kernel bootstrap (at daemon start, or the boot run again after a sign-in) is still creating a kernel.
+  if (dep<KernelBootTracker | undefined>(c, "kernelBootTracker")?.bootstrapRunning()) return c.json({ ok: false, code: "operation_in_progress",
+    message: "OpenRig is already starting a kernel. Refresh to reconcile its result." }, 409);
   const auth = await defaultProbeRuntimes();
   if ((body.runtime === "codex" ? auth.codex : auth.claudeCode) === "unavailable") return c.json({ ok: false, code: "provider_prerequisite", message: "The selected runtime is unavailable or unauthenticated. Repair that prerequisite and retry; fresh history will not fix it." }, 409);
   const root = kernelRoot();
@@ -306,6 +302,9 @@ startupRoutes.post("/kernel", (c) => exclusive(c, "kernel", async () => {
   const result = await dep<PodRigInstantiator>(c, "podInstantiator").materialize(source, root, {
     cwdOverride: prepareNewKernelCwd(new SettingsStore().resolveConfig().workspaceRoot),
   });
+  // The daemon's boot may have stopped at auth_blocked; it runs again now and finds this kernel, so the kernel's status
+  // stops reading auth_blocked and follows this kernel's seats as they start. It does nothing from any other state.
+  if (result.ok) await dep<KernelBootRetry | undefined>(c, "retryKernelBoot")?.().catch(() => undefined);
   return c.json(result.ok ? { ok: true, rigId: result.result.rigId, message: "Kernel prepared. Choose the seats to start." } : result, result.ok ? 200 : 409);
 }));
 

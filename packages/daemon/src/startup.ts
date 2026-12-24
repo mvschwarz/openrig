@@ -1771,16 +1771,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     ...(standby ? { standby } : {}),
   });
   let kernelBootTracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker | undefined;
+  let retryKernelBoot: import("./domain/kernel-boot.js").KernelBootRetry | undefined;
   // Whether a kernel was here before this start: one left running or restored keeps its first-launch guidance.
   let kernelExisted = false;
   try { kernelExisted = rigRepo.findUnarchivedRigsByName("kernel").length > 0; } catch { /* read as new: the guidance is only recorded */ }
   try {
-    const { bootKernelIfNeeded } = await import("./domain/kernel-boot.js");
+    const { bootKernelIfNeeded, kernelBootRetry } = await import("./domain/kernel-boot.js");
+    const { KernelBootTracker } = await import("./domain/kernel-boot-tracker.js");
     const degradedRaw = readOpenRigEnv("OPENRIG_KERNEL_DEGRADED_MS");
     const degradedTimeoutMs = degradedRaw && /^\d+$/.test(degradedRaw)
       ? parseInt(degradedRaw, 10)
       : undefined;
-    kernelBootTracker = await bootKernelIfNeeded({
+    // One tracker for the daemon's life: a boot that stopped at auth_blocked runs again on it (retryKernelBoot, with these
+    // same deps), so every status reader sees it move.
+    const kernelBootDeps: import("./domain/kernel-boot.js").KernelBootDeps & { tracker: import("./domain/kernel-boot-tracker.js").KernelBootTracker } = {
+      tracker: new KernelBootTracker({ eventBus, sessionRegistry, rigRepo, degradedTimeoutMs }),
       rigRepo,
       sessionRegistry,
       eventBus,
@@ -1800,7 +1805,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         restoreExistingRigUnattended({ rigRepo, snapshotRepo, snapshotCapture, restoreOrchestrator, runtimeAdapters: runtimeAdaptersMap, tmuxAdapter }, rigId, (p) => fs.existsSync(p), interrupted),
       probeKernelSession: (name) => tmuxAdapter.probeSession(name),
       detachedAtStart,
-    });
+    };
+    kernelBootTracker = await bootKernelIfNeeded(kernelBootDeps);
+    retryKernelBoot = kernelBootRetry(kernelBootDeps);
     try {
       // eslint-disable-next-line no-console
       console.log(`kernel-boot: tracker-state=${kernelBootTracker.getStatus().kernelState}`);
@@ -2272,6 +2279,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     serviceOrchestrator,
     composeAdapter,
     kernelBootTracker,
+    retryKernelBoot,
     specReviewService,
     specLibraryService: (() => {
       const userSpecsRoot = userSpecLibraryRoot;

@@ -79,6 +79,31 @@ export interface KernelBootDeps {
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
+  /** The daemon's one tracker, which the boot reports on. A new one when absent; the retry passes the daemon's. */
+  tracker?: KernelBootTracker;
+}
+
+/** Runs the daemon's boot again, only while its tracker reads auth_blocked with no bootstrap running.
+ *  `started` says whether this call ran it; the tracker's status says where it got to. */
+export type KernelBootRetry = () => Promise<{ started: boolean }>;
+
+/** The retry for one daemon: `bootKernelIfNeeded` again with the deps the daemon booted with and its tracker, so the probe
+ *  re-reads provider.selected and a kernel made since is found, as at daemon start. Any state other than auth_blocked
+ *  (spec_missing included) is left as it is. Its callers hold the routes' "kernel" lock (routes/operation-lock.ts), and a
+ *  bootstrap it starts keeps the tracker's bootstrapRunning() until it returns: those two are the one coordination point. */
+export function kernelBootRetry(deps: KernelBootDeps & { tracker: KernelBootTracker }): KernelBootRetry {
+  return async () => {
+    if (!deps.tracker.waitingOnSignIn()) return { started: false };
+    (deps.log ?? defaultLog)("info", "kernel-boot: the boot was blocked on sign-in; running it again");
+    await bootKernelIfNeeded(deps);
+    // A kernel the retry finds was made after this daemon started (no kernel existed then, or the boot wouldn't have
+    // stopped at auth_blocked), most often by the TUI's kernel setup, before any of its seats ran: the status follows its
+    // seats as they start, as it does for a kernel the daemon start found.
+    if (!deps.tracker.followsManagedKernel() && deps.tracker.getStatus().kernelState === "skipped" && kernelAlreadyManaged(deps.rigRepo)) {
+      deps.tracker.observeManagedKernel("kernel rig already managed");
+    }
+    return { started: true };
+  };
 }
 
 /** Entry point. Idempotent: safe to call on every daemon startup.
@@ -89,7 +114,7 @@ export interface KernelBootDeps {
  *  /api/kernel/status route. */
 export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBootTracker> {
   const log = deps.log ?? defaultLog;
-  const tracker = new KernelBootTracker({
+  const tracker = deps.tracker ?? new KernelBootTracker({
     eventBus: deps.eventBus,
     sessionRegistry: deps.sessionRegistry,
     rigRepo: deps.rigRepo,
@@ -507,13 +532,13 @@ export function authBlockMessage(selected = ""): string {
     return [
       `Error: Kernel rig cannot boot — no provider chosen at setup (${selected}) is authenticated.`,
       `Reason: provider.selected is ${selected} (saved by rig setup --providers or rig config set, or OPENRIG_PROVIDER_SELECTED in the daemon's environment), and the kernel uses only chosen providers.`,
-      `Fix: Run ${login}, or change the choice with rig setup --providers or rig config set provider.selected (a daemon environment value overrides both). Then run \`rig daemon start\` (or \`rig setup\`) again.`,
+      `Fix: Run ${login}, or change the choice with rig setup --providers or rig config set provider.selected (a daemon environment value overrides both). Then run \`rig daemon start\`. If OpenRig is already running, that starts the team without stopping it.`,
     ].join("\n");
   }
   return [
     "Error: Kernel rig cannot boot — no AI runtime is authenticated.",
     "Reason: Kernel rig requires at least one of Claude Code or Codex authenticated. Both are unavailable.",
-    "Fix: Run `claude auth login` to authenticate Claude Code, OR `codex login` to authenticate Codex. Then run `rig daemon start` (or `rig setup`) again.",
+    "Fix: Run `claude auth login` to sign in to Claude Code, or `codex login` to sign in to Codex. Then run `rig daemon start`. If OpenRig is already running, that starts the team without stopping it.",
   ].join("\n");
 }
 

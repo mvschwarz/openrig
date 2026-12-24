@@ -403,7 +403,9 @@ startup or missing-seat problems.
 already exist: daemon startup does not boot a second kernel when one is managed,
 and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
 including the restore below. If no runtime you selected at setup is signed in,
-kernel boot reports `auth_blocked`. When Claude is selected and its sign-in check
+kernel boot reports `auth_blocked`. Sign in, then run `rig daemon start`: on a
+daemon that is already running, it starts the kernel without stopping anything.
+When Claude is selected and its sign-in check
 can't decide, Claude doesn't count as signed out: the kernel starts Claude, and
 `rig daemon start --wait-for-kernel`, `rig start` and `rig status` say the kernel
 started but its Claude seats' sign-in isn't confirmed. That's the case for Claude

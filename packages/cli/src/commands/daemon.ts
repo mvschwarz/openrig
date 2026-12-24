@@ -17,6 +17,10 @@ import { networkInterfaces } from "node:os";
 import { ensureDefaultWorkspace } from "@openrig/daemon/instance-initialization";
 import {
   startDaemon,
+  DaemonAlreadyRunningError,
+  startKernelOnRunningDaemon,
+  kernelStartupFailed,
+  type RunningDaemonKernelStart,
   waitForStudioReady,
   stopDaemon,
   getDaemonStatus,
@@ -212,6 +216,105 @@ export function realDeps(): LifecycleDeps {
   };
 }
 
+/** --wait-for-kernel's timeout: --wait-for-kernel-ms, else 60 s. */
+function kernelWaitMs(waitForKernelMs: string | undefined): number {
+  return waitForKernelMs && /^\d+$/.test(waitForKernelMs) ? parseInt(waitForKernelMs, 10) : 60_000;
+}
+
+/** `rig daemon start --wait-for-kernel`: wait for the daemon's kernel to be ready, and say how it went. */
+async function waitForKernel(host: string | undefined, port: number, timeoutMs: number): Promise<void> {
+  const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage } = await import("../daemon-lifecycle.js");
+  const { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } = await import("../seat-attention.js");
+  const { DaemonClient } = await import("../client.js");
+  const baseUrl = `http://${formatDaemonHostForUrl(host ?? "127.0.0.1")}:${port}`;
+  const result = await waitForKernelReady(baseUrl, timeoutMs);
+  // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why. A kernel that started
+  // Claude with its sign-in unconfirmed is checked too, since its seats having started doesn't show they can work.
+  const check = result.kernelState !== "skipped" && (result.kernelState !== "ready" || result.signInUnconfirmed)
+    ? await checkKernelAttention(new DaemonClient(baseUrl)) : null;
+  const heldLines = check ? attentionLines(check, "pane").map(line => `  ${line}`) : [];
+  // "Ready" only once every Claude seat has answered a turn; until then the kernel has started, nothing more is known.
+  // The exit status stays 0: the wait was for the kernel to start, and an unknown sign-in isn't a failure.
+  const signInOpen = !!result.signInUnconfirmed && !kernelSignInConfirmed(check?.signIn);
+  if (result.ok) {
+    console.log(signInOpen
+      ? `Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=${result.kernelState}); variant=${result.variant ?? "(none)"}`
+      : `Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
+    if (signInOpen) console.log(`  ${result.signInUnconfirmed}`);
+    for (const line of heldLines) console.log(line);
+  } else if (result.entrance) {
+    // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
+    // (first, since an earlier poll's reading is no longer known).
+    console.error(kernelEntranceMessage(result.entrance));
+    process.exitCode = 1;
+  } else if (result.kernelState === "skipped") {
+    // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
+    console.error(skippedKernelMessage(result.detail));
+    process.exitCode = 1;
+  } else {
+    // Honest 3-part error per banked discipline. #5275: the detail drops its advice to continue a seat whose sign-in failed
+    // while the sign-in is unconfirmed; that seat's one recovery, the fresh launch, is in the seat lines below.
+    const detail = result.detail ? withoutContinueAdvice(result.detail, check?.signIn?.signedOut ?? []) : "";
+    console.error(
+      (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
+        `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
+        (detail ? `; ${detail}` : "") +
+        "\n" +
+        "Fix: inspect `rig ps --rig kernel` for stalled agents, or run `claude auth status` / `codex login status` to confirm runtime auth.",
+    );
+    if (result.signInUnconfirmed) console.error(`  ${result.signInUnconfirmed}`);
+    for (const line of heldLines) console.error(line);
+    process.exitCode = 1;
+  }
+}
+
+/** What `rig daemon start` says after asking a running daemon to start its team. Exit 0 only when the answer shows the team
+ *  starting or running; an answer that shows neither keeps the "already running" exit 1. With `waiting` (--wait-for-kernel)
+ *  it returns true when the caller should go on to wait for the kernel's own state, which then decides the outcome. */
+function reportKernelStart(alreadyRunning: string, outcome: RunningDaemonKernelStart, waiting: boolean): boolean {
+  if (outcome.kind === "busy") {
+    console.error(waiting
+      ? `${alreadyRunning}. Another start or setup of its team was still in progress when the wait ended, so whether the team starts isn't known. Check on it with: rig status`
+      : `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and another start or setup of it is in progress, so this didn't ask again. Check on it with: rig status`);
+    process.exitCode = 1;
+    return false;
+  }
+  if (outcome.kind === "failed") {
+    console.error(outcome.status === 404
+      ? `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and this daemon is older than this rig, so it can't start the team while it runs. Restart it: rig daemon stop, then rig daemon start.`
+      : `${alreadyRunning}. Its team didn't start because no coding agent was signed in, and asking it to start the team now failed${outcome.status ? ` (HTTP ${outcome.status})` : ""}${outcome.message ? `: ${outcome.message}` : ""}.`);
+    process.exitCode = 1;
+    return false;
+  }
+  const state = outcome.kernelState;
+  if (state === "auth_blocked") {
+    console.error(`${alreadyRunning}. Its team still can't start:${outcome.detail ? `\n${outcome.detail}` : " no coding agent is signed in."}`);
+    process.exitCode = 1;
+    return false;
+  }
+  if (state === "booting") {
+    console.log(`${alreadyRunning}. Its team didn't start earlier because no coding agent was signed in; it's starting now.`);
+    if (waiting) return true;
+    console.log("See how it's going with: rig status");
+    return false;
+  }
+  if (state === null) {
+    if (waiting) {
+      console.log(`${alreadyRunning}. It was asked to start its team, but its answer didn't give the kernel's state; waiting for it.`);
+      return true;
+    }
+    console.error(`${alreadyRunning}. It was asked to start its team, but its answer didn't give the kernel's state, so whether the team is starting isn't known. Check on it with: rig status`);
+    process.exitCode = 1;
+    return false;
+  }
+  // The boot ran again and ended elsewhere (it found a kernel made since, or no spec for the variant), or another start had
+  // already moved it on. The wait reads the kernel's own state from here.
+  console.log(`${alreadyRunning}. ${outcome.started ? "Its team's start ran again and reads" : "Its kernel reads"} ${state}${outcome.detail ? `: ${outcome.detail}` : ""}.`);
+  if (waiting) return true;
+  if (state !== "ready" && state !== "partial_ready") process.exitCode = 1;
+  return false;
+}
+
 export function daemonCommand(depsOverride?: LifecycleDeps): Command {
   const getDeps = () => depsOverride ?? realDeps();
   const cmd = new Command("daemon").description("Manage the OpenRig daemon");
@@ -300,30 +403,46 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
 
         // V0.3.1 slice 05 — Commander's --no-kernel inverts to opts.kernel === false.
         const skipKernel = opts.kernel === false;
-        const state = await startDaemon(
-          {
-            port: effectivePort,
-            host: hostForDaemon,
-            // A relative --db is anchored at this directory, so the child, its reservation and daemon.json name the same file
-            // for a later start from anywhere. db.path and OPENRIG_DB reach SQLite exactly as before.
-            db: opts.db !== undefined ? databaseFlagPath(opts.db) : config.db.path,
-            transcriptsEnabled: config.transcripts.enabled,
-            transcriptsPath: config.transcripts.path,
-            workspaceRoot: config.workspace.root,
-            contextRoot: config.context.root,
-            skillsRoot: config.skills.root,
-            topologyRoot: config.topology.root,
-            // Live transcript tunables are read from the shared config file.
-            // Only operator-provided environment overrides should mask edits.
-            // V0.3.1 slice 05 kernel-rig-as-default — propagated via
-            // OPENRIG_NO_KERNEL env var so the daemon's kernel-boot
-            // check in startup.ts honors the flag.
-            skipKernelBoot: skipKernel,
-            allowDbConflict: opts.allowDbConflict,
-            readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
-          },
-          getDeps(),
-        );
+        let state: Awaited<ReturnType<typeof startDaemon>>;
+        try {
+          state = await startDaemon(
+            {
+              port: effectivePort,
+              host: hostForDaemon,
+              // A relative --db is anchored at this directory, so the child, its reservation and daemon.json name the same file
+              // for a later start from anywhere. db.path and OPENRIG_DB reach SQLite exactly as before.
+              db: opts.db !== undefined ? databaseFlagPath(opts.db) : config.db.path,
+              transcriptsEnabled: config.transcripts.enabled,
+              transcriptsPath: config.transcripts.path,
+              workspaceRoot: config.workspace.root,
+              contextRoot: config.context.root,
+              skillsRoot: config.skills.root,
+              topologyRoot: config.topology.root,
+              // Live transcript tunables are read from the shared config file.
+              // Only operator-provided environment overrides should mask edits.
+              // V0.3.1 slice 05 kernel-rig-as-default — propagated via
+              // OPENRIG_NO_KERNEL env var so the daemon's kernel-boot
+              // check in startup.ts honors the flag.
+              skipKernelBoot: skipKernel,
+              allowDbConflict: opts.allowDbConflict,
+              readinessWaitSeconds: config.daemon.startReadinessWaitSeconds,
+            },
+            getDeps(),
+          );
+        } catch (error) {
+          // This daemon is already running. If its team couldn't start because no coding agent was signed in when it
+          // started, start the team now, with no stop; otherwise this fails on "already running" as before.
+          if (!(error instanceof DaemonAlreadyRunningError) || skipKernel) throw error;
+          const { running } = error;
+          // --wait-for-kernel also waits out another start or setup holding the request off, up to the same timeout.
+          const kernelStart = await startKernelOnRunningDaemon(`http://${formatDaemonHostForUrl(running.host ?? "127.0.0.1")}:${running.port}`,
+            opts.waitForKernel ? { busyWaitMs: kernelWaitMs(opts.waitForKernelMs) } : {});
+          if (!kernelStart) throw error;
+          if (reportKernelStart(error.message, kernelStart, opts.waitForKernel === true)) {
+            await waitForKernel(running.host, running.port, kernelWaitMs(opts.waitForKernelMs));
+          }
+          return;
+        }
         if (state.finished) {
           // This start finished an earlier start that ended pending: no new daemon was started. Each part on its own line.
           const { publication, replacedPid, reservation, readiness } = state.finished;
@@ -369,54 +488,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // daemon binds healthz, so without this flag the CLI doesn't
         // know whether the kernel itself reached ready. Operators who
         // need a kernel-ready signal opt in here.
-        if (opts.waitForKernel) {
-          const { waitForKernelReady, skippedKernelMessage, kernelEntranceMessage, kernelStartupFailed } = await import("../daemon-lifecycle.js");
-          const { attentionLines, checkKernelAttention, kernelSignInConfirmed, withoutContinueAdvice } = await import("../seat-attention.js");
-          const { DaemonClient } = await import("../client.js");
-          const timeoutMs = opts.waitForKernelMs && /^\d+$/.test(opts.waitForKernelMs)
-            ? parseInt(opts.waitForKernelMs, 10)
-            : 60_000;
-          const baseUrl = `http://${formatDaemonHostForUrl(state.host ?? "127.0.0.1")}:${state.port}`;
-          const result = await waitForKernelReady(baseUrl, timeoutMs);
-          // A kernel seat held at a startup prompt or sign-in keeps the kernel short of ready: name it and why. A kernel that started
-          // Claude with its sign-in unconfirmed is checked too, since its seats having started doesn't show they can work.
-          const check = result.kernelState !== "skipped" && (result.kernelState !== "ready" || result.signInUnconfirmed)
-            ? await checkKernelAttention(new DaemonClient(baseUrl)) : null;
-          const heldLines = check ? attentionLines(check, "pane").map(line => `  ${line}`) : [];
-          // "Ready" only once every Claude seat has answered a turn; until then the kernel has started, nothing more is known.
-          // The exit status stays 0: the wait was for the kernel to start, and an unknown sign-in isn't a failure.
-          const signInOpen = !!result.signInUnconfirmed && !kernelSignInConfirmed(check?.signIn);
-          if (result.ok) {
-            console.log(signInOpen
-              ? `Kernel started, but its Claude seats' sign-in isn't confirmed (kernel_state=${result.kernelState}); variant=${result.variant ?? "(none)"}`
-              : `Kernel ${result.kernelState}; variant=${result.variant ?? "(none)"}`);
-            if (signInOpen) console.log(`  ${result.signInUnconfirmed}`);
-            for (const line of heldLines) console.log(line);
-          } else if (result.entrance) {
-            // OPENRIG_URL's entrance stopped the wait early, so this says nothing about the kernel: name the entrance, not a timeout
-            // (first, since an earlier poll's reading is no longer known).
-            console.error(kernelEntranceMessage(result.entrance));
-            process.exitCode = 1;
-          } else if (result.kernelState === "skipped") {
-            // Skipped on purpose, so neither a timeout nor an auth problem: say why, and the way back.
-            console.error(skippedKernelMessage(result.detail));
-            process.exitCode = 1;
-          } else {
-            // Honest 3-part error per banked discipline. #5275: the detail drops its advice to continue a seat whose sign-in failed
-            // while the sign-in is unconfirmed; that seat's one recovery, the fresh launch, is in the seat lines below.
-            const detail = result.detail ? withoutContinueAdvice(result.detail, check?.signIn?.signedOut ?? []) : "";
-            console.error(
-              (kernelStartupFailed(result.kernelState) ? "Error: kernel failed to start.\n" : `Error: kernel did not reach ready / partial_ready within ${timeoutMs}ms.\n`) +
-                `Reason: kernel_state=${result.kernelState ?? "unknown"}` +
-                (detail ? `; ${detail}` : "") +
-                "\n" +
-                "Fix: inspect `rig ps --rig kernel` for stalled agents, or run `claude auth status` / `codex login status` to confirm runtime auth.",
-            );
-            if (result.signInUnconfirmed) console.error(`  ${result.signInUnconfirmed}`);
-            for (const line of heldLines) console.error(line);
-            process.exitCode = 1;
-          }
-        }
+        if (opts.waitForKernel) await waitForKernel(state.host, state.port, kernelWaitMs(opts.waitForKernelMs));
         if (process.exitCode !== 1) for (const line of await personRegistrationOffer()) console.log(line);
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
