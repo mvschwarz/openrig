@@ -14,9 +14,11 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
   // The page's own localStorage unless a stand-in is handed in: the person's choice and their seen set must survive the
   // page (the whole point of the baseline and the per-person key). Access itself can throw in the most private modes — every
   // use below is guarded, and an in-memory fallback keeps such a page working with this page's memory only (the seen set still dedupes within the page).
+  // The page-local fallback a refused store degrades to: this page's memory only, the same shape the private-mode path builds.
+  const memoryStore = () => { const memory = new Map(); return { getItem: (k) => memory.get(k) ?? null, setItem: (k, v) => { memory.set(k, String(v)); }, removeItem: (k) => { memory.delete(k); } }; };
   let ls = store ?? null;
   if (!ls) { try { ls = win.localStorage ?? null; } catch { /* as private a mode as it gets: this page's memory only */ } }
-  if (!ls) { const memory = new Map(); ls = { getItem: (k) => memory.get(k) ?? null, setItem: (k, v) => { memory.set(k, String(v)); }, removeItem: (k) => { memory.delete(k); } }; }
+  if (!ls) ls = memoryStore();
   const supported = typeof win.Notification === "function" && win.isSecureContext !== false;
   const flag = (v) => { try { ls.setItem(ALERTS_ON, v); } catch { /* private mode: this page's choice only */ } };
   let on = false, why = "", setOnSeq = 0;
@@ -53,7 +55,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       // No coalescing here: a missing stored set must reach alertable as null — that null IS the baseline signal
       // ("nothing stored for this person yet"), and `?? new Map()` would silently erase it.
       const seen = loadSeen(v);
-      const r = alertable(d, { seen, chosen: v, viewerChanged: changed });
+      const r = alertable(d, { seen, chosen: v, viewerChanged: changed, reopened: v !== lastViewer });   // a reopen (a page or viewer newly arriving) signs its swallow; the same person's owed re-enable does not
       if (!r.incomplete) saveSeen(v, r.seen);   // an incomplete read keeps what was stored as it was — nothing stays nothing
       return r;
     };
@@ -84,11 +86,13 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
         // The ask itself can reject (a platform that fails the dialog rather than answering it): caught here, the switch
         // reports off with the reason instead of leaving a checked box over a rejected promise.
         let asked; try { asked = await win.Notification.requestPermission(); } catch { asked = "denied"; }
-        if (stale()) return { ok: false, why: "" };   // the choice changed while the ask was out: its answer commits nothing
+        if (stale()) return { ok: false, why: "", superseded: true };   // the choice changed while the ask was out: its answer commits nothing
         if (asked !== "granted") { why = "The browser said no to notifications, so it stays off."; return { ok: false, why }; }
       }
-      if (stale()) return { ok: false, why: "" };
+      if (stale()) return { ok: false, why: "", superseded: true };
       on = true; why = ""; flag("1");
+      try { const probe = "studio:needs-alerts.probe"; ls.setItem(probe, "1"); const roundTrip = ls.getItem(probe) === "1"; ls.removeItem(probe); if (!roundTrip) throw new Error("unreadable"); }
+      catch { ls = memoryStore(); }   // a store that exists but refuses every write: this page's memory only, like the private-mode precedent
       pendingBaseline = true;   // this enable owes a baseline: the read below commits it, or the next complete read does if that one is incomplete
       watch.arm(true);
       // The baseline read is awaited, not fired and forgotten: "on" must mean the baseline is established (or the read
@@ -97,10 +101,10 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
       // for items no longer present survive the turn-on (re-alerting them here would be noise the person already
       // dismissed elsewhere), while everything present ends up seen, so nothing alerts on this read either way.
       try {
-        readViewer = viewer(); const d = await read();
+        const startedViewer = viewer(); const d = await read();   // local: the enable's own read, never clobbering the in-flight watch read's viewer
         if (d != null) {
           const v = viewer();
-          if (readViewer === v) {
+          if (startedViewer === v) {
             const union = () => {
               if (!on || stale()) return;   // turned off or superseded while the read was out: no baseline write, the off path's preserved set stands
               if (!completeRead(d)) return;   // an incomplete read keeps whatever was stored, exactly as it was
@@ -119,6 +123,7 @@ export function needsAlerts({ watch, read, go, openHref, viewer, isOnNeeds, win 
           }
         }
       } catch { /* the turn-on read is best effort */ }
+      if (stale()) return { ok: true, superseded: true };   // a later choice landed while the baseline read was out: this answer belongs to it
       return { ok: true };
     },
     /** The viewed person changed hands: the next read is their baseline, not the last one's continuation — even over a

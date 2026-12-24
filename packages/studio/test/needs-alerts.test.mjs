@@ -282,6 +282,7 @@ test("an enable that settles after a later off stays off (a stale permission ans
   const r = await enabling;
   assert.equal(r.ok, false);
   assert.equal(r.why, "");
+  assert.equal(r.superseded, true, "the stale answer is marked superseded so the handler keeps the newer choice's state");
   assert.equal(a.isOn(), false, "the off stands");
   assert.ok(!armed.includes(true), "the stale enable never re-arms");
 });
@@ -362,6 +363,7 @@ test("an enable whose read lands after a later off writes no baseline (the off k
   releaseRead({ known: true, items: [{ id: "q1", layer: "current" }] });   // the stale read completes with a full set
   const r = await enabling;
   assert.equal(r.ok, true);
+  assert.equal(r.superseded, true, "a later choice landed while the baseline read was out: the answer belongs to it");
   const seen = JSON.parse(store.get("openrig.needs.seen:a"));
   assert.deepEqual(Object.keys(seen), ["gone/old"], "the off's preserved set is untouched by the late baseline");
 });
@@ -396,4 +398,99 @@ test("a re-enable whose baseline read was incomplete owes the next complete read
   subs.forEach((fn) => fn(responses[3]));        // q3 is new after the owed baseline settled
   await new Promise((res) => setImmediate(res));
   assert.equal(notifs.length, 1, "a genuinely new item after the owed baseline alerts");
+});
+
+test("the enable read keeps its own viewer: a response for the previous person never becomes the new one's baseline", async () => {
+  let viewer = "a";
+  const starts = [], subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const store = new Map();
+  let releaseRead;
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: (fn) => { starts.push(fn); return () => {}; } },
+    read: () => new Promise((res) => { releaseRead = res; }),
+    go: () => {}, openHref: () => "/n", viewer: () => viewer, isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+  });
+  starts.forEach((fn) => fn());   // the in-flight watch read starts under a
+  viewer = "b"; a.reset();         // the person changes before any response lands
+  const enabling = a.setOn(true);  // the enable's own read starts under b
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "qa", layer: "current" }] }));   // a's late response arrives mid-enable
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the previous person's items never alert");
+  assert.ok(!store.has("openrig.needs.seen:b"), "the previous person's response is not saved as the new person's baseline");
+  releaseRead({ known: true, items: [{ id: "qb", layer: "current" }] });   // the enable's own read completes for b
+  const r = await enabling;
+  assert.equal(r.ok, true);
+  assert.deepEqual(Object.keys(JSON.parse(store.get("openrig.needs.seen:b"))), ["qb"], "only b's own read commits b's baseline");
+  starts.forEach((fn) => fn());   // the next watch read starts under b
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "qb", layer: "current" }, { id: "qc", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.deepEqual(notifs.map((n) => n.tag), ["qc"], "a genuinely new item for b alerts after the clean baseline");
+});
+
+test("a reopened tab's silent baseline does not consume a watching tab's alert (signed stamps)", async () => {
+  const viewer = () => "a";
+  const store = new Map([["studio:needs-alerts", "1"]]);   // alerts already on: both tabs' checks run
+  const mk = () => {
+    const subs = [], notifs = [];
+    class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+    Notification.permission = "granted";
+    const a = needsAlerts({
+      watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+      read: async () => ({}),
+      go: () => {}, openHref: (k) => `/needs?open=${k}`, viewer, isOnNeeds: () => false,
+      win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+      store: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+    });
+    return { a, subs, notifs };
+  };
+  const first = mk();   // the watching tab
+  first.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));   // its first read establishes q1
+  await new Promise((res) => setImmediate(res));
+  assert.equal(first.notifs.length, 0, "the first-ever read is a silent establishment");
+  assert.ok(JSON.parse(store.get("openrig.needs.seen:a"))["q1"] > 0, "an establishment stamps positive: nothing replays on the next read");
+  const second = mk();   // a tab reopened later: its first read is a viewer-change baseline over the stored set
+  second.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(second.notifs.length, 0, "the reopened tab baselines silently");
+  const stored = JSON.parse(store.get("openrig.needs.seen:a"));
+  assert.ok(stored["q1"] > 0, "the sibling's acknowledgement survives the swallow");
+  assert.ok(stored["q2"] < 0, "the swallowed key is signed negative: nobody was told");
+  first.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // the watching tab still hears q2
+  await new Promise((res) => setImmediate(res));
+  assert.deepEqual(first.notifs.map((n) => n.tag), ["q2"], "a negative stamp is not an acknowledgement: the watching tab still alerts");
+  first.subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));   // delivered: the stamp turns positive
+  await new Promise((res) => setImmediate(res));
+  assert.equal(first.notifs.length, 1, "no second alert for the delivered item");
+  assert.ok(JSON.parse(store.get("openrig.needs.seen:a"))["q2"] > 0, "the watching tab's read overwrote the stamp positive");
+});
+
+test("a store that exists but refuses every write still enables, deduping within the page", async () => {
+  const subs = [];
+  const notifs = [];
+  class Notification { constructor(t, o) { this.title = t; Object.assign(this, o); notifs.push(this); } close() {} }
+  Notification.permission = "granted";
+  const a = needsAlerts({
+    watch: { add: (fn) => { subs.push(fn); return () => {}; }, arm: () => {}, onStart: () => () => {} },
+    read: async () => null,   // the enable's read answers nothing: the owed baseline stays owed for the subscriber's first read
+    go: () => {}, openHref: () => "/n", viewer: () => "a", isOnNeeds: () => false,
+    win: { document: { visibilityState: "hidden", hasFocus: () => false }, Notification, isSecureContext: true, navigator: {} },
+    store: { getItem: () => null, setItem: () => { throw new Error("quota"); }, removeItem: () => {} },   // a store that refuses every write
+  });
+  const r = await a.setOn(true);   // the probe catches the refused write and swaps to the page-local store
+  assert.equal(r.ok, true);
+  assert.equal(a.isOn(), true, "the enable stands");
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }] }));   // the baseline commits in the page-local store
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 0, "the baseline is silent");
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.deepEqual(notifs.map((n) => n.tag), ["q2"], "a new item alerts");
+  subs.forEach((fn) => fn({ known: true, items: [{ id: "q1", layer: "current" }, { id: "q2", layer: "current" }] }));
+  await new Promise((res) => setImmediate(res));
+  assert.equal(notifs.length, 1, "the page-local dedupe holds: no repeat");
 });

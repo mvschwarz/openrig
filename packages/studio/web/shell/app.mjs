@@ -509,7 +509,7 @@ document.addEventListener("change", (e) => {
 // stays off with the why and the menu re-renders the unchecked box.
 document.addEventListener("change", (e) => {
   const t = e.target?.closest?.("[data-needs-alerts]"); if (!t || !app.contains(t)) return;
-  void alerts.setOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { S.needsAlertsWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
+  void alerts.setOn(/** @type {HTMLInputElement} */ (t).checked).then((r) => { if (r.superseded) return; S.needsAlertsWhy = r.ok ? "" : (r.why ?? ""); drawHeader(); });
 });
 document.addEventListener("click", (e) => {
   const t = e.target.closest("a,button"); if (!t || !app.contains(t)) return;

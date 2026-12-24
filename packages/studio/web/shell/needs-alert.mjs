@@ -17,11 +17,14 @@ export const VIEWER_DEFAULT = "~default";
 export const seenKey = (viewer) => `openrig.needs.seen:${viewer || VIEWER_DEFAULT}`;
 const SEEN_MAX_AGE_MS = 7 * 24 * 3600 * 1000;   // the drafts' bound: a set that never prunes grows without limit
 
-/** One read's alerts and the set it leaves.
+/** One read's alerts and the set it leaves. The set's stamps are signed: positive is a real acknowledgement (the
+ *  person was told); negative is a reopen's silent swallow (a page or viewer newly arriving over a stored set - never the
+ *  same person's owed re-enable) - a key counts as already-alerted only on a positive stamp, so another tab watching a
+ *  reopened item still hears it, and its own read then overwrites the stamp positive.
  *  @param {any} d the Needs-you items read (the list response's shape)
  *  @param {{ seen: Map<string, number> | null, chosen?: string | null, viewerChanged?: boolean, now?: number }} o
  *  @returns {{ alerts: string[], seen: Map<string, number>, baseline: boolean }} */
-export function alertable(d, { seen, chosen = null, viewerChanged = false, now = Date.now() } = {}) {
+export function alertable(d, { seen, chosen = null, viewerChanged = false, reopened = false, now = Date.now() } = {}) {
   // An incomplete read keeps everything as it was: nothing stored stays nothing (an empty set written here would read as
   // "the person has nothing waiting" on the next complete read and replay the backlog), and a stored set is handed back
   // untouched. The incomplete marker tells the impure side to save nothing and consume no viewer change.
@@ -40,8 +43,13 @@ export function alertable(d, { seen, chosen = null, viewerChanged = false, now =
     // id, so the id alone would collapse them into one alert and one click target.
     const k = keyOf(it);
     if (k == null) continue;
-    present.set(k, now);
-    if (!baseline && !seen.has(k)) alerts.push(k);
+    const was = seen?.get(k) ?? 0;
+    // A reopen's swallow over a stored set signs its new stamps NEGATIVE - nobody was told, so another tab still
+    // watching the same items delivers their alert; a real acknowledgement (positive) survives the swallow. A first-ever
+    // establishment (no set stored, the setOn union's own case) and the same person's owed re-enable stamp positive like
+    // a deliberate act, or the read after them would replay the whole backlog / the off-window.
+    present.set(k, seen && reopened ? (was > 0 ? was : -now) : now);
+    if (!baseline && !(was > 0)) alerts.push(k);
   }
   if (baseline) return { alerts: [], seen: present, baseline: true };
   return { alerts, seen: present, baseline: false };
