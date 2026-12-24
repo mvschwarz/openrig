@@ -141,7 +141,7 @@ export function startPeriodicSnapshotScheduler(deps: {
 /** What a sweep did to the send log's text, for the daemon log: the messages whose text it removed, or, while the first
  *  archive window is open, the date removal may start. Nothing when there was nothing to do. */
 export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendLogScrubbed" | "sendLogKeptUntil">, days: number): string | null {
-  const save = "save messages with `rig queue outbox-list --rig <rig> --limit -1 --json`, or keep all text with `rig config set retention.send_log_text_days 0`.";
+  const save = "save messages on this machine, once for each rig, with `rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json` (a message sent to another machine is in that machine's log), or keep all text with `rig config set retention.send_log_text_days 0`.";
   if (summary.sendLogScrubbed > 0)
     return `[queue-retention] Removed the text of ${summary.sendLogScrubbed} completed sent message(s) older than ${days} days; their sender, recipient, times and delivery outcome stay. Before later messages reach that age, ${save}`;
   if (summary.sendLogKeptUntil === "unknown")
