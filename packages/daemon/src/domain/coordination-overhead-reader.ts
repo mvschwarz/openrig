@@ -11,6 +11,7 @@
 import type Database from "better-sqlite3";
 import fs from "node:fs";
 import { nativeSessionsForNode, nativeSessionRecord } from "./native-session-history.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import {
   createClaudeTranscriptParser, createCodexRolloutParser, emptyTally, mergeTallies, sharesOf, tallyTurns,
   type OverheadShares, type OverheadTally, type OverheadTurn, type TranscriptParser,
@@ -32,7 +33,7 @@ export interface SeatOverhead {
   reason: SeatOverheadUnknownReason | null;
   /** Codex: same rules, lower per-call accuracy. */
   rough: boolean;
-  transcripts: { read: number; unreadable: number };
+  transcripts: { read: number; unreadable: number; truncated?: boolean };
   tally: OverheadTally | null;
   shares: OverheadShares | null;
   /** When buckets were asked for: this seat's calls and cost by class in each of the team's buckets (a strip of what it spent its
@@ -74,22 +75,36 @@ export const OVERHEAD_METHOD = Object.freeze({
 // ---------------------------------------------------------------- incremental transcript cache
 
 interface CachedFile { runtime: OverheadRuntime; ino: number; offset: number; rest: Buffer; parser: TranscriptParser; usedAt: number }
+export type TranscriptRead = { ok: true; turns: readonly OverheadTurn[] } | { ok: false };
 
 const CHUNK = 1 << 20;
 
-/** Keeps a parser per transcript file and feeds it only what was appended since the last read. */
+/** Keeps a parser per transcript file and feeds it only what was appended since the last read.
+ *  Reads are asynchronous, a chunk at a time, so a long first read (a seat with weeks of history) never holds the daemon's event
+ *  loop for more than one chunk's parse; one read of a file runs at a time, and the next reads only what came after it. */
 export class TranscriptTurnCache {
   private files = new Map<string, CachedFile>();
-  constructor(private readonly maxFiles = 256, private readonly fsImpl: Pick<typeof fs, "openSync" | "fstatSync" | "readSync" | "closeSync"> = fs) {}
+  private pending = new Map<string, Promise<TranscriptRead>>();
+  constructor(private readonly maxFiles = 256,
+    private readonly openFile: (path: string) => Promise<fs.promises.FileHandle> = (path) => fs.promises.open(path, "r")) {}
 
-  /** The turns of one transcript as of now, or why they couldn't be read. */
-  read(path: string, runtime: OverheadRuntime): { ok: true; turns: readonly OverheadTurn[] } | { ok: false } {
-    let fd: number | null = null;
+  /** The turns of one transcript as of now, or why they couldn't be read. `notBefore` (ms): a file last written before it has
+   *  nothing in the window, so it answers with no turns without being parsed. */
+  read(path: string, runtime: OverheadRuntime, opts: { notBefore?: number } = {}): Promise<TranscriptRead> {
+    const next = (this.pending.get(path) ?? Promise.resolve(null)).then(() => this.readNow(path, runtime, opts));
+    this.pending.set(path, next);
+    void next.then(() => { if (this.pending.get(path) === next) this.pending.delete(path); });
+    return next;
+  }
+
+  private async readNow(path: string, runtime: OverheadRuntime, opts: { notBefore?: number }): Promise<TranscriptRead> {
+    let fh: fs.promises.FileHandle | null = null;
     try {
-      fd = this.fsImpl.openSync(path, "r");
-      const st = this.fsImpl.fstatSync(fd);
+      fh = await this.openFile(path);
+      const st = await fh.stat();
       if (!st.isFile()) return { ok: false };
       let f = this.files.get(path);
+      if (!f && opts.notBefore !== undefined && st.mtimeMs < opts.notBefore) return { ok: true, turns: [] };
       // A different file at the path, or one that shrank, is read again from the start.
       if (!f || f.runtime !== runtime || f.ino !== st.ino || st.size < f.offset) {
         f = { runtime, ino: st.ino, offset: 0, rest: Buffer.alloc(0), parser: runtime === "codex" ? createCodexRolloutParser() : createClaudeTranscriptParser(), usedAt: 0 };
@@ -97,7 +112,8 @@ export class TranscriptTurnCache {
       }
       const buf = Buffer.alloc(CHUNK);
       while (f.offset < st.size) {
-        const n = this.fsImpl.readSync(fd, buf, 0, Math.min(CHUNK, st.size - f.offset), f.offset);
+        // Each chunk is an awaited read, so other requests are served between chunks.
+        const { bytesRead: n } = await fh.read(buf, 0, Math.min(CHUNK, st.size - f.offset), f.offset);
         if (n <= 0) break;
         f.offset += n;
         let data = f.rest.length ? Buffer.concat([f.rest, buf.subarray(0, n)]) : Buffer.from(buf.subarray(0, n));
@@ -111,20 +127,26 @@ export class TranscriptTurnCache {
         f.rest = Buffer.from(data);
       }
       f.usedAt = Date.now();
-      this.evict();
       return { ok: true, turns: f.parser.turns };
     } catch {
       return { ok: false };
     } finally {
-      if (fd !== null) try { this.fsImpl.closeSync(fd); } catch { /* already closed */ }
+      if (fh) await fh.close().catch(() => { /* already closed */ });
     }
   }
 
-  private evict() {
-    if (this.files.size <= this.maxFiles) return;
-    const oldest = [...this.files.entries()].sort((a, b) => a[1].usedAt - b[1].usedAt).slice(0, this.files.size - this.maxFiles);
-    for (const [p] of oldest) this.files.delete(p);
+  /** Drop the least recently read files beyond the cache's size, never one in `keep` (the files the read just made needs) or one
+   *  being read: a rig with more transcripts than the size keeps them all, rather than reading each one cold on every poll. */
+  trim(keep: ReadonlySet<string> = new Set()): void {
+    const limit = Math.max(this.maxFiles, keep.size);
+    if (this.files.size <= limit) return;
+    const drop = [...this.files.entries()].filter(([p]) => !keep.has(p) && !this.pending.has(p))
+      .sort((x, y) => x[1].usedAt - y[1].usedAt).slice(0, this.files.size - limit);
+    for (const [p] of drop) this.files.delete(p);
   }
+
+  /** How many files it holds (tests). */
+  get size(): number { return this.files.size; }
 }
 
 // ---------------------------------------------------------------- which files belong to a seat's window
@@ -136,7 +158,9 @@ export function coreTimeToIso(t: string): string {
 }
 
 /** unreadable: records Core couldn't look for or read (an error); absent: records the filesystem says aren't there (not saved yet). */
-export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime }>; unreadable: number; absent?: number }
+export interface SeatTranscripts { sources: Array<{ path: string; runtime: OverheadRuntime }>; unreadable: number; absent?: number;
+  /** More sessions than one read looks through (20 pages of 50): the oldest weren't read. */
+  truncated?: boolean }
 
 /** The native records of one seat's sessions that overlap the window: found where Core's native-sessions list finds them. */
 export function seatTranscripts(db: Database.Database, nodeId: string, window: { since: string; until: string | null },
@@ -152,7 +176,7 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
       const started = coreTimeToIso(entry.startedAt), ended = entry.endedAt ? coreTimeToIso(entry.endedAt) : null;
       if (window.until && started >= window.until) continue;
       if (ended && ended < window.since) continue;
-      const rec = nativeSessionRecord(db, nodeId, entry.id, opts);
+      const rec = nativeSessionRecord(db, nodeId, entry.id, { ...opts, byStartDate: true });
       if (!rec || rec.record === null) continue; // no native id recorded for this session yet
       // Claude saves a conversation once it takes a prompt, so a recorded session with no file yet is "not saved", not a failure.
       if (rec.record === "absent") { out.absent = (out.absent ?? 0) + 1; continue; }
@@ -163,11 +187,15 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
     }
     if (!res.nextCursor) break;
     cursor = res.nextCursor;
+    if (page === 19) out.truncated = true;
   }
   // The live Claude session's transcript as its status line last reported it, when the session rows don't name it yet.
-  const cur = db.prepare("SELECT transcript_path FROM context_usage WHERE node_id = ?").get(nodeId) as { transcript_path: string | null } | undefined;
+  // Only from a sample its live occupant wrote (the ownership rule the context reads use), so a stale one never counts another session.
+  const cur = db.prepare("SELECT transcript_path, session_id, session_name, occupant_generation FROM context_usage WHERE node_id = ?").get(nodeId) as
+    { transcript_path: string | null; session_id: string | null; session_name: string | null; occupant_generation: string | null } | undefined;
   const runtime = (db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined)?.runtime;
-  if (cur?.transcript_path && runtime === "claude-code" && !seen.has(cur.transcript_path)) {
+  if (cur?.transcript_path && runtime === "claude-code" && !seen.has(cur.transcript_path)
+    && contextSampleOwnership(db, nodeId, { sessionId: cur.session_id, sessionName: cur.session_name, occupantGeneration: cur.occupant_generation }) === "current") {
     seen.add(cur.transcript_path);
     out.sources.push({ path: cur.transcript_path, runtime: "claude-code" });
   }
@@ -199,7 +227,7 @@ function normalizeBound(name: string, v: string | undefined): string | undefined
 }
 
 /** Coordination overhead for one rig (by id or name), per seat and for the team. Null when there is no such rig. */
-export function readRigOverhead(db: Database.Database, rigRef: string, cache: TranscriptTurnCache, opts: RigOverheadOptions = {}): RigOverhead | null {
+export async function readRigOverhead(db: Database.Database, rigRef: string, cache: TranscriptTurnCache, opts: RigOverheadOptions = {}): Promise<RigOverhead | null> {
   // A name means the live team: `rig up` on a stopped team archives the old rig row and makes a new one with the same name, so an
   // archived row is reachable only by its id, and of the unarchived ones the newest wins.
   const rig = db.prepare(`SELECT id, name, created_at FROM rigs WHERE id = ? OR (name = ? AND archived_at IS NULL)
@@ -211,6 +239,7 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
   const since = normalizeBound("since", opts.since) ?? new Date(Date.parse(coreTimeToIso(rig.created_at))).toISOString();
   const until = normalizeBound("until", opts.until) ?? null;
   if (until && until <= since) throw new OverheadInputError("until must be after since");
+  if (!until && since > observedAt) throw new OverheadInputError("since is in the future: give an until, or a since before now");
   let buckets: number | null = null;
   if (opts.buckets !== undefined) {
     if (!Number.isInteger(opts.buckets) || opts.buckets < 1 || opts.buckets > 96) throw new OverheadInputError("buckets must be a whole number from 1 to 96");
@@ -226,6 +255,7 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
   const seats: SeatOverhead[] = [];
   const seatTurns = new Map<string, OverheadTurn[][]>();
   let team = emptyTally(), seatsMeasured = 0, seatsRough = 0;
+  const needed = new Set<string>();
   for (const n of nodes) {
     const base = { nodeId: n.id, logicalId: n.logical_id, sessionName: n.session_name, runtime: n.runtime, rough: n.runtime === "codex" };
     if (n.runtime !== "claude-code" && n.runtime !== "codex") {
@@ -235,14 +265,15 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
     const found = transcriptsOf(n.id, window);
     let tally = emptyTally(), read = 0, unreadable = found.unreadable;
     for (const src of found.sources) {
-      const r = cache.read(src.path, src.runtime);
+      needed.add(src.path);
+      const r = await cache.read(src.path, src.runtime, { notBefore: Date.parse(since) });
       if (!r.ok) { unreadable += 1; continue; }
       read += 1;
       tally = tallyTurns(r.turns, { since, until: until ?? undefined }, tally);
       if (!seatTurns.has(n.id)) seatTurns.set(n.id, []);
       seatTurns.get(n.id)!.push(r.turns as OverheadTurn[]);
     }
-    const transcripts = { read, unreadable };
+    const transcripts = { read, unreadable, ...(found.truncated ? { truncated: true } : {}) };
     if (read === 0) {
       seats.push({ ...base, status: "unknown", reason: unreadable > 0 ? "transcript_unreadable" : "no_transcript_recorded", transcripts, tally: null, shares: null, series: null });
       continue;
@@ -251,6 +282,8 @@ export function readRigOverhead(db: Database.Database, rigRef: string, cache: Tr
     seats.push({ ...base, status: shares ? "measured" : "no_calls", reason: null, transcripts, tally, shares, series: null });
     if (shares) { team = mergeTallies(team, tally); seatsMeasured += 1; if (base.rough) seatsRough += 1; }
   }
+
+  cache.trim(needed);
 
   let series: RigOverhead["series"] = null;
   if (buckets) {

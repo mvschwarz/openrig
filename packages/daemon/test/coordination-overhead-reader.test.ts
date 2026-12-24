@@ -1,11 +1,11 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, truncateSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, truncateSync, utimesSync, statSync, promises as fsp } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { claudeTranscript, codexRollout } from "./helpers/overhead-fixtures.js";
 import { createClaudeTranscriptParser, tallyTurns } from "../src/domain/coordination-overhead.js";
-import { TranscriptTurnCache, readRigOverhead, coreTimeToIso, OverheadInputError, type SeatTranscripts } from "../src/domain/coordination-overhead-reader.js";
+import { TranscriptTurnCache, readRigOverhead, coreTimeToIso, OverheadInputError, seatTranscripts, type SeatTranscripts } from "../src/domain/coordination-overhead-reader.js";
 
 // The rig read: which seats are measured, which say why they aren't, and that a live (incremental) read always equals
 // a fresh full read of the same bytes.
@@ -20,8 +20,8 @@ function fullTally(lines: string[]) {
   return tallyTurns(p.turns);
 }
 
-describe("TranscriptTurnCache — incremental reads equal a full read", () => {
-  it("appending in uneven pieces, a line cut mid-way included, gives the same tally as reading the whole file once", () => {
+describe("TranscriptTurnCache — incremental reads equal a full read", async () => {
+  it("appending in uneven pieces, a line cut mid-way included, gives the same tally as reading the whole file once", async () => {
     const d = tmp(), f = join(d, "s.jsonl"), lines = claudeTranscript(3, { turns: 40 });
     const text = lines.join("\n") + "\n";
     const cache = new TranscriptTurnCache();
@@ -30,44 +30,44 @@ describe("TranscriptTurnCache — incremental reads equal a full read", () => {
     for (const size of [1, 17, 500, 4096, 3, 20_000, 77, 1 << 20]) {
       const piece = text.slice(at, at + size); at += piece.length;
       appendFileSync(f, piece);
-      expect(cache.read(f, "claude-code").ok).toBe(true);
+      expect((await cache.read(f, "claude-code")).ok).toBe(true);
     }
     appendFileSync(f, text.slice(at));
-    const r = cache.read(f, "claude-code");
+    const r = await cache.read(f, "claude-code");
     expect(r.ok).toBe(true);
     if (r.ok) expect(tallyTurns(r.turns)).toEqual(fullTally(lines));
   });
 
-  it("a line still being written is not read until its newline arrives", () => {
+  it("a line still being written is not read until its newline arrives", async () => {
     const d = tmp(), f = join(d, "s.jsonl"), lines = claudeTranscript(4, { turns: 3 });
     const last = lines.pop()!;
     writeFileSync(f, lines.join("\n") + "\n" + last.slice(0, 10));
     const cache = new TranscriptTurnCache();
-    const before = cache.read(f, "claude-code");
+    const before = await cache.read(f, "claude-code");
     appendFileSync(f, last.slice(10) + "\n");
-    const after = cache.read(f, "claude-code");
+    const after = await cache.read(f, "claude-code");
     expect(before.ok && after.ok).toBe(true);
     if (after.ok) expect(tallyTurns(after.turns)).toEqual(fullTally([...lines, last]));
   });
 
-  it("a file that shrank (replaced or truncated) is read again from the start", () => {
+  it("a file that shrank (replaced or truncated) is read again from the start", async () => {
     const d = tmp(), f = join(d, "s.jsonl");
     const cache = new TranscriptTurnCache();
     writeFileSync(f, claudeTranscript(5, { turns: 20 }).join("\n") + "\n");
-    cache.read(f, "claude-code");
+    await cache.read(f, "claude-code");
     truncateSync(f, 0);
     const small = claudeTranscript(6, { turns: 2 });
     writeFileSync(f, small.join("\n") + "\n");
-    const r = cache.read(f, "claude-code");
+    const r = await cache.read(f, "claude-code");
     if (r.ok) expect(tallyTurns(r.turns)).toEqual(fullTally(small));
   });
 
-  it("a missing file is a failed read, not an empty one", () => {
-    expect(new TranscriptTurnCache().read(join(tmp(), "none.jsonl"), "claude-code")).toEqual({ ok: false });
+  it("a missing file is a failed read, not an empty one", async () => {
+    expect(await new TranscriptTurnCache().read(join(tmp(), "none.jsonl"), "claude-code")).toEqual({ ok: false });
   });
 });
 
-describe("readRigOverhead — per seat, team and honest unknowns", () => {
+describe("readRigOverhead — per seat, team and honest unknowns", async () => {
   function seed() {
     const db = createAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "demo", "2026-12-24 09:59:00");
@@ -94,8 +94,8 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     return (nodeId: string) => map[nodeId] ?? { sources: [], unreadable: 0 };
   }
 
-  it("measures Claude and Codex seats, flags Codex rough, and says why the others aren't measured", () => {
-    const out = readRigOverhead(seed(), "demo", new TranscriptTurnCache(), { transcriptsOf: files(), now: () => "2026-12-24T12:00:00.000Z" })!;
+  it("measures Claude and Codex seats, flags Codex rough, and says why the others aren't measured", async () => {
+    const out = (await readRigOverhead(seed(), "demo", new TranscriptTurnCache(), { transcriptsOf: files(), now: () => "2026-12-24T12:00:00.000Z" }))!;
     const by = Object.fromEntries(out.seats.map((s) => [s.logicalId, s]));
     expect(by.lead!.status).toBe("measured");
     expect(by.impl!.status).toBe("measured");
@@ -113,37 +113,37 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     expect(out.team.shares!.overhead).toBeCloseTo(c, 9);
   });
 
-  it("a team name reads the live team, not an archived run of the same name (rig down, then rig up again)", () => {
+  it("a team name reads the live team, not an archived run of the same name (rig down, then rig up again)", async () => {
     const db = seed();
     db.prepare("UPDATE rigs SET archived_at = ? WHERE id = ?").run("2026-12-24 10:30:00", "rig-1");
     db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-2", "demo", "2026-12-24 10:30:00");
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-lead2", "rig-2", "lead", "claude-code");
-    const out = readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() })!;
+    const out = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() }))!;
     expect(out.rig).toEqual({ id: "rig-2", name: "demo" });
     expect(out.window.since).toBe("2026-12-24T10:30:00.000Z");
     expect(out.seats.map((s) => s.nodeId)).toEqual(["n-lead2"]);
     // The archived run is still there by its id.
-    expect(readRigOverhead(db, "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() })!.rig.id).toBe("rig-1");
+    expect((await readRigOverhead(db, "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() }))!.rig.id).toBe("rig-1");
     // A name with only archived runs is no team.
     db.prepare("UPDATE rigs SET archived_at = ? WHERE id = ?").run("2026-12-24 11:00:00", "rig-2");
-    expect(readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() })).toBeNull();
+    expect(await readRigOverhead(db, "demo", new TranscriptTurnCache(), { transcriptsOf: files() })).toBeNull();
   });
 
-  it("the window defaults to when the rig started; Core's own times read as UTC", () => {
-    const out = readRigOverhead(seed(), "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() })!;
+  it("the window defaults to when the rig started; Core's own times read as UTC", async () => {
+    const out = (await readRigOverhead(seed(), "rig-1", new TranscriptTurnCache(), { transcriptsOf: files() }))!;
     expect(out.window).toEqual({ since: "2026-12-24T09:59:00.000Z", until: null });
     expect(coreTimeToIso("2026-12-24 09:59:00")).toBe("2026-12-24T09:59:00Z");
   });
 
-  it("a window after every call measures nothing: no_calls, and a team that is not measurable yet", () => {
-    const out = readRigOverhead(seed(), "demo", new TranscriptTurnCache(), { transcriptsOf: files(), since: "2026-12-25T00:00:00Z" })!;
+  it("a window after every call measures nothing: no_calls, and a team that is not measurable yet", async () => {
+    const out = (await readRigOverhead(seed(), "demo", new TranscriptTurnCache(), { transcriptsOf: files(), since: "2026-12-25T00:00:00Z", now: () => "2026-12-26T00:00:00.000Z" }))!;
     expect(out.seats.find((s) => s.logicalId === "lead")!.status).toBe("no_calls");
     expect(out.team.shares).toBeNull();
   });
 
-  it("buckets split the window and add up to the whole", () => {
-    const out = readRigOverhead(seed(), "demo", new TranscriptTurnCache(), {
-      transcriptsOf: files(), since: "2026-12-24T10:00:00Z", until: "2026-12-24T11:00:00Z", buckets: 6 })!;
+  it("buckets split the window and add up to the whole", async () => {
+    const out = (await readRigOverhead(seed(), "demo", new TranscriptTurnCache(), {
+      transcriptsOf: files(), since: "2026-12-24T10:00:00Z", until: "2026-12-24T11:00:00Z", buckets: 6 }))!;
     expect(out.series).toHaveLength(6);
     expect(out.series![0]!.from).toBe("2026-12-24T10:00:00.000Z");
     expect(out.series![5]!.until).toBe("2026-12-24T11:00:00.000Z");
@@ -157,19 +157,121 @@ describe("readRigOverhead — per seat, team and honest unknowns", () => {
     expect(out.seats.find((s) => s.logicalId === "shell")!.series).toBeNull();
   });
 
-  it("rejects bad bounds plainly, and an unknown rig is null", () => {
+  it("rejects bad bounds plainly, and an unknown rig is null", async () => {
     const db = seed(), cache = new TranscriptTurnCache();
-    expect(() => readRigOverhead(db, "demo", cache, { since: "yesterday" })).toThrow(OverheadInputError);
-    expect(() => readRigOverhead(db, "demo", cache, { since: "2026-12-24T11:00:00Z", until: "2026-12-24T10:00:00Z" })).toThrow(OverheadInputError);
-    expect(() => readRigOverhead(db, "demo", cache, { buckets: 0 })).toThrow(OverheadInputError);
-    expect(readRigOverhead(db, "nope", cache)).toBeNull();
+    await expect(readRigOverhead(db, "demo", cache, { since: "yesterday" })).rejects.toThrow(OverheadInputError);
+    await expect(readRigOverhead(db, "demo", cache, { since: "2026-12-24T11:00:00Z", until: "2026-12-24T10:00:00Z" })).rejects.toThrow(OverheadInputError);
+    await expect(readRigOverhead(db, "demo", cache, { buckets: 0 })).rejects.toThrow(OverheadInputError);
+    expect(await readRigOverhead(db, "nope", cache)).toBeNull();
   });
 
-  it("finds the live Claude session's transcript from Core's context reading when no session row names it yet", () => {
+  it("finds the live Claude session's transcript from Core's context reading when no session row names it yet", async () => {
     const db = seed(), d = tmp(), f = join(d, "live.jsonl");
     writeFileSync(f, claudeTranscript(7, { turns: 4 }).join("\n") + "\n");
-    db.prepare("INSERT INTO context_usage (node_id, transcript_path) VALUES (?, ?)").run("n-fresh", f);
-    const out = readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" })!;
+    db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_token) VALUES (?, ?, ?, ?)").run("n-fresh", "fresh@demo", "running", "native-live");
+    db.prepare("INSERT INTO context_usage (node_id, transcript_path, session_id, session_name) VALUES (?, ?, ?, ?)").run("n-fresh", f, "native-live", "fresh@demo");
+    const out = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" }))!;
     expect(out.seats.find((s) => s.logicalId === "fresh")!.status).toBe("measured");
+    // A sample another session wrote (a stale sidecar) is never counted for this seat.
+    db.prepare("UPDATE context_usage SET session_id = ? WHERE node_id = ?").run("native-old", "n-fresh");
+    const stale = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" }))!;
+    expect(stale.seats.find((s) => s.logicalId === "fresh")!.status).not.toBe("measured");
   });
+});
+
+// Review-r1's holds (12-24): a big or many-file rig must never stall the daemon or re-read everything on each poll, and a
+// Codex record is found in its dated folder whatever the size of the Codex home.
+describe("the read stays cheap on a big rig", () => {
+  /** An opener that counts the bytes read, so a test can see what a read actually did. */
+  function counting() {
+    const c = { bytes: 0 };
+    const open = async (p: string) => {
+      const fh = await fsp.open(p, "r");
+      const read = fh.read.bind(fh) as (...a: unknown[]) => Promise<{ bytesRead: number }>;
+      (fh as unknown as { read: unknown }).read = async (...a: unknown[]) => { const r = await read(...a); c.bytes += r.bytesRead; return r; };
+      return fh;
+    };
+    return { c, open };
+  }
+  function rig(seats: number) {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "big", "2026-12-24 09:59:00");
+    const d = tmp(), map: Record<string, SeatTranscripts> = {};
+    for (let i = 0; i < seats; i++) {
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run(`n${i}`, "rig-1", `pod.s${i}`, "claude-code");
+      const f = join(d, `s${i}.jsonl`);
+      writeFileSync(f, claudeTranscript(100 + i, { turns: 10 }).join("\n") + "\n");
+      map[`n${i}`] = { sources: [{ path: f, runtime: "claude-code" }], unreadable: 0 };
+    }
+    return { db, d, transcriptsOf: (id: string) => map[id] ?? { sources: [], unreadable: 0 } };
+  }
+
+  it("with more transcripts than the cache holds, a second read with nothing appended reads 0 bytes", async () => {
+    const { db, transcriptsOf } = rig(5), { c, open } = counting();
+    const cache = new TranscriptTurnCache(4, open);
+    await readRigOverhead(db, "big", cache, { transcriptsOf });
+    expect(c.bytes).toBeGreaterThan(0);
+    expect(cache.size).toBe(5);
+    c.bytes = 0;
+    const again = (await readRigOverhead(db, "big", cache, { transcriptsOf }))!;
+    expect(c.bytes).toBe(0);
+    expect(again.coverage.measured).toBe(5);
+  });
+
+  it("a transcript last written before the window isn't parsed at all, and its seat has no calls in it", async () => {
+    const { db, d, transcriptsOf } = rig(1), { c, open } = counting();
+    utimesSync(join(d, "s0.jsonl"), new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    const out = (await readRigOverhead(db, "big", new TranscriptTurnCache(256, open), { transcriptsOf, since: "2026-06-01T00:00:00Z" }))!;
+    expect(c.bytes).toBe(0);
+    expect(out.seats[0]).toMatchObject({ status: "no_calls", transcripts: { read: 1, unreadable: 0 } });
+  });
+
+  it("a long first read lets the daemon do other work between chunks", async () => {
+    const d = tmp(), f = join(d, "long.jsonl"), lines = claudeTranscript(9, { turns: 40 });
+    let text = "";
+    while (text.length < 6 * (1 << 20)) text += lines.join("\n") + "\n";
+    writeFileSync(f, text);
+    let ticks = 0, done = false;
+    const tick = () => { if (!done) { ticks += 1; setImmediate(tick); } };
+    setImmediate(tick);
+    const r = await new TranscriptTurnCache().read(f, "claude-code");
+    done = true;
+    expect(r.ok).toBe(true);
+    expect(statSync(f).size).toBeGreaterThan(5 * (1 << 20));
+    expect(ticks).toBeGreaterThanOrEqual(5); // at least one turn of the event loop per chunk
+  });
+
+  it("two reads of the same file at once read its bytes once and agree", async () => {
+    const d = tmp(), f = join(d, "s.jsonl"), { c, open } = counting();
+    writeFileSync(f, claudeTranscript(11, { turns: 30 }).join("\n") + "\n");
+    const cache = new TranscriptTurnCache(256, open);
+    const [a, b] = await Promise.all([cache.read(f, "claude-code"), cache.read(f, "claude-code")]);
+    expect(c.bytes).toBe(statSync(f).size);
+    expect(a.ok && b.ok).toBe(true);
+    if (a.ok && b.ok) expect(tallyTurns(a.turns)).toEqual(tallyTurns(b.turns));
+  });
+
+  it("a since in the future with no until is refused, not read as inverted buckets", async () => {
+    const { db, transcriptsOf } = rig(1);
+    await expect(readRigOverhead(db, "big", new TranscriptTurnCache(), { transcriptsOf, since: "2026-12-25T00:00:00Z", now: () => "2026-12-24T12:00:00.000Z" }))
+      .rejects.toThrow(OverheadInputError);
+  });
+});
+
+describe("a Codex seat's rollout is found in its dated folder, whatever the size of the Codex home", () => {
+  it("finds it past the 50,000-entry walk budget", () => {
+    const db = createAllMigrationsTestDb();
+    db.prepare("INSERT INTO rigs (id, name, created_at) VALUES (?, ?, ?)").run("rig-1", "cx", "2026-12-24 09:59:00");
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime) VALUES (?, ?, ?, ?)").run("n-cx", "rig-1", "dev.cx", "codex");
+    const id = "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
+    db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("n-cx", "dev-cx@cx", "running", "codex_id", id, "2026-12-24 10:00:00");
+    const home = tmp(), old = join(home, "sessions", "2025", "06", "01"), today = join(home, "sessions", "2026", "12", "24");
+    mkdirSync(old, { recursive: true }); mkdirSync(today, { recursive: true });
+    for (let i = 0; i < 50_500; i++) writeFileSync(join(old, `rollout-2025-06-01T00-00-00-${i}.jsonl`), "");
+    writeFileSync(join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), codexRollout(3).join("\n") + "\n");
+    const found = seatTranscripts(db, "n-cx", { since: "2026-12-24T00:00:00.000Z", until: null }, { env: { CODEX_HOME: home }, homedir: home });
+    expect(found.unreadable).toBe(0);
+    expect(found.sources).toEqual([{ path: join(today, `rollout-2026-12-24T10-00-00-${id}.jsonl`), runtime: "codex" }]);
+  }, 60_000);
 });

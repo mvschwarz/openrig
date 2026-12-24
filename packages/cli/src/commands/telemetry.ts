@@ -43,6 +43,8 @@ interface OverheadReading {
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 const callsOf = (t: { calls: Record<string, number> } | null) => (t ? Object.values(t.calls).reduce((a, b) => a + b, 0) : 0);
 /** The human reading: the team's share, then one line per seat; a seat that couldn't be measured says why, never 0%. */
+/** A first read of a rig with long transcripts takes seconds (it reads each file once, then only what is appended). */
+const OVERHEAD_TIMEOUT_MS = 30_000;
 export function overheadLines(r: OverheadReading): string[] {
     const out = [`${r.rig.name}: coordination overhead since ${r.window.since}${r.window.until ? ` until ${r.window.until}` : ""} (read ${r.observedAt})`];
     const t = r.team.shares;
@@ -125,7 +127,7 @@ export function telemetryCommand(depsOverride?: StatusDeps): Command {
             if (value !== undefined)
                 params.set(key, value);
         }
-        const response = await deps.clientFactory(getDaemonUrl(daemon)).get<OverheadReading & { error?: string }>(`/api/telemetry/overhead?${params.toString()}`);
+        const response = await deps.clientFactory(getDaemonUrl(daemon)).get<OverheadReading & { error?: string }>(`/api/telemetry/overhead?${params.toString()}`, { timeoutMs: OVERHEAD_TIMEOUT_MS });
         if (opts.json)
             console.log(JSON.stringify(response.data, null, 2));
         else if (response.status >= 400)

@@ -39,12 +39,12 @@ export function telemetryRoutes(deps: TelemetryRouteDeps): Hono {
 
   // Coordination overhead for one rig, from the native transcripts Core records for its seats: counts only, no text.
   const overheadCache = deps.overheadCache ?? new TranscriptTurnCache();
-  app.get("/overhead", (c) => {
+  app.get("/overhead", async (c) => {
     const rig = c.req.query("rig");
     if (!rig) return c.json({ code: "overhead_invalid_request", error: "rig is required (a rig name or id)" }, 400);
     const bucketsRaw = c.req.query("buckets");
     try {
-      const out = readRigOverhead(deps.db(), rig, overheadCache, {
+      const out = await readRigOverhead(deps.db(), rig, overheadCache, {
         since: c.req.query("since"), until: c.req.query("until"), now,
         buckets: bucketsRaw === undefined ? undefined : Number(bucketsRaw),
       });
