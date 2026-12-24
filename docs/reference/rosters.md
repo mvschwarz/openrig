@@ -5,8 +5,8 @@ rosters with different capabilities and engagement. Membership is a recommendati
 assignment or a grant of authority. Contact someone with the existing `rig send` or `rig queue` commands.
 
 Put JSON files in `<workspace.root>/rosters/`; the included starter and factory leads write
-their team's `<rig>.json` there at first start and never replace an existing one. Read `workspace.root` with
-`rig config get workspace.root`, or use `--folder` to read another folder in place.
+their team's `<rig>.json` there once their first goal arrives and never replace an existing one. Read
+`workspace.root` with `rig config get workspace.root`, or use `--folder` to read another folder in place.
 
 ```sh
 rig roster list
