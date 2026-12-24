@@ -28,6 +28,9 @@ import { getNodeDetail } from "./node-inventory.js";
 import { RigRepository } from "./rig-repository.js";
 import { seatGuidanceFile } from "./restore-guidance.js";
 import { resolveSeatSkillRouter, scanSeatSkills, seatSkillPaths, seatSkillPathsForNode } from "./seat-skill-storage.js";
+import { findManagedBlocks } from "./managed-blocks.js";
+import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
+import { codexAcceptsDeveloperInstructions } from "../adapters/codex-runtime-adapter.js";
 
 export type ContextChannel = "guidance" | "skills" | "resources" | "first-input" | "pulled";
 export type ContextLayer = "openrig" | "rig" | "seat" | "user" | "runtime" | "skill" | "plugin";
@@ -60,6 +63,10 @@ export interface ContextPiece {
   notes: string[];
   /** The command a pointer names (channel "pulled"), and the pieces that tell the seat to run it. */
   pointer?: { command: string; ref: string | null; toldBy: number[] };
+  /** A managed block's standing by the write records, as a start decides it (decideManagedBlock): "current" or "stale" (a start
+   *  writes its source's text), "edited" (a person's edit, which starts keep), "unrecorded" (a start replaces it from its source),
+   *  "unknown" (its record can't be read: kept). `kept` is whether a start leaves the block's own text as it is. */
+  block?: { standing: "current" | "stale" | "edited" | "unrecorded" | "unknown" | "damaged" | "absent"; kept: boolean };
   /** Claude Code's `@path` imports in this piece's text: each is read into context right after it, when it's there. */
   imports?: Array<{ line: number; written: string; path: string; found: boolean }>;
 }
@@ -99,6 +106,12 @@ export interface SeatContextInput {
   read?: (path: string) => string | null;
   /** When a file last changed (to say the seat's own file was edited after its start); default: the file's mtime. */
   changedAt?: (path: string) => Date | null;
+  /** How a start treats one managed block, by OpenRig's write records (decideManagedBlock); without it a block reads as current
+   *  when it matches its source and unrecorded otherwise. */
+  blockDecision?: (file: string, blockId: string, source: string) => { standing: NonNullable<ContextPiece["block"]>["standing"]; write: boolean };
+  /** A Codex seat whose start may have given OpenRig's blocks with the launch's developer instructions rather than in AGENTS.md
+   *  (Codex 0.164 and later, #875), which no launch record says: its missing or block-less AGENTS.md is unknown, not a gap. */
+  guidanceMayBeLaunchInstructions?: boolean;
 }
 
 export const PIECE_TEXT_MAX = 256 * 1024;
@@ -119,19 +132,12 @@ function defaultChangedAt(path: string): Date | null {
 }
 
 /** Every managed block in a guidance file, in file order: its id (the source path it was written from), body and span. */
+// Each id's blocks are found by managed-blocks' own reader (findManagedBlocks), which every start uses; a marker without its pair is
+// left as written text.
 export function managedBlocksIn(content: string): Array<{ id: string; start: number; end: number; body: string }> {
-  const re = /<!--\s*BEGIN\s+(?:OpenRig|RIGGED)\s+MANAGED\s+BLOCK:\s*(.+?)\s*-->/g;
-  const out: Array<{ id: string; start: number; end: number; body: string }> = [];
-  for (let m = re.exec(content); m; m = re.exec(content)) {
-    const id = m[1]!;
-    const endRe = new RegExp(`<!--\\s*END\\s+(?:OpenRig|RIGGED)\\s+MANAGED\\s+BLOCK:\\s*${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*-->`, "g");
-    endRe.lastIndex = re.lastIndex;
-    const end = endRe.exec(content);
-    if (!end) continue; // an unpaired BEGIN: the rest is read as written text
-    out.push({ id, start: m.index, end: end.index + end[0].length, body: content.slice(re.lastIndex, end.index).replace(/^\n/, "").replace(/\n$/, "") });
-    re.lastIndex = end.index + end[0].length;
-  }
-  return out;
+  const ids = [...new Set([...content.matchAll(/<!--\s*BEGIN\s+(?:OpenRig|RIGGED)\s+MANAGED\s+BLOCK:\s*(.+?)\s*-->/g)].map((m) => m[1]!))];
+  return ids.flatMap((id) => findManagedBlocks(content, id).blocks.map((b) => ({ id, start: b.start, end: b.end, body: b.body.replace(/^\n/, "").replace(/\n$/, "") })))
+    .sort((a, b) => a.start - b.start);
 }
 
 function within(root: string, path: string): boolean {
@@ -361,10 +367,24 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   const guidance = input.guidanceFile ? read(input.guidanceFile) : null;
   const delivered = new Set<string>();
   let missingGuidance: SeatContext["missingGuidance"];
-  if (input.guidanceFile && guidance === null) {
+  const meantForGuidance = () => files.filter((f) => (f.deliveryHint === "auto" ? resolveConcreteHint(f.path, read(f.absolutePath) ?? "", f.orientation) : f.deliveryHint) === "guidance_merge");
+  // A Codex 0.164+ start may give OpenRig's blocks with its launch (developer instructions), writing no AGENTS.md (#875), and no
+  // record says which this start did. With no blocks in AGENTS.md, that's unknown: its blocks are shown from their sources.
+  const launchCarried = !!input.guidanceMayBeLaunchInstructions && (guidance === null || managedBlocksIn(guidance).length === 0) && meantForGuidance().length > 0;
+  if (launchCarried) {
+    const meant = meantForGuidance().filter((f, i, a) => a.findIndex((g) => g.path === f.path) === i);
+    notes.push(`Codex 0.164 and later get OpenRig's blocks with the launch (its developer instructions) rather than in ${input.guidanceFile ? nodePath.basename(input.guidanceFile) : "AGENTS.md"}, and OpenRig doesn't record which way this seat's start went, so ${meant.map((f) => f.path).join(", ")} ${meant.length === 1 ? "is" : "are"} shown from ${meant.length === 1 ? "its source" : "their sources"} as they are now.`);
+    for (const f of meant) {
+      const text = read(f.absolutePath);
+      delivered.add(f.path);
+      push({ channel: "guidance", kind: "managed-block", title: (text ? firstHeading(text) : null) ?? f.path, source: describeStartupSource(f, input.assetsRoot),
+        file: null, ...bounded(text ?? ""), bytes: text ? Buffer.byteLength(text) : 0, sha256: text ? sha(text) : null,
+        notes: [text === null ? `Its source ${f.absolutePath} isn't there now.` : "Given with the launch's developer instructions or in AGENTS.md: OpenRig didn't record which."] });
+    }
+  }
+  if (input.guidanceFile && guidance === null && !launchCarried) {
     // The launch meant these for the file; with no file, the seat reads none of them.
-    const meant = files.filter((f) => (f.deliveryHint === "auto" ? resolveConcreteHint(f.path, read(f.absolutePath) ?? "", f.orientation) : f.deliveryHint) === "guidance_merge")
-      .map((f) => f.path).filter((x, i, a) => a.indexOf(x) === i);
+    const meant = meantForGuidance().map((f) => f.path).filter((x, i, a) => a.indexOf(x) === i);
     notes.push(`The seat's guidance file ${input.guidanceFile} isn't there now, so ${runtimeName} loads none of its blocks${meant.length ? `: ${meant.join(", ")}` : ""}.`);
     if (meant.length) missingGuidance = { file: input.guidanceFile, files: meant };
   }
@@ -403,15 +423,29 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
         : projected && typeof projected.absolutePath === "string" ? { layer: "rig", path: projected.absolutePath, describe: `The rig's guidance resource ${b.id}` }
         : { layer: "openrig", path: null, describe: `An OpenRig block (${b.id}) this launch record doesn't name` };
       const blockNotes: string[] = [];
+      let block: ContextPiece["block"];
       if (src) {
         delivered.add(src.path);
         const now = read(src.absolutePath);
-        if (now === null) blockNotes.push(`Its source ${src.absolutePath} isn't there now; the block is what the seat read at its last start.`);
-        else if (now.trim() !== b.body.trim()) blockNotes.push("Its source has changed since the seat's last start; the seat has the block's text until its rig is brought back up (rig up --existing); an in-place restart keeps it.");
+        if (now === null) {
+          // No source: a start has nothing to write, so the block stays as it is.
+          blockNotes.push(`Its source ${src.absolutePath} isn't there now; the block is what the seat read at its last start, and a start leaves it.`);
+          block = { standing: "unknown", kept: true };
+        } else {
+          // As a start decides it (decideManagedBlock with OpenRig's write records): a person's edit is kept, OpenRig's own text is
+          // refreshed from the source.
+          const d = input.blockDecision ? input.blockDecision(input.guidanceFile, b.id, now)
+            : { standing: now.trim() === b.body.trim() ? "current" as const : "unrecorded" as const, write: true };
+          block = { standing: d.standing, kept: !d.write };
+          if (d.standing === "edited") blockNotes.push("Someone edited this block by hand since OpenRig wrote it, so starts keep it as it is: the seat reads this text, not its source's.");
+          else if (d.standing === "unknown") blockNotes.push("OpenRig's record of writing this block can't be read, so a start leaves it as it is.");
+          else if (d.standing === "damaged") blockNotes.push("A marker of this block has lost its pair, so a start can't rewrite it and leaves it as it is.");
+          else if (d.standing === "stale" || d.standing === "unrecorded") blockNotes.push(`Its source has changed since the seat's last start${d.standing === "unrecorded" ? " (OpenRig has no record of writing this block, so a start replaces it from its source)" : ""}; the seat has the block's text until its rig is brought back up (rig up --existing); an in-place restart keeps it.`);
+        }
       }
       const start = lineOf(guidance, b.start);
       push({ channel: "guidance", kind: "managed-block", title: firstHeading(b.body) ?? b.id, source, file: input.guidanceFile,
-        lines: { start, end: lineOf(guidance, b.end) }, ...bounded(b.body), bytes: Buffer.byteLength(b.body), sha256: sha(b.body), notes: blockNotes });
+        lines: { start, end: lineOf(guidance, b.end) }, ...bounded(b.body), bytes: Buffer.byteLength(b.body), sha256: sha(b.body), notes: blockNotes, ...(block ? { block } : {}) });
     }
     seatText(at, guidance.length);
   }
@@ -570,6 +604,16 @@ export function lastStartedAt(db: Database.Database, nodeId: string, launchRecor
   return Number.isFinite(latest) ? new Date(latest).toISOString() : "unknown";
 }
 
+/** Whether a Codex seat's last launch may have given its blocks as developer instructions: its recorded Codex version is 0.164 or
+ *  later, or no version is recorded (unknown, never read as "no"). A version before 0.164 always wrote AGENTS.md. */
+function codexMayTakeLaunchInstructions(db: Database.Database, nodeId: string): boolean {
+  try {
+    const row = db.prepare(`SELECT a.codex_version AS v FROM applied_launch_observations a JOIN occupant_tenures t ON t.generation_uuid = a.generation_uuid
+      WHERE t.node_id = ? AND a.runtime = 'codex' ORDER BY a.observed_at DESC LIMIT 1`).get(nodeId) as { v: string | null } | undefined;
+    return !row?.v || codexAcceptsDeveloperInstructions(row.v);
+  } catch { return true; }
+}
+
 /** What a seat was told, or null when the rig or seat isn't on this daemon. */
 export function readSeatContext(db: Database.Database, rigId: string, logicalId: string, opts: { home?: string; read?: (p: string) => string | null; assetsRoot?: string } = {}): SeatContext | null {
   const detail = getNodeDetail(db, rigId, logicalId);
@@ -606,8 +650,14 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
       }
     }
   } catch { /* no seat storage: none listed */ }
+  const records = managedBlockRecords(db);
   return buildSeatContext({
     rigId, rigName: detail.rigName, logicalId, session: detail.canonicalSessionName ?? null, runtime, cwd,
+    blockDecision: (file, blockId, source) => {
+      const d = decideManagedBlock((opts.read ?? defaultRead)(file) ?? "", blockId, source, records, file, { unrecorded: "refresh" });
+      return { standing: d.standing, write: d.write };
+    },
+    ...(runtime === "codex" && !row?.guidance_file && codexMayTakeLaunchInstructions(db, detail.nodeId) ? { guidanceMayBeLaunchInstructions: true } : {}),
     launchedAt: row ? lastStartedAt(db, detail.nodeId, row.created_at) : null,
     guidanceFile,
     startupFiles: parseJson(row?.resolved_files_json, []),

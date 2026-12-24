@@ -212,7 +212,61 @@ describe("checkSeatContext", () => {
       ["secrets", false, "It doesn't have the secrets skill."],
     ]);
     expect(check.findings.filter((f) => f.kind === "routing")).toHaveLength(3);
-    expect(check.counts.gaps).toBe(3);
+    // Only a missing skill or an empty description is a fact; losing on the word count is a guess, so it's a note (C4).
+    expect(check.findings.filter((f) => f.kind === "routing").map((f) => [f.ref, f.severity])).toEqual([
+      ["review <- Review this pull request", "gap"], ["deploy <- Sort the new bug reports", "note"], ["secrets <- Rotate the keys", "gap"]]);
+    expect(check.counts.gaps).toBe(2);
+  });
+
+  it("C1: a Codex seat whose start may have given its blocks with the launch: no AGENTS.md is unknown, not a gap, and its blocks show", () => {
+    const s = seat(() => "# dev1-impl");
+    fs.rmSync(s.guidanceFile);
+    const input: SeatContextInput = { ...s.input, runtime: "codex", guidanceFile: path.join(s.cwd, "AGENTS.md"), guidanceMayBeLaunchInstructions: true };
+    const ctx = buildSeatContext(input);
+    expect(ctx.missingGuidance).toBeUndefined();
+    expect(ctx.notes.join("\n")).toMatch(/Codex 0\.164 and later get OpenRig's blocks with the launch .* doesn't record which way this seat's start went/);
+    const blocks = ctx.pieces.filter((p) => p.kind === "managed-block");
+    expect(blocks.map((p) => [p.source.path, p.file])).toEqual([[s.input.startupFiles[0]!.absolutePath, null], [s.rigCultureFile, null]]);
+    const check = checkSeatContext(ctx, s.env());
+    expect(check.findings.filter((f) => f.kind === "guidance")).toEqual([]);
+    expect(check.findings.some((f) => /relaunch|--fresh/.test(`${f.message} ${f.decide ?? ""}`))).toBe(false);
+    // An older Codex (no launch instructions) still has the real gap.
+    const old = buildSeatContext({ ...input, guidanceMayBeLaunchInstructions: false });
+    expect(old.missingGuidance?.files).toEqual(["CULTURE-default.md", "CULTURE.md"]);
+  });
+
+  it("C2: a block a person edited is kept by starts: no 'source changed' note, checked and repaired where it stands", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nShip it.");
+    // The person edited the rig's block in CLAUDE.md to point at a playbook that isn't there; the source says something else.
+    const edited = "# Team culture\nShip it. Read ~/docs/playbook.md first.";
+    fs.writeFileSync(s.guidanceFile, fs.readFileSync(s.guidanceFile, "utf8").replace(block("CULTURE.md", "# Team culture\nShip it."), block("CULTURE.md", edited)));
+    write(path.join(s.home, "docs", "team", "playbook.md"), "x");
+    const ctx = buildSeatContext({ ...s.input, blockDecision: (_f, id) => id === "CULTURE.md" ? { standing: "edited", write: false } : { standing: "current", write: true } });
+    const piece = ctx.pieces.find((p) => p.kind === "managed-block" && p.source.path === s.rigCultureFile)!;
+    expect(piece.block).toEqual({ standing: "edited", kept: true });
+    expect(piece.notes.join(" ")).toMatch(/edited this block by hand .* starts keep it/);
+    expect(piece.notes.join(" ")).not.toMatch(/source has changed|rig up --existing/);
+    const finding = checkSeatContext(ctx, s.env()).findings.find((f) => f.kind === "path" && f.ref.endsWith("docs/playbook.md"))!;
+    expect(finding.at?.file).toBe(s.guidanceFile);
+    expect(finding.repair?.file).toBe(s.guidanceFile);
+    expect(finding.at?.line).toBe(finding.repair!.line);
+    expect(fs.readFileSync(s.guidanceFile, "utf8").split("\n")[finding.repair!.line - 1]).toContain("~/docs/playbook.md");
+  });
+
+  it("C2: a block a start rewrites is still checked and repaired in its source", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nRead ~/docs/playbook.md first.");
+    write(path.join(s.home, "docs", "team", "playbook.md"), "x");
+    const ctx = buildSeatContext({ ...s.input, blockDecision: () => ({ standing: "current", write: true }) });
+    const finding = checkSeatContext(ctx, s.env()).findings.find((f) => f.kind === "path" && f.ref.endsWith("docs/playbook.md"))!;
+    expect(finding.repair?.file).toBe(s.rigCultureFile);
+  });
+
+  it("N1: a repair changes the written token, never a longer one that starts with it", () => {
+    const s = seat(({ home }) => `# dev1-impl\nSee ${home}/docs/play.mdx and ${home}/docs/play.md.`);
+    write(path.join(s.home, "docs", "team", "play.md"), "x");
+    write(path.join(s.home, "docs", "play.mdx"), "x");
+    const f = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find((x) => x.kind === "path" && x.ref.endsWith("/docs/play.md"))!;
+    expect(f.repair?.after).toBe(`See ${s.home}/docs/play.mdx and ${s.home}/docs/team/play.md.`);
   });
 
   it("gives the same ids on a second run", () => {

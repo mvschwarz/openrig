@@ -102,22 +102,14 @@ export function contextCheckRoutes(): Hono {
       const result = await proposeRepair({}, { create: (input: never) => queue.create(input), findOpenByTag }, c.req.param("id"), person, transportSenderSession(c) ?? null);
       return result.ok ? c.json(result, result.existing ? 200 : 201) : c.json({ error: "repair_not_proposable", message: result.message }, 404);
     } catch (e) {
-      return c.json({ error: "card_not_filed", message: (e as Error).message }, 400);
+      // The queue couldn't take the card: the daemon's failure, not the request's.
+      return c.json({ error: "card_not_filed", message: (e as Error).message }, 500);
     }
   });
 
-  // An agent doesn't change context unasked: a call naming a seat is refused, whatever it asks (apply or undo).
-  const agentRefusal = (c: Context, verb: "apply" | "undo") => {
-    const sender = transportSenderSession(c) ?? null;
-    if (!sender || /@(external|host)$/.test(sender)) return null;
-    return c.json({ error: "proposal_required", message: verb === "apply"
-      ? `${sender} is an agent, and an agent doesn't apply a repair: a person does. Put it in front of one: rig context repair propose ${c.req.param("id")} --to <person>.`
-      : `${sender} is an agent, and an agent doesn't undo a repair: a person does, from their own terminal (rig context repair undo ${c.req.param("id")}).` }, 403);
-  };
-
+  // Apply and undo are recorded with whoever asked (`by`: the calling seat, or none for a person's own terminal); neither is refused
+  // for being an agent's call. The session header names a caller; it isn't authentication (Build's read of #5439, C3).
   router.post("/repairs/:id/undo", (c) => {
-    const refused = agentRefusal(c, "undo");
-    if (refused) return refused;
     const result = undoRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
@@ -125,10 +117,8 @@ export function contextCheckRoutes(): Hono {
   });
 
   router.post("/repairs/:id/apply", (c) => {
-    // A person applies a repair: from their own terminal (no seat behind the call), or by accepting its card (the daemon applies that
-    // itself). An agent proposes it; it never changes its own or another agent's context unasked.
-    const refused = agentRefusal(c, "apply");
-    if (refused) return refused;
+    // A person applies a repair from their own terminal or by accepting its card (the daemon applies that itself); the usual way for an
+    // agent is to propose it to a person (rig context repair propose).
     const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
