@@ -104,6 +104,22 @@ const ownershipOf = (seen: "full" | "collapsed" | "clear" | "other" | "unreadabl
 type GuardedEnter = (staged: string, stillOwn: () => Promise<Ownership>, cancelled?: () => boolean) =>
   Promise<{ ok: true } | { ok: false; changed?: true; unreadable?: true; detail: string }>;
 
+/** One try of the bounded follow-up for a paste the draft-aware guard left unsubmitted (submitWithheldPaste). `submitted`:
+ *  OpenRig's Enter went in and the seat took it (its report, or its box then read empty). `pressed`: the Enter went in
+ *  and the paste still showed. Without an Enter: the box read empty (`clear`), showed the paste with other input
+ *  (`mixed`) or input OpenRig can't show is its paste alone (`other`), couldn't be read, or a dialog was open
+ *  (`needs_input`); the try was held by the seat's level (`held`) or refused at the input (`refused`); or there was
+ *  nothing to try (`none`, `not_admitted` for a paste no admitted delivery made, `unsupported` for another runtime). */
+export interface WithheldPasteTry {
+  outcome: "submitted" | "pressed" | "clear" | "mixed" | "other" | "unreadable" | "not_pressed" | "needs_input" | "held" | "refused" | "none" | "not_admitted" | "unsupported";
+  /** The deliveries the paste belonged to. */
+  outboxIds?: string[];
+  reported?: true;
+  /** A queue wake whose row had moved on (closed, claimed or handed on) while its paste sat in the input. */
+  superseded?: true;
+  reason?: string;
+}
+
 /** What a typed message's confirmation adds to its result's warning (#14): nothing when Claude took it at once. */
 function typedSubmissionNote(sessionName: string, submission: TypedSubmission, resubmit = true): string | undefined {
   if (submission.state === "unconfirmed") {
@@ -2473,6 +2489,8 @@ export interface SendResult {
   runnerReceipt?: import("./outbox-handler.js").RunnerReceipt;
   /** #2429: this delivery first submitted a paste OpenRig had left unsubmitted in the seat's input. */
   ownPasteSubmitted?: true;
+  /** The draft-aware guard withheld this paste's Enter: its facts (never its text), kept in the delivery receipt. */
+  withheldPaste?: import("./seat-delivery-guard.js").WithheldPaste;
   /** #14, a typed message to a Claude seat: `reported` when Claude reported taking it (after one more Enter on OpenRig's
    *  own text, if its first was lost; `warning` says so), `unconfirmed` when that isn't established (`warning` says why,
    *  and whether the text is still in the input box). `reported` comes with `verified: true`, except on a `verify` send
@@ -3058,12 +3076,82 @@ export class SessionTransport {
     return pref.desired || pref.effective ? target : null;
   }
 
-  draftAwareTarget(sessionName: string) {
+  /** Without an input, whether the seat's mode is draft-aware; with one, whether that input would be delivered with the
+   *  draft-aware checks, by the mode or by a middle level that runs what it admits as draft-aware. */
+  draftAwareTarget(sessionName: string, input?: AdmissionInput) {
     const guard = this.tmuxAdapter.deliveryGuard;
     const target = guard?.maybeTarget(sessionName);
     if (!guard || !target) return null;
+    if (input) return guard.deliversDraftAware(target.nodeId, input) ? target : null;
     const policy = guard.configuration(target.nodeId);
     return policy.desired.mode === "draft-aware" || policy.effective.mode === "draft-aware" ? target : null;
+  }
+
+  /** The paste the draft-aware guard holds as left unsubmitted at this seat, if any. */
+  withheldPasteRecord(sessionName: string) {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    const target = guard?.maybeTarget(sessionName);
+    return guard && target ? guard.withheldRecord(target.nodeId) : null;
+  }
+
+  /** Every paste the draft-aware guard holds as left unsubmitted, for the bounded follow-up. */
+  withheldPasteRecords() { return this.tmuxAdapter.deliveryGuard?.withheldRecords() ?? []; }
+
+  /** The bounded follow-up for OpenRig's own paste the draft-aware guard left in a seat's input with its Enter withheld,
+   *  one try: under the seat's delivery lease, at the admission the paste's own delivery had (a level that holds that input
+   *  now holds the try too, so a queue-only seat's own notices still never type), and only for a Claude Code or Codex
+   *  seat that shows no dialog. The guard presses Enter only while the input reads exactly that paste as OpenRig's, then
+   *  the Enter is confirmed as a typed message's is (#14): Claude's report that it took it, or the box read again. One
+   *  Enter per try; nothing is typed or cleared, and text another hand left is never touched. */
+  async submitWithheldPaste(sessionName: string): Promise<WithheldPasteTry> {
+    const guard = this.tmuxAdapter.deliveryGuard;
+    const record = this.withheldPasteRecord(sessionName);
+    if (!guard || !record || record.disowned) return { outcome: "none" };
+    if (!record.admission) return { outcome: "not_admitted" };
+    const meta = this.getSessionMeta(sessionName);
+    const runtime = meta.runtime === "claude-code" || meta.runtime === "codex" ? meta.runtime : null;
+    if (!runtime || !meta.nodeId) return { outcome: "unsupported" };
+    const readTarget = meta.pane ?? sessionName;
+    const tried = await guard.operation<WithheldPasteTry>(sessionName, async () => {
+      // A delivery that waited ahead of this try for the lease may have submitted or replaced the paste.
+      if (guard.withheldRecord(meta.nodeId!)?.withheld?.attemptId !== record.withheld?.attemptId) return { outcome: "none" };
+      // As before a typed message's Enter: a dialog takes no Enter. A draft in the box is what this try is for.
+      const readiness = await this.classifySendReadiness({ sessionName, runtime, attachmentType: meta.attachmentType });
+      if (readiness.state === "needs_input" && !(readiness.reason === "prompt_draft" && readiness.evidenceSource === "pane_heuristic")) {
+        return { outcome: "needs_input", reason: readiness.reason };
+      }
+      let watch: PromptSubmitWatch | null = null;
+      try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, meta.nodeId!, sessionName) : null; }
+      catch { /* confirmed from the box below */ }
+      try {
+        const pressed = await this.runStage("session_transport.withheld_paste_enter", () => this.tmuxAdapter.pressWithheldPaste(sessionName),
+          (result) => result.ok ? "ok" : "failed");
+        if (!pressed.ok) return { outcome: "refused", reason: pressed.code };
+        const tried = pressed.leftover ?? "none";
+        if (tried !== "submitted" && tried !== "pressed") return { outcome: tried, outboxIds: record.outboxIds };
+        // #14: tmux taking the Enter isn't proof the seat took it. One look (and Claude's report, where its hooks report);
+        // no second Enter now: the follow-up's next try, if the paste is still there and still OpenRig's, is the retry.
+        const submission = watch && record.pastedAt !== undefined ? await this.confirmTypedSubmission({ sessionName, readTarget, runtime,
+          text: record.text, pastedAt: record.pastedAt, watch }).catch(() => undefined) : undefined;
+        const stillStaged = submission?.state === "unconfirmed" && submission.staged;
+        const taken = !stillStaged && (tried === "submitted" || submission?.state === "reported" || submission?.state === "clear");
+        // The guard's own read after the Enter may have ended the record already (as pressed): the confirmation says taken.
+        if (taken) {
+          guard.settleLeftoverAt(meta.nodeId!, "submitted");
+          this.guardedDelivery?.settleWithheld(record.outboxIds, "submitted", this.now().toISOString());
+        }
+        // A wake whose row moved on while its paste sat there is submitted all the same, and said to be superseded.
+        const superseded = this.guardedDelivery?.wakeSuperseded(record.outboxIds) === true;
+        return { outcome: taken ? "submitted" : "pressed", outboxIds: record.outboxIds,
+          ...(submission?.state === "reported" ? { reported: true as const } : {}), ...(superseded ? { superseded: true as const } : {}) };
+      } finally {
+        watch?.stop();
+      }
+    }, async () => ({ outcome: "held" }), record.admission);
+    // A try that read the input, or met a dialog or a changed seat, counts toward the follow-up's bound; one the seat's level
+    // held, or one with nothing left to try, doesn't.
+    if (!["held", "none", "not_admitted", "unsupported", "clear", "submitted"].includes(tried.outcome)) guard.countLeftoverTry(meta.nodeId, record.withheld?.attemptId);
+    return tried;
   }
 
   /** Deliver text and Enter to the resolved recipient under the send guards.
@@ -3193,7 +3281,8 @@ export class SessionTransport {
       // An outbox read that fails leaves admission unknown, never none or a partial list.
       let admissionUnknown = false;
       const admitted = outboxIds.filter((id) => { try { return Boolean(outbox.getById(id)); } catch { admissionUnknown = true; return false; } });
-      const attemptId = randomUUID();
+      // A paste the guard withheld the Enter of is named by the attempt id its receipt keeps.
+      const attemptId = result.withheldPaste?.attemptId ?? randomUUID();
       this.eventBus.emit({
         type: "transport.delivery_evidence", sessionName: result.sessionName ?? sessionName, seatKind: seat.kind,
         pane: seat.pane, occupantGeneration: seat.occupant, messageId: opts?.deliveryId ?? outboxIds[0] ?? attemptId, attemptId,
@@ -4945,11 +5034,14 @@ export class SessionTransport {
         promptSubmit?.stop();
         if (submitResult.code === "recipient_binding_changed") return observe(changedRecipient(true));
         const policyRefusal = enterWithheld(submitResult.code);
+        // The guard's facts about the paste it left in the input, read under this send's own lease.
+        const withheldPaste = policyRefusal ? this.tmuxAdapter.deliveryGuard?.withheldPaste(sessionName) : undefined;
         return observe({
           ok: false,
           sessionName,
           reason: policyRefusal ? submitResult.code : "submit_failed",
           ...(submitResult.inputReadFailure ? { inputReadFailure: submitResult.inputReadFailure } : {}),
+          ...(withheldPaste ? { withheldPaste } : {}),
           outcome: "failed",
           inputPhase: "written",
           error: policyRefusal

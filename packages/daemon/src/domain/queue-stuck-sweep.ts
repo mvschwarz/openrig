@@ -799,6 +799,8 @@ interface Candidate {
   noWake?: boolean;
   /** Set when routeAroundFailedWake sent the finding to the row's creator: a live agent seat only couldn't take a wake. */
   failedWakeToCreator?: boolean;
+  /** undelivered-wake only: the wake is OpenRig's own paste standing in the seat's input with its Enter withheld. */
+  withheldPaste?: boolean;
 }
 
 function isFindingRow(item: QueueItem): boolean {
@@ -1536,6 +1538,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const stopped = !humanNotice && recordsNoWakeRoute(row.lastNudgeResult)
         ? deps.queueRepo.classifyDestinationOf(row.destinationSession) : null;
       const waitingForStop = stopped?.class === "unroutable" && stopped.stopped;
+      // A wake whose paste OpenRig left in the seat's input with its Enter withheld, past the bounded follow-up: the
+      // finding names it with its ids and what the input last showed, never its text.
+      const withheld = !humanNotice && deps.queueRepo.withheldWakeStuck?.(row, now.getTime())
+        ? deps.queueRepo.withheldPasteFinding(row.destinationSession)?.text ?? null : null;
       const failure = possiblyPosted
         ? `human notice may have posted to ${noticeRecipient}: Slack answered but its reply couldn't be read (${row.deliveryFailureDetail}); the gateway checks Slack for its marker before any resend`
         : humanNotice
@@ -1566,7 +1572,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             ? `released after quiet hours; its post failed (${quiet.failure}); the release stays queued for redelivery`
             : humanNotice
               ? `${failure}; check human-notification delivery rather than retrying the agent wake`
+              : withheld ? `wake pasted, Enter withheld (${withheld})`
               : waitingForStop ? failure : `${failure} and nothing retried it`,
+        ...(withheld ? { withheldPaste: true } : {}),
       };
     };
     const undeliveredNow = (qitemId: string): QueueItem | undefined => indexed(() => deps.queueRepo.findUndelivered({ qitemId, waiting: false }))[0];
@@ -2271,8 +2279,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // seat (nothing there can claim it, as for the no-wake rule), the operator agent can. A declared
     // route that failed keeps its fallback, and a finding the two re-routes above moved keeps its recipient. A wake that
     // found no route never reached the seat, so a seat launched since keeps its own finding, whose wake is the one it missed.
+    // A wake OpenRig pasted with its Enter withheld, standing in the seat's input past the bounded follow-up, is a wake that
+    // couldn't wake too: the seat is holding it and what comes after it, so its finding goes around it the same way.
     const routeAroundFailedWake = (c: Candidate): void => {
-      if (c.kind !== "undelivered-wake" || !startsWithCI(c.row.lastNudgeResult, "failed:") || c.noWake
+      if (c.kind !== "undelivered-wake" || !(startsWithCI(c.row.lastNudgeResult, "failed:") || c.withheldPaste) || c.noWake
         || c.route !== c.row.destinationSession
         || routeNotes.has(c.row.qitemId) || agentSeatNode(c.route) === null) return;
       const choices = [c.row.sourceSession, (deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)()];

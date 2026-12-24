@@ -32,6 +32,7 @@ import { DEFAULT_STRUCTURAL_STALE_MS, type StructuralObservation } from "./seat-
 import { RigRepository, findLatestUsableSnapshot, findLatestUsableSnapshotsForAllRigs } from "./rig-repository.js";
 import { hasCompleteGuidanceBlock, seatGuidanceFile } from "./restore-guidance.js";
 import { resolveNodeWorkspace } from "./workspace/workspace-resolver.js";
+import { standingWithheldPaste } from "./outbox-handler.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import {
   buildCodexResumeDisplay,
@@ -1395,6 +1396,7 @@ function buildInventoryItem(
     ...(agentLiveness ? { agentLiveness } : {}),
     ...(conversationUnverified ? { conversationUnverified } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
+    ...inputHolds(db, row.node_id, row.session_name),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };
   return {
@@ -1402,6 +1404,18 @@ function buildInventoryItem(
     codexResolution,
     codexDaemonOptOut: recordedLaunch?.daemonOptOut,
   };
+}
+
+/** What the seat's input holds while OpenRig's own paste there stands unsubmitted (standingWithheldPaste); nothing otherwise.
+ *  Read only for a seat whose typing guard is on, where the draft-aware checks run, so every other seat costs one indexed
+ *  lookup; a guard turned off since hides it here, and `rig seat held-messages` still shows it. */
+function inputHolds(db: Database.Database, nodeId: string, sessionName: string | null): { inputHolds?: string } {
+  if (!sessionName) return {};
+  try {
+    if (!db.prepare("SELECT 1 FROM seat_delivery_guards WHERE node_id = ? AND (desired != 0 OR effective != 0)").get(nodeId)) return {};
+  } catch { return {}; }
+  const standing = standingWithheldPaste(db, nodeId, [sessionName]);
+  return standing ? { inputHolds: standing.notice } : {};
 }
 
 /** The explicit relaunch's current-session decision for a seat that isn't running, read from this projection's snapshot

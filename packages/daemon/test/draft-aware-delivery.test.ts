@@ -23,6 +23,9 @@ import { SessionTransport, type SendOpts } from "../src/domain/session-transport
 import { seatRoutes } from "../src/routes/seat.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { createHash } from "node:crypto";
+import { STUCK_SWEEP_FINDING_TAG, createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
+import { getNodeInventoryEntry } from "../src/domain/node-inventory.js";
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -742,6 +745,8 @@ describe("current draft-aware delivery through the real transport", () => {
     expect(f.bodies.a).toBe("");
   });
 
+  // A label first drawn after the paste counts as OpenRig's only with a count of its line breaks and no writable client
+  // active since the paste (the late-label rule): "an unrecorded label" here follows a person's client at the terminal.
   it.each(["a different label", "human input", "an unrecorded label"])("keeps the next wake held when its unreadable leftover isn't provably its own: %s (#2429)", async condition => {
     const f = fixture(); await f.enable();
     const text = "first line\nsecond line\nlast line", other = "other first\nother second\nother last";
@@ -757,6 +762,7 @@ describe("current draft-aware delivery through the real transport", () => {
     // A person attached directly replaces the paste, or types through OpenRig.
     if (condition === "a different label") f.bodies.a = other;
     if (condition === "human input") await f.guard.humanInput("worker@test", async () => {});
+    if (condition === "an unrecorded label") f.hooks.clients = () => `0|${Math.floor(Date.now() / 1000)}\n`;
     expect(await f.send("next-wake", "next work", { verify: false })).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
     expect(f.submissions).toEqual([]);
     expect(f.writes.filter(write => write.startsWith("keys:"))).toEqual([]);
@@ -781,19 +787,23 @@ describe("current draft-aware delivery through the real transport", () => {
   it("at queue-only, a deliberate send never types over a person's draft and is delivered once the input is empty; OpenRig's own notice is held (#3076)", async () => {
     const f = fixture(); await f.guard.set("a", { mode: "queue-only" }, "human@test", "a person types here");
     f.bodies.a = "a person's draft";
-    for (const urgent of [undefined, { by: "lead@test" }]) {
+    // The first is held for the draft; the same sender's next one waits behind it, as wherever held messages are typed.
+    for (const [urgent, reason] of [[undefined, "draft_input_busy"], [{ by: "lead@test" }, DRAFT_HELD_BEHIND_EARLIER]] as const) {
       expect(await f.send(`qo-draft-${urgent ? "urgent" : "plain"}`, "deliberate send", { verify: false, ...(urgent ? { urgent } : {}) }))
-        .toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+        .toMatchObject({ outcome: "retained", sent: false, reason });
     }
     expect(f.writes).toEqual([]);
     expect(f.bodies.a).toBe("a person's draft");
     f.bodies.a = "";
-    expect(await f.send("qo-empty", "deliberate send", { verify: false })).toMatchObject({ ok: true, sent: true });
-    expect(f.submissions).toEqual(["deliberate send"]);
+    // Once the input is empty, a new send from that sender goes after its held ones, which are typed in order.
+    expect(await f.send("qo-empty", "deliberate send", { verify: false })).toMatchObject({ outcome: "retained", sent: false, reason: DRAFT_HELD_BEHIND_EARLIER });
+    expect(f.submissions).toEqual([]);
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("done");
+    expect(f.submissions).toEqual(["deliberate send", "Urgent (marked by lead@test):\ndeliberate send", "deliberate send"]);
     const notice = await f.send("qo-notice", "OpenRig notice", { verify: false, openrigNotice: true, urgent: { by: "OpenRig" } });
     // Held for the seat, not refused nor failed: retained in its outbox, nothing written.
     expect(notice).toMatchObject({ ok: true, outcome: "retained", sent: false, reason: "typing_guard_enabled", outboxIds: ["qo-notice"] });
-    expect(f.submissions).toEqual(["deliberate send"]);
+    expect(f.submissions).toHaveLength(3);
   });
 
   it("delivers at an ordinary empty prompt when receipt bookkeeping is unavailable", async () => {
@@ -3795,5 +3805,292 @@ describe("draft-held queue wake offers: the terminal's quiet window, a paused of
     expect(errors.map(e => (e as Error).message)).toEqual(["database is locked"]);
     reads = 0; at += 4_600; offer(); await settle();
     expect(deliverWakes).toHaveBeenCalledTimes(1);   // the try it made is offered once, as with a successful read
+  });
+});
+
+// A wake's own paste can stay in its seat's input with the Enter withheld: when the Enter was due, the draft-aware guard
+// found the input not holding only that paste (draft_input_changed). The guard now remembers that paste as its own, so a
+// later delivery, or a bounded follow-up when nothing else arrives, submits it once the input shows exactly it; a paste it
+// can't show is its own alone goes to someone who can look, never to the stuck seat. Nothing is typed over it, cleared,
+// or submitted twice.
+describe("a paste whose Enter the draft-aware guard withheld", () => {
+  const multiLine = "first line\nsecond line\nlast line";
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const keys = (f: ReturnType<typeof fixture>) => f.writes.filter(write => write.startsWith("keys:"));
+  const receipt = (f: ReturnType<typeof fixture>, id: string) =>
+    JSON.parse((f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string }).guard_delivery);
+  const heldMessages = async (f: ReturnType<typeof fixture>) =>
+    await (await f.app.request("/api/seat/held-messages/worker@test")).json() as { inputHolds?: string };
+
+  /** Claude draws a multi-line paste as its collapsed label. `late`: it draws it only after notePasted's read, so no label
+   *  is recorded, and by the Enter the composer's frame differs from the one read before the paste (its width, here): the
+   *  guard can't tie the label to its paste then, and withholds the Enter. */
+  function collapsed(f: ReturnType<typeof fixture>, late = true) {
+    let reads = 0;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+      const body = f.bodies[f.guard.target(name).nodeId];
+      if (body == null) return null;
+      if (!body.includes("\n")) return frame(body);
+      if (late && reads++ === 0) return frame("");
+      const snapshot = frame(`[Pasted text #1 +${body.split("\n").length - 1} lines]`);
+      snapshot.cursor.width--;
+      return snapshot;
+    });
+  }
+
+  /** A queue row to the seat, and its wake delivered. */
+  async function wake(f: ReturnType<typeof fixture>) {
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    await f.repo.deliverWakeForSuccessor(item.qitemId, "worker@test", true, "sender@test");
+    return { item, id: `wake-intent-${item.qitemId}` };
+  }
+
+  /** The bounded follow-up as the daemon offers it, on a clock this test moves. `run` offers once and waits for its try. */
+  function followUp(f: ReturnType<typeof fixture>) {
+    const clock = { at: Date.now() };
+    const tries = vi.fn((session: string) => f.repo.retryWithheldPaste(session));
+    const offer = createDraftHeldReoffer({ heldSeats: () => [], deliver: async () => "done", paneActivity: () => undefined,
+      withheldSeats: () => f.repo.withheldPasteSeats(), retryWithheld: tries, now: () => clock.at });
+    const run = async (ms: number) => {
+      clock.at += ms;
+      const before = tries.mock.calls.length;
+      offer();
+      if (tries.mock.calls.length > before) await tries.mock.results.at(-1)!.value;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    return { run, tries };
+  }
+
+  const sweep = (f: ReturnType<typeof fixture>) => runStuckSweep({ db: f.db, queueRepo: f.repo, status: createStuckSweepStatus(),
+    unclaimedAgeMinutes: 60, log: () => {}, isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null });
+  const findingsFor = (f: ReturnType<typeof fixture>, qitemId: string) => f.repo.list({ limit: 500 })
+    .filter(row => (row.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && (row.tags ?? []).includes(`stuck-sweep:undelivered-wake:${qitemId}`))
+    .map(row => f.repo.getById(row.qitemId)!);
+
+  it("records the paste it withheld the Enter of, by its facts and never its text, and the next send submits it alone first", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const first = await f.send("withheld", multiLine, { verify: false });
+    const id = first.outboxIds![0]!;
+    // The refusal itself is as before: nothing more was pressed.
+    expect(first).toMatchObject({ ok: false, sent: true, reason: "draft_input_changed", withheldPaste: { reason: "draft_input_changed",
+      sha256: sha256(multiLine), bytes: Buffer.byteLength(multiLine), newlines: 2, recordedLabel: null,
+      reading: { state: "text", label: "[Pasted text #1 +2 lines]", cursorAtEnd: true, frameMatched: false, rows: 1 } } });
+    expect(first.error).toContain("Enter was not sent");
+    expect(first.error).toMatch(new RegExp(`The input holds OpenRig's unsubmitted message ${id} since \\d{4}-\\d\\d-\\d\\dT`));
+    expect(keys(f)).toEqual([]);
+    // The receipt keeps the facts, never the text, under the attempt id the send's delivery evidence carries.
+    const saved = (f.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string }).guard_delivery;
+    expect(saved).not.toContain("second line");
+    expect(JSON.parse(saved).withheldPaste).toEqual(first.withheldPaste);
+    const evidence = JSON.parse((f.db.prepare("SELECT payload FROM events WHERE type='transport.delivery_evidence' ORDER BY rowid DESC LIMIT 1")
+      .get() as { payload: string }).payload);
+    expect(evidence).toMatchObject({ attemptId: first.withheldPaste!.attemptId, wireSha256: sha256(multiLine) });
+    // The seat's held messages and its row in rig ps say what its input holds.
+    const holds = (await heldMessages(f)).inputHolds;
+    expect(holds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${first.withheldPaste!.pastedAt}`);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBe(holds);
+    // The next send finds exactly its own counted label, with no client active since the paste, and submits it alone first.
+    const next = await f.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
+    expect(f.submissions).toEqual([multiLine, "next work"]);
+    expect(keys(f)).toHaveLength(2);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted" });
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBeUndefined();
+  });
+
+  it("doesn't take a late label as its own once a writable client was active since the paste", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    expect(await f.send("withheld", multiLine, { verify: false })).toMatchObject({ reason: "draft_input_changed" });
+    // Someone at the seat's terminal since: that label could be their own paste of the same line count.
+    f.hooks.clients = () => `0|${nowSec()}\n`;
+    const next = await f.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+    expect(next.error).toContain("The seat has an unsubmitted input");
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    expect(keys(f)).toEqual([]);
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toBe(multiLine);
+  });
+
+  it("at queue-only, where only OpenRig's own notices arrive and none types, the bounded follow-up submits the wake it left", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" });
+    await f.guard.set("a", { mode: "queue-only" }, "human@test", "a person types here");
+    collapsed(f);
+    const { item, id } = await wake(f);
+    const row = () => f.repo.getById(item.qitemId)!;
+    expect(row().lastNudgeResult).toMatch(new RegExp(`^indeterminate:.*The input holds OpenRig's unsubmitted message ${id} since `));
+    // OpenRig's own notice is held by the level: it never types, and it doesn't touch the paste either.
+    expect(await f.send("notice", "OpenRig notice", { verify: false, openrigNotice: true }))
+      .toMatchObject({ ok: true, outcome: "retained", sent: false, reason: "typing_guard_enabled" });
+    expect(keys(f)).toEqual([]);
+    const { run, tries } = followUp(f);
+    await run(0);
+    expect(tries).not.toHaveBeenCalled();   // not before the wake ladder's retry interval
+    await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(1);
+    expect(f.submissions).toHaveLength(1);
+    expect(sha256(f.submissions[0]!)).toBe(receipt(f, id).withheldPaste.sha256);
+    expect(f.bodies.a).toBe("");
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted" });
+    expect(row().lastNudgeResult).toBe("delivered-ack-pending");
+    // Nothing stands any more: no further try, and nothing is pressed again.
+    await run(300_000); await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(1);
+    expect(keys(f)).toHaveLength(1);
+  });
+
+  it("at queue-only, the follow-up never presses Enter for the paste of OpenRig's own notice", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    expect(await f.send("notice", multiLine, { verify: false, openrigNotice: true })).toMatchObject({ reason: "draft_input_changed" });
+    await f.guard.set("a", { mode: "queue-only" }, "human@test", "a person types here");
+    const { run, tries } = followUp(f);
+    for (let i = 0; i < 4; i++) await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(4);
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(multiLine);
+    // A try the level held isn't one of the follow-up's tries.
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ tries: 0 });
+  });
+
+  it("submits a wake whose row moved on while it sat in the input, and says it was superseded", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    // The seat read its queue and took the row while the wake's paste sat in its input.
+    f.repo.claim({ qitemId: item.qitemId, destinationSession: "worker@test" });
+    const next = await f.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ ok: true, sent: true, ownPasteSubmitted: true });
+    expect(next.warning).toContain(`That paste was queue wake ${id}, whose row had moved on: it was superseded.`);
+    expect(f.submissions).toHaveLength(2);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
+    // Its row no longer records that the input holds it (a claimed row shows "claimed"; this is the recorded result).
+    expect(f.repo.getById(item.qitemId)!.lastNudgeWireResult).toBe("delivered-ack-pending");
+  });
+
+  it("the follow-up submits a superseded wake too, and its result says so", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    f.repo.claim({ qitemId: item.qitemId, destinationSession: "worker@test" });
+    expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "submitted", superseded: true, outboxIds: [id] });
+    expect(f.submissions).toHaveLength(1);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
+  });
+
+  it.each([["mixed", "OpenRig's message beside other input"], ["other", "input OpenRig can't show is only its message"]] as const)(
+    "never submits or clears %s input, and once the follow-up is spent the finding goes to the row's creator", async (shown, words) => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    // A person types after the paste, before its Enter.
+    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a) f.bodies.a += " and a person's own words"; };
+    const { item, id } = await wake(f);
+    f.hooks.sleep = undefined;
+    expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_input_changed" });
+    // "other": then the person replaces the whole input with their own.
+    if (shown === "other") f.bodies.a = "a person's own message";
+    const left = f.bodies.a;
+    const { run, tries } = followUp(f);
+    await run(300_000);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ lastRead: { reading: shown }, tries: 1 });
+    // While the follow-up still has tries, nothing is filed.
+    await sweep(f);
+    expect(findingsFor(f, item.qitemId)).toEqual([]);
+    await run(300_000); await run(300_000); await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(3);
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(left);
+    // The follow-up is spent: the couldn't-wake finding goes around the stuck seat, to the row's creator, with the ids.
+    await sweep(f);
+    const [finding, ...more] = findingsFor(f, item.qitemId);
+    expect(more).toEqual([]);
+    expect(finding!.destinationSession).toBe("sender@test");
+    expect(finding!.body).toContain(`OpenRig pasted wake ${id} (attempt ${receipt(f, id).withheldPaste.attemptId}, `);
+    expect(finding!.body).toContain(`Its input last read as ${words} at `);
+    expect(finding!.body).toContain("rig capture worker@test");
+    expect(finding!.body).toContain("otherwise leave the person's text alone");
+    expect(finding!.body).toContain("so this finding goes to sender@test, the row's creator");
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(left);
+  });
+
+  it("after a daemon restart, the paste it can no longer show is its own gets no Enter, stays named, and its finding goes around the seat", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    expect(f.transport.withheldPasteRecord("worker@test")).not.toBeNull();
+    // The daemon restarts: the guard's record of the paste is gone, and the paste is still in the seat's input.
+    const reopened = fixture(f.db.serialize());
+    reopened.bodies.a = f.bodies.a;
+    collapsed(reopened, false);
+    expect(reopened.transport.withheldPasteRecord("worker@test")).toBeNull();
+    // Startup recovery tries the wake again: the input isn't clear, so nothing is pasted and nothing is pressed.
+    reopened.repo.reconcileAbandonedWakeIntents();
+    await reopened.repo.drainPendingWakeIntents();
+    expect(reopened.writes).toEqual([]);
+    const later = await reopened.send("later", "later work", { verify: false });
+    expect(later).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(reopened.repo.withheldPasteSeats()).toEqual([]);
+    expect(reopened.writes).toEqual([]);
+    expect(reopened.bodies.a).toBe(f.bodies.a);
+    // Its receipt still names it.
+    expect((await heldMessages(reopened)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    // Past the follow-up's span, the finding goes to the row's creator and says OpenRig can't show the paste is its own.
+    reopened.db.prepare("UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,'$.withheldPaste.pastedAt',?) WHERE outbox_id=?")
+      .run(new Date(Date.now() - 20 * 60_000).toISOString(), id);
+    await sweep(reopened);
+    const [finding] = findingsFor(reopened, item.qitemId);
+    expect(finding!.destinationSession).toBe("sender@test");
+    expect(finding!.body).toContain(`OpenRig pasted wake ${id} `);
+    expect(finding!.body).toContain("OpenRig no longer holds its record of the paste (a daemon restart forgets it)");
+    expect(finding!.body).toContain(`been held behind it since, before any paste (${id}, ${later.outboxIds![0]})`);
+    expect(reopened.writes).toEqual([]);
+  });
+
+  it("submits it once: an Enter the seat didn't take is pressed again only on the next try, while the paste is still there", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    expect(await f.send("withheld", multiLine, { verify: false })).toMatchObject({ reason: "draft_input_changed" });
+    // The first Enter the follow-up presses doesn't reach the seat.
+    const adapter = f.tmux as unknown as { sendKeysUnchecked(pane: string, keys: string[]): Promise<{ ok: boolean }> };
+    const send = adapter.sendKeysUnchecked.bind(f.tmux);
+    let lost = 1;
+    vi.spyOn(adapter, "sendKeysUnchecked").mockImplementation(async (pane, keys) => {
+      if (lost-- > 0) { f.writes.push("keys:lost"); return { ok: true }; }
+      return send(pane, keys);
+    });
+    const { run, tries } = followUp(f);
+    await run(300_000);
+    expect(f.submissions).toEqual([]);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ tries: 1, lastRead: { reading: "own" } });
+    await run(300_000);
+    expect(f.submissions).toEqual([multiLine]);
+    expect(keys(f)).toHaveLength(2);
+    // Taken: nothing stands, and neither the follow-up nor the next send presses Enter on it again.
+    await run(300_000);
+    expect(tries).toHaveBeenCalledTimes(2);
+    expect(await f.send("next", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });
+    expect(f.submissions).toEqual([multiLine, "next work"]);
+    expect(keys(f)).toHaveLength(3);
+  });
+
+  it.each([["queue-only", undefined], ["urgent-only", { by: "lead@test" }], ["openrig-urgent", { by: "lead@test" }]] as const)(
+    "at %s, a deliberate message held for a person's draft is typed once the input is clear", async (level, urgent) => {
+    const f = fixture(undefined, { runtime: "claude-code" });
+    await f.guard.set("a", { mode: level }, "human@test", "a person types here");
+    f.bodies.a = "a person's draft";
+    const held = await f.transport.send("worker@test", "held for the draft", { actorSession: "pm@test", verify: false, ...(urgent ? { urgent } : {}) });
+    expect(held).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+    expect(held.warning).toContain("It's typed once the input is clear");
+    f.bodies.a = "";
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("done");
+    expect(f.submissions).toHaveLength(1);
+    expect(f.submissions[0]).toContain("held for the draft");
+    expect(f.submissions[0]!.match(/Urgent \(marked by/g) ?? []).toHaveLength(urgent ? 1 : 0);
+    expect(f.outbox.getById(held.outboxIds![0]!)!.deliveryState).toBe("delivered");
   });
 });

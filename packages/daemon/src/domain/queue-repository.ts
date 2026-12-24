@@ -2,9 +2,9 @@ import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
 import { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
-import { DRAFT_HELD_WAKE_RESULT, type PermissionPromptObservation, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
+import { DRAFT_HELD_WAKE_RESULT, type PermissionPromptObservation, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap, resolveWakeRetryIntervalSeconds } from "./queue-wake-ladder.js";
 import { LADDER_ATTEMPT_PREFIX } from "./queue-stuck-sweep.js";
-import { withUrgentLine } from "./urgent-line.js";
+import { urgentLineBy, withUrgentLine } from "./urgent-line.js";
 import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js";
 import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
@@ -96,7 +96,8 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, standingWithheldPaste, WITHHELD_INPUT_NOTICE_START, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry, type StandingWithheldPaste } from "./outbox-handler.js";
+import type { LeftoverReading } from "./seat-delivery-guard.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
@@ -845,7 +846,14 @@ interface QueueItemRow {
 export interface QueueNudgeTransport {
   deliveryTarget?(session: string): import("./seat-delivery-guard.js").GuardTarget | null;
   retentionTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
-  draftAwareTarget?(session: string): import("./seat-delivery-guard.js").GuardTarget | null;
+  /** With an input, whether that input is delivered with the draft-aware checks at the seat; without one, its mode. */
+  draftAwareTarget?(session: string, input?: import("./seat-delivery-guard.js").AdmissionInput): import("./seat-delivery-guard.js").GuardTarget | null;
+  /** The paste the draft-aware guard holds as left unsubmitted at this seat, if any. */
+  withheldPasteRecord?(session: string): import("./seat-delivery-guard.js").WithheldRecord | null;
+  /** Every such paste, for the bounded follow-up. */
+  withheldPasteRecords?(): import("./seat-delivery-guard.js").WithheldRecord[];
+  /** One try of the bounded follow-up for it (SessionTransport.submitWithheldPaste). */
+  submitWithheldPaste?(session: string): Promise<import("./session-transport.js").WithheldPasteTry>;
   configureGuardedWakes?(applicable: (entries: readonly QueueWakeFacts[]) => boolean, fenced?: (qitemId: string) => boolean): void;
   /** Whether a draft-held retry the seat's hook bridge hands back to typing may still go: no drain or pending restore
    *  stops it. A mode change doesn't hold one the bridge already has (#3991). */
@@ -3464,7 +3472,11 @@ export class QueueRepository {
    *  under its delivery lease (`retryAdmission`), so a change that took effect while it waited keeps it held. The result
    *  says how the pass ended, for the periodic offer (DraftHeldReoffer). */
   async deliverDraftHeldMessagesOnIdle(sessionName: string, state: AgentActivity["state"] | undefined): Promise<DraftHeldPassEnd> {
-    if (state !== "idle" || !this.outbox || !this.transport?.draftAwareTarget?.(sessionName)) return "skipped";
+    // Wherever a held message is typed draft-aware: the mode, or a middle level that admits it as draft-aware (an urgent
+    // one only, at the urgent levels), which promised it's typed once the input is clear.
+    const admission = (urgent: boolean) => ({ source: "agent" as const, urgent });
+    const draftAware = () => !!this.transport?.draftAwareTarget?.(sessionName, admission(false)) || !!this.transport?.draftAwareTarget?.(sessionName, admission(true));
+    if (state !== "idle" || !this.outbox || !this.transport || !draftAware()) return "skipped";
     const addresses = this.resolveSessionAddresses(sessionName);
     if (!addresses.length) return "skipped";
     const paused = () => this.draftHeldPaused(sessionName, addresses);
@@ -3486,9 +3498,13 @@ export class QueueRepository {
         seen.add(outbox_id);
         // A restore or drain can start while the preceding send awaited its delivery lease.
         if (paused()) return "paused";
-        const target = this.transport.draftAwareTarget?.(sessionName);
-        if (!target) return "paused";
         const entry = this.outbox.getById(outbox_id);
+        // Retried as it was admitted: an urgent message as urgent, under the mark its body already carries.
+        const urgentBy = entry?.urgency === "urgent" ? urgentLineBy(entry.body) : null;
+        const input = admission(urgentBy !== null);
+        const target = this.transport.draftAwareTarget?.(sessionName, input);
+        // Its admission no longer types it draft-aware (the level changed): it stays held, and so do the later ones.
+        if (!target) return "paused";
         // Match the same complete binding as the transport guard. Earlier-occupant custody remains held and listed,
         // without being claimed or preventing a later message for the current occupant from going.
         if (!entry?.guardBinding || JSON.stringify(entry.guardBinding) !== JSON.stringify(target)) continue;
@@ -3499,7 +3515,8 @@ export class QueueRepository {
           const result = await this.transport.send(entry.destinationSession, entry.body, {
             committedOutboxIds: [outbox_id], actorSession: entry.senderSession,
             ...(entry.auditPointer ? { auditPointer: entry.auditPointer } : {}),
-            retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName),
+            ...(urgentBy !== null ? { urgent: { by: urgentBy } } : {}),
+            retryAdmission: () => !paused() && !!this.transport?.draftAwareTarget?.(sessionName, input),
           });
           heldFor = result.reason;
           if ((result.reason === "guard_target_changed" || result.reason === HELD_RETRY_NOT_ADMITTED) && result.sent !== true
@@ -3536,6 +3553,58 @@ export class QueueRepository {
     } finally {
       this.draftHeldPasses.delete(key);
     }
+  }
+
+  /** The seats where the draft-aware guard holds OpenRig's own paste left unsubmitted, with when it went in, for the
+   *  bounded follow-up (DraftHeldReoffer). */
+  withheldPasteSeats(): Array<{ session: string; since: number; tries: number }> {
+    return (this.transport?.withheldPasteRecords?.() ?? []).filter(record => !record.disowned && !!record.admission)
+      .map(record => ({ session: record.session, since: record.pastedAt ?? Date.parse(record.withheld?.recordedAt ?? ""), tries: record.tries }))
+      .filter(seat => Number.isFinite(seat.since));
+  }
+
+  /** One try of the bounded follow-up for OpenRig's own paste the draft-aware guard left in a seat's input with its Enter
+   *  withheld (DraftHeldReoffer gives a paste at most the wake ladder's retry cap of tries, its retry interval apart): the
+   *  transport presses Enter only while the input reads exactly that paste as OpenRig's (submitWithheldPaste). A drain
+   *  or an owed restore pauses it, as it pauses the held-message pass. `tried` counts toward the cap; `skipped` made no
+   *  try (held by the seat's level, nothing to try); `done`: nothing stands any more. */
+  async retryWithheldPaste(sessionName: string): Promise<"tried" | "paused" | "skipped" | "done"> {
+    if (!this.transport?.submitWithheldPaste || !this.transport.withheldPasteRecord?.(sessionName)) return "done";
+    if (this.draftHeldPaused(sessionName)) return "paused";
+    // A wake whose paste the seat took stops saying, on its row, that its input holds it (DraftAwareDelivery.settleWithheld).
+    const tried = await this.transport.submitWithheldPaste(sessionName);
+    if (tried.outcome === "clear" || tried.outcome === "none") return "done";
+    return tried.outcome === "held" || tried.outcome === "not_admitted" || tried.outcome === "unsupported" ? "skipped" : "tried";
+  }
+
+  /** What the stuck sweep's finding and the wake ladder's escalation say about OpenRig's own paste left in a seat's input
+   *  with its Enter withheld, while it stands there (standingWithheldPaste); null when none does. `live`: the guard still
+   *  holds its record (a daemon restart forgets it); `heldBehind`: later deliveries held before any paste. Nothing in it
+   *  is the paste's text. */
+  withheldPasteFinding(destinationSession: string): { text: string; standing: StandingWithheldPaste; live: boolean } | null {
+    const target = this.transport?.deliveryTarget?.(destinationSession) ?? null;
+    const nodeId = target?.nodeId ?? resolveSessionNodeId(this.db, destinationSession);
+    const record = this.transport?.withheldPasteRecord?.(destinationSession) ?? null;
+    const standing = nodeId ? standingWithheldPaste(this.db, nodeId, [destinationSession, target?.session, record?.session]) : null;
+    if (!standing) return null;
+    const live = !!record && record.withheld?.attemptId === standing.withheld.attemptId;
+    const { withheld } = standing;
+    const why = withheld.reason === "draft_input_changed" ? "the input didn't hold only that text"
+      : withheld.reading ? "OpenRig couldn't confirm the input held only that text" : "the input couldn't be read";
+    const words: Record<LeftoverReading, string> = { own: "only OpenRig's message", mixed: "OpenRig's message beside other input",
+      other: "input OpenRig can't show is only its message", unreadable: "unreadable" };
+    const lastRead = live && record!.lastRead ? `Its input last read as ${words[record!.lastRead.reading]} at ${record!.lastRead.at}.`
+      : `Its input last read as ${withheld.reading ? words.other : words.unreadable} at ${withheld.recordedAt}`
+        + (live ? "." : ", and OpenRig no longer holds its record of the paste (a daemon restart forgets it), so it can't show the paste is its own.");
+    const kind = standing.outboxIds.some(id => id.startsWith(WAKE_INTENT_PREFIX)) || standing.auditPointer ? "wake" : "message";
+    const held = standing.heldBehind.length
+      ? `${standing.heldBehind.length} deliver${standing.heldBehind.length === 1 ? "y has" : "ies have"} been held behind it since, before any paste (${standing.heldBehind.join(", ")}).`
+      : "No delivery has been held behind it yet.";
+    const text = [`OpenRig pasted ${kind} ${standing.outboxId} (attempt ${withheld.attemptId}, ${withheld.bytes} bytes, sha256 ${withheld.sha256.slice(0, 16)})`
+      + ` into ${destinationSession}'s input at ${standing.since} and withheld Enter because ${why}.`,
+      lastRead, held, "OpenRig submitted nothing and deleted nothing.",
+      `Look at the seat (rig capture ${destinationSession}). If it shows only OpenRig's message, it can be submitted there; otherwise leave the person's text alone.`].join(" ");
+    return { text, standing, live };
   }
 
   /** #48: the wake ladder's one notice to a held row's sender in one held episode, recorded in the outbox before the ladder
@@ -8587,9 +8656,47 @@ export class QueueRepository {
     return persisted;
   }
 
+  /** Whether the outbox has its delivery-receipt column (a schema from before the delivery guard has none). */
+  private outboxReceipts?: boolean;
+  private outboxKeepsReceipts(): boolean {
+    if (this.outboxReceipts) return true;
+    try {
+      this.outboxReceipts = (this.db.prepare("PRAGMA table_info(outbox_entries)").all() as Array<{ name: string }>).some(column => column.name === "guard_delivery");
+    } catch { this.outboxReceipts = false; }
+    return this.outboxReceipts;
+  }
+
+  /** A pending, unclaimed row whose wake OpenRig pasted into its seat's input with the Enter withheld, still standing
+   *  there (the row's own nudge result says the input holds it) once the bounded follow-up is over, while the guard still
+   *  holds its record or later deliveries are held behind it: a wake that couldn't wake, for the stuck sweep's finding and
+   *  its route around the seat (withheldPasteFinding). The follow-up is over when the guard's record has had the wake
+   *  ladder's retry cap of tries; with no record (a daemon restart forgets it) once that many retry intervals have
+   *  passed since the paste; and for a record those tries never reached (its seat's level held them, say), one interval
+   *  after that. */
+  withheldWakeStuck(item: Pick<QueueItem, "qitemId" | "state" | "claimedAt" | "destinationSession" | "lastNudgeResult">, now = Date.now()): boolean {
+    // Its own result says so; or, after a restart's recovery tried it again and held it, its wake is held for the input.
+    const withheld = item.lastNudgeResult?.startsWith("indeterminate:") && item.lastNudgeResult.includes(WITHHELD_INPUT_NOTICE_START);
+    if (!this.outbox || item.state !== "pending" || item.claimedAt || !(withheld || item.lastNudgeResult === DRAFT_HELD_WAKE_RESULT)
+      || !this.outboxKeepsReceipts()) return false;
+    const finding = this.withheldPasteFinding(item.destinationSession);
+    if (!finding || !finding.standing.outboxIds.some(id => this.outbox?.getById(id)?.auditPointer === item.qitemId)) return false;
+    if (!finding.live && finding.standing.heldBehind.length === 0) return false;
+    const cap = resolveWakeRetryCap(), interval = resolveWakeRetryIntervalSeconds() * 1000;
+    const elapsed = now - Date.parse(finding.standing.since);
+    if (!finding.live) return elapsed >= cap * interval;
+    return (this.transport?.withheldPasteRecord?.(item.destinationSession)?.tries ?? 0) >= cap || elapsed >= (cap + 1) * interval;
+  }
+
   /** The active rows findUndelivered considers: each can carry a current owner episode, a legacy nudge failure or a
    *  delivery receipt. Which of them is undelivered is derived per row afterwards. */
   private undeliveredCandidateFilter(opts?: Pick<FindUndeliveredOptions, "qitemId" | "rig">): { conditions: string[]; params: unknown[] } {
+    // A wake whose paste stands in its seat's input with the Enter withheld (withheldWakeStuck): its result names the paste,
+    // or (tried again after a restart and held) it is held for the input and its receipt names one. Only with an outbox
+    // that keeps delivery receipts.
+    const withheldWakeCandidate = this.outbox && this.outboxKeepsReceipts() ? `
+                             OR (last_nudge_result LIKE 'indeterminate:%' AND instr(last_nudge_result, '${WITHHELD_INPUT_NOTICE_START.replace(/'/g, "''")}') > 0)
+                             OR (last_nudge_result = '${DRAFT_HELD_WAKE_RESULT}' AND EXISTS (SELECT 1 FROM outbox_entries withheld
+                                   WHERE withheld.audit_pointer = queue_items.qitem_id AND withheld.guard_delivery LIKE '%"withheldPaste"%'))` : "";
     const ownerEpisodeCandidate = this.hasOwnerNotificationColumns
       ? `EXISTS (SELECT 1 FROM queue_transitions owner_episode
                    WHERE owner_episode.qitem_id = queue_items.qitem_id
@@ -8601,7 +8708,7 @@ export class QueueRepository {
       `((state = 'pending' AND (last_nudge_result LIKE 'failed:%'
                              OR last_nudge_result LIKE 'unroutable:%'
                              OR last_nudge_result LIKE 'awaiting-pickup:%'
-                             OR last_nudge_result LIKE 'gateway-owned%'))
+                             OR last_nudge_result LIKE 'gateway-owned%'${withheldWakeCandidate}))
          OR ${ownerEpisodeCandidate}
          OR EXISTS (SELECT 1 FROM queue_transitions receipt
                       WHERE receipt.qitem_id = queue_items.qitem_id
@@ -8689,7 +8796,7 @@ export class QueueRepository {
         // undelivered. An active non-human row can still have an old OWNER
         // transition; that historical episode is not a current obligation.
         const lastNudge = item.lastNudgeResult ?? "";
-        if (item.state === "pending" && (lastNudge.startsWith("failed:") || recordsNoWakeRoute(lastNudge))) {
+        if (item.state === "pending" && (lastNudge.startsWith("failed:") || recordsNoWakeRoute(lastNudge) || this.withheldWakeStuck(item))) {
           out.push(item);
         }
       }

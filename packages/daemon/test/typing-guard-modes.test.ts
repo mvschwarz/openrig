@@ -55,6 +55,18 @@ function fixture() {
 
 describe("typing guard modes", () => {
 
+  // Where an input is delivered with the draft-aware checks, which the held-message pass and a sender's send order read: the
+  // draft-aware mode, and the middle levels for what they let through (an agent's send, an urgent one, OpenRig's urgent notice).
+  it.each([
+    ["off", [false, false, false]], ["draft-aware", [true, true, true]], ["hold", [false, false, false]], ["sends-only", [false, false, false]],
+    ["queue-only", [true, true, false]], ["urgent-only", [false, true, true]], ["openrig-urgent", [false, true, true]],
+  ] as const)("%s delivers draft-aware: an agent's send, an urgent one, OpenRig's urgent notice", async (mode, expected) => {
+    const f = fixture();
+    await f.guard.set("a", { mode }, "operator", "set the level");
+    const inputs = [{ source: "agent", urgent: false }, { source: "agent", urgent: true }, { source: "openrig", urgent: true }] as const;
+    expect(inputs.map(input => f.guard.deliversDraftAware("a", input))).toEqual(expected);
+  });
+
   it.each(["unchanged", "on", "off", "off-on"])("keeps rollback protection and honors the last legacy write (%s)", async setting => {
     const f = fixture();
     await f.guard.set("a", { mode: "draft-aware" }, "operator", "protect input");
