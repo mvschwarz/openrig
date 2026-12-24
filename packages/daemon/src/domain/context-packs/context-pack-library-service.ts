@@ -18,7 +18,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { assemblePlainFiles, type PlainFileAssembly } from "./bundle-assembler.js";
 import { assertSafePackRef } from "./ref-safety.js";
@@ -430,7 +430,8 @@ export class ContextPackLibraryService {
       );
     }
     const abs = join(packEntry.sourcePath, relPath);
-    if (!abs.startsWith(packEntry.sourcePath + "/") && abs !== packEntry.sourcePath) {
+    const fromPack = relative(packEntry.sourcePath, abs);
+    if (fromPack === ".." || fromPack.startsWith(".." + sep) || isAbsolute(fromPack)) {
       throw new ContextPackError(
         "file_outside_pack",
         `resolved path '${abs}' falls outside pack '${packEntry.sourcePath}'`,
