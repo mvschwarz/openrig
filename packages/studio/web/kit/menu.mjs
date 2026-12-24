@@ -33,9 +33,9 @@ export function menuMove(key, current, n) {
   return null;
 }
 
-/** The items a keyboard can reach: every menu item that can take focus. A disabled one (aria-disabled) stays reachable so its note is heard
+/** The items a keyboard can reach: every menu item that can take focus, a checkbox item included. A disabled one (aria-disabled) stays reachable so its note is heard
  *  (WAI-ARIA APG), and can't be chosen; only a natively disabled button is left out (it can't take focus). */
-export const menuItems = (panel) => [...(panel?.querySelectorAll('[role="menuitem"]') ?? [])].filter((el) => !el.disabled);
+export const menuItems = (panel) => [...(panel?.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"]') ?? [])].filter((el) => !el.disabled);
 const isOff = (el) => el?.getAttribute?.("aria-disabled") === "true";
 /** An item's name for typeahead: its own words, without the note in its <small>, lower-cased. */
 export const itemName = (el) => [...(el?.childNodes ?? [])].filter((n) => n.nodeType === 3 || (n.nodeType === 1 && n.localName !== "small"))

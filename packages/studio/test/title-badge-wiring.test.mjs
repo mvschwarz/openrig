@@ -30,3 +30,12 @@ test("the icon switch exists only where the browser supports the badge, and a re
   assert.match(frame, /data-icon-badge/, "the switch itself");
   assert.match(frame, /iconBadge\.why/, "the refused-permission note under it");
 });
+
+test("the account menu's switches are reachable by the keyboard like any menu item", () => {
+  const frame = src("../web/shell/frame.mjs");
+  const menu = src("../web/kit/menu.mjs");
+  assert.match(frame, /<input type="checkbox" role="menuitemcheckbox" data-icon-badge/, "the icon switch carries the checkbox menu-item role");
+  assert.match(frame, /<input type="checkbox" role="menuitemcheckbox" data-needs-alerts/, "the alerts switch carries it too");
+  assert.match(menu, /querySelectorAll\('\[role="menuitem"\], \[role="menuitemcheckbox"\]'\)/, "the menu's keyboard walk includes checkbox items");
+  assert.match(menu, /: '\[role="menuitem"\]'\)\) close\(false\)/, "choosing a checkbox still keeps the menu open");
+});

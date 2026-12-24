@@ -83,10 +83,12 @@ window.harness.run = async () => {
   const on = await title.setIconOn(true);
   c("turning the icon on applies the current count", on.ok && calls.set.some((a) => a[0] === 9), JSON.stringify(calls.set));
   c("the choice is kept", fakeStore.get("studio:icon-badge") === "1", String(fakeStore.get("studio:icon-badge")));
+  const before4 = calls.set.length;
   value = "4+"; title.apply("4+");
+  const mine4 = calls.set.slice(before4);
   c("a partial count keeps its plus in the title", document.title === "(4+) Harness base", document.title);
   c("the strip's badge keeps the same partial", stripBadge() === "4+", stripBadge());
-  c("a partial count badges the icon plainly, never the number", calls.set.some((a) => a.length === 1) && !calls.set.some((a) => a[0] === 4), JSON.stringify(calls.set));
+  c("a partial count badges the icon plainly, never the number", mine4.length === 1 && mine4[0].length === 1 && mine4[0][0] === undefined, JSON.stringify(mine4));
   value = "?"; title.apply("?");
   c("an unread count shows a question mark in the title, never zero", document.title === "(?) Harness base", document.title);
   const setBeforeKeep = calls.set.length;

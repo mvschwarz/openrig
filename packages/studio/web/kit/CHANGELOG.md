@@ -1,5 +1,11 @@
 # OpenRig UI kit: changelog
 
+## 1.32.2 (2026-12-24)
+
+- **A checkbox in a menu is reachable by the keyboard (`menu.mjs` `menuItems`):** items with `role="menuitemcheckbox"` join
+  the arrow-key walk, so a menu's switch (an app-icon badge or desktop-alerts choice) is no longer stepped over; choosing one
+  keeps the menu open, as toggling should.
+
 ## 1.32.1 (2026-12-21)
 
 - **An agent's full address makes a link (`crossing.mjs` `networkAgentHref`):** the agent it names may be its whole address,
