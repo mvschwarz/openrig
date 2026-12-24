@@ -380,23 +380,25 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
     expect(h.live.has("dev-agent@stopped-start")).toBe(false);
   });
 
-  it.each([false, true])("preserves keptDown on pre-validation rejection (json=%s)", async json => {
+  it.each((["start", "up"] as const).flatMap(entry => [false, true].map(json => ({ entry, json }))))
+  ("$entry preserves keptDown on pre-validation rejection (json=$json)", async ({ entry, json }) => {
     const h = await fixture();
     const other = h.nodes[2]!;
     const missingStartupFile = join(other.node.cwd!, "missing-required-startup.md");
     h.db.prepare("UPDATE node_startup_context SET resolved_files_json = ? WHERE node_id = ?")
       .run(JSON.stringify([{ path: "missing-required-startup.md", absolutePath: missingStartupFile, required: true }]), other.node.id);
     h.snapshotCapture.captureSnapshot(h.rig.id, "manual");
-    const result = await h.run("start", json);
+    const result = await h.run(entry, json);
     expect(result.exitCode).toBe(1);
     expect(h.tmux.createSession).not.toHaveBeenCalled();
     if (json) {
       const data = JSON.parse(result.logs.find(line => line.startsWith("{")) ?? "{}");
-      expect(data.restoredRigs[0]).toMatchObject({
-        status: "pre_restore_validation_failed",
+      const restored = entry === "up" ? data : data.restoredRigs[0];
+      expect(restored).toMatchObject({
+        ...(entry === "up" ? { code: "pre_restore_validation_failed", status: "not_attempted" } : { status: "pre_restore_validation_failed" }),
         nodes: [],
       });
-      expect(data.restoredRigs[0].keptDown).toEqual(expect.arrayContaining(["dev.terminal", "dev.agent"].map(logicalId => expect.objectContaining({
+      expect(restored.keptDown).toEqual(expect.arrayContaining(["dev.terminal", "dev.agent"].map(logicalId => expect.objectContaining({
         nodeId: h.nodes.find(row => row.node.logicalId === logicalId)!.node.id,
         logicalId,
         reason: "deliberately stopped, not started",
@@ -404,7 +406,7 @@ describe("explicit existing-rig startup preserves deliberate seat stops", () => 
       }))));
     } else {
       const output = result.logs.join("\n");
-      expect(output).toContain("restore blocked (pre-validation failed)");
+      expect(output).toContain(entry === "up" ? "Restore blocked:" : "restore blocked (pre-validation failed)");
       for (const logicalId of ["dev.terminal", "dev.agent"]) {
         expect(output).toContain(`${logicalId}: deliberately stopped, not started`);
         expect(output).toContain(`rig launch stopped-start ${logicalId}`);
