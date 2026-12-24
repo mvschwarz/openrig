@@ -11,6 +11,8 @@ import { loadHostBindings, type HostBindingsFile } from "./host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { CONVERSATION_KEY_TAG_PREFIX, conversationKeyTag } from "@openrig/daemon/conversation-key";
 import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, isQueueWaitCeiling, MAX_QUEUE_WAIT_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, QUEUE_WAIT_REQUEST_MARGIN_MS } from "@openrig/daemon/queue-wait-settings";
+// An image's type by its first bytes, never its name: the same rule the network connector checks a file by before it goes.
+import { imageTypeOf } from "@openrig/daemon/local-reading";
 import { readOpenRigEnv } from "./openrig-compat.js";
 import { resolveRigHandle } from "./rig-handle.js";
 import { formatSeatActivity, type SeatActivityFields } from "./lib/seat-activity.js";
@@ -43,17 +45,6 @@ const CONTEXT_TEXT_LIMIT = 48_000;
  *  most bytes one may be (as a network answer's file). Other files stay text only. */
 const ARTIFACT_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 const ARTIFACT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
-
-/** An image's type as its first bytes show it (PNG, JPEG, GIF or WebP), or null. The block's type comes from here, never
- *  the name: a model's API refuses an image whose bytes don't match its declared type. */
-function imageTypeOf(bytes: Uint8Array): string | null {
-  const starts = (sig: number[], at = 0) => bytes.length >= at + sig.length && sig.every((b, i) => bytes[at + i] === b);
-  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
-  if (starts([0xff, 0xd8, 0xff])) return "image/jpeg";
-  if (starts([0x47, 0x49, 0x46, 0x38])) return "image/gif";
-  if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
-  return null;
-}
 
 /** Where a cut of text at end goes: one unit earlier when end falls inside a surrogate pair (an emoji, say), so the
  *  cut text and the rest after it both hold whole characters. */

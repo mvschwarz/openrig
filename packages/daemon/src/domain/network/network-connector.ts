@@ -20,6 +20,7 @@ import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../q
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
 import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
 import { defaultReadLocalImage } from "../gateway/slack/slack-delivery.js";
+import { imageTypeOf } from "../files/image-type.js";
 import type { AllowlistRoot } from "../files/path-safety.js";
 import { networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
@@ -626,8 +627,10 @@ type AnswerFile = { name: string; data: string; sha256: string } | { name: strin
  *  evidenceRef: evidence an earlier update left (a wait on the seat's person, say) goes only if the close names it again,
  *  and a later evidence update never substitutes another. It's read inside the daemon's shared roots by the same contained
  *  reader Slack uses for an item's evidence (one open, no link followed out of a root, the size checked before the read). A
- *  writer whose evidence roots were recorded (a scoped grant) attaches only from those. Null when the close named none,
- *  including a row closed before the close's own selection was kept. Nothing else is read. */
+ *  writer whose evidence roots were recorded (a scoped grant) attaches only from those. Its bytes are typed as
+ *  rig_artifact_read types them (imageTypeOf), so a file named .png that isn't an image is kept back here, with its reason,
+ *  rather than sent for the hub to refuse. Null when the close named none, including a row closed before the close's own
+ *  selection was kept. Nothing else is read. */
 function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): AnswerFile | null {
   const ref = end.closeEvidenceRef?.trim();
   if (!ref) return null;
@@ -654,6 +657,10 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
         : unreadable };
   }
   const bytes = Buffer.from(read.bytes);
+  if (!imageTypeOf(bytes)) {
+    return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",
+      reader: didntGo(said, "its contents aren't a PNG, JPEG, GIF or WebP image") };
+  }
   return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
@@ -663,7 +670,13 @@ function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): 
 function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string | null {
   if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
   if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
-  if ("skipped" in file) return `The answer went without ${file.name}: ${file.skipped}.`;
+  if ("skipped" in file) {
+    // A retry after a lost answer can find the file gone or changed while the hub kept what the first close sent. The bytes
+    // can't be matched now, so the seat hears what the hub lists and that it wasn't checked, never that the file didn't go.
+    const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
+    return listed ? `The hub lists ${file.name} with the answer (${listed.mimeType}, ${listed.size} bytes, ${listed.id}), but this OpenRig couldn't read ${file.name} again to check it's the file it sent: ${file.skipped}.`
+      : `The answer went without ${file.name}: ${file.skipped}.`;
+  }
   const kept = shown.attachments?.find((attachment) => attachment.sha256 === file.sha256);
   if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
   // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
@@ -673,10 +686,13 @@ function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: Hub
 
 /** The line the requester reads at the end of the answer when the file the close named won't go, naming the file only.
  *  It's known before the close; a file the hub itself refuses is the hub's to explain. Null when the file goes or there's
- *  nothing to say: as with the seat's note, a hub that doesn't take files hears only of an image that could have gone. */
+ *  nothing to say. On a hub that doesn't take files there's never a line: the seat there was told files don't go, so its
+ *  answer stays its own words (the seat's note still says what became of an image it named). When the tool list can't be
+ *  read at the close, the line goes, even for a seat that was given that hub's old words at import: what the hub offered
+ *  then isn't kept per item. */
 function answerFileReaderLine(file: AnswerFile, takesFiles: boolean | null, where: string): string | null {
-  if ("skipped" in file) return takesFiles === false ? null : file.reader;
-  if (takesFiles === false) return didntGo(oneLine(file.name), "this network doesn't take files with answers yet");
+  if (takesFiles === false) return null;
+  if ("skipped" in file) return file.reader;
   return takesFiles === null ? didntGo(oneLine(file.name), `${where} couldn't check whether this network takes files with answers`) : null;
 }
 
