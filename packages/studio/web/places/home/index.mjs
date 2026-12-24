@@ -119,6 +119,8 @@ export const WWORDS = Object.freeze({
 // a Welcome that said nothing about a team that built an app that day. The Press takes over Home once its first piece exists.
 /** How long Home goes on showing nothing in the lead's line while Core's readiness can't be read, before saying it's checking. */
 export const CHECKING_AFTER_MS = 15_000;
+/** How long Home before the Press goes on following Core when no lead is named yet (Core names it within seconds of its kernel's start). */
+export const NO_LEAD_FOLLOW_MS = 120_000;
 export const TWORDS = Object.freeze({
   heading: "Your Studio",
   // While Core's readiness still can't be read after CHECKING_AFTER_MS: in the lead's line, so it never stays blank; the page keeps checking.
@@ -951,7 +953,10 @@ const home = /** @satisfies {import("../../types").Place} */ ({
       drawToday();
       // While the lead is starting, or while nothing could be read yet, the same open page follows it: the box appears once it's ready,
       // without a reload (followReady).
-      const starting = () => !readinessKnown || (!kernelFailed && (lead ? leadUp === false : kernelStarting));
+      // With no lead yet, it keeps following for NO_LEAD_FOLLOW_MS too: Core writes the lead a few seconds after its kernel says ready, and
+      // a page that stopped then stayed on "no team lead" until a reload.
+      const drawnAt = Date.now();
+      const starting = () => !readinessKnown || (!kernelFailed && (lead ? leadUp === false : kernelStarting || Date.now() - drawnAt < NO_LEAD_FOLLOW_MS));
       if (starting()) followReady(ctx, signal, (r) => { fromRoster(r); askReading = !readinessKnown; drawToday(); return starting(); });
       // A read that fails outright redraws nothing, so the lead's line is drawn again once CHECKING_AFTER_MS has passed with nothing read.
       if (!readinessKnown) {

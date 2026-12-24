@@ -310,6 +310,19 @@ test("Home opened before the lead is configured says it's starting while the ker
   assert.equal(s.reads.length, n, "no reads once it's ready");
 });
 
+// Core says its kernel is ready a few seconds before it writes the lead into the Studio's config: a page opened in between stopped
+// following and stayed on "no team lead" until a reload. It follows while no lead is named, and the box comes once the lead does.
+test("Home opened after the kernel is ready but before the lead is named follows it, and shows the box once the lead comes", async (t) => {
+  const { s, el, c, open } = startingHome(t);
+  c.lead = null;
+  s.roster = { agents: [], why: "This Studio has no team lead set up.", noLead: true, kernelStarting: false };
+  await open();
+  s.roster = { ...ready, lead: LEAD };
+  t.mock.timers.tick(5000); await flush();
+  assert.doesNotMatch(el.innerHTML, /no team lead/);
+  assert.match(el.innerHTML, new RegExp(`data-ask-to="${ADVISOR}"`));
+});
+
 // A kernel whose boot failed (Core's bootstrap_failed or spec_missing; not degraded, a slow boot) isn't starting, and it isn't a machine with no lead:
 // Home says the team couldn't start, with the one step Core supports for it (starting OpenRig again), and doesn't follow or offer a box.
 test("a failed kernel boot: the host says so from Core's status, and Home says the team couldn't start, with the restart, never 'starting' or 'no lead'", async (t) => {

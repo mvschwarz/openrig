@@ -10,7 +10,7 @@ import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
 import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
-import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
+import { signinLine, checkingLine, NOTES_WORDS, limitLine, limitState } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
 import { agoWords } from "../../shell/times.mjs";   // "just now", "2 minutes ago": the network side's age words
 import { NWORDS } from "./network-words.mjs";   // the network read's words
 import { buildTopology, placeOf as kitPlaceOf, APPS as KIT_APPS, CODING as KIT_CODING } from "../../kit/topology.mjs";   // the one tree the network's pages draw too, and its one rule for where an agent runs
@@ -318,7 +318,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
-    const said = says.get(id), st = stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
+    // Out of usage on its plan: that, in the waiting colour, whatever its activity reads (its terminal waits at the limit's menu).
+    const said = says.get(id), st = (!r.seen && limitState(a)) || stateOf({ kind: r.kind, last: r.last, askAt: r.ask, seen: !!r.seen, seenAt: r.seen });
     const signin = a.signinNeeded ?? a.about?.signinNeeded, setup = a.contextPending ?? a.about?.contextPending ?? null;
     // An agent that needs sign-in or waits at a terminal prompt keeps the sign-in hint and the terminal's Answer; its open
     // ask replaces them only when it is that same question. Nothing ties a prompt to a Needs you item, so an ask counts as the same only when

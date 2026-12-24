@@ -29,7 +29,7 @@ import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired m
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
-import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit, limitLine, limitState } from "./recovery.mjs";
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
@@ -1223,6 +1223,9 @@ export const TWORDS = Object.freeze({
 /** The footer's line in Watch or Type, from Core's state and Needs you's ref for its open question. @param {any} a */
 export function termLine(a, { typing = false, canType = false, ref = "" } = {}) {
   if (typing) return atPermission(a) ? TWORDS.typingPrompt(a.name) : TWORDS.typing(a.name);
+  // Out of usage on its plan: its terminal waits at the limit's menu, so the footer says why and when it resumes, as its card does,
+  // and still how to take part.
+  if (limitState(a)) return `${limitLine(a)} Choose Type to take part.`;
   if (!atPermission(a)) return TWORDS.watching;
   return canType ? TWORDS.answer(ref) : TWORDS.answerNoType(a.name, ref);
 }

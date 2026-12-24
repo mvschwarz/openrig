@@ -15,7 +15,7 @@ import { stateOf, agentsLink, hereSubOf, hereLocationOf, scopeKey, agoShort, say
 import { hereName } from "./machines.mjs";
 import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
-import { recoveryOf, checkingLine } from "./recovery.mjs";
+import { recoveryOf, checkingLine, limitState } from "./recovery.mjs";
 import { notesTpl } from "./setup-notes.mjs";   // an agent that started without its setup notes: the line and its action
 import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
 
@@ -157,7 +157,8 @@ export function promptRef(d, a) {
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
-  return stateOf({ kind: r.kind, last: r.last, askAt: r.ask }, now);
+  // Out of usage: the same words as its card (locations.mjs), on its chip and its terminal strip.
+  return limitState(a, now) ?? stateOf({ kind: r.kind, last: r.last, askAt: r.ask }, now);
 }
 /** Is the agent waiting for its coding agent to be signed in (Core's signinNeeded)? Then it can't work, whatever else it reports. @param {any} a */
 export const needsSignIn = (a) => { const r = recoveryOf(a); return r?.reason === "signin" && !r.checking; };

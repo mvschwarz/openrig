@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS } from "../server/host.mjs";
+import { createHost, forgetPairedSessions, PAIRED_SESSIONS_MS, PAIRED_CURRENT_MS, PAIRED_CURRENT_WAIT_MS } from "../server/host.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "op-token", workspace: "W", lead: "lead@team", customer: "maya@team", owner: { name: "Maya" }, writes: true, appsRoot: null, roots: {} };
 const AGENTS = [{ key: "agent-aaa", seat: "lead@team", runtime: "claude-code", logicalId: "lead.orch", available: true, conversation: "conv-1", state: "running" }];
@@ -118,4 +118,80 @@ test("a paired agent's conversation now: the current session's record through bo
   assert.equal((await cur("work-builder@peerwork", "box9")).ok, false, "a machine home doesn't list");
   assert.equal((await cur("qa@peerwork")).ok, false, "a seat that machine doesn't list");
   assert.equal(verbs.slice(before).some((v) => v.startsWith("remote/")), false, "neither is ever read");
+});
+
+// An agent on another machine opened cold sat on "Reading…" for every remote step. The last good /current is kept per machine and seat:
+// a read slower than PAIRED_CURRENT_WAIT_MS answers with the kept one at once (keptAt says when it was read), and the read goes on to
+// keep the fresh one. A machine or seat that's gone drops it; past PAIRED_CURRENT_MS it's never shown.
+test("a paired agent's conversation now: a slow read answers with the last one kept, marked keptAt, and keeps the fresh one behind it", { timeout: 15_000 }, async (t) => {
+  let words = ["What's next?"], listed = true, gate = null, fail = false;
+  const records = [];
+  const chat = { handle: async (req, verb) => verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }]
+    : verb === "remote/peer/work-builder@peerwork/sessions" ? [200, { supported: true, host: "peer", sessions: [{ id: "01PNEW", current: true, startedAt: "2026-12-04T23:00:00.000Z", continuity: "fresh", recap: "consumed" }] }]
+    : verb === "remote/peer/work-builder@peerwork/earlier/01PNEW" ? (async () => { records.push(verb); const said = [...words], failing = fail; if (gate) await gate.p;
+      return failing ? [502, { supported: true, result: "unavailable", reason: "That machine didn't answer." }] : [200, { messages: said.map((text) => ({ from: "agent", text, at: "2026-12-04T23:01:00.000Z" })) }]; })()
+    : [200, { messages: [] }] };
+  const machines = { machines: async () => ({ machines: [{ id: "peer", name: "peerwork" }] }),
+    agents: async (_get, id) => ({ status: 200, body: { machine: { id }, agents: listed ? [{ seat: "work-builder@peerwork" }] : [] } }) };
+  const cfg = { origins: [], dataDir: null, ...CFG };
+  const h = await createHost(cfg, { boxChat: chat, accessGate: null, places: { machines }, fetchImpl: async () => new Response("{}", { status: 404 }) }); const srv = http.createServer(h);
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => { gate?.open(); srv.close(); }); cfg.port = srv.address().port;
+  forgetPairedSessions(); t.after(() => forgetPairedSessions());
+  const cur = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/machines/peer/agents/${encodeURIComponent("work-builder@peerwork")}/current`)).json();
+  const hold = () => { let open; const p = new Promise((r) => { open = r; }); gate = { p, open }; return gate; };
+  const texts = (c) => (c.messages ?? []).map((m) => m.text);
+
+  const first = await cur();
+  assert.deepEqual([texts(first), "keptAt" in first], [["What's next?"], false], "nothing kept yet: the fresh read, unmarked");
+
+  words = ["What's next?", "The test run."];
+  const slow = hold(), t0 = Date.now();
+  const kept = await cur();
+  const took = Date.now() - t0;
+  assert.deepEqual(texts(kept), ["What's next?"], "a slow read: the kept answer at once");
+  assert.ok(typeof kept.keptAt === "string" && !Number.isNaN(Date.parse(kept.keptAt)), `marked with when it was read: ${kept.keptAt}`);
+  assert.ok(took >= PAIRED_CURRENT_WAIT_MS - 50 && took < PAIRED_CURRENT_WAIT_MS + 1500, `answered after the wait, not after the read (${took} ms)`);
+  slow.open(); gate = null;
+  await new Promise((r) => setTimeout(r, 50));
+  hold();
+  const after = await cur();
+  assert.deepEqual([texts(after), typeof after.keptAt], [["What's next?", "The test run."], "string"], "the read behind it kept the fresh answer");
+  gate.open(); gate = null;
+
+  const quick = await cur();
+  assert.deepEqual([texts(quick), "keptAt" in quick], [["What's next?", "The test run."], false], "a read within the wait: the fresh answer, unmarked");
+
+  // Two pages polling at once while the machine is slow: one read for both, so an older read never replaces a newer answer.
+  const reads = () => records.length;
+  const both = hold(), r0 = reads();
+  const [p1, p2] = await Promise.all([cur(), cur()]);
+  assert.equal(reads() - r0, 1, "one read under way per seat");
+  assert.deepEqual([p1.keptAt === p2.keptAt, typeof p1.keptAt], [true, "string"]);
+  both.open(); gate = null; await new Promise((r) => setTimeout(r, 50));
+
+  // A read that fails behind a kept answer is said with it next time (keptFailed), so a machine that keeps failing slowly isn't a frozen
+  // thread with no line.
+  fail = true; const bad = hold();
+  const unknown = await cur();
+  assert.equal("keptFailed" in unknown, false, "the failure isn't known yet");
+  bad.open(); gate = null; await new Promise((r) => setTimeout(r, 50));
+  const slowAgain = hold();
+  const marked = await cur();
+  assert.deepEqual([typeof marked.keptAt, marked.keptFailed], ["string", true], "the failed read behind it is said");
+  slowAgain.open(); gate = null; fail = false; await new Promise((r) => setTimeout(r, 50));
+
+  listed = false;
+  assert.equal((await cur()).ok, false, "the agent isn't on that machine now");
+  listed = true; const back = hold();
+  setTimeout(() => back.open(), PAIRED_CURRENT_WAIT_MS + 200);
+  const cold = await cur(); gate = null;
+  assert.deepEqual([texts(cold), "keptAt" in cold], [["What's next?", "The test run."], false], "a gone agent dropped the kept answer: the slow read is waited for");
+
+  const old = hold();
+  const realNow = Date.now; Date.now = () => realNow() + PAIRED_CURRENT_MS + 1;
+  try {
+    setTimeout(() => old.open(), PAIRED_CURRENT_WAIT_MS + 200);
+    const stale = await cur();
+    assert.equal("keptAt" in stale, false, "past PAIRED_CURRENT_MS the kept answer is never shown");
+  } finally { Date.now = realNow; gate = null; }
 });

@@ -26,7 +26,10 @@ export const LIMIT_WORDS = Object.freeze({
   tomorrow: (/** @type {string} */ time) => `tomorrow at ${time}`,
   on: (/** @type {string} */ day, /** @type {string} */ time) => `on ${day} at ${time}`,
   // Core didn't say when it resets.
-  unknown: "when its usage resets",
+  unknown: "when the plan's usage resets",
+  // Its state while it's out of usage (its card, its page's chip, its terminal's strip and footer), in the waiting colour.
+  state: (/** @type {string} */ when) => `Out of usage · resumes ${when}`,
+  stateUnknown: "Out of usage",
 });
 /** When a usage limit resets, as LIMIT_WORDS says it in this viewer's time zone and language: "at 3:40 PM", "tomorrow at 9:00 AM",
  *  "on Mon, Dec 22 at 9:00 AM"; LIMIT_WORDS.unknown for no time, or one already past. @param {unknown} resetsAt @param {number} [now] */
@@ -38,6 +41,20 @@ export function limitWhen(resetsAt, now = Date.now()) {
   if (day(d) === day(new Date(now))) return LIMIT_WORDS.at(time);
   if (day(d) === day(tomorrow)) return LIMIT_WORDS.tomorrow(time);
   return LIMIT_WORDS.on(d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }), time);
+}
+/** The agent's state while it's out of usage on its plan (Core's usageLimit, with no sign-in, stop or prompt that says more), the same words on
+ *  its card, its page's chip and its terminal strip: "Out of usage · resumes at 3:40 PM". null once the reset Core stated has passed (its
+ *  next turn clears the limit), or with no limit. @param {any} a a roster agent @param {number} [now]
+ *  @returns {{ kind: "limit", cls: "waiting", line: string, words: string, detail?: string } | null} */
+export function limitState(a, now = Date.now()) {
+  // In recoveryOf's order: a sign-in, a stop or a prompt waiting says more (a prompt keeps its Needs you card), so only its "limit" is this.
+  const r = recoveryOf(a), limit = usageLimitOf(a);
+  if (r?.reason !== "limit" || !limit) return null;
+  const t = Date.parse(String(limit.resetsAt ?? ""));
+  if (Number.isFinite(t) && t <= now) return null;
+  // A clock time in the person's zone, as every scheduled moment is said: "3:40 PM", "tomorrow 9:00 AM", "Mon, Dec 22 9:00 AM".
+  const when = limitWhen(limit.resetsAt, now).replace(/^at /, "").replace(/ at /, " ");
+  return { kind: "limit", cls: "waiting", line: "", words: Number.isFinite(t) ? LIMIT_WORDS.state(when) : LIMIT_WORDS.stateUnknown };
 }
 /** The agent's line for a usage limit, or "" when it has none, or a sign-in or a stop says more. Also said beside a prompt waiting in
  *  its terminal (recoveryOf's "prompt", which keeps its Needs you card). Once the reset Core stated has passed: that it has reset.
