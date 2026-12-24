@@ -272,17 +272,11 @@ function parseInboundEnvelope(
     };
   }
 
-  let normalizedInReplyTo: { deliveryId: string } | undefined;
-  if (inReplyTo !== undefined && inReplyTo !== null) {
-    const deliveryId = typeof inReplyTo === "object" && !Array.isArray(inReplyTo) ? (inReplyTo as Record<string, unknown>).deliveryId : undefined;
-    if (typeof deliveryId !== "string" || deliveryId.length === 0 || deliveryId.length > 512) {
-      return { ok: false, status: 400, code: "invalid_envelope", message: "inReplyTo must be { deliveryId: <the text's deliveryId> } when provided" };
-    }
-    normalizedInReplyTo = { deliveryId };
-  }
-  if (sentAt !== undefined && sentAt !== null && (typeof sentAt !== "string" || Number.isNaN(Date.parse(sentAt)))) {
-    return { ok: false, status: 400, code: "invalid_envelope", message: "sentAt must be an ISO time when provided" };
-  }
+  // The two optional text route fields only help (which text a reply names, when it was sent): one the daemon can't read
+  // is left out, and the reply is taken without it, never refused for it.
+  const named = typeof inReplyTo === "object" && inReplyTo !== null && !Array.isArray(inReplyTo) ? (inReplyTo as Record<string, unknown>).deliveryId : undefined;
+  const normalizedInReplyTo = typeof named === "string" && named.length > 0 && named.length <= 512 ? { deliveryId: named } : undefined;
+  const readableSentAt = typeof sentAt === "string" && !Number.isNaN(Date.parse(sentAt)) ? sentAt : undefined;
 
   let normalizedOrdering: RelayInboundOrdering = "uncertain";
   if (ordering !== undefined) {
@@ -306,7 +300,7 @@ function parseInboundEnvelope(
       text: text.trim(),
       ordering: normalizedOrdering,
       ...(normalizedInReplyTo ? { inReplyTo: normalizedInReplyTo } : {}),
-      ...(typeof sentAt === "string" ? { sentAt } : {}),
+      ...(readableSentAt ? { sentAt: readableSentAt } : {}),
     },
   };
 }
@@ -741,11 +735,12 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
       let envelope = parsedEnv.envelope;
 
       // 2b. A reply from someone's urgent text route carries no replyRef: correlate it by its leading code (or the text
-      // it names), or land its words as a row that answers nothing (text-route-inbound.ts). Elsewhere a replyRef is
-      // required, as it always was.
+      // it names), or land its words as a row that answers nothing (text-route-inbound.ts). A connector is a text route's
+      // while a route names it or once its texts carried codes, so a removed route, or a route file that stopped reading,
+      // still takes the replies to texts already sent. Elsewhere a replyRef is required, as it always was.
       let textCtx: { entityId: string; actorSession: string; code: string; qitemId: string; text: string } | null = null;
       if (envelope.replyRef === null) {
-        if (!connectorHasTextRoute(deps.home, authenticatedConnectorRef)) {
+        if (!connectorHasTextRoute(deps.home, authenticatedConnectorRef, deps.queueRepo.db)) {
           return { status: MISSING_REPLY_REF.status, body: { error: MISSING_REPLY_REF.code, message: MISSING_REPLY_REF.message } };
         }
         const textSender = resolveRelayHandle(authenticatedConnectorRef, envelope.sender.handle, entities);
@@ -758,7 +753,13 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
         const correlated = await runSerialized<TextBranch>(textEventKey, async () => {
           const correlation = correlateTextReply({ db: deps.queueRepo.db, repo: deps.queueRepo, entityId: textSender.entityId,
             connectorRef: authenticatedConnectorRef, text: textEnvelope.text, inReplyTo: textEnvelope.inReplyTo ?? null, entities });
-          if (correlation.kind === "verified") return { response: { status: 200, body: { ok: true, verified: true } } as RelayInboundResponse };
+          if (correlation.kind === "verified") {
+            if (correlation.words === null) return { response: { status: 200, body: { ok: true, verified: true } } as RelayInboundResponse };
+            // It verified the route and said more: those words land too, as words that answer nothing.
+            const landed = await landTextEvent(textEventKey, authenticatedConnectorRef, textEnvelope, textSender,
+              { why: correlation.why, candidates: correlation.candidates }, entities);
+            return { response: landed.status === 200 ? { status: 200, body: { ...landed.body, verified: true } } : landed };
+          }
           if (correlation.kind === "exact") return { correlation };
           return { response: await landTextEvent(textEventKey, authenticatedConnectorRef, textEnvelope, textSender, correlation.kind === "stale-exact"
             ? { why: correlation.why, stale: { qitemId: correlation.record.qitemId ?? "", code: correlation.record.code } }
@@ -863,7 +864,9 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
           authenticatedConnectorRef,
         );
         if (!resolved.ok) {
-          if (textCtx) return landStaleText(`its question is no longer the one ${textCtx.code} was sent for (${resolved.code})`);
+          // A 503 is a store that couldn't be read just now, not a question that moved on: it passes through, so the bridge
+          // sends the reply again and it answers then. Only a refusal (403, 409) lands the words as stale.
+          if (textCtx && resolved.status !== 503) return landStaleText(`its question is no longer the one ${textCtx.code} was sent for (${resolved.code})`);
           return {
             status: resolved.status,
             body: {
@@ -927,7 +930,7 @@ export function createRelayInboundHandler(deps: RelayInboundHandlerDeps): RelayI
             resolved.receiptKind,
           );
           if (!targetVerified.ok) {
-            if (textCtx) return landStaleText(`its question has moved on since ${textCtx.code} was sent (${targetVerified.code})`, fingerprint);
+            if (textCtx && targetVerified.status !== 503) return landStaleText(`its question has moved on since ${textCtx.code} was sent (${targetVerified.code})`, fingerprint);
             return {
               status: targetVerified.status,
               body: {

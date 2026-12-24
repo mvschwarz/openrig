@@ -31,8 +31,9 @@ export interface TextBackend {
   readonly kind: string;
   /** Resolves when the backend accepted the text for sending (custody, not arrival). Throws BackendSendError. */
   send(to: string, body: string): Promise<void>;
-  /** The messages the backend received (inbound only), in any order. Throws when it can't read them. */
-  listInbound(): Promise<InboundText[]>;
+  /** The messages the backend received (inbound only), in any order. Throws when it can't read them. `note` takes a line
+   *  for the bridge's log about a received message the backend couldn't read (it names fields, never their values). */
+  listInbound(note?: (line: string) => void): Promise<InboundText[]>;
   /** Optional: the backend's own view of whether it can send (signal, SIM, session). Not every backend has one. */
   status?(): Promise<{ ok: boolean; detail: string }>;
 }

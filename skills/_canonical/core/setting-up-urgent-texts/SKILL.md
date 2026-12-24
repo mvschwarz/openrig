@@ -32,8 +32,8 @@ Their phone number stays in the bridge's own private config. OpenRig, its rows, 
 
 ## Set it up
 
-Use absolute paths. Every file here holds a secret or a phone number, so each is mode `0600`; the bridge refuses one
-that others can read.
+Use absolute paths. Every file here holds a secret or a phone number, so make each mode `0600`; the bridge warns about
+one that others can read.
 
 1. **The relay secrets file,** which tells OpenRig where the bridge listens. Pick a free loopback port and generate two
    tokens locally (`openssl rand -hex 32`, once for each):

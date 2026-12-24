@@ -1,4 +1,4 @@
-// The text bridge's private config (refused unless owner-only, listen loopback) and the `rig gateway text-bridge`
+// The text bridge's private config (warned about unless owner-only, listen loopback) and the `rig gateway text-bridge`
 // commands' wiring: join-phrase prints and optionally saves a phrase; run refuses a bad config before listening.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -27,23 +27,39 @@ describe("text bridge config", () => {
     return path;
   };
 
-  it("loads an owner-only config", () => {
+  it("loads an owner-only config, with no warning", () => {
     const res = loadBridgeConfig(writeConfig());
     expect(res.ok).toBe(true);
-    if (res.ok) expect(res.config).toMatchObject({ listen: { host: "127.0.0.1", port: 0 }, people: { "pat-phone": PAT_NUMBER }, join: null });
+    if (res.ok) {
+      expect(res.config).toMatchObject({ listen: { host: "127.0.0.1", port: 0 }, people: { "pat-phone": PAT_NUMBER }, join: null });
+      expect(res.warnings).toEqual([]);
+    }
   });
 
-  posixOnly("refuses a config that group or others can read, and says how to fix it", () => {
+  // Warned about, never refused, as the daemon treats its relay secrets file: on a machine one person uses there's nobody
+  // else to keep out, and a refused start would only stop that person's texts.
+  posixOnly("loads a config that group or others can read, with a warning that says how to fix it", () => {
     const res = loadBridgeConfig(writeConfig({}, 0o644));
-    expect(res).toMatchObject({ ok: false });
-    if (!res.ok) expect(res.error).toMatch(/mode 0644.*chmod 600/);
+    // Failure: { ok: false }, the bridge refusing to start over the file's mode.
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.warnings).toEqual([expect.stringMatching(/mode 0644.*chmod 600/)]);
   });
 
-  posixOnly("prepareTextBridge refuses a router password file that isn't owner-only", () => {
+  posixOnly("prepareTextBridge starts with files others can read, and warns about each", () => {
     writePrivate(join(dir, "router-password"), ROUTER_PASSWORD, 0o640);
-    const res = prepareTextBridge(writeConfig());
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error).toMatch(/password file .* mode 0640/);
+    const res = prepareTextBridge(writeConfig({}, 0o644));
+    // Failure: a refusal over the config's or the password file's mode.
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/^config file .* mode 0644/), expect.stringMatching(/^password file .* mode 0640/)]));
+      expect(res.warnings.join("\n")).not.toContain(ROUTER_PASSWORD);
+    }
+  });
+
+  it("still refuses a config or password file it can't read", () => {
+    expect(loadBridgeConfig(join(dir, "missing.json"))).toMatchObject({ ok: false, error: expect.stringMatching(/config file .* can't be read \(ENOENT\)/) });
+    const res = prepareTextBridge(writeConfig({ backend: { kind: "glinet", url: "http://127.0.0.1:1", username: "root", passwordFile: join(dir, "no-password"), bus: "1-1.2" } }));
+    expect(res).toMatchObject({ ok: false, error: expect.stringMatching(/password file .* can't be read \(ENOENT\)/) });
   });
 
   it("refuses a listen host that isn't loopback, and a daemon URL that isn't loopback", () => {
@@ -115,11 +131,21 @@ describe("rig gateway text-bridge", () => {
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
   });
 
-  posixOnly("run refuses a config others can read, before listening", async () => {
+  it("run refuses a config it can't use, before listening", async () => {
+    const path = join(dir, "bridge.json");
+    writePrivate(path, JSON.stringify(baseConfig(dir, "http://127.0.0.1:1", "http://127.0.0.1:7433", { listen: { host: "0.0.0.0", port: 8765 } })));
+    await run("run", "--config", path);
+    expect(errors.join("\n")).toMatch(/^refused: listen.host must be loopback/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  posixOnly("join-phrase --config saves into a config others can read and warns about it", async () => {
     const path = join(dir, "bridge.json");
     writePrivate(path, JSON.stringify(baseConfig(dir, "http://127.0.0.1:1", "http://127.0.0.1:7433")), 0o644);
-    await run("run", "--config", path);
-    expect(errors.join("\n")).toMatch(/^refused: config file .* mode 0644/);
-    expect(process.exitCode).toBe(1);
+    await run("join-phrase", "--config", path, "--alias", "pat-phone");
+    // Failure: "refused:", and no phrase saved.
+    expect(process.exitCode).toBeUndefined();
+    expect((JSON.parse(readFileSync(path, "utf8")) as { join: { phrase: string } }).join.phrase).toBe(logs[0]);
+    expect(errors.join("\n")).toMatch(/^warning: config file .* mode 0/);
   });
 });

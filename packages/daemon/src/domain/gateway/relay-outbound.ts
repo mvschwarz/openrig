@@ -99,13 +99,15 @@ export interface TextRouteCarry {
   replyCode?: string;
 }
 
-/** The text a phone shows: the code first (the person replies with it), who asks, one line, how to answer. The full
+/** The text a phone shows: the code first (the person replies with it), who asks, one line, how to answer, and where the
+ *  full ask is: their primary channel (`primaryKind`, the kind of their primary binding), named when it's Slack. The full
  *  ask follows only when the person chose `content: full` (SMS crosses the carrier in plain text). */
-export function renderTextRouteMessage(p: OutboundPostPayload, code: string, content: "summary" | "full"): { summary: string; body: string } {
+export function renderTextRouteMessage(p: OutboundPostPayload, code: string, content: "summary" | "full", primaryKind: string | null = null): { summary: string; body: string } {
   const asker = String(p.sourceSession ?? "").split("@")[0] || "OpenRig";
   const line = renderPlainTextSummary(p.summary, p.qitemId || "an ask");
   const summary = `[${code}] ${asker} asks: ${line}`;
-  const howTo = `Reply ${code} and your answer. The full ask is in Slack.`;
+  const where = content === "full" ? "" : primaryKind === "slack" ? " The full ask is in Slack." : " The full ask went to your main channel.";
+  const howTo = `Reply ${code} and your answer.${where}`;
   const full = content === "full" ? renderPlainTextBody(p) : "";
   return { summary, body: full ? `${summary}\n\n${full}\n\n${howTo}` : `${summary}\n${howTo}` };
 }
@@ -566,7 +568,8 @@ export function prepareRelayDecision(decision: OutboundDecision, opts: PrepareRe
     ? { ...text, replyCode: opts.allocateReplyCode!({ entityId: text.entityId, connectorRef: binding.connectorRef, deliveryId: decision.decisionId,
         notificationKey: text.baseNotificationKey, qitemId: p.qitemId || null, replyRef }) }
     : undefined;
-  const rendered = textCarry ? renderTextRouteMessage(p, textCarry.replyCode!, textCarry.content) : null;
+  const primaryKind = text ? (binding.entity.connectorBindings.find((b) => b.role === "primary")?.kind ?? null) : null;
+  const rendered = textCarry ? renderTextRouteMessage(p, textCarry.replyCode!, textCarry.content, primaryKind) : null;
 
   const envelope: RelayOutboundEnvelope = {
     v: RELAY_PROTOCOL_VERSION,

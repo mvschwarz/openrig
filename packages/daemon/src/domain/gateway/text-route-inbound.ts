@@ -26,16 +26,26 @@ export { TEXT_PROVENANCE };
 export interface TextReplyCandidate { code: string; qitemId: string; asker: string; summary: string; state: string }
 
 export type TextReplyCorrelation =
-  | { kind: "verified" }
+  /** The reply to the test text's code verified the route. `words`: it said more than a plain OK, so those words land too
+   *  ("A2 ok, don't text after 9pm"), with `why` and the open asks, as words that answer nothing. */
+  | { kind: "verified"; words: null }
+  | { kind: "verified"; words: string; why: string; candidates: TextReplyCandidate[] }
   | { kind: "exact"; record: ReplyCodeRecord; replyRef: string }
   | { kind: "stale-exact"; record: ReplyCodeRecord; why: string }
   | { kind: "uncorrelated"; why: string; candidates: TextReplyCandidate[] };
 
-/** Whether any person's text route uses this relay connector: a reply without a reply reference is accepted only there. */
-export function connectorHasTextRoute(home: string, connectorRef: string): boolean {
+/** Whether this relay connector is a text route's: a reply without a reply reference is accepted only there. It is when
+ *  a person's route in the file names it, or when texts through it already carried reply codes (`db`): a person whose
+ *  route was removed, or whose route file no longer reads, can still reply to the texts they were sent. Codes are per
+ *  person, so such a reply can only answer, or land as, that person's own. */
+export function connectorHasTextRoute(home: string, connectorRef: string, db?: Database.Database): boolean {
   const routes = readTextRoutesFile(home);
-  return routes.ok && Object.values(routes.file.routes).some((route) => route.connectorRef === connectorRef);
+  if (routes.ok && Object.values(routes.file.routes).some((route) => route.connectorRef === connectorRef)) return true;
+  return db !== undefined && new TextRouteStore(db).connectorCarriedCodes(connectorRef);
 }
+
+/** A reply to the test text that says nothing but its code and a plain confirmation ("A2", "A2 OK", "a2 yes!"). */
+const PLAIN_CONFIRMATION = /^(?:ok(?:ay)?|k|yes|y|confirm(?:ed)?)?[\s.!]*$/i;
 
 type Repo = Pick<QueueRepository, "getById">;
 
@@ -82,7 +92,11 @@ export function correlateTextReply(input: {
   }
   if (record.purpose === "verify") {
     store.recordVerified(input.entityId, input.connectorRef);
-    return { kind: "verified" };
+    // Led by the code, the rest is what they added ("A2" alone is kept whole by the strip); named by inReplyTo, all of it.
+    const led = leadingReplyCode(input.text) === record.code;
+    const rest = led ? stripLeadingReplyCode(input.text, record.code) : input.text;
+    if ((led && rest === input.text) || PLAIN_CONFIRMATION.test(rest.trim())) return { kind: "verified", words: null };
+    return { kind: "verified", words: input.text, why: `it confirmed the text route with ${record.code} and said more`, candidates: candidates() };
   }
   if (!record.replyRef) return { kind: "stale-exact", record, why: `${record.code} went out when its question wasn't open for an answer` };
   return { kind: "exact", record, replyRef: record.replyRef };
@@ -153,7 +167,7 @@ export async function landTextWords(input: LandTextWordsInput): Promise<{ qitemI
     inboundReplyTo,
     gatewayInbound: true,
     identityProvenance: TEXT_PROVENANCE,
-    identityPrincipal: input.actorSession,
+    identityPrincipal: input.entityId,
   } as Parameters<QueueRepository["create"]>[0]);
   return { qitemId, destination };
 }

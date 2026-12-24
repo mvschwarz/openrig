@@ -35,6 +35,7 @@ import {
 } from "../src/domain/gateway/text-route-store.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { correlateTextReply, textReplyCandidates } from "../src/domain/gateway/text-route-inbound.js";
+import { renderTextRouteMessage } from "../src/domain/gateway/relay-outbound.js";
 import type { QueueItem, QueueRepository } from "../src/domain/queue-repository.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -360,8 +361,7 @@ describe("the daemon's text route records (TextRouteStore over the migrated sche
     expect(ask("pat", "d-2").code).toBe("A4");
     // Another person's sequence is their own.
     expect(ask("sam", "s-1").code).toBe("A2");
-    // Many deliveries, all distinct codes; the forgetting of a verification never frees a code.
-    store.forgetVerification("pat", "phone-text");
+    // Many deliveries, all distinct codes.
     const codes = Array.from({ length: 30 }, (_, n) => ask("pat", `bulk-${n}`).code);
     expect(new Set([...codes, "A2", "A3", "A4"]).size).toBe(codes.length + 3);
     const stored = db.prepare("SELECT code FROM text_reply_codes WHERE entity_id = 'pat'").all() as Array<{ code: string }>;
@@ -516,7 +516,37 @@ describe("correlating a reply that carries no replyRef (correlateTextReply)", ()
     const code = store.allocateReplyCode({ entityId: "pat", connectorRef: "phone-text", deliveryId: "text-verify:pat", purpose: "verify",
       notificationKey: null, qitemId: null, replyRef: null }).code;
     store.recordJoined("pat", "phone-text");
-    expect(correlate(`${code} OK`)).toEqual({ kind: "verified" });
+    expect(correlate(`${code} OK`)).toEqual({ kind: "verified", words: null });
     expect(store.verification("pat", "phone-text").verifiedAt).not.toBeNull();
+    for (const plain of [code, `[${code}]`, `${code.toLowerCase()} ok!`, `${code} yes`]) expect(correlate(plain)).toEqual({ kind: "verified", words: null });
+  });
+
+  it("keeps what a reply to the test text says beyond OK, as words that answer nothing", () => {
+    // Failure: "A2 ok, don't text after 9pm" verifying the route with the rest of what the person said dropped.
+    const code = store.allocateReplyCode({ entityId: "pat", connectorRef: "phone-text", deliveryId: "text-verify:pat", purpose: "verify",
+      notificationKey: null, qitemId: null, replyRef: null }).code;
+    store.recordJoined("pat", "phone-text");
+    openAsk("q1", "asker@test-rig");
+    texted("pat", "q1");
+    const said = `${code} ok, don't text after 9pm`;
+    expect(correlate(said)).toMatchObject({ kind: "verified", words: said, candidates: [{ qitemId: "q1" }] });
+    expect(store.verification("pat", "phone-text").verifiedAt).not.toBeNull();
+    // Named by inReplyTo with no code, all of it is what they said.
+    expect(correlate("sounds good, but not after 9pm", { deliveryId: "text-verify:pat" })).toMatchObject({ kind: "verified", words: "sounds good, but not after 9pm" });
+  });
+});
+
+describe("the text a phone shows (renderTextRouteMessage)", () => {
+  const ask = { qitemId: "qitem-1", summary: "Ship the fix?", body: "Ship the fix? WHOLE-ASK-DETAIL-7.", sourceSession: "orch@test-rig" } as unknown as Parameters<typeof renderTextRouteMessage>[0];
+
+  it("says the full ask is in Slack only when Slack is the person's primary channel, and nothing of where it is when the text holds it", () => {
+    // Failure: "The full ask is in Slack." to a person whose primary channel is another relay, or on a text that is the full ask.
+    expect(renderTextRouteMessage(ask, "A7", "summary", "slack").body.endsWith("\nReply A7 and your answer. The full ask is in Slack.")).toBe(true);
+    const elsewhere = renderTextRouteMessage(ask, "A7", "summary", "relay").body;
+    expect(elsewhere.endsWith("\nReply A7 and your answer. The full ask went to your main channel.")).toBe(true);
+    expect(elsewhere).not.toContain("Slack");
+    const full = renderTextRouteMessage(ask, "A7", "full", "slack").body;
+    expect(full).toContain("WHOLE-ASK-DETAIL-7");
+    expect(full.endsWith("\n\nReply A7 and your answer.")).toBe(true);
   });
 });

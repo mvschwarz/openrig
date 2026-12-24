@@ -54,7 +54,8 @@ export interface SendRecord {
 export type SeenStatus = "forwarded" | "unknown-sender" | "conflict" | "refused" | "join-pending" | "joined" | "empty";
 
 /** A received message the bridge has dealt with, by event id. `fp` fingerprints the message so a backend that reuses an
- *  id for a different message is noticed. `derived` marks an id the bridge computed because the backend gave none. */
+ *  id for a different message is noticed. `derived` marks an id the bridge computed because the backend gave none.
+ *  `detail`: why the daemon refused it for good (a conflict, or a message too large), as the daemon said. */
 export interface SeenRecord {
   eventId: string;
   status: SeenStatus;
@@ -62,6 +63,7 @@ export interface SeenRecord {
   fp: string;
   derived?: true;
   alias?: string;
+  detail?: string;
 }
 
 export type DeliverResult =
@@ -380,6 +382,9 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
     log(`the test text for '${alias}' wasn't sent (${sent.kind === "failed" || sent.kind === "log-unavailable" ? sent.detail : sent.kind}); trying again next poll`);
   };
 
+  /** The last reason each unforwarded message was logged with, so a retry every poll logs once per reason. */
+  const waiting = new Map<string, string>();
+
   const aliasFor = (number: string): string | null => {
     const key = normalizeNumber(number);
     for (const [alias, n] of Object.entries(config.people)) if (normalizeNumber(n) === key) return alias;
@@ -431,19 +436,25 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
     });
     if (reply.status >= 200 && reply.status < 300) {
       markSeen({ eventId, status: "forwarded", fp, alias, ...derived });
+      waiting.delete(eventId);
       const outcome = ["verified", "landed", "deduplicated"].filter((k) => reply.body[k] !== undefined && reply.body[k] !== false)
         .map((k) => (k === "landed" ? `landed ${String(reply.body.landed)}` : k)).join(", ");
       log(`forwarded text ${eventId} from '${alias}'${outcome ? ` (${outcome})` : ""}`);
       return;
     }
-    // A refusal the next poll would only repeat (a conflict, an unbound sender, an envelope the daemon won't take, such as
-    // one for a connector with no text route) is logged once and not retried. Auth, throttling and server errors are.
-    if (reply.status === 409 || reply.status === 403 || reply.status === 400 || reply.status === 413 || reply.status === 422) {
-      markSeen({ eventId, status: reply.status === 409 ? "conflict" : "refused", fp, alias, ...derived });
-      log(`the daemon refused text ${eventId} from '${alias}' (${describeReply(reply)}); not retried`);
+    // Marked seen only when the daemon refused it for good: this event id is already on record with other words (409), or
+    // the message is too large (413). The reason is kept in the seen log. Anything else may pass once something changes (a
+    // sender or route the daemon doesn't know yet, an older daemon, auth, a store it couldn't read just now), so the
+    // message stays unseen and goes again every poll, logged once per reason: a person's reply is never dropped.
+    if (reply.status === 409 || reply.status === 413) {
+      markSeen({ eventId, status: reply.status === 409 ? "conflict" : "refused", fp, alias, ...derived, detail: describeReply(reply) });
+      waiting.delete(eventId);
+      log(`the daemon refused text ${eventId} from '${alias}' for good (${describeReply(reply)}); not retried`);
       return;
     }
-    log(`couldn't forward text ${eventId} from '${alias}' (${describeReply(reply)}); trying again next poll`);
+    const why = describeReply(reply);
+    if (waiting.get(eventId) !== why) log(`couldn't forward text ${eventId} from '${alias}' (${why}); trying again every poll`);
+    waiting.set(eventId, why);
   };
 
   /** People and the join phrase are re-read every poll, so a setup step can change them without a restart. */
@@ -464,7 +475,7 @@ export function createTextBridge(opts: TextBridgeOptions): TextBridge {
     for (const record of [...seen.values()]) if (record.status === "join-pending") await completeJoin(record);
     let messages: InboundText[];
     try {
-      messages = await backend.listInbound();
+      messages = await backend.listInbound(log);
     } catch (error) {
       log(`couldn't read the ${backend.kind} backend's messages (${redactNumbers((error as Error).message)}); trying again next poll`);
       return;
@@ -543,6 +554,7 @@ export function prepareTextBridge(configPath: string): { ok: true; bridge: TextB
   if (!tokens.ok) return tokens;
   const password = readPasswordFile(config.backend.passwordFile);
   if (!password.ok) return password;
+  const warnings = [...loaded.warnings, ...tokens.tokens.warnings, ...password.warnings];
   const passwordFile = config.backend.passwordFile;
   const backend = createGlinetBackend({
     url: config.backend.url,
@@ -555,5 +567,5 @@ export function prepareTextBridge(configPath: string): { ok: true; bridge: TextB
     },
   });
   const bridge = createTextBridge({ configPath, config, tokens: tokens.tokens, backend });
-  return { ok: true, bridge, config, warnings: tokens.tokens.warnings };
+  return { ok: true, bridge, config, warnings };
 }

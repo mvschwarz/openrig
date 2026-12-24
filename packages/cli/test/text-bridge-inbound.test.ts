@@ -39,6 +39,17 @@ describe("text bridge: inbound", () => {
     expect(seenLog()[0]).not.toHaveProperty("derived");
   });
 
+  it("says in its log, once, when the router holds a received message it can't read", async () => {
+    h = await startHarness();
+    h.router.inbox.push({ type: 0, number: PAT_NUMBER, message: "A7 yes" });
+    await h.bridge.pollOnce();
+    await h.bridge.pollOnce();
+    // Failure: nothing forwarded and nothing logged, so the reply vanishes unseen.
+    expect(posts(INBOUND)).toHaveLength(0);
+    expect(h.logs.filter((l) => l.includes("wasn't forwarded"))).toHaveLength(1);
+    expect(h.logs.join("\n")).not.toContain("5550100");
+  });
+
   it("ignores the router's own sent messages (no type)", async () => {
     h = await startHarness();
     h.router.inbox.push({ id: 7, phone_number: PAT_NUMBER, body: "[A7] orch asks: Ship the fix?", status: "2" });
@@ -72,15 +83,37 @@ describe("text bridge: inbound", () => {
     expect(posts(INBOUND)).toHaveLength(2);
   });
 
-  it("logs a 409 event_conflict or a 403 and marks it seen (not retried)", async () => {
+  it("marks a 409 event_conflict seen with the daemon's reason, and never sends it again", async () => {
     h = await startHarness();
-    h.daemon.script.push(() => ({ status: 409, body: { error: "event_conflict" } }), () => ({ status: 403, body: { error: "sender_not_bound" } }));
-    h.router.inbox.push(received({ id: 44, body: "one" }), received({ id: 45, body: "two" }));
+    h.daemon.script.push(() => ({ status: 409, body: { error: "event_conflict", message: "eventId was already used with a different text" } }));
+    h.router.inbox.push(received({ id: 44, body: "one" }));
     await h.bridge.pollOnce();
     await h.bridge.pollOnce();
-    expect(posts(INBOUND)).toHaveLength(2);
-    expect(seenLog().map((r) => [r.eventId, r.status])).toEqual([["glinet:44", "conflict"], ["glinet:45", "refused"]]);
+    expect(posts(INBOUND)).toHaveLength(1);
+    expect(seenLog()).toEqual([expect.objectContaining({ eventId: "glinet:44", status: "conflict",
+      detail: "HTTP 409 event_conflict: eventId was already used with a different text" })]);
     expect(h.logs.some((l) => l.includes("event_conflict"))).toBe(true);
+  });
+
+  it("keeps a reply the daemon can't take yet (a 400 for a connector it doesn't read as a text route, a 403 for a sender it doesn't know) and sends it every poll until it's taken, logging each reason once", async () => {
+    h = await startHarness();
+    const refusals = [{ status: 400, body: { error: "invalid_envelope", message: "replyRef must be a non-empty string" } },
+      { status: 400, body: { error: "invalid_envelope", message: "replyRef must be a non-empty string" } },
+      { status: 403, body: { error: "sender_not_bound", message: "handle 'pat-phone' is not bound on 'phone-text'" } }];
+    for (const refusal of refusals) h.daemon.script.push(() => refusal);
+    h.router.inbox.push(received({ id: 46, body: "A7 yes" }));
+    for (let poll = 0; poll < 3; poll++) await h.bridge.pollOnce();
+    // Failure: the reply marked seen on the first refusal, so it is lost once the route or sender is fixed.
+    expect(posts(INBOUND)).toHaveLength(3);
+    expect(readdirSync(h.stateDir)).not.toContain(SEEN_LOG_FILE);
+    expect(h.logs.filter((l) => l.includes("glinet:46") && l.includes("invalid_envelope"))).toHaveLength(1);
+    expect(h.logs.filter((l) => l.includes("glinet:46") && l.includes("sender_not_bound"))).toHaveLength(1);
+    // Fixed: the next poll's send is taken, and it's done.
+    await h.bridge.pollOnce();
+    expect(posts(INBOUND)).toHaveLength(4);
+    expect(seenLog()).toEqual([expect.objectContaining({ eventId: "glinet:46", status: "forwarded" })]);
+    await h.bridge.pollOnce();
+    expect(posts(INBOUND)).toHaveLength(4);
   });
 
   it("derives an id only when the router gives none, marks it derived, and keeps it stable across polls", async () => {

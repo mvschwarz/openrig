@@ -92,6 +92,9 @@ export function recordedAnswerText(i) {
 // entityId, only when the Slack user maps to a person. That stamp is Core's own Slack provenance, so it reads like the proven-reply case.
 const SLACK = "gateway:slack:v1";
 const inSlack = (provenance, via) => via === "slack" || provenance === SLACK;
+// Core stamps a person's answer that came by their urgent text route 'gateway:text:v1', with the person their registered phone
+// maps to (Core's text-route-inbound.ts). Like the Slack stamp it proves a person, never a seat: that person, by text.
+const TEXT = "gateway:text:v1";
 // An item OpenRig itself closed (Core's stuck sweep, recorded as stuck-sweep@system with no
 // provenance) read "done, someone". Core's own actors name OpenRig, the same way its wake notices read "From OpenRig" (host.mjs).
 // A rig may be named "system", and its seats are real senders (Core's pane-envelope.ts), so the address alone isn't enough.
@@ -116,6 +119,7 @@ export function actorWords(actor, provenance, via = null) {
   // An answer the server proved came through Core's Slack gateway (recordedViaSlack: the answer's own Slack
   // reply row) names its person, in Slack.
   if (inSlack(provenance, via) && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, in Slack" : `${actor.name || "someone"}, in Slack`;
+  if (provenance === TEXT && (actor?.kind === "you" || actor?.kind === "person")) return actor.kind === "you" ? "you, by text" : `${actor.name || "someone"}, by text`;
   if (!["transport:v1", "relay:v1", "claimed:v1", "principal:v1"].includes(provenance)) return "someone";
   if (actor?.kind === "you") return "you";
   if (actor?.kind === "agent") return kernelNameOf(actor.address) || actor.name || "someone";   // the kernel's members by their names
@@ -138,7 +142,8 @@ export function provenSeat(actor, provenance) {
 }
 const delegatedBy = (d, named = null) => { const a = typeof d.by?.address === "string" ? d.by.address : "", n = a && named ? named(a) : "";
   return `${n.includes(" · ") ? n : d.by?.name || a.split("@")[0] || "an agent"}, deciding for you`; };   // read apart from a namesake on the page
-// A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'.
+// A Slack answer's history step says what happened ('Answered by you in Slack'), never 'Done by'. A text's steps keep their state's
+// label ('Done by Pat, by text'): Core stamps a person's texted words that answered nothing with the same provenance.
 export const historyLabel = (h) => (inSlack(h.provenance, h.via) ? "Answered" : h.state ? (h.state[0].toUpperCase() + h.state.slice(1)).replace("-", " ") : "Updated");
 // Long runs of bare "Blocked" / "Pending" steps (a wait re-parked, or a sweep re-pending it) read as
 // one line each. Consecutive steps with the same label and the same named actor become ONE line with how many times and the first..last

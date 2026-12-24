@@ -18,7 +18,7 @@ export function textBridgeCommand(): Command {
     .command("run")
     .description(
       "Run the bridge until stopped (Ctrl-C). It listens on loopback for the daemon's texts (point OPENRIG_RELAY_URL at it) and polls the phone hardware for replies. " +
-      "The config is a private JSON file (mode 0600): daemonUrl, listen {host, port}, relayEnvFile, people {alias: number}, join {alias, phrase} or null, " +
+      "The config is a private JSON file (mode 0600; the bridge warns when others can read it): daemonUrl, listen {host, port}, relayEnvFile, people {alias: number}, join {alias, phrase} or null, " +
       "backend {kind: \"glinet\", url, username, passwordFile, bus, pollSeconds}, stateDir. A text the bridge accepted was handed to the phone hardware; that is not proof it arrived",
     )
     .requiredOption("--config <path>", "The bridge's private config file (owner-only, 0600)")
@@ -86,6 +86,7 @@ export function textBridgeCommand(): Command {
           process.exitCode = 1;
           return;
         }
+        for (const warning of saved.warnings) console.error(`warning: ${warning}`);
       }
       console.log(opts.json ? JSON.stringify({ phrase, ...(opts.config ? { savedTo: opts.config, alias: opts.alias } : {}) }) : phrase);
     });

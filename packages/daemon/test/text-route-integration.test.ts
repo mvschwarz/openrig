@@ -28,7 +28,7 @@
  *   real Slack, P23 indeterminate send (bridge-side), and the native cases P24 and P28.
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -46,7 +46,7 @@ import {
   setHumanField,
 } from "../src/domain/gateway/human-registry.js";
 import { DELIVERY_TERMINATION_PREFIX, isEscalationClass } from "../src/domain/gateway/delivery-rules-engine.js";
-import { setTextRoute } from "../src/domain/gateway/text-routes.js";
+import { setTextRoute, textRoutesPath } from "../src/domain/gateway/text-routes.js";
 import { TEXT_PROVENANCE, TextRouteStore } from "../src/domain/gateway/text-route-store.js";
 import { SlackOutboundDriver } from "../src/domain/gateway/slack/outbound-driver.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -393,6 +393,20 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(await joinRoute(f)).toMatchObject({ status: 200, body: { ok: true, joined: false, alreadyVerified: true, verifiedAt: verified.verifiedAt } });
       expect(f.store.verification(PAT, PHONE).verifiedAt).toBe(verified.verifiedAt);
     }, 30_000);
+
+    it("a reply to the test text that says more than OK verifies the route and lands the rest as words that answer nothing", async () => {
+      const f = await setupPat({ verified: false, beforeBoot: () => configureInboundSeat(READER) });
+      const code = String((await joinRoute(f)).body.replyCode);
+      const said = `${code} ok, don't text after 9pm`;
+      const reply = await sendText(f, { eventId: "evt-verify-words", text: said });
+      // Failure: verified, with what the person said after the code dropped.
+      expect(reply).toMatchObject({ status: 200, body: { ok: true, verified: true, landed: "uncorrelated", destination: READER } });
+      expect(f.queueRepo.getById(String(reply.body.qitemId))!.body).toContain("don't text after 9pm");
+      expect(f.store.verification(PAT, PHONE).verifiedAt).not.toBeNull();
+      // The bridge sends it again: the same row, not a second one.
+      expect(await sendText(f, { eventId: "evt-verify-words", text: said })).toMatchObject({ status: 200, body: { deduplicated: true, qitemId: reply.body.qitemId } });
+      expect(landedRows(f)).toHaveLength(1);
+    }, 30_000);
   });
 
   describe("which items text the person", () => {
@@ -422,6 +436,9 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(record.envelope.replyRef).not.toBe(mainPost.envelope.replyRef);
       expect(record.envelope.summary).toMatch(new RegExp(`^\\[${code}\\] asker asks: Approve the release now\\?`));
       expect(record.envelope.body).toContain(`Reply ${code}`);
+      // Pat's primary channel here is a relay, not Slack. Failure: the text telling them the full ask is in Slack.
+      expect(record.envelope.body).toContain("The full ask went to your main channel.");
+      expect(record.envelope.body).not.toContain("Slack");
       // Summary plus code by default (choice 6): the full body doesn't cross the carrier. Failure: the body's detail here.
       expect(record.envelope.body).not.toContain("BODY-ONLY-DETAIL-41");
       // The code is stored with that delivery's replyRef before it was sent (design 4, step 3.1).
@@ -518,6 +535,21 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(f.queueRepo.db.prepare("SELECT COUNT(*) AS n FROM text_reply_codes WHERE entity_id = 'quinn'").get()).toEqual({ n: 0 });
       expect(f.queueRepo.listRelayOwnerNotificationReceipts(ask.qitemId)).toHaveLength(1);
     });
+
+    it("readiness: the route's last accepted text is its own, never a receipt on another connector whose name starts the same", async () => {
+      const f = await setupPat();
+      const alert = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      textOf(f, alert.qitemId);
+      const key = `${baseKeyOf(f, alert.qitemId)}#text:${PHONE}`;
+      const own = f.queueRepo.listTransitions(alert.qitemId).find((t) => (t.transitionNote ?? "").startsWith(`relay-owner-notification-accepted notification_key=${key} `));
+      expect(own).toBeDefined();
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
+      f.queueRepo.db.prepare("INSERT INTO queue_transitions (qitem_id, ts, state, actor_session, transition_note) VALUES (?, ?, 'pending', 'daemon@kernel', ?)")
+        .run(alert.qitemId, "2099-01-01T00:00:00.000Z", `relay-owner-notification-accepted notification_key=${key}2 delivery_id=other connector_ref=${PHONE}2`);
+      // Failure: 2099, read from phone-text2's receipt by a prefix match on the connector.
+      expect((await readiness(f)).body.textRoute).toMatchObject({ lastAcceptedAt: own!.ts });
+    });
   });
 
   describe("an exact reply: the message leads with the code", () => {
@@ -556,6 +588,21 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(f.queueRepo.listTransitions(answer.qitemId)[0]?.identityProvenance).toBe(TEXT_PROVENANCE);
       const close = f.queueRepo.listTransitions(ask.qitemId).find((t) => t.ownerNotificationKind === "human-decision-resolved");
       expect(close).toMatchObject({ actorSession: PAT_ADDRESS, identityProvenance: TEXT_PROVENANCE });
+      // The person is recorded by entity id, as a Slack answer records them. Failure: their address here, a second form.
+      expect(f.queueRepo.listTransitions(answer.qitemId)[0]?.identityPrincipal).toBe(PAT);
+      expect(close?.identityPrincipal).toBe(PAT);
+    });
+
+    it("a reply whose optional fields don't read (inReplyTo, sentAt) is taken without them, never refused", async () => {
+      const f = await setupPat();
+      const ask = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      const { code } = textOf(f, ask.qitemId);
+      const reply = await postJson(`${f.running.baseUrl}/api/gateway/relay/inbound`, TOKENS.phoneIn, { eventId: "evt-odd-fields",
+        sender: { handle: PAT_PHONE_HANDLE }, text: `${code} yes`, inReplyTo: "not-an-object", sentAt: "last tuesday" });
+      // Failure: a 400 for the whole reply, which sending it again can't change, so the answer is lost.
+      expect(reply).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId, verb: "answer" } });
+      expect(answerWords(f, ask.qitemId)).toBe("yes");
     });
 
     it("P6/P7 (words): the reply code is not part of the person's answer: '<code> yes' is recorded as yes, '[<code>]: no' as no", async () => {
@@ -619,6 +666,7 @@ describe("urgent text route beside the primary channel: whole capability through
       expect(row.body).toContain("2026-12-17T09:58:00.000Z");
       expect(row.body).toMatch(/answered nothing/);
       expect(f.queueRepo.listTransitions(row.qitemId)[0]?.identityProvenance).toBe(TEXT_PROVENANCE);
+      expect(f.queueRepo.listTransitions(row.qitemId)[0]?.identityPrincipal).toBe(PAT);
       // Nothing settled. Failure: the ask closed, an answer recorded, or its revision moved (which would stale the
       // person's next exact reply).
       expect(f.queueRepo.getById(ask.qitemId)?.state).toBe("pending");
@@ -906,6 +954,48 @@ describe("urgent text route beside the primary channel: whole capability through
       // Pat's primary-channel handle isn't a sender on the text route either: handles are scoped to their connector.
       expect(await sendText(f, { eventId: "evt-p25-scoped", text: "yes", handle: PAT_MAIN_HANDLE })).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
       expect(rowCount(f)).toBe(before);
+    });
+
+    it("a removed route, or a route file that no longer reads, still takes the person's replies to the texts they were sent", async () => {
+      const f = await setupPat();
+      const first = await askPat(f, { summary: "Approve the release now?", alert: true });
+      const second = await askPat(f, { summary: "Roll back the canary?", alert: true });
+      await deliver(f, 2);
+      const c1 = textOf(f, first.qitemId).code;
+      const c2 = textOf(f, second.qitemId).code;
+
+      // The person removes the route, then answers a text they already have. Failure: a 400 for the missing replyRef,
+      // which sending it again can't change, so the answer is lost for good.
+      expect(setTextRoute(PAT, "text-route", "none", OPENRIG_HOME).ok).toBe(true);
+      expect(await sendText(f, { eventId: "evt-removed", text: `${c1} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: first.qitemId, verb: "answer" } });
+      expect(answerWords(f, first.qitemId)).toBe("yes");
+
+      // The route file stops reading (a bad hand edit). Failure: the same 400, for words and for an exact reply.
+      writeFileSync(textRoutesPath(OPENRIG_HOME), "version: [not, a, route, file\n");
+      expect(await sendText(f, { eventId: "evt-broken-words", text: "call me when it's done" }))
+        .toMatchObject({ status: 200, body: { ok: true, landed: "uncorrelated", destination: ASKER } });
+      expect(await sendText(f, { eventId: "evt-broken", text: `${c2} no` })).toMatchObject({ status: 200, body: { ok: true, qitemId: second.qitemId, verb: "answer" } });
+      expect(answerWords(f, second.qitemId)).toBe("no");
+      // Still only a registered person's own: a handle nobody is bound to on the connector is no sender.
+      expect(await sendText(f, { eventId: "evt-broken-other", text: `${c2} yes`, handle: "unknown-sender" })).toMatchObject({ status: 403, body: { error: "sender_not_bound" } });
+    }, 30_000);
+
+    it("a 503 while the reply's question is looked up passes through and lands nothing; the same event answers once the store reads", async () => {
+      const f = await setupPat();
+      const ask = await askPat(f, { summary: "Approve the release now?", alert: true });
+      await deliver(f, 1);
+      const { code } = textOf(f, ask.qitemId);
+      const busy = vi.spyOn(f.queueRepo, "findRelayOwnerNotificationReceiptByReplyRef").mockImplementation(() => { throw new Error("database is locked"); });
+      const failed = await sendText(f, { eventId: "evt-busy", text: `${code} yes` });
+      busy.mockRestore();
+      // Failure: 200 { landed: "stale" }, which the bridge takes as done, so the exact answer is kept for ever as words.
+      expect(failed).toMatchObject({ status: 503, body: { error: "queue_store_unavailable" } });
+      expect(landedRows(f)).toHaveLength(0);
+      expect(f.queueRepo.getById(ask.qitemId)?.state).toBe("pending");
+      // The bridge sends it again (it retries a 503): it answers, once.
+      expect(await sendText(f, { eventId: "evt-busy", text: `${code} yes` })).toMatchObject({ status: 200, body: { ok: true, qitemId: ask.qitemId, verb: "answer" } });
+      expect(answerWords(f, ask.qitemId)).toBe("yes");
+      expect(landedRows(f)).toHaveLength(0);
     });
 
     it("a connector that is nobody's text route still requires a replyRef: 400 invalid_envelope, as before", async () => {

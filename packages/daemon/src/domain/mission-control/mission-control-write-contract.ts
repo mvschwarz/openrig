@@ -56,7 +56,7 @@ import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
-import { TEXT_PROVENANCE } from "../gateway/text-route-store.js";
+import { TEXT_PROVENANCE, textIdentityPrincipal } from "../gateway/text-route-store.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
@@ -890,7 +890,7 @@ export class MissionControlWriteContract {
         // A park's answer is that park's (its ID carries the park), as Slack's is.
         ...(park ? { episodeKey: park.key } : {}),
         // An answer that came by text records that, and the person it was mapped to, on the answer and its close.
-        ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: input.actorSession } : {}),
+        ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: textIdentityPrincipal(input.actorSession) } : {}),
       });
     } catch (error) {
       throw new MissionControlWriteContractError("answer_not_closed",
@@ -1071,7 +1071,9 @@ export class MissionControlWriteContract {
       choice = { optionId: input.optionId };
       shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
     } else if (words) {
-      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
+      // Words that came by text are judged by the agent even when they're a plain yes or no (as passRunnerAnswerToDecider
+      // does for a chosen person's ask): a text is easily mistyped or autocorrected.
+      if (!plainYesOrNo(words) || input.identityProvenance === TEXT_PROVENANCE) return this.passNativeWords(input, ask, words);
       choice = { text: words };
       shown = words;
     } else {
@@ -1241,8 +1243,9 @@ export class MissionControlWriteContract {
             decision: reason,
             primaryUser: closePending.primaryUser,
             ...(closePending.park ? { park: closePending.park } : {}),
-            // A person's words by text never take a permission ask's plain yes/no shortcut (passRunnerAnswerToDecider).
-            ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE } : {}),
+            // A person's words by text never take a permission ask's plain yes/no shortcut (passRunnerAnswerToDecider). A close
+            // with no answer row of theirs (an answer kept on the ask) records the person too, as the answer row does.
+            ...(input.identityProvenance === TEXT_PROVENANCE ? { identityProvenance: TEXT_PROVENANCE, identityPrincipal: textIdentityPrincipal(input.actorSession) } : {}),
           });
           if (!closed && (!closePending.allowAlreadyDone || this.queueRepo.getById(input.qitemId)?.state !== "done")) {
             throw closePending.onUnclosed();

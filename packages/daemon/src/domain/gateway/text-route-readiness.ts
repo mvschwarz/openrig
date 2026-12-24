@@ -45,9 +45,12 @@ export function textRouteReadiness(home: string, db: Database.Database | undefin
       verification = store.verification(person.entityId, route.connectorRef);
       lastTextAt = (db.prepare("SELECT MAX(created_at) AS at FROM text_reply_codes WHERE entity_id = ? AND connector_ref = ?")
         .get(person.entityId, route.connectorRef) as { at: string | null }).at;
-      lastAcceptedAt = (db.prepare(`SELECT MAX(ts) AS at FROM queue_transitions WHERE transition_note LIKE 'relay-owner-notification-accepted%'
-        AND transition_note LIKE ? AND transition_note LIKE ?`)
-        .get(`%connector_ref=${route.connectorRef}%`, "%#text:%") as { at: string | null }).at;
+      // A text's receipt is its own: its notification key ends `#text:<connectorRef>` (matched whole, so phone-text never
+      // reads phone-text2's), on an item this person was texted about on this route.
+      lastAcceptedAt = (db.prepare(`SELECT MAX(ts) AS at FROM queue_transitions WHERE transition_note LIKE 'relay-owner-notification-accepted %'
+        AND instr(transition_note || ' ', ?) > 0
+        AND qitem_id IN (SELECT qitem_id FROM text_reply_codes WHERE entity_id = ? AND connector_ref = ? AND qitem_id IS NOT NULL)`)
+        .get(`#text:${route.connectorRef} `, person.entityId, route.connectorRef) as { at: string | null }).at;
     } catch { /* an older database without the text route tables reports nothing recorded */ }
   }
   const problem = bindingProblem ?? (profile?.ready === false || !profile ? `relay profile '${route.connectorRef}' isn't ready (rig gateway connections)` : undefined);

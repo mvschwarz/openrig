@@ -103,6 +103,8 @@ export function createGlinetBackend(opts: GlinetBackendOptions): TextBackend & {
   const sendTimeoutMs = opts.sendTimeoutMs ?? 75_000;
   let sid: string | null = null;
   let seq = 0;
+  /** The shapes of unreadable messages already noted: each is noted once a run, not at every poll. */
+  const notedShapes = new Set<string>();
 
   const rpc = async (method: string, params: unknown, timeout: number): Promise<unknown> => {
     seq += 1;
@@ -208,16 +210,25 @@ export function createGlinetBackend(opts: GlinetBackendOptions): TextBackend & {
       }
       throw new BackendSendError("the router's answer to send_sms had an unknown shape; it may or may not have sent", false);
     },
-    async listInbound(): Promise<InboundText[]> {
+    async listInbound(note?: (line: string) => void): Promise<InboundText[]> {
       const result = await call("get_sms_list", { bus: opts.bus }, timeoutMs);
       const list = isObj(result) && Array.isArray(result.list) ? result.list : Array.isArray(result) ? result : null;
       if (!list) throw new Error("the router's message list had no list");
       const out: InboundText[] = [];
       for (const m of list) {
         // The router's own sent messages have no `type`; received ones do.
-        if (!isObj(m) || m.type === undefined || m.type === null) continue;
-        const read = readGlinetMessage(m);
-        if (read) out.push(read);
+        if (isObj(m) && (m.type === undefined || m.type === null)) continue;
+        const read = isObj(m) ? readGlinetMessage(m) : null;
+        if (read) {
+          out.push(read);
+          continue;
+        }
+        // A received message this reader can't read stays on the router, unforwarded. Say so, naming its fields (never
+        // their values, which hold the number and the words), since the field names come from no recorded device sample.
+        const shape = isObj(m) ? Object.keys(m).sort().join(", ") : `a ${Array.isArray(m) ? "list" : typeof m}`;
+        if (notedShapes.has(shape)) continue;
+        notedShapes.add(shape);
+        note?.(`a received message on the router wasn't forwarded: it has no sender and text under the field names this bridge reads (${isObj(m) ? `its fields: ${redactNumbers(shape)}` : `it is ${shape}, not an object`}). It stays on the router; a redacted sample of one would let the reader learn this shape`);
       }
       return out;
     },

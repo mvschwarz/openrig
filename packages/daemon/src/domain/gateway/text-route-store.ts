@@ -10,6 +10,12 @@ import type Database from "better-sqlite3";
  *  agent to judge, never the plain yes/no shortcut a button or a Slack reply takes. */
 export const TEXT_PROVENANCE = "gateway:text:v1";
 
+/** The principal recorded with text provenance: the registered person the phone maps to, by entity id, as Slack records
+ *  its `gateway:slack:v1` principal. A person's address is pinned to `<entityId>@external`. */
+export function textIdentityPrincipal(actorSession: string): string {
+  return actorSession.endsWith("@external") ? actorSession.slice(0, -"@external".length) : actorSession;
+}
+
 /** Letters with no look-alike (no I, L or O) and digits 2-9 (no 0 or 1). Codes are matched case-insensitively. */
 const LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ";
 const DIGITS = "23456789";
@@ -133,8 +139,13 @@ export class TextRouteStore {
       .run(this.now().toISOString(), entityId, connectorRef);
   }
 
-  /** Removing a route forgets its verification (a re-added route proves the phone again). Codes are kept for ever. */
-  forgetVerification(entityId: string, connectorRef: string): void {
-    this.db.prepare("DELETE FROM text_route_verifications WHERE entity_id = ? AND connector_ref = ?").run(entityId, connectorRef);
+  /** Whether any text through this connector carried a reply code. Codes are kept for ever, so this stays true after the
+   *  route that sent them is removed or its file stops reading. False on an older database without the table. */
+  connectorCarriedCodes(connectorRef: string): boolean {
+    try {
+      return this.db.prepare("SELECT 1 FROM text_reply_codes WHERE connector_ref = ? LIMIT 1").get(connectorRef) !== undefined;
+    } catch {
+      return false;
+    }
   }
 }

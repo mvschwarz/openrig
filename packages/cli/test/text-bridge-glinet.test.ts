@@ -72,6 +72,23 @@ describe("GL.iNet backend", () => {
     ]);
   });
 
+  it("notes a received message it can't read, once, by its field names only; the router's own sent messages stay silent", async () => {
+    router.inbox.push(
+      { type: 0, name: "GMS1.0007", number: PAT_NUMBER, message: "A7 yes", date: "26-12-17 10:00:00" },
+      { id: 3, phone_number: PAT_NUMBER, body: "sent by the router", status: "2" },
+    );
+    const notes: string[] = [];
+    const b = backend();
+    expect(await b.listInbound((line) => notes.push(line))).toEqual([]);
+    // Failure: no note, so a reply under field names this reader doesn't know vanishes with nothing in the bridge's log.
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("its fields: date, message, name, number, type");
+    expect(notes[0]).not.toContain("5550100");
+    expect(notes[0]).not.toContain("A7 yes");
+    await b.listInbound((line) => notes.push(line));
+    expect(notes).toHaveLength(1);
+  });
+
   it("readGlinetMessage never reads the storage index as the message's id", () => {
     expect(readGlinetMessage({ type: 1, phone_number: PAT_NUMBER, body: "x", index: 7 })).toMatchObject({ id: null, index: "7" });
     expect(readGlinetMessage({ type: 1, body: "no sender" })).toBeNull();
