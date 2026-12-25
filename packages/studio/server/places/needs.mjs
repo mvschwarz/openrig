@@ -1321,6 +1321,9 @@ export const ALREADY_DONE_WORDS = "Already done.";
 const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
 /** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
 const stepsOnly = (it) => { const qs = it?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStepQuestion); };
+/** A To-do (the page's kindOf "To do": not a Fleet issue or an update, no decision intent, no questions). Its Done marks the work done,
+ *  which isn't a decision, so like Already done it writes no Decisions record. @param {any} it */
+const isTodo = (it) => !it?.fleet && it?.ask?.intent !== "update" && it?.ask?.intent !== "decision" && !(it?.ask?.questions?.length);
 async function answer(c, body, { daemon, json, res }) {
   const { id, revision, operationId } = body;
   // Already done answers the whole ask with these words, whatever else the page sent: never a pick, never other words. It isn't a
@@ -1500,7 +1503,8 @@ async function answer(c, body, { daemon, json, res }) {
   const card = looked ? await openedAttention(c, daemon, id).catch(() => undefined) : null;
   const judging = last?.answer?.judging === true || (looked && judgedWords(card));
   const notNotified = judging && (last?.answer?.notNotified === true || card?.answered?.notNotified === true);
-  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !alreadyDone && !stepsOnly(it) ? await decide(c, daemon, it, body, actor) : null;
+  const todoDone = body.done === true && isTodo(it);
+  const saved = outcome === "recorded" && afterItem?.open === false && !machine && !judging && !alreadyDone && !todoDone && !stepsOnly(it) ? await decide(c, daemon, it, body, actor) : null;
   // On another machine: what happened next there (the agent has the answer; the work it was holding up), for the card to show and link.
   const next = machine && askerAddr && (outcome === "recorded" || outcome === "already") ? await continuation(daemon, machine, askerAddr, id, heldIds) : null;
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
