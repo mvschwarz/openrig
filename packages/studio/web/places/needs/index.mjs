@@ -1562,7 +1562,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // It's in History now: the count goes up at once, and the next card takes its place (opened, when this one was).
       if (closed && r.layer !== "decided") {
         // The quick count reads local closed rows addressed to the viewed person, not every card this team view can answer.
-        const person = `${d.viewKey}@external`;
+        const person = d.viewAddress ?? `${d.viewKey}@external`;
         const countedHere = !i.machine && i.assignee?.address === person && (!i.for || i.for.address === person);
         if (historyCount.key === historyKey(d.viewKey, 14) && (historyCount.scope !== "closed-items" || countedHere)) historyCount.since++;
         ctx.refreshSidebar?.()?.catch?.(() => {});

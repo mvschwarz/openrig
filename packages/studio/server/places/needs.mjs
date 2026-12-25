@@ -959,7 +959,7 @@ export async function handle(req, res, args) {
       + phase("waiting", arrived.waiting) + phase("rec", arrived.rec));
     return json(res, 200, {
       // A UI state key for the selected queue perspective, not authentication or a message envelope.
-      known: true, viewKey: c.person?.entityId ?? null, ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
+      known: true, viewKey: c.person?.entityId ?? null, viewAddress: personAddress(c.person), ...(everyone ? { everyone: true, people: pickable(viewer) } : { yours }), layer, items, counts, readAt: w.readAt, partial: w.partial, unreadable: w.unreadable + w.parkedUnread, listBounded: w.listBounded, ...extra,
       machinesCovered: Array.isArray(w.machinesCovered) ? w.machinesCovered : null,
       // The machines this read couldn't check: the page says a card there "couldn't be read", never "not waiting".
       machinesDown: Array.isArray(w.machinesDown) ? w.machinesDown.slice(0, 50) : [],

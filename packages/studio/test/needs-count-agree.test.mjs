@@ -109,7 +109,11 @@ test("answering a remote card does not grow a local closed-item count", async ()
 });
 
 test("the quick closed count grows only for a local card addressed to the viewed person", async () => {
-  for (const who of ["sam", "maya"]) {
+  for (const [who, viewKey, address, count] of [
+    ["sam", "maya", "sam@external", 2],
+    ["maya", "maya", "maya@external", 3],
+    ["human", "human", "human@host", 3],
+  ]) {
     const { default: isolated } = await import(`../web/places/needs/index.mjs?local-closed-count-${who}`);
     const previous = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
     globalThis.document = { querySelector: () => ({}) };
@@ -119,14 +123,14 @@ test("the quick closed count grows only for a local card addressed to the viewed
       const id = `qitem-${who}-count`;
       const q = { id: "q1", question: "Proceed?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] };
       const item = { id, title: "Local decision", revision: "r1", layer: "current", open: true,
-        ...(who === "sam" ? { for: { id: "sam", name: "Sam", address: "sam@external" } } : {}),
-        assignee: { kind: "you", address: `${who}@external` }, from: { kind: "agent", name: "helper", address: "helper@team" },
+        ...(who === "sam" ? { for: { id: "sam", name: "Sam", address } } : {}),
+        assignee: { kind: "you", address }, from: { kind: "agent", name: "helper", address: "helper@team" },
         ask: { intent: "decision", questions: [q], answers: null } };
       const ctx = { api: async (url, options) => {
         if (options?.method === "POST") return { ok: true, outcome: "recorded", item: { ...item, open: false, ask: { ...item.ask, recorded: { text: "Yes" } } } };
-        if (url.includes("count=1")) return { known: true, viewKey: "maya", count: 2, countScope: "closed-items", items: [] };
+        if (url.includes("count=1")) return { known: true, viewKey, count: 2, countScope: "closed-items", items: [] };
         if (url.includes("/sent")) return { known: true, items: [] };
-        return { known: true, viewKey: "maya", items: [item], counts: { current: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true };
+        return { known: true, viewKey, viewAddress: viewKey === "human" ? "human@host" : `${viewKey}@external`, items: [item], counts: { current: 1 }, workstreams: [], unregistered: [], none: 1, canWrite: true, canAnswer: true };
       }, href: () => "/needs", go() {}, badge() {}, refreshSidebar: async () => {}, store: { get: (_key, fallback) => fallback ?? null, set() {} } };
       const element = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null,
         addEventListener(type, listener) { this.listeners[type] = listener; } });
@@ -138,7 +142,7 @@ test("the quick closed count grows only for a local card addressed to the viewed
       await page.listeners.click({ target: { closest: () => ({ disabled: false, dataset: { decide: id } }) } });
       const after = element();
       await isolated.sidebar(after, { layer: "current", stream: "all" }, ctx, new AbortController().signal);
-      assert.match(after.innerHTML, new RegExp(`History</span><span class="or-tree-count">${who === "maya" ? 3 : 2} closed items`));
+      assert.match(after.innerHTML, new RegExp(`History</span><span class="or-tree-count">${count} closed items`));
     } finally {
       for (const [key, value] of Object.entries(previous)) if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
     }
