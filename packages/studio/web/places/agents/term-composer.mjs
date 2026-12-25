@@ -13,7 +13,6 @@ export const COMPOSER_WORDS = Object.freeze({
   pictureIn: "The picture's path is at the prompt. Add words if you like, then Send.",
   empty: "Write something to send first.",
   pictureFailed: (/** @type {string} */ why) => why || "The picture didn't reach the agent. Try again.",
-  pictureSaved: (/** @type {string} */ path) => `The picture was saved on the agent's machine but couldn't be typed at its prompt: ${path}`,
   down: "The terminal isn't connected, so nothing was sent.",
   waiting: (/** @type {string} */ n) => `${n} is waiting on a choice. Answer it first (Esc clears it), then send the picture.`,
   waitingWords: (/** @type {string} */ n) => `${n} is waiting on a choice, so your words weren't sent: Enter would pick an option. Answer it first (Esc clears it), then Send.`,

@@ -3342,10 +3342,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             body: JSON.stringify({ data: String(b.data ?? "") }), signal: AbortSignal.timeout(TERMINAL_IMAGE_TIMEOUT_MS) }).catch(() => null);
           const out = r ? await r.json().catch(() => null) : null;
           if (r?.status === 200 && out?.delivered === true) return json(res, 200, { delivered: true, path: String(out.path ?? "") });
-          // Written but not typed (the typing guard refused): the path Core wrote goes back too, so the person can find the file.
           const why = { image_too_large: "That picture is too big. The limit is 10 MB.", image_not_supported: "Only PNG, JPEG, GIF and WebP pictures can be sent.",
-            image_required: "That isn't a picture this can send.", session_not_found: "This agent isn't running." }[out?.error] ?? `The picture didn't reach ${a.name ?? "the agent"}. Try again.`;
-          return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why, ...(out?.error === "image_not_delivered" && typeof out.path === "string" ? { path: out.path } : {}) });
+            image_required: "That isn't a picture this can send.", session_not_found: "This agent isn't running.",
+            // Written, but the typing guard refused the path at the prompt: say where it was saved, never that it didn't arrive.
+            image_not_delivered: typeof out?.path === "string" && out.path ? `The picture was saved on ${a.name ?? "the agent"}'s machine but couldn't be typed at its prompt: ${out.path}` : undefined,
+          }[out?.error] ?? `The picture didn't reach ${a.name ?? "the agent"}. Try again.`;
+          return json(res, r?.status && r.status < 500 ? r.status : 502, { ok: false, why });
         }
         // The pane size alone: the Terminal tab polls it while open, so a resize of the agent's real terminal reaches the view.
         if (what === "terminal-size") {

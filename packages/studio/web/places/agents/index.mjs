@@ -1581,7 +1581,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
           const pic = await sendablePicture(file);
           const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
           if (r2?.delivered) pictureWaiting = true;
-          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : r2?.path ? COMPOSER_WORDS.pictureSaved(r2.path) : COMPOSER_WORDS.pictureFailed(r2?.why));
+          sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
         } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
         finally { pictureBusy = false; }
       };
