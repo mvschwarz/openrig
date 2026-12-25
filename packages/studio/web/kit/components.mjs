@@ -170,7 +170,9 @@ or-menu, .or-menu { position: relative; display: inline-block; }
   border: 0; border-radius: var(--or-radius-control); font: 15px/22px var(--or-sans); text-align: left; text-decoration: none; cursor: pointer;
 }
 .or-menu-panel [role="menuitem"]:hover, .or-menu-panel [role="menuitem"]:focus-visible,
-nav.or-menu-panel > :is(a, button):is(:hover, :focus-visible), nav.or-menu-panel > form > button:is(:hover, :focus-visible) { background: var(--or-panel); outline: none; }
+nav.or-menu-panel > :is(a, button):is(:hover, :focus-visible), nav.or-menu-panel > form > button:is(:hover, :focus-visible) { background: var(--or-panel); }
+.or-menu-panel [role="menuitem"]:focus-visible,
+nav.or-menu-panel > :is(a, button):focus-visible, nav.or-menu-panel > form > button:focus-visible { outline: var(--or-focus); outline-offset: -2px; }
 .or-menu-panel :is([role="menuitem"], a, button) small { display: block; color: var(--or-muted); font-size: 12px; line-height: 18px; }
 .or-menu-panel [role="menuitem"].danger { color: var(--or-danger); }
 .or-menu-panel [role="separator"] { height: 1px; margin: 6px 4px; background: var(--or-line); }
