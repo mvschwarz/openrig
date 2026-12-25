@@ -1,6 +1,8 @@
 import { html } from "hono/html";
 import { studioEntryLocation } from "./domain/studio-startup.js";
-import { fromThisComputer } from "./routes/require-sender-identity.js";
+import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
+import { bodyLimit } from "hono/body-limit";
 import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
@@ -388,6 +390,9 @@ export interface AppDeps {
     upstream?: string;
     /** Ready only: "door" when a sign-in door's settings composed it (studio.environment_file), else "local"; and the launched Apps version. */
     mode?: "local" | "door"; apps?: { version: string | null } };
+  /** The key this daemon gave its Studio at start (studio-local-composition.ts daemonKey): an agent's drive, focus and annotations go
+   *  to Studio with it. Absent: none are carried. */
+  studioDaemonKey?: string;
   /** What Core last learned about the owner's Tailscale Serve config for Studio (studio-origins.ts serveWatch); health shows it. */
   studioServeConfig?: () => ServeConfigState | undefined;
   /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
@@ -963,6 +968,54 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.route("/api/rigs", rigsRoutes);
+  // An agent drives, focuses and annotates this machine's apps (rig studio drive|focus|annotate), as the seat its transport header names,
+  // gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
+  // so this takes none. It's carried to Studio's agent-write path with the key Studio was given at start; Studio checks the seat is live
+  // and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
+  // An agent's request is read only up to what Studio's agent-write takes (256 KiB), so a larger one is refused here, before the shared
+  // daemon holds it; Studio refuses it too, so nothing that works is refused.
+  const STUDIO_AGENT_BODY_MAX = 256 * 1024;   // Studio's agent-write readBody cap
+  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb", bodyLimit({ maxSize: STUDIO_AGENT_BODY_MAX,
+    onError: (c) => c.json({ ok: false, why: "That's too large for an app's request (over 256 KB). Nothing was sent." }, 413) }), async c => {
+      // A browser page never acts as an agent, even one at this daemon's own address: browsers send an Origin or Sec-Fetch-Site
+      // (a same-origin GET too); the CLI's request carries neither.
+      if (c.req.header("origin") !== undefined || c.req.header("sec-fetch-site") !== undefined) {
+        return c.json({ ok: false, why: "Run rig studio from an agent's seat: a browser page can't act as an agent." }, 403);
+      }
+      const { app: appId, verb } = c.req.param();
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations"].includes(verb)) {
+        return c.json({ ok: false, why: "Use an app's id and drive, focus or annotations." }, 400);
+      }
+      const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
+      if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
+      const entry = deps.studioEntry;
+      const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
+      if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
+      const query = new URL(c.req.url).search;
+      // The body first (bounded above; the limit's own refusal passes through to it), so the custody check sits next to the forward.
+      let body: string | undefined;
+      if (c.req.method === "POST") {
+        try { body = await c.req.text(); }
+        catch (error) {
+          if ((error as Error)?.name === "BodyLimitError") throw error;
+          return c.json({ ok: false, why: "The request didn't arrive whole. Nothing was sent." }, 400);
+        }
+      }
+      // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
+      const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json({ ...custody.body, why: custody.body.message }, custody.status);   // rig studio prints `why`
+      try {
+        const res = await fetch(`${studio.replace(/\/+$/, "")}/api/studio/agent-write/${appId}/${verb}${query}`, {
+          method: c.req.method,
+          headers: { "content-type": "application/json", "x-openrig-daemon-key": deps.studioDaemonKey, "x-openrig-session": canonicalSenderSession(seat) },
+          ...(body !== undefined ? { body } : {}),
+          signal: AbortSignal.timeout(15_000),
+        });
+        return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });
+      } catch {
+        return c.json({ ok: false, why: "This machine's Studio didn't answer." }, 502);
+      }
+    });
   app.post("/api/studio/extensions/:kind/:id/disable",
     authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
       const { kind, id } = c.req.param();
