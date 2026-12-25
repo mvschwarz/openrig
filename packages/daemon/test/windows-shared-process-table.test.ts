@@ -64,6 +64,33 @@ describe("processes that ended during the Windows census", () => {
     const second = { ...claude, ProcessId: 13, ParentProcessId: 12, StartedAt: later };
     expect(await identified(pane, claude, { ...tool, StartedAt: null }, second)).toBeNull();
   });
+  it("still refuses when a live process names an ended tool as its parent but started before it", async () => {
+    // Windows gave the tool the PID of that process's exited parent, so the walk can't place it.
+    const earlier = "2026-12-18T21:00:01.5000000Z";
+    expect(await identified(pane, claude, tool, { ...claude, ProcessId: 13, ParentProcessId: 12, StartedAt: earlier })).toBeNull();
+    expect(await identified(pane, claude, tool, { ...pane, ProcessId: 13, ParentProcessId: 12, StartedAt: earlier },
+      { ...claude, ProcessId: 14, ParentProcessId: 13, StartedAt: "2026-12-18T21:00:01.6000000Z" })).toBeNull();
+    expect(await codexSeen(pane, codex, { ...tool, Name: "claude.exe" }, { ...codex, ProcessId: 13, ParentProcessId: 12, StartedAt: earlier })).toBeNull();
+    // One started after the tool, or at the same time, is the tool's own child and is judged as before.
+    for (const StartedAt of [later, tool.StartedAt]) {
+      expect(await identified(pane, claude, tool, { ...pane, ProcessId: 13, ParentProcessId: 12, Name: "node.exe", StartedAt })).toBe(11);
+    }
+  });
+  it("still refuses an ended tool whose parent started after it", async () => {
+    // The tool's parent exited and a helper of the Claude found took its PID: the Claude below the tool is another's.
+    const helper = { ...pane, ProcessId: 20, ParentProcessId: 11, Name: "node.exe", StartedAt: later };
+    const below = { ...claude, ProcessId: 31, ParentProcessId: 30, StartedAt: "2026-12-18T21:00:02.5000000Z" };
+    expect(await identified(pane, claude, helper, { ...tool, ProcessId: 30, ParentProcessId: 20 }, below)).toBeNull();
+    // Also higher up: a live shell between the tool and the reused PID.
+    expect(await identified(pane, claude, helper, { ...pane, ProcessId: 25, ParentProcessId: 20, Name: "cmd.exe", StartedAt: "2026-12-18T21:00:01.5000000Z" },
+      { ...tool, ProcessId: 30, ParentProcessId: 25 }, below)).toBeNull();
+    expect(await codexSeen(pane, codex, helper, { ...tool, ProcessId: 30, ParentProcessId: 20, Name: "claude.exe" },
+      { ...codex, ProcessId: 31, ParentProcessId: 30, StartedAt: below.StartedAt })).toBeNull();
+    // A helper started before the tool, or at the same time, is its parent, as before.
+    for (const StartedAt of ["2026-12-18T21:00:01.5000000Z", tool.StartedAt]) {
+      expect(await identified(pane, claude, { ...helper, StartedAt }, { ...tool, ProcessId: 30, ParentProcessId: 20 })).toBe(11);
+    }
+  });
   it("still refuses delivery when a readable Claude ended and another took the pane", async () => {
     const old = { ...claude, CommandLine: claude.CommandLine + " --session-id old", Ended: true };
     const next = { ...claude, ProcessId: 13, CommandLine: claude.CommandLine + " --session-id next", StartedAt: later };

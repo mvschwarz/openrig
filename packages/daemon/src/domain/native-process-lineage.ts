@@ -895,6 +895,7 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     for (const candidate of rows.filter(row => row.identityReadable === false)) {
       const seen = new Set<number>();
       let current: NativeProcessRow | undefined = candidate;
+      let ordered = true;
       while (current && !seen.has(current.pid)) {
         if (current.pid === panePid) {
           // One with the runtime's own name, or no name, may have been the receiver below its launcher. One without a
@@ -902,11 +903,18 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
           if (!candidate.ended || !candidate.executableName
             || windowsExecutableName(candidate.executableName) === (runtime === "claude-code" ? "claude" : "codex")
             || !Number.isFinite(Date.parse(candidate.startedAt ?? ""))) return [];
+          // Windows reuses PIDs. An ended one is placed only in creation order: every parent up to the pane started
+          // before its child, and nothing naming it as parent started before it. Otherwise the walk below can't place
+          // a process that may be another receiver here.
+          if (!ordered || rows.some(row => row.ppid === candidate.pid && Date.parse(candidate.startedAt!) > Date.parse(row.startedAt ?? ""))) return [];
           // The pane's own process counts too: the agent can be it.
           ended.push(seen.add(current.pid));
           break;
         }
-        seen.add(current.pid); current = byPid.get(current.ppid);
+        seen.add(current.pid);
+        const parent = byPid.get(current.ppid);
+        ordered &&= !(Date.parse(parent?.startedAt ?? "") > Date.parse(current.startedAt ?? ""));
+        current = parent;
       }
     }
     // A unique native child rooted in this pane is the Windows occupancy proof.
