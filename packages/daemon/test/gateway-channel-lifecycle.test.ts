@@ -69,22 +69,20 @@ describe("human channel lifecycle at the daemon door", () => {
     expect(f.restart).not.toHaveBeenCalled();
     expect(f.receipts().at(-1)).toMatchObject({ effect: "failed", after: null });
   });
-  it("returns actionable JSON when the first enable has no human registry, without applying delivery state", async () => {
+  // Nobody registered yet (a fresh daemon) isn't a broken registry: there's no person's backlog to seed, so enable goes
+  // ahead, as with a valid empty registry, and says a person needs registering before Slack has anyone to deliver to. A
+  // broken registry still refuses (above): it can't tell whose asks are owed.
+  it("enables when nobody is registered yet, seeding nothing, and says to register a person", async () => {
     const f = fixture({ registerHuman: false });
-    const before = readFileSync(join(f.home, "slack-connector.json"), "utf8");
+    f.alert("unregistered-backlog");
     const response = await f.post("enable");
-    expect(response.status).toBe(503);
-    expect(response.headers.get("content-type")).toContain("application/json");
-    expect(await response.json()).toMatchObject({
-      error: "human_registry_unavailable",
-      message: expect.stringContaining("rig gateway human add"),
-    });
-    expect(readFileSync(join(f.home, "slack-connector.json"), "utf8")).toBe(before);
-    expect(f.restart).not.toHaveBeenCalled();
-    expect(f.selectionCount()).toBe(0);
-    expect(existsSync(join(f.home, "state", "slack-outbound-seen.jsonl"))).toBe(false);
-    expect(f.receipts().map(row => row.effect)).toEqual(["started", "failed"]);
-    expect(f.receipts().at(-1)).toMatchObject({ before: { enabled: false }, after: null });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { ok: boolean; seeded: number; onlineStatus: string };
+    expect(body).toMatchObject({ ok: true, seeded: 0 });
+    expect(body.onlineStatus).toContain("rig gateway human add");
+    expect(f.seen()).toEqual([]);
+    expect(loadConfig(f.home).enabled).toBe(true);
+    expect(f.restart).toHaveBeenCalledTimes(1);
   });
 
   it("allows a valid empty registry to seed the backlog", async () => {
