@@ -129,8 +129,8 @@ export type FleetRefusal = { ok: false; code: "runtime_not_supported" | "unknown
   | "invalid_digest" | "invalid_wait" | "invalid_handle" | "unknown_run" | "nothing_to_cancel"; message: string; guidance?: string; candidates?: string[] };
 
 /** `unrecordedVersion`: the pane read idle, but it names this Claude version, which OpenRig hasn't recorded, so the input box
- *  couldn't be read (#5480). */
-export interface FleetReading { state: string; detail: string; unrecordedVersion?: string }
+ *  couldn't be read (#5480). `timedOut`: no observation completed in time, so it says nothing new about the seat. */
+export interface FleetReading { state: string; detail: string; unrecordedVersion?: string; timedOut?: true }
 
 /** What the fleet needs from the daemon: the single-seat restart and its verify, the readiness reading, and the rigs. */
 export interface FleetDeps {
@@ -533,7 +533,7 @@ class FleetRuns {
     // A seat the wait ran out on mid-step: the whole sentence, since "<state> when the wait ended" doesn't fit it.
     const late = new Map<string, string>();
     // A seat whose last reading under the lease found an unrecorded Claude version, not a busy seat or a draft: the reason
-    // it wasn't restarted, also when the wait ran out on it later. Any other reading since then takes its place.
+    // it wasn't restarted, also when the wait ran out on it later. Any other completed reading since then takes its place.
     const unrecorded = new Map<string, string>();
     let waiting = [...pending];
     while (waiting.length > 0) {
@@ -544,7 +544,7 @@ class FleetRuns {
         const reading = await observe(deps, row.seat, false, run.abort.signal);
         last.set(row.nodeId, reading.state);
         if (reading.state !== "idle") {
-          unrecorded.delete(row.nodeId);
+          if (!reading.timedOut) unrecorded.delete(row.nodeId);
           view.current = { seat: row.seat, doing: `waiting: ${reading.state}` };
           continue;
         }
@@ -561,7 +561,7 @@ class FleetRuns {
           }
           const pane = await observe(deps, row.seat, true);
           if (pane.unrecordedVersion) unrecorded.set(row.nodeId, pane.unrecordedVersion);
-          else unrecorded.delete(row.nodeId);
+          else if (!pane.timedOut) unrecorded.delete(row.nodeId);
           // A cancel accepted during that reading: refused here, nothing stopped; the seat is recorded as not reached.
           if (view.cancelRequested) return { idle: false, state: "cancelled", detail: "cancellation was requested before the restart began" };
           if (pane.state === "idle" && now() >= deadline) {

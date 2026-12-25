@@ -5279,18 +5279,20 @@ export class SessionTransport {
     const meta = this.getSessionMeta(sessionName);
     const target = meta.pane ?? sessionName;
     const plain = await this.tmuxAdapter.capturePaneContent(target, 20).catch(() => null);
-    let reading = fleetComposerReading(plain);
+    let frame = plain;
+    let reading = fleetComposerReading(frame);
     if (reading !== "empty" && reading !== "unavailable" && reading !== "unrecognized") {
       const styled = await this.tmuxAdapter.capturePaneContent(target, 20, { escapeSequences: true }).catch(() => null);
       if (styled && promptTextIsFaint(styled)) {
         const lines = styledLines(styled).map((cells) => cells.map((cell) => cell.ch).join(""));
         const last = lastPromptLine(lines);
         lines[last] = /^\s*[❯›]/.exec(lines[last]!)![0];
-        reading = fleetComposerReading(lines.join("\n"));
+        frame = lines.join("\n");
+        reading = fleetComposerReading(frame);
       }
     }
     if (reading === "empty") return { empty: true, detail: "the input box reads empty" };
-    const unrecordedVersion = otherClientVersions(plain ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
+    const unrecordedVersion = otherClientVersions(frame ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
       .filter((version) => !RECORDED_CLIENT_VERSIONS["claude-code"].test(version)).at(-1);
     return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
   }

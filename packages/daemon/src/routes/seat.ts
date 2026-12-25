@@ -969,7 +969,8 @@ export function fleetDeps(c: { get(key: never): unknown }): FleetDeps {
       const readPane = () => transport.waitUntilIdle(sessionName, 5_000, opts.signal,
         { singleObservation: true, ...(opts.paneOnly ? { readinessFromPaneOnly: true as const } : {}) });
       const read = await readPane();
-      if (!read.ok) return { state: read.activity.state, detail: read.error };
+      if (!read.ok) return { state: read.activity.state, detail: read.error,
+        ...(read.activity.reason === "no_observation_in_time" ? { timedOut: true as const } : {}) };
       // Under the lease, idle also needs the input box itself to read empty: the pane can read idle from its mode footer
       // with a draft in the box above it. Then the pane once more: a prompt submitted between the two readings leaves an
       // empty box while its turn runs, and that turn shows in the pane's frame or in its fresh runtime hook.

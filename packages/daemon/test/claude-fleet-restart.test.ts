@@ -13,7 +13,7 @@ interface Seat {
   outcome?: "restarted" | "not_started" | "incomplete" | "native_unknown";
   /** Successive send-readiness readings (the last repeats). */
   readiness?: string[];
-  /** Successive pane-only readings under the lease (the last repeats). */
+  /** Successive pane-only readings under the lease (the last repeats). `timed_out`, here or above: none completed in time. */
   pane?: string[];
   /** #5480: the Claude version a `draft` pane-only reading names, when OpenRig hasn't recorded it. */
   unrecordedVersion?: string;
@@ -122,6 +122,7 @@ describe("fleet restart (#3766)", () => {
         const s = seats.get(seat)!;
         if (!opts.paneOnly) { clock += s.readingMs ?? 0; s.reads = (s.reads ?? 0) + 1; s.onReading?.(s.reads); } else { clock += s.paneMs ?? 0; s.onPane?.(); }
         const state = opts.paneOnly ? next(s.pane, "idle") : next(s.readiness, "idle");
+        if (state === "timed_out") return { state: "unknown", detail: "no observation completed", timedOut: true };
         return { state, detail: state, ...(opts.paneOnly && state === "draft" && s.unrecordedVersion ? { unrecordedVersion: s.unrecordedVersion } : {}) };
       },
     };
@@ -453,6 +454,13 @@ describe("fleet restart (#3766)", () => {
     // The next idle reading outlasts the wait: the version is still why it wasn't restarted, not the wait.
     const slow: Seat = { fingerprint: "fb", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" };
     expect((await waited("beta", 60, slow, { onReading: (n) => { if (n === 2) slow.readingMs = 60_000; } })).detail).toBe(UNRECORDED);
+    // Every later reading times out, before the lease or under it: that says nothing about the seat, so the version stays.
+    expect((await waited("delta", 60, { fingerprint: "fd", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" },
+      { readiness: ["idle", "idle", "timed_out"] })).detail).toBe(UNRECORDED);
+    expect((await waited("epsilon", 60, { fingerprint: "fe", applies: true, pane: ["draft", "timed_out"], unrecordedVersion: "2.1.300" })).detail).toBe(UNRECORDED);
+    // A completed reading that can't tell (its session is gone, say) does take its place.
+    expect((await waited("zeta", 60, { fingerprint: "ff", applies: true, pane: ["draft"], unrecordedVersion: "2.1.300" },
+      { readiness: ["idle", "idle", "unknown"] })).detail).toBe("not restarted: unknown when the wait ended (unknown means not seen idle)");
     // The banner scrolled away, and the box read empty only once the wait had ended.
     const cleared: Seat = { fingerprint: "fc", applies: true, pane: ["draft", "idle"], unrecordedVersion: "2.1.300" };
     expect((await waited("gamma", 60, cleared, { onPane: () => { if (cleared.pane!.length === 2) cleared.paneMs = 60_000; } })).detail)
