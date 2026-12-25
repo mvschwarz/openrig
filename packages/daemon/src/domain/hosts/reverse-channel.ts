@@ -31,6 +31,7 @@
 //
 // Liveness on both ends: the home pings every channel and closes one that answers nothing for 2.5 pings (4408); the machine
 // closes and redials when nothing arrives for its idle bound.
+import { HOME_LINK_HEADER, homeLinkMark } from "./home-link-mark.js";
 import { randomUUID } from "node:crypto";
 import WsClient from "ws";
 import type { Context, Hono, Next } from "hono";
@@ -585,6 +586,9 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       // Only a read is cancellable: a write handed to this daemon is left to finish, never half-cut by the channel.
       if (method === "GET") inflight.set(id, ac);
       const headers = { ...((frame.headers ?? {}) as Record<string, string>) };   // rev 2: the home's own bearer, as sent
+      // This came over the link to the home: say so with this boot's mark, never one the home's frame carried (home-link-mark.ts).
+      for (const k of Object.keys(headers)) if (k.toLowerCase() === HOME_LINK_HEADER) delete headers[k];
+      headers[HOME_LINK_HEADER] = homeLinkMark();
       let res: Response;
       try {
         res = await fetch(`${opts.localUrl.replace(/\/$/, "")}${allowed.path}`, {
