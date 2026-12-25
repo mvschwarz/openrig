@@ -2301,7 +2301,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           id: z.string(),
           question: z.string(),
           options: z.array(z.object({ id: z.string(), label: z.string(), recommended: z.boolean().optional(), then: z.string().optional() })),
-        })).optional().describe("For a decision asked of a person (destination <name>@external) with a few clear choices, as rig queue create --human-questions-file: 1-4 questions, each with 2-4 options (labels up to 75 characters, at most one recommended). Give each option a then: one line on what happens next if the person picks it, in their terms (who does what, and when), up to 160 characters; Studio shows it under the option and Slack beside it. Each answer is recorded on the item, which resolves once every question has one."),
+        })).optional().describe("For a decision asked of a person (destination <name>@external) with a few clear choices, as rig queue create --human-questions-file: 1-4 questions, each with 2-4 options (labels up to 75 characters, at most one recommended). Give each option a then: one line on what happens next if the person picks it, in their terms (who does what, and when), up to 160 characters; Slack lists it beside the option, and leaves it out when the message would be too long with it. Each answer is recorded on the item, which resolves once every question has one."),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },

@@ -27,8 +27,8 @@ A decision for a person (`<name>@external`) with a few clear choices can carry `
 at most one).
 
 - **Give each option a `then`:** one line on what happens next if the person picks it, in their terms (who does what, and
-  when), up to 160 characters. Studio shows it under the option and Slack beside it. An option without one shows only its
-  label.
+  when), up to 160 characters. Slack lists it beside the option, and leaves it out when the message would be too long with
+  it. An option without one shows only its label.
 - Each answer is recorded on the item, and the item resolves once every question has one. A question set that doesn't fit
   these limits fails with `invalid_human_questions` and its reason; nothing is written.
 
