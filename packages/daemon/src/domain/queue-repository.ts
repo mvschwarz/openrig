@@ -624,21 +624,19 @@ export const UNATTRIBUTED_ACTOR = "human@host";
 /** The tag on a human-answer row a person this linked computer's home vouched for made: their answer counts as theirs in the ask's
  *  history, with no local person record (admission was checked when it was made). */
 export const LINKED_HOME_TAG = "linked-home";
-/** Tags only OpenRig itself sets: no caller may write one onto a row (create, handoff, add-tags; a pull or push creates through create),
- *  because the ask's history trusts them. createHumanAnswer adds linked-home itself, from the write contract's in-process `vouched`
- *  flag, through ALLOW_RESERVED_TAGS; the tags it's given are refused like anyone's. */
+/** Tags only OpenRig itself sets: no caller's tag of that name is stored on a row (create, handoff, add-tags; a pull or push creates
+ *  through create), because the ask's history trusts them. The rest of the request is kept: the row is made, and the routes say the tag
+ *  wasn't stored (a collision is an accident, and refusing could lose a person's answer: a Slack route's own tags go into the answer it
+ *  writes). createHumanAnswer adds linked-home itself, from the write contract's in-process `vouched` flag, through ALLOW_RESERVED_TAGS. */
 const RESERVED_TAGS: ReadonlySet<string> = new Set([LINKED_HOME_TAG]);
 /** An in-process key that lets createHumanAnswer set a reserved tag: a symbol, so no JSON body can carry it. */
 const ALLOW_RESERVED_TAGS = Symbol("openrig.allow-reserved-tags");
-/** A row that arrives from another host (a relayed or forwarded create, or a pull) keeps everything but OpenRig's own tags: the vouch was
- *  checked where the answer was made, and no host's word sets one here. The row itself still arrives (an answer isn't lost). */
+/** A request's tags without OpenRig's own: the rest is stored as given. The row itself is always made (an answer isn't lost). */
 export function withoutReservedTags<T extends readonly string[] | null | undefined>(tags: T): T {
   return (Array.isArray(tags) ? tags.filter((t) => !RESERVED_TAGS.has(t)) : tags) as T;
 }
-function refuseReservedTags(tags: readonly string[] | null | undefined): void {
-  const bad = (tags ?? []).find((t) => RESERVED_TAGS.has(t));
-  if (bad) throw new QueueRepositoryError("reserved_tag", `The tag "${bad}" is OpenRig's own: it marks an answer a linked computer's home vouched for, so no request can set it.`, { tag: bad });
-}
+/** OpenRig's own tags a request named, which weren't stored: for the routes' advisory. */
+export const reservedTagsIn = (tags: unknown): string[] => (Array.isArray(tags) ? [...new Set(tags.filter((t): t is string => typeof t === "string" && RESERVED_TAGS.has(t)))] : []);
 /** Recorded on an ask whose answer is kept on it because its source's rig isn't known here (createHumanAnswer). */
 export const ANSWER_NOT_RETURNED_PREFIX = "human-answer not returned:";
 /** The second line of that note: who gave the kept answer. Their words follow it. */
@@ -3866,8 +3864,9 @@ export class QueueRepository {
     /** In-process only: a person this linked computer's home vouched for gave this answer, so the reply carries the reserved linked-home
      *  tag. Set by the write contract alone; a caller's own tags may never carry it (operator-configured tags included). */
     vouched?: true }): Promise<QueueItem> {
-    const { episodeKey, verifyBeforeCreate, vouched, ...create } = input;
-    refuseReservedTags(create.tags);
+    const { episodeKey, verifyBeforeCreate, vouched, ...rest } = input;
+    // The tags it's given (a Slack route's own, say) never carry OpenRig's: only the in-process flag adds linked-home.
+    const create = { ...rest, tags: withoutReservedTags(rest.tags) };
     // A runner's permission request is answered in its ask, and the runner reads the answer back. No reply row: it
     // would wake the runner's terminal, where typed text reads as a prompt to its agent. A host pairing request is
     // answered in its ask too: the pairing poll reads it there, and nothing reads a reply.
@@ -3884,7 +3883,7 @@ export class QueueRepository {
     if (answered) return answered;
     try {
       // A person's answer wakes the seat that asked at once, never in its wake window (#4490).
-      return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer", ...(vouched ? [LINKED_HOME_TAG] : [])])], [ALLOW_RESERVED_TAGS]: true } as QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate);
+      return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(create.tags ?? []), "human-answer", ...(vouched ? [LINKED_HOME_TAG] : [])])], [ALLOW_RESERVED_TAGS]: true } as QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate);
     } catch (error) {
       // `rig queue create --source` takes any source, so an ask can name a rig this daemon doesn't know, with no queue
       // here for the answer to go back to. The person's answer still counts: it's kept on the ask, as a runner's or a
@@ -4297,7 +4296,7 @@ export class QueueRepository {
     /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
     parkWarning?: { code: "qitem_park_not_confirmed"; message: string };
   }> {
-    if ((input as { [ALLOW_RESERVED_TAGS]?: boolean })[ALLOW_RESERVED_TAGS] !== true) refuseReservedTags(input.tags);
+    if ((input as { [ALLOW_RESERVED_TAGS]?: boolean })[ALLOW_RESERVED_TAGS] !== true && reservedTagsIn(input.tags).length) input = { ...input, tags: withoutReservedTags(input.tags) };
     // FOUNDER ROOT INVARIANT (2026-08-27, supersedes 51-09 incr 4 / ruling cb19867f Q2):
     // a LOCAL write stores the bare transport identity — no self-host suffix inside one
     // instance. Host identity is added only at the cross-host forwarding boundary
@@ -4980,12 +4979,13 @@ export class QueueRepository {
     finally { store.closed = true; }
   }
 
-  /** A person by address or by the registry: a registered person may be addressed as their seat or an alias. */
   /** Whether an address is a person registered on this computer (its human registry), not only a person-shaped address. */
   isRegisteredPerson(address: string): boolean {
     const registry = this.readHumanRegistry();
     return registry.ok && resolveRegisteredHumanAddress(address, registry.entities) !== null;
   }
+
+  /** A person by address or by the registry: a registered person may be addressed as their seat or an alias. */
 
   isPersonAddress(destination: string): boolean {
     if (!destination.includes("@")) return false;
@@ -5150,8 +5150,7 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    refuseReservedTags(input.tags);
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags) ?? source.tags, input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5344,8 +5343,7 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    refuseReservedTags(input.tags);
-    const handedTags = withHumanAlertTag(input.tags ?? source.tags, input.humanAlert);
+    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags) ?? source.tags, input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -6130,9 +6128,8 @@ export class QueueRepository {
     this.assertNotFenced(input.qitemId);
     const qitem = this.getById(input.qitemId);
     if (!qitem) throw new QueueRepositoryError("qitem_not_found", `qitem ${input.qitemId} not found`);
-    refuseReservedTags(input.tags);
     const existing = qitem.tags ?? [];
-    const added = [...new Set(input.tags)].filter((tag) => !existing.includes(tag));
+    const added = [...new Set(withoutReservedTags(input.tags))].filter((tag) => !existing.includes(tag));
     if (added.length === 0) return { added, persistedEvents: [] };
     this.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify([...existing, ...added]), input.qitemId);
     this.transitionLog.append({

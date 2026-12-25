@@ -17,7 +17,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, withoutReservedTags, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, reservedTagsIn, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -600,6 +600,12 @@ export function queueRoutes(opts: {
         }];
       });
   }
+  /** OpenRig's own tags a request named, which the repository didn't store (withoutReservedTags): one advisory, the rest applied. */
+  function reservedTagAdvisory(tags: unknown) {
+    const named = reservedTagsIn(tags);
+    return named.length ? { code: "reserved_tag_not_stored", tags: named,
+      message: `${named.map((t) => `\`${t}\``).join(" and ")} ${named.length > 1 ? "are" : "is"} OpenRig's own and wasn't stored.` } : null;
+  }
   function getInbox(c: { get: (key: string) => unknown }): InboxHandler {
     return c.get("inboxHandler" as never) as InboxHandler;
   }
@@ -722,8 +728,6 @@ export function queueRoutes(opts: {
         : err.code === "invalid_human_notification" ? 400
         // #96: --reply-to refusals are named client errors.
         : err.code === "reply_to_requires_update" ? 400
-        // A tag only OpenRig sets (linked-home, on an answer a linked computer's home vouched for): a refused request, never a fault.
-        : err.code === "reserved_tag" ? 400
         : err.code === "reply_to_not_found" ? 400
         : err.code === "invalid_human_questions" ? 400
         : err.code === "late_answer_refused" ? 400
@@ -1618,10 +1622,9 @@ export function queueRoutes(opts: {
     // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
     // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
     const receivedBody = JSON.stringify(body);
+    const requestedReserved = body.tags;   // what the caller asked for, for the advisory if any of it is OpenRig's own
 
     body.tags = keptConversationKeys(c, body.tags);
-    // A create from another host (relayed, or forwarded through a tunnel) arrives without OpenRig's own tags, never refused for them.
-    if (c.req.header(RELAY_HEADER)?.trim() || (Array.isArray(body.tags) && body.tags.includes(CROSS_HOST_TAG))) body.tags = withoutReservedTags(body.tags);
     { const split = splitWholeAddress(body, "destinationSession"); if (split) return c.json(split, 400); }
     // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
     // create names by its key was already issued, else one from this create's id, so an exact retry issues the same one),
@@ -2155,7 +2158,7 @@ export function queueRoutes(opts: {
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
-      const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
+      const advisories = [reservedTagAdvisory(requestedReserved), destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
         sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
@@ -2890,7 +2893,8 @@ export function queueRoutes(opts: {
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
       const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
-      return c.json({ ...item, added });
+      const reserved = reservedTagAdvisory(add);
+      return c.json({ ...item, added, ...(reserved ? { advisories: [reserved] } : {}) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -3041,7 +3045,7 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [reservedTagAdvisory(body.tags), destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {
@@ -3157,7 +3161,7 @@ export function queueRoutes(opts: {
           tagSource: body.tags == null ? "inherited" : "explicit",
         })
         : null;
-      const advisories = [destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
+      const advisories = [reservedTagAdvisory(body.tags), destination, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
     } catch (err) {

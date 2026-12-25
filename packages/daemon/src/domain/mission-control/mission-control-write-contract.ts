@@ -144,8 +144,6 @@ export interface MissionControlActionInput {
   /** Whether the request came over this machine's own link to its home (the reverse-channel dialer's per-boot mark, home-link-mark.ts),
    *  set by the route from that mark alone. A home person is admitted only with it. */
   viaHomeLink?: boolean;
-  /** Whether this daemon has an operator token: without one, every request passes the bearer check, so no home person is admitted. */
-  operatorTokenSet?: boolean;
   /** Set in process only, by admitHomePerson: the person this linked computer's home vouches for, named for the record. The
    *  route never passes it. */
   vouched?: HomeVouch;
@@ -1401,23 +1399,11 @@ export class MissionControlWriteContract {
   }
 
   /**
-   * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
-   * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
-   * active network binding, to the participant the request was admitted as (its `connection`, when the route names it;
-   * `hubSeat` is its address then, for the words) and, when
-   * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
-   * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
-   * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
-   * on a person); and it isn't a person's own decision (a runner's permission request or a host pairing request). Anything
-   * else records nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is
-   * separate: an answer the agent recorded while bound stays its own.
-   */
-  /**
-   * A person a linked computer's home vouches for (the home's forward, route `linked-home`): the link is the door. The request
-   * carries this computer's operator bearer (the route requires it), and its relay stamp is the home this computer linked to
-   * (dial-home.json's homeHostId). The home has admitted the person; its audit notes name them (`person`: name and id, the id
-   * being the act's actor) and the home (`home`), and `actedBy` an admitted visitor who acts for them. Anything else records
-   * nothing. A host pairing request is this computer's own door, which no forwarded person settles.
+   * A person a linked computer's home vouches for (the home's forward, route `linked-home`): the link is the door. The request came
+   * over this computer's own link to its home (the reverse-channel dialer's per-boot mark), and, once this computer has learned its
+   * home's id (dial-home.json's homeHostId), its relay stamp is that home. The home has admitted the person; its audit notes name them
+   * (`person`: name and id, the id being the act's actor) and the home (`home`), and `actedBy` an admitted visitor who acts for them.
+   * Anything else records nothing. A host pairing request is this computer's own door, which no forwarded person settles.
    */
   private admitHomePerson(input: MissionControlActionInput, row: QueueItem): HomeVouch | null {
     const refuse = (why: string): never => {
@@ -1425,11 +1411,14 @@ export class MissionControlWriteContract {
     };
     if (input.authority === "primary-user") refuse("A person from this computer's home isn't the person at its terminal.");
     if (!LINKED_HOME_VERBS.has(input.verb)) refuse(`A person from this computer's home answers, resolves or annotates; ${input.verb} isn't one of those.`);
-    if (!input.operatorTokenSet) refuse("This OpenRig has no operator token, so a request from its home can't be told from any other.");
+    // The link itself: the dialer's per-boot mark, which only this boot's own dial to its home sets on what that home sends (no caller,
+    // with a token or without, can: a default install links with a link token and has no operator token at all).
+    if (input.viaHomeLink !== true) refuse("This request didn't come over this computer's link to a home, so the person it names isn't admitted here.");
+    // Right after a first link the home's id may not be learned yet (the dialer reads it from the home's /healthz once the channel
+    // opens): the mark alone is the proof then. Once it's known, the home's own relay stamp must name it.
     const home = this.homeHostId();
-    if (!home) refuse("This computer isn't linked to a home, so a person a home vouches for isn't admitted here.");
-    // The link itself: the dialer's per-boot mark, which no caller can set. The relay stamp must also name that home.
-    if (input.viaHomeLink !== true || input.relayedFrom !== home) refuse("This request didn't come over this computer's link to its home, so the person it names isn't admitted here.");
+    if (home && !input.relayedFrom) refuse("This request came over this computer's link but carries no forwarding home's stamp, so the person it names isn't admitted here.");
+    if (home && input.relayedFrom !== home) refuse("This request came over this computer's link, but its stamp names another forwarding home than the one this computer linked to, so the person it names isn't admitted here.");
     const notes = input.auditNotes ?? {};
     const person = notes.person && typeof notes.person === "object" && !Array.isArray(notes.person) ? notes.person as Record<string, unknown> : {};
     const name = shortLine(person.name), id = person.id, homeName = shortLine(notes.home);
@@ -1445,6 +1434,18 @@ export class MissionControlWriteContract {
     return { name: name!, home: homeName!, ...(actedBy && actedBy !== name ? { actedBy } : {}) };
   }
 
+  /**
+   * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
+   * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
+   * active network binding, to the participant the request was admitted as (its `connection`, when the route names it;
+   * `hubSeat` is its address then, for the words) and, when
+   * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
+   * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
+   * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
+   * on a person); and it isn't a person's own decision (a runner's permission request or a host pairing request). Anything
+   * else records nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is
+   * separate: an answer the agent recorded while bound stays its own.
+   */
   private admitMember(input: MissionControlActionInput, row: QueueItem): void {
     const refuse = (why: string): never => {
       throw new MissionControlWriteContractError("answer_not_recorded", `${why} Nothing was recorded on qitem ${row.qitemId}.`, { qitemId: row.qitemId });

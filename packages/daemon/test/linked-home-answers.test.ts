@@ -164,17 +164,20 @@ describe("a linked computer takes its home's forwarded act for a person the home
     // The route sets primary-user only for the terminal's own claim (no seat header), which a forward never is: the contract refuses it too.
     const sams = await ask();
     await expect(contract.act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", authority: "primary-user",
-      relayedFrom: HOME, viaHomeLink: true, operatorTokenSet: true, auditNotes: vouch() } as never)).rejects.toMatchObject({ code: "answer_not_recorded" });
+      relayedFrom: HOME, viaHomeLink: true, auditNotes: vouch() } as never)).rejects.toMatchObject({ code: "answer_not_recorded" });
     expect(replies(sams.qitemId)).toHaveLength(0);
     expect(db.prepare("SELECT COUNT(*) AS n FROM mission_control_actions WHERE qitem_id = ?").get(sams.qitemId)).toMatchObject({ n: 0 });
   });
 
-  it("refused on a daemon with no operator token: with no bearer check, anyone could send what the link sends", async () => {
+  it("a default install (linked with a link token, no operator token of its own) takes its home's forward: the link's mark is the proof", async () => {
     mount(null);
     const sams = await ask();
-    expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }))
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() })).status).toBe(200);
+    expect(replies(sams.qitemId)[0]!.body).toContain(`Answered by ${SAID}, on sam@external's ask in OpenRig.`);
+    // Without the mark, the same install takes nothing: no caller can make the mark, with a token or without.
+    const pats = await ask("pat@external");
+    expect(await act({ verb: "answer", qitemId: pats.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, HOME, { mark: null }))
       .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
-    expect(replies(sams.qitemId)).toHaveLength(0);
   });
 
   it("without this machine's bearer, nothing is recorded", async () => {
@@ -201,38 +204,49 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(last(sams.qitemId).transition_note).toContain("it came through Maya's Studio, the home this computer is linked to");
   });
 
-  it("the linked-home tag is OpenRig's own: no request can set it, so no seat can pass a row off as a vouched answer", async () => {
+  it("the linked-home tag is OpenRig's own: a request that names it succeeds without it, says so, and no seat passes a row off as a vouched answer", async () => {
     // A person's own ask (sam asks pat): an update replying to it, from any seat, would be its answer if the tag were trusted.
     const sams = await ask("pat@external", { sourceSession: "sam@external" });
     const forged = { sourceSession: "rogue@team", destinationSession: "sam@external", replyTo: sams.qitemId, humanIntent: "update", body: "Ship it",
       summary: "forged", nudge: false, tags: ["human-answer", LINKED_HOME_TAG] };
-    await expect(repo.create(forged as never)).rejects.toMatchObject({ code: "reserved_tag" });
-    const viaRoute = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(forged) },
-      { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
-    expect(viaRoute.status).toBe(400);
-    expect(await viaRoute.json()).toMatchObject({ error: "reserved_tag" });
-    const plain = await repo.create({ ...forged, tags: ["human-answer"] } as never);
-    expect(() => repo.addTags({ qitemId: plain.qitemId, actorSession: "rogue@team", tags: [LINKED_HOME_TAG] } as never)).toThrow(/OpenRig's own/);
-    expect(repo.getById(plain.qitemId)?.tags).not.toContain(LINKED_HOME_TAG);
-    // A handoff can't carry it on, either way it's made.
+    const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+    const said = "`linked-home` is OpenRig's own and wasn't stored.";
+    // A local create: made, everything but the tag kept, and one advisory says so.
+    const viaRoute = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(forged) }, local);
+    expect(viaRoute.status).toBe(201);
+    const made = await viaRoute.json() as { qitemId: string; tags: string[]; advisories?: Array<{ code: string; message: string }> };
+    expect(made.tags).toContain("human-answer"); expect(made.tags).not.toContain(LINKED_HOME_TAG);
+    expect(made.advisories).toEqual(expect.arrayContaining([expect.objectContaining({ code: "reserved_tag_not_stored", message: said })]));
+    expect((await repo.create({ ...forged, summary: "direct" } as never)).tags).not.toContain(LINKED_HOME_TAG);
+    // Add-tags: nothing stored, and the route says so.
+    const tagged = await app.request(`/api/queue/${made.qitemId}/tags`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "rogue@team" },
+      body: JSON.stringify({ add: [LINKED_HOME_TAG] }) }, local);
+    expect(tagged.status).toBe(200);
+    expect(await tagged.json()).toMatchObject({ added: [], advisories: [{ code: "reserved_tag_not_stored", message: said }] });
+    expect(repo.addTags({ qitemId: made.qitemId, actorSession: "rogue@team", tags: [LINKED_HOME_TAG] } as never).added).toEqual([]);
+    expect(repo.getById(made.qitemId)?.tags).not.toContain(LINKED_HOME_TAG);
+    // A handoff, either way it's made: the work moves, without the tag.
     const work = await repo.create({ sourceSession: ASKER, destinationSession: "rogue@team", body: "Some work", summary: "work", nudge: false } as never);
-    await expect(repo.handoff({ qitemId: work.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: [LINKED_HOME_TAG] } as never))
-      .rejects.toMatchObject({ code: "reserved_tag" });
-    await expect(repo.handoffAndComplete({ qitemId: work.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: ["human-answer", LINKED_HOME_TAG] } as never))
-      .rejects.toMatchObject({ code: "reserved_tag" });
-    expect(repo.getById(work.qitemId)?.state).toBe("pending");
-    // A create from another host isn't refused for it: it arrives, without OpenRig's own tag (no host's word sets one here).
+    const moved = await repo.handoff({ qitemId: work.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: ["work", LINKED_HOME_TAG], nudge: false } as never);
+    expect(moved.created.tags).toEqual(["work"]);
+    const again = await repo.create({ sourceSession: ASKER, destinationSession: "rogue@team", body: "More work", summary: "more", nudge: false } as never);
+    expect((await repo.handoffAndComplete({ qitemId: again.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: [LINKED_HOME_TAG], nudge: false } as never)).created.tags ?? []).not.toContain(LINKED_HOME_TAG);
+    // A create from another host: it arrives, without the tag (no host's word sets one here).
     const relayed = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "rogue@team",
-      "X-OpenRig-Relay": "host-0b1d2e3f", "X-OpenRig-Provenance": "transport:v1" }, body: JSON.stringify({ ...forged, summary: "relayed" }) },
-      { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+      "X-OpenRig-Relay": "host-0b1d2e3f", "X-OpenRig-Provenance": "transport:v1" }, body: JSON.stringify({ ...forged, summary: "relayed" }) }, local);
     expect(relayed.status).toBe(201);
-    const arrived = repo.list({ limit: 100 }).find((r) => r.summary === "relayed");
-    expect(arrived?.tags).toContain("human-answer");
-    expect(arrived?.tags).not.toContain(LINKED_HOME_TAG);
-    // Nor can tags given to the reply writer itself (an operator's configured tags, say): only the write contract's in-process flag adds it.
-    await expect(repo.createHumanAnswer({ ...forged, inboundReplyTo: sams.qitemId } as never)).rejects.toMatchObject({ code: "reserved_tag" });
+    expect(repo.list({ limit: 100 }).find((r) => r.summary === "relayed")?.tags).not.toContain(LINKED_HOME_TAG);
     // None of these rows is anyone's answer to the ask.
     expect(repo.answersForAsk(sams.qitemId)).toEqual([]);
+  });
+
+  it("a person's answer that carries the tag among its route's own (a Slack route's, say) is recorded, as theirs, without it", async () => {
+    const sams = await ask();
+    const answer = await repo.createHumanAnswer({ sourceSession: "sam@external", destinationSession: ASKER, body: "Ship it", summary: "sam answered",
+      tags: ["founder-slack", "inbound", LINKED_HOME_TAG], inboundReplyTo: sams.qitemId, gatewayInbound: true } as never);
+    expect(answer.tags).toEqual(expect.arrayContaining(["founder-slack", "inbound", "human-answer"]));
+    expect(answer.tags).not.toContain(LINKED_HOME_TAG);
+    expect(repo.answersForAsk(sams.qitemId).map((a) => ("by" in a ? a.by : null))).toEqual(["sam@external"]);
   });
 
   it("a team's question in a person's own conversation: the person on the home answers it, and the asker reads the home's words", async () => {
@@ -251,10 +265,24 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(reply!.body).not.toContain("in Studio");
   });
 
-  it("refused on a computer that isn't linked to a home", async () => {
+  it("right after a first link, before this computer has learned its home's id, the link's mark admits; once known, the stamp must name it", async () => {
+    linkedTo = null;   // the dialer reads the home's id from its /healthz once the channel opens, best effort
+    const sams = await ask();
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, null)).status).toBe(200);
+    linkedTo = HOME;
+    const pats = await ask("pat@external");
+    const unstamped = await act({ verb: "answer", qitemId: pats.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, null);
+    expect(unstamped).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(String(unstamped.body.message)).toContain("carries no forwarding home's stamp");
+    const other = await act({ verb: "answer", qitemId: pats.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, "host-0b1d2e3f");
+    expect(String(other.body.message)).toContain("names another forwarding home than the one this computer linked to");
+  });
+
+  it("not over the link (no mark: a computer with no link, or any caller), nothing is admitted, and it says why", async () => {
     linkedTo = null;
     const sams = await ask();
-    expect(await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }))
-      .toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    const r = await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() }, HOME, { mark: null });
+    expect(r).toMatchObject({ status: 400, body: { error: "answer_not_recorded" } });
+    expect(String(r.body.message)).toContain("didn't come over this computer's link to a home");
   });
 });
