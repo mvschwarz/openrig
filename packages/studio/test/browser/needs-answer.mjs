@@ -1,7 +1,8 @@
 // Needs you's Decide card as a person meets it.
 //   1. An answer in your own words survives closing and reopening the card, and leaving Needs you and coming back (a reply draft does).
 //   2. The card you just decided reads as sentences: "Green. Answered as you.", never "Green. as you." or "Green. you.".
-//   3. A on an open card holds its answer: "Answering in 5 s · Undo", Undo focused, counting down; opening another card keeps the hold;
+//   3. Decide holds its answer too, with Undo, before it sends.
+//   4. A on an open card holds its answer: "Answering in 5 s · Undo to change it.", Undo focused, counting down; opening another card keeps the hold;
 //      Undo sends nothing; left alone, it answers once.
 import needs, { answerTiming } from "/web/places/needs/index.mjs";
 
@@ -66,20 +67,26 @@ window.harness.run = async () => {
   }
   // Decide with an option, then read the card you just decided (it stays at the top of this view for the session).
   const decide = async (id, o) => {
-    leave(); await open(id);
+    // A fresh element, as the shell gives each page: an earlier page's handlers stay on the old one, never taking this Decide.
+    ctrl?.abort(); { const n = host().cloneNode(false); host().replaceWith(n); } await open(id);
     const box = host().querySelector(`textarea[data-own="${id}"]`); if (box) type(box, "");
     host().querySelector(`[data-opt="${id}"][data-o="${o}"]`)?.click(); await wait(100);
-    host().querySelector(`[data-decide="${id}"]`)?.click();
+    host().querySelector(`[data-decide="${id}"]`)?.click(); await wait(20);
+    heldSeen.push(host().querySelector(`[data-held="${id}"]`)?.textContent ?? "no held row");
     for (let n = 0; n < 40; n++) { const c = [...host().querySelectorAll(".ask-card")].find((x) => /Answered/.test(x.textContent) && /just now/.test(x.textContent) && x.querySelector("b")?.textContent === (byId(id).title ?? "(no summary)")); if (c) return c.querySelector(".hd > div > .sub")?.textContent ?? ""; await wait(100); }
     return null;
   };
+  // Decide holds its answer with Undo before it sends, as A does (a short hold here, so the walk stays quick).
+  const heldSeen = [], wasHold = answerTiming.decideHoldMs; answerTiming.decideHoldMs = 400;
   const line = await decide(ID, "g");
+  check("Decide holds its answer first: 'Answering in … · Undo to change it.'", /^Answering in 1 s · Undo to change it\.$/.test(heldSeen[0] ?? ""), String(heldSeen));
   check("deciding shows the decided card", line !== null, host().textContent.slice(0, 200));
   check("the decided card names you, in a sentence (\"Green. Answered as you.\")", /Green\. Answered as you\./.test(line ?? ""), line);
   check("no sentence starts in lower case", !/\. [a-z]/.test(line ?? ""), line);
   provenance = "principal:v1";   // Core stamped the answer's principal: a proven answer
   const line2 = await decide(ID2, "b");
   check("a proven answer reads \"Blue. Answered by you.\"", /Blue\. Answered by you\./.test(line2 ?? ""), line2);
+  answerTiming.decideHoldMs = wasHold;
   // When the host drops just as Needs you opens: the first read fails; when the host is back, the list arrives on its own.
   leave(); down = true; CTX = { ...ctx }; await open("");
   check("a failed first read says so", host().querySelectorAll(".ask-card").length === 0, host().textContent.slice(0, 120));
@@ -94,12 +101,12 @@ window.harness.run = async () => {
   const row = () => card4()?.querySelector(".nd-quick");
   const pressA = () => card4()?.querySelector(`[data-open="${ID4}"]`)?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
   pressA(); await wait(50);
-  check("A: 'Answering in 5 s · Undo', with Undo focused", row()?.textContent === "Answering in 5 s · Undo" && document.activeElement === card4()?.querySelector(`[data-undo="${ID4}"]`),
+  check("A: 'Answering in 5 s · Undo to change it.', with Undo focused", row()?.textContent === "Answering in 5 s · Undo to change it." && document.activeElement === card4()?.querySelector(`[data-undo="${ID4}"]`),
     `${row()?.textContent} / ${document.activeElement?.outerHTML?.slice(0, 80)}`);
   await wait(1200);
-  check("it counts down", row()?.textContent === "Answering in 4 s · Undo", row()?.textContent);
+  check("it counts down", row()?.textContent === "Answering in 4 s · Undo to change it.", row()?.textContent);
   await go(ID);   // another card: a new page, the first one's signal aborted
-  check("opening another card keeps the hold, and says so on its card", /^Answering in [1-4] s · Undo$/.test(row()?.textContent ?? ""), row()?.textContent);
+  check("opening another card keeps the hold, and says so on its card", /^Answering in [1-4] s · Undo to change it\.$/.test(row()?.textContent ?? ""), row()?.textContent);
   card4()?.querySelector(`[data-undo="${ID4}"]`)?.click(); await wait(50);
   check("Undo: no hold, nothing sent", !row() && answers === 0, `${answers} / ${row()?.textContent}`);
   await wait(4500);

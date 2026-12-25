@@ -25,7 +25,7 @@ test("the page: a closed card's option answers in one click (that option, one-ti
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(src, /one1 \? html`<button class="btn sec sm" type="button" data-snap=/, "no separate one-tap recommendation");
   assert.match(src, /picks\.map\(\(p\) => html`<button class="btn sec sm" type="button" data-pick=\$\{keyOf\(i\)\}/);
-  assert.match(src, /if \(ds\.pick\) \{[\s\S]*?pressed\(t\); await act\(\(\) => answer\(it, \{ choices: \{ \[ds\.q\]: ds\.o \} \}, \{ quick: true \}\)\); return;/);
+  assert.match(src, /if \(ds\.pick \|\| ds\.done\) \{[\s\S]*?body = ds\.pick \? \{ choices: \{ \[ds\.q\]: ds\.o \} \}[\s\S]*?opts = \{ quick: true, done: !ds\.pick \};\n\s+if \(holdAnswer\(k, \(\) => act\(\(\) => answer\(it, body, opts\)\)\)\)/);
   assert.match(src, /if \(rec && r\.open === keyOf\(i\)\) \{/);
 });
 
@@ -108,7 +108,7 @@ test("one rule: an open card already answered, or one in History, offers no opti
   assert.ok(recOf(fresh, data, "current"), "the same card in Current still has its recommendation");
   const src = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
   assert.match(src, /const answerable = answerableHere\(i, data, r\.layer\);/, "the open card uses the one rule");
-  assert.match(src, /const picks = pickOptionsOf\(i, data, r\.layer\);/);
+  assert.match(src, /const picks = held \? \[\] : pickOptionsOf\(i, data, r\.layer\);/);
   assert.match(src, /const rec = recOf\(i, d, r\.layer\);/, "A uses it too");
 });
 

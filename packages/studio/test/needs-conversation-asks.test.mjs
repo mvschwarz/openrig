@@ -8,6 +8,9 @@ import { handle as needs, _resetNeedsCache } from '../server/places/needs.mjs';
 import needsPlace from '../web/places/needs/index.mjs';
 import { _closeStores, _resetAgents } from '../server/places/lib/context.mjs';
 import { fakeEl } from './browser/tpl-string.mjs';
+import { answerTiming as decideTiming } from "../web/places/needs/index.mjs";
+// What Decide sends, not its hold (needs-quick-hold.test.mjs): here it sends at once.
+decideTiming.decideHoldMs = 0;
 
 const dirs = []; test.afterEach(() => { _closeStores(); _resetAgents(); _resetNeedsCache(); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
