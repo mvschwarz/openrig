@@ -34,7 +34,7 @@ export const HARNESS = Object.freeze({ "claude-code": "Claude Code", codex: "Cod
 export const APPS = Object.freeze({ claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini", mistral: "Mistral", grok: "Grok" });
 /** Where the viewer's own network agents run, by their recorded app id only (never a name): a chat app, a coding app connected straight from
  *  the app with no rig, or on the internet (anything else, an app the network doesn't name included). */
-export const CODING = new Set(["claude-code", "codex", "pi", "cursor", "vscode", "windsurf", "zed", "copilot", "opencode", "t3"]);
+export const CODING = new Set(["claude-code", "codex", "gemini-cli", "pi", "cursor", "vscode", "windsurf", "zed", "copilot", "opencode", "t3"]);
 /** Personal agents: an assistant a person runs for themself (Hermes, OpenClaw), by their recorded app id. */
 export const PERSONAL = new Set(["hermes", "openclaw"]);
 /** An agent OpenRig runs (app "openrig": a rig's seat or a Hosted machine's), shown where its machine isn't (a collaborator never gets a
