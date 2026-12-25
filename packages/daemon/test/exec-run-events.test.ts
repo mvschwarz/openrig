@@ -521,6 +521,10 @@ describe("exec run events: a run whose connector is gone", () => {
       expect(logged).toHaveBeenCalledTimes(1);
       expect(f.events.outcomeSeq("run-a")).toBeNull();
       expect((await frames(await f.get("run-a"), 10, 200)).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"]]);
+      // The same seat claims the row again: only the claim's time says the old run is over.
+      f.db.exec("DROP TRIGGER no_ending");
+      f.repo.claim({ qitemId: "qitem-a", destinationSession: SEAT });
+      expect(f.events.outcomeSeq("run-a")).toBe(4);
     } finally { logged.mockRestore(); }
   });
 
