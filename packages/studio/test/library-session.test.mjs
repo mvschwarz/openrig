@@ -58,6 +58,18 @@ test("the person's words and Claude's words only: no tool calls, tool output, th
   assert.equal(assistantText(RECORDS[2]), "First answer");
 });
 
+test("a startup file OpenRig typed after the launch input is OpenRig's, never the person's words, in Claude and Codex sessions", () => {
+  const typed = "OpenRig startup file: /work/team/roles/writer.md\n\n# Writer\nYou draft the club's zine.";
+  const earlier = "OpenRig startup file (not a project task): /work/team/roles/writer.md\n\n# Writer";
+  const codex = (text) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+  assert.equal(humanText({ type: "user", message: { content: typed } }), null, "Claude, typed as text");
+  assert.equal(humanText({ type: "user", message: { content: earlier } }), null, "Claude, the first build's form");
+  assert.equal(codexHumanText(codex(typed)), null, "Codex");
+  const quoted = "Why does my agent see this?\nOpenRig startup file: /work/team/roles/writer.md";
+  assert.equal(humanText({ type: "user", message: { content: quoted } }), quoted, "a person quoting the line further down keeps their words");
+  assert.equal(codexHumanText(codex(quoted)), quoted);
+});
+
 test("the cited exchange: two messages before, the cited one, three after; Claude's turn in one piece; its folder and date", async () => {
   const s = sessions(), f = await sessionFile(`${s.file}#${s.offsets[6]}`, s.root);
   assert.ok("file" in f, f.why);
