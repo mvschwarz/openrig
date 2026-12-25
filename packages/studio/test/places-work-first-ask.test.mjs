@@ -22,6 +22,11 @@ test("as walked: rows without the project leave the slice planned, and the line 
   assert.equal(b.unfiled,6);assert.equal(b.itemsWhy,'6 recent pieces of work may belong to this mission. Ask your Advisor to file them.');
   assert.equal(b.mayBeRelated.length,6);assert.equal(b.slices[0].itemCount,0,"none of them counts toward the slice");});
 
+test("partly filed: the Ask counts only the rows still to file, never ones that already carry the project",async()=>{
+  const all=asWalked('in-progress');const rows=[...filed(all.slice(0,4)),...all.slice(4)];
+  const{cfg}=fixture(null);const b=await get(cfg,rows,'mission=pottery-website');
+  assert.equal(b.unfiled,2);assert.equal(b.itemsWhy,'2 recent pieces of work may belong to this mission. Ask your Advisor to file them.');});
+
 test('filed: the same work shows the slice in progress while the team works, and no "may belong" line',async()=>{
   const{cfg}=fixture(null);const b=await get(cfg,filed(asWalked('in-progress')),'mission=pottery-website');
   assert.equal(b.unfiled,undefined);assert.equal(b.itemsKnown,true);assert.deepEqual(b.mayBeRelated,[]);

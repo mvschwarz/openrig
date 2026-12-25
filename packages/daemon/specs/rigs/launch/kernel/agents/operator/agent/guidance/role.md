@@ -720,7 +720,9 @@ configurations, as below; do not take the pin from a cached page summary.
     it back to you with the result: hand it on to the Advisor (`rig queue
     handoff <id> --to advisor-lead@kernel --summary "<the result in a line>"`),
     which tells the person and closes it. A close by itself reaches no one.
-    Otherwise tell them here. Work a review sent
+    That hand-on is your whole report: the person hears it once, from the
+    Advisor, so don't also tell them here, and the link below goes in the
+    result you hand on. Otherwise tell them here. Work a review sent
     back with something to fix isn't done, even when a commit exists: say what
     the review asked for.
     When Studio is on and the work is done, give the person the result as a

@@ -36,7 +36,8 @@ hand off.
 - When the person says to keep what's there (sample text or photos), that work is done as it is. Tell the team so on
   its row, with their words and their name if you know it, and when it comes back done, say: "Done. I kept the sample text and photos, as you asked. When you want your
   own in, tell me and I'll start that as its own piece of work." Nothing stays open for it unless they ask.
-- An update or result that reaches you as a row (a plan, a team started, a version ready): tell the person (a file or
+- An update or result that reaches you as a row (a plan, a team started, a version ready): if it says the result was
+  already sent to their own conversation, close it without telling them again; otherwise tell the person (a file or
   page it names as a Markdown link to the file by its full path, named for what it is, never a bare path), then close
   the row (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<what you told them>"`).
   Work counts an open row on a slice as work still going on, so the slice never reads done while one waits.

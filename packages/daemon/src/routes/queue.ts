@@ -438,6 +438,14 @@ export function queueRoutes(opts: {
       return null;
     }
   }
+  /** Where a handoff's scope tags came from, for its advisory: the source's, when none are given or the given ones carry the
+   *  source's own project:, mission: and slice: (as `--gate` alone sends them, with only the gate changed); else these tags. */
+  function scopeTagSource(given: string[] | null | undefined, source: string[] | null): "inherited" | "explicit" {
+    if (given == null) return "inherited";
+    const scope = (tags: string[] | null) => [...new Set((tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
+      .filter((tag) => /^(project|mission|slice):/.test(tag)))].sort().join("\n");
+    return source !== null && scope(given) === scope(source) ? "inherited" : "explicit";
+  }
   function createScopeAdvisory(c: { get: (key: string) => unknown }, tags: string[] | null, context?: CreateScopeAdvisoryContext) {
     try {
       const check = evaluateCreateScope(tags, () => {
@@ -1514,7 +1522,7 @@ export function queueRoutes(opts: {
       : null;
     const scopeAdvisory = scopeCheck ? toCreateScopeAdvisory(scopeCheck, {
       verb: terminalState === "done" ? "handoff-and-complete" : "handoff",
-      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? (body.tags == null ? "inherited" : "explicit") : "unknown",
+      tagSource: hasAcceptedTags && acceptedTagsMatchRequest ? scopeTagSource(body.tags, source.tags ?? null) : "unknown",
       delivery,
     }) : null;
     const advisories = [...(scopeAdvisory ? [scopeAdvisory] : []),
@@ -3044,7 +3052,9 @@ export function queueRoutes(opts: {
 
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     // The successor keeps the work's project: given tags, or the source's when none are given, gain it from their mission.
-    const placed = projectFromMission(c, body.tags ?? getRepo(c).getById(qitemId)?.tags ?? null, "handoff");
+    const sourceTags = getRepo(c).getById(qitemId)?.tags ?? null;
+    const placed = projectFromMission(c, body.tags ?? sourceTags, "handoff");
+    const tagSource = scopeTagSource(body.tags, sourceTags);
     try {
       const result = await getRepo(c).handoff({
         qitemId,
@@ -3070,7 +3080,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          tagSource,
         })
         : null;
       const advisories = [destination, placed?.advisory ?? null, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);
@@ -3161,7 +3171,9 @@ export function queueRoutes(opts: {
 
     const keptBefore = (() => { const row = getRepo(c).getById(qitemId); return row ? { state: row.state, records: getRepo(c).keptHandoffHistory(row) } : null; })();
     // The successor keeps the work's project: given tags, or the source's when none are given, gain it from their mission.
-    const placed = projectFromMission(c, body.tags ?? getRepo(c).getById(qitemId)?.tags ?? null, "handoff-and-complete");
+    const sourceTags = getRepo(c).getById(qitemId)?.tags ?? null;
+    const placed = projectFromMission(c, body.tags ?? sourceTags, "handoff-and-complete");
+    const tagSource = scopeTagSource(body.tags, sourceTags);
     try {
       const result = await getRepo(c).handoffAndComplete({
         qitemId,
@@ -3188,7 +3200,7 @@ export function queueRoutes(opts: {
       const scope = scopeCheckRequested
         ? createScopeAdvisory(c, result.created.tags, {
           verb: "handoff-and-complete",
-          tagSource: body.tags == null ? "inherited" : "explicit",
+          tagSource,
         })
         : null;
       const advisories = [destination, placed?.advisory ?? null, scope, ...(keptBefore ? earlierHandoffAdvisories(qitemId, keptBefore.records, keptBefore.state) : [])].filter(Boolean);

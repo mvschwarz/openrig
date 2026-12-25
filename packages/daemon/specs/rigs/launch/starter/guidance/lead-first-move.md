@@ -79,6 +79,7 @@ reaches no one, so the person would never hear the work is done. If the row has 
 later task, came from the person's own conversation), first send the result there as a task
 (`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`, with no
 `--human-intent`: a result isn't a question): a handoff by itself doesn't reach that conversation, and the task does.
+When you've sent it there, say so in the hand-back's summary ("…; sent to their conversation"), so no one tells them again.
 
 When Studio is on and the work is done, give the person the result as a link they can open in Studio: a Markdown link
 to the file by its full path, named for what it is, for example: Your page is ready:
