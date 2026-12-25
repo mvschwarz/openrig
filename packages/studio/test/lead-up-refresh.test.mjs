@@ -42,7 +42,7 @@ test("backed off: 5, 10, then every 15 s for about 5 minutes, then every 60 s; o
   d.roster = { agents: [{}] }; assert.equal(waitLead(d, later), false); assert.equal(d.leadN, 0, "up: reset");
   const views = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
   assert.match(views, /d\.leadTimer = later\(\(\) => \{ d\.leadTimer = null; rosterAgain\?\.\(true\); \}, \(wait === "coming" \? teamWaitMs : leadWaitMs\)\(n\)\);/, "a data re-read, never a page redraw");
-  assert.match(views, /\.then\(\(r\) => withOwnSignin\(r, ctx\)\)\.then\(\(r\) => \{ if \(r && typeof r === "object" && r\.ok !== false\) \{ d\.roster = r; bumpAll\(\); \} waitLead\(d\); \}, \(\) => \{ waitLead\(d\); \}\);/,
+  assert.match(views, /\.then\(\(r\) => withOwnSignin\(r, ctx\)\)\.then\(\(r\) => \{\n\s+\/\/ A "still reading" answer[^\n]*\n\s+if \(r && typeof r === "object" && r\.ok !== false && !\(r\.stillReading && d\.roster\?\.agents\?\.length\)\) \{ d\.roster = r; bumpAll\(\); \} waitLead\(d\); \}, \(\) => \{ waitLead\(d\); \}\);/,
     "a re-read that failed keeps following on what's shown");
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
   assert.match(host, /ttl: node && up !== false \? 60_000 : exists === false \? 5_000 : 10_000/, "a lead Core doesn't list yet is read again in 5 s");
