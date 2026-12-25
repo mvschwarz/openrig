@@ -464,6 +464,18 @@ describe("MCP network request through the existing daemon route", () => {
     const memberGrant = () => connect({ seat: MEMBER, access: { principal: "planner", owner: false, rigs: ["my-rig"], roots: [], workspace: false } },
       new DaemonClient(url, { sessionName: MEMBER }));
 
+    // A question id shaped like a person's address: its answer releases under another key, so the work isn't returned by it. The
+    // follow-up says so, as the daemon's message does, and never promises the return (CodeRabbit I2bUi).
+    it("a question id shaped like a person's address: the follow-up doesn't promise the work back", async () => {
+      const { call } = await memberGrant();
+      const asked = await call("rig_network_request", { requesterOf: WORK, requestId: "lee@external", body: "Which hall do you prefer?" });
+      expect(asked.error, asked.text).toBe(false);
+      expect(asked.data.workWaiting).toBe(true);
+      expect(asked.data.workReturns).toBe(false);
+      expect(asked.data.followUp).not.toContain("returns to you pending");
+      expect(asked.data.followUp).toContain(`No separate waiting task is recorded: ${WORK} itself waits on this question, but its id has a person's address shape, so its answer won't return ${WORK} to you: once the answer is in, read it with rig_queue_show and qitemId equal to localQitemId, then release ${WORK} by hand, or ask under a plain id. `);
+    });
+
     it("asks the requester of its own network work through its own binding by default, and is told the work itself waits", async () => {
       const { call } = await memberGrant();
       const asked = await call("rig_network_request", { requesterOf: WORK, requestId: "q-hall", body: "Which hall do you prefer?" });
@@ -472,6 +484,7 @@ describe("MCP network request through the existing daemon route", () => {
       expect(asked.data).toMatchObject({ localQitemId: "q-hall", state: "sent", sourceSession: MEMBER });
       expect(asked.data.continuationQitemId).toBeUndefined();
       expect(asked.data.followUp).toContain(`No separate waiting task is recorded: ${WORK} itself waits on this question. When the question closes, ${WORK} returns to you pending: claim it again`);
+      expect(asked.data.workReturns).toBe(true);
       expect(items.get(asked.data.hubQitemId)).toMatchObject({ requesterOf: "hub-work", destinationSession: PEER });
       expect(creates).toBe(1);
       expect(queue.getById(WORK)).toMatchObject({ state: "blocked", blockedOn: "q-hall" });

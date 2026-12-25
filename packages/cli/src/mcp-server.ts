@@ -2264,6 +2264,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const followUp = "Read the actual disposition, result and closing note with rig_queue_show and qitemId equal to localQitemId. OpenRig owns that request. "
           + (typeof data.continuationQitemId === "string"
             ? `The bound local seat's waiting task is ${data.continuationQitemId}; use that task, without creating another. Its ordinary wake can mean an answer, failure or local cancellation. Read its current state before waiting; a consumed or canceled task is not reopened. `
+            : requesterOf !== undefined && data.workWaiting === true && data.workReturns === false
+              // The work waits, but this question's answer doesn't give it back (a person-shaped id): never promise it.
+              ? `No separate waiting task is recorded: ${requesterOf} itself waits on this question, but its id has a person's address shape, so its answer won't return ${requesterOf} to you: once the answer is in, read it with rig_queue_show and qitemId equal to localQitemId, then release ${requesterOf} by hand, or ask under a plain id. `
             : requesterOf !== undefined && data.workWaiting === true
               ? `No separate waiting task is recorded: ${requesterOf} itself waits on this question. When the question closes, ${requesterOf} returns to you pending: claim it again, read the answer with rig_queue_show and qitemId equal to localQitemId, and finish ${requesterOf}, not a new item. `
             : requesterOf !== undefined

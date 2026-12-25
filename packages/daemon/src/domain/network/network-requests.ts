@@ -42,6 +42,8 @@ export interface NetworkRequestResult {
   continuationQitemId?: string;
   /** For a question to the requester: whether the work it's about still waits on it, so that its answer returns that work. */
   workWaiting?: boolean;
+  /** Whether the question's answer returns that work by itself: false for a question id shaped like a person's address. */
+  workReturns?: boolean;
   peer: string;
   state: NetworkRequestState;
   message: string;
@@ -579,7 +581,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : LOCAL_CLOSED.has(wait.state) ? ` Continuation ${wait.qitemId} is already closed and was not reopened.`
       : ` Continuation ${wait.qitemId} is ready for ${wait.destinationSession}; read the request's actual disposition.`;
     return { ...result(receipt, state, message + relisted + notificationWarning + hint), ...(wait ? { continuationQitemId: wait.qitemId } : {}),
-      ...(work ? { workWaiting } : {}) };
+      // workReturns: whether this question's answer gives the work back by itself. A person-shaped id's release looks for another
+      // key, so its work waits but isn't returned (a limit of this change); callers' words follow it, never workWaiting alone.
+      ...(work ? { workWaiting, workReturns: workWaiting && !deps.queueRepo.isPersonAddress(receipt.local_qitem_id) } : {}) };
   };
   // The recipient a caller chose by its connection (Studio does, from an earlier team read). A retry that names none is the
   // same request; one that names another connection than the request was pinned to isn't.
