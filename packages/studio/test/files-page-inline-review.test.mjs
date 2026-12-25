@@ -120,3 +120,8 @@ test("an image named past the budget is never encoded again for each reference, 
   const asked = []; await inlinePage(`<img src="a&period;png"><img src="&sol;x.png">`, async (p) => { asked.push(p); return null; });
   assert.deepEqual(asked, []);
 });
+
+test("only an attribute's first copy is rewritten: a duplicate stays as the page wrote it", async () => {
+  assert.equal((await inlinePage(`<img src="a.png" src="../b.png">`, reader({ "a.png": "A" }))).html, `<img src="${A}" src="../b.png">`);
+  assert.equal((await inlinePage(`<script src="a.js" src="b.js"></script>`, reader({ "a.js": "x()" }))).html, `<script>x()</script>`, "a dropped src goes with its copy");
+});

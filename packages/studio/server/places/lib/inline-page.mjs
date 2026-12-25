@@ -231,9 +231,12 @@ export async function inlinePage(html, read) {
   /** A start tag with some attributes' values replaced, each at its own place, and some attributes removed whole.
    *  @param {string} tag @param {number} at @param {Attr[]} attrs @param {Map<string, string>} set @param {Set<string>} [drop] */
   const rewrite = (tag, at, attrs, set, drop = new Set()) => {
-    let out = "", pos = 0;
+    let out = "", pos = 0; const seen = new Set();
     for (const a of attrs) {
+      // A dropped attribute goes with every copy (a script's second src would load instead of its inline body); a rewrite is only of the
+      // first copy, the browser's, and a duplicate stays as written.
       if (drop.has(a.name)) { let start = a.nameAt - at; while (start > 0 && /\s/.test(tag[start - 1])) start--; out += tag.slice(pos, start); pos = Math.max(a.to, a.nameAt + a.name.length) - at; continue; }
+      if (seen.has(a.name)) continue; seen.add(a.name);
       if (set.has(a.name) && a.value !== null) { out += tag.slice(pos, a.from - at) + `"${escAttr(set.get(a.name) ?? "")}"`; pos = a.to - at; }
     }
     return out + tag.slice(pos);
