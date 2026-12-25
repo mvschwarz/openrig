@@ -8,6 +8,7 @@ import { renderWorkflowProjectCommand } from "./workflow-projector.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
 import { localQueueWakeSource, readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isTypedGateBlocker } from "./queue-repository.js";
+import { STUCK_SWEEP_FINDING_TAG } from "./queue-stuck-sweep.js";
 // S27 (OPR.0.5.6.27) — the execution view: one JSON document answering the six
 // execution questions (who-where, sequencing, care-dial, done-ness-by-rung, park
 // honesty, parallelism health), EVERY field derived at read time.
@@ -1297,8 +1298,11 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       slice_id: s.id,
       dir: s.dir,
       planned_owners: arranged?.plannedOwners ?? [],
+      // A stuck-sweep finding carries the stuck row's work tags, but it is OpenRig's own check, not work on the slice: counted,
+      // it read a delivered slice as still assigned until the sweep closed it.
       work_rows: rows.filter(r => (sliceOfRow(r) === s.id || sliceOfRow(r) === s.dir)
-        && ["pending", "in-progress", "blocked"].includes(r.state))
+        && ["pending", "in-progress", "blocked"].includes(r.state)
+        && !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG))
         .sort((a, b) => b.ts_updated.localeCompare(a.ts_updated))
         .map(r => ({ qitem_id: r.qitem_id, seat: r.destination_session, state: r.state,
           summary: r.summary ?? null, blocked_on: r.blocked_on, claimed_at: r.claimed_at })),
