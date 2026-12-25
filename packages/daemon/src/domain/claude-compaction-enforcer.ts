@@ -837,7 +837,6 @@ function writeFileAtomically(file: string, text: string): void {
 
 export function readRegularFileText(file: string): string | null {
   try {
-    if (!fs.lstatSync(file).isFile()) return null;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     try {
       if (!fs.fstatSync(fd).isFile()) return null;
@@ -846,12 +845,10 @@ export function readRegularFileText(file: string): string | null {
   } catch { return null; }
 }
 
-/** The last `maxBytes` of a regular file's text, with the same FIFO/socket-safety guards as readRegularFileText -
+/** The last `maxBytes` of a regular file's text, with the same FIFO/socket-safety guard as readRegularFileText -
  *  for a marker check that only needs the file's tail, so a multi-MiB seat-writable map is never read whole. */
 export function readRegularFileTail(file: string, maxBytes: number): string | null {
   try {
-    const lstat = fs.lstatSync(file);
-    if (!lstat.isFile()) return null;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     try {
       const stat = fs.fstatSync(fd);
@@ -3063,8 +3060,10 @@ export class ClaudeCompactionEnforcer {
       restored = fs.readdirSync(dir).some(name => {
         if (!/^RESTORED-.*\.md$/.test(name)) return false;
         const file = path.join(dir, name);
-        // lstat, and isFile, so a directory or symlink sharing the note's name is never accepted as the note.
-        const stat = fs.lstatSync(file);
+        // statSync follows a symlink to the regular file it names, so a seat's note written through one still
+        // counts; a bare directory sharing the note's name, or a symlink with no live target, never does.
+        let stat;
+        try { stat = fs.statSync(file); } catch { return false; }
         return stat.isFile() && stat.mtimeMs > watch.since && (notePath ??= file, true);
       });
     } catch { /* an unreadable folder holds no note */ }

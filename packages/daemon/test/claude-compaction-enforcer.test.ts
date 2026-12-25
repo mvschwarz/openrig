@@ -11,7 +11,7 @@
 // usage data short-circuit, send-failure no-dedup-update semantics.
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
-import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt, COMPACTION_RECORD_FILE, completedSkippedMap, readRegularFileTail } from "../src/domain/claude-compaction-enforcer.js";
+import { ClaudeCompactionEnforcer as ActualEnforcer, MANUAL_SEAT_READ_INTERVAL_MS, buildPostCompactRestorePrompt, COMPACTION_RECORD_FILE, completedSkippedMap, readRegularFileTail, readRegularFileText } from "../src/domain/claude-compaction-enforcer.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport } from "../src/domain/session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
@@ -730,6 +730,35 @@ describe("ClaudeCompactionEnforcer", () => {
       await f.poll(); await settled();
       expect(f.unknown).toHaveBeenCalledTimes(1);
       expect(f.settledNotice).toHaveBeenCalledTimes(1);
+    });
+
+    it("settles the open notice when the seat's note is a symlink to a regular file", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      const target = join(dirname(f.mapPath), "actual-note-content.md");
+      writeFileSync(target, "restored\n");
+      const later = new Date(statSync(f.mapPath).mtimeMs + 1_000);
+      utimesSync(target, later, later);
+      const link = join(dirname(f.mapPath), "RESTORED-20261121-0400.md");
+      symlinkSync(target, link);
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).toHaveBeenCalledTimes(1);
+      expect(f.settledNotice).toHaveBeenCalledWith({ sessionName: seat, attemptId: f.attemptId, mapPath: f.mapPath,
+        notePath: link });
+    });
+
+    it("never accepts a directory or a dangling symlink sharing the note's name as the note", async () => {
+      const f = await toDone();
+      f.advance(31 * 60_000);
+      await f.poll(); await settled();
+      expect(f.unknown).toHaveBeenCalledTimes(1);
+      mkdirSync(join(dirname(f.mapPath), "RESTORED-20261121-0400.md"));
+      f.advance(60_000);
+      await f.poll(); await settled();
+      expect(f.settledNotice).not.toHaveBeenCalled();
     });
 
     it("retries settling on the next poll after a rejected callback, and a concurrent poll doesn't double-settle", async () => {
@@ -2580,5 +2609,28 @@ describe("completedSkippedMap reads only a map's tail", () => {
     const tail = readRegularFileTail(mapPath, 1024);
     expect(tail).not.toBeNull();
     expect(Buffer.byteLength(tail!, "utf8")).toBe(1024);
+  });
+
+  it("reads through a symlink to a regular file, the same as reading the file directly", () => {
+    const target = join(root, "real-map.md");
+    writeFileSync(target, "hello from the real map\n");
+    const link = join(root, "map-via-symlink.md");
+    symlinkSync(target, link);
+    expect(readRegularFileText(link)).toBe("hello from the real map\n");
+    expect(readRegularFileTail(link, 1024)).toBe("hello from the real map\n");
+  });
+
+  it("still refuses a symlink to a directory or a dangling symlink, not just a bare FIFO/socket", () => {
+    const dirTarget = join(root, "a-directory");
+    mkdirSync(dirTarget);
+    const dirLink = join(root, "link-to-directory.md");
+    symlinkSync(dirTarget, dirLink);
+    expect(readRegularFileText(dirLink)).toBeNull();
+    expect(readRegularFileTail(dirLink, 1024)).toBeNull();
+
+    const danglingLink = join(root, "dangling-symlink.md");
+    symlinkSync(join(root, "does-not-exist"), danglingLink);
+    expect(readRegularFileText(danglingLink)).toBeNull();
+    expect(readRegularFileTail(danglingLink, 1024)).toBeNull();
   });
 });
