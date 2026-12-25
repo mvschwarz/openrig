@@ -323,7 +323,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
-    const a = agents.find((x) => x.id === route.agent);
+    const listed = agents.find((x) => x.id === route.agent);
+    const a = listed && quitAgents.has(listed.id) && !OFFLINE_STATES.has(listed.state) ? { ...listed, state: "stopped" } : listed;
     if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
@@ -422,9 +423,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       },
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
-    followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
+    // (Not for an agent its terminal says quit: Core's roster calls it running all along; the terminal says when it's back.)
+    if (!quitAgents.has(a.id)) followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
     headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
-    if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => chip() });
+    if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => { quitAgents.delete(a.id); chip(); } });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
     if (el.querySelector("#pin")) el.querySelector("#pin").onclick = () => { const p = pinsOf(ctx); const i = p.indexOf(a.id); if (i >= 0) { if (a.id !== ctx.lead) p.splice(i, 1); } else p.push(a.id); kept(ctx).set("pins", p); ctx.go(location.pathname + location.search, { replace: true }); };
     const body = el.querySelector("#ab");
@@ -433,7 +435,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const rigCount = agents.filter((x) => (x.about?.rigName || x.rig) === (a.about?.rigName || a.rig)).length;
       const drawAbout = () => { render(aboutCards(a, ctx, { APP, appIcon: pi, machine: hereName(ctx), machineSub: hereSubOf(ctx), asks, rigCount }), body); };
       // A Restart re-reads this agent when it's answered; its state, last active and Started then redraw here and in the header's chip.
-      drawAbout(); aboutWrites(body.querySelector("#awrites"), a, ctx, signal, { canSend, folder: aboutFolder(a, ctx), onAgent: () => { chip(); drawAbout(); } });
+      drawAbout(); aboutWrites(body.querySelector("#awrites"), a, ctx, signal, { canSend, folder: aboutFolder(a, ctx), onAgent: () => { quitAgents.delete(a.id); chip(); drawAbout(); } });
       aboutSignin(body.querySelector("[data-about-signin]"), a, ctx, signal);   // whose account it signs in with (Sign in's list)
       needs.then(() => { if (!signal.aborted) drawAbout(); });
       el.addEventListener("agent-state", drawAbout, { signal });
@@ -1314,6 +1316,10 @@ export function pairedTypedNow(key, onTerm) {
 }
 /** Core's states for a session that isn't running (everything.mjs reads them as Offline). */
 const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
+/** This machine's agents Core's terminal socket says have quit (a shell is in front of the pane: talk-front). Core's roster still reads
+ *  such an agent as idle, so the page draws it as Stopped, with Restart, while it's here; the socket saying the agent is back clears it.
+ *  Never a live state for an agent that quit. */
+const quitAgents = new Set();
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
@@ -1324,11 +1330,14 @@ export const TMODE = Object.freeze({
   mode: "Terminal mode",
   talk: "Talk",
   toFull: "Full terminal",
-  full: (/** @type {string | null} */ by, /** @type {string} */ ago) => `Full terminal${by ? ` · turned on by ${by}${ago ? `, ${ago}` : ""}` : ""}`,
+  // Who, by their name in People; with no such name (the computer's own account), when alone.
+  full: (/** @type {string | null} */ by, /** @type {string} */ ago) => `Full terminal${by ? ` · turned on by ${by}${ago ? `, ${ago}` : ""}` : ago ? ` · turned on ${ago}` : ""}`,
   confirm: (/** @type {string} */ machine) => `Turn on Full terminal for everyone using this Studio? What's typed then runs on ${machine} as is.`,
   turnOn: "Turn on",
   keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
+  // In Core's line for an agent that quit, the words that are the page's own Restart.
+  restartIt: "Restart it",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
 export async function termModeInto(slot, ctx, signal) {
@@ -1339,7 +1348,7 @@ export async function termModeInto(slot, ctx, signal) {
   /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
   const draw = (m, { why = "", asking = false } = {}) => {
     if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
-    const full = m.mode === "full", by = m.byName ?? m.by ?? null;
+    const full = m.mode === "full", by = m.byName ?? null;
     const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
     const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;
     const ask = asking ? html`<span data-tmode-ask><span>${TMODE.confirm(machine)}</span> <button class="or-btn small" type="button" data-tmode-on>${TMODE.turnOn}</button> <button class="or-btn small ghost" type="button" data-tmode-keep>${TMODE.keep}</button></span>` : nothing;
@@ -1407,8 +1416,19 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // Talk's line for what's in front of the pane (Core's talk-front frame): an agent that quit, or a plain terminal. While it's there the
   // footer says it, not "You're typing into…" (the tab used to say the agent was waiting after it quit).
   /** @type {string | null} */ let frontLine = null;
+  /** @type {any} */ let talkTimer = null;   // a refusal is showing in the footer (onTalk below)
   const live = () => { const lv = el.querySelector("#tlive"); if (lv) render(liveTpl(a, asks, { live: open }), lv); };
-  const follow = () => { live(); if (open && tl) tl.textContent = frontLine ?? idle(); };
+  // The footer: what's in front (the quit line's "Restart it" is the page's own Restart, pressed here), else the typing line.
+  const showFront = () => {
+    if (!tl) return;
+    tl.classList.toggle("warn", !!frontLine);
+    const at = frontLine && quitAgents.has(a.id) ? frontLine.indexOf(TMODE.restartIt) : -1;
+    if (at < 0) { tl.textContent = frontLine ?? idle(); return; }
+    const b = document.createElement("button"); b.type = "button"; b.className = "or-link"; b.dataset.quitRestart = ""; b.textContent = TMODE.restartIt;
+    b.onclick = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"))?.click();
+    tl.replaceChildren(frontLine.slice(0, at), b, frontLine.slice(at + TMODE.restartIt.length));
+  };
+  const follow = () => { live(); if (open && tl && !talkTimer) showFront(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
@@ -1499,8 +1519,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
-    let quietTried = false;
-    /** @type {any} */ let talkTimer = null;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
+    let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
@@ -1509,17 +1528,20 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // shell in front stays said there and in the footer until the agent is back. This machine's terminal only (a paired one keeps its
       // machine's own lines in the stream).
       onTalk: paired ? null : (f) => {
-        if (signal.aborted) return;
-        const tw = el.querySelector("#twatch"); if (!tw) return;
-        clearTimeout(talkTimer);
+        if (signal.aborted || !tl) return;
+        // Said in the footer under the terminal, never over it (at 390 px the box covered the prompt line). A shell in front stays said
+        // there until the agent is back; a refusal shows for TALK_LINE_MS, and the rest of an already refused line (quiet) doesn't restart it.
         if (f.kind === "front") {
+          // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
+          const quit = f.shell && f.why === "quit";
+          if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
           frontLine = f.shell ? f.line : null;
-          if (tl && open) tl.textContent = frontLine ?? idle();
-          if (frontLine) { render(html`<span data-talk-front>${frontLine}</span>`, tw); tw.hidden = false; } else if (tw.querySelector("[data-talk-front]")) tw.hidden = true;
+          if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;
         }
-        render(html`<span data-talk-line>${f.line}</span>`, tw); tw.hidden = false;
-        talkTimer = setTimeout(() => { if (signal.aborted) return; if (frontLine) render(html`<span data-talk-front>${frontLine}</span>`, tw); else tw.hidden = true; }, TALK_LINE_MS);
+        if (f.quiet && talkTimer) return;
+        clearTimeout(talkTimer); tl.textContent = f.line; tl.classList.add("warn");
+        talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
       },
       onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
       onState: (s, info) => {

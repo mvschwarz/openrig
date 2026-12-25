@@ -169,6 +169,38 @@ describe("TalkGate", () => {
     expect(talkLine({ why: "leave", key: "a second Ctrl-C" }, "x")).toBe("Talk doesn't send a second Ctrl-C, which would leave a command line behind. Switch to Full terminal if you mean it.");
   });
 
+  it("a Ctrl-C under a second after one that passed, at an idle prompt, is held back; while work runs, both pass", async () => {
+    let t = 1_000_000, screen = composer("❯ ");
+    const idle = new TalkGate({ foreground: async () => "claude", screen: async () => screen, composer: async () => "" }, () => t);
+    expect(await idle.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    t += 300;
+    expect(await idle.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+    t += 2000;
+    expect(await idle.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });   // a second later: one Ctrl-C again
+    // Two in one frame, as no person types them: the second is held back, and so is the frame.
+    t += 5000;
+    expect(await idle.admit({ type: "keys", keys: ["C-c", "C-c"] })).toMatchObject({ ok: false, key: "a second Ctrl-C" });
+    // Working: "esc to interrupt" on screen, so Ctrl-C stops the work, twice if need be.
+    t += 5000; screen = composer("❯ ", "  ✻ Thinking… (esc to interrupt)");
+    expect(await idle.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    t += 200;
+    expect(await idle.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    // Something typed in the composer: Ctrl-C clears it (Claude Code), so a quick second one passes too.
+    const typed = new TalkGate({ foreground: async () => "claude", screen: async () => composer("❯ draft"), composer: async () => "draft" }, () => t);
+    expect(await typed.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    expect(await typed.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+  });
+
+  it("Backspace releases a held ! line (nothing reached the composer), so the next line starts clean", async () => {
+    const g = new TalkGate(probe());
+    expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+    expect(await g.admit({ type: "keys", keys: ["BSpace"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "hello\r" })).toEqual({ ok: true });
+    const h = new TalkGate(probe());
+    await h.admit({ type: "text", text: "!" });
+    expect(await h.admit({ type: "text", text: "\x7fhi" })).toEqual({ ok: true });
+  });
+
   it("a ! where this viewer's line is unknown is refused when the composer shows nothing typed", async () => {
     let shown: string | null = "";
     const g = new TalkGate({ ...probe(), composer: async () => shown });
@@ -198,7 +230,7 @@ describe("TalkGate", () => {
     expect(TALK_WORDS.plain).toBe("A plain terminal is view-only in Talk. Full terminal lets you type.");
     expect(talkLine({ why: "bang" }, "Mac mini")).toBe("Talk doesn't send lines that start with ! (they'd run on Mac mini directly). Switch to Full terminal to run it.");
     expect(talkLine({ why: "leave", key: "Ctrl-D" }, "Mac mini")).toBe("Talk doesn't send Ctrl-D, which would leave a command line behind. Switch to Full terminal if you mean it.");
-    expect(talkLine({ why: "quit" }, "Mac mini")).toBe("The agent has quit, so this is now a plain command line. Talk keeps it view-only. Switch to Full terminal to type.");
+    expect(talkLine({ why: "quit" }, "Mac mini")).toBe("The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.");
   });
 });
 

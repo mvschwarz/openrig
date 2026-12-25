@@ -12,7 +12,10 @@
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
   "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1b[H": "Home", "\x1b[F": "End", "\x1b[3~": "DC", "\x1b[5~": "PPage", "\x1b[6~": "NPage" };
-export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : { type: "text", text: data };
+// Any other Ctrl-letter goes by name too (C-u, C-w, C-a, C-e, C-k…): as text Core pastes it, and the agent reads a pasted \x15 as
+// nothing, so Ctrl-U never cleared the line.
+const ctrlKey = (/** @type {string} */ d) => { const c = d.length === 1 ? d.charCodeAt(0) : 0; return c >= 1 && c <= 26 ? `C-${String.fromCharCode(96 + c)}` : null; };
+export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : ctrlKey(data) ? { type: "keys", keys: [/** @type {string} */ (ctrlKey(data))] } : { type: "text", text: data };
 
 const OPEN = 1;
 
@@ -92,7 +95,7 @@ export function talkFrame(data) {
     if (!bytes || bytes.byteLength > 2048) return null;
     const j = JSON.parse(new TextDecoder().decode(bytes));
     const line = typeof j?.line === "string" && j.line.length > 0 && j.line.length <= 400 ? j.line : null;
-    if (j?.type === "talk" && TALK_WHY.has(j.why) && line) return { kind: "refused", why: j.why, line };
+    if (j?.type === "talk" && TALK_WHY.has(j.why) && line) return { kind: "refused", why: j.why, line, ...(j.quiet === true ? { quiet: true } : {}) };
     if (j?.type === "talk-front" && j.shell === false) return { kind: "front", shell: false };
     if (j?.type === "talk-front" && j.shell === true && (j.why === "quit" || j.why === "plain") && line) return { kind: "front", shell: true, why: j.why, line };
     return null;

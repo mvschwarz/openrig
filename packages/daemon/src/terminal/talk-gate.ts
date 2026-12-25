@@ -21,7 +21,7 @@ const SHELL = /^-?(sh|bash|zsh|fish|dash|ksh|mksh|tcsh|csh|ash|nu|pwsh|login)$/;
 export const TALK_WORDS = Object.freeze({
   bang: (machine: string) => `Talk doesn't send lines that start with ! (they'd run on ${machine} directly). Switch to Full terminal to run it.`,
   leave: (key: string) => `Talk doesn't send ${key}, which would leave a command line behind. Switch to Full terminal if you mean it.`,
-  quit: "The agent has quit, so this is now a plain command line. Talk keeps it view-only. Switch to Full terminal to type.",
+  quit: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
   plain: "A plain terminal is view-only in Talk. Full terminal lets you type.",
 });
 /** The line a refusal shows in the viewer's terminal. */
@@ -59,6 +59,10 @@ export function leaveCommand(text: string): string | null {
  *  again to quit". Then the next Ctrl-C leaves the agent, so Talk holds it back. */
 const EXIT_ARMED = /ctrl\s*[-+]?\s*c\s+again\s+to\s+(exit|quit)/i;
 const SECOND_CTRL_C = "a second Ctrl-C";
+/** A Ctrl-C this soon after one that passed, at an idle prompt, is the harness's quit (before its "again to exit" line is even drawn). */
+const SECOND_CTRL_C_MS = 1000;
+/** The harness is working (Ctrl-C there stops the work): Claude Code and Codex both say "esc to interrupt" while they run. */
+const WORKING = /esc to interrupt/i;
 /** The text on the screen's composer prompt row ("❯ …" or Codex's "› …"), read plainly: Core's composer reader gives up while Claude
  *  Code's slash menu is open under the box (it pushes the footer away), which is exactly when "/exit" is on that row. */
 function promptRowText(screen: string | null): string | null {
@@ -89,8 +93,10 @@ export class TalkGate {
   private held = false;
   /** This socket saw an agent in front of the pane: a shell there later means the agent quit (else it's a plain terminal). */
   private sawAgent = false;
+  /** When this viewer's last Ctrl-C passed. */
+  private ctrlCAt = 0;
 
-  constructor(private readonly probe: TalkProbe) {}
+  constructor(private readonly probe: TalkProbe, private readonly now: () => number = Date.now) {}
 
   /** What's in front of the pane now: "shell" (view-only in Talk; why says quit or plain), "agent", or null when unreadable. */
   async front(): Promise<{ shell: true; why: "quit" | "plain" } | { shell: false } | null> {
@@ -136,19 +142,27 @@ export class TalkGate {
     return (await this.composer()) === "";
   }
 
-  /** The screen says the next Ctrl-C quits the agent. */
-  private async exitArmed(): Promise<boolean> {
+  /** The next Ctrl-C would quit the agent: the screen says so, or one passed under a second ago at an idle prompt (an empty composer, no
+   *  work running). Otherwise this Ctrl-C passes, and its time is kept. */
+  private async ctrlCQuits(): Promise<boolean> {
     const screen = await this.screen();
-    return !!screen && EXIT_ARMED.test(screen.split("\n").slice(-8).join("\n"));
+    const tail = screen ? screen.split("\n").slice(-8).join("\n") : "";
+    if (tail && EXIT_ARMED.test(tail)) return true;
+    const soon = this.now() - this.ctrlCAt < SECOND_CTRL_C_MS;
+    if (soon && !(tail && WORKING.test(tail)) && (await this.composer()) === "") return true;
+    this.ctrlCAt = this.now();
+    return false;
   }
 
   private async keys(keys: string[]): Promise<TalkDecision> {
     let line = this.line, held = this.held;
     for (const k of keys) {
       if (LEAVE_KEYS.has(k)) return { ok: false, why: "leave", key: LEAVE_KEYS.get(k) };
-      if (k === "C-c" && await this.exitArmed()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
+      if (k === "C-c" && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
       if (CLEAR_KEYS.has(k)) { line = ""; held = false; continue; }
       if (held) {
+        // Backspace releases it: the "!" never reached the composer, so there's nothing to delete, and the next character starts the line.
+        if (k === "BSpace") { held = false; line = ""; continue; }
         // Enter ends the held line and is swallowed (the agent's composer is empty: the "!" never reached it).
         if (ENTER.has(k)) { this.line = ""; this.held = false; }
         return { ok: false, why: "bang", quiet: true };
@@ -169,7 +183,7 @@ export class TalkGate {
     // A paste is judged as a whole: any of its lines starting with "!" refuses all of it.
     for (let i = 0; i < text.length; i++) {
       const ch = text[i]!;
-      if (ch === "\x03" && await this.exitArmed()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
+      if (ch === "\x03" && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
       if (CLEAR_CHARS.has(ch)) { line = ""; held = false; continue; }
       if (ch === "\x1b") {
         // A lone Esc clears like the Esc key; an escape sequence (an arrow, Home) moves through the line, so the line is unknown.
@@ -178,6 +192,7 @@ export class TalkGate {
         line = null; continue;
       }
       if (held) {
+        if (ch === "\x7f" || ch === "\b") { held = false; line = ""; continue; }
         if (ch === "\r" || ch === "\n") { this.line = ""; this.held = false; }
         return { ok: false, why: "bang", quiet: true };
       }

@@ -13,7 +13,7 @@ import { linkedViewer } from "./bind-people.mjs";
 import { SELF_WORDS, nameOf, idOfName, ownFullName } from "./add-self.mjs";
 import { Readable, pipeline } from "node:stream";
 import net from "node:net";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -1860,7 +1860,12 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return { id: null, source: null };
   };
   // A person's name as Core knows them (People), for a line that says who did something; null when unknown or not a person here.
-  const personName = async (/** @type {string | null} */ id) => (id ? (await humans().catch(() => null))?.find((h) => h.id === id)?.name ?? null : null);
+  // The computer's own account (Core's person at the terminal is named after it) isn't a person's name: said as no one in particular.
+  const personName = async (/** @type {string | null} */ id) => {
+    const n = id ? (await humans().catch(() => null))?.find((h) => h.id === id)?.name ?? null : null;
+    let account = ""; try { account = userInfo().username; } catch { /* unknown */ }
+    return n && n !== account ? n : null;
+  };
   // A pick carries a short tag ("local": the one local viewer) and applies only under that tag; an older untagged pick applies too.
   const PICK_TAG = createHash("sha256").update("studio-pick\nlocal").digest("hex").slice(0, 16);
   /** This browser's Viewing as pick (the view cookie), or back to its default (null): the one place the cookie is written (People's Add me
@@ -3682,10 +3687,8 @@ const STATUS = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Se
 // typing(id, seat), for a paired machine's agent: "on", or "off"/"unknown" (its machine's list says this Studio doesn't type into it, or
 // can't be read now). Then the viewer's side goes through wsInputFilter: the screen streams as before, scroll-back passes, and keys and
 // text are dropped, decided per message, so an open socket loses typing as soon as the list says so. Core's relay drops them too.
-// A local agent goes through the same filter: before a key or text, its seat must still be a running agent in this Studio's roster
-// (read again at most every recheckMs), so an agent that quit to its shell since the socket opened never gets keys into that shell.
-// Only a read that says the seat isn't available stops keys: a read that fails, or takes longer than readMs, keeps the last known state,
-// so a busy machine never swallows keystrokes and a slow read never holds a key for long.
+// A local agent's keys go to Core as they are: Core's terminal socket is the one place that decides (Talk: a shell in front of the pane is
+// view-only, said beside the terminal; Full terminal: typed as is).
 export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, { recheckMs = 750, readMs = 300 } = {}) {
   const refuse = (socket, code, why) => { try { socket.end(`HTTP/1.1 ${code} ${why}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
   return async (req, socket, head) => {
@@ -3699,30 +3702,12 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       let a, r, id; try { id = decodeURIComponent(m[1]); } catch { return refuse(socket, 400, "Bad Request"); }
       try { r = await roster(viewer, id); a = r.list?.find((x) => x.seat === id); } catch { return refuse(socket, 503, "Service Unavailable"); }
       if (!a && rosterReadWhy(r, id)) return refuse(socket, 503, "Service Unavailable");
-      if (!a || !a.available) return refuse(socket, 404, "Not Found");
+      // A listed agent's socket opens even when it isn't running: an agent that quit to its shell is still a pane, and Core's terminal
+      // socket decides what typing does there (routes/terminal-ws.ts, talk-gate.ts): in Talk it's view-only and says the agent quit, in Full
+      // terminal it types as is. This used to refuse the socket and drop keys here, so the tab said "Couldn't connect" and Full couldn't
+      // type into the shell it was turned on for. A seat whose session is gone is closed by Core's broker, honestly.
+      if (!a) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
-      let seen = { at: Date.now(), running: true };
-      // One roster read at a time, with one budget (readMs) for that read: keys that come while it's within budget wait on it; once it's
-      // past its budget, later keys take the last known state at once, and the read still updates it when it lands. An answer that
-      // says the seat's rig couldn't be read (the test the socket uses when it opens) is no answer: the last known state stands.
-      let inflight = null, deadline = 0;
-      const running = async () => {
-        if (Date.now() - seen.at < recheckMs) return seen.running;
-        if (inflight && Date.now() >= deadline) return seen.running;
-        if (!inflight) {
-          deadline = Date.now() + readMs;
-          inflight = Promise.resolve().then(() => roster(viewer, id)).then((r) => {
-            const a = r?.list?.find((x) => x.seat === id);
-            return !a && rosterReadWhy(r, id) ? null : !!a?.available;
-          }, () => null).then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
-        }
-        let timer;
-        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), Math.max(0, deadline - Date.now())); });
-        const now = await Promise.race([inflight, late]).finally(() => clearTimeout(timer));
-        return now === null ? seen.running : now;
-      };
-      filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
-      filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }

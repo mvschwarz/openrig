@@ -76,6 +76,10 @@ test("the Terminal tab's switch: Talk | Full terminal; turning Full on asks in p
   await termModeInto(ro, { api: async () => ({ ok: true, mode: "full", by: "maya", byName: "Maya", at, canChange: false }) }, signal);
   assert.doesNotMatch(ro.innerHTML, /data-tmode/);
   assert.match(ro.innerHTML, /Full terminal · turned on by Maya, 3 minutes ago/);
+  // No name in People for who did it (the computer's own account): when, alone. Never the account's name or a raw id.
+  const anon = fakeEl({ innerHTML: "" });
+  await termModeInto(anon, { api: async () => ({ ok: true, mode: "full", by: "owner", byName: null, at, canChange: false }) }, signal);
+  assert.match(anon.innerHTML, /<span>Full terminal · turned on 3 minutes ago<\/span>/);
 });
 
 test("Talk's lines come as frames beside the terminal, never written into it: talkFrame reads Core's shapes, nothing else", () => {
@@ -83,6 +87,7 @@ test("Talk's lines come as frames beside the terminal, never written into it: ta
   assert.deepEqual(talkFrame(bytes({ type: "talk", why: "bang", line: "Talk doesn't send lines that start with !" })), { kind: "refused", why: "bang", line: "Talk doesn't send lines that start with !" });
   assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: true, why: "quit", line: "The agent has quit…" })), { kind: "front", shell: true, why: "quit", line: "The agent has quit…" });
   assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: false })), { kind: "front", shell: false });
+  assert.deepEqual(talkFrame(bytes({ type: "talk", why: "bang", line: "x", quiet: true })), { kind: "refused", why: "bang", line: "x", quiet: true }, "the rest of a held line: quiet");
   for (const bad of [{ type: "talk", why: "other", line: "x" }, { type: "talk", why: "bang" }, { type: "talk-front", shell: true, why: "quit" }, { type: "geometry", cols: 80, rows: 24 }, "nope"]) {
     assert.equal(talkFrame(bytes(bad)), null, JSON.stringify(bad));
   }

@@ -260,7 +260,7 @@ export function registerTerminalWs(
           if (input && talk && modeNow() === "talk") {
             const d = await talk.admit(input);
             if (!d.ok) {
-              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel) });
+              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel), ...(d.quiet ? { quiet: true } : {}) });
               else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
               return;
             }
