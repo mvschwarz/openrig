@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { TalkGate, TALK_WORDS, type TalkProbe } from "../src/terminal/talk-gate.js";
+import { TalkGate, TALK_WORDS, talkLine, type TalkProbe } from "../src/terminal/talk-gate.js";
 import { composerShellMode } from "../src/domain/composer-prompts.js";
 import { readTerminalMode, writeTerminalMode } from "../src/domain/terminal/terminal-mode.js";
 
@@ -38,8 +38,9 @@ describe("TalkGate", () => {
   it("refuses a ! that would start a line, typed or pasted, so shell mode never opens", async () => {
     const g = new TalkGate(probe());
     expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
-    expect(await g.admit({ type: "text", text: "!rm -rf ~\r" })).toEqual({ ok: false, why: "bang" });
-    // After an Enter the next line starts again.
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "!rm -rf ~\r" })).toEqual({ ok: false, why: "bang" });
+    // After an Enter the next line starts again (this Enter ends the held "!" line unsent).
+    await g.admit({ type: "keys", keys: ["Enter"] });
     await g.admit({ type: "text", text: "hello" }); await g.admit({ type: "keys", keys: ["Enter"] });
     expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
     // A paste whose later line starts with ! is refused whole.
@@ -58,11 +59,11 @@ describe("TalkGate", () => {
 
   it("refuses keys that leave or suspend the agent", async () => {
     const g = new TalkGate(probe());
-    for (const k of ["C-d", "C-z", "C-\\"]) expect(await g.admit({ type: "keys", keys: [k] })).toEqual({ ok: false, why: "leave" });
-    expect(await g.admit({ type: "text", text: "\x04" })).toEqual({ ok: false, why: "leave" });
+    for (const [k, key] of [["C-d", "Ctrl-D"], ["C-z", "Ctrl-Z"], ["C-\\", "Ctrl-\\"]]) expect(await g.admit({ type: "keys", keys: [k] })).toEqual({ ok: false, why: "leave", key });
+    expect(await g.admit({ type: "text", text: "\x04" })).toEqual({ ok: false, why: "leave", key: "Ctrl-D" });
     await g.admit({ type: "text", text: "/exit" });
-    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave" });
-    expect(await new TalkGate(probe()).admit({ type: "text", text: "/quit\r" })).toEqual({ ok: false, why: "leave" });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "/quit\r" })).toEqual({ ok: false, why: "leave", key: "/quit" });
     expect(await new TalkGate(probe()).admit({ type: "text", text: "/exits are documented\r" })).toEqual({ ok: true });
   });
 
@@ -74,9 +75,87 @@ describe("TalkGate", () => {
     expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "ls" })).toEqual({ ok: true });   // unreadable: fails open
   });
 
-  it("says why in one line each", () => {
-    expect(TALK_WORDS.plain).toBe("[OpenRig: A plain terminal is view-only in Talk. Full terminal lets you type.]");
-    expect(TALK_WORDS.bang).toMatch(/starting with ! runs a shell command/);
+  it("an agent that quits leaves a plain command line: said as that, not as a plain terminal", async () => {
+    let fg = "claude";
+    const g = new TalkGate({ foreground: async () => fg, screen: async () => composer("❯ ") });
+    expect(await g.admit({ type: "text", text: "hi" })).toEqual({ ok: true });
+    fg = "zsh";
+    expect(await g.admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "quit" });
+  });
+
+  // Found walking the first gate with a real Claude Code: five ways round it.
+  it("a refused ! holds the rest of its line, typed key by key, so the agent never gets it as a request; Enter ends it unsent", async () => {
+    const g = new TalkGate(probe());
+    expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+    for (const ch of "touch /tmp/x") expect(await g.admit({ type: "text", text: ch })).toEqual({ ok: false, why: "bang", quiet: true });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang", quiet: true });
+    // The next line is free again.
+    expect(await g.admit({ type: "text", text: "hello\r" })).toEqual({ ok: true });
+    // Ctrl-U, Ctrl-C or Esc end a held line too, as keys or as text, and pass.
+    for (const end of [{ type: "keys", keys: ["C-u"] }, { type: "text", text: "\x15" }, { type: "text", text: "\x03" }, { type: "keys", keys: ["Escape"] }, { type: "text", text: "\x1b" }] as const) {
+      const h = new TalkGate(probe());
+      await h.admit({ type: "text", text: "!" });
+      expect(await h.admit(end)).toEqual({ ok: true });
+      expect(await h.admit({ type: "text", text: "ls" })).toEqual({ ok: true });
+    }
+    // A pasted ! line with its own Enter is refused whole, and the line after it is free.
+    const p = new TalkGate(probe());
+    expect(await p.admit({ type: "text", text: "!touch /tmp/x\r" })).toEqual({ ok: false, why: "bang" });
+    expect(await p.admit({ type: "text", text: "hi" })).toEqual({ ok: true });
+  });
+
+  it("reads a bracketed paste by what's inside it: a pasted ! line is refused", async () => {
+    const g = new TalkGate(probe());
+    expect(await g.admit({ type: "text", text: "\x1b[200~!touch /tmp/x\x1b[201~" })).toEqual({ ok: false, why: "bang" });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang", quiet: true });
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "\x1b[200~fix the tests\x1b[201~" })).toEqual({ ok: true });
+  });
+
+  it("Ctrl-U as text clears the line, and Enter reads the composer itself: Up, Ctrl-U, /exit is still refused", async () => {
+    let shown: string | null = "";
+    const g = new TalkGate({ ...probe(), composer: async () => shown });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "\x15" })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "/exit\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    // The line this viewer typed is unknown (an arrow as text), but the composer shows /quit: refused at Enter.
+    const h = new TalkGate({ ...probe(), composer: async () => shown });
+    await h.admit({ type: "text", text: "\x1b[A" });
+    shown = "/quit";
+    expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/quit" });
+    shown = "/quit is a command";
+    expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+
+  it("a ! where this viewer's line is unknown is refused when the composer shows nothing typed", async () => {
+    let shown: string | null = "";
+    const g = new TalkGate({ ...probe(), composer: async () => shown });
+    await g.admit({ type: "keys", keys: ["Up"] });
+    expect(await g.admit({ type: "text", text: "!" })).toEqual({ ok: false, why: "bang" });
+    const h = new TalkGate({ ...probe(), composer: async () => shown });
+    await h.admit({ type: "keys", keys: ["Up"] });
+    shown = "make it so";
+    expect(await h.admit({ type: "text", text: "!" })).toEqual({ ok: true });   // the end of a line, not its start
+    shown = null;
+    const u = new TalkGate({ ...probe(), composer: async () => shown });
+    await u.admit({ type: "keys", keys: ["Up"] });
+    expect(await u.admit({ type: "text", text: "!" })).toEqual({ ok: true });   // unreadable: passes; Enter's screen check still holds
+  });
+
+  it("front() says what's in front of the pane, so a tab can say an agent quit before anyone types", async () => {
+    let fg: string | null = "claude";
+    const g = new TalkGate({ ...probe(), foreground: async () => fg });
+    expect(await g.front()).toEqual({ shell: false });
+    fg = "-zsh";
+    expect(await g.front()).toEqual({ shell: true, why: "quit" });
+    expect(await new TalkGate(probe({ fg: "bash" })).front()).toEqual({ shell: true, why: "plain" });
+    expect(await new TalkGate(probe({ fg: null })).front()).toBe(null);
+  });
+
+  it("says why in one line each, naming this machine and the key", () => {
+    expect(TALK_WORDS.plain).toBe("A plain terminal is view-only in Talk. Full terminal lets you type.");
+    expect(talkLine({ why: "bang" }, "Mac mini")).toBe("Talk doesn't send lines that start with ! (they'd run on Mac mini directly). Switch to Full terminal to run it.");
+    expect(talkLine({ why: "leave", key: "Ctrl-D" }, "Mac mini")).toBe("Talk doesn't send Ctrl-D, which would leave a command line behind. Switch to Full terminal if you mean it.");
+    expect(talkLine({ why: "quit" }, "Mac mini")).toBe("The agent has quit, so this is now a plain command line. Talk keeps it view-only. Switch to Full terminal to type.");
   });
 });
 

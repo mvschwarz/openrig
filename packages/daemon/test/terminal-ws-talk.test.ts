@@ -53,15 +53,39 @@ describe("agent terminal: Talk and Full terminal", () => {
     mode = "talk"; fg = "claude"; sent.length = 0;
     const { ws, got } = await open();
     try {
+      // The rest of a refused ! line is held back too (it reached the agent as a request, and the agent ran it); its Enter ends it unsent.
       ws.send(JSON.stringify({ type: "text", text: "!" }));
+      ws.send(JSON.stringify({ type: "text", text: "touch /tmp/x" }));
+      ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
       ws.send(JSON.stringify({ type: "text", text: "hi there" }));
       ws.send(JSON.stringify({ type: "keys", keys: ["Enter"] }));
       ws.send(JSON.stringify({ type: "keys", keys: ["C-d"] }));
       await vi.waitFor(() => expect(sent).toEqual(["text:hi there", "keys:Enter"]), { timeout: 1000 });
-      await vi.waitFor(() => expect(got.join("")).toContain(TALK_WORDS.leave), { timeout: 1000 });
-      expect(got.join("")).toContain(TALK_WORDS.bang);
+      await vi.waitFor(() => expect(got.join("")).toContain(TALK_WORDS.leave("Ctrl-D")), { timeout: 1000 });
+      expect(got.join("")).toContain("Talk doesn't send lines that start with !");
     } finally { ws.close(); }
   });
+
+  it("Talk with ?talk=1: lines come as binary JSON frames beside the terminal, never written into it, and the front is said", async () => {
+    mode = "talk"; fg = "claude"; sent.length = 0;
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/terminal/seat-a?token=${TOKEN}&talk=1`);
+    ws.binaryType = "arraybuffer";
+    const text: string[] = [], frames: Record<string, unknown>[] = [];
+    ws.onmessage = (e) => { if (typeof e.data === "string") text.push(e.data); else frames.push(JSON.parse(new TextDecoder().decode(e.data as ArrayBuffer))); };
+    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = () => reject(new Error("open failed")); });
+    try {
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: false }), { timeout: 1000 });
+      ws.send(JSON.stringify({ type: "text", text: "!" }));
+      ws.send(JSON.stringify({ type: "text", text: "x" }));
+      // The held "x" is told again here (the line beside the terminal just stays), never in the stream.
+      await vi.waitFor(() => expect(frames.filter((f) => f.type === "talk").map((f) => f.why)).toEqual(["bang", "bang"]), { timeout: 1000 });
+      expect(String(frames.find((f) => f.type === "talk")?.line)).toMatch(/^Talk doesn't send lines that start with ! \(they'd run on .+ directly\)\./);
+      expect(text.join("")).not.toContain("Talk doesn't send");
+      expect(sent).toEqual([]);
+      fg = "zsh";
+      await vi.waitFor(() => expect(frames).toContainEqual({ type: "talk-front", shell: true, why: "quit", line: TALK_WORDS.quit }), { timeout: 5000 });
+    } finally { ws.close(); fg = "claude"; }
+  }, 10_000);
 
   it("Talk: a plain terminal (a shell in front) is view-only, and says so", async () => {
     mode = "talk"; fg = "zsh"; sent.length = 0;

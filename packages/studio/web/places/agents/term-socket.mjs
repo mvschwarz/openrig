@@ -21,9 +21,11 @@ const OPEN = 1;
  * 'connecting' | 'open' | 'down', with info { everOpened, code, reason, error } on 'down' (everOpened: THIS attempt ever opened).
  * onGeometry: the pane's size, from Core's geometry frame (a BINARY frame of UTF-8 JSON {"type":"geometry","cols":N,"rows":M}, sent only to a
  * socket opened with ?geometry=1; output is always a text frame, so the two never mix). Never written to the terminal.
- * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null }} o
+ * onTalk: Talk's lines from Core (a socket opened with ?talk=1; routes/terminal-ws.ts), as talkFrame reads them. Never written to the
+ * terminal: a line there was wiped by the agent's next redraw.
+ * @param {{ connect: () => any, term: any, typing: boolean, onState: (s: string, info?: any) => void, onGeometry?: ((cols: number, rows: number) => void) | null, onTalk?: ((f: any) => void) | null }} o
  */
-export function termConnection({ connect, term, typing, onState, onGeometry = null }) {
+export function termConnection({ connect, term, typing, onState, onGeometry = null, onTalk = null }) {
   let ws = null, gen = 0, state = "", opened = false;
   const set = (s, info) => {
     state = s;
@@ -38,13 +40,15 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     const my = ++gen; opened = false;
     set("connecting");
     ws = connect();
-    if (onGeometry) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
+    if (onGeometry || onTalk) try { ws.binaryType = "arraybuffer"; } catch { /* a stub socket */ }
     ws.onopen = () => { if (my === gen) { opened = true; set("open"); } };
     ws.onmessage = (m) => {
       if (my !== gen) return;
       if (typeof m.data === "string") { term.write(m.data); return; }
       const g = onGeometry ? geometryFrame(m.data) : null;
-      if (g) onGeometry(g.cols, g.rows);
+      if (g) { onGeometry?.(g.cols, g.rows); return; }
+      const t = onTalk ? talkFrame(m.data) : null;
+      if (t) onTalk?.(t);
     };
     ws.onclose = (e) => {
       if (my !== gen) return;
@@ -74,5 +78,23 @@ export function geometryFrame(data) {
     const j = JSON.parse(new TextDecoder().decode(bytes));
     const ok = (n) => Number.isInteger(n) && n >= 2 && n <= 1000;
     return j?.type === "geometry" && ok(j.cols) && ok(j.rows) ? { cols: j.cols, rows: j.rows } : null;
+  } catch { return null; }
+}
+
+const TALK_WHY = new Set(["bang", "leave", "quit", "plain"]);
+/** Core's Talk frames (routes/terminal-ws.ts, ?talk=1), from a binary frame's UTF-8 JSON:
+ *  { kind: "refused", why, line } for input Talk didn't send; { kind: "front", shell: true, why, line } when a shell is in front of the pane
+ *  (an agent that quit, or a plain terminal: view-only in Talk), { kind: "front", shell: false } when the agent is back. null for anything
+ *  else. @param {any} data an ArrayBuffer or a typed array */
+export function talkFrame(data) {
+  try {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!bytes || bytes.byteLength > 2048) return null;
+    const j = JSON.parse(new TextDecoder().decode(bytes));
+    const line = typeof j?.line === "string" && j.line.length > 0 && j.line.length <= 400 ? j.line : null;
+    if (j?.type === "talk" && TALK_WHY.has(j.why) && line) return { kind: "refused", why: j.why, line };
+    if (j?.type === "talk-front" && j.shell === false) return { kind: "front", shell: false };
+    if (j?.type === "talk-front" && j.shell === true && (j.why === "quit" || j.why === "plain") && line) return { kind: "front", shell: true, why: j.why, line };
+    return null;
   } catch { return null; }
 }

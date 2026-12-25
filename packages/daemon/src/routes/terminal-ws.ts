@@ -12,10 +12,14 @@ import {
   type TerminalSubscriber,
   type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
-import { TalkGate, TALK_WORDS, type TerminalMode } from "../terminal/talk-gate.js";
+import { TalkGate, talkLine, type TerminalMode } from "../terminal/talk-gate.js";
+import { inspectComposerInput } from "../domain/session-transport.js";
+import { thisMachineName } from "../domain/hosts/machine-name.js";
 import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
 
 const MAX_EARLY_TERMINAL_FRAMES = 32;
+/** How often an open Talk viewer's socket looks at what's in front of the pane (one tmux read). */
+const TALK_FRONT_MS = 3000;
 const MAX_EARLY_TERMINAL_FRAME_BYTES = 256 * 1024;
 
 type RelaySocket = { send(data: string | Uint8Array): void; close(code: number, reason: string): void };
@@ -197,6 +201,11 @@ export function registerTerminalWs(
       // `{"type":"geometry","cols":N,"rows":M}`. Terminal output is always a text frame, so the two can't be confused.
       // Without the flag, the frames on this socket are unchanged.
       const wantsGeometry = c.req.query("geometry") === "1";
+      // `?talk=1` opts this viewer in to Talk's lines as BINARY frames of UTF-8 JSON, drawn beside the terminal, not in it (an agent's
+      // redraw wiped a line written into the stream): `{"type":"talk","why","line"}` for refused input, and `{"type":"talk-front",
+      // "shell":bool,"why"?,"line"?}` when what's in front of the pane changes (an agent that quit leaves a view-only command line).
+      // Without the flag a refusal is a text line in the stream, as before.
+      const wantsTalk = c.req.query("talk") === "1";
       // `?host=<id>`: that seat is on a registered machine, so its own daemon serves this terminal through the relay.
       const hostParam = typeof c.req.query("host") === "string" ? c.req.query("host").trim() : "";
       if (hostParam && !resolvesToLocalHost(hostParam)) {
@@ -224,8 +233,13 @@ export function registerTerminalWs(
       // pre-populated CHAT frame every time attach is slower than the client.
       const earlyFrames: string[] = [];
       let earlyFrameBytes = 0;
-      // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter.
+      // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter; its lines name this machine.
       let talk: TalkGate | null = null;
+      let sendTalk: ((frame: Record<string, unknown>) => void) | null = null;
+      let frontTimer: ReturnType<typeof setTimeout> | null = null;
+      const settings = c.get("settingsStore") as { resolveOne?: (k: string) => { value: unknown; source: string } | undefined } | undefined;
+      const rigRepo = c.get("rigRepo") as { listUnarchivedRigNames?: () => string[] } | undefined;
+      const machineLabel = thisMachineName({ setting: () => (settings?.resolveOne?.("host.name") as never) ?? null, rigNames: () => rigRepo?.listUnarchivedRigNames?.() ?? [] }) ?? "this machine";
       // Input frames are judged and sent one at a time, in arrival order: the gate awaits a pane read, and frames aren't awaited by the
       // socket, so without this a later key could pass an earlier one (and the gate's line would be read out of order).
       let inputChain: Promise<void> = Promise.resolve();
@@ -245,7 +259,11 @@ export function registerTerminalWs(
             : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
           if (input && talk && modeNow() === "talk") {
             const d = await talk.admit(input);
-            if (!d.ok) { try { subscriber?.send(`\r\n${TALK_WORDS[d.why]}\r\n`); } catch { /* disconnected */ } return; }
+            if (!d.ok) {
+              if (sendTalk) sendTalk({ type: "talk", why: d.why, line: talkLine(d, machineLabel) });
+              else if (!d.quiet) { try { subscriber?.send(`\r\n${talkLine(d, machineLabel)}\r\n`); } catch { /* disconnected */ } }
+              return;
+            }
           }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] });
@@ -285,10 +303,16 @@ export function registerTerminalWs(
             };
           }
           subscriber = sub;
+          if (wantsTalk) sendTalk = (frame) => { try { ws.send(new TextEncoder().encode(JSON.stringify(frame))); } catch { /* closed socket */ } };
           // Async so a tmux without these reads (or one that throws) fails open inside the gate, never failing the frame.
           talk = new TalkGate({
             foreground: async () => (typeof tmux.getPaneCommand === "function" ? tmux.getPaneCommand(sessionName, true) : null),
             screen: async () => (typeof tmux.capturePaneContent === "function" ? tmux.capturePaneContent(sessionName, 20, undefined, true) : null),
+            composer: async () => {
+              if (typeof tmux.captureSessionComposerSnapshot !== "function") return null;
+              const input = inspectComposerInput(await tmux.captureSessionComposerSnapshot(sessionName));
+              return input.state === "empty" ? "" : input.state === "text" ? input.rows.join("\n") : null;
+            },
           });
           let b: TerminalSessionBroker;
           try {
@@ -315,6 +339,23 @@ export function registerTerminalWs(
             await handleFrame(b, next);
           }
           broker = b;
+          // What's in front of the pane, said when it changes (and once now), so the tab can say an agent quit before anyone types. Talk only:
+          // in Full terminal a shell in front takes keys as before. Read every few seconds while this socket is open.
+          if (sendTalk && talk) {
+            let said = "";
+            const look = async () => {
+              frontTimer = null;
+              if (closed || !talk || !sendTalk) return;
+              const f = modeNow() === "talk" ? await talk.front() : { shell: false as const };
+              if (closed) return;
+              if (f) {
+                const now = f.shell ? `shell:${f.why}` : "agent";
+                if (now !== said) { said = now; sendTalk(f.shell ? { type: "talk-front", shell: true, why: f.why, line: talkLine(f, machineLabel) } : { type: "talk-front", shell: false }); }
+              }
+              frontTimer = setTimeout(look, TALK_FRONT_MS);
+            };
+            void look();
+          }
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -340,6 +381,7 @@ export function registerTerminalWs(
 
         async onClose() {
           closed = true;
+          if (frontTimer) { clearTimeout(frontTimer); frontTimer = null; }
           if (attached && subscriber) {
             attached.detach(subscriber);
           }

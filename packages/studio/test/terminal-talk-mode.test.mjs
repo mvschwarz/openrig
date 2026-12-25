@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
 import { termModeInto } from "../web/places/agents/index.mjs";
+import { termConnection, talkFrame } from "../web/places/agents/term-socket.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
 
 async function world(t, extra = {}) {
@@ -15,6 +16,7 @@ async function world(t, extra = {}) {
     res.writeHead(200, { "content-type": "application/json" });
     if (req.url === "/api/terminal/mode" && req.method === "GET") return res.end(JSON.stringify({ ok: true, ...record }));
     if (req.url === "/api/terminal/mode" && req.method === "POST") { const b = JSON.parse(body); record = { mode: b.mode, by: b.by, at: "2026-12-25T08:00:00.000Z" }; return res.end(JSON.stringify({ ok: true, ...record })); }
+    if (req.url === "/api/gateway/connections") return res.end(JSON.stringify({ humans: [{ entityId: "maya", displayName: "Maya" }] }));
     res.end("{}");
   });
   await new Promise((r) => core.listen(0, "127.0.0.1", r)); t.after(() => core.close());
@@ -30,9 +32,9 @@ async function world(t, extra = {}) {
 
 test("reads Talk by default, and a change records who this request acts as (not a name the page sends), with Core's terminal token", async (t) => {
   const w = await world(t);
-  assert.deepEqual((await w.get()).body, { ok: true, mode: "talk", by: null, at: null, canChange: true });
+  assert.deepEqual((await w.get()).body, { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true });
   const r = await w.set({ mode: "full", by: "someone-else" });
-  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, mode: "full", by: "maya", at: "2026-12-25T08:00:00.000Z", canChange: true });
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true, mode: "full", by: "maya", byName: "Maya", at: "2026-12-25T08:00:00.000Z", canChange: true });
   const post = w.seen.find((x) => x.method === "POST");
   assert.equal(post.auth, "Bearer term-token");
   assert.deepEqual(JSON.parse(post.body), { mode: "full", by: "maya" });
@@ -46,19 +48,54 @@ test("a Studio that doesn't make changes reads the mode and can't change it", as
   assert.ok(!w.seen.some((x) => x.method === "POST"), "never reaches Core");
 });
 
-test("the Terminal tab's switch: Talk with Full terminal one click away; Full says who turned it on, with Back to Talk", async () => {
+test("the Terminal tab's switch: Talk | Full terminal; turning Full on asks in place first, back to Talk doesn't; Full says who and when", async () => {
   const slot = fakeEl({ innerHTML: "" });
-  let answer = { ok: true, mode: "talk", by: null, at: null, canChange: true };
+  const at = new Date(Date.now() - 3 * 60_000).toISOString();
+  let answer = { ok: true, mode: "talk", by: null, byName: null, at: null, canChange: true };
   const posts = [];
-  const ctx = { api: async (_u, o) => { if (o?.method === "POST") { posts.push(o.body); answer = { ok: true, mode: o.body.mode, by: "maya", at: "x", canChange: true }; } return answer; } };
+  const ctx = { workspace: "Mac mini", api: async (_u, o) => { if (o?.method === "POST") { posts.push(o.body); answer = { ok: true, mode: o.body.mode, by: "maya", byName: "Maya", at, canChange: true }; } return answer; } };
   const signal = new AbortController().signal;
+  const click = (sel, data = {}) => slot.onclick({ target: { closest: (q) => (q === sel ? { dataset: data, disabled: false } : null) } });
   await termModeInto(slot, ctx, signal);
-  assert.match(slot.innerHTML, /<span>Talk<\/span> <button class="or-link" type="button" data-tmode="full">Full terminal<\/button>/);
-  await slot.onclick({ target: { closest: () => ({ dataset: { tmode: "full" }, disabled: false }) } });
+  assert.match(slot.innerHTML, /role="group" aria-label="Terminal mode"><button type="button" data-tmode="talk" aria-pressed="true">Talk<\/button><button type="button" data-tmode="full" aria-pressed="false">Full terminal<\/button>/);
+  // Full asks first, naming this machine; Keep Talk sends nothing.
+  await click("[data-tmode]", { tmode: "full" });
+  assert.match(slot.innerHTML, /Turn on Full terminal for everyone using this Studio\? What's typed then runs on Mac mini as is\.<\/span> <button[^>]*data-tmode-on>Turn on<\/button> <button[^>]*data-tmode-keep>Keep Talk<\/button>/);
+  await click("[data-tmode-keep]");
+  assert.doesNotMatch(slot.innerHTML, /data-tmode-on/); assert.deepEqual(posts, []);
+  await click("[data-tmode]", { tmode: "full" });
+  await click("[data-tmode-on]");
   assert.deepEqual(posts, [{ mode: "full" }], "only the mode goes: who is the server's to say");
-  assert.match(slot.innerHTML, /Full terminal · turned on by maya<\/span> <button[^>]*data-tmode="talk">Back to Talk<\/button>/);
-  // Where this Studio makes no changes: the mode, no button.
+  assert.match(slot.innerHTML, /<span data-tmode-line>Full terminal · turned on by Maya, 3 minutes ago<\/span>/);
+  assert.match(slot.innerHTML, /data-tmode="full" aria-pressed="true"/);
+  // Back to Talk: no ask.
+  await click("[data-tmode]", { tmode: "talk" });
+  assert.deepEqual(posts, [{ mode: "full" }, { mode: "talk" }]);
+  // Where this Studio makes no changes: the mode in words, no switch.
   const ro = fakeEl({ innerHTML: "" });
-  await termModeInto(ro, { api: async () => ({ ok: true, mode: "talk", by: null, at: null, canChange: false }) }, signal);
+  await termModeInto(ro, { api: async () => ({ ok: true, mode: "full", by: "maya", byName: "Maya", at, canChange: false }) }, signal);
   assert.doesNotMatch(ro.innerHTML, /data-tmode/);
+  assert.match(ro.innerHTML, /Full terminal · turned on by Maya, 3 minutes ago/);
+});
+
+test("Talk's lines come as frames beside the terminal, never written into it: talkFrame reads Core's shapes, nothing else", () => {
+  const bytes = (o) => new TextEncoder().encode(typeof o === "string" ? o : JSON.stringify(o)).buffer;
+  assert.deepEqual(talkFrame(bytes({ type: "talk", why: "bang", line: "Talk doesn't send lines that start with !" })), { kind: "refused", why: "bang", line: "Talk doesn't send lines that start with !" });
+  assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: true, why: "quit", line: "The agent has quit…" })), { kind: "front", shell: true, why: "quit", line: "The agent has quit…" });
+  assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: false })), { kind: "front", shell: false });
+  for (const bad of [{ type: "talk", why: "other", line: "x" }, { type: "talk", why: "bang" }, { type: "talk-front", shell: true, why: "quit" }, { type: "geometry", cols: 80, rows: 24 }, "nope"]) {
+    assert.equal(talkFrame(bytes(bad)), null, JSON.stringify(bad));
+  }
+  // The socket hands them to onTalk and writes nothing to the terminal; geometry still goes to onGeometry.
+  let ws; const term = { written: [], options: {}, write(d) { this.written.push(d); }, onData() {}, focus() {}, blur() {} };
+  const heard = [], sizes = [];
+  termConnection({ connect: () => (ws = { readyState: 1, send() {}, close() {} }), term, typing: true, onState: () => {}, onGeometry: (c, r) => sizes.push([c, r]), onTalk: (f) => heard.push(f) });
+  ws.onopen();
+  ws.onmessage({ data: bytes({ type: "talk", why: "leave", line: "Talk doesn't send Ctrl-D…" }) });
+  ws.onmessage({ data: bytes({ type: "geometry", cols: 100, rows: 30 }) });
+  ws.onmessage({ data: "screen text" });
+  assert.deepEqual(heard, [{ kind: "refused", why: "leave", line: "Talk doesn't send Ctrl-D…" }]);
+  assert.deepEqual(sizes, [[100, 30]]);
+  assert.deepEqual(term.written, ["screen text"]);
+  assert.equal(ws.binaryType, "arraybuffer");
 });

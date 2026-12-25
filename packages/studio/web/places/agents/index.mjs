@@ -49,6 +49,10 @@ export { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, 
 import { STUCK_WORK, earlierAsks, foldEntries, guidanceWords, isGuidanceNotice, isOpenRigGuidance, isOpenRigNotice, isStuckWorkCheck, onlyRepeats, skillOf, stuckWorkWords } from "./fold.mjs";
 /** A socket path asking Core for the pane's size frames (?geometry=1), kept beside any query it already has. @param {string} p */
 const withGeometry = (p) => `${p}${p.includes("?") ? "&" : "?"}geometry=1`;
+/** This machine's terminal socket asks for Talk's lines as frames (Core routes/terminal-ws.ts ?talk=1; Studio's host passes the flag). */
+const withTalk = (p) => `${p}${p.includes("?") ? "&" : "?"}talk=1`;
+/** How long a Talk refusal stays in the hint box. */
+const TALK_LINE_MS = 8000;
 export const chatLabel = (m, name, mine = "You") => m.from === "me" ? (m.by === "you" ? "You" : m.byName ? m.byName : mine) : m.from === "other" ? `${m.handoff ? "Handoff from" : "From"} ${m.sender}` : name;
 export const when = (iso, now = new Date()) => {
   const d = new Date(iso); if (Number.isNaN(d.getTime())) return "";
@@ -1314,28 +1318,50 @@ const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this l
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
 // This machine's agent terminals: Talk (the default; Core refuses a "!" shell line, keys that leave the agent, and typing into a plain
-// terminal, each said in the terminal) or Full terminal. One setting for everyone admitted; anyone may change it where this Studio makes
-// changes, and it says who turned Full terminal on.
+// terminal, each said beside the terminal) or Full terminal. One setting for everyone admitted; anyone may change it where this Studio makes
+// changes, and it says who turned Full terminal on and when.
 export const TMODE = Object.freeze({
+  mode: "Terminal mode",
   talk: "Talk",
-  full: (/** @type {string | null} */ by) => `Full terminal${by ? ` · turned on by ${by}` : ""}`,
   toFull: "Full terminal",
-  toTalk: "Back to Talk",
+  full: (/** @type {string | null} */ by, /** @type {string} */ ago) => `Full terminal${by ? ` · turned on by ${by}${ago ? `, ${ago}` : ""}` : ""}`,
+  confirm: (/** @type {string} */ machine) => `Turn on Full terminal for everyone using this Studio? What's typed then runs on ${machine} as is.`,
+  turnOn: "Turn on",
+  keep: "Keep Talk",
   failed: "The terminal mode couldn't be changed just now.",
 });
 /** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
 export async function termModeInto(slot, ctx, signal) {
   if (!slot) return;
-  /** @param {any} m @param {string} [why] */
-  const draw = (m, why = "") => render(m?.ok ? html`<span>${m.mode === "full" ? TMODE.full(m.by ?? null) : TMODE.talk}</span>${m.canChange
-    ? html` <button class="or-link" type="button" data-tmode=${m.mode === "full" ? "talk" : "full"}>${m.mode === "full" ? TMODE.toTalk : TMODE.toFull}</button>` : nothing}${why ? html` <span class="warn">${why}</span>` : nothing}` : nothing, mount(/** @type {HTMLElement} */ (slot)));
+  const machine = (typeof ctx.workspace === "string" && ctx.workspace.trim()) || "this computer";
+  // Talk | Full terminal as the kit's segmented control where this Studio makes changes; turning Full on asks first, in place (what's typed
+  // then runs on the machine as is); back to Talk needs no ask. Where it makes no changes: the mode in words.
+  /** @param {any} m @param {{ why?: string, asking?: boolean }} [o] */
+  const draw = (m, { why = "", asking = false } = {}) => {
+    if (!m?.ok) { render(nothing, mount(/** @type {HTMLElement} */ (slot))); return; }
+    const full = m.mode === "full", by = m.byName ?? m.by ?? null;
+    const line = full ? html`<span data-tmode-line>${TMODE.full(by, m.at ? agoWords(m.at) : "")}</span>` : nothing;
+    const seg = html`<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TMODE.mode}><button type="button" data-tmode="talk" aria-pressed="${!full}">${TMODE.talk}</button><button type="button" data-tmode="full" aria-pressed="${full}">${TMODE.toFull}</button></div>`;
+    const ask = asking ? html`<span data-tmode-ask><span>${TMODE.confirm(machine)}</span> <button class="or-btn small" type="button" data-tmode-on>${TMODE.turnOn}</button> <button class="or-btn small ghost" type="button" data-tmode-keep>${TMODE.keep}</button></span>` : nothing;
+    render(m.canChange ? html`${seg} ${line}${ask}${why ? html` <span class="warn">${why}</span>` : nothing}` : html`<span>${full ? TMODE.full(by, m.at ? agoWords(m.at) : "") : TMODE.talk}</span>`,
+      mount(/** @type {HTMLElement} */ (slot)));
+  };
   let m = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { signal, fresh: true })).catch(() => null); if (signal.aborted) return;
   draw(m);
+  const change = async (/** @type {"talk" | "full"} */ to, /** @type {HTMLButtonElement | null} */ b) => {
+    if (b) b.disabled = true;
+    const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: to } })).catch(() => null); if (signal.aborted) return;
+    if (r?.ok) { m = r; draw(m); } else draw(m, { why: TMODE.failed });
+  };
   /** @type {HTMLElement} */ (slot).onclick = async (ev) => {
-    const b = /** @type {HTMLButtonElement | null} */ (/** @type {Element} */ (ev.target).closest?.("[data-tmode]")); if (!b) return;
-    b.disabled = true;
-    const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: b.dataset.tmode } })).catch(() => null); if (signal.aborted) return;
-    if (r?.ok) { m = r; draw(m); } else draw(m, TMODE.failed);
+    const t = /** @type {Element} */ (ev.target);
+    if (t.closest?.("[data-tmode-keep]")) { draw(m); return; }
+    const on = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode-on]")); if (on) { await change("full", on); return; }
+    const b = /** @type {HTMLButtonElement | null} */ (t.closest?.("[data-tmode]")); if (!b || !m?.ok) return;
+    const to = b.dataset.tmode === "full" ? "full" : "talk";
+    if (to === m.mode) return;
+    if (to === "full") { draw(m, { asking: true }); return; }
+    await change("talk", b);
   };
 }
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
@@ -1378,8 +1404,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // is the connection's line too (Connecting…): it's redrawn only while the connection is open (linked below). The LIVE line says LIVE only
   // while it's open.
   let open = !r.ws;
+  // Talk's line for what's in front of the pane (Core's talk-front frame): an agent that quit, or a plain terminal. While it's there the
+  // footer says it, not "You're typing into…" (the tab used to say the agent was waiting after it quit).
+  /** @type {string | null} */ let frontLine = null;
   const live = () => { const lv = el.querySelector("#tlive"); if (lv) render(liveTpl(a, asks, { live: open }), lv); };
-  const follow = () => { live(); if (open && tl) tl.textContent = idle(); };
+  const follow = () => { live(); if (open && tl) tl.textContent = frontLine ?? idle(); };
   follow(); document.addEventListener("agent-state", follow, { signal });
   Promise.resolve(needs).then((d) => { if (signal.aborted || !d) return; asks = asksFrom(d); ref = promptRef(d, a); follow(); });
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
@@ -1470,11 +1499,28 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
-    let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
+    let quietTried = false;
+    /** @type {any} */ let talkTimer = null;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
       // ?geometry=1 (home Core 0.7.30+ relays it from that machine's own Core, 0.7.23+). An older Core sends none: the 90-column note stays.
-      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : r.ws}`), term, typing,
+      connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${paired ? withGeometry(r.ws) : withTalk(r.ws)}`), term, typing,
+      // Talk's lines beside the terminal, never in it (an agent's redraw wiped them there): a refusal shows in the hint box for a while; a
+      // shell in front stays said there and in the footer until the agent is back. This machine's terminal only (a paired one keeps its
+      // machine's own lines in the stream).
+      onTalk: paired ? null : (f) => {
+        if (signal.aborted) return;
+        const tw = el.querySelector("#twatch"); if (!tw) return;
+        clearTimeout(talkTimer);
+        if (f.kind === "front") {
+          frontLine = f.shell ? f.line : null;
+          if (tl && open) tl.textContent = frontLine ?? idle();
+          if (frontLine) { render(html`<span data-talk-front>${frontLine}</span>`, tw); tw.hidden = false; } else if (tw.querySelector("[data-talk-front]")) tw.hidden = true;
+          return;
+        }
+        render(html`<span data-talk-line>${f.line}</span>`, tw); tw.hidden = false;
+        talkTimer = setTimeout(() => { if (signal.aborted) return; if (frontLine) render(html`<span data-talk-front>${frontLine}</span>`, tw); else tw.hidden = true; }, TALK_LINE_MS);
+      },
       onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
@@ -1500,7 +1546,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         tdown.style.display = "flex";
       },
     });
-    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
+    signal.addEventListener("abort", () => { clearTimeout(sizeTimer); clearTimeout(typeTimer); clearTimeout(talkTimer); ro?.disconnect(); conn.close(); term.dispose(); }, { once: true });
     return;
   }
   // No terminal socket on this Studio: Watch through the agent's own screen text, refreshed while the tab is open.

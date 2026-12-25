@@ -1859,6 +1859,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (list && list.length === 1) return { id: list[0].id, source: "only" };
     return { id: null, source: null };
   };
+  // A person's name as Core knows them (People), for a line that says who did something; null when unknown or not a person here.
+  const personName = async (/** @type {string | null} */ id) => (id ? (await humans().catch(() => null))?.find((h) => h.id === id)?.name ?? null : null);
   // A pick carries a short tag ("local": the one local viewer) and applies only under that tag; an older untagged pick applies too.
   const PICK_TAG = createHash("sha256").update("studio-pick\nlocal").digest("hex").slice(0, 16);
   /** This browser's Viewing as pick (the view cookie), or back to its default (null): the one place the cookie is written (People's Add me
@@ -3072,7 +3074,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/studio/terminal/mode" && req.method === "GET") {
         const r = await daemon("/api/terminal/mode");
         const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: typeof r.body.by === "string" ? r.body.by : null, at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+        const by = typeof r.body?.by === "string" ? r.body.by : null;
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by, byName: await personName(by), at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
           : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
       }
       if (p === "/api/studio/terminal/mode" && req.method === "POST") {
@@ -3083,7 +3086,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const by = (await actorOf(req)).id;
         const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
         const ok = r.status === 200 && r.body?.ok === true;
-        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, at: r.body.at ?? null, canChange: true }
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, byName: await personName(r.body.by ?? null), at: r.body.at ?? null, canChange: true }
           : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
@@ -3734,8 +3737,10 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       }
     }
     // The pane's size: a viewer that asked for it (?geometry=1, as a paired terminal does) gets Core's geometry frames, which Core's
-    // relay brings back from the machine the pane is on. Only that one flag passes; nothing else of the page's query reaches Core.
+    // relay brings back from the machine the pane is on. Only that flag (and talk=1, below) passes; nothing else of the page's query reaches Core.
     if (new URL(req.url, "http://x").searchParams.get("geometry") === "1") target += `${target.includes("?") ? "&" : "?"}geometry=1`;
+    // Talk's lines as frames beside the terminal (?talk=1, routes/terminal-ws.ts): the one other flag that passes.
+    if (new URL(req.url, "http://x").searchParams.get("talk") === "1") target += `${target.includes("?") ? "&" : "?"}talk=1`;
     const key = String(req.headers["sec-websocket-key"] ?? ""); if (!/^[A-Za-z0-9+/=]{16,40}$/.test(key)) return refuse(socket, 400, "Bad Request");
     // The socket may have gone while the roster was read; never open an upstream for it.
     if (socket.destroyed) return;
