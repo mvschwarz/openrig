@@ -35,7 +35,7 @@ export function wsInputFilter({ allow, onDrop = () => {}, onBad = () => {}, max 
   const bad = (why) => { throw new Error(why); };
   async function drain() {
     for (;;) {
-      if (buf.length < 2) return;
+      if (dead || buf.length < 2) return;
       const b0 = buf[0], b1 = buf[1], fin = (b0 & 0x80) !== 0, opcode = b0 & 0x0f, masked = (b1 & 0x80) !== 0;
       if ((b0 & 0x70) !== 0) bad("reserved bits");
       if (!masked) bad("an unmasked client frame");
@@ -59,9 +59,14 @@ export function wsInputFilter({ allow, onDrop = () => {}, onBad = () => {}, max 
       if (!fin) continue;
       const whole = Buffer.concat(msg.parts), { raws, opcode: op } = msg;
       msg = null;
-      if (await allow(whole, op)) for (const r of raws) t.push(r);
+      const ok = await allow(whole, op);
+      // Revoked while it was being decided (the sign-in ended): nothing that hadn't crossed yet goes on.
+      if (dead) return;
+      if (ok) for (const r of raws) t.push(r);
       else onDrop(whole);
     }
   }
+  /** The session ended: from now on nothing goes on, a message still being decided included, whatever the browser is still told. */
+  t.revoke = () => { dead = true; buf = Buffer.alloc(0); msg = null; };
   return t;
 }

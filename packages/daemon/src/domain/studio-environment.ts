@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { StudioStaysOff } from "./studio-startup.js";
 
@@ -47,6 +48,8 @@ export async function checkDoorModule(file: string, uid: number | undefined = pr
   try { real = await fs.realpath(file); } catch { return { ok: false, why: `the door module ${file} can't be read` }; }
   const st = await fs.stat(real).catch(() => null);
   if (!st || !st.isFile()) return { ok: false, why: `the door module ${file} isn't a regular file` };
+  // A file this process can't read (mode 000, say) passes the checks above and then fails to load: refused here, by the same words.
+  if (!(await fs.access(real, fsConstants.R_OK).then(() => true, () => false))) return { ok: false, why: `the door module ${file} can't be read` };
   const warnings: string[] = [];
   if (st.mode & 0o002) warnings.push(`the door module ${file} is writable by every user on this computer`);
   if (uid !== undefined && st.uid !== uid && st.uid !== 0) warnings.push(`the door module ${file} belongs to another user`);

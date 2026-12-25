@@ -71,3 +71,17 @@ test("what isn't a client frame ends the socket: unmasked, a reserved opcode, a 
   await new Promise((res) => f.write(frame("y".repeat(100)), res)); await new Promise((res) => setImmediate(res));
   assert.equal(f.destroyed, true, "over the cap");
 });
+
+test("revoked while a message is being decided (the sign-in ended): it never goes on, and nothing after it does", async () => {
+  let decide; const pending = new Promise((r) => { decide = r; });
+  const out = [], f = wsInputFilter({ allow: () => pending });
+  f.on("data", (c) => out.push(c)); f.on("error", () => {});
+  f.write(frame({ type: "text", text: "rm -rf build" }));
+  await new Promise((r) => setImmediate(r));
+  f.revoke();
+  decide(true);
+  await new Promise((r) => setImmediate(r));
+  f.write(frame({ type: "text", text: "after" }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(Buffer.concat(out).length, 0, "nothing reached the upstream");
+});

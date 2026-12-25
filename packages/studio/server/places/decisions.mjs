@@ -225,10 +225,14 @@ export async function handle(req, res, args) {
 /** Who decided, as an id: the verified actor's when the host sent the split, else the viewed person's (a Change once recorded the
  *  VIEWED person's id beside the actor's name), else the address it was written as. */
 function actorIdOf(viewer, person, actor) { return viewer?.actorEntityId || (viewer?.actorLocal === false ? null : person?.entityId) || actor; }   // behind a door the view never acts
+/** Someone a door admitted who has no person and no email here. */
+export const DOOR_SOMEONE = "Someone signed in to this Studio";
 /** Who decided: the verified actor's name when the host sent the split; someone with no person of their own here, by the email they
  *  signed in with; else the viewed person's. */
 function nameOf(viewer, person, actedBy) {
   if (!viewer?.actorEntityId && typeof actedBy === "string" && actedBy.includes("@") && !actedBy.endsWith("@host")) return actedBy;
+  // Behind a door the view never names who acted: someone admitted with no person and no email here is said as that, never the viewed person.
+  if (viewer?.actorLocal === false && !viewer?.actorEntityId) return DOOR_SOMEONE;
   const id = viewer?.actorEntityId || person?.entityId;
   return (id && viewer?.people?.find((h) => h.id === id)?.name) || (id && id === person?.entityId ? person.name : null) || id || "Someone at this computer";
 }

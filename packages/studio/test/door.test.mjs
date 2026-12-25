@@ -395,10 +395,11 @@ test("the door file cases, as Core checks them: what can't be used stops the hos
     if (c.link) { const l = path.join(d, "link.mjs"); fs.symlinkSync(file, l); file = l; }
     const owner = c.missing || c.directory ? 0 : fs.statSync(file).uid;
     if (c.owner === "other" && owner === 0) continue;   // root's file is always accepted
+    if (c.unreadable && process.getuid?.() === 0) continue;   // root reads any file
     const warned = [];
     const run = () => checkDoorFile(file, { uid: c.owner === "other" ? owner + 1 : owner, warn: (line) => warned.push(line) });
     try {
-      if (!c.ok) { assert.throws(run, new RegExp(c.why.replace(/'/g, "'")), c.name); continue; }
+      if (!c.ok) { assert.throws(run, (e) => String(e?.message).includes(c.why), c.name); continue; }
       const real = run();
       assert.equal(real, fs.realpathSync(file), c.name);
       assert.equal(warned.length, c.warnings.length, `${c.name}: ${JSON.stringify(warned)}`);
@@ -568,4 +569,26 @@ test("behind a door, the Viewing as pick never decides who a write goes as", asy
   const v = { entityId: "ada", viewEntityId: "ada", actorEntityId: null, actorSession: null, people: [{ id: "ada", name: "Ada" }] };
   assert.equal(senderOf({ ...v, actorLocal: false, admittedEmail: "visitor@example.test" }).actor, "human@host");
   assert.equal(senderOf({ ...v, actorLocal: false, admittedEmail: "visitor@example.test" }).actedBy, "visitor@example.test");
+});
+
+test("holdSession: an exp further off than a timer can wait (about 24.8 days) waits in steps and closes only once it has passed", async (t) => {
+  const a = await pair();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = Date.parse("2026-12-25T00:00:00Z");
+  const day = 86_400_000, exp = (clock + 30 * day) / 1000;
+  assert.equal(holdSession(a.server, { exp }, () => clock), true);
+  clock += 2 ** 31 - 1; t.mock.timers.tick(2 ** 31 - 1);
+  assert.equal(a.server.destroyed, false, "still signed in at about 24.8 days");
+  clock = exp * 1000 + 1; t.mock.timers.tick(30 * day - (2 ** 31 - 1) + 1);
+  t.mock.timers.reset();
+  for (let i = 0; i < 20 && !a.server.destroyed; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(a.server.destroyed, true, "closed once exp passed");
+});
+
+test("holdSession: the moment the sign-in ends, the socket says so to whatever filters its input (openrig-revoked), before the grace ends", async () => {
+  const a = await pair();
+  let revoked = 0; a.server.on("openrig-revoked", () => { revoked++; });
+  a.server.write(WS_HEAD);
+  held(a.server, 5000)({ code: 4001, reason: "sign-in expired" });
+  assert.equal(revoked, 1);
 });

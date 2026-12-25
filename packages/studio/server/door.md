@@ -30,7 +30,7 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 
 | Key | What it does |
 |---|---|
-| `door` | Required. The absolute path of the door module. It must be a regular file (links are resolved), not writable by every user, owned by the daemon's user or root, in a folder not writable by every user. |
+| `door` | Required. The absolute path of the door module. It must be a regular file the daemon's user can read (links are resolved); anything else keeps Studio off. Its owner and modes only warn, once, and Studio runs: a module another user (not root) owns, one every user can write, or one in a folder every user can write (not a sticky one). Keep it owned by root or the daemon's user and not writable by others. |
 | `port` | Optional. A stable loopback port for the UI, from 1024 to 65535: the endpoint your tunnel or proxy points at. Without it OpenRig chooses a port, saves it and keeps it while it's free, but moves it if it's taken; a declared port never moves, and if it's taken Studio stays off and says so. Studio still listens on 127.0.0.1 only. |
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |

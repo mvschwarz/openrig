@@ -264,6 +264,16 @@ test("Change and Retire need no pick: anyone admitted retires, recorded by who t
   assert.ok(core.posts.length > before);
 });
 
+test("behind a door, someone admitted with no person and no email who views as Maya: the decision never names Maya", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  const visitor = { owner: true, entityId: "maya", viewEntityId: "maya", name: "Maya", people: [{ id: "maya", name: "Maya" }], actorEntityId: null, actorSession: null, actorLocal: false };
+  const r = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/retire`, body: { viewKey: "maya" }, who: visitor });
+  assert.equal(r.code, 200, JSON.stringify(r.body));
+  assert.equal(r.body.decision.retiredBy, "Someone signed in to this Studio");
+  assert.notEqual(r.body.decision.retiredBy, "Maya");
+});
+
 // Keep Studio light on the daemon: Work's count reads no actions, and screens within CACHE_MS share one set of reads.
 test("light on the daemon: the count reads only the list; screens share the reads; a write drops the cache", async () => {
   const core = fakeCore(), cfg = cfgOf();

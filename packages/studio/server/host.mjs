@@ -397,6 +397,8 @@ export function checkDoorFile(file, { uid = process.getuid?.(), fsi = fs, warn =
   let real; try { real = fsi.realpathSync(file); } catch { bad("can't be read"); }
   const st = fsi.statSync(real);
   if (!st.isFile()) bad("isn't a regular file");
+  // A file this process can't read (mode 000, say) would pass the checks above and then fail to load: refused here, as Core refuses it.
+  try { fsi.accessSync(real, fs.constants.R_OK); } catch { bad("can't be read"); }
   const say = (why) => warn(`[studio] warning: the door ${file} ${why}`);
   if (st.mode & 0o002) say("is writable by every user on this computer");
   if (uid !== undefined && st.uid !== uid && st.uid !== 0) say("belongs to another user");
@@ -475,7 +477,10 @@ export function holdSession(socket, principal, now = Date.now, { graceMs } = {})
   if (!hasExp && !holds) return true;
   const close = closeWithFrame(socket, { graceMs });
   if (hasExp) {
-    const t = setTimeout(() => close(EXPIRED), Math.min(left, 2 ** 31 - 1));
+    // A timer holds at most 2^31-1 ms (about 24.8 days): a later exp waits in steps, and closes only once exp has passed.
+    let t;
+    const wait = () => { const rest = Number(principal.exp) * 1000 - now(); if (rest <= 0) { close(EXPIRED); return; } t = setTimeout(wait, Math.min(rest, 2 ** 31 - 1)); };
+    t = setTimeout(wait, Math.min(left, 2 ** 31 - 1));
     socket.once("close", () => clearTimeout(t));
   }
   if (holds) {
@@ -3961,6 +3966,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       };
       filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
       filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+      socket.once("openrig-revoked", () => filter?.revoke?.());   // the sign-in ended: input still being decided doesn't reach Core
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -3972,6 +3978,7 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
         const machineId = t.machine.id, seatId = t.seat;
         filter = wsInputFilter({ allow: async (payload) => (await typing(machineId, seatId, { stale: true }).catch(() => "unknown")) === "on" || watchFrame(payload) });
         filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
+        socket.once("openrig-revoked", () => filter?.revoke?.());
       }
     }
     // The pane's size: a viewer that asked for it (?geometry=1, as a paired terminal does) gets Core's geometry frames, which Core's

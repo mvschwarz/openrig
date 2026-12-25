@@ -239,8 +239,11 @@ export class StudioStaysOff extends Error {
  *  studio.json serverHooks is accepted only when it is that same module (`door`, a real path). Any other, or one with no environment
  *  file, was never checked: Studio stays off rather than run an unchecked admission (the SDK reads studio.json's before Core's). */
 export async function serverHooksRefusal(studioJson: string, serverHooks: unknown, door?: string): Promise<StudioStaysOff | undefined> {
-  if (typeof serverHooks !== "string" || !serverHooks.trim()) return undefined;
-  if (door) {
+  // Behind a door, any serverHooks value but the door itself is refused, an empty or false one too: the SDK reads studio.json's
+  // serverHooks before Core's STUDIO_SERVER_HOOKS (config?.serverHooks ?? env), so "", false or 0 would put the SDK on local-owner admission.
+  if (serverHooks === undefined || serverHooks === null) return undefined;
+  if (!door && (typeof serverHooks !== "string" || !serverHooks.trim())) return undefined;
+  if (door && typeof serverHooks === "string" && serverHooks.trim()) {
     const named = path.resolve(path.dirname(studioJson), serverHooks.replace(/^~(?=\/)/, process.env.HOME ?? "~"));
     if (await fs.realpath(named).then(real => real === door, () => false)) return undefined;
   }
@@ -260,7 +263,9 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   const initialConfigFile = path.join(runtimeDir, "initial-studio.json");
   const uiConfigFile = path.join(runtimeDir, "studio-ui.json");
   let preferred: number | undefined;
-  try {
+  // A port the environment file declares wins (helperPorts' fixed port), so the saved one isn't read: a declared 65535, saved by the
+  // last start, would otherwise fail the saved pair's check (its partner port would be 65536) and keep Studio off.
+  if (options.environmentFile?.port === undefined) try {
     const saved = JSON.parse(await fs.readFile(uiConfigFile, "utf8")) as { port?: unknown };
     if (!Number.isInteger(saved.port) || Number(saved.port) < 1 || Number(saved.port) >= 65535) {
       throw new Error("Saved Studio UI port is not usable; inspect the existing runtime config.");

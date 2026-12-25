@@ -147,3 +147,18 @@ test("saved, but the read again fails: the answer says so (unread), never an old
   const r = await (await s.post("/api/places/settings/set", { key: "ui.timezone", value: "Europe/Berlin" })).json();
   assert.deepEqual(r, { ok: true, unread: true }); assert.equal(core.state["ui.timezone"], "Europe/Berlin");
 });
+
+test("the setting that chooses this Studio's door is the operator's: never editable in Studio, and a change or reset from Studio is refused", async () => {
+  const doorEntry = { key: "studio.environment_file", group: "studio", value: "/etc/openrig/studio-environment.json", source: "file", visibility: "shown", writeRoute: true, type: "string" };
+  assert.equal(editable(doorEntry), false);
+  assert.equal(entryOf(doorEntry).edit, undefined);
+  const { change } = await import("../server/places/settings.mjs").then((m) => ({ change: m.default }));
+  const sent = [];
+  const daemon = { get: async () => ({ status: 200, body: { entries: [doorEntry] } }), post: async (...a) => { sent.push(a); return { status: 200, body: { ok: true } }; }, del: async (...a) => { sent.push(a); return { status: 200, body: { ok: true } }; } };
+  for (const at of ["/set", "/reset"]) {
+    let out; const json = (code, body) => { out = { code, body }; };
+    await change({ method: "POST" }, {}, { path: at, daemon, json, cfg: { writes: true, door: "/x/door.mjs" }, readBody: async () => JSON.stringify({ key: "studio.environment_file", value: "/tmp/mine.json" }) });
+    assert.equal(out.code, 403, at); assert.match(out.body.why, /set on its computer/);
+  }
+  assert.deepEqual(sent, [], "nothing reached Core");
+});

@@ -4,6 +4,7 @@
     { "name": "a readable regular file of this user's", "file": "644", "dir": "755", "owner": "self", "ok": true, "warnings": [] },
     { "name": "a file that isn't there", "missing": true, "ok": false, "why": "can't be read" },
     { "name": "a folder, not a file", "directory": true, "ok": false, "why": "isn't a regular file" },
+    { "name": "a file this user can't read", "file": "000", "dir": "755", "owner": "self", "unreadable": true, "ok": false, "why": "can't be read" },
     { "name": "a file every user can write", "file": "666", "dir": "755", "owner": "self", "ok": true, "warnings": ["writable by every user"] },
     { "name": "another user's file", "file": "644", "dir": "755", "owner": "other", "ok": true, "warnings": ["belongs to another user"] },
     { "name": "a file in a folder every user can write", "file": "644", "dir": "777", "owner": "self", "ok": true, "warnings": ["folder"] },

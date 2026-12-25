@@ -642,6 +642,12 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
   : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
+/** Who acted, by name, for the records that keep a name (a workstream's createdBy, editedBy and retiredBy; a recovery card's dismissal):
+ *  who acted beside the write (actedBy), else the verified actor's own person, by name (else the email they signed in with), else, on
+ *  the local route only, the viewed person. Behind a door the view never names who acted. @param {any} viewer @param {any} c */
+export const actorName = (viewer, c) => c.actedBy
+  ?? (viewer?.actorEntityId ? viewer.people?.find((/** @type {any} */ h) => h?.id === viewer.actorEntityId)?.name ?? viewer.admittedEmail ?? viewer.actorEntityId : null)
+  ?? (c.door ? null : c.person?.name ?? null);
 /** The address a write on `it` goes as: the actor, else the item's own person, else the viewed person (never behind a door, where the
  *  view doesn't decide who acts), else Core's person at the terminal.
  *  @param {any} c @param {any} [it] @returns {string} */
@@ -1079,7 +1085,7 @@ export async function handle(req, res, args) {
   if (sub === "recovery-dismiss") {
     if (c.canWrite === false) return json(res, 403, { ok: false, why: "This Studio is read-only, so nothing was dismissed." });
     if (typeof body.id !== "string" || !body.id.startsWith("recovery:") || typeof args?.dismissRecovery !== "function") return json(res, 400, { ok: false, why: "That isn't a card Studio can dismiss." });
-    const r = args.dismissRecovery(body.id, c.actedBy ?? c.person?.name ?? null);
+    const r = args.dismissRecovery(body.id, actorName(viewer, c));
     return json(res, r.ok ? 200 : 409, r);
   }
   if (sub === "layer") {
@@ -1101,7 +1107,7 @@ export async function handle(req, res, args) {
     const cov = coversOf(body); if (cov.why) return json(res, 400, { ok: false, why: cov.why });
     const fl = fieldsOf(body); if (fl.why) return json(res, 400, { ok: false, why: fl.why });
     const by = typeof body.by === "string" && WS_SEAT.test(body.by) ? body.by : null;
-    const stamp = { editedAt: new Date().toISOString(), editedBy: c.actedBy ?? c.person?.name ?? null, ...(by ? { askedBy: by } : {}) };
+    const stamp = { editedAt: new Date().toISOString(), editedBy: actorName(viewer, c), ...(by ? { askedBy: by } : {}) };
     let status = 409;
     if (sub === "workstreams/retire") {
       // Retired: it leaves the registry; its code is never used again, so its Needs you numbers stay its own. Rows tagged with it keep the tag.
