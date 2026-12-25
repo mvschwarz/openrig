@@ -337,6 +337,8 @@ export default function createNetwork(cfg, deps = {}) {
         const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
         const checked = s.presence?.checkIn?.lastCheckInAt;
         agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+          // The network's default Advisor, as core.mjs carries it (rig_team's defaultAdvisor: true only).
+          ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
           checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
           connection: CAVEAT_STATES[s.caveat] ?? null,
           // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.

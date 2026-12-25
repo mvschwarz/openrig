@@ -792,6 +792,8 @@ export function projectNetworkAgents(list) {
     ...(typeof a.unavailable === "string" && a.unavailable ? { unavailable: a.unavailable.slice(0, 300) } : {}),
     ...(iso(a.disconnectedAt) ? { disconnectedAt: iso(a.disconnectedAt) } : {}),
     ...(iso(a.connectedAt) ? { connectedAt: iso(a.connectedAt) } : {}),
+    // The network's default Advisor (the network module, from the hub's rig_team): its Agents row adds the mark.
+    ...(a.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
   }));
 }
 

@@ -351,6 +351,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
       if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
       agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
+        // The network's default Advisor (the hub's rig_team says defaultAdvisor: true): Agents marks its row (locations.mjs). A hub without
+        // the field marks nobody.
+        ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
         checkedInAt: iso(checked), connection: connectionOf(s), label: text(s.label, 200) || null,
         capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
         useWhen: text(s.useWhen, 300) || null, caveat: text(s.caveat, 300) || null, lastCallAt: iso(s.presence?.lastCallAt),

@@ -277,7 +277,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
       : html`<span class="or-tree-item" data-view-only title=${r.title ?? r.text}>${inner}</span>`}</div>`;
   };
   const seatRow = (/** @type {number} */ level, /** @type {import("./locations.mjs").Row} */ r, meta = "", spacer = true) => row(level, { key: `a:${r.id}`, toggle: spacer ? null : undefined,
-    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : meta, dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
+    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : withMark(r, meta), dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
     // A network agent's tooltip is its name and its address.
     ...(r.viewOnly ? { title: LWORDS.seenThrough } : r.address ? { title: `${r.name} · ${r.address}` } : {}) });
   const found = search(model, query);
@@ -464,6 +464,8 @@ export function firstAction(model, lead) {
   return { kind: "talk", id: best.r.id, name: String(best.r.name), team: best.team, rig: best.rig };
 }
 
+/** A row's line with the network's default Advisor's mark after it ("Mac mini · default Advisor"); any other row's as it is. */
+const withMark = (/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ meta) => (r.defaultAdvisor === true ? [meta, LWORDS.defaultMark].filter(Boolean).join(" · ") : meta);
 /** A card's meta line: "<App> · <rig> · <location>", or a network agent's "<App> · <whose> chat agent" / "· on the internet". */
 export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
   const app = appName(r.app);
@@ -474,7 +476,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   if (r.net) {
     const whose = r.whose === "yours" ? "yours" : r.whose === "shared" ? "shared" : r.whose ? `${r.whose}'s` : "";
     const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
-    return [app, what].filter(Boolean).join(" · ");
+    return [app, what, r.defaultAdvisor === true ? LWORDS.defaultMark : ""].filter(Boolean).join(" · ");
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
   // hosted · General team" on the card while the header read "Claude Code · General team").

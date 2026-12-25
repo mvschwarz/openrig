@@ -23,7 +23,7 @@ export const ACTIVE_MS = 10 * 60_000;
 export const KERNEL_RIG = "kernel";
 export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
-  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", notReachable: "not reachable", stillReading: "still reading",
+  hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", defaultMark: "default Advisor", notReachable: "not reachable", stillReading: "still reading",
   // A machine read last time but not now.
   staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Couldn't read ${name} at the last check. Showing what it had at ${t}.`,
   // A machine its primary reaches, "<name> · through <primary>", and "as of <time>" when it's stale.
@@ -178,7 +178,7 @@ export function stateOf(s, now = Date.now()) {
 /**
  * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
  *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
- *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
+ *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, defaultAdvisor?: boolean, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
  *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
@@ -399,7 +399,9 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const tell = (nameCount.get(base) ?? 0) < 2 ? "" : a.connection === "disconnected" ? ` · ${disconnectedWhen(a.disconnectedAt ?? last)}`
       : typeof a.tellApart === "string" && a.tellApart ? ` · ${a.tellApart}` : "";
     // Keyed by its id (net:<id>, its connection's), with its address for the card to show under the name.
-    const r = { id: `net:${a.id}`, ...(shownAddress(a.address) ? { address: a.address } : {}), ...(where === "elsewhere" ? { place: otherPlaceOf(a) } : {}), name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
+    const r = { id: `net:${a.id}`, ...(shownAddress(a.address) ? { address: a.address } : {}), ...(where === "elsewhere" ? { place: otherPlaceOf(a) } : {}),
+      // The network's default Advisor (Settings' choice, the hub's defaultAdvisor): the row says so after where it runs; its name stays its name.
+      ...(a.defaultAdvisor === true ? { defaultAdvisor: true } : {}), name: base + tell, app, rig: "", pod: "", loc: where, kind: st.kind,
       cls: st.cls, words: st.words, line: st.line, needsMe: false, stuck: false, says: "", log: [], ask: "", askText: "", terminal: false, conversation: true, net: true, whose, last,
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),

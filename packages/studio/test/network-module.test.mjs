@@ -902,3 +902,11 @@ test("Sent: a request recorded with this workspace's own seat's connection, at a
     ["to-twin", "lead on the second computer", twin, false],
   ]);
 });
+
+test("the network's default Advisor (rig_team defaultAdvisor: true) is carried; anything but true isn't", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => s.session === LEAD ? { ...s, defaultAdvisor: true } : s.session === TOMAS ? { ...s, defaultAdvisor: "yes" } : s) };
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  const r = await createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {} }).agents();
+  assert.equal(r.agents.find((a) => a.name === "lead").defaultAdvisor, true);
+  assert.equal(r.agents.filter((a) => "defaultAdvisor" in a).length, 1, "only the real true");
+});

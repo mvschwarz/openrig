@@ -1099,3 +1099,16 @@ test("the module has one send, by id; Core's address codes on it keep the send's
   assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
   assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });
+
+// The network's default Advisor (the hub's rig_team entry says defaultAdvisor: true): carried to Agents, which marks its row. The name
+// stays the agent's name; only a real true is the default, and a hub that doesn't send the field marks nobody.
+test("the network's default Advisor: the module carries defaultAdvisor only when the hub says true; the name is unchanged", async () => {
+  const OTHER = "advisor-lead@kernel@host-5e6f7a8b";
+  const team = { ...TEAM, seats: [entry(ANSWERER, "Advisor", { connection: "con_adv", runsOn: { machine: "Studio desk" }, defaultAdvisor: true }),
+    entry(OTHER, "Advisor", { connection: "con_adv2", runsOn: { machine: "Attic" }, defaultAdvisor: "yes" })] };
+  const r = await createCoreNetwork({}, fakeCore({ team }).deps).agents();
+  assert.deepEqual(r.agents.map((a) => [a.place, a.defaultAdvisor === true, "defaultAdvisor" in a]), [["Studio desk", true, true], ["Attic", false, false]]);
+  assert.ok(r.agents.every((a) => !/default/i.test(a.name)), "the mark is the row's, never the agent's name");
+  const plain = await createCoreNetwork({}, fakeCore().deps).agents();
+  assert.ok(!plain.agents.some((a) => "defaultAdvisor" in a));
+});
