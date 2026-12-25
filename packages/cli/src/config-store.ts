@@ -135,6 +135,7 @@ export interface RiggedConfig {
     readinessTimeoutSeconds: number;
     codex: {
       hooksEnabled: boolean;
+      prereviewWindowSeconds: number;
     };
   };
   // Slice 27 — Claude auto-compaction policy. Operator-configurable
@@ -374,6 +375,7 @@ const DEFAULTS = {
     readinessTimeoutSeconds: 30,
     codex: {
       hooksEnabled: true,
+      prereviewWindowSeconds: 0,
     },
   },
   // Slice 27 — opt-in default-off. Threshold default 80% per spec.
@@ -579,6 +581,8 @@ export const VALID_KEYS = [
   "feed.subscriptions.audit_log",
   // plugin-primitive Phase 3a slice 3.5 — Codex feature flag.
   "runtime.codex.hooks_enabled",
+  // Opt-in Codex PermissionRequest pre-review window; off by default (0..120 whole seconds).
+  "runtime.codex.prereview_window_seconds",
   "runtime.readiness_timeout_seconds",
   // Slice 27 — Claude auto-compaction policy. SC-29 EXCEPTION #10:
   // 8 ConfigStore keys (lockstep with daemon SETTINGS_VALID_KEYS).
@@ -748,6 +752,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   // Net-new key post-rename: OPENRIG_X primary only per the 5-key
   // boundary doctrine (no RIGGED_X legacy on net-new keys).
   "runtime.codex.hooks_enabled": { primary: "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED" },
+  "runtime.codex.prereview_window_seconds": { primary: "OPENRIG_RUNTIME_CODEX_PREREVIEW_WINDOW_SECONDS" },
   "runtime.readiness_timeout_seconds": { primary: "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS" },
   // Slice 27 — Claude auto-compaction policy. OPENRIG_X primary only
   // (net-new keys, no legacy).
@@ -886,6 +891,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "feed.subscriptions.progress": ["feed", "subscriptions", "progress"],
   "feed.subscriptions.audit_log": ["feed", "subscriptions", "auditLog"],
   "runtime.codex.hooks_enabled": ["runtime", "codex", "hooksEnabled"],
+  "runtime.codex.prereview_window_seconds": ["runtime", "codex", "prereviewWindowSeconds"],
   "runtime.readiness_timeout_seconds": ["runtime", "readinessTimeoutSeconds"],
   "policies.claude_compaction.preparation_root": ["policies", "claudeCompaction", "preparationRoot"],
   "policies.claude_compaction.enabled": ["policies", "claudeCompaction", "enabled"],
@@ -1157,6 +1163,15 @@ export function ignoredOriginEntries(raw: string): string[] {
 function coerceValue(key: ValidKey, raw: string, workspaceRoot: string): string | number | boolean {
   const defaultVal = getDefaultValue(key, workspaceRoot);
   if (typeof defaultVal === "number") {
+    // This key caps rather than rejects an out-of-range whole number, so a person (or a seat
+    // launched with a hand-set env var) who overshoots the window gets the longest/shortest
+    // window instead of a failed write.
+    if (key === "runtime.codex.prereview_window_seconds") {
+      if (!/^-?\d+$/.test((raw ?? "").trim())) {
+        throw new Error(`Invalid value for ${key}: must be a whole number of seconds, got "${raw}"`);
+      }
+      return Math.min(120, Math.max(0, parseInt(raw, 10)));
+    }
     const n = parseInt(raw, 10);
     if (isNaN(n)) throw new Error(`Invalid value for ${key}: expected a number, got "${raw}"`);
     return n;
@@ -1285,6 +1300,13 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "runtime.readiness_timeout_seconds": (raw, coerced) => {
     if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 1 || coerced > 600) {
       throw new Error(`Invalid value for runtime.readiness_timeout_seconds: must be an integer in [1, 600], got "${raw}"`);
+    }
+  },
+  // Range is clamped in coerceValue, not rejected here - this only guards the file-read path
+  // (a hand-edited config.json) against a value of the wrong shape entirely.
+  "runtime.codex.prereview_window_seconds": (_raw, coerced) => {
+    if (typeof coerced !== "number" || !Number.isInteger(coerced)) {
+      throw new Error("Codex pre-review window must be a whole number of seconds");
     }
   },
   // tmux trims a full pane by a tenth of the limit, so 2000 keeps the 1000-row transcript window.
@@ -1706,6 +1728,7 @@ export class ConfigStore {
         readinessTimeoutSeconds: v("runtime.readiness_timeout_seconds") as number,
         codex: {
           hooksEnabled: v("runtime.codex.hooks_enabled") as boolean,
+          prereviewWindowSeconds: v("runtime.codex.prereview_window_seconds") as number,
         },
       },
       policies: {

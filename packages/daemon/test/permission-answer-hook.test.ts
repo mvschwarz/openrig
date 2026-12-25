@@ -1,7 +1,7 @@
 // The openrig-core plugin's permission-answer hook (Claude Code PermissionRequest, slice 15), with its daemon calls faked:
 // it waits only when OpenRig asked someone, returns only an allow or a deny with words, and returns nothing (Claude Code's
 // own prompt carries on) for everything else. The real routes and process are driven in native-permission-answer.test.ts.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { deriveRelayEvents } from "../src/domain/claude-activity-hooks.js";
@@ -18,6 +18,10 @@ const relay = require("../assets/plugins/openrig-core/hooks/scripts/activity-rel
   buildOpenRigPayload: (payload: Record<string, unknown>, env: Record<string, string>) => Record<string, unknown> | null;
 };
 const MANIFEST = new URL("../assets/plugins/openrig-core/hooks/claude.json", import.meta.url);
+const codexWrapper = require("../assets/plugins/openrig-core/hooks/scripts/codex-permission-request.cjs") as {
+  resolveWindowSeconds: (env: Record<string, string | undefined>) => number;
+  run: (opts: { raw: string; env?: Record<string, string>; call?: (method: string, route: string, body: Record<string, unknown> | null) => Promise<Answer> }) => Promise<{ output: Record<string, unknown> | null }>;
+};
 
 const ENV = { OPENRIG_SESSION_NAME: "dev-impl@perm-rig", OPENRIG_NODE_ID: "node-1", OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: "gen-1" };
 const INPUT = { hook_event_name: "PermissionRequest", session_id: "claude-session-1", tool_name: "Bash",
@@ -169,5 +173,136 @@ describe("its place in the plugin", () => {
     expect(payload.toolCallFingerprints).toEqual([relay.claudeToolCallFingerprint("claude-session-1", null, "Bash", INPUT.tool_input)]);
     expect(JSON.stringify(payload)).not.toContain("git push");
     expect(relay.buildOpenRigPayload({ hook_event_name: "Stop", session_id: "claude-session-1" }, ENV)).not.toHaveProperty("toolCallFingerprints");
+  });
+});
+
+describe("the Codex opt-in pre-review window", () => {
+  const CODEX_ENV = { OPENRIG_SESSION_NAME: "codex-seat@rig", OPENRIG_NODE_ID: "node-1", OPENRIG_RUNTIME: "codex", OPENRIG_OCCUPANT_GENERATION: "gen-1" };
+  const CODEX_RAW = JSON.stringify({ hook_event_name: "PermissionRequest", session_id: "codex-session-1" });
+
+  it("off (unset or 0) makes no extra daemon call and returns no decision, byte-identical to today's plugin entry", async () => {
+    const postSpy = vi.spyOn(relay, "postHookPayload");
+    expect(await codexWrapper.run({ raw: CODEX_RAW, env: CODEX_ENV })).toEqual({ output: null });
+    expect(await codexWrapper.run({ raw: CODEX_RAW, env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "0" } })).toEqual({ output: null });
+    expect(postSpy).not.toHaveBeenCalled();
+    postSpy.mockRestore();
+  });
+
+  it("clamps a non-integer, negative, or over-cap window instead of rejecting it", () => {
+    expect(codexWrapper.resolveWindowSeconds({})).toBe(0);
+    expect(codexWrapper.resolveWindowSeconds({ OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "-1" })).toBe(0);
+    expect(codexWrapper.resolveWindowSeconds({ OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "1.5" })).toBe(0);
+    expect(codexWrapper.resolveWindowSeconds({ OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "junk" })).toBe(0);
+    expect(codexWrapper.resolveWindowSeconds({ OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "45" })).toBe(45);
+    expect(codexWrapper.resolveWindowSeconds({ OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "121" })).toBe(120);
+  });
+
+  it("on and answered in time: returns the hook's own decision, with the submit recording runtime and nativeHook as codex", async () => {
+    const CODEX_FULL_RAW = JSON.stringify({
+      hook_event_name: "PermissionRequest", session_id: "codex-session-2", turn_id: "turn-1",
+      tool_name: "Bash", tool_input: { command: "echo hi" }, permission_mode: "default",
+    });
+    const d = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "allow" } }]);
+    const result = await codexWrapper.run({
+      raw: CODEX_FULL_RAW,
+      env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" },
+      call: d.opts.call,
+    });
+    expect(result.output).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    expect(d.calls[0]!.body).toMatchObject({ runtime: "codex", nativeHook: "codex", holdSeconds: 30 });
+  });
+
+  const CODEX_TOOL_RAW = (sessionId: string) => JSON.stringify({
+    hook_event_name: "PermissionRequest", session_id: sessionId, turn_id: "turn-x",
+    tool_name: "Bash", tool_input: { command: "echo hi" }, permission_mode: "default",
+  });
+
+  it("on and answered in time: deny comes back as the hook's own decision too, with only behavior and message - never a reserved field", async () => {
+    const d = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "deny", native: { message: "No." } } }]);
+    const result = await codexWrapper.run({
+      raw: CODEX_TOOL_RAW("codex-session-3"),
+      env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" },
+      call: d.opts.call,
+    });
+    expect(result.output).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "No." } } });
+    const decision = (result.output as { hookSpecificOutput: { decision: Record<string, unknown> } }).hookSpecificOutput.decision;
+    expect(Object.keys(decision).sort()).toEqual(["behavior", "message"]);
+  });
+
+  it("on, no decision (not asked / unreachable daemon / malformed input): never an allow, nothing written", async () => {
+    const notAsked = daemon({ status: 200, data: { ok: true, state: "not_asked", reason: "No one can be asked." } });
+    const r1 = await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-4"), env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" }, call: notAsked.opts.call });
+    expect(r1.output).toBeNull();
+
+    const r2 = await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-5"), env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" }, call: async () => null });
+    expect(r2.output).toBeNull();
+
+    const r3 = await codexWrapper.run({ raw: "not json", env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" }, call: async () => null });
+    expect(r3.output).toBeNull();
+  });
+
+  it("a relay post failure is isolated: the window path still runs and returns its decision", async () => {
+    // pluginRunIsRedundant always short-circuits the relay call under OPENRIG_RUNTIME=codex (a Codex seat's real
+    // path never posts there), so the isolation this guards against only matters for "Codex loading the plugin
+    // outside a seat" (SPEC's own anchor comment). Force that path by making the redundancy check say no here,
+    // so the relay post actually runs and can actually fail, while still asserting production's CODEX_ENV runtime.
+    const redundantSpy = vi.spyOn(relay, "pluginRunIsRedundant").mockReturnValue(false);
+    const postSpy = vi.spyOn(relay, "postHookPayload").mockRejectedValue(new Error("relay unreachable"));
+    const d = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "allow" } }]);
+    const result = await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-isolation"), env: { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" }, call: d.opts.call });
+    expect(postSpy).toHaveBeenCalled();
+    expect(result.output).toEqual({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    redundantSpy.mockRestore();
+    postSpy.mockRestore();
+  });
+
+  it("withdraws at the window's end and returns nothing, unless the answer lands right at the end", async () => {
+    const quiet = daemon(asked);
+    const env = { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" };
+    const r1 = await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-6"), env, call: quiet.opts.call, now: quiet.opts.now, wait: quiet.opts.wait });
+    expect(r1.output).toBeNull();
+    expect(quiet.calls.filter((c) => c.route.endsWith("/withdraw"))).toEqual([{ method: "POST",
+      route: "/api/activity/permission-requests/qitem-runner-permission-abc/withdraw", body: { reason: "answer_window_ended" } }]);
+
+    const last = daemon(asked, [], { status: 200, data: { ok: true, state: "answered", optionId: "allow" } });
+    const r2 = await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-7"), env, call: last.opts.call, now: last.opts.now, wait: last.opts.wait });
+    expect(r2.output).toMatchObject({ hookSpecificOutput: { decision: { behavior: "allow" } } });
+  });
+
+  it("answerPermission's window deadline honors an explicit startedAt, so a caller's own pre-work (the wrapper's relay post) never stretches the window", async () => {
+    // Simulates 35s having already passed (e.g. the wrapper's relay post) before answerPermission
+    // was even called - more than the whole 30s window. With startedAt pinned to that earlier
+    // time, the window is already over before the poll loop's first iteration even checks, so it
+    // withdraws without ever issuing a read. Computed from now() instead (the bug this guards
+    // against), the deadline would be a fresh 30s from here, and the loop would read at least once.
+    const d = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "allow" } }]);
+    d.opts.wait(35_000); // advance the fake clock by the simulated pre-work, same as the real wrapper would before calling in
+    const result = await hook.answerPermission({ ...d.opts, input: INPUT, windowMs: 30_000, startedAt: 0 });
+    expect(result.output).toBeNull();
+    expect(d.calls.filter((c) => c.method === "GET")).toHaveLength(0);
+    expect(d.calls.filter((c) => c.route.endsWith("/withdraw"))).toEqual([{ method: "POST",
+      route: "/api/activity/permission-requests/qitem-runner-permission-abc/withdraw", body: { reason: "answer_window_ended" } }]);
+  });
+
+  it("the Codex wrapper captures startedAt before the relay call and passes it through", async () => {
+    const env = { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" };
+    const spy = vi.spyOn(hook, "answerPermission");
+    const d = daemon(asked);
+    await codexWrapper.run({ raw: CODEX_TOOL_RAW("codex-session-9"), env, call: d.opts.call, now: d.opts.now, wait: d.opts.wait });
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ startedAt: 0 }));
+    spy.mockRestore();
+  });
+
+  it("two parallel identical invocations get two separate asks - a nonce per hook invocation, never a shared id", async () => {
+    const d1 = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "allow" } }]);
+    const d2 = daemon(asked, [{ status: 200, data: { ok: true, state: "answered", optionId: "allow" } }]);
+    const raw = CODEX_TOOL_RAW("codex-session-8");
+    const env = { ...CODEX_ENV, OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS: "30" };
+    await Promise.all([
+      codexWrapper.run({ raw, env, call: d1.opts.call }),
+      codexWrapper.run({ raw, env, call: d2.opts.call }),
+    ]);
+    expect(d1.calls[0]!.body!.requestId).not.toBe(d2.calls[0]!.body!.requestId);
+    expect(d1.calls[0]!.body!.turnId).toBe(d1.calls[0]!.body!.requestId);
   });
 });
