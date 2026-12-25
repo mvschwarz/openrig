@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -5540,5 +5540,48 @@ describe("#1641: a Claude seat's own idle report when its pane reads unknown", (
     const today = shape(await setup({ withoutSeatState: true }).transport.waitUntilIdle(SESSION, 50, undefined, { selfReportIdleAfter: T0 }));
     expect(shape(await setup({ seat: selfIdle(T0) }).transport.waitUntilIdle(SESSION, 50, undefined, { selfReportIdleAfter: T0 }))).toEqual(today);
     expect(today).toMatchObject({ ok: false, reason: "target_activity_unknown" });
+  });
+
+  // A seat read idle only on its own report has its screen read once more before the Enter, as one read unknown does: a
+  // dialog drawn while the message was being typed withholds the Enter. The dialog is Claude Code 2.1.316's own ask
+  // dialog, drawn in place of the input box (claude-dialog-before-enter.test.ts has the same frame).
+  const DIALOG_PANE = (JSON.parse(readFileSync(new URL("./fixtures/claude-permission-auto-mode.json", import.meta.url), "utf8")) as
+    Record<string, string>)["2.1.316"]!;
+  it.each([
+    ["an ordinary send", {}],
+    ["a wait-for-idle send", { waitForIdleMs: 50 }],
+    ["a pane-only send named a time before the report", { waitForIdleMs: 50, readinessFromPaneOnly: true, selfReportIdleAfter: T0 - 1 }],
+  ] as const)("%s, with the seat idle only on its own report: a dialog drawn after the paste withholds the Enter", async (_name, opts) => {
+    let pasted = false;
+    const { transport, sendText, sendKeys } = setup({ seat: selfIdle(), pane: async () => pasted ? DIALOG_PANE : UNKNOWN_PANE });
+    sendText.mockImplementation(async () => { pasted = true; return { ok: true as const }; });
+    expect(await transport.send(SESSION, "hello", opts)).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written",
+      sent: true, activity: { state: "needs_input", reason: "permission_prompt" } });
+    expect(sendText).toHaveBeenCalledTimes(1);
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("an ordinary send's result with a dialog drawn after the paste is the same as on a transport built without the seat state", async () => {
+    const run = async (withoutSeatState: boolean) => {
+      let pasted = false;
+      const { transport, sendText, sendKeys } = setup({ seat: selfIdle(), ...(withoutSeatState ? { withoutSeatState: true as const } : {}),
+        pane: async () => pasted ? DIALOG_PANE : UNKNOWN_PANE });
+      sendText.mockImplementation(async () => { pasted = true; return { ok: true as const }; });
+      return { ...shape(await transport.send(SESSION, "hello")), pastes: sendText.mock.calls.length, keys: sendKeys.mock.calls.length };
+    };
+    const today = await run(true);
+    expect(today).toMatchObject({ ok: false, reason: "target_needs_input", pastes: 1, keys: 0 });
+    expect(await run(false)).toEqual(today);
+  });
+
+  it("a send that went on the seat's own idle report says so on its result", async () => {
+    const said = /the screen showed nothing OpenRig recognises, so this was sent on Claude's own report that the seat is idle at its prompt/;
+    expect(await setup({ seat: selfIdle() }).transport.send(SESSION, "hello")).toMatchObject({ ok: true, warning: expect.stringMatching(said) });
+    expect(await setup({ seat: selfIdle() }).transport.send(SESSION, "hello", { waitForIdleMs: 50 }))
+      .toMatchObject({ ok: true, warning: expect.stringMatching(said) });
+    // Without the report, the send says the activity couldn't be determined, as before.
+    const today = await setup({ withoutSeatState: true }).transport.send(SESSION, "hello");
+    expect(today).toMatchObject({ ok: true, warning: expect.stringMatching(/activity could not be determined \(no_activity_signal\)/) });
+    expect(today.warning).not.toMatch(said);
   });
 });
