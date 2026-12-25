@@ -17,6 +17,7 @@ import { windowsScopedShellPid } from "./windows-cmd-bridge.js";
 export interface NativeProcessRow {
   platform?: "win32";
   identityReadable?: false;
+  ended?: true;
   pid: number;
   ppid: number;
   command: string;
@@ -890,11 +891,21 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     if (byPid.size !== rows.length || !root.startedAt) return [];
     // A partially readable process in this pane's tree may be another receiver.
     // Keep its observed PID/parent, and refuse uniqueness rather than drop it.
+    const ended: Set<number>[] = [];
     for (const candidate of rows.filter(row => row.identityReadable === false)) {
       const seen = new Set<number>();
       let current: NativeProcessRow | undefined = candidate;
       while (current && !seen.has(current.pid)) {
-        if (current.pid === panePid) return [];
+        if (current.pid === panePid) {
+          // One with the runtime's own name, or no name, may have been the receiver below its launcher. One without a
+          // start time can hide that a live process below it belongs to this pane.
+          if (!candidate.ended || !candidate.executableName
+            || windowsExecutableName(candidate.executableName) === (runtime === "claude-code" ? "claude" : "codex")
+            || !Number.isFinite(Date.parse(candidate.startedAt ?? ""))) return [];
+          // The pane's own process counts too: the agent can be it.
+          ended.push(seen.add(current.pid));
+          break;
+        }
         seen.add(current.pid); current = byPid.get(current.ppid);
       }
     }
@@ -933,6 +944,8 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
         current = parent;
       }
     }
+    // An ended process is out of the question only as a tool of the agent found: anything else may have been the receiver.
+    if (ended.some(chain => !matches.some(match => chain.has(match.process.pid)))) return [];
     return matches;
   }
   if (byPid.size !== rows.length || !root?.startedAt || !root.tpgid || root.tpgid <= 0) return [];

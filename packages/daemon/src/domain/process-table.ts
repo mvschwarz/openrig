@@ -17,6 +17,8 @@ export interface ProcessTableRow {
   platform?: "win32";
   /** An observed Windows PID/parent with unreadable runtime identity; not an omitted process. */
   identityReadable?: false;
+  /** Such a Windows row whose process had exited right after the listing. */
+  ended?: true;
   executablePath?: string;
   executableName: string;
   /** lstart, in local time: the identity half of pid + start time. */
