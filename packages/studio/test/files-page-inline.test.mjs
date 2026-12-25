@@ -72,7 +72,7 @@ test("through Files' page route: the page's own files inline from its folder onl
   // studio-host as Apps answers it: a file's bytes by its absolute path, html with its sandbox policy.
   const fetchImpl = async (u) => { const q = new URL(u); const p = q.searchParams.get("path"); asked.push(p);
     if (!fs.existsSync(p)) return new Response("", { status: 404 });
-    const html = p.endsWith(".html"); return new Response(fs.readFileSync(p), { status: 200, headers: { "content-type": html ? "text/html" : p.endsWith(".css") ? "text/css" : "image/png", ...(html ? { "content-security-policy": "sandbox allow-scripts" } : {}) } }); };
+    const html = p.endsWith(".html"), b = fs.readFileSync(p); return new Response(b, { status: 200, headers: { "content-length": String(b.length), "content-type": html ? "text/html" : p.endsWith(".css") ? "text/css" : "image/png", ...(html ? { "content-security-policy": "sandbox allow-scripts" } : {}) } }); };
   const files = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
   const http = (await import("node:http")).default;
   const srv = http.createServer((req, res) => files(req, res, new URL(req.url, "http://x")));
@@ -89,4 +89,45 @@ test("through Files' page route: the page's own files inline from its folder onl
   assert.match(String(r.hdrs["content-security-policy"] ?? r.hdrs["Content-Security-Policy"] ?? ""), /sandbox/, "the page keeps its sandbox");
   const ranged = await call("site/index.html", { range: "bytes=0-10" });
   assert.doesNotMatch(ranged.body, /<style>/, "a part read is served as it is");
+});
+
+test("an inline style's url() is rewritten in the style attribute itself, never the same text in another attribute", async () => {
+  const { html } = await inlinePage(`<div title="background: url(a.png)" style="background: url(a.png)">x</div>`, reader({ "a.png": "A" }));
+  assert.equal(html, `<div title="background: url(a.png)" style="background: url(&quot;data:image/png;base64,QQ==&quot;)">x</div>`);
+});
+
+test("the style attribute the scan matched is the one rewritten, even when an earlier attribute holds 'style=' in its text", async () => {
+  const { html } = await inlinePage(`<div title="tip style='x'" style="background: url(a.png)">x</div>`, reader({ "a.png": "A" }));
+  assert.equal(html, `<div title="tip style='x'" style="background: url(&quot;data:image/png;base64,QQ==&quot;)">x</div>`);
+});
+
+/** Files' page route over a stand-in studio-host whose answers say their size only for the paths in `sized`. */
+async function sizedBridge(t, files, sized) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-len-"));
+  for (const [p, body] of Object.entries(files)) fs.writeFileSync(path.join(root, p), body);
+  const fetchImpl = async (u) => { const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p), rel = path.relative(root, p);
+    return new Response(b, { status: 200, headers: { "content-type": p.endsWith(".html") ? "text/html" : "text/css", ...(sized.includes(rel) ? { "content-length": String(b.length) } : {}) } }); };
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
+  const http = (await import("node:http")).default;
+  const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close());
+  return async (p) => (await fetch(`http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/${p}`)).text();
+}
+
+test("a page whose size isn't said streams as it is, though its files' sizes are", async (t) => {
+  const get = await sizedBridge(t, { "p.html": '<link rel="stylesheet" href="s.css">', "s.css": "a{}" }, ["s.css"]);
+  assert.equal(await get("p.html"), '<link rel="stylesheet" href="s.css">');
+});
+
+test("in a page whose size is said, a file whose size isn't stays a reference while a sibling whose size is said inlines", async (t) => {
+  const get = await sizedBridge(t, { "p.html": '<link rel="stylesheet" href="a.css"><link rel="stylesheet" href="b.css">', "a.css": "a{}", "b.css": "b{}" }, ["p.html", "b.css"]);
+  assert.equal(await get("p.html"), '<link rel="stylesheet" href="a.css"><style>b{}</style>');
+});
+
+test("a page past INLINE_PAGE_MAX streams as it is, its size said", async (t) => {
+  const { INLINE_PAGE_MAX } = await import("../server/places/lib/inline-page.mjs");
+  const big = '<link rel="stylesheet" href="s.css">' + " ".repeat(INLINE_PAGE_MAX);
+  const get = await sizedBridge(t, { "p.html": big, "s.css": "a{}" }, ["p.html", "s.css"]);
+  const out = await get("p.html");
+  assert.equal(out.length, big.length); assert.ok(out.startsWith('<link rel="stylesheet" href="s.css">'), "not inlined");
 });

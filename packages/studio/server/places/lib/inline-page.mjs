@@ -78,7 +78,7 @@ export async function inlinePage(html, read) {
   const folderOf = (p) => p.split("/").slice(0, -1).join("/");
   // Each tag the page names a file with, in document order. Inside <script> and <style> bodies nothing is rewritten but CSS url()s in <style>.
   const parts = []; let at = 0;
-  const TAGS = /<link\b[^>]*>|<script\b[^>]*>\s*<\/script\s*>|<img\b[^>]*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-z][^>]*\sstyle\s*=\s*("[^"]*"|'[^']*')[^>]*>/gi;
+  const TAGS = /<link\b[^>]*>|<script\b[^>]*>\s*<\/script\s*>|<img\b[^>]*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-z][^>]*\sstyle\s*=\s*("[^"]*"|'[^']*')[^>]*>/dgi;
   for (const m of page.matchAll(TAGS)) {
     parts.push(page.slice(at, m.index)); at = m.index + m[0].length;
     const tag = m[0]; let out = tag;
@@ -99,8 +99,13 @@ export async function inlinePage(html, read) {
       const open = tag.slice(0, tag.indexOf(">") + 1), body = tag.slice(open.length, tag.search(/<\/style\s*>$/i));
       out = `${open}${await cssUrls(body, "")}</style>`;
     } else {
-      const q = m[1]; const inner = q.slice(1, -1);
-      if (/url\(/i.test(inner)) out = tag.replace(q, `"${escAttr(await cssUrls(inner.replace(/&quot;/g, '"'), ""))}"`);
+      // The style attribute the scan matched, at its own place in the tag: never the same text in another attribute (title="… url(a.png)",
+      // title="tip style='x'").
+      const inner = m[1].slice(1, -1);
+      if (/url\(/i.test(inner) && m.indices?.[1]) {
+        const [from, to] = m.indices[1].map((x) => x - m.index), css = escAttr(await cssUrls(inner.replace(/&quot;/g, '"'), ""));
+        out = `${tag.slice(0, from)}"${css}"${tag.slice(to)}`;
+      }
     }
     parts.push(out);
   }

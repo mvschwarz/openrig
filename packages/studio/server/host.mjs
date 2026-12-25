@@ -23,7 +23,7 @@ import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
-import { inlinePage, INLINE_FILE_MAX } from "./places/lib/inline-page.mjs";
+import { inlinePage, INLINE_FILE_MAX, INLINE_PAGE_MAX } from "./places/lib/inline-page.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
@@ -4018,7 +4018,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
       // A page opened at its own address: its own files go into the document (lib/inline-page.mjs), since the sandboxed page's own requests
       // carry no sign-in cookie. Each one read from inside the page's folder, by its real path (no symlink out). A part read (Range) is as it was.
-      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range) {
+      // Only a page whose size is said and within INLINE_PAGE_MAX is read whole; any other streams as before (never a large page in memory).
+      const pageLen = Number(r.headers.get("content-length") ?? NaN);
+      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range && Number.isFinite(pageLen) && pageLen <= INLINE_PAGE_MAX) {
         const folder = path.dirname(abs);
         let realFolder = null; try { realFolder = realpath(folder); } catch { realFolder = null; }
         const read = async (/** @type {string} */ p) => {
@@ -4026,7 +4028,9 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           let real = null; try { real = realpath(f); } catch { return null; }
           if (!realFolder || !real.startsWith(realFolder + path.sep)) return null;
           const a = await ask(up("/api/files/raw", { path: f }));
-          if (!a?.ok || Number(a.headers.get("content-length") ?? 0) > INLINE_FILE_MAX) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
+          // A file whose size isn't said, or is past INLINE_FILE_MAX, isn't read: it stays a reference.
+          const len = Number(a?.headers.get("content-length") ?? NaN);
+          if (!a?.ok || !Number.isFinite(len) || len > INLINE_FILE_MAX) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
           return new Uint8Array(await a.arrayBuffer());
         };
         const text = await r.text().catch(() => null);
