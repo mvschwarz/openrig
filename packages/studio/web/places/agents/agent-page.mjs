@@ -22,6 +22,8 @@ import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boar
 export const PWORDS = {
   now: (/** @type {string} */ t) => `Now: ${t}`,
   readingAgent: "Reading your agents…",
+  // After a read that failed on a page waiting for its agent: it reads again by itself, so no reload is asked of the person.
+  triesAgain: "Studio tries again by itself.",
   popOut: "Pop out terminal ↗",
   herdrRig: (/** @type {string} */ rig) => `${rig} rig in Herdr ↗`,
   pin: "Pin", pinned: "Pinned", leadPinned: "Your lead stays pinned",

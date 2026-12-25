@@ -27,7 +27,7 @@ import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
 import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
-import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
+import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, leadWaitMs, teamWaitMs, teamWait, withOwnSignin, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
 import { reachState, shouldCheckQuietly, NOT_REACHABLE, notReachablePanel, ADDRESSES_LINE, BLOCKED, BLOCKED_PANEL, NOT_ALLOWED_PANEL, TRY_AGAIN, OPEN_TO_CHECK, OLDER_CORE } from "../../shell/reach.mjs";
 
 // ---- words ("Location", never Machines, workspace or server) --------------------------------------
@@ -185,19 +185,33 @@ if (globalThis.window?.addEventListener) {
   globalThis.window.addEventListener("focus", () => rereadAll(false));
   globalThis.document?.addEventListener?.("visibilitychange", () => { if (globalThis.document.visibilityState === "visible") rereadAll(false); });
 }
+/** While the roster's team isn't listed yet (its lead not up, starting, or a roster that couldn't be read on a Studio with a lead: the rule
+ *  the agent page follows too, teamWait), the list views read it again, backed off (index.mjs leadWaitMs, or teamWaitMs while a team is
+ *  coming), and redraw only their data (bumpAll): no page redraw, nothing typed is touched. One timer at a time.
+ *  @param {any} d */
+export function waitLead(d, later = (/** @type {() => void} */ fn, /** @type {number} */ ms) => setTimeout(fn, ms)) {
+  const wait = teamWait(d?.roster);
+  if (wait === null) { d.leadN = 0; return false; }
+  if (d.leadTimer) return true;
+  const n = d.leadN ?? 0; d.leadN = n + 1;
+  d.leadTimer = later(() => { d.leadTimer = null; rosterAgain?.(true); }, (wait === "coming" ? teamWaitMs : leadWaitMs)(n));
+  return true;
+}
 /** What has answered so far (null: not yet), the latest-read words, and the reads in flight. @param {any} ctx */
 function dataOf(ctx) {
   let d = shared.get(ctx.api);
   if (d) return d;
   d = { roster: null, others: null, net: null, needs: null, sent: null, rosterP: null };
   shared.set(ctx.api, d);
-  d.rosterP = Promise.resolve(ctx.api("/api/studio/agents")).then((r) => { d.roster = r && typeof r === "object" ? r : { ok: false }; bumpAll(); return d.roster; }, () => { d.roster = { ok: false }; bumpAll(); return d.roster; });
+  // The person's own sign-in joins the read where the host can't see it yet (withOwnSignin), and a team not listed yet is followed (waitLead).
+  d.rosterP = Promise.resolve(ctx.api("/api/studio/agents")).then((r) => withOwnSignin(r, ctx)).then((r) => { d.roster = r && typeof r === "object" ? r : { ok: false }; bumpAll(); waitLead(d); return d.roster; }, () => { d.roster = { ok: false }; bumpAll(); waitLead(d); return d.roster; });
   let againAt = Date.now();   // the first read above is the newest; a focus or tick within ROSTER_AGAIN_MS doesn't repeat it
   rosterAgain = (force) => {
     if (!force && Date.now() - againAt < ROSTER_AGAIN_MS) return;
     againAt = Date.now();
     // A failed read keeps the last good roster (never blanks the page).
-    Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => { if (r && typeof r === "object" && r.ok !== false) { d.roster = r; bumpAll(); } }, () => {});
+    // While a team is being followed, a failed re-read keeps the follow going on what's shown.
+    Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => withOwnSignin(r, ctx)).then((r) => { if (r && typeof r === "object" && r.ok !== false) { d.roster = r; bumpAll(); } waitLead(d); }, () => { waitLead(d); });
     // A network list that was stale or couldn't be read is read again too (back without a reload, no all-clear). A failed
     // re-read keeps what's shown.
     // force: a sign-in or the shell's studio-network change (a fresh list read "live" while the chooser said

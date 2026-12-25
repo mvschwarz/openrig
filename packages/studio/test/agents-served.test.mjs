@@ -293,7 +293,7 @@ test("the lead's runtime: Core's node first; before its rig is up, the config's 
 // can't read a team Core hasn't started). Core read fine and lists no node for the lead: the host says leadNotUp, and Agents says what's true.
 test("before the lead's team is up (Core lists no node for it), the host says leadNotUp; with its node, or Core unread, it doesn't", async (t) => {
   const serve = async (psRigs, nodes, { psOk = true } = {}) => {
-    const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "codex" };
+    const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "codex", signedInRuntimes: [] };   // nobody signed in (never this machine's own files)
     const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "The Studio's team couldn't be read." }] : [404, {}] };
     const fetchImpl = async (url) => { const u = String(url);
       if (u.endsWith("/api/ps")) return psOk ? new Response(JSON.stringify(psRigs), { status: 200 }) : new Response("{}", { status: 503 });
@@ -309,6 +309,7 @@ test("before the lead's team is up (Core lists no node for it), the host says le
   assert.equal(before.leadApp, "codex", "and the lead's app, for the sign-in");
   assert.equal((await serve(kernel, [{ canonicalSessionName: "advisor-lead@kernel", runtime: "codex" }])).leadNotUp, undefined, "the lead's node is up: a real read failure stays one");
   assert.equal((await serve(onlyHosted, null, { psOk: false })).leadNotUp, undefined, "Core unread: nothing said, never a guess");
+  assert.equal(before.leadSignedIn, undefined, "not signed in (unknown is never signed in): the Sign-ins note");
 });
 
 // A lead whose node exists but is still starting (pending, or no session yet) has been created, so its team has started: that is no
@@ -368,4 +369,180 @@ test("a slow readiness read for a non-kernel lead never holds the served roster 
   await new Promise((r) => setTimeout(r, psDelay + 500));
   psDelay = 0;
   assert.equal((await get()).leadUp, true, "the slow read's answer, once it landed");
+});
+
+// After a working sign-in, Agents said "starts once its lead is signed in · Go to Sign-ins" until Core listed the lead. With the lead's
+// own runtime signed in, the host says leadSignedIn and Agents says the team is starting, with no Sign-ins step.
+test("the lead signed in, its team not listed yet: the host says leadSignedIn too, and Agents says the team is starting, with no Sign-ins link", async (t) => {
+  for (const [rt, signed, want] of [["codex", ["codex"], true], ["claude-code", ["claude-code"], true], ["codex", ["claude-code"], undefined]]) {
+    const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: rt, signedInRuntimes: signed };
+    const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "The Studio's team couldn't be read." }] : [404, {}] };
+    const fetchImpl = async (url) => (String(url).endsWith("/api/ps") ? new Response(JSON.stringify([{ rigId: "rig-h", name: "hosted" }]), { status: 200 }) : new Response("{}", { status: 404 }));
+    const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+    const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+    const b = await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+    assert.equal(b.leadNotUp, true, rt);
+    assert.equal(b.leadSignedIn, want, `${rt}, signed in: ${signed}`);
+  }
+  const { buildModel, LWORDS } = await import("../web/places/agents/locations.mjs");
+  const m = buildModel({ hereName: "Studio", agents: [], roster: { agents: [], why: "x", leadNotUp: true, leadSignedIn: true, leadApp: "codex" } });
+  assert.ok((m.notes ?? []).includes(LWORDS.leadStarting), JSON.stringify(m.notes));
+  assert.ok(!(m.notes ?? []).some((n) => typeof n === "object" && n.href === "/accounts"), "no Sign-ins step once signed in");
+  assert.equal(LWORDS.leadStarting, "Your team is starting. It's here in a moment.");
+  const slow = buildModel({ hereName: "Studio", agents: [], roster: { agents: [], why: "x", leadNotUp: true, leadSignedIn: true, leadSlow: true, leadApp: "codex" } });
+  assert.deepEqual((slow.notes ?? []).find((n) => typeof n === "object"), { words: LWORDS.leadSlow, href: "/accounts", go: LWORDS.checkSignins });
+  assert.ok(!(slow.notes ?? []).includes(LWORDS.leadStarting), "never 'a moment' once it's slow");
+});
+
+test("signed in, still not listed after LEAD_SLOW_MS: the host says leadSlow (a launch that failed), never 'a moment' forever", async (t) => {
+  const { LEAD_SLOW_MS } = await import("../server/host.mjs");
+  let clock = 1_000_000;
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "codex", signedInRuntimes: ["codex"] };
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "The Studio's team couldn't be read." }] : [404, {}] };
+  const fetchImpl = async (url) => (String(url).endsWith("/api/ps") ? new Response(JSON.stringify([{ rigId: "rig-h", name: "hosted" }]), { status: 200 }) : new Response("{}", { status: 404 }));
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl, now: () => clock });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const read = async () => { await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`); await new Promise((r) => setTimeout(r, 100)); return (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json(); };
+  let b = await read();
+  assert.deepEqual([b.leadSignedIn, b.leadSlow], [true, undefined], "starting");
+  clock += LEAD_SLOW_MS + 60_000;
+  b = await read();
+  assert.deepEqual([b.leadSignedIn, b.leadSlow], [true, true], JSON.stringify(b));
+});
+
+
+// Core already lists the lead's own node while the chat provider's roster still can't read the team (its agents' first run). That's the
+// team starting, not a failed read: leadStarting, and the same bound (leadSlow after LEAD_SLOW_MS).
+test("Core lists the lead's node but the roster can't read the team yet: leadStarting (bounded by leadSlow), never a bare failed read", async (t) => {
+  const { LEAD_SLOW_MS } = await import("../server/host.mjs");
+  let clock = 1_000_000;
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "claude-code", signedInRuntimes: [] };
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "The Studio's team couldn't be read." }] : [404, {}] };
+  const fetchImpl = async (url) => { const u = String(url);
+    if (u.endsWith("/api/ps")) return new Response(JSON.stringify([{ rigId: "rig-k", name: "kernel" }]), { status: 200 });
+    if (u.endsWith("/api/rigs/rig-k/nodes")) return new Response(JSON.stringify([{ canonicalSessionName: "advisor-lead@kernel", runtime: "claude-code", startupStatus: "pending" }]), { status: 200 });
+    return new Response("{}", { status: 404 }); };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl, now: () => clock });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const read = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  const first = await read();
+  assert.equal(first.leadStarting, true, JSON.stringify(first)); assert.equal(first.leadNotUp, undefined, "the lead's node is up");
+  assert.equal(first.leadSlow, undefined);
+  clock += LEAD_SLOW_MS + 1000;
+  const later = await read();
+  assert.equal(later.leadSlow, true, "still not listed after LEAD_SLOW_MS: slow, with a way to look");
+  // The lead is listed, so its sign-in isn't what's slow: the slow line says Studio keeps trying, with no Check Sign-ins.
+  assert.equal(later.leadListed, true);
+  const { buildModel, LWORDS } = await import("../web/places/agents/locations.mjs");
+  const notes = buildModel({ hereName: "Studio", agents: [], roster: later }).notes ?? [];
+  assert.ok(notes.includes(LWORDS.leadSlowUp), JSON.stringify(notes));
+  assert.ok(!notes.some((n) => typeof n === "object" && n.go === LWORDS.checkSignins), "no Check Sign-ins");
+});
+
+// Right after a verified sign-in the pages could say "Your team starts once its lead is signed in · Go to Sign-ins" (the not-signed-in
+// state, which reads as a failed sign-in), because the shared sign-in answer lags the sign-in while Core restarts. The person's Sign-ins
+// page posts after-sign-in as soon as it sees the sign-in; the host keeps that as a landed sign-in, and the team reads as starting (the
+// short retry), never the idle line, while the shared answer catches up.
+test("a sign-in that landed (after-sign-in) reads as starting while Accounts' own answer still says not signed in", async (t) => {
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "claude-code", signedInRuntimes: [], writes: true, origins: [] };
+  const chat = { handle: async (_req, verb) => verb === "roster" ? [500, { why: "The Studio's team couldn't be read." }] : [404, {}] };
+  const fetchImpl = async (url) => (String(url).endsWith("/api/ps") ? new Response(JSON.stringify([{ rigId: "rig-h", name: "hosted" }]), { status: 200 }) : new Response("{}", { status: 404 }));
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl, accessGate: null });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const origin = `http://127.0.0.1:${cfg.port}`;
+  const read = async () => (await fetch(`${origin}/api/studio/agents`, { headers: { origin } })).json();
+  const before = await read();
+  assert.equal(before.leadNotUp, true); assert.equal(before.leadStarting, undefined, "nobody signed in yet: the idle line");
+  cfg.signedInRuntimes = ["claude-code"];   // the person's own read, as Sign-ins sees it the moment the sign-in finishes
+  const r = await (await fetch(`${origin}/api/studio/agents/after-sign-in`, { method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ provider: "claude" }) })).json();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  cfg.signedInRuntimes = [];   // Accounts' shared answer still lags
+  const after = await read();
+  assert.equal(after.leadStarting, true, `starting, not the idle line: ${JSON.stringify(after)}`);
+  assert.equal(after.leadSignedIn, true);
+  const { teamWait } = await import("../web/places/agents/index.mjs");
+  assert.equal(teamWait(after), "coming", "the short retry");
+});
+
+test("no roster kept yet and the first read is slow: the agents read answers 'still reading' after a moment, and asks again", async (t) => {
+  const { FIRST_ROSTER_WAIT_MS, STILL_READING } = await import("../server/host.mjs");
+  assert.equal(FIRST_ROSTER_WAIT_MS, 4_000);
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "claude-code", signedInRuntimes: [] };
+  let release; const gate = new Promise((r) => { release = r; });
+  const chat = { handle: async (_req, verb) => { if (verb !== "roster") return [404, {}]; await gate; return [200, { groups: [{ agents: [{ key: "k", seat: "advisor-lead@kernel", runtime: "claude-code", logicalId: "kernel.advisor", available: true, state: "running" }] }] }]; } };
+  const fetchImpl = async (url) => (String(url).endsWith("/api/ps") ? new Response(JSON.stringify([{ rigId: "rig-k", name: "kernel" }]), { status: 200 }) : new Response("[]", { status: 200 }));
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { release(); s.close(); }); cfg.port = s.address().port;
+  const t0 = Date.now();
+  const first = await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  assert.ok(Date.now() - t0 < FIRST_ROSTER_WAIT_MS + 2_000, "it answered within the wait, not after the slow read");
+  assert.equal(first.why, STILL_READING); assert.equal(first.noLead, undefined);
+  const { teamWait } = await import("../web/places/agents/index.mjs");
+  assert.equal(teamWait(first), "coming", "the page asks again");
+  release(); await new Promise((r) => setTimeout(r, 50));
+  const next = await (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  assert.equal(next.agents?.length, 1, "the next ask gets the read that finished behind");
+});
+
+// A running team (Core lists the lead's node) read by a Studio that keeps no roster yet (after a restart) is still being read, not
+// starting; and a slow Core doesn't hold the still-reading answer past a moment more.
+test("a running team still being read after a Studio restart: 'still reading', not 'starting'; a slow Core doesn't hold the answer", async (t) => {
+  const { FIRST_ROSTER_WAIT_MS, LEAD_RT_BRIEF_MS, STILL_READING } = await import("../server/host.mjs");
+  const cfg = { ...CFG, lead: "advisor-lead@kernel", leadRuntime: "claude-code", signedInRuntimes: ["claude-code"] };
+  let release; const gate = new Promise((r) => { release = r; });
+  const chat = { handle: async (_req, verb) => { if (verb !== "roster") return [404, {}]; await gate; return [200, { groups: [] }]; } };
+  let coreDelay = 0;
+  // A slow Core, as fetch meets one: each read gives up at its own deadline (the host's AbortSignal), never later.
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (coreDelay) await new Promise((r, no) => { const tm = setTimeout(r, coreDelay); init.signal?.addEventListener("abort", () => { clearTimeout(tm); no(init.signal.reason); }, { once: true }); });
+    if (u.endsWith("/api/ps")) return new Response(JSON.stringify([{ rigId: "rig-k", name: "kernel" }]), { status: 200 });
+    if (u.endsWith("/api/rigs/rig-k/nodes")) return new Response(JSON.stringify([{ canonicalSessionName: "advisor-lead@kernel", runtime: "claude-code", nodeKind: "agent", sessionStatus: "running" }]), { status: 200 });
+    return new Response("[]", { status: 200 });
+  };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+  const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => { release(); s.close(); }); cfg.port = s.address().port;
+  const read = async () => (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  const first = await read();
+  assert.equal(first.why, STILL_READING);
+  assert.equal(first.leadStarting, undefined, `a running team being read isn't starting: ${JSON.stringify(first)}`);
+  // A fresh host, Core and the roster both slow: the answer comes after the wait plus a moment (and the kernel status read's own 1.5 s cap,
+  // a kernel lead's), not after Core.
+  coreDelay = 9_000;
+  const cfg2 = { ...cfg };
+  const h2 = await createHost(cfg2, { boxChat: chat, fetchImpl });
+  const s2 = http.createServer(h2); await new Promise((r) => s2.listen(0, "127.0.0.1", r)); t.after(() => s2.close()); cfg2.port = s2.address().port;
+  const t0 = Date.now();
+  const slow = await (await fetch(`http://127.0.0.1:${s2.address().port}/api/studio/agents`)).json();
+  assert.ok(Date.now() - t0 < FIRST_ROSTER_WAIT_MS + LEAD_RT_BRIEF_MS + 1_500 + 1_500, `answered in ${Date.now() - t0} ms`);
+  assert.equal(slow.why, STILL_READING);
+});
+
+// Core restarted 15 s after the sign-in, and for a few seconds its roster answered {groups: []}: no agents and no reason. Passed on as a
+// team with nobody in it, the lead's page said "This Studio doesn't list this agent" and stopped following. On a Studio with a lead it's
+// a roster that wasn't read.
+test("a lead's roster that answers nobody and no reason: a team not read (a why), or starting when Core lists the lead; never on a Studio with no lead", async (t) => {
+  const { TEAM_UNREAD } = await import("../server/host.mjs");
+  const serve = async ({ lead = "advisor-lead@kernel", ps = "down", nodes = null } = {}) => {
+    const cfg = { ...CFG, lead, signedInRuntimes: [] };
+    const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [] }] : [404, {}] };
+    const fetchImpl = async (url) => { const u = String(url);
+      if (u.endsWith("/api/ps")) return ps === "down" ? new Response("{}", { status: 503 }) : new Response(JSON.stringify([{ rigId: "rig-k", name: "kernel" }]), { status: 200 });
+      if (u.endsWith("/api/rigs/rig-k/nodes")) return new Response(JSON.stringify(nodes ?? []), { status: 200 });
+      return new Response("{}", { status: 404 }); };
+    const h = await createHost(cfg, { boxChat: chat, fetchImpl });
+    const s = http.createServer(h); await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+    return (await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents`)).json();
+  };
+  const restarting = await serve();
+  assert.deepEqual(restarting.agents, []); assert.equal(restarting.why, TEAM_UNREAD, JSON.stringify(restarting));
+  assert.equal(restarting.leadNotUp, undefined, "Core unread: never 'not up'");
+  const { teamWait } = await import("../web/places/agents/index.mjs");
+  assert.equal(teamWait(restarting), "coming", "every page keeps following it");
+  const up = await serve({ ps: "up", nodes: [{ canonicalSessionName: "advisor-lead@kernel", runtime: "claude-code" }] });
+  assert.equal(up.leadStarting, true, `Core lists the lead: starting (the rule above): ${JSON.stringify(up)}`); assert.equal(up.leadApp, "claude");
+  const notUp = await serve({ ps: "up", nodes: [] });
+  assert.equal(notUp.leadNotUp, true); assert.equal(notUp.why, undefined, "a lead not up yet keeps its own words, with no why added");
+  const noLead = await serve({ lead: null });
+  assert.equal(noLead.why, undefined); assert.equal(noLead.noLead, undefined, "a Studio with no lead: its empty roster as it is");
 });

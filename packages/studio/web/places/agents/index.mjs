@@ -112,6 +112,7 @@ export const STOPPED_WORDS = Object.freeze({
 /** Why there's no Conversation (the host's conversationWhy), said in the tab, with the one useful action where there is one. */
 export const CONV_WHY = Object.freeze({
   "not-running": (/** @type {string} */ n) => `${n} isn't running, so there's no conversation to show. It's kept, and shows here when ${n} runs again.`,
+  starting: (/** @type {string} */ n) => `${n} is starting. Its conversation shows here as soon as it's up, usually within a minute.`,
   pending: (/** @type {string} */ n) => `No conversation yet. It shows here once ${n}'s conversation is recorded, usually soon after it starts. If it's waiting at a prompt, answer it in its terminal.`,
   "no-record": (/** @type {string} */ n) => `${n}'s app keeps no conversation Studio can show. Its terminal shows its work.`,
   unknown: (/** @type {string} */ n) => `${n}'s conversation isn't available here.`,
@@ -220,9 +221,100 @@ function signinCurrentOf(ctx, signal) {
   if (!r) { r = Promise.resolve(ctx.api("/api/signin", { signal })).then(signinEvidence, () => null); signinReads.set(signal, r); }
   return r;
 }
-async function roster(ctx, signal) {
-  const r = await ctx.api("/api/studio/agents", { signal });
-  if (r.ok === false) return { agents: [], why: r.why };
+/** While the team's lead isn't up yet (the roster's leadNotUp: right after a first sign-in, its team starting), a page that says so reads
+ *  again, fresh, and draws afresh once it is: it never sits on "Your team starts once its lead is signed in" after the sign-in worked.
+ *  The first LEAD_WAIT_FAST_TRIES re-reads (about the first 5 minutes) wait at most TEAM_WAIT_MAX_MS even for a box nobody seems signed in
+ *  on: right after a sign-in is when this page is opened, and longer steps would hold the composer back after the team is listed. Past them,
+ *  backed off to a minute for a box left unattended. Stops when the page is left. Only the page that shows the note follows it (an agent's
+ *  own page with its composer is never redrawn under the person). */
+export const LEAD_WAIT_MS = 5_000, LEAD_WAIT_MAX_MS = 60_000, TEAM_WAIT_MAX_MS = 15_000, LEAD_WAIT_FAST_TRIES = 20;
+/** The back-off while someone waits on a team that's coming: 5, 10, then every 15 s. */
+export const teamWaitMs = (/** @type {number} */ n) => Math.min(LEAD_WAIT_MS * 2 ** Math.max(0, n), TEAM_WAIT_MAX_MS);
+export const leadWaitMs = (/** @type {number} */ n) => (n < LEAD_WAIT_FAST_TRIES ? teamWaitMs(n) : Math.min(LEAD_WAIT_MS * 2 ** Math.max(0, n), LEAD_WAIT_MAX_MS));
+/** How the page follows a team that isn't listed: 'idle' (nobody has signed in yet), 'coming' (a sign-in worked and the team is starting,
+ *  the host's first read is still going, or the roster couldn't be read on a Studio that has a lead: someone is waiting, so every 5-15 s),
+ *  or null (listed, or a Studio with no lead of its own, whose roster says so on every read). */
+export function teamWait(/** @type {any} */ r) {
+  if (!r || (Array.isArray(r.agents) && r.agents.length > 0) || r.noLead === true) return null;
+  if (r.stillReading === true) return "coming";   // the host's first roster read is still going: ask again soon
+  if (r.leadNotUp === true && r.leadSignedIn !== true && r.leadStarting !== true) return "idle";
+  if (r.leadNotUp === true || r.leadStarting === true || r.ok === false || !!r.why) return "coming";
+  return null;
+}
+/** The person's own sign-in, read by this page, for a team that isn't listed while the host can't tell it's starting: right after a sign-in
+ *  the host's own answer (and the Sign in app's CLI status) can lag it, and the page said "Your team starts once its lead is signed in · Go
+ *  to Sign-ins" until the team came up. The page's own read of the Sign in app says whether the lead's app is signed in; then the team reads
+ *  as starting, with the short retry. Kept in this page only, never in the shared host roster. A read that fails changes nothing.
+ *  @param {any} r the roster read @param {any} ctx @param {AbortSignal} [signal] */
+export async function withOwnSignin(r, ctx, signal) {
+  if (!r || r.noLead === true || r.leadSignedIn === true || r.leadStarting === true || (Array.isArray(r.agents) && r.agents.length > 0)) return r;
+  // The lead's app when the host named it; otherwise either app's sign-in counts.
+  const apps = r.leadApp === "claude" || r.leadApp === "codex" ? [r.leadApp] : ["claude", "codex"];
+  const starting = { ...r, leadSignedIn: true, leadStarting: true };
+  // Seen once, kept: a sign-in verified doesn't un-verify, so a later read that runs slow while the team starts never flips the words back.
+  // This page keeps it until OWN_SIGNIN_FRESH_MS after its verify, for every view (the list, the sidebar and the agent's page share it), and
+  // doesn't ask again meanwhile. Whatever the roster read says while it's kept, a team not listed yet is starting: checked before the kind
+  // of read, so an empty answer from a Core that has just restarted (no leadNotUp, no ok:false) never strands the lead's page.
+  if (apps.some((app) => ownLanded.get(app) > Date.now())) return starting;
+  // Asked when the host says the lead isn't up, and when its roster read failed outright (ok:false, a Core restart's minute): both are the
+  // first minute after a sign-in.
+  if (r.leadNotUp !== true && r.ok !== false) return r;
+  // Bounded: a slow Sign in app (its CLI status during a Core restart) never holds the page's draw; unknown changes nothing. A read that
+  // answers after that still counts: what it says is kept for the next roster read. One read in flight for the page: it isn't cancelled
+  // by a redraw, so each follow starting its own would pile up against a slow Sign in app; every caller races the same one, and whatever it
+  // says is kept for both apps when it lands.
+  ownRead ??= Promise.resolve(ctx.api("/api/signin", { fresh: true })).catch(() => null)
+    .then((j) => { for (const app of ["claude", "codex"]) if (ownSigninLanded(j, app)) ownLanded.set(app, landedUntil(j, app)); return j; })
+    .finally(() => { ownRead = null; });
+  let t;
+  const j = await Promise.race([ownRead, new Promise((ok) => { t = setTimeout(() => ok(null), OWN_SIGNIN_READ_MS); })]).finally(() => clearTimeout(t));
+  return j && apps.some((app) => ownSigninLanded(j, app)) ? starting : r;
+}
+/** This page's sign-ins seen landed: app -> until when it keeps them (OWN_SIGNIN_FRESH_MS after the verify, or after now for a status yes). */
+const ownLanded = new Map();
+/** The page's one sign-in read in flight, or null. @type {Promise<any> | null} */
+let ownRead = null;
+/** For tests: forget what this page has seen. */
+export const _forgetOwnSignin = () => { ownLanded.clear(); ownRead = null; };
+/** @param {any} j @param {string} app */
+function landedUntil(j, app, now = Date.now()) {
+  const at = Math.max(0, ...(Array.isArray(j?.attempts) ? j.attempts : []).filter((/** @type {any} */ a) => a?.provider === app && a.status === "verified").map((/** @type {any} */ a) => Date.parse(String(a.verifiedAt ?? "")) || 0));
+  return (at > 0 && now - at < OWN_SIGNIN_FRESH_MS ? at : now) + OWN_SIGNIN_FRESH_MS;
+}
+export const OWN_SIGNIN_READ_MS = 4_000, OWN_SIGNIN_FRESH_MS = 3 * 60_000;
+/** Whether the Sign in app's answer says the lead's app is signed in, or a sign-in of it was verified just now. The CLI's own status
+ *  (current.<app>.signedIn) lags a fresh sign-in and is unknown while the login is still being put in place; the attempt it verified says so
+ *  at once (Claude's only once its activation is 'set': the agents' login is that account). Within OWN_SIGNIN_FRESH_MS a verified attempt
+ *  counts even over a status that still says no (words and retry timing only; past it, the team is up or the status has caught up).
+ *  @param {any} j @param {string} app */
+export function ownSigninLanded(j, app, now = Date.now()) {
+  const v = signinEvidence(j)?.[app];
+  if (v && (v.signedIn === true || v.via === "token")) return true;
+  return (Array.isArray(j?.attempts) ? j.attempts : []).some((/** @type {any} */ a) => a?.provider === app && a.status === "verified" && (app !== "claude" || a.activation === "set")
+    && now - Date.parse(String(a.verifiedAt ?? "")) < OWN_SIGNIN_FRESH_MS);
+}
+/** What an agent page whose agent isn't listed says (its team on its way, slow, not signed in, or a read that failed and tries again).
+ *  @param {any} rs the roster read @param {string} [unread] the read's own words @param {boolean} [coming] the page keeps following */
+export function unavailableWords(rs, unread = "", coming = false) {
+  return rs.leadSlow === true ? (rs.leadListed === true ? LWORDS.leadSlowUp : LWORDS.leadSlow) : rs.leadStarting === true || rs.leadSignedIn === true ? LWORDS.leadStarting
+    : rs.leadNotUp === true ? LWORDS.leadNotUp : unread ? (coming ? `${unread} ${PWORDS.triesAgain}` : unread) : "";
+}
+let leadWaiting = false, leadWaits = 0;
+/** @param {any} r the roster read @param {any} ctx @param {AbortSignal} signal @param {(fn: () => void, ms: number) => any} [later] */
+export function followLeadUp(r, ctx, signal, later = (fn, ms) => setTimeout(fn, ms)) {
+  const wait = teamWait(r);
+  leadWaiting = wait !== null;
+  if (!leadWaiting) { leadWaits = 0; return false; }
+  if (signal?.aborted) return false;
+  const t = later(() => { if (!signal?.aborted) ctx.go(location.pathname + location.search, { replace: true }); }, (wait === "coming" ? teamWaitMs : leadWaitMs)(leadWaits++));
+  signal?.addEventListener?.("abort", () => clearTimeout(t), { once: true });
+  return true;
+}
+/** @param {any} ctx @param {AbortSignal} [signal] */
+export async function roster(ctx, signal) {
+  const read = await ctx.api("/api/studio/agents", { signal, ...(leadWaiting ? { fresh: true } : {}) });   // while waiting: past the shell's cache
+  const r = await withOwnSignin(read, ctx, signal);   // the person's own sign-in, where the host can't see it yet
+  if (r.ok === false) return { agents: [], why: r.why, ok: false, ...(r.leadNotUp ? { leadNotUp: true } : {}), ...(r.leadSignedIn ? { leadSignedIn: true } : {}), ...(r.leadStarting ? { leadStarting: true } : {}) };
   // The host's roster has Core facts only. Combine the person's ordinary app read in this page, never in the shared host cache.
   const heldHere = (a) => a.about?.thisMachine === true && ["claude", "codex"].includes(a.about?.signinNeeded);
   const current = (r.agents ?? []).some(heldHere) ? await signinCurrentOf(ctx, signal) : null;
@@ -315,12 +407,19 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Add a location needs no roster: it draws at once (it stood blank while every agent was read).
     if (isAddMachine(route.agent)) return addLocationView(el, route, ctx, signal);
     // The roster can take seconds (other machines' rigs): the page says it's reading, never stands blank.
-    const slow = setTimeout(() => { try { if (!signal.aborted && el.childElementCount === 0) render(html`<div class="pad">${trusted(waiting(PWORDS.readingAgent))}</div>`, mount(el)); } catch { /* no DOM (tests) */ } }, 150);
-    const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
+    // Whenever the pane shows nothing yet (an empty mount root from an earlier draw counts as nothing).
+    const slow = setTimeout(() => { try { if (!signal.aborted && !String(el.textContent ?? "").trim()) render(html`<div class="pad">${trusted(waiting(PWORDS.readingAgent))}</div>`, mount(el)); } catch { /* no DOM (tests) */ } }, 150);
+    const rs = await roster(ctx, signal), { agents, why, unreadRigs, canSend } = rs; clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
     const a = agents.find((x) => x.id === route.agent);
-    if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
+    // This agent isn't listed because its team isn't up yet or couldn't be read (the lead's page right after a sign-in): follow until it is.
+    if (!a) followLeadUp(rs, ctx, signal); else followLeadUp({}, ctx, signal);
+    if (!a) {
+      // A team on its way says so (and the page comes up by itself, followLeadUp above); a read that failed says it tries again by itself.
+      const coming = teamWait(rs) !== null, unread = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why;
+      const unavailable = unavailableWords(rs, unread, coming);
+      render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
     const tab = tabs.some(([id]) => id === route.tab) ? route.tab : firstTab(a);
@@ -485,7 +584,19 @@ export const ECHO_WORDS = { sending: "Sending…", sent: "Sent", unconfirmed: "N
   lateTwice: "Not in the conversation yet. It may still arrive, so sending it again could send it twice.", againAnyway: "Send again anyway",
   // A send the agent refused stays in the thread with Retry, and while
   // the agent answers, the thread says so.
-  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…` };
+  failed: "Not sent.", retry: "Retry", working: (/** @type {string} */ name) => `${name} is working…`,
+  // A send while the agent isn't up yet (right after a sign-in its session can come up 40-60 s before the agent takes input): the page
+  // keeps it and sends it the moment the agent takes it, for up to UP_WAIT_MS, then the usual Not sent with Retry.
+  waitUp: "Waiting for it to start", startingLine: (/** @type {string} */ name) => `${name} is starting. Your message goes as soon as it's up.`,
+  // Kept when the page closed while it waited: it was never sent.
+  heldWhy: (/** @type {string} */ name) => `${name} was still starting, so it wasn't sent.` };
+/** How long a send refused because its agent isn't up yet keeps trying, and how often. */
+export const UP_WAIT_MS = 180_000, UP_RETRY_MS = 5_000;
+/** The refusals for an agent that isn't up yet: its session isn't running, its runtime hasn't started in it, or Studio's own "starting". */
+export const NOT_UP = /isn't running|is not running/i;
+/** Whether a refused send waits for its agent to start (and the deadline it keeps), rather than showing Not sent. @param {any} s @param {any} echo */
+export const waitsForUp = (s, echo, now = Date.now()) => s?.ok === false && s.status === 409 && !s.waiting && NOT_UP.test(String(s.why ?? ""))
+  && now < (echo.upBy ??= now + UP_WAIT_MS);
 /** The working sign shows this long after the person's newest message even when Studio hasn't heard the agent is working (its activity is
  *  read every 15 s; a reply usually starts within it). */
 export const WORKING_SIGN_MS = 3 * 60_000;
@@ -697,6 +808,7 @@ export function firstSend(el, a, ctx, signal) {
   if (arrival?.send && !arrival.kept && box.value.trim() === String(arrival.words).trim()) queueMicrotask(() => { if (!signal.aborted && !btn.disabled) form.requestSubmit?.(); });
   box.addEventListener("input", () => { drafts.set(draftKey, box.value); if (status.textContent === ARRIVE_WORDS.kept) status.textContent = ""; });
   holder.querySelector("[data-say-hello]")?.addEventListener("click", () => { if (btn.disabled) return; box.value = HELLO.text(a.name); form.requestSubmit(); });
+  let held = /** @type {any} */ ({});   // a wait for a starting agent: its deadline (waitsForUp keeps upBy), from the first refusal
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = box.value.trim(); if (!text || btn.disabled) { box.focus(); return; }
@@ -707,6 +819,15 @@ export function firstSend(el, a, ctx, signal) {
     if (!s || s.unknown || (s.ok === false && (!s.status || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")) {
       status.textContent = FIRST.unknown(a.name); box.addEventListener("input", () => { btn.disabled = false; }, { once: true }); return;
     }
+    // Not up yet (starting: Studio refuses before anything is typed): the words stay in the box (and its kept draft), and the same words go
+    // again every UP_RETRY_MS for up to UP_WAIT_MS. An edit ends the wait; the person sends when they like.
+    if (waitsForUp(s, held)) {
+      status.textContent = ECHO_WORDS.startingLine(a.name);
+      const words = box.value, timer = setTimeout(() => { if (!signal.aborted && box.value === words) { btn.disabled = false; form.requestSubmit(); } }, UP_RETRY_MS);
+      box.addEventListener("input", () => { clearTimeout(timer); held = {}; btn.disabled = false; status.textContent = ""; }, { once: true, signal });
+      return;
+    }
+    held = {};
     if (s.ok === false) {
       status.textContent = s.waiting ? `Not sent: ${a.name} is waiting on a choice in its terminal. Answer it there, then send again.`
         : `${a.name} couldn't take your message. ${s.why ? String(s.why).replace(/\s*Your draft is kept\.?\s*$/, "").replace(/[.\s]+$/, "") + ". " : ""}Your words are still here.`;
@@ -787,8 +908,10 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       .slice(-UNCONFIRMED_KEPT).map((e) => e.phase === "failed" ? { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "failed", why: typeof e.why === "string" ? e.why : "" }
         : { id: ++echoIds, text: e.text, at: e.at, before: e.before, phase: "unconfirmed", durable: true });
   }
-  const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed").slice(-UNCONFIRMED_KEPT)
-    .map(({ text, at, before, phase, why }) => (phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
+  // A message held for a starting agent was never sent: kept as a refused one (Not sent, with Retry), so leaving the page never loses it.
+  const keepUnconfirmed = () => { const u = state.echoes.filter((e) => (e.durable && e.phase !== "sent") || e.phase === "failed" || e.phase === "waitUp").slice(-UNCONFIRMED_KEPT)
+    .map(({ text, at, before, phase, why }) => (phase === "waitUp" ? { text, at, before, phase: "failed", why: ECHO_WORDS.heldWhy(a.name) }
+      : phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
@@ -919,7 +1042,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   const echoTpl = (isLate) => state.echoes.map((e) => e.phase === "failed"
     // Refused: the message stays where it was written, with why and Retry (it never went, so Retry can't send it twice).
     ? html`<div class="msg me" data-pending data-failed><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS.failed}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div><span class="sub" role="alert" data-pending-failed>${e.why ? html`${e.why} ` : nothing}<button class="or-link" type="button" data-resend=${e.id}>${ECHO_WORDS.retry}</button></span></div>`
-    : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
+    : html`<div class="msg me" data-pending style="opacity:.6"><span class="lab">${chatLabel({ from: "me", by: "you" }, a.name)} · ${ECHO_WORDS[e.phase]}</span><div class="bub"><span style="white-space:pre-wrap">${e.text}</span></div>${e.phase === "waitUp" ? html`<span class="sub" role="status" data-pending-starting>${ECHO_WORDS.startingLine(a.name)}</span>` : nothing}${isLate(e) ? html`<span class="sub" data-pending-late>${e.phase === "unconfirmed" && api.oneDelivery === false ? ECHO_WORDS.lateTwice : ECHO_WORDS.late}${e.phase === "unconfirmed" ? html` <button class="or-link" type="button" data-resend=${e.id}>${api.oneDelivery === false ? ECHO_WORDS.againAnyway : ECHO_WORDS.again}</button>` : nothing}</span>` : nothing}</div>`);
   // The conversation couldn't be read yet: the line says so, and a message sent meanwhile still shows under it, Sending…,
   // then Not sent with Retry, so its words are never lost with the box cleared.
   let unread = false;
@@ -1017,7 +1140,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     const had = state.echoes.length; state.echoes = state.echoes.filter((e) => !echoArrived(messages, e) && !(e.durable && e.phase === "unconfirmed" && Date.now() - e.at >= UNCONFIRMED_MAX_MS));
     if (slid || state.echoes.length !== had) keepUnconfirmed();
     const lateMs = opts.echoLateMs ?? ECHO_LATE_MS;   // echoLateMs: the browser harness's short clock
-    const isLate = (e) => Date.now() - e.at >= lateMs;
+    const isLate = (e) => e.phase !== "waitUp" && Date.now() - e.at >= lateMs;   // a held message was never sent: no 'may still be on its way'
     const ready = messages.reduce((n, m) => n + (m.from !== "other" && md.has(`${m.from}|${m.text}`) ? 1 : 0), 0);
     const next = JSON.stringify([messages, state.echoes.map((e) => `${e.phase}|${isLate(e)}`), asks?.version ?? 0, ready, workingSign({ messages, echoes: state.echoes, a })]);
     if (next === previous) return;
@@ -1098,6 +1221,15 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       // (a Send again of an unconfirmed one stays unconfirmed: an earlier send may have landed).
       if (again && again.phase !== "failed" && again.durable) echo.phase = "unconfirmed"; else { echo.phase = "failed"; echo.why = `${a.name} is waiting on a choice in its terminal. Answer it there, then retry.`; }
       state.followSent = false; state.status = `Not sent: ${a.name} is waiting on a choice in its terminal. Answer it there, then send again.`; state.statusLink = !!a.capabilities?.terminal;
+    } else if (waitsForUp(s, echo)) {
+      // Not up yet: nothing was typed (Studio refused before any input), so trying the same words again can't send them twice.
+      echo.phase = "waitUp"; state.followSent = false; state.status = "";
+      const retryUp = () => { if (signal.aborted || echo.phase !== "waitUp" || !state.echoes.includes(echo)) return;
+        if (state.pending) { setTimeout(retryUp, 1000); return; }   // another send is on its way: this one goes right after it
+        // Held messages go in the order they were written: the oldest one still waiting goes first.
+        if (state.echoes.find((x) => x.phase === "waitUp") !== echo) { setTimeout(retryUp, 1000); return; }
+        send(echo.text, false, echo); };
+      setTimeout(retryUp, UP_RETRY_MS);
     } else if (s.ok === false) {
       if (again && again.phase !== "failed" && again.durable) echo.phase = "unconfirmed";
       else { echo.phase = "failed"; echo.why = `${a.name} couldn't take your message.${s.why ? " " + String(s.why).replace(/[.\s]+$/, "") + "." : ""}`; }

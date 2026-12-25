@@ -19,6 +19,7 @@ export const EWORDS = {
   expand: "Expand ▾", collapse: "Collapse ▴",
   workingNow: "Working · now", workingFor: (/** @type {number} */ n) => `Working · ${n} min`,
   idleSince: (/** @type {string} */ t) => `Idle since ${t}`, idle: "Idle", notKnown: "Not known", running: "Running",   // Core has no activity for it
+  starting: "Starting",   // its session is up but the agent is not taking input yet (or a restart is under way)
   prompt: (/** @type {number} */ n) => `Waiting at a prompt · ${n} min`, promptNow: "Waiting at a prompt",
   asked: (/** @type {string} */ age) => `Asked you · ${age}`,
   offlineSince: (/** @type {string} */ t) => `Offline since ${t}`, offline: "Offline",
@@ -62,7 +63,8 @@ export function rowOf(a, where) {
   const ask = where.asks.get(where.machineId ? `${where.machineId}/${a.seat ?? a.id}` : a.id) ?? null;
   const offline = !!where.seen || OFFLINE_STATES.has(a.state);
   // Only Core's own 'idle' is idle; an activity Core doesn't know (or didn't send) is 'not known', never counted as Idle.
-  const kind = offline ? "offline" : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
+  // Starting (the host's: a session up but the agent's startup pending, or a restart under way): said, never Offline or Idle.
+  const kind = offline ? "offline" : a.state === "starting" ? "starting" : activity === "needs-input" ? "prompt" : activity === "working" ? "working" : ask ? "asked" : activity === "idle" ? "idle" : "unknown";
   return { a, id: a.id, name: a.name, rig: a.rig ?? "", pod: a.pod ?? "", app: a.app, machine: where.machine, machineId: where.machineId, seen: where.seen ?? null,
     kind, last, ask, needsMe: kind === "prompt" || !!ask, stuck: false };   // stuck: when Core reports a restart loop (not yet a field), never guessed
 }
@@ -71,6 +73,7 @@ export function rowOf(a, where) {
 export function stateLine(r) {
   // A machine that couldn't be reached shows its agents as last seen: never claimed offline, which isn't known.
   if (r.seen) { const t = hhmm(r.seen); return t ? MWORDS.lastSeenAt(t) : EWORDS.offline; }
+  if (r.kind === "starting") return EWORDS.starting;
   if (r.kind === "offline") { const t = r.last ? hhmm(r.last) : ""; return t ? EWORDS.offlineSince(t) : EWORDS.offline; }
   if (r.kind === "prompt") { const m = mins(r.last); return m === null ? EWORDS.promptNow : EWORDS.prompt(m); }
   if (r.kind === "working") { const m = mins(r.last); return m === null || m < 1 ? EWORDS.workingNow : EWORDS.workingFor(m); }
