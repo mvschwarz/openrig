@@ -49,9 +49,10 @@ decided, say why in your question and name the decision you're asking to change.
 ## When you act on one, cite it
 
 1. Say so in your own words, with the exact title, in your note or reply on the row: "Switched the importer tests to SQLite, per
-   Importer database: SQLite." Studio shows that sentence under the decision's "Cited in".
+   Importer database: SQLite." The person reads it there, on the work.
 2. Record it against the queue row you're working: `node <this skill's folder>/scripts/decisions.mjs cite <id> <your row>` (this is
-   `rig stream act <id> --work <row>`).
+   `rig stream act <id> --work <row>`). Your page in Studio's Agents counts it ("cited 2 times"), and when the person changes or retires the
+   decision, the row you cited it on is told.
 
 Citing is how the person sees, in Studio, where each decision is used. It's also how you are told when the decision changes.
 
