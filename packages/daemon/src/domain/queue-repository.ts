@@ -3612,11 +3612,15 @@ export class QueueRepository {
     const held = standing.heldBehind.length
       ? `${standing.heldBehind.length} deliver${standing.heldBehind.length === 1 ? "y has" : "ies have"} been held behind it since, before any paste (${standing.heldBehind.join(", ")}).`
       : "No delivery has been held behind it yet.";
-    // An Enter of OpenRig's on it went in later, and no read showed whether the seat took it: the guard's record says so,
-    // and so does the receipt once a restart has forgotten the record.
+    // An Enter of OpenRig's on it went in later, and no read showed whether the seat took it; or its key reported a
+    // failure, so it may or may not have gone in. The guard's record says which, and so does the receipt once a restart
+    // has forgotten the record.
     const pressedAt = (live ? record!.pressedAt : undefined) ?? withheld.pressedAt;
+    const enterFailedAt = (live ? record!.enterFailedAt : undefined) ?? withheld.enterFailedAt;
     const pressed = pressedAt
       ? `OpenRig pressed Enter on it at ${pressedAt} but couldn't see whether the seat took it, so it won't press Enter on it again. OpenRig deleted nothing.`
+      : enterFailedAt
+      ? `OpenRig's Enter on it at ${enterFailedAt} reported a failure, so it may or may not have gone in; it won't press Enter on it again. OpenRig deleted nothing.`
       : "OpenRig submitted nothing and deleted nothing.";
     const text = [`OpenRig pasted ${kind} ${standing.outboxId} (attempt ${withheld.attemptId}, ${withheld.bytes} bytes, sha256 ${withheld.sha256.slice(0, 16)})`
       + ` into ${destinationSession}'s input at ${standing.since} and withheld Enter because ${why}.`,

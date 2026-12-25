@@ -67,7 +67,14 @@ export interface WithheldPaste {
   /** When OpenRig later pressed Enter on it and no read then showed whether the seat took it. Kept so the report stays
    *  true once a daemon restart forgets the guard's record; it settles nothing and never allows an Enter. */
   pressedAt?: string;
+  /** When OpenRig's later Enter key on it reported a failure, so it may or may not have gone in. Kept, as `pressedAt` is,
+   *  for the report; it settles nothing and never allows an Enter. */
+  enterFailedAt?: string;
 }
+
+/** Which unknown outcome of an Enter of OpenRig's on a recorded paste its receipts keep the time of: it went in and no
+ *  read then showed whether the seat took it (`pressedAt`), or its key reported a failure (`enterFailedAt`). */
+export type UnknownEnter = "pressedAt" | "enterFailedAt";
 
 /** How the input last read against a paste the guard left unsubmitted: exactly that paste and provably OpenRig's (`own`),
  *  that paste beside other input (`mixed`), input OpenRig can't show is its paste alone (`other`), or unreadable. */
@@ -89,11 +96,14 @@ export interface WithheldRecord {
   withheld: WithheldPaste | undefined;
   outboxIds: string[];
   lastRead: { at: string; reading: LeftoverReading } | undefined;
-  /** No Enter is pressed on it: a read showed the input not holding exactly it, or OpenRig's Enter on it went in and no
-   *  read then showed whether the seat took it. It stays recorded, and named, until it stops standing (LeftoverSettlement). */
+  /** No Enter is pressed on it: a read showed the input not holding exactly it, OpenRig's Enter on it went in and no read
+   *  then showed whether the seat took it, or OpenRig's Enter key on it reported a failure. It stays recorded, and named,
+   *  until it stops standing (LeftoverSettlement). */
   disowned: boolean;
   /** When OpenRig's Enter on it went in with no read then showing whether the seat took it. */
   pressedAt?: string;
+  /** When OpenRig's Enter key on it reported a failure: it may or may not have gone in. */
+  enterFailedAt?: string;
   /** How many bounded follow-up tries it has had. */
   tries: number;
 }
@@ -110,6 +120,7 @@ interface Leftover {
   lastRead?: { at: string; reading: LeftoverReading };
   disowned?: boolean;
   pressedAt?: string;
+  enterFailedAt?: string;
   tries?: number;
 }
 
@@ -252,14 +263,14 @@ export class SeatDeliveryGuard {
   private readonly leftovers = new Map<string, Leftover>();
   /** Told when a recorded paste stops standing, with the deliveries it belonged to, so their receipts can say so. */
   private leftoverSettled?: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void;
-  /** Told when OpenRig's Enter on a recorded paste went in and no read showed whether the seat took it: the paste still
-   *  stands, and its deliveries' receipts keep when (WithheldPaste.pressedAt). */
-  private leftoverPressed?: (outboxIds: readonly string[], attemptId: string, at: string) => void;
+  /** Told when OpenRig's Enter on a recorded paste has an outcome no read showed (it went in unseen, or its key reported a
+   *  failure): the paste still stands, and its deliveries' receipts keep when, in that outcome's field (UnknownEnter). */
+  private leftoverPressed?: (outboxIds: readonly string[], attemptId: string, at: string, field: UnknownEnter) => void;
 
   forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
 
   attachLeftoverSettlement(settled: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void,
-    pressed?: (outboxIds: readonly string[], attemptId: string, at: string) => void): void {
+    pressed?: (outboxIds: readonly string[], attemptId: string, at: string, field: UnknownEnter) => void): void {
     this.leftoverSettled = settled;
     this.leftoverPressed = pressed;
   }
@@ -268,6 +279,12 @@ export class SeatDeliveryGuard {
   private settleLeftover(nodeId: string, left: Leftover, how: LeftoverSettlement): void {
     if (this.leftovers.get(nodeId) === left) this.leftovers.delete(nodeId);
     try { if (left.outboxIds?.length) this.leftoverSettled?.(left.outboxIds, how, new Date().toISOString()); } catch { /* reporting only */ }
+  }
+
+  /** OpenRig's Enter on the recorded paste has an outcome no read showed: its receipts keep when too, for the report
+   *  after a restart. Reporting only; it can't change the outcome. */
+  private reportUnknownEnter(left: Leftover, field: UnknownEnter, at: string): void {
+    try { if (left.outboxIds?.length && left.withheld) this.leftoverPressed?.(left.outboxIds, left.withheld.attemptId, at, field); } catch { /* reporting only */ }
   }
 
   /** A follow-up's confirmation that the recorded paste was taken (or the input is clear), from outside the guard's own read. */
@@ -281,7 +298,8 @@ export class SeatDeliveryGuard {
     const left = this.leftovers.get(nodeId);
     return left ? { nodeId, session: left.target.session, text: left.text, pastedAt: left.pastedAt, admission: left.admission,
       withheld: left.withheld, outboxIds: [...left.outboxIds ?? []], lastRead: left.lastRead, disowned: left.disowned === true,
-      ...(left.pressedAt ? { pressedAt: left.pressedAt } : {}), tries: left.tries ?? 0 } : null;
+      ...(left.pressedAt ? { pressedAt: left.pressedAt } : {}), ...(left.enterFailedAt ? { enterFailedAt: left.enterFailedAt } : {}),
+      tries: left.tries ?? 0 } : null;
   }
 
   /** One bounded follow-up try was made at this paste (the one named by `attemptId`, if it's still the one recorded). */
@@ -915,11 +933,14 @@ export class SeatDeliveryGuard {
     await leftover.checks();
     const still = await read();
     const owned = this.readLeftover(target, still?.state === "unknown" ? null : still, true) === "own" && this.leftoverAdmitted(target.nodeId);
+    const triedAt = new Date().toISOString();
     const entered = owned && await leftover.enter();
     if (!entered) {
       // A key that reported a failure may still have gone in: the paste isn't OpenRig's to press again. Nor is it known
-      // to be gone, so it stays recorded and named, with no Enter authority, until the input reads empty.
-      if (owned) left.disowned = true;
+      // to be gone, so it stays recorded and named, with no Enter authority, until the input reads empty; the record and
+      // its receipts keep when the key was tried, so the report doesn't say OpenRig submitted nothing. A check that
+      // refuses throws before the key, and with no `owned` no key is sent: nothing is recorded then.
+      if (owned) { left.disowned = true; left.enterFailedAt = triedAt; this.reportUnknownEnter(left, "enterFailedAt", triedAt); }
       return input;
     }
     const pressedAt = new Date().toISOString();
@@ -936,11 +957,7 @@ export class SeatDeliveryGuard {
       } else {
         const reading = after ? this.attribute(left, target, after) : "unreadable";
         left.lastRead = { at: new Date().toISOString(), reading };
-        if (reading !== "own") {
-          left.disowned = true; left.pressedAt = pressedAt;
-          // Its receipts keep when too, for the report after a restart. Reporting only; it can't change the outcome.
-          try { if (left.outboxIds?.length && left.withheld) this.leftoverPressed?.(left.outboxIds, left.withheld.attemptId, pressedAt); } catch { /* reporting only */ }
-        }
+        if (reading !== "own") { left.disowned = true; left.pressedAt = pressedAt; this.reportUnknownEnter(left, "pressedAt", pressedAt); }
       }
     }
     if (!after || after.state === "unknown") throw unknown(after);

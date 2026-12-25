@@ -14,7 +14,7 @@ const plainMessage = (opts: SendOpts): opts is SendOpts & { actorSession: string
  *  once the input is clear. */
 const draftAwareOn = (guard: SeatDeliveryGuard, nodeId: string, opts: SendOpts): boolean =>
   guard.deliversDraftAware(nodeId, { source: "agent", urgent: !!opts.urgent });
-import { DeliveryGuardError, type GuardTarget, type LeftoverSettlement, type SeatDeliveryGuard, type WithheldPaste } from "./seat-delivery-guard.js";
+import { DeliveryGuardError, type GuardTarget, type LeftoverSettlement, type SeatDeliveryGuard, type UnknownEnter, type WithheldPaste } from "./seat-delivery-guard.js";
 import { withheldInputNotice } from "./outbox-handler.js";
 import type { SendOpts, SendResult } from "./session-transport.js";
 
@@ -61,19 +61,23 @@ export class DraftAwareDelivery {
 
   constructor(private readonly db: Database.Database, private readonly guard: SeatDeliveryGuard, private readonly deliver: Deliver) {
     this.outbox = new OutboxHandler(db);
-    guard.attachLeftoverSettlement((ids, how, at) => this.settleWithheld(ids, how, at), (ids, attemptId, at) => this.pressedWithheld(ids, attemptId, at));
+    guard.attachLeftoverSettlement((ids, how, at) => this.settleWithheld(ids, how, at),
+      (ids, attemptId, at, field) => this.pressedWithheld(ids, attemptId, at, field));
   }
 
-  /** OpenRig's Enter on a paste the guard left unsubmitted went in, and no read showed whether the seat took it: each of
-   *  its deliveries' receipts that still names that paste unsettled keeps when (WithheldPaste.pressedAt), so the finding
-   *  doesn't say OpenRig submitted nothing once a restart forgets the guard's record. It settles nothing, and nothing
-   *  reads it as Enter authority. Reporting only; a receipt that can't be written stays as it was. */
-  pressedWithheld(ids: readonly string[], attemptId: string, at: string): void {
+  /** OpenRig's Enter on a paste the guard left unsubmitted has an outcome no read showed: it went in and no read showed
+   *  whether the seat took it (`pressedAt`), or its key reported a failure, so it may or may not have gone in
+   *  (`enterFailedAt`). Each of its deliveries' receipts that still names that paste unsettled keeps when, in that
+   *  field of WithheldPaste, so the finding doesn't say OpenRig submitted nothing once a restart forgets the guard's
+   *  record. It settles nothing, and nothing reads it as Enter authority. Reporting only; a receipt that can't be written
+   *  stays as it was. */
+  pressedWithheld(ids: readonly string[], attemptId: string, at: string, field: UnknownEnter): void {
     try {
-      const update = this.db.prepare(`UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,'$.withheldPaste.pressedAt',?)
+      const update = this.db.prepare(`UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,?,?)
         WHERE outbox_id=? AND json_valid(guard_delivery) AND json_extract(guard_delivery,'$.withheldPaste.attemptId')=?
           AND json_extract(guard_delivery,'$.withheldResolved') IS NULL`);
-      this.db.transaction(() => { for (const id of ids) update.run(at, id, attemptId); })();
+      const path = field === "enterFailedAt" ? "$.withheldPaste.enterFailedAt" : "$.withheldPaste.pressedAt";
+      this.db.transaction(() => { for (const id of ids) update.run(path, at, id, attemptId); })();
     } catch { /* reporting only */ }
   }
 
@@ -167,9 +171,9 @@ export class DraftAwareDelivery {
   /** What this path keeps from a delivery's last receipt when it replaces it. A delivery ID's first-bind message digest
    *  names its input across a relay's re-stamped envelope, so a held send that's retried later is still the same input.
    *  The facts of its own paste the guard left in the input with the Enter withheld (`withheldPaste`, with any later Enter
-   *  of OpenRig's on it whose result wasn't seen, and how that ended, `withheldResolved`) outlast a later attempt held
-   *  before any paste, a restart's recovery among them; `result` is the new attempt's, and one of its own replaces them,
-   *  while one that reached the input ends them (the input was clear). */
+   *  of OpenRig's on it whose result wasn't seen or whose key reported a failure, and how that ended, `withheldResolved`)
+   *  outlast a later attempt held before any paste, a restart's recovery among them; `result` is the new attempt's, and
+   *  one of its own replaces them, while one that reached the input ends them (the input was clear). */
   private kept(id: string, result?: SendResult): { inputDigest?: string; withheldPaste?: WithheldPaste; withheldResolved?: unknown } {
     const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null } | undefined;
     let previous: { inputDigest?: unknown; withheldPaste?: WithheldPaste; withheldResolved?: unknown } = {};
