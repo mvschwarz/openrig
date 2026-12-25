@@ -164,6 +164,10 @@ function singleSeatCommand(seat: string): string {
   return `rig seat restart ${seat} --keep-conversation --reason <text>`;
 }
 
+function captureCommand(seat: string): string {
+  return `rig capture ${seat}`;
+}
+
 /** A seat whose name now names another seat too, or none: the CLI names a seat only by name, so no command reaches it. */
 const NAME_SHARED_STEP = "No single-seat command reaches this seat now: its name names another seat too (or none). rig ps --nodes shows "
   + "the seats; once its name names it alone, restart it with rig seat restart <seat> --keep-conversation --reason <text>.";
@@ -583,7 +587,7 @@ class FleetRuns {
         for (const row of waiting) {
           const version = unrecorded.get(row.nodeId);
           record({ seat: row.seat, rigName: row.rigName, nodeId: row.nodeId, kind: "not_restarted_waiting",
-            detail: version ? `not restarted: the pane shows Claude Code v${version}, a version OpenRig hasn't recorded, so its input box couldn't be read as empty. It wasn't seen busy then; restart this seat on its own.`
+            detail: version ? `not restarted: the pane shows Claude Code v${version}, a version OpenRig hasn't recorded, so its input box couldn't be read as empty. It wasn't seen busy then; check its input box for unsent text (\`${captureCommand(row.seat)}\`), then restart it on its own.`
               : late.get(row.nodeId) ?? `not restarted: ${last.get(row.nodeId) ?? "unknown"} when the wait ended (unknown means not seen idle)`,
             recovery: recoveryFor(row) });
         }
