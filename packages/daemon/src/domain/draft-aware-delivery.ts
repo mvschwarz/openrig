@@ -68,14 +68,13 @@ export class DraftAwareDelivery {
    *  stuck sweep and the display surfaces stop naming it. Reporting only; a receipt that can't be written stays as it was. */
   settleWithheld(ids: readonly string[], how: LeftoverSettlement, at: string): void {
     try {
+      // The first settlement stands; nothing rewrites it.
       const update = this.db.prepare(`UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,'$.withheldResolved',json(?))
         WHERE outbox_id=? AND json_valid(guard_delivery) AND json_extract(guard_delivery,'$.withheldPaste') IS NOT NULL
-          AND (json_extract(guard_delivery,'$.withheldResolved') IS NULL
-            OR (? = 'submitted' AND json_extract(guard_delivery,'$.withheldResolved.how') = 'pressed'))`);
+          AND json_extract(guard_delivery,'$.withheldResolved') IS NULL`);
       // OpenRig's own Enter on a wake whose row had moved on says so: the wake was superseded, and submitted all the same.
-      const superseded = (how === "submitted" || how === "pressed") && this.wakeSuperseded(ids);
-      // A pressed Enter the seat is later seen to have taken becomes submitted; nothing else is rewritten.
-      this.db.transaction(() => { for (const id of ids) update.run(JSON.stringify({ at, how, ...(superseded ? { superseded: true } : {}) }), id, how); })();
+      const superseded = how === "submitted" && this.wakeSuperseded(ids);
+      this.db.transaction(() => { for (const id of ids) update.run(JSON.stringify({ at, how, ...(superseded ? { superseded: true } : {}) }), id); })();
     } catch { /* reporting only */ }
     if (how !== "submitted" && how !== "clear") return;
     // A wake's row stops saying its input holds the message once the seat took it, or once the input read empty with no
@@ -346,8 +345,13 @@ export class DraftAwareDelivery {
       result = { ...result, ownPasteSubmitted: true,
         warning: [result.warning, "OpenRig first submitted its own earlier paste, left unsubmitted in this seat's input.",
           superseded ? `That paste was queue wake ${earlier[0]}, whose row had moved on: it was superseded.` : undefined].filter(Boolean).join(" ") };
-    } else if (this.guard.pressedOwnLeftover(session)) result = { ...result,
-      warning: [result.warning, "OpenRig pressed Enter on its own earlier paste, left unsubmitted in this seat's input, but the input didn't then read empty, so whether the seat took it is unconfirmed. While the input still shows exactly that paste, it stays OpenRig's for a later try."].filter(Boolean).join(" ") };
+    } else if (this.guard.pressedOwnLeftover(session)) {
+      // Still OpenRig's to press only while its next read showed exactly that paste (#14's rule).
+      const again = this.guard.withheldRecord(target.nodeId)?.disowned === false;
+      result = { ...result, warning: [result.warning, "OpenRig pressed Enter on its own earlier paste, left unsubmitted in this seat's input, but the input didn't then read empty, so whether the seat took it is unconfirmed.",
+        again ? "While the input still shows exactly that paste, it stays OpenRig's for a later try."
+          : "OpenRig won't press Enter on it again, and the seat is shown as holding it until its input reads empty."].filter(Boolean).join(" ") };
+    }
     // A claimed checked send's ID does deduplicate (one effect), as an activity-bound one does.
     if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined && !opts.deliveryClaimed) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };

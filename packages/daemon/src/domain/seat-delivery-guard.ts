@@ -28,7 +28,8 @@ interface Lease {
   staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
   /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it: its
    *  Enter went in and the input then read empty. `pressed`: its Enter went in and the input didn't then read empty, so
-   *  whether the seat took it is unknown; one still showing exactly the paste stays recorded for a later try (#14's rule). */
+   *  whether the seat took it is unknown. It stays recorded: for a later try while the input still shows exactly the
+   *  paste (#14's rule), and otherwise named, with no Enter authority. */
   ownLeftover?: "recognized" | "submitted" | "pressed";
   /** The deliveries the leftover this lease submitted belonged to, so this delivery's result can say whether that wake
    *  was superseded. */
@@ -85,8 +86,11 @@ export interface WithheldRecord {
   withheld: WithheldPaste | undefined;
   outboxIds: string[];
   lastRead: { at: string; reading: LeftoverReading } | undefined;
-  /** A read showed the input not holding exactly it: it stays recorded, the input holding something, but no Enter is pressed on it. */
+  /** No Enter is pressed on it: a read showed the input not holding exactly it, or OpenRig's Enter on it went in and no
+   *  read then showed whether the seat took it. It stays recorded, and named, until it stops standing (LeftoverSettlement). */
   disowned: boolean;
+  /** When OpenRig's Enter on it went in with no read then showing whether the seat took it. */
+  pressedAt?: string;
   /** How many bounded follow-up tries it has had. */
   tries: number;
 }
@@ -102,13 +106,15 @@ interface Leftover {
   outboxIds?: string[];
   lastRead?: { at: string; reading: LeftoverReading };
   disowned?: boolean;
+  pressedAt?: string;
   tries?: number;
 }
 
-/** How a recorded paste stopped standing: OpenRig's Enter went in and the input read empty (`submitted`), or went in and
- *  the input then read as something else or couldn't be read (`pressed`); the input read empty with no Enter from OpenRig
- *  (`clear`: cleared or submitted at the seat, which is unknown); or the seat's occupant or pane changed (`replaced`). */
-export type LeftoverSettlement = "submitted" | "pressed" | "clear" | "replaced";
+/** How a recorded paste stopped standing: OpenRig's Enter went in and the seat was seen to take it (`submitted`: the
+ *  input then read empty, or the follow-up's confirmation showed it taken); the input read empty with no Enter of
+ *  OpenRig's seen to take it (`clear`: cleared or submitted, which is unknown); or the seat's occupant or pane changed
+ *  (`replaced`). An Enter whose result OpenRig couldn't see ends nothing: the paste stays recorded and named. */
+export type LeftoverSettlement = "submitted" | "clear" | "replaced";
 
 /** A collapsed label as a fact: the label itself, `collapsed` for one drawn beside text (which could be message text), or null. */
 function labelFact(label: string | null | undefined): string | null {
@@ -239,7 +245,7 @@ export class SeatDeliveryGuard {
   private readonly humanLeases = new Set<Lease>();
   private readonly humanEpochs = new Map<string, number>();
   /** A paste this guard kept from being submitted, per node: it couldn't read the input (#2429), or the input didn't
-   *  hold only that paste when its Enter was due. */
+   *  hold only that paste when its Enter was due; and one whose later Enter from OpenRig wasn't seen to be taken. */
   private readonly leftovers = new Map<string, Leftover>();
   /** Told when a recorded paste stops standing, with the deliveries it belonged to, so their receipts can say so. */
   private leftoverSettled?: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void;
@@ -267,7 +273,7 @@ export class SeatDeliveryGuard {
     const left = this.leftovers.get(nodeId);
     return left ? { nodeId, session: left.target.session, text: left.text, pastedAt: left.pastedAt, admission: left.admission,
       withheld: left.withheld, outboxIds: [...left.outboxIds ?? []], lastRead: left.lastRead, disowned: left.disowned === true,
-      tries: left.tries ?? 0 } : null;
+      ...(left.pressedAt ? { pressedAt: left.pressedAt } : {}), tries: left.tries ?? 0 } : null;
   }
 
   /** One bounded follow-up try was made at this paste (the one named by `attemptId`, if it's still the one recorded). */
@@ -891,7 +897,9 @@ export class SeatDeliveryGuard {
    *  input; `enter` repeats the synchronous checks before its key, and one that refuses throws and keeps the record. The
    *  Enter counts as taken only when the input then reads empty. A paste still shown as OpenRig's after its Enter wasn't
    *  taken: it stays recorded, for one more bounded try later (#14's rule). Input read as anything else, or not read at
-   *  all, leaves it pressed: whether the seat took it is unknown. Returns the input as it then reads. */
+   *  all (a read that fails, or one refused because a person's input came through OpenRig since), leaves it pressed:
+   *  whether the seat took it is unknown, so it stays recorded and named, with no Enter authority, as after a key that
+   *  reported a failure. Returns the input as it then reads. */
   private async pressLeftover(target: GuardTarget, lease: Lease, input: ComposerInput, read: () => Promise<ComposerInput | null>,
     unknown: (reading: ComposerInput | null) => DeliveryGuardError, leftover: { checks: () => Promise<void>; enter: () => Promise<boolean> }): Promise<ComposerInput> {
     const left = this.leftovers.get(target.nodeId);
@@ -906,18 +914,23 @@ export class SeatDeliveryGuard {
       if (owned) left.disowned = true;
       return input;
     }
-    this.leftovers.delete(target.nodeId);
+    const pressedAt = new Date().toISOString();
     lease.ownLeftover = "pressed";
     lease.ownLeftoverIds = [...left.outboxIds ?? []];
-    await this.sleep(OWN_INPUT_REREAD_MS);
-    const after = await read();
-    if (after && after.state !== "unknown" && this.attribute(left, target, after) === "own") {
-      left.lastRead = { at: new Date().toISOString(), reading: "own" };
-      this.leftovers.set(target.nodeId, left);
-    } else if (after?.state === "empty") {
-      lease.ownLeftover = "submitted";
-      this.settleLeftover(target.nodeId, left, "submitted");
-    } else this.settleLeftover(target.nodeId, left, "pressed");
+    let after: ComposerInput | null = null;
+    try {
+      await this.sleep(OWN_INPUT_REREAD_MS);
+      after = await read();
+    } finally {
+      if (after?.state === "empty") {
+        lease.ownLeftover = "submitted";
+        this.settleLeftover(target.nodeId, left, "submitted");
+      } else {
+        const reading = after ? this.attribute(left, target, after) : "unreadable";
+        left.lastRead = { at: new Date().toISOString(), reading };
+        if (reading !== "own") { left.disowned = true; left.pressedAt = pressedAt; }
+      }
+    }
     if (!after || after.state === "unknown") throw unknown(after);
     return after;
   }

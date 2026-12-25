@@ -3612,9 +3612,13 @@ export class QueueRepository {
     const held = standing.heldBehind.length
       ? `${standing.heldBehind.length} deliver${standing.heldBehind.length === 1 ? "y has" : "ies have"} been held behind it since, before any paste (${standing.heldBehind.join(", ")}).`
       : "No delivery has been held behind it yet.";
+    // An Enter of OpenRig's on it went in later, and no read showed whether the seat took it.
+    const pressed = live && record!.pressedAt
+      ? `OpenRig pressed Enter on it at ${record!.pressedAt} but couldn't see whether the seat took it, so it won't press Enter on it again. OpenRig deleted nothing.`
+      : "OpenRig submitted nothing and deleted nothing.";
     const text = [`OpenRig pasted ${kind} ${standing.outboxId} (attempt ${withheld.attemptId}, ${withheld.bytes} bytes, sha256 ${withheld.sha256.slice(0, 16)})`
       + ` into ${destinationSession}'s input at ${standing.since} and withheld Enter because ${why}.`,
-      lastRead, held, "OpenRig submitted nothing and deleted nothing.",
+      lastRead, held, pressed,
       `Look at the seat (rig capture ${destinationSession}). If it shows only OpenRig's message, it can be submitted there; otherwise leave the person's text alone.`].join(" ");
     return { text, standing, live };
   }

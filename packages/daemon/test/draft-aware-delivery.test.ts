@@ -4180,8 +4180,9 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
 
   /** Each Enter goes through as the fixture's own (`lose`: the first `lose` of them don't reach the seat; `fail`: the
    *  first `fail` report a failure and don't reach it; `onEnter` runs at each); once one has gone, `unreadable` makes
-   *  every later read of the input fail: the composer's, and with `pane` the pane's too. */
-  function afterEnter(f: ReturnType<typeof fixture>, opts: { lose?: number; fail?: number; onEnter?: () => void; unreadable?: boolean; pane?: boolean }) {
+   *  every later read of the input fail (a number: only that many of the composer's): the composer's, and with `pane`
+   *  the pane's too. */
+  function afterEnter(f: ReturnType<typeof fixture>, opts: { lose?: number; fail?: number; onEnter?: () => void; unreadable?: boolean | number; pane?: boolean }) {
     const adapter = f.tmux as unknown as { sendKeysUnchecked(pane: string, keys: string[]): Promise<{ ok: boolean }> };
     const send = adapter.sendKeysUnchecked.bind(f.tmux);
     let lose = opts.lose ?? 0, fail = opts.fail ?? 0, entered = false;
@@ -4192,8 +4193,9 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
       return send(pane, keys);
     });
     if (!opts.unreadable) return;
+    let unread = opts.unreadable === true ? Infinity : opts.unreadable;
     const composer = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
-    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => entered ? null : composer(...args));
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => entered && unread-- > 0 ? null : composer(...args));
     if (!opts.pane) return;
     const pane = vi.mocked(f.tmux.capturePaneContent).getMockImplementation()!;
     vi.mocked(f.tmux.capturePaneContent).mockImplementation(async (...args) => entered ? null : pane(...args));
@@ -4308,7 +4310,7 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(keys(f)).toHaveLength(1);
     expect(next.ownPasteSubmitted).toBeUndefined();
     expect(next.warning).toContain("didn't then read empty, so whether the seat took it is unconfirmed");
-    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "pressed" });
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
   });
 
   it("the follow-up's Enter whose result can't be read stays pressed: not submitted, and the row isn't told the seat took it", async () => {
@@ -4318,7 +4320,7 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     afterEnter(f, { unreadable: true, pane: true });
     expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "pressed", outboxIds: [id] });
     expect(keys(f)).toHaveLength(1);
-    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "pressed" });
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
     expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toMatch(/^indeterminate:/);
   });
 
@@ -4351,6 +4353,108 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(f.repo.withheldPasteSeats()).toEqual([]);
     expect(await f.send("next", "next work", { verify: false })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
     expect(f.submissions).toEqual([]);
+  });
+
+  it("an Enter on its own earlier paste whose next read fails keeps it named with no second Enter, until the input reads empty", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    const left = f.bodies.a;
+    // The next send presses Enter on the paste; the seat doesn't take it, and the read right after the Enter fails.
+    afterEnter(f, { lose: 1, unreadable: 1 });
+    const next = await f.send("next", "next work", { verify: false });
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    // It still stands: the receipt isn't settled, and the seat's surfaces and the stuck sweep's finding name it.
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toContain(id);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ disowned: true, lastRead: { reading: "unreadable" } });
+    const finding = f.repo.withheldPasteFinding("worker@test");
+    expect(finding).toMatchObject({ live: true, standing: { outboxId: id } });
+    expect(finding!.text).toContain(" but couldn't see whether the seat took it, so it won't press Enter on it again.");
+    expect(finding!.text).not.toContain("OpenRig submitted nothing");
+    expect(next.warning).toContain("whether the seat took it is unconfirmed. OpenRig won't press Enter on it again");
+    // Past the follow-up's span, it's a wake that couldn't wake, for the stuck sweep's finding.
+    expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
+    // No second Enter: the input shows exactly the paste again, and neither a later send nor the follow-up presses it.
+    expect(f.bodies.a).toBe(left);
+    expect(await f.send("again", "more work", { verify: false, actorSession: "pm@test" })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(f.repo.withheldPasteSeats()).toEqual([]);
+    expect(await f.repo.retryWithheldPaste("worker@test")).toBe("done");
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(f.submissions).toEqual([]);
+    // The input reads empty (cleared or submitted at the seat): it stops standing, as cleared.
+    f.bodies.a = "";
+    expect(await f.send("later", "later work", { verify: false, actorSession: "qa@test" })).toMatchObject({ ok: true, sent: true });
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "clear" });
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
+    expect(f.transport.withheldPasteRecord("worker@test")).toBeNull();
+  });
+
+  it("an Enter on its own earlier paste that then shows beside a person's input keeps it named, with no second Enter", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    // A person types after the wake's paste, before its Enter, so the Enter is withheld; then they delete what they typed.
+    const words = " and a person's own words";
+    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a) f.bodies.a += words; };
+    const { item, id } = await wake(f);
+    f.hooks.sleep = undefined;
+    expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_input_changed" });
+    const left = f.bodies.a!.slice(0, -words.length);
+    f.bodies.a = left;
+    // The next send presses Enter on the paste; the seat doesn't take it, and the person types again meanwhile.
+    afterEnter(f, { lose: 1, onEnter: () => { f.bodies.a = left + words; } });
+    const next = await f.send("next", "next work", { verify: false });
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(next).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toContain(id);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ disowned: true, lastRead: { reading: "mixed" } });
+    expect(f.repo.withheldPasteFinding("worker@test")?.text).toContain("Its input last read as OpenRig's message beside other input at ");
+    expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
+    // No second Enter, even once the person deletes their words again and the input shows exactly the paste.
+    f.bodies.a = left;
+    expect(await f.send("again", "more work", { verify: false, actorSession: "pm@test" })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(f.repo.withheldPasteSeats()).toEqual([]);
+    expect(await f.repo.retryWithheldPaste("worker@test")).toBe("done");
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(f.submissions).toEqual([]);
+    expect(f.bodies.a).toBe(left);
+  });
+
+  it("an Enter on its own earlier paste whose next read is refused for a person's input through OpenRig keeps it named, with no second Enter", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    // The next send presses Enter on the paste, which the seat doesn't take, and a person's input comes through OpenRig
+    // before the guard reads the input again.
+    afterEnter(f, { lose: 1, onEnter: () => { void f.guard.humanInput("worker@test", async () => {}); } });
+    const next = await f.send("next", "next work", { verify: false });
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(next).toMatchObject({ reason: "draft_input_changed" });
+    expect(f.transport.withheldPasteRecord("worker@test")?.disowned).toBe(true);
+    expect(f.transport.withheldPasteRecord("worker@test")?.lastRead?.reading).toBe("unreadable");
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect(f.repo.withheldPasteFinding("worker@test")).toMatchObject({ live: true, standing: { outboxId: id } });
+    expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
+    expect(await f.send("again", "more work", { verify: false, actorSession: "pm@test" })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(f.repo.withheldPasteSeats()).toEqual([]);
+    expect(keys(f)).toEqual(["keys:lost"]);
+    expect(f.submissions).toEqual([]);
+  });
+
+  it("the follow-up's Enter whose own read fails is submitted once its confirmation finds the box empty, and nothing stands", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    afterEnter(f, { unreadable: true });
+    expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "submitted", outboxIds: [id] });
+    expect(f.submissions).toHaveLength(1);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted" });
+    expect(f.transport.withheldPasteRecord("worker@test")).toBeNull();
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toBe("delivered-ack-pending");
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
   });
 
   it("a prompt report during the follow-up's Enter doesn't settle the wake while its paste still shows", async () => {

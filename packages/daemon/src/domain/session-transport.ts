@@ -3172,7 +3172,7 @@ export class SessionTransport {
           .catch(() => null), record.text, record.pastedAt!, runtime).then(seen => seen === "clear", () => false);
         const taken = !stillStaged && (tried === "submitted" || (submission?.state === "clear" && submission.empty === true)
           || (submission?.state === "reported" && await boxEmpty()));
-        // The guard's own read after the Enter may have ended the record already (as pressed): the confirmation says taken.
+        // The guard keeps its record when its own read after the Enter didn't find the input empty: the confirmation ends it.
         if (taken) {
           guard.settleLeftoverAt(meta.nodeId!, "submitted");
           this.guardedDelivery?.settleWithheld(record.outboxIds, "submitted", this.now().toISOString());

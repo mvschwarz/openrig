@@ -1092,9 +1092,10 @@ export interface StandingWithheldPaste {
 }
 
 /** The newest paste the draft-aware guard left in a seat's input with the Enter withheld, while it stands: its receipt
- *  names the withheld paste and no settlement (the guard records one when the input reads empty or OpenRig's Enter goes
- *  in), and no other delivery first recorded after that paste reached the input. Read from the receipts alone, so it
- *  survives a daemon restart, which forgets the guard's own record of the paste. Order is the paste's own time, never the
+ *  names the withheld paste and no settlement (the guard records one when the input reads empty, when the seat is seen
+ *  to take OpenRig's Enter, or when the seat changes), and no other delivery first recorded after that paste reached the
+ *  input. Read from the receipts alone, so it survives a daemon restart, which forgets the guard's own record of the
+ *  paste. Order is the paste's own time, never the
  *  order deliveries were recorded in: a wake recorded earlier can be pasted after a later send (a wake window defers it).
  *  `sessions`: the names deliveries to the seat are addressed by, which keep the read to that seat's own rows. `current`:
  *  the seat's binding now; a paste made for another occupant or pane isn't in this one's input (a handover respawns the
