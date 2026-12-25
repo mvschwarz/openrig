@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, truncateSync, unlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, truncateSync, unlinkSync, lstatSync, statSync } from "node:fs";
 import path from "node:path";
 import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
@@ -932,8 +932,12 @@ export function pathAssignmentValue(line: string): string | null {
  *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
 export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
   appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void;
-  /** Puts the profile back as it was (`original`, or no file for null) after an append that failed partway. */
-  restore?: (p: string, original: string | null) => void;
+  /** What was at the path before the append, without following a link: its size in bytes, "absent" when nothing was there
+   *  at all, or "unknown" (a link whose target can't be read, say). */
+  sizeBefore?: (p: string) => number | "absent" | "unknown";
+  /** Puts the profile back after an append that failed partway: cut back to its size, or removed when nothing was there. A
+   *  path whose size before wasn't known is left as it is. */
+  restore?: (p: string, before: number | "absent" | "unknown") => void;
   /** false: the rig this terminal finds isn't the install running setup (doctor's same check); null: setup couldn't tell.
    *  Either way its folder isn't offered. */
   sameInstall?: boolean | null }): Promise<void> {
@@ -963,17 +967,22 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
     // Read again after the answer: the separator follows the profile as it is now, not as it was before the question.
     const latest = input.readFile(profile);
     if (latest === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+    let before: number | "absent" | "unknown" = "unknown";
+    try { before = input.sizeBefore?.(profile) ?? "unknown"; } catch { before = "unknown"; }
     try { input.appendFile(profile, `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`); }
     catch (e) {
       // A write can change part of the file before it fails (EFBIG, ENOSPC): put it back, and say it's unchanged only once it
       // reads back as it was.
       const why = `Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`;
-      try { input.restore?.(profile, latest); } catch { /* checked below */ }
+      if (before !== "unknown") try { input.restore?.(profile, before); } catch { /* checked below */ }
       let now: string | null = null;
       try { now = input.readFile(profile); } catch { now = null; }
       if (latest === null ? !input.exists(profile) : now === latest) return byHand(why);
-      const tail = (latest ?? "").trimEnd().split("\n").at(-1)?.trim().slice(0, 60);
-      input.say(`${why}, and it may now end with part of the line: check its end, and remove anything after ${tail ? `"${tail}"` : "what was there"}. To add it yourself, put this line in it:`);
+      const last = (latest ?? "").trimEnd().split("\n").at(-1)?.trim() ?? "";
+      input.say(before === "absent"
+        ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
+        : `${why}, and it may now end with part of the line: check its end, and remove anything after ${!last ? "what was there"
+          : last.length > 60 ? `the line that starts "${last.slice(0, 60)}…"` : `"${last}"`}. To add it yourself, put this line in it:`);
       input.say(`  ${line}`);
       return;
     }
@@ -1163,8 +1172,14 @@ tmux scrollback:
         const sameInstall = sameInstallOf(import.meta.dirname, rigPath, readText, realpathSync);
         await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath), sameInstall,
           readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
-          // An append only adds bytes, so cutting the file back to its earlier length restores it; a file the append made goes.
-          restore: (p, original) => { if (original === null) unlinkSync(p); else truncateSync(p, Buffer.byteLength(original, "utf-8")); },
+          // An append only adds bytes, so cutting the file back to its size before restores it; a file the append made goes. A
+          // link is measured through to its target, and one whose target can't be read is never removed.
+          sizeBefore: (p) => {
+            const entry = lstatSync(p, { throwIfNoEntry: false });
+            if (!entry) return "absent";
+            try { return statSync(p).size; } catch { return "unknown"; }
+          },
+          restore: (p, before) => { if (before === "absent") unlinkSync(p); else if (typeof before === "number") truncateSync(p, before); },
           ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
       };
 

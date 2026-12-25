@@ -514,8 +514,9 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
+      const links = new Set(opts.brokenLink ? ["/home/ada/.profile"] : []);
       const said: string[] = [], asked: string[] = [];
       await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
         readFile: (p) => opts.unreadable ? null : files[p] ?? null,
@@ -524,10 +525,18 @@ describe("rig setup", () => {
           if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
           if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c;
         },
-        restore: (p, original) => { if (opts.restoreFails) throw new Error("EROFS"); if (original === null) delete files[p]; else files[p] = original; },
+        // What was at the path before the append, without following a link: a broken link is there, though nothing reads.
+        sizeBefore: (p) => opts.brokenLink ? "unknown" : p in files ? Buffer.byteLength(files[p]!) : "absent",
+        restore: (p, before) => {
+          if (opts.restoreFails) throw new Error("EROFS");
+          // As the daemon's own restore does: nothing there before (null, as an earlier restore was told) unlinks the path.
+          if (before === "absent" || before === null) { links.delete(p); delete files[p]; }
+          else if (typeof before === "number") files[p] = Buffer.from(files[p] ?? "").subarray(0, before).toString();
+          else if (typeof before === "string") files[p] = before;
+        },
         exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : opts.otherInstall === null ? { sameInstall: null } : {}),
         ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
-      return { files, said, asked };
+      return { files, said, asked, links };
     };
     it("asks once, in the person's words, naming the folder and the profile", async () => {
       const { asked } = await run({ answer: false });
@@ -561,6 +570,21 @@ describe("rig setup", () => {
       expect(made.files).toEqual({});
       const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": "# mine\n" } });
       expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after "# mine". To add it yourself, put this line in it:`, `  ${LINE}`]);
+    });
+    // r3: a profile that's a broken link (a dotfiles link to a drive that isn't mounted) reads as nothing, but it's the person's
+    // file: a failed write leaves the link where it was.
+    it("a failed write to a profile that's a broken link leaves the link", async () => {
+      const { links, files, said } = await run({ answer: true, unwritable: true, brokenLink: true });
+      expect([...links, files]).toEqual(["/home/ada/.profile", {}]);
+      expect(said).toEqual(["Couldn't write /home/ada/.profile (EACCES: permission denied), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    // The words for a long last line quote its start with "…", and a file the write created says so.
+    it("a partial write's words quote a long last line's start, and name a file the write created", async () => {
+      const long = `export EDITOR="${"v".repeat(80)}"`;
+      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": `${long}\n` } });
+      expect(left.said[0]).toBe(`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after the line that starts "${long.slice(0, 60)}…". To add it yourself, put this line in it:`);
+      const made = await run({ answer: true, partial: true, restoreFails: true });
+      expect(made.said[0]).toBe("Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:");
     });
     it("on a yes, appends only the line, after a newline when the profile doesn't end with one", async () => {
       const { files } = await run({ answer: true, files: { "/home/ada/.profile": "# mine" } });
