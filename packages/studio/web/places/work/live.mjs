@@ -19,11 +19,25 @@ export const WINDOW_MS = 12 * 3_600_000, HOUR_MS = 3_600_000, FOLD_MS = 4_000, T
 const isPerson = (a) => typeof a === "string" && a.endsWith("@external");
 /** An agent as a person reads it: the part of its address before the first "@"; a person is "you". */
 export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0] || "someone");
-/** The names for one feed's lines: a person is "you"; two agents who share a short name read apart by their team (namesOf, the drawer's
- *  rule). @param {any[]} lines [step, request] pairs @returns {(a: unknown) => string} */
-export function feedNames(lines) {
+/**
+ * Who is looking "waiting on you" is the viewer's own person only. viewer: the host's
+ * { known, address?, everyone? } (/api/live/open); people: each person's name by address. Another person reads by name ("Maya"); with
+ * no viewer known, nobody is "you" and an unnamed person is "a person". everyone: a machine with no one registered, whose one person is
+ * every person request's (Core's unattributed view). -> { you(a), person(a), known }
+ * @param {any} viewer @param {Record<string, string> | null} [people]
+ */
+export function liveWho(viewer, people = null) {
+  const known = !!viewer?.known, me = typeof viewer?.address === "string" ? viewer.address : null;
+  const you = (/** @type {unknown} */ a) => isPerson(a) && known && (viewer.everyone === true || a === me);
+  const person = (/** @type {unknown} */ a) => (you(a) ? "you" : String(people?.[String(a)] ?? "").trim() || (known ? String(a).split("@")[0] : "a person"));
+  return { you, person, known };
+}
+/** The names for one feed's lines: a person is "you" (only the viewer, given who), another by name; two agents who share a short name read
+ *  apart by their team (namesOf, the drawer's rule). @param {any[]} lines [step, request] pairs @param {any} [who] liveWho's
+ *  @returns {(a: unknown) => string} */
+export function feedNames(lines, who = null) {
   const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a)));
-  return (a) => (isPerson(a) ? "you" : names(a));
+  return (a) => (isPerson(a) ? (who ? who.person(a) : "you") : names(a));
 }
 export const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m < 1 ? "just now" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
 const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -41,13 +55,16 @@ export function usualOf(r, usual) {
  *  live: the stream is up and the page isn't paused; whole: the recent history was read whole (no failed or capped page, no catch-up
  *  under way). Otherwise the last hour isn't known, so nothing is called quiet.
  *  @param {any} state @param {number} now @param {any} usual @param {any[]} recent @param {{ live?: boolean, whole?: boolean, stuck?: Map<string, any> | null }} [o] */
-export function worthALook(state, now, usual, recent, { live = true, whole = true, stuck = null } = {}) {
+export function worthALook(state, now, usual, recent, { live = true, whole = true, stuck = null, who = null } = {}) {
   const out = [], open = [...state.requests.values()].filter((r) => r.st !== "done");
-  const nm = feedNames(open.map((r) => [null, r]));   // two agents with one short name read apart, as the feed and the drawer name them
+  const nm = feedNames(open.map((r) => [null, r]), who);   // two agents with one short name read apart, as the feed and the drawer name them
+  // Only the viewer's own get the "waiting on you" boost; another person's stays team work, named, ranked below what's stuck.
+  const mine = (r) => (who ? who.you(r.to) : true);
   const usually = (r, words) => { const u = usual?.truncated ? null : usualOf(r, usual); return u ? `, usually ${words} ${dur(u)}` : ""; };
   for (const r of open) {
     const t = titled(r), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
-    if (r.need) out.push({ id: r.id, you: true, w: 9, text: html`<b>${nm(r.from)} needs you</b> for ${t}. Waiting ${dur(now - r.since)}.` });
+    if (r.need && mine(r)) out.push({ id: r.id, you: true, w: 9, text: html`<b>${nm(r.from)} needs you</b>: ${t} · ${dur(now - r.since)}` });
+    else if (r.need) out.push({ id: r.id, w: 4, text: html`${nm(r.from)} needs ${nm(r.to)}: ${t} · ${dur(now - r.since)}` });
     else if (st?.kind === "stalled") out.push({ id: r.id, w: 7, text: html`${nm(r.to)} has gone quiet on ${t}: claimed ${dur(now - since)} ago, no sign of work since${usually(r, "done in")}.` });
     else if (st?.kind === "unclaimed") out.push({ id: r.id, w: 6, text: html`${t} has waited ${dur(now - since)} for ${nm(r.to)}; nobody has picked it up${usually(r, "picked up in")}.` });
     else if (r.backs > 2) out.push({ id: r.id, w: 5, text: html`${t} has gone back and forth ${r.backs} times with ${nm(r.to)}.` });
@@ -65,6 +82,13 @@ export function worthALook(state, now, usual, recent, { live = true, whole = tru
   return out.sort((a, b) => b.w - a.w).slice(0, 3);
 }
 const capital = (/** @type {string} */ t) => t.charAt(0).toUpperCase() + t.slice(1);
+/** The status line's count: the viewer's own open requests, "waiting on you"; with no viewer known, every one to a
+ *  person, "waiting on a person". Others' stay in "open". @param {Map<string, any>} reqs @param {any} who liveWho's */
+export function waitingCount(reqs, who) {
+  const open = [...reqs.values()].filter((r) => r.st !== "done"), needs = open.filter((r) => r.need);
+  return who?.known ? { open: open.length, n: needs.filter((r) => who.you(r.to)).length, words: "waiting on you" }
+    : { open: open.length, n: needs.length, words: "waiting on a person" };
+}
 /** The steps that change a request's state, the ones the usual counts (live-usual.ts): not a filing, a gate, a message or activity. */
 const STATE_STEPS = new Set(["ask", "need", "claim", "back", "pass", "done", "answer", "hold", "unhold", "reopen"]);
 
@@ -76,11 +100,12 @@ export function sentence(s, r, named = false, nm = nameOf) {
   const t = named ? "it" : titled(r), A = (a) => html`<b>${nm(a)}</b>`;
   switch (s.k) {
     case "ask": return { cls: "r lv-ask", text: named ? html`${A(s.from)} asked ${A(s.to)}.` : html`${A(s.from)} asked ${A(s.to)}: ${t}.` };
-    case "need": return { cls: "need", text: named ? html`${A(s.from)} <b class="t">needs you</b>.` : html`${A(s.from)} <b class="t">needs you</b>: ${t}.` };
+    case "need": return { cls: "need", text: named ? html`${A(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>.` : html`${A(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>: ${t}.` };
     case "claim": return { cls: "r claim", text: html`${A(s.to ?? r?.to)} claimed ${t}.` };
     case "back": return { cls: "back", text: html`${named ? "It" : t} <b class="t">went back</b> to waiting${r?.to ? html` for ${A(r.to)}` : nothing}.` };
     case "pass": return { cls: "back", text: html`${A(s.from)} handed ${t} on to ${A(s.to)}.` };
-    case "answer": return { cls: "answer", text: html`<b class="t">You answered</b> ${t}.` };
+    // Whoever answered is named (answer attribution stays with them); "You" only for the viewer, or where the page knows no viewer at all.
+    case "answer": return { cls: "answer", text: html`<b class="t">${capital(s.by ? nm(s.by) : "you")} answered</b> ${t}.` };
     case "file": return { cls: "done", text: html`${named ? "It" : t} <b class="t">was filed</b> in ${s.mission ?? r?.mission ?? "its mission"}${s.slice ? html` › ${s.slice}` : nothing}.` };
     case "done": return { cls: "done", text: html`${A(s.by ?? r?.to)} <b class="t">${s.how === "done" ? "finished" : s.how}</b> ${t}.` };
     case "message": return { cls: "r message", text: html`${A(s.from)} shared a message with the team.` };
@@ -91,7 +116,8 @@ export function sentence(s, r, named = false, nm = nameOf) {
 export async function liveMain(el, ctx, signal, { win = globalThis, now = () => Date.now() } = {}) {
   styles("/places/work/live.css");
   /** @type {any[]} */ let steps = [], held = []; let usual = null, seenSeq = 0, lastSeq = 0, paused = false, status = "reading", cut = null;
-  /** @type {Map<string, any> | null} */ let stuck = null;   // Core's stuck judgement, read now and every STUCK_MS (null: not known)
+  /** @type {Map<string, any> | null} */ let stuck = null;
+  let who = liveWho(null);   // who is looking: the open read's viewer (unknown until it's read)   // Core's stuck judgement, read now and every STUCK_MS (null: not known)
   const changed = new Set();
   let opened = false;   // the opening read is done: later pages go through add(), which holds them while paused
   let root = null;
@@ -109,6 +135,7 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   const [open, seen, u] = await Promise.all([ctx.api("/api/live/open").catch(() => null), ctx.api("/api/live/seen").catch(() => null), ctx.api("/api/live/usual").catch(() => null)]);
   if (signal.aborted) return;
   usual = u?.agents ? u : null; seenSeq = Number(seen?.seq) || 0;
+  who = liveWho(open?.viewer, open?.people);
   followStuck(ctx, signal, (m) => { stuck = m; draw(); }, { win });
   steps = (open?.events ?? []).map((e) => stepOf(e, { isPerson })).filter(Boolean);
   // Whether the page shows the whole log up to now (live-cover.mjs): the opening history, then any catch-up after a gap, each read to its
@@ -142,10 +169,10 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
 
   function page() {
     const t = now(), state = applyLog(steps, t, { doneHoldMs: FOLD_MS }), reqs = state.requests;
-    const look = worthALook(state, t, usual, steps, { live: status === "up" && !paused, whole: cover.whole(), stuck });
-    const openN = [...reqs.values()].filter((r) => r.st !== "done").length, needN = [...reqs.values()].filter((r) => r.st !== "done" && r.need).length;
+    const look = worthALook(state, t, usual, steps, { live: status === "up" && !paused, whole: cover.whole(), stuck, who });
+    const { open: openN, n: needN, words: needWords } = waitingCount(reqs, who);
     const statusWords = status === "down" ? "Not live right now: showing what was read last. It catches up when it reconnects." : status === "unreadable" ? "This computer's OpenRig can't show its work live yet."
-      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openN} open${needN ? `, ${needN} waiting on you` : ""}.`;   // history it couldn't read whole: behind, said
+      : `${status === "up" && cover.whole() ? "" : "Behind live. "}${openN} open${needN ? ` · ${needN} ${needWords}` : ""}`;   // history it couldn't read whole: behind, said
     return html`<div class="lv">
       <p class="q"><a class="lnk" href="${ctx.href({ work: { view: "in-flight" } })}">Work</a> › Live</p>
       <div class="lv-top"><div><h1>Live</h1><p class="q">${statusWords}</p></div>
@@ -157,7 +184,7 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   }
 
   function feedTpl(t, reqs) {
-    const recent = steps.slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]));
+    const recent = steps.slice(-200), nm = feedNames(recent.map((s) => [s, reqs.get(s.id)]), who);
     let prev = recent[0]?.t ?? t, saidCut = false;
     return html`<div class="lv-feed" tabindex="0" aria-label="Feed">${recent.map((s) => {
       const line = sentence(s, reqs.get(s.id), false, nm); if (!line) return nothing;

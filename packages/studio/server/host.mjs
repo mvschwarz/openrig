@@ -1889,6 +1889,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return actorOf(req);
   };
   const personId = async (req) => (await personOf(req)).id;
+  // Live's viewer ("waiting on you" is the person looking): their person address and every person's name by address, so a
+  // request to someone else reads "waiting on Maya". With no one registered, this machine's one person is the viewer of every person
+  // request (Core's unattributed view); with people registered but none resolved for this browser, the viewer is unknown: neutral words.
+  const liveViewer = async (req) => {
+    let list = null, id = null;
+    try { list = await humans(); id = await personId(req); } catch { return { viewer: { known: false }, people: {} }; }
+    const people = Object.fromEntries((list ?? []).map((h) => [`${h.id}@external`, h.name || h.id]));
+    if (Array.isArray(list) && list.length === 0 && !id) return { viewer: { known: true, everyone: true }, people };
+    const me = id && list?.some((h) => h.id === id) ? `${id}@external` : null;
+    return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
+  };
   const actorId = async (req) => (await actorOf(req)).id;
   // The place servers: server/places/<id>.mjs, loaded once; a missing file is simply no server for that place.
   const placeServer = new Map();
@@ -2751,7 +2762,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (p === "/api/live/stream" && req.method === "GET") return serveLive(req, res, live);
     if (p === "/api/live/usual" && req.method === "GET") { const r = await liveReads.usual(); return json(res, r.status, r.body); }
     if (p === "/api/live/page" && req.method === "GET") { const r = await liveReads.page(new URL(req.url, "http://studio").searchParams); return json(res, r.status, r.body); }
-    if (p === "/api/live/open" && req.method === "GET") { const r = await liveReads.open(); return json(res, r.status, r.body); }
+    if (p === "/api/live/open" && req.method === "GET") {
+      const r = await liveReads.open();
+      return json(res, r.status, r.status === 200 && r.body && typeof r.body === "object" ? { ...r.body, ...(await liveViewer(req)) } : r.body);
+    }
     if (p === "/api/live/stuck" && req.method === "GET") { const r = await liveReads.stuck(); return json(res, r.status, r.body); }
     if (p === "/api/live/seen" && req.method === "GET") return json(res, 200, liveReads.seen());
     if (p === "/api/live/seen" && req.method === "PUT") {

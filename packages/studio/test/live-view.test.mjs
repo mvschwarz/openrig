@@ -83,13 +83,13 @@ test("the page: the opening log is the open requests plus the window's events; t
   const page = [{ seq: 41, type: "queue.created", qitemId: "q2", createdAt: "2026-12-20 08:40:00", sourceSession: "lead@ops", destinationSession: "rosa@external", summary: "Which logo?", mission: "launch" },
     { seq: 42, type: "queue.claimed", qitemId: "q1", createdAt: "2026-12-20 08:50:00", destinationSession: "maker@ops" }];
   const calls = [];
-  const api = async (p, init) => { calls.push([p, init?.method ?? "GET"]); return p === "/api/live/open" ? { events: open } : p === "/api/live/seen" ? { seq: 41 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: page, next: 42, more: false } : null; };
+  const api = async (p, init) => { calls.push([p, init?.method ?? "GET"]); return p === "/api/live/open" ? { events: open, viewer: { known: true, address: "rosa@external", name: "Rosa" }, people: { "rosa@external": "Rosa" } } : p === "/api/live/seen" ? { seq: 41 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: page, next: 42, more: false } : null; };
   const ctx = { api, href: (t) => (t.item ? `/work/item/${t.item}` : `/work/view/${t.work?.view ?? ""}`) };
   {
     const el = fakeEl({}), ac = new AbortController();
     await liveMain(el, ctx, ac.signal, { win: {}, now: () => NOW });
     const h = el.innerHTML;
-    assert.match(h, /<h1>Live<\/h1>/); assert.match(h, /2 open, 1 waiting on you/);
+    assert.match(h, /<h1>Live<\/h1>/); assert.match(h, /2 open · 1 waiting on you/);
     assert.match(h, /needs you/, "Worth a look leads with what's waiting on you");
     assert.match(h, /Since you last looked/); assert.match(h, /claimed/); assert.doesNotMatch(h, /lv-card|Board/, "no board until its shape is settled");
     ac.abort();
@@ -97,4 +97,50 @@ test("the page: the opening log is the open requests plus the window's events; t
   assert.ok(calls.some(([p]) => p.startsWith("/api/live/page?since=")), "the window is read from a time");
   assert.ok(calls.some(([p, m]) => p === "/api/live/seen" && m === "PUT"), "leaving keeps where you left off");
   assert.deepEqual(applyLog([stepOf(open[0])].filter(Boolean)).requests.get("q1").st, "wait");
+});
+
+// "Waiting on you" is the person looking. Another person's request stays team work, named; with no viewer
+// known, nobody is "you".
+test("waiting on you is the viewer's own: another person's request reads by name at team weight, and with no viewer known nobody is you", async () => {
+  const { liveWho, waitingCount, feedNames } = await import("../web/places/work/live.mjs");
+  const requests = new Map([
+    ["a", req({ id: "a", need: true, from: "maker@ops", to: "rosa@external", title: "Which logo?" })],
+    ["b", req({ id: "b", need: true, from: "lead@ops", to: "maya@external", title: "Pick a date" })],
+    ["c", req({ id: "c" })],
+  ]);
+  const people = { "rosa@external": "Rosa", "maya@external": "Maya" };
+  const text = (l) => toHtml(l.text).replace(/<[^>]*>/g, "");
+  // Rosa looking: her own is waiting on her, boosted; Maya's is named and below the boost.
+  const rosa = liveWho({ known: true, address: "rosa@external" }, people);
+  const asRosa = worthALook({ requests }, NOW, null, [], { who: rosa });
+  assert.equal(asRosa[0].id, "a"); assert.equal(asRosa[0].you, true); assert.match(text(asRosa[0]), /^maker needs you: “Which logo\?” · /);
+  const maya = asRosa.find((l) => l.id === "b");
+  assert.ok(maya && !maya.you, "Maya's request still shows: shared team work"); assert.match(text(maya), /^lead needs Maya: “Pick a date” · /);
+  assert.deepEqual(waitingCount(requests, rosa), { open: 3, n: 1, words: "waiting on you" });
+  // Maya looking at the same requests: the other way round, the same items.
+  const asMaya = worthALook({ requests }, NOW, null, [], { who: liveWho({ known: true, address: "maya@external" }, people) });
+  assert.equal(asMaya[0].id, "b"); assert.match(text(asMaya.find((l) => l.id === "a")), /^maker needs Rosa: /);
+  assert.deepEqual(asMaya.map((l) => l.id).sort(), asRosa.map((l) => l.id).sort(), "the same items for both: ranking, never a filter");
+  // No viewer known: nobody is "you", no boost, the neutral count.
+  const nobody = liveWho({ known: false }, people);
+  assert.ok(!worthALook({ requests }, NOW, null, [], { who: nobody }).some((l) => l.you));
+  assert.deepEqual(waitingCount(requests, nobody), { open: 3, n: 2, words: "waiting on a person" });
+  assert.equal(liveWho({ known: false }).person("someone@external"), "a person");
+  // A machine with no one registered: its one person is every person request's.
+  assert.deepEqual(waitingCount(requests, liveWho({ known: true, everyone: true })), { open: 3, n: 2, words: "waiting on you" });
+  // The feed: the request to Maya says so; whoever answered is named, "You" only for the viewer.
+  const nm = feedNames([], rosa);
+  assert.match(toHtml(sentence({ k: "need", from: "lead@ops", to: "maya@external" }, { title: "Pick a date" }, false, nm).text).replace(/<[^>]*>/g, ""), /^lead needs Maya: /);
+  assert.match(toHtml(sentence({ k: "answer", by: "maya@external" }, { title: "Pick a date" }, false, nm).text).replace(/<[^>]*>/g, ""), /^Maya answered /);
+  assert.match(toHtml(sentence({ k: "answer", by: "rosa@external" }, { title: "Which logo?" }, false, nm).text).replace(/<[^>]*>/g, ""), /^You answered /);
+});
+
+test("the page without a viewer says waiting on a person, never you", async () => {
+  const open = [{ type: "queue.created", qitemId: "q2", createdAt: "2026-12-20T08:40:00.000Z", sourceSession: "lead@ops", destinationSession: "rosa@external", summary: "Which logo?" }];
+  const api = async (p) => (p === "/api/live/open" ? { events: open, viewer: { known: false }, people: {} } : p === "/api/live/seen" ? { seq: 0 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: [], next: null } : null);
+  const el = fakeEl({}), ac = new AbortController();
+  try {
+    await liveMain(el, { api, href: () => "/" }, ac.signal, { win: {}, now: () => NOW });
+    assert.match(el.innerHTML, /1 open · 1 waiting on a person/); assert.doesNotMatch(el.innerHTML, /needs you/);
+  } finally { ac.abort(); }
 });
