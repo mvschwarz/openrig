@@ -30,6 +30,7 @@ function makeDeps(overrides?: Partial<DoctorDeps>): DoctorDeps {
     platform: "darwin",
     mkdirp: () => {},
     checkWritable: () => {},
+    openSqlite: async () => ({ ok: true }),
     ...overrides,
   };
 }
@@ -1530,5 +1531,53 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const probe = seen.find((cmd) => cmd.includes("-lc") && cmd.includes("__OPENRIG_LOGIN_PATH__"));
     // The login shell starts from an app's PATH (darwin here), set on the command line since the runner keeps this environment.
     expect(probe?.startsWith("'env' 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' '/bin/zsh' '-lc'")).toBe(true);
+  });
+});
+
+describe("sqlite_binary: rig doctor opens a database with the CLI's better-sqlite3", () => {
+  const row = async (deps: DoctorDeps) => (await Promise.all(runDoctorChecks(deps, []).asyncChecks)).find((c) => c.name === "sqlite_binary");
+  const linux = { platform: "linux" as NodeJS.Platform };
+
+  it("a binary that opens a database passes", async () => {
+    expect(await row(makeDeps({ ...linux, openSqlite: async () => ({ ok: true }) }))).toMatchObject({ status: "pass", message: expect.stringContaining("opens a database") });
+  });
+
+  it("the real probe opens one here, in a child process", async () => {
+    expect(await row(makeDeps({ platform: process.platform, openSqlite: undefined }))).toMatchObject({ status: "pass" });
+  });
+
+  it("a missing binary on a platform with one fails, names it missing, and says to reinstall with the tool used", async () => {
+    const check = await row(makeDeps({ ...linux, openSqlite: async () => ({ ok: false, code: "MODULE_NOT_FOUND", detail: "Cannot find module '/x/better-sqlite3/build/Release/better_sqlite3.node'" }) }));
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("Reinstall @openrig/cli with the tool you installed it with") });
+    expect(check?.message).toContain(`The native binary for linux-${process.arch} is missing`);
+  });
+
+  it("a platform with no binary says so, rather than advising a reinstall that can't help", async () => {
+    const check = await row(makeDeps({ platform: "freebsd" as NodeJS.Platform, openSqlite: async () => ({ ok: false, code: "MODULE_NOT_FOUND", detail: "Cannot find module '/x/better_sqlite3.node'" }) }));
+    expect(check).toMatchObject({ status: "fail", fix: "Run OpenRig on Linux, macOS or Windows, on x64 or arm64." });
+    expect(check?.message).toContain("has no binary for freebsd-");
+  });
+
+  it("a binary that can't be loaded is named damaged", async () => {
+    const check = await row(makeDeps({ ...linux, openSqlite: async () => ({ ok: false, code: "ERR_DLOPEN_FAILED", detail: "invalid ELF header" }) }));
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("Reinstall @openrig/cli") });
+    expect(check?.message).toContain("couldn't be loaded (damaged, or built for another system)");
+  });
+
+  it("a crash in the open is reported by doctor, which carries on with its other rows", async () => {
+    const { checks, asyncChecks } = runDoctorChecks(makeDeps({ ...linux, openSqlite: async () => ({ ok: false, detail: "database open was killed by SIGSEGV" }) }), []);
+    const all = await Promise.all(asyncChecks);
+    expect(all.find((c) => c.name === "sqlite_binary")).toMatchObject({ status: "fail", message: expect.stringContaining("killed by SIGSEGV") });
+    expect(checks.find((c) => c.name === "node_version")).toBeDefined();
+    expect(all.some((c) => c.name === "port")).toBe(true);
+  });
+
+  it("an incomplete install without better-sqlite3 at all fails and says to reinstall", async () => {
+    const check = await row(makeDeps({ ...linux, openSqlite: async () => ({ ok: false, missingPackage: true, code: "MODULE_NOT_FOUND", detail: "Cannot find module 'better-sqlite3'" }) }));
+    expect(check).toMatchObject({ status: "fail", message: expect.stringContaining("isn't installed with @openrig/cli"), fix: expect.stringContaining("Reinstall") });
+  });
+
+  it("a probe that couldn't start is not checked, never a failure", async () => {
+    expect(await row(makeDeps({ ...linux, openSqlite: async () => ({ ok: false, notRun: true, detail: "spawnSync EPERM" }) }))).toMatchObject({ status: "skipped" });
   });
 });
