@@ -22,7 +22,9 @@ import { durableNodeExecutable, homebrewNodeExecutable } from "./durable-node-ex
 export const SEAT_PUBLIC_ENV_KEYS = [
   "OPENRIG_HOME", "OPENRIG_DB", "TMUX_TMPDIR", "OPENRIG_URL", "OPENRIG_HOST", "OPENRIG_PORT",
   "OPENRIG_NODE_ID", "OPENRIG_SESSION_NAME", "OPENRIG_RUNTIME",
-  "OPENRIG_OCCUPANT_GENERATION", "OPENRIG_TRANSCRIPTS_LINES",
+  "OPENRIG_OCCUPANT_GENERATION",
+  // Read by permission-answer.cjs's Codex mode.
+  "OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS", "OPENRIG_TRANSCRIPTS_LINES",
   "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
   // When Core runs Studio: its UI folder and config (studioSeatEnvironment), for skills that check work with Studio's own rules.
   "OPENRIG_STUDIO_UI_DIR", "OPENRIG_STUDIO_UI_CONFIG",
@@ -392,6 +394,9 @@ export class SeatLaunchEnvironment {
     claudeLookupFile?: string;
     /** A native Windows OMP terminal UI launch, rendered from its options: its POSIX command isn't a word list. */
     nativeOmp?: OmpLaunchOpts;
+    /** A Codex seat's opt-in PermissionRequest pre-review window, in whole seconds (0/undefined = off,
+     *  the pre-feature byte-identical path). Resolved once at the call site from runtime.codex.prereview_window_seconds. */
+    prereviewWindowSeconds?: number;
     /** In-place restart only: the shell that will run this command. The pane foreground is the running agent, so it is not probed. Set => a refusal throws. */
     launchShell?: string;
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
@@ -447,6 +452,9 @@ export class SeatLaunchEnvironment {
       // still names the predecessor. The caller owns the reserved generation.
       if (target.runtime !== undefined) identity.OPENRIG_RUNTIME = target.runtime;
       if (target.generation !== undefined) identity.OPENRIG_OCCUPANT_GENERATION = target.generation;
+      // Off (0/undefined) is the byte-identical pre-feature path: the var is left unset entirely, not set to
+      // "0", so a hook built before this feature (or run with the var stripped by hand) behaves exactly as before.
+      if (target.runtime === "codex" && target.prereviewWindowSeconds) identity.OPENRIG_CODEX_PREREVIEW_WINDOW_SECONDS = String(target.prereviewWindowSeconds);
       // Codex help/preflight uses the daemon PATH. Preserve its executable and
       // interpreter selection while child tools retain the user's PATH.
       if (target.codexCwd !== undefined) {
