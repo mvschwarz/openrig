@@ -39,6 +39,7 @@ const ctx = {
       const done = { ...clone(it), open: false, ask: { ...clone(it.ask), recorded: { by: recordedBy, at: "2026-11-22T03:00:00Z", provenance, choices: opts.body?.choices ?? null, text: opts.body?.text ?? null } } };
       return { ok: true, outcome: "recorded", item: done, sentTo: "builder1@team" };
     }
+    if (path.startsWith("/api/places/decisions/names")) return { ok: true, names: { mission: "Launch", project: "Atlas" }, reaches: ["mission", "project"] };
     return { ok: true, items: [] };
   },
 };
@@ -128,6 +129,13 @@ window.harness.run = async () => {
   host().querySelector(`[data-opt="${ID5}"][data-o="b"]`).click(); host().querySelector(`[data-decide="${ID5}"]`).click();
   type(own5(), "Blue, but"); own5().setSelectionRange(4, 4); await wait(200);
   check("refused while the person types: they're still in the box, at their caret", on() === own5() && own5().selectionStart === 4, `${where()} at ${own5()?.selectionStart}`);
+  Object.assign(byId(ID5), { project: "atlas", ask: { ...byId(ID5).ask, proposal: { kind: "standing" } } });
+  leave(); CTX = { ...ctx }; await go(ID5);
+  const reach = (v) => host().querySelector(`input[data-dreach="${ID5}"][value="${v}"]`);
+  host().querySelector(`[data-dreachopen="${ID5}"]`)?.click();
+  host().querySelector(`[data-opt="${ID5}"][data-o="b"]`).click(); host().querySelector(`[data-decide="${ID5}"]`).click();
+  reach("project")?.focus(); reach("project")?.click(); await wait(200);
+  check("refused while the person picks what it applies to: they're still on that choice", !!reach("project") && on() === reach("project") && on().checked, where());
   refuse = false; leave();
   return out;
 };

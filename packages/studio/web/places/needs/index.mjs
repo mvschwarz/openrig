@@ -1466,10 +1466,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     let clicked = /** @type {any} */ (null);
     const keepHere = (/** @type {any} */ button) => { if (signal.aborted) return;
       const doc = globalThis.document, now = /** @type {any} */ (doc?.activeElement), at = now && now !== doc.body ? (el.contains(now) ? now : null) : button;
-      const key = JSON.stringify({ ...at?.dataset });
+      const keyed = (/** @type {any} */ x) => JSON.stringify({ ...x?.dataset, ...(x?.type === "radio" ? { value: x.value } : {}) });   // a group's radios share their data
+      const key = keyed(at);
       root = mount(el); draw();
       if (key === "{}" || doc?.activeElement !== doc?.body) return;
-      const same = /** @type {any} */ ([...(el.querySelectorAll?.(at.localName) ?? [])].find((x) => JSON.stringify({ ...x.dataset }) === key));
+      const same = /** @type {any} */ ([...(el.querySelectorAll?.(at.localName) ?? [])].find((x) => keyed(x) === key));
       same?.focus({ preventScroll: true });
       if (typeof at.selectionStart === "number") same?.setSelectionRange(at.selectionStart, at.selectionEnd);
     };
