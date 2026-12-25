@@ -4322,6 +4322,10 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(keys(f)).toHaveLength(1);
     expect(receipt(f, id).withheldResolved).toBeUndefined();
     expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toMatch(/^indeterminate:/);
+    // The receipt keeps when OpenRig pressed Enter on it, as the guard's record does.
+    const record = f.transport.withheldPasteRecord("worker@test")!;
+    expect(record).toMatchObject({ disowned: true, pressedAt: expect.any(String) });
+    expect(receipt(f, id).withheldPaste.pressedAt).toBe(record.pressedAt);
   });
 
   it("the follow-up's Enter that didn't take stays OpenRig's for the next try when a box it can't tie to the paste isn't an empty one", async () => {
@@ -4336,6 +4340,8 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "pressed" });
     expect(receipt(f, id).withheldResolved).toBeUndefined();
     expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ lastRead: { reading: "own" }, tries: 1 });
+    // The input still showed exactly the paste after the Enter, so the seat didn't take it: no Enter is recorded on it.
+    expect(receipt(f, id).withheldPaste.pressedAt).toBeUndefined();
     expect(f.bodies.a).toBe(left);
     expect(f.submissions).toEqual([]);
   });
@@ -4442,6 +4448,54 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(f.repo.withheldPasteSeats()).toEqual([]);
     expect(keys(f)).toEqual(["keys:lost"]);
     expect(f.submissions).toEqual([]);
+  });
+
+  it("after a daemon restart, OpenRig's Enter on the paste whose result it didn't see is still said, and allows no Enter", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    // The next send presses Enter on the paste; the seat doesn't take it, and the read right after the Enter fails.
+    afterEnter(f, { lose: 1, unreadable: 1 });
+    await f.send("next", "next work", { verify: false });
+    expect(keys(f)).toEqual(["keys:lost"]);
+    const pressedAt = f.transport.withheldPasteRecord("worker@test")!.pressedAt!;
+    expect(pressedAt).toMatch(/^\d{4}-\d\d-\d\dT/);
+    // The receipt keeps when, and the paste isn't settled.
+    expect(receipt(f, id).withheldPaste.pressedAt).toBe(pressedAt);
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    // The daemon restarts: the guard's record of the paste is gone, and the paste is still in the seat's input.
+    const reopened = fixture(f.db.serialize());
+    reopened.bodies.a = f.bodies.a;
+    collapsed(reopened, "whole");
+    expect(reopened.transport.withheldPasteRecord("worker@test")).toBeNull();
+    // Startup recovery tries the wake again, and a later send comes: both are held, and nothing is pasted or pressed.
+    reopened.repo.reconcileAbandonedWakeIntents();
+    await reopened.repo.drainPendingWakeIntents();
+    expect(await reopened.send("later", "later work", { verify: false, actorSession: "pm@test" })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(reopened.repo.withheldPasteSeats()).toEqual([]);
+    expect(await reopened.repo.retryWithheldPaste("worker@test")).toBe("done");
+    expect(reopened.writes).toEqual([]);
+    expect(reopened.bodies.a).toBe(f.bodies.a);
+    // The wake's own retry rewrote its receipt and kept the time; the paste is still unsettled and named.
+    expect(receipt(reopened, id).withheldPaste.pressedAt).toBe(pressedAt);
+    expect(receipt(reopened, id).withheldResolved).toBeUndefined();
+    expect((await heldMessages(reopened)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    // The finding says OpenRig pressed Enter and couldn't see the result, never that it submitted nothing.
+    const finding = reopened.repo.withheldPasteFinding("worker@test");
+    expect(finding).toMatchObject({ live: false, standing: { outboxId: id } });
+    expect(finding!.standing.heldBehind).toContain(id);
+    expect(finding!.text).toContain(`OpenRig pressed Enter on it at ${pressedAt} but couldn't see whether the seat took it, so it won't press Enter on it again.`);
+    expect(finding!.text).not.toContain("OpenRig submitted nothing");
+    // So does the stuck sweep's couldn't-wake finding, once the follow-up's span has passed.
+    reopened.db.prepare("UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,'$.withheldPaste.pastedAt',?) WHERE outbox_id=?")
+      .run(new Date(Date.now() - 20 * 60_000).toISOString(), id);
+    await sweep(reopened);
+    const [filed, ...more] = findingsFor(reopened, item.qitemId);
+    expect(more).toEqual([]);
+    expect(filed!.destinationSession).toBe("sender@test");
+    expect(filed!.body).toContain(`OpenRig pressed Enter on it at ${pressedAt} but couldn't see whether the seat took it`);
+    expect(filed!.body).not.toContain("OpenRig submitted nothing");
+    expect(reopened.writes).toEqual([]);
   });
 
   it("the follow-up's Enter whose own read fails is submitted once its confirmation finds the box empty, and nothing stands", async () => {

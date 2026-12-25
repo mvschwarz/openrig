@@ -61,7 +61,20 @@ export class DraftAwareDelivery {
 
   constructor(private readonly db: Database.Database, private readonly guard: SeatDeliveryGuard, private readonly deliver: Deliver) {
     this.outbox = new OutboxHandler(db);
-    guard.attachLeftoverSettlement((ids, how, at) => this.settleWithheld(ids, how, at));
+    guard.attachLeftoverSettlement((ids, how, at) => this.settleWithheld(ids, how, at), (ids, attemptId, at) => this.pressedWithheld(ids, attemptId, at));
+  }
+
+  /** OpenRig's Enter on a paste the guard left unsubmitted went in, and no read showed whether the seat took it: each of
+   *  its deliveries' receipts that still names that paste unsettled keeps when (WithheldPaste.pressedAt), so the finding
+   *  doesn't say OpenRig submitted nothing once a restart forgets the guard's record. It settles nothing, and nothing
+   *  reads it as Enter authority. Reporting only; a receipt that can't be written stays as it was. */
+  pressedWithheld(ids: readonly string[], attemptId: string, at: string): void {
+    try {
+      const update = this.db.prepare(`UPDATE outbox_entries SET guard_delivery=json_set(guard_delivery,'$.withheldPaste.pressedAt',?)
+        WHERE outbox_id=? AND json_valid(guard_delivery) AND json_extract(guard_delivery,'$.withheldPaste.attemptId')=?
+          AND json_extract(guard_delivery,'$.withheldResolved') IS NULL`);
+      this.db.transaction(() => { for (const id of ids) update.run(at, id, attemptId); })();
+    } catch { /* reporting only */ }
   }
 
   /** A paste the guard left unsubmitted stopped standing: each of its deliveries' receipts says how and when, so the
@@ -153,9 +166,10 @@ export class DraftAwareDelivery {
 
   /** What this path keeps from a delivery's last receipt when it replaces it. A delivery ID's first-bind message digest
    *  names its input across a relay's re-stamped envelope, so a held send that's retried later is still the same input.
-   *  The facts of its own paste the guard left in the input with the Enter withheld (`withheldPaste`, and how that ended,
-   *  `withheldResolved`) outlast a later attempt held before any paste, a restart's recovery among them; `result` is the
-   *  new attempt's, and one of its own replaces them, while one that reached the input ends them (the input was clear). */
+   *  The facts of its own paste the guard left in the input with the Enter withheld (`withheldPaste`, with any later Enter
+   *  of OpenRig's on it whose result wasn't seen, and how that ended, `withheldResolved`) outlast a later attempt held
+   *  before any paste, a restart's recovery among them; `result` is the new attempt's, and one of its own replaces them,
+   *  while one that reached the input ends them (the input was clear). */
   private kept(id: string, result?: SendResult): { inputDigest?: string; withheldPaste?: WithheldPaste; withheldResolved?: unknown } {
     const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(id) as { guard_delivery: string | null } | undefined;
     let previous: { inputDigest?: unknown; withheldPaste?: WithheldPaste; withheldResolved?: unknown } = {};

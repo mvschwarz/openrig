@@ -64,6 +64,9 @@ export interface WithheldPaste {
   /** The refusal: draft_input_changed (the input didn't hold only this paste), draft_input_unknown, or draft_wake_superseded
    *  (a queue wake whose row moved on between its paste and its Enter). */
   reason: string;
+  /** When OpenRig later pressed Enter on it and no read then showed whether the seat took it. Kept so the report stays
+   *  true once a daemon restart forgets the guard's record; it settles nothing and never allows an Enter. */
+  pressedAt?: string;
 }
 
 /** How the input last read against a paste the guard left unsubmitted: exactly that paste and provably OpenRig's (`own`),
@@ -249,11 +252,16 @@ export class SeatDeliveryGuard {
   private readonly leftovers = new Map<string, Leftover>();
   /** Told when a recorded paste stops standing, with the deliveries it belonged to, so their receipts can say so. */
   private leftoverSettled?: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void;
+  /** Told when OpenRig's Enter on a recorded paste went in and no read showed whether the seat took it: the paste still
+   *  stands, and its deliveries' receipts keep when (WithheldPaste.pressedAt). */
+  private leftoverPressed?: (outboxIds: readonly string[], attemptId: string, at: string) => void;
 
   forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
 
-  attachLeftoverSettlement(settled: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void): void {
+  attachLeftoverSettlement(settled: (outboxIds: readonly string[], how: LeftoverSettlement, at: string) => void,
+    pressed?: (outboxIds: readonly string[], attemptId: string, at: string) => void): void {
     this.leftoverSettled = settled;
+    this.leftoverPressed = pressed;
   }
 
   /** The recorded paste stops standing: forgotten, and its deliveries' receipts told how. Reporting can't change the outcome. */
@@ -928,7 +936,11 @@ export class SeatDeliveryGuard {
       } else {
         const reading = after ? this.attribute(left, target, after) : "unreadable";
         left.lastRead = { at: new Date().toISOString(), reading };
-        if (reading !== "own") { left.disowned = true; left.pressedAt = pressedAt; }
+        if (reading !== "own") {
+          left.disowned = true; left.pressedAt = pressedAt;
+          // Its receipts keep when too, for the report after a restart. Reporting only; it can't change the outcome.
+          try { if (left.outboxIds?.length && left.withheld) this.leftoverPressed?.(left.outboxIds, left.withheld.attemptId, pressedAt); } catch { /* reporting only */ }
+        }
       }
     }
     if (!after || after.state === "unknown") throw unknown(after);
