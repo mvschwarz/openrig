@@ -1820,8 +1820,9 @@ export function getNodeDetailWithContext(
   return detail;
 }
 
-/** The rungs that can answer the needs-input signal (the ones `arbitrate` consults,
- *  chrome > hooks > self-report). Sampling carries no needs-input evidence. */
+/** The rungs that can answer the needs-input signal (the ones `arbitrate` consults:
+ *  chrome, then hooks, then self-report, except that the seat's own waiting status newer than the hooks' zero answers
+ *  before them). Sampling carries no needs-input evidence. */
 const NEEDS_INPUT_RUNGS: readonly EvidenceRungId[] = ["needs-input-chrome", "lifecycle-hooks", "self-report"];
 
 /**
