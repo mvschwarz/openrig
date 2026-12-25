@@ -36,3 +36,12 @@ test("a project folder reads as the project's name; a Press post's Studio route 
   assert.match(out, />Pottery site<\/a>/);
   assert.doesNotMatch(out, /\/home\/hosted/);
 });
+
+test("a post (studioLinks): Home's own /home/<date>/… route stays as written; a person's /home folder reads by its name", async () => {
+  const folderCtx = { ...ctx, api: async (url) => { const target = new URL(url, "http://x").searchParams.get("target");
+    return target === "/home/hosted/work/pottery-site/index.html" ? { ok: true, file: { root: "work", path: "pottery-site/index.html" } } : { ok: false }; } };
+  const post = await markdown("Your site: /home/hosted/work/pottery-site/index.html is ready. See /home/2026-12-25/posts/morning", { ctx: folderCtx, pathLinks: true, studioLinks: true });
+  assert.match(post, />index\.html in Pottery site<\/a>/);
+  assert.doesNotMatch(post, /\/home\/hosted/);
+  assert.match(post, /\/home\/2026-12-25\/posts\/morning/, "Home's own route is left as it is");
+});

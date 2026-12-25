@@ -86,7 +86,10 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   // pathLinks (an agent's own messages: the operator handed over /home/<you>/my-site/index.html as text): a bare
   // absolute path that names a file in Files becomes its Files link; one that doesn't stays as written, never "(not available)".
   const bare = new Set();
-  if (pathLinks && !file) fm.body = withPaths(fm.body, bare, studioLinks ? (p) => !!studioRoute(p, STUDIO_PATH) : undefined);
+  // In a post (studioLinks), a Studio route stays as written; a person's folder under /home isn't one (only Home's own /home/<date>/… is),
+  // so a post's "/home/<you>/work/pottery-site" reads by its name too.
+  const personHome = (/** @type {string} */ p) => /^\/home\/(?!\d{4}-\d{2}-\d{2}(?:\/|$))/.test(p);
+  if (pathLinks && !file) fm.body = withPaths(fm.body, bare, studioLinks ? (p) => !!studioRoute(p, STUDIO_PATH) && !personHome(p) : undefined);
   // A bare path with no file extension names a folder, as an agent writes a project ("/home/<you>/work/pottery-site", no trailing slash):
   // asked and linked as a folder, or Files can't find it and it stays the server path.
   const isFolder = (/** @type {string} */ href) => folderRef(href) || (bare.has(String(href)) && !/\.[A-Za-z0-9]{1,8}$/.test(String(href).replace(/\/+$/, "")));
@@ -102,7 +105,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       if (appLinks && studioRoute(href, APP_PATH)) { links.set(href, { studio: href }); continue; }
       // studioLinks (a Press post, which Studio writes itself): a Studio path (/needs?ref=ND-0141, /home/<date>/journals/<ws>) is a link into
       // Studio, never a file lookup.
-      if (studioLinks && studioRoute(href, STUDIO_PATH)) { links.set(href, { studio: withBack(href, back) }); continue; }
+      // A bare /home/<you>/… path in a post is a person's folder, looked up in Files, never a Studio route.
+      if (studioLinks && studioRoute(href, STUDIO_PATH) && !(bare.has(href) && personHome(href))) { links.set(href, { studio: withBack(href, back) }); continue; }
       // studioFallback (an agent's text, as Work's How it ended): a real file wins, since /home/... is also how a box's files are named. The
       // file is looked up first, and the Studio route is used only when there's none.
       const studioPath = studioFallback && studioRoute(href, FALLBACK_PATH);

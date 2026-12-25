@@ -23,7 +23,7 @@ import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
-import { workBookkeeping, CONVERSATION_NOTICE } from "./places/lib/housekeeping.mjs";
+import { workBookkeeping, conversationNotice } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
 import { startNotify, promptsOf } from "./places/needs-notify.mjs";
@@ -1136,7 +1136,8 @@ export function deliveredBlocks(text, { person = null } = {}) {
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
     // A hand-off keeps its row's id, so the host can tell OpenRig's notices to the agent from work by the row itself (markNotices).
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1] } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    // envelopeFrom: the envelope's exact From, for markNotices (only Core's own daemon@kernel wake can mark a notice).
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1], envelopeFrom: m[1].trim() } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
@@ -1919,7 +1920,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // Core's own code (its read and its host read-through keep it: session_not_for_node, record_gone, record_unreadable, ...), so the
     // page can tell a definite refusal from one worth a Try again. Only a short known-shaped word, never free text.
     : code !== 200 ? { ok: false, why: c?.reason ?? "This agent's earlier session couldn't be read.", ...(typeof c?.error === "string" && /^[a-z_]{1,40}$/.test(c.error) ? { error: c.error } : {}) }
-    : { ok: true, windowed: c.windowed === true, messages: chatMessages(c.messages) });
+    : { ok: true, windowed: c.windowed === true, messages: markKnown(chatMessages(c.messages)) });
   const pairedSeat = async (id, seat) => {
     const mp = await placeFor("machines");
     return typeof mp?.terminalSeat === "function" ? mp.terminalSeat(daemon, id, seat) : { ok: false, status: 404 };
@@ -2360,22 +2361,35 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   const sentBy = (addr, labels) => !addr || !labels ? {} : labels.mine && addr === labels.mine ? { by: "you" } : (labels.nameOf?.(addr) ? { byName: labels.nameOf(addr) } : {});
   /** OpenRig's notices TO the agent among a conversation's hand-offs (its standing instructions, a guidance change, the organize-work kit's
    *  tells, the roster notice): known by the ROW the hand-off names, by Core's own marks (from daemon@kernel, its openrig-notice tag or id;
-   *  lib/housekeeping.mjs workBookkeeping), never by wording or by the "OpenRig" label alone (a network member's request arrives from
-   *  daemon@kernel too). Each gets notice: "instructions" | "notice", and the page folds it out of the person's words (fold.mjs). A row that
-   *  can't be read stays as it was. Rows are read once per id (their tags never change), a few at a time, within a budget. */
-  const noticeKinds = new Map();
+   *  lib/housekeeping.mjs conversationNotice), never by wording or by the "OpenRig" label alone (a network member's request arrives from
+   *  daemon@kernel too). And only when the wake is the row's own: its envelope is exactly From daemon@kernel and its Summary is the row's
+   *  summary as Core's nudge bounds it, so a seat that writes a look-alike wake naming a real notice's id never gets its words folded as
+   *  OpenRig's. This is attribution inside the team's own room, not authentication: a row's sender is what its creator set (the
+   *  organize-work kit creates its notices as daemon@kernel), so any local caller could make one. Each gets notice: "instructions" | "notice",
+   *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
+   *  tags and summary never change), a few at a time, within a budget. */
+  const noticeRows = new Map();
+  /** Core's nudge Summary for a row's summary (queue-nudge-text.ts boundSummary: whitespace flattened, cut with "…"), matched to what the
+   *  pane shows. @param {string} shown @param {unknown} summary */
+  const sameSummary = (shown, summary) => {
+    const flat = String(summary ?? "").replace(/\s+/g, " ").trim(), t = String(shown ?? "").trim();
+    return !!t && (t === flat || (t.endsWith("\u2026") && t.length > 1 && flat.startsWith(t.slice(0, -1).trimEnd())));
+  };
+  const markKnown = (messages) => messages.map((m) => {
+    const { envelopeFrom, ...rest } = m ?? {};
+    const row = typeof m?.qitemId === "string" ? noticeRows.get(m.qitemId) : null;
+    return row?.kind && m.from === "other" && m.sender === "OpenRig" && m.handoff && envelopeFrom === "daemon@kernel" && sameSummary(m.text, row.summary) ? { ...rest, notice: row.kind } : rest;
+  });
   const markNotices = async (messages) => {
-    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && typeof m.qitemId === "string" && !noticeKinds.has(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
     await Promise.all(ids.map(async (id) => {
       const r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
-      if (r.status === 200 && r.body) noticeKinds.set(id, CONVERSATION_NOTICE[workBookkeeping(r.body) ?? ""] ?? null);
-      else if (r.status === 404) noticeKinds.set(id, null);
+      if (r.status === 200 && r.body) noticeRows.set(id, { kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
+      else if (r.status === 404) noticeRows.set(id, { kind: null, summary: "" });
     }));
-    while (noticeKinds.size > NOTICE_CACHE) noticeKinds.delete(noticeKinds.keys().next().value);
+    while (noticeRows.size > NOTICE_CACHE) noticeRows.delete(noticeRows.keys().next().value);
     return markKnown(messages);
   };
-  /** The same marks from what's already been read, with no read: for the wall's tight latest reads. */
-  const markKnown = (messages) => messages.map((m) => (typeof m?.qitemId === "string" && noticeKinds.get(m.qitemId) ? { ...m, notice: noticeKinds.get(m.qitemId) } : m));
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2401,7 +2415,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId } : {}), original: b.original, at: m.at })) : [plain];
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId, envelopeFrom: b.envelopeFrom } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this

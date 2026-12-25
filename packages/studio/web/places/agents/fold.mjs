@@ -152,20 +152,29 @@ const isMarkedNotice = (/** @type {any} */ m) => !!m && m.from === "other" && m.
 const isMarkedInstructions = (/** @type {any} */ m) => isMarkedNotice(m) && m.notice === "instructions";
 /** The one muted line for OpenRig's instruction notices and the agent's turns about them */
 export const instructionsWords = (/** @type {string} */ agent) => `OpenRig updated ${agent}'s instructions.`;
-/** The agent's turn about such a notice: it names the row, the notice, its instructions or OpenRig's own sessions ("the row's own text says
- *  to mark it done once read"; "no sessions of the person's own were found (only OpenRig's own 5, which are skipped)"). */
-// Real replies say it many ways (a Claude Code Advisor on a fresh Core: "Informational only; marking it done."):
-// marking/marked/mark it done or read, informational, no action needed, nothing to do.
-const NOTICE_TALK = /\b(?:queue item|(?:the|that|this) (?:row|notice|hand-?off)|standing instructions|mark(?:ed|ing)? (?:it|this|that|the row|the notice)(?: as)? (?:done|read)|informational(?: only)?|no action (?:is )?(?:needed|required)|(?:needs?|needed) no action|nothing (?:for me )?to do|OpenRig's own|CLAUDE\.md|(?:re-?read|read) (?:the|my|its) instructions)\b/i;
-/** The agent's turns from k that only answer a marked notice: short, about it (NOTICE_TALK), no link, no ask, no news (a queue id or a bare
- *  count isn't news). The first turn that isn't stops the fold, so anything for the person shows. */
+/** The agent's turns that only answer such a notice fold with it, and only when EVERY sentence (split at . ! ? and ;) is a known bookkeeping
+ *  sentence, as the roster fold's ROSTER_ONLY does: a loose "mentions the notice" rule folded the person's own news and asks along with it
+ *  ("Marked it done. Your pottery site is ready; please approve the import"). Any sentence it can't place keeps the whole turn shown. */
+const NOTICE_ONLY = [
+  /^(?:Done|OK|Okay|Noted|Acknowledged|Understood|Got it|Thanks)[.!]?$/i,
+  /^(?:I(?:'ve| have)? )?(?:marked|marking|closed|closing|will mark|'ll mark) (?:it|this|that|the (?:row|notice|item|queue item|hand-?off))(?: as)?(?: done| read)?(?: once read)?[.!]?$/i,
+  /^(?:(?:It(?:'s| is)|This is|That(?:'s| is)) )?(?:an? )?informational(?: only)?(?: notice| row)?[.!]?$/i,
+  /^(?:I(?:'ve| have)? )?(?:re-?read|read|reviewed|noted|loaded)(?: again)? (?:my|the|its|your) (?:updated |new |changed )?(?:instructions|notice|row|standing instructions|guidance|CLAUDE\.md)(?: again)?[.!]?$/i,
+  /^(?:No|Nothing) (?:further )?(?:action (?:is )?(?:needed|required)|(?:for me )?to do)(?: (?:from me|on my part|here))?[.!]?$/i,
+  /^No action (?:is )?(?:needed|required), so I(?:'ve| have)? (?:marked|closed) it(?: as)? (?:done|read)[.!]?$/i,
+  /^(?:The|This|That) (?:row|notice)(?:'s own text)? says to mark it done once read(?:, so I (?:closed|marked) it(?: done)?)?[.!]?$/i,
+  /^No sessions of the person's own were found(?: \(only OpenRig's own \d+, which are skipped\))?[.!]?$/i,
+];
+const noticeSentences = (/** @type {string} */ t) => String(t).split(/(?<=[.?!;])\s+/).map((x) => x.trim().replace(/;$/, ".")).filter(Boolean);
+/** The agent's turns from k that only answer a marked notice: short, no link, and every sentence a known bookkeeping one (a queue id isn't
+ *  a word that counts). The first turn that isn't stops the fold, so anything for the person shows. */
 const noticeAnswers = (/** @type {any[]} */ messages, /** @type {number} */ k) => {
   const out = [];
   for (let x = k; x < messages.length; x++) {
     const m = messages[x], t = String(m?.from === "agent" ? m.text ?? "" : "");
-    if (!t || t.length > ANSWER_MAX * 2 || FOR_THE_PERSON.test(t) || !NOTICE_TALK.test(t)) break;
-    const plain = t.replace(QITEM_ID, "").replace(/\b\d+\b/g, "");
-    if (sentences(plain).some((y) => ASKS.test(y) || NEWS.test(y))) break;
+    if (!t || t.length > ANSWER_MAX * 2 || FOR_THE_PERSON.test(t)) break;
+    const said = noticeSentences(t.replace(QITEM_ID, "it").replace(/[\u2018\u2019]/g, "'"));
+    if (!said.length || !said.every((y) => NOTICE_ONLY.some((r) => r.test(y)))) break;
     out.push(m);
   }
   return out;

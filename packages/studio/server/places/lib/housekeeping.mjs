@@ -51,6 +51,13 @@ const KIT_TAGS = Object.freeze(["openrig-notice:kit-updated", "openrig-notice:ki
 /** Which bookkeeping kinds are OpenRig's notices TO an agent, for the agent's Conversation (index.mjs folds them out of the person's words):
  *  "instructions" for the ones that change what the agent reads (guidance, standing instructions, the kit), "notice" for the rest. */
 export const CONVERSATION_NOTICE = Object.freeze({ "operator-notice": "instructions", "network-instructions": "instructions", "kit-notice": "instructions", "team-notice": "notice" });
+/** A row's kind as a notice to the agent in its Conversation, or null. "Studio has moved" is left to the Conversation's own moved rules (fold.mjs
+ *  MOVED): the operator tells the person the new address, which must show. @param {any} row */
+export function conversationNotice(row) {
+  const kind = workBookkeeping(row);
+  if (kind === "operator-notice" && (Array.isArray(row?.tags) && row.tags.includes("openrig-notice:studio-moved") || String(row?.summary ?? "") === "OpenRig: Studio has moved.")) return null;
+  return CONVERSATION_NOTICE[kind ?? ""] ?? null;
+}
 /** The kind of Core bookkeeping a row is, for Work's fold, or null for work. @param {any} row @param {Parameters<typeof classify>[1]} [who]
  *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "kit-notice" | "relay" | "correction" | null} */
 export function workBookkeeping(row, who = {}) {

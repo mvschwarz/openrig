@@ -305,8 +305,9 @@ export function providersUsed(roster) {
     const p = a?.app === RUNTIME.claude ? "claude" : a?.app === RUNTIME.codex ? "codex" : null;
     if (p && !out.includes(p)) out.push(p);
   }
-  // Agents listed, but none with a runtime Studio knows: the team's providers aren't known, so nothing is judged unused.
-  return out.length ? out : null;
+  // Agents listed, but none says its runtime at all: the team's providers aren't known, so nothing is judged unused. A team whose agents
+  // name another runtime (neither Claude nor Codex) uses neither: an empty list, so Home never suggests a Claude sign-in to it.
+  return out.length || roster.agents.some((/** @type {any} */ a) => a?.about?.thisMachine !== false && typeof a?.app === "string" && a.app) ? out : null;
 }
 /** The person's next needed sign-in, the one orange on Sign-ins: the first provider this machine's agents use that isn't signed in (or
  *  whose sign-in stopped working). None when everything they need is signed in. @param {any} d @returns {"claude" | "codex" | ""} */

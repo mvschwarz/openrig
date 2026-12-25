@@ -18,3 +18,9 @@ test("a provider signed in anyway, a seat waiting on it, or a team not known yet
   assert.equal(shownProvider("codex", waiting), true);
   assert.equal(shownProvider("codex", { roster: { agents: [] }, signin: {} }), true, "no agents yet: nothing judged unused");
 });
+
+test("a team whose agents run another runtime uses neither Claude nor Codex: no Claude sign-in suggested; one with no runtime said is unknown", async () => {
+  const { providersUsed } = await import("../web/places/accounts/index.mjs");
+  assert.deepEqual(providersUsed({ agents: [{ id: "a@t", app: "gemini-cli", about: { thisMachine: true } }] }), []);
+  assert.equal(providersUsed({ agents: [{ id: "a@t", about: { thisMachine: true } }] }), null);
+});
