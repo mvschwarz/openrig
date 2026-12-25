@@ -64,16 +64,8 @@ type SeatCheck =
 
 const codexHomeLogins: CodexHomeLogins = {
   list: (home) => authList(resolveCodexHome({ CODEX_HOME: home })),
-  save: (home, name) => {
-    const paths = resolveCodexHome({ CODEX_HOME: home });
-    // An earlier switch's recovery copy stays its own, so its receipt's undo restores the bytes it saved.
-    try {
-      if (fs.lstatSync(nodePath.join(paths.profileDir, `${name}.json`), { throwIfNoEntry: false })) return { ok: false, reason: "name_taken" };
-    } catch {
-      return { ok: false, reason: "io_error" };
-    }
-    return authSave(paths, name);
-  },
+  // An earlier switch's recovery copy stays its own, so its receipt's undo restores the bytes it saved.
+  save: (home, name) => authSave(resolveCodexHome({ CODEX_HOME: home }), name, "absent"),
   activate: (home, name) => authSwitch(resolveCodexHome({ CODEX_HOME: home }), name),
 };
 
