@@ -5,6 +5,7 @@
 //   is a spy that fails the test if the home ever dials anything: everything for the peer rides the channel.
 // - the PEER's own daemon is a stand-in on loopback (its /api/ps, /api/queue/list, /api/transport/send and /capture, and a
 //   terminal socket like terminal-remote-relay.test.ts's), with its own bearer. The peer's dialer is the real one.
+import { HOME_LINK_HEADER, homeLinkMark } from "../src/domain/hosts/home-link-mark.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -43,7 +44,7 @@ const until = async (cond: () => boolean, ms = 5_000) => {
 
 // ---- the peer's own daemon (stand-in) ----
 interface PeerCall { method: string; path: string; authorization?: string; session?: string; relay?: string; provenance?: string; by?: string;
-  range?: string; body?: Record<string, unknown> }
+  range?: string; homeLink?: string; body?: Record<string, unknown> }
 const peerCalls: PeerCall[] = [];
 /** The peer's shared-folder conflict answer, which must come back to the home's caller byte for byte. */
 const PEER_CONFLICT = '{"ok":false,"conflict":true,"content":"peer words\\n","mtime":1797200009999}';
@@ -57,7 +58,7 @@ async function peerDaemon(): Promise<number> {
     const body = c.req.method === "POST" ? await c.req.raw.clone().json().catch(() => undefined) as Record<string, unknown> : undefined;
     peerCalls.push({ method: c.req.method, path: c.req.url.replace(/^https?:\/\/[^/]+/, ""), authorization: c.req.header("authorization"),
       session: c.req.header("x-openrig-session"), relay: c.req.header("x-openrig-relay"), provenance: c.req.header("x-openrig-provenance"),
-      by: c.req.header("x-openrig-by"), range: c.req.header("range"), body });
+      by: c.req.header("x-openrig-by"), range: c.req.header("range"), homeLink: c.req.header(HOME_LINK_HEADER), body });
     if (c.req.header("authorization") !== `Bearer ${PEER_LOCAL_TOKEN}`) return c.json({ error: "unauthorized" }, 401);
     await next();
   });
@@ -197,6 +198,22 @@ describe("reverse channel: what rides it", () => {
     // The host envelope was stripped; the machine's daemon saw the pairing token (its own operator token), as from a paired http home.
     expect(peerCalls.map((c) => c.path)).toEqual(["/api/ps", "/api/queue/list?destinationSession=dev%40lab&limit=1"]);
     expect(peerCalls.every((c) => c.authorization === `Bearer ${PEER_LOCAL_TOKEN}`)).toBe(true);
+  });
+
+  it("every request the home's frame delivers carries this boot's link mark, and a frame's own copy of the mark is replaced, never passed on", async () => {
+    startDialer();
+    await until(() => hub.isConnected("mini"));
+    // An ordinary request over the link: the machine's daemon sees the mark that says it came over its own link to its home.
+    const ps = await hub.fetchVia(undefined)(`${reverseHostUrl("mini")}/api/ps`, { headers: { authorization: `Bearer ${LINK_TOKEN}` } });
+    expect(ps.status).toBe(200);
+    expect(peerCalls.find((c) => c.path === "/api/ps")?.homeLink).toBe(homeLinkMark());
+    // A home that puts its own copy in a frame (any spelling): the dialer drops it and sets this boot's, so no home can forge the mark.
+    peerCalls.length = 0;
+    const channel = hub.channelOf("mini") as unknown as { emit(frame: Record<string, unknown>): void };
+    channel.emit({ t: "req", id: "forged-mark", method: "GET", path: "/api/ps",
+      headers: { authorization: `Bearer ${LINK_TOKEN}`, "X-OpenRig-Home-Link": "forged-by-the-home", [HOME_LINK_HEADER]: "forged-too" } });
+    await until(() => peerCalls.some((c) => c.path === "/api/ps"));
+    expect(peerCalls.find((c) => c.path === "/api/ps")?.homeLink).toBe(homeLinkMark());
   });
 
   it("an answer's bytes cross unchanged: an image (not UTF-8) arrives byte for byte, and JSON still arrives as text", async () => {

@@ -625,10 +625,16 @@ export const UNATTRIBUTED_ACTOR = "human@host";
  *  history, with no local person record (admission was checked when it was made). */
 export const LINKED_HOME_TAG = "linked-home";
 /** Tags only OpenRig itself sets: no caller may write one onto a row (create, handoff, add-tags; a pull or push creates through create),
- *  because the ask's history trusts them. Only the write contract's createHumanAnswer sets linked-home, through ALLOW_RESERVED_TAGS. */
+ *  because the ask's history trusts them. createHumanAnswer adds linked-home itself, from the write contract's in-process `vouched`
+ *  flag, through ALLOW_RESERVED_TAGS; the tags it's given are refused like anyone's. */
 const RESERVED_TAGS: ReadonlySet<string> = new Set([LINKED_HOME_TAG]);
 /** An in-process key that lets createHumanAnswer set a reserved tag: a symbol, so no JSON body can carry it. */
 const ALLOW_RESERVED_TAGS = Symbol("openrig.allow-reserved-tags");
+/** A row that arrives from another host (a relayed or forwarded create, or a pull) keeps everything but OpenRig's own tags: the vouch was
+ *  checked where the answer was made, and no host's word sets one here. The row itself still arrives (an answer isn't lost). */
+export function withoutReservedTags<T extends readonly string[] | null | undefined>(tags: T): T {
+  return (Array.isArray(tags) ? tags.filter((t) => !RESERVED_TAGS.has(t)) : tags) as T;
+}
 function refuseReservedTags(tags: readonly string[] | null | undefined): void {
   const bad = (tags ?? []).find((t) => RESERVED_TAGS.has(t));
   if (bad) throw new QueueRepositoryError("reserved_tag", `The tag "${bad}" is OpenRig's own: it marks an answer a linked computer's home vouched for, so no request can set it.`, { tag: bad });
@@ -3856,8 +3862,12 @@ export class QueueRepository {
    * on the person it asked belongs to that park's question (`episodeKey`): its ID includes it, and only that ID counts. */
   async createHumanAnswer(input: QueueCreateInput & { inboundReplyTo: string; episodeKey?: string;
     /** In-process guard, evaluated inside the first reply write transaction. Never a wire field. */
-    verifyBeforeCreate?: () => void }): Promise<QueueItem> {
-    const { episodeKey, verifyBeforeCreate, ...create } = input;
+    verifyBeforeCreate?: () => void;
+    /** In-process only: a person this linked computer's home vouched for gave this answer, so the reply carries the reserved linked-home
+     *  tag. Set by the write contract alone; a caller's own tags may never carry it (operator-configured tags included). */
+    vouched?: true }): Promise<QueueItem> {
+    const { episodeKey, verifyBeforeCreate, vouched, ...create } = input;
+    refuseReservedTags(create.tags);
     // A runner's permission request is answered in its ask, and the runner reads the answer back. No reply row: it
     // would wake the runner's terminal, where typed text reads as a prompt to its agent. A host pairing request is
     // answered in its ask too: the pairing poll reads it there, and nothing reads a reply.
@@ -3874,7 +3884,7 @@ export class QueueRepository {
     if (answered) return answered;
     try {
       // A person's answer wakes the seat that asked at once, never in its wake window (#4490).
-      return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer"])], [ALLOW_RESERVED_TAGS]: true } as QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate);
+      return await this.create({ ...create, wakeWindow: false, qitemId, tags: [...new Set([...(input.tags ?? []), "human-answer", ...(vouched ? [LINKED_HOME_TAG] : [])])], [ALLOW_RESERVED_TAGS]: true } as QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate);
     } catch (error) {
       // `rig queue create --source` takes any source, so an ask can name a rig this daemon doesn't know, with no queue
       // here for the answer to go back to. The person's answer still counts: it's kept on the ask, as a runner's or a
@@ -7599,6 +7609,8 @@ export class QueueRepository {
     /** A person this linked computer's home vouches for (the write contract's admitHomePerson), as their words name them: answers
      *  as a registered person does. */
     vouched?: string;
+    /** A person registered here whose answer came through this computer's home, by the home's name: the close note says the hop. */
+    viaHome?: string;
     /** The answering person's identity (a Slack reply's `gateway:slack:v1` and entity id), for a close with no committed answer. */
     identityProvenance?: string | null; identityPrincipal?: string | null;
     /** Mission Control's answer to a decision parked on a person (recordHumanAnswer's `park`): the park closes with it, in this
@@ -7641,7 +7653,7 @@ export class QueueRepository {
         return this.closeDirectAsk(item, kept.actorSession, decision,
           mine ? input.primaryUser === true : !this.answersAsk(item, kept.actorSession),
           mine ? { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null } : { provenance: null, principal: null },
-          mine ? input.vouched ?? null : null);
+          mine ? input.vouched ?? null : null, mine ? input.viaHome ?? null : null);
       }
       // A close that consumes this caller's own committed answer carries that answer's identity too, so attribution doesn't
       // depend on who completes it. Only a close with no committed answer takes the caller's.
@@ -7649,7 +7661,7 @@ export class QueueRepository {
         : this.getHumanAnswer(item.qitemId, input.actorSession, { primaryUser: input.primaryUser === true, vouched: !!input.vouched });
       return this.closeDirectAsk(item, input.actorSession, input.decision, input.primaryUser === true,
         own ? this.answerIdentity(own.qitemId) : { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null },
-        input.vouched ?? null);
+        input.vouched ?? null, input.viaHome ?? null);
     })();
     if (!result) return false;
     for (const event of result.persistedEvents) {
@@ -7815,7 +7827,7 @@ export class QueueRepository {
   /** Close a pending direct ask (or a decision parked on a person, with that park's answer) as `actor`, with that answer's
    *  recorded identity, its typed words under the first unanswered question. Inside a transaction. */
   private closeDirectAsk(item: QueueItem, actor: string, decision: string, primaryUser: boolean,
-    identity: { provenance: string | null; principal: string | null }, vouched: string | null = null) {
+    identity: { provenance: string | null; principal: string | null }, vouched: string | null = null, viaHome: string | null = null) {
     const asked = item.destinationSession;
     // A person this computer's home vouched for: named as the home's words name them (a winner read back by its tag has none here).
     const vouchedFor = vouched ? `${vouched} (${actor})` : actor;
@@ -7828,6 +7840,8 @@ export class QueueRepository {
       : this.isNetworkMember(actor) ? `reply from ${actor}, a network member's agent, on ${asked}'s ask; not answered by ${asked}`
       : runnerPermissionOrigin(item) ? `reply from ${actor}, a registered person, on the runner permission request asked of ${asked}`
       : `reply from ${actor}, a registered person, on ${asked}'s ask; not answered by ${asked}`;
+    // A registered person's answer that came through this computer's home: the record says the hop.
+    if (viaHome && vouched === null) transitionNote += `; it came through ${viaHome}, the home this computer is linked to`;
     const placed = this.placeTypedReply(item, decision);
     if (placed) transitionNote += `; ${placed}`;
     // A decision parked on a person closes with the answer to that park (resolveDirectHumanReply's `park`).
@@ -7881,6 +7895,8 @@ export class QueueRepository {
   recordHumanAnswer(input: { qitemId: string; actorSession: string; questionId: string; optionId: string; primaryUser?: boolean;
     /** A person this linked computer's home vouches for, as their words name them: answers as a registered person does. */
     vouched?: string;
+    /** A person registered here whose answer came through this computer's home (resolveDirectHumanReply's). */
+    viaHome?: string;
     /** A person's typed words in place of a choice: stored under `questionId`, or with none ("") the first unanswered question. */
     text?: string;
     /** The click's Slack action_ts: a decision parked on the person it asked takes the click only from after its current question posted. */
@@ -7980,7 +7996,7 @@ export class QueueRepository {
     // A pending ask's interrupted close finishes here, as theirs; a park resumes with it through the reply resolver.
     if (result.status === "not-applicable" && result.answeredBy) {
       this.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser: input.primaryUser,
-        ...(input.vouched ? { vouched: input.vouched } : {}), ...(input.park ? { park: input.park } : {}) });
+        ...(input.vouched ? { vouched: input.vouched } : {}), ...(input.viaHome ? { viaHome: input.viaHome } : {}), ...(input.park ? { park: input.park } : {}) });
     }
     return result;
   }

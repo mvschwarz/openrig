@@ -17,7 +17,7 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, withoutReservedTags, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput, KeptHandoffRecord } from "../domain/queue-repository.js";
 import { decideBlocker } from "@openrig/work-rules/queue-decisions";
 import { workItemOf } from "../domain/work-rules-item.js";
@@ -722,6 +722,8 @@ export function queueRoutes(opts: {
         : err.code === "invalid_human_notification" ? 400
         // #96: --reply-to refusals are named client errors.
         : err.code === "reply_to_requires_update" ? 400
+        // A tag only OpenRig sets (linked-home, on an answer a linked computer's home vouched for): a refused request, never a fault.
+        : err.code === "reserved_tag" ? 400
         : err.code === "reply_to_not_found" ? 400
         : err.code === "invalid_human_questions" ? 400
         : err.code === "late_answer_refused" ? 400
@@ -1618,6 +1620,8 @@ export function queueRoutes(opts: {
     const receivedBody = JSON.stringify(body);
 
     body.tags = keptConversationKeys(c, body.tags);
+    // A create from another host (relayed, or forwarded through a tunnel) arrives without OpenRig's own tags, never refused for them.
+    if (c.req.header(RELAY_HEADER)?.trim() || (Array.isArray(body.tags) && body.tags.includes(CROSS_HOST_TAG))) body.tags = withoutReservedTags(body.tags);
     { const split = splitWholeAddress(body, "destinationSession"); if (split) return c.json(split, 400); }
     // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
     // create names by its key was already issued, else one from this create's id, so an exact retry issues the same one),

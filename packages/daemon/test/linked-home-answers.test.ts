@@ -197,6 +197,8 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(reply!.body).not.toContain("as Maya's Studio reported");
     expect(reply!.tags).not.toContain(LINKED_HOME_TAG);
     expect(last(sams.qitemId).transition_note).toContain(`reply from ${PERSON}, a registered person`);
+    // The record stays true about the hop.
+    expect(last(sams.qitemId).transition_note).toContain("it came through Maya's Studio, the home this computer is linked to");
   });
 
   it("the linked-home tag is OpenRig's own: no request can set it, so no seat can pass a row off as a vouched answer", async () => {
@@ -207,11 +209,29 @@ describe("a linked computer takes its home's forwarded act for a person the home
     await expect(repo.create(forged as never)).rejects.toMatchObject({ code: "reserved_tag" });
     const viaRoute = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(forged) },
       { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
-    expect(viaRoute.status).toBeGreaterThanOrEqual(400);
+    expect(viaRoute.status).toBe(400);
+    expect(await viaRoute.json()).toMatchObject({ error: "reserved_tag" });
     const plain = await repo.create({ ...forged, tags: ["human-answer"] } as never);
     expect(() => repo.addTags({ qitemId: plain.qitemId, actorSession: "rogue@team", tags: [LINKED_HOME_TAG] } as never)).toThrow(/OpenRig's own/);
     expect(repo.getById(plain.qitemId)?.tags).not.toContain(LINKED_HOME_TAG);
-    // Neither row is anyone's answer to the ask.
+    // A handoff can't carry it on, either way it's made.
+    const work = await repo.create({ sourceSession: ASKER, destinationSession: "rogue@team", body: "Some work", summary: "work", nudge: false } as never);
+    await expect(repo.handoff({ qitemId: work.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: [LINKED_HOME_TAG] } as never))
+      .rejects.toMatchObject({ code: "reserved_tag" });
+    await expect(repo.handoffAndComplete({ qitemId: work.qitemId, fromSession: "rogue@team", toSession: "helper@team", tags: ["human-answer", LINKED_HOME_TAG] } as never))
+      .rejects.toMatchObject({ code: "reserved_tag" });
+    expect(repo.getById(work.qitemId)?.state).toBe("pending");
+    // A create from another host isn't refused for it: it arrives, without OpenRig's own tag (no host's word sets one here).
+    const relayed = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "rogue@team",
+      "X-OpenRig-Relay": "host-0b1d2e3f", "X-OpenRig-Provenance": "transport:v1" }, body: JSON.stringify({ ...forged, summary: "relayed" }) },
+      { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+    expect(relayed.status).toBe(201);
+    const arrived = repo.list({ limit: 100 }).find((r) => r.summary === "relayed");
+    expect(arrived?.tags).toContain("human-answer");
+    expect(arrived?.tags).not.toContain(LINKED_HOME_TAG);
+    // Nor can tags given to the reply writer itself (an operator's configured tags, say): only the write contract's in-process flag adds it.
+    await expect(repo.createHumanAnswer({ ...forged, inboundReplyTo: sams.qitemId } as never)).rejects.toMatchObject({ code: "reserved_tag" });
+    // None of these rows is anyone's answer to the ask.
     expect(repo.answersForAsk(sams.qitemId)).toEqual([]);
   });
 
