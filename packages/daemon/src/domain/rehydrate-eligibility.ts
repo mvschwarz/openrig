@@ -217,8 +217,11 @@ export function snapshotMatchesCurrentOccupants(db: Database.Database, rig: RigW
   return assessSnapshotCurrentOccupants(db, rig, snapshot).matches;
 }
 
-export function stoppedSnapshotReason(logicalId: string, rigName: string): string {
-  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat, run: rig launch ${rigName} ${logicalId}. For a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+/** A kept-down result supplies its exact action; its fresh alternative requires a new inspection instead of resolving a stale name. */
+export function stoppedSnapshotReason(logicalId: string, rigName: string, restoreCommand?: string): string {
+  const fresh = restoreCommand ? "For a new conversation, inspect the current seat before choosing a fresh launch."
+    : `For a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
+  return `Seat '${logicalId}' was deliberately stopped in the current generation and this snapshot. It remains stopped. To explicitly start this seat, run: ${restoreCommand ?? `rig launch ${rigName} ${logicalId}`}. ${fresh}`;
 }
 
 /**

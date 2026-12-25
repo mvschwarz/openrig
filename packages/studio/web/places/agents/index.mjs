@@ -97,7 +97,8 @@ export const stateWord = (a) => ({ running: "Running", starting: "Starting", det
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
 const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
 // Conversation always shows (it never silently disappears): without one, it says why (CONV_WHY).
-export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap]).map(([id, lab]) => [id, lab]);
+// An agent that dropped to its shell (about.agentGone) keeps its Terminal: Talk says it quit there, and Full terminal types into the shell.
+export const tabsFor = (a) => TABS.filter(([, , cap]) => cap === null || cap === "conversation" || a?.capabilities?.[cap] || (cap === "terminal" && a?.about?.agentGone === true)).map(([id, lab]) => [id, lab]);
 /** The tab a page opens on: the first that has something to show (Conversation only when there is one; else Terminal, then the rest). */
 export const firstTab = (a) => tabsFor(a).find(([id]) => id !== "conv" || a?.capabilities?.conversation)?.[0] ?? "about";
 /** A stopped agent's header line and its kept draft, word for word (pinned by two tests). */
@@ -324,8 +325,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
     if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
     const listed = agents.find((x) => x.id === route.agent);
-    // The roster says quit (its pane's foreground is a shell), or this page's terminal said so: Stopped, with Restart.
-    const a = listed && (listed.quit || quitAgents.has(listed.id)) && !OFFLINE_STATES.has(listed.state) ? { ...listed, state: "stopped", quit: true } : listed;
+    // This page's terminal said the agent quit before Core's reading (about.agentGone) caught up: read it as gone, the same one reading.
+    const a = listed && quitAgents.has(listed.id) && listed.about?.agentGone !== true && !OFFLINE_STATES.has(listed.state)
+      ? { ...listed, about: { ...listed.about, agentGone: true } } : listed;
     if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
     const tabs = tabsFor(a);
@@ -340,7 +342,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A stopped agent's fix where the person is, on every tab: the same Restart as About's.
     // A stopped agent that's also signed out shows the sign-in line instead (Restart alone won't help it). Its kept draft is said, and comes
     // back in the composer, unsent, once it runs again (the redraw followReturn makes).
-    const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
+    // An agent that has dropped to its shell (Core's about.agentGone) is stopped too: Stopped, never a live state, with the same line and
+    // Restart in place (where this machine offers no shell, about.shellBlocked, its terminal also takes no typing).
+    const stoppedNow = (/** @type {any} */ x) => OFFLINE_STATES.has(x?.state) || x?.about?.shellBlocked === true || x?.about?.agentGone === true;
+    const stopped = !need && canSend && stoppedNow(a);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
     const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
@@ -403,11 +408,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const busyRecovery = () => recoveryEditing(el, globalThis.document?.activeElement);
     let stopRead = false;
     const refreshStopped = () => {
-      if (stopped || need || !OFFLINE_STATES.has(a.state) || signal.aborted || busyRecovery() || stopRead) return;
+      if (stopped || need || !stoppedNow(a) || signal.aborted || busyRecovery() || stopRead) return;
       stopRead = true;
       Promise.resolve(ctx.api("/api/studio/agents", { signal, fresh: true })).then((r) => {
         stopRead = false;
-        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && OFFLINE_STATES.has(x.state))) ctx.go(location.pathname + location.search, { replace: true });
+        if (!signal.aborted && !busyRecovery() && r?.ok !== false && r?.agents?.some((x) => x.id === a.id && stoppedNow(x))) ctx.go(location.pathname + location.search, { replace: true });
       }, () => { stopRead = false; });
     };
     el.addEventListener("focusout", () => queueMicrotask(refreshStopped), { signal });
@@ -419,13 +424,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         chip(); refreshAsks(); drawLimit();
         // The page may have opened while it ran. A confirmed stop changes its available actions too, not just its state chip. The draft
         // is already kept on input; wait for active editing, then redraw from a fresh roster so Restart and the kept words appear.
-        if (!stopped && !need && OFFLINE_STATES.has(a.state)) { refreshStopped(); return; }
+        if (!stopped && !need && stoppedNow(a)) { refreshStopped(); return; }
         if (a.about?.activity === "working") el.querySelector(".v2a-note[data-signin-hint]")?.remove(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true }));
       },
     });
     // Opened while it's stopped: when Core says it runs again, the page draws afresh, no reload needed.
-    // (Not for an agent its terminal says quit: Core's roster calls it running all along; the terminal says when it's back.)
-    if (!a.quit) followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
+    followReturn(a, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: busyRecovery });
     headActions(el.querySelector("#aact"), a, ctx, signal, HERDR_WORDS);
     if (stopped) aboutWrites(el.querySelector("[data-restart-here]"), a, ctx, signal, { canSend, restartOnly: true, saidEl: el.querySelector("[data-restart-said]"), open: route.restart === "1", onAgent: () => { quitAgents.delete(a.id); chip(); } });
     else if (tab !== "about") restartNote(el.querySelector("[data-restart-result]"), a, signal);   // back from a restart: "Restarting…", then what happened (About says it under its own buttons)
@@ -1322,6 +1326,7 @@ const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
  *  Never a live state for an agent that quit. */
 const quitAgents = new Set();
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
+const LOCAL_TYPING_RECHECK_MS = 2000;   // a local agent where this machine offers no shell: the host reads its pane, kept 1 s
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
 // This machine's agent terminals: Talk (the default; Core refuses a "!" shell line, keys that leave the agent, and typing into a plain
@@ -1395,7 +1400,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   }
   // A paired agent this Studio doesn't type into (the info says typing "off", or "unknown" while its machine's list can't be read): Watch
   // only, no Type control; its socket refuses keys anyway (server/host.mjs terminalUpgrade).
-  const typingOff = !!paired && r.type === false && (r.typing === "off" || r.typing === "unknown");
+  // No shell on this machine, and the agent has dropped to its shell (typing "gone"): Watch only too, with Restart above (the stopped line).
+  const typingOff = r.type === false && ((!!paired && (r.typing === "off" || r.typing === "unknown")) || r.typing === "gone" || (!paired && r.typing === "unknown"));
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
@@ -1424,7 +1430,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const showFront = () => {
     if (!tl) return;
     tl.classList.toggle("warn", !!frontLine);
-    const at = frontLine && (quitAgents.has(a.id) || a.quit) ? frontLine.indexOf(TMODE.restartIt) : -1;
+    const at = frontLine && (quitAgents.has(a.id) || a.about?.agentGone === true) ? frontLine.indexOf(TMODE.restartIt) : -1;
     if (at < 0) { tl.textContent = frontLine ?? idle(); return; }
     const b = document.createElement("button"); b.type = "button"; b.className = "or-link"; b.dataset.quitRestart = ""; b.textContent = TMODE.restartIt;
     b.onclick = () => /** @type {HTMLButtonElement | null} */ (el.ownerDocument.querySelector("[data-restart-here] button"))?.click();
@@ -1454,7 +1460,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // (./watch-hint.mjs). Only here, where this Studio can type at all.
     if (mode !== "type") {
       const tw = el.querySelector("#twatch");
-      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "unknown" ? WATCH_WORDS.unchecked(paired?.machine || "that machine") : WATCH_WORDS.off(a.name)}</span>`
+      if (tw) watchKeys(tv, () => { render(typingOff ? html`<span>${r.typing === "gone" ? WATCH_WORDS.gone(a.name) : r.typing === "unknown" ? (paired ? WATCH_WORDS.unchecked(paired.machine || "that machine") : WATCH_WORDS.unsure(a.name)) : WATCH_WORDS.off(a.name)}</span>`
         : html`<span>${WATCH_WORDS.line(a.name)}</span><button class="or-btn small" type="button" data-watch-type @click=${toType}>${WATCH_WORDS.type}</button>`, tw); tw.hidden = false; }, signal);
     }
     // xterm draws each row a whole number of pixels tall, so the drawn screen can come out taller than the fit's estimate (on a real
@@ -1507,17 +1513,23 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Typing into a paired agent: if this Studio stops typing into it while the tab is open (its machine's list now names it, or can't be
     // read), the socket already refuses the keys (server/host.mjs terminalUpgrade). So the tab goes back to Watch too, where a key says why
     // nothing was sent, rather than keys that silently go nowhere. Asked every 5 s (the server's own cache), not while the tab is hidden.
+    // A local agent where this machine offers no shell the same (the info's typingAt): once it drops to its shell ("gone"), asked every 2 s.
+    const typingAt = paired?.typingAt ?? (typeof r.typingAt === "string" ? r.typingAt : ""), typingEvery = paired ? TYPING_RECHECK_MS : LOCAL_TYPING_RECHECK_MS;
     let typeTimer = null;
+    // A local terminal that opened while its reading was unknown (Watch, no Type) keeps asking too; once the reading is "on" again the tab
+    // redraws with its controls back. A failed local ask is unknown (fails closed): the tab goes to Watch and says why.
+    const unsure = !paired && r.typing === "unknown";
     const recheckTyping = async () => {
       if (signal.aborted) return;
       if (!document.hidden) {
-        const t = await ctx.api(paired?.typingAt ?? "", { signal, fresh: true }).catch(() => null);
+        const t = await ctx.api(typingAt, { signal, fresh: true }).catch(() => null);
         if (signal.aborted) return;
-        if (t?.typing === "off" || t?.typing === "unknown") { pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
+        const said = t?.typing ?? (paired ? null : "unknown");
+        if (unsure ? said === "on" : (said === "off" || said === "unknown" || said === "gone")) { if (paired) pairedTypeChosen(""); ctx.go(location.pathname + location.search, { replace: true }); return; }
       }
-      typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+      typeTimer = setTimeout(recheckTyping, typingEvery);
     };
-    if (paired?.typingAt && mode === "type") typeTimer = setTimeout(recheckTyping, TYPING_RECHECK_MS);
+    if (typingAt && (mode === "type" || unsure)) typeTimer = setTimeout(recheckTyping, typingEvery);
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";

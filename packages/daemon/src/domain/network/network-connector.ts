@@ -589,10 +589,19 @@ function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
 
 /** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
  *  item it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't.
+ *  A claim of a receipt's own item whose pickup isn't reported yet makes its binding ready too.
  *  A binding that has ended keeps its receipts, but no pass runs for it, so its close makes nothing due. */
 export function networkBindingsReadyAfter(db: Database.Database, qitemId: string): string[] {
-  const item = db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
-  if (!item || !FINAL.has(item.state)) return [];
+  const item = db.prepare("SELECT state, claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string; claimed_at: string | null } | undefined;
+  if (!item) return [];
+  // A pickup not yet reported is ready too: the pass that sends it ("Picked up by the local seat") runs at the claim, not
+  // on the binding's next poll, so the hub hears of the pickup at once. Only the receipt's own item.
+  if (!FINAL.has(item.state)) {
+    if (!item.claimed_at) return [];
+    return (db.prepare(`SELECT DISTINCT r.binding_id FROM network_receipts r JOIN network_bindings b ON b.id = r.binding_id
+        WHERE r.local_qitem_id = ? AND r.settled_at IS NULL AND r.pickup_sent_at IS NULL AND b.state = 'active'`)
+      .all(qitemId) as Array<{ binding_id: string }>).map((row) => row.binding_id);
+  }
   return (db.prepare(`WITH RECURSIVE up(id, hop) AS (
       SELECT ?, 0
       UNION ALL

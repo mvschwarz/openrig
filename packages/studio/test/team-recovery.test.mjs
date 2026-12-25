@@ -240,7 +240,7 @@ test('a stopped agent: its header offers About\'s own Restart where the person i
   assert.equal(STOPPED_WORDS.draft('writer'), 'Your draft is kept. Restart writer to send it.', 'never a promise to send by itself');
   assert.equal(agents.parse(['w@team'], { restart: '1' }).restart, '1'); assert.equal(agents.parse(['w@team'], { restart: 'yes' }).restart, '');
   const page = fs.readFileSync(new URL('../web/places/agents/index.mjs', import.meta.url), 'utf8');
-  assert.match(page, /const stopped = !need && canSend && OFFLINE_STATES\.has\(a\.state\);/, 'signed out wins: Restart alone won\'t help it');
+  assert.match(page, /const stoppedNow = \(\/\*\* @type \{any\} \*\/ x\) => OFFLINE_STATES\.has\(x\?\.state\) \|\| x\?\.about\?\.shellBlocked === true;\n\s+const stopped = !need && canSend && stoppedNow\(a\);/, 'signed out wins: Restart alone won\'t help it (an agent dropped to its shell where this machine offers none counts as stopped)');
   assert.match(page, /if \(stopped\) aboutWrites\(el\.querySelector\("\[data-restart-here\]"\), a, ctx, signal, \{ canSend, restartOnly: true, saidEl: el\.querySelector\("\[data-restart-said\]"\), open: route\.restart === "1"/);
   const ap = fs.readFileSync(new URL('../web/places/agents/agent-page.mjs', import.meta.url), 'utf8');
   assert.match(ap, /\$\{restartOnly \? nothing : folder\}\$\{\n\s*isLead \|\| restartOnly \? nothing :/, 'no Remove beside it in the header');
