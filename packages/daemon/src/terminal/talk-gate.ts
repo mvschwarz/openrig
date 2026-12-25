@@ -24,6 +24,7 @@ export const TALK_WORDS = Object.freeze({
   quit: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
   plain: "A plain terminal is view-only in Talk. Full terminal lets you type.",
   unread: "Talk couldn't read yet what's running in this terminal, so it didn't send that. Try again in a moment, or switch to Full terminal.",
+  unchecked: "Talk couldn't check that line before it ran, so none of it was sent. Send it one key at a time, or switch to Full terminal.",
 });
 /** The line a refusal shows in the viewer's terminal. */
 export const talkLine = (d: { why: TalkWhy; key?: string }, machine: string): string =>
@@ -39,7 +40,7 @@ export interface TalkProbe {
   composer?(): Promise<string | null>;
 }
 
-export type TalkWhy = "bang" | "leave" | "quit" | "plain" | "unread";
+export type TalkWhy = "bang" | "leave" | "quit" | "plain" | "unread" | "unchecked";
 /** quiet: the rest of a line already refused (its line is still showing), so the viewer isn't told again in the terminal itself. */
 export type TalkDecision = { ok: true } | { ok: false; why: TalkWhy; key?: string; quiet?: boolean };
 
@@ -233,6 +234,9 @@ export class TalkGate {
         return { ok: false, why: "bang", quiet: true };
       }
       if (isEnter(t)) {
+        // The same frame made the line unknown (history, Home, Ctrl-A...): the screen Enter would read is from before this frame, so the
+        // line it submits can't be checked. One key per frame (as Studio sends them) reads the screen after the move instead.
+        if (line === null && unknownHere) return { ok: false, why: "unchecked" };
         const d = await this.enter(line);
         if (!d.ok) return d;
         // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.

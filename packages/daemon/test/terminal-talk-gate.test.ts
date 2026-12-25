@@ -316,6 +316,21 @@ describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinar
     expect(await h.admit({ type: "text", text: " world" })).toEqual({ ok: true });
   });
 
+  it("an Enter in the same frame that made the line unknown can't be checked against the screen, so the frame isn't sent", async () => {
+    const g = () => new TalkGate({ ...probe(), composer: async () => "" });
+    expect(await g().admit({ type: "text", text: "\x01/exit\r" })).toEqual({ ok: false, why: "unchecked" });
+    expect(await g().admit({ type: "keys", keys: ["KP/", "exit", "Enter"] })).toEqual({ ok: false, why: "unchecked" });
+    expect(await g().admit({ type: "keys", keys: ["Up", "Enter"] })).toEqual({ ok: false, why: "unchecked" });
+    // One key per frame, as Studio sends them: the Enter reads the screen after the Up.
+    let shown: string | null = "";
+    const h = new TalkGate({ ...probe(), composer: async () => shown });
+    expect(await h.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    shown = "what changed?";
+    expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+    // A known line in the same frame still submits.
+    expect(await g().admit({ type: "text", text: "hello\r" })).toEqual({ ok: true });
+  });
+
   it("leave commands in any case, or with a full-width slash", async () => {
     expect(await new TalkGate(probe()).admit({ type: "text", text: "/EXIT\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
     expect(await new TalkGate(probe()).admit({ type: "text", text: "\uff0fquit\r" })).toEqual({ ok: false, why: "leave", key: "/quit" });
