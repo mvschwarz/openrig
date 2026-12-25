@@ -155,8 +155,9 @@ export const instructionsWords = (/** @type {string} */ agent) => `OpenRig updat
 /** The agent's turns that only answer such a notice fold with it, and only when EVERY sentence (split at . ! ? and ;) is a known bookkeeping
  *  sentence, as the roster fold's ROSTER_ONLY does: a loose "mentions the notice" rule folded the person's own news and asks along with it
  *  ("Marked it done. Your pottery site is ready; please approve the import"). Any sentence it can't place keeps the whole turn shown. */
+/** A bare acknowledgement: bookkeeping after a notice only when no person's turn is waiting (it may be the answer to the person). */
+const BARE_ACK = /^(?:Done|OK|Okay|Noted|Acknowledged|Understood|Got it|Thanks)[.!]?$/i;
 const NOTICE_ONLY = [
-  /^(?:Done|OK|Okay|Noted|Acknowledged|Understood|Got it|Thanks)[.!]?$/i,
   /^(?:I(?:'ve| have)? )?(?:marked|marking|closed|closing|will mark|'ll mark) (?:it|this|that|the (?:row|notice|item|queue item|hand-?off))(?: as)?(?: done| read)?(?: once read)?[.!]?$/i,
   /^(?:(?:It(?:'s| is)|This is|That(?:'s| is)) )?(?:an? )?informational(?: only)?(?: notice| row)?[.!]?$/i,
   /^(?:I(?:'ve| have)? )?(?:re-?read|read|reviewed|noted|loaded)(?: again)? (?:my|the|its|your) (?:updated |new |changed )?(?:instructions|notice|row|standing instructions|guidance|CLAUDE\.md)(?: again)?[.!]?$/i,
@@ -171,14 +172,15 @@ const NOTICE_ONLY = [
 ];
 const noticeSentences = (/** @type {string} */ t) => String(t).split(/(?<=[.?!;])\s+/).map((x) => x.trim().replace(/;$/, ".")).filter(Boolean);
 /** The agent's turns from k that only answer a marked notice: short, no link, and every sentence a known bookkeeping one (a queue id isn't
- *  a word that counts). The first turn that isn't stops the fold, so anything for the person shows. */
-const noticeAnswers = (/** @type {any[]} */ messages, /** @type {number} */ k) => {
-  const out = [];
+ *  a word that counts). The first turn that isn't stops the fold, so anything for the person shows. waiting: the person's own turn came
+ *  last before the notice, so a bare "Done." may be the answer to the person; then only the notice's own sentences fold. */
+const noticeAnswers = (/** @type {any[]} */ messages, /** @type {number} */ k, waiting = false) => {
+  const out = [], rules = waiting ? NOTICE_ONLY : [BARE_ACK, ...NOTICE_ONLY];
   for (let x = k; x < messages.length; x++) {
     const m = messages[x], t = String(m?.from === "agent" ? m.text ?? "" : "");
     if (!t || t.length > ANSWER_MAX * 2 || FOR_THE_PERSON.test(t)) break;
     const said = noticeSentences(t.replace(QITEM_ID, "it").replace(/[\u2018\u2019]/g, "'"));
-    if (!said.length || !said.every((y) => NOTICE_ONLY.some((r) => r.test(y)))) break;
+    if (!said.length || !said.every((y) => rules.some((r) => r.test(y)))) break;
     out.push(m);
   }
   return out;
@@ -231,6 +233,11 @@ export function foldEntries(messages, keys) {
     }
     return out;
   };
+  /** Whether the person's own turn is the last message before index i that isn't one of OpenRig's notices: their ask is still waiting. */
+  const personWaiting = (/** @type {number} */ i) => {
+    for (let x = i - 1; x >= 0; x--) { const m = messages[x]; if (isOpenRigNotice(m) || isMarkedInstructions(m)) continue; return m?.from === "me"; }
+    return false;
+  };
   for (let i = 0; i < messages.length; i++) {
     // A run of OpenRig's checks on stuck work folds into its own line, keyed like a notice run.
     if (isStuckWorkCheck(messages[i])) {
@@ -240,7 +247,7 @@ export function foldEntries(messages, keys) {
     // OpenRig's instruction notices (marked by their row) and the agent's turns about them: one muted line, "OpenRig updated <agent>'s instructions."
     if (isMarkedInstructions(messages[i])) {
       let j = i; while (j + 1 < messages.length && isMarkedInstructions(messages[j + 1])) j++;
-      const run = messages.slice(i, j + 1), replies = noticeAnswers(messages, j + 1);
+      const run = messages.slice(i, j + 1), replies = noticeAnswers(messages, j + 1, personWaiting(i));
       entries.push({ key: `instructions:${keys[i]}`, guidance: run, by: "OpenRig", instructions: true, ...(replies.length ? { replies, order: messages.slice(i, j + 1 + replies.length) } : {}) });
       i = j + replies.length; continue;
     }
@@ -265,7 +272,7 @@ export function foldEntries(messages, keys) {
     if (!isOpenRigNotice(messages[i])) { entries.push({ key: keys[i], m: messages[i] }); continue; }
     let j = i; while (j + 1 < messages.length && isOpenRigNotice(messages[j + 1]) && !isOpenRigGuidance(messages[j + 1]) && !isMarkedInstructions(messages[j + 1])) j++;
     const run = messages.slice(i, j + 1), replies = run.some(isOpenRigMoved) ? answers(j + 1, [], MOVED_TALK, MOVED_NEWS)
-      : run.some(isOpenRigRoster) ? rosterAnswers(j + 1) : run.some(isMarkedNotice) ? noticeAnswers(messages, j + 1) : [];
+      : run.some(isOpenRigRoster) ? rosterAnswers(j + 1) : run.some(isMarkedNotice) ? noticeAnswers(messages, j + 1, personWaiting(i)) : [];
     entries.push({ key: `notices:${keys[i]}`, run, ...(replies.length ? { replies } : {}) }); i = j + replies.length;
   }
   return entries;

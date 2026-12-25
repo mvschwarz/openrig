@@ -206,3 +206,14 @@ test("a row read unmarked is read again after a minute, so a notice tag Core add
   clock += 600_000; await notice();
   assert.equal(reads, 2, "a notice's row stays known");
 });
+
+test("a bare 'Done.' after a notice, while the person's ask is waiting, is the agent's answer to the person: it shows", () => {
+  const notice = from("OpenRig: your standing instructions for the network Acme (acme)", { notice: "instructions" });
+  const shown = (ms) => foldEntries(ms, keys(ms)).filter((e) => e.m).map((e) => e.m.text);
+  assert.deepEqual(shown([me("Deploy the site to production, please."), notice, agent("Done.")]), ["Deploy the site to production, please.", "Done."]);
+  assert.deepEqual(shown([me("Deploy the site to production, please."), notice, agent("Done."), agent("Thanks!")]), ["Deploy the site to production, please.", "Done.", "Thanks!"]);
+  // The notice's own words still fold while the person waits; with no one waiting, a bare acknowledgement folds as before.
+  assert.deepEqual(shown([me("Deploy the site to production, please."), notice, agent("I've closed the notice.")]), ["Deploy the site to production, please."]);
+  assert.deepEqual(shown([me("Deploy it."), agent("Deployed."), notice, agent("Done.")]), ["Deploy it.", "Deployed."]);
+  assert.deepEqual(shown([notice, agent("Noted.")]), []);
+});
