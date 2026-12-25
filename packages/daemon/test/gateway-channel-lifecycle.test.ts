@@ -82,8 +82,8 @@ describe("human channel lifecycle at the daemon door", () => {
     const body = await response.json() as { ok: boolean; seeded: number; onlineStatus: string };
     expect(body).toMatchObject({ ok: true, seeded: 0 });
     expect(body.onlineStatus).toBe("slack outbound ENABLED at enable-time: 0 pre-existing alert(s) seeded as history (not reposted); no person is "
-      + "registered yet, so no person's asks were seeded. Register one with rig gateway human add so Slack has someone to deliver to: their new "
-      + "alerts deliver, and so can an ask already waiting for them.");
+      + "registered yet, so no person's asks were seeded. Register one with a Slack binding (rig gateway human add …) so Slack has someone to "
+      + "deliver to: their new alerts deliver, and so can an ask already waiting for them.");
     expect(f.seen()).toEqual([]);
     expect(loadConfig(f.home).enabled).toBe(true);
     expect(f.restart).toHaveBeenCalledTimes(1);
@@ -96,20 +96,25 @@ describe("human channel lifecycle at the daemon door", () => {
     expect(f.seen()).not.toContain(key);
   });
 
-  // existsSync says false for a registry it can't reach (its folder has no search permission), as for one that isn't there.
-  // That's unknown, not nobody registered: enable refuses as the base did, naming the fix, and the people's backlog isn't
-  // left unseeded to post as new once the registry reads again. Skipped for uid 0, which ignores file modes.
-  it.skipIf(process.getuid?.() === 0)("refuses, naming the fix, when the person registry can't be read", async () => {
+  // existsSync says false for a registry it can't reach (its folder has no search permission), as for one that isn't there,
+  // and a fragments' folder or projection that's there but can't be read throws. Either way it's unknown, not nobody
+  // registered: enable refuses as the base did, naming the fix, and the people's backlog isn't left unseeded to post as
+  // new once the registry reads again. Skipped for uid 0, which ignores file modes.
+  it.skipIf(process.getuid?.() === 0).each([
+    ["a folder above it can't be searched", ["gateway"], 0o600, ["gateway", "humans"]],
+    ["its fragments' folder can't be listed", ["gateway", "humans"], 0o300, ["gateway", "humans"]],
+    ["its projection can't be read", ["gateway", "humans.generated.yaml"], 0o000, ["gateway", "humans.generated.yaml"]],
+  ] as const)("refuses, naming the fix, when the person registry can't be read: %s", async (_, target, mode, named) => {
     const f = fixture();
     f.alert("unreadable-backlog");
-    chmodSync(join(f.home, "gateway"), 0o600);
+    chmodSync(join(f.home, ...target), mode);
     const response = await (async () => {
-      try { return await f.post("enable"); } finally { chmodSync(join(f.home, "gateway"), 0o755); }
+      try { return await f.post("enable"); } finally { chmodSync(join(f.home, ...target), 0o755); }
     })();
     expect(response.status).toBe(503);
     const body = await response.json() as { error: string; message: string };
     expect(body.error).toBe("human_registry_unavailable");
-    expect(body.message).toContain(`can't read the person registry at ${join(f.home, "gateway", "humans")} (EACCES)`);
+    expect(body.message).toContain(`can't read the person registry at ${join(f.home, ...named)} (EACCES)`);
     expect(body.message).toContain("give the daemon's user access to it");
     expect(body.message).not.toContain("rig gateway human add");
     expect(loadConfig(f.home).enabled).toBe(false);

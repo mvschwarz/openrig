@@ -18,8 +18,8 @@ import { buildSlackGatewayWire } from "../src/domain/gateway/slack/slack-subsyst
 import { OUTBOUND_OP, toPayload } from "../src/domain/gateway/slack/outbound-driver.js";
 import { DispatchBuffer, dispatchBufferPath } from "../src/domain/gateway/dispatch-buffer.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
-import { resolveSlackHandle, addHumanFragment } from "../src/domain/gateway/human-registry.js";
-import { setSharedChannel } from "../src/domain/gateway/participants.js";
+import { resolveSlackHandle, addHumanFragment, NO_HUMAN_CONFIGURED } from "../src/domain/gateway/human-registry.js";
+import { removeParticipantEntry, setSharedChannel, sharedChannelAddresses } from "../src/domain/gateway/participants.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { HumanQuietStore } from "../src/domain/gateway/human-quiet-windows.js";
 import { QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
@@ -488,6 +488,30 @@ describe("rig slack post-open-asks through the gateway", () => {
     expect(notes(closed)).toContain(`slack-re-present-disposition notification_key=${items.get(closed.qitemId)!.notificationKey} reason=row-not-active`);
   });
 
+  // Nobody registered, one shared channel: a re-shown ask to it, and the operator removes the channel before it posts. The
+  // alert list still reads (it lists every current shared channel's asks) and leaves the ask out, so it's no longer
+  // anyone's current ask: it posts nowhere (never to the default channel instead), and its row says why.
+  it("with nobody registered, a re-shown ask whose shared channel was removed before it posted posts nothing, and its row says why", async () => {
+    registry = { ok: false, error: NO_HUMAN_CONFIGURED, noHumans: true } as never;
+    expect(setSharedChannel("ops-room", { displayName: "Ops Room",
+      channel: { connector: "slack", connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", channelId: "C-SHARED" } }, {}, home).ok).toBe(true);
+    db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body,summary)
+      VALUES ('q-room-1', '2026-01-01', '2026-01-01', 'dev-qa@r', 'ops-room@external', 'pending', 'an ask', 'Pick one')`).run();
+    const key = `q-room-1:${db.prepare(`INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,owner_notification_level,owner_notification_kind)
+      VALUES ('q-room-1', '2026-01-01', 'pending', 'dev-qa@r', 'ALERT', 'human-required')`).run().lastInsertRowid}`;
+    const ports = makeQueuePorts(repo, { loadHumanRegistry: () => registry, sharedChannels: () => sharedChannelAddresses(home) });
+    const item = (await ports.listOpenAsks({ minimumLevel: "NOTICE" })).map((e) => e.item).find((i) => i.qitemId === "q-room-1");
+    expect(item).toMatchObject({ notificationKey: key, destinationSession: "ops-room@external" });
+    const w = wire();
+    expect(removeParticipantEntry("ops-room", home, { kind: "shared-channel" }).ok).toBe(true);
+    w.dispatcher.dispatch(OUTBOUND_OP, "ops-room@external", toPayload(item!), { decisionId: rePresentDecisionId(key) });
+    await vi.waitFor(() => expect(new DispatchBuffer(home).pending()).toHaveLength(0));
+    expect(posts).toHaveLength(0);
+    const rowNotes = repo.listTransitions("q-room-1").map((t) => t.transitionNote ?? "");
+    expect(rowNotes.some((n) => n.startsWith(`slack-re-present-disposition notification_key=${key} `))).toBe(true);
+    expect(rowNotes.some((n) => n.startsWith("slack-re-present-unconfirmed "))).toBe(false);
+  });
+
   it("ignores Relay-primary asks even if seen state marks them seeded, while re-presenting Slack-primary and shared-channel asks", async () => {
     expect(
       addHumanFragment(
@@ -721,14 +745,18 @@ describe("POST /slack/post-open-asks", () => {
     expect(body.asks[0]).toMatchObject({ qitemId: "q-channel-1", outcome: "queued", reshown: true, recipient: "ops-room@external" });
   });
 
-  // A registry that can't be read isn't nobody registered: it still refuses, and says why. Skipped for uid 0, which
-  // ignores file modes.
-  it.skipIf(process.getuid?.() === 0)("still refuses when the person registry can't be read, saying so", async () => {
+  // A registry that can't be read isn't nobody registered: it still refuses, and says why, whether a folder above it can't
+  // be searched or its fragments' folder can't be listed. Skipped for uid 0, which ignores file modes.
+  it.skipIf(process.getuid?.() === 0).each([
+    ["a folder above it can't be searched", ["gateway"], 0o600],
+    ["its fragments' folder can't be listed", ["gateway", "humans"], 0o300],
+  ] as const)("still refuses when the person registry can't be read, saying so: %s", async (_, target, mode) => {
     const { home, ask, dispatched, post } = fixture(true, { person: false });
     new SeenStore(join(home, "state", "slack-outbound-seen.jsonl")).seed([ask("q-channel-2", "ops-room@external")], "seeded-at-enable");
-    chmodSync(join(home, "gateway"), 0o600);
+    mkdirSync(join(home, "gateway", "humans"), { recursive: true });
+    chmodSync(join(home, ...target), mode);
     const res = await (async () => {
-      try { return await post({ waitSeconds: 0 }); } finally { chmodSync(join(home, "gateway"), 0o755); }
+      try { return await post({ waitSeconds: 0 }); } finally { chmodSync(join(home, ...target), 0o755); }
     })();
     expect(res.status).toBe(503);
     expect(await res.json()).toMatchObject({ error: "human_registry_unavailable",

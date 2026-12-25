@@ -182,7 +182,9 @@ function connectorReason(input: { home: string; registry: RunQuietReleaseInput["
   } catch {
     return "unread";
   }
-  if (!reg.ok) return "unread";
+  // Nobody registered is a confirmed absence, not bindings that can't be read: the recipient isn't a person, and the
+  // alert list (which still lists every current shared channel's asks) left it out, so it isn't owed this post.
+  if (!reg.ok && reg.noHumans !== true) return "unread";
   const person = reg.entities?.find((e) => e.entityId === input.entityId);
   return person && (person.connectorBindings?.length ?? 0) === 0 ? "no-connector" : "below-posting-threshold";
 }
@@ -236,7 +238,7 @@ export interface RunQuietReleaseInput {
   queueRepo: QueueRepository;
   jobsRepo: WatchdogJobsRepository;
   home: string;
-  registry: { loadHumanRegistry: (home: string) => { ok: boolean; entities?: Array<{ entityId: string; connectorBindings?: readonly unknown[] }> } };
+  registry: { loadHumanRegistry: (home: string) => { ok: boolean; entities?: Array<{ entityId: string; connectorBindings?: readonly unknown[] }>; noHumans?: boolean } };
   dispatch: (op: string, entityBindingRef: string, payload: unknown, opts?: { decisionId?: string }) => { ok: boolean; error?: string };
   jobId: string;
   now?: Date;
