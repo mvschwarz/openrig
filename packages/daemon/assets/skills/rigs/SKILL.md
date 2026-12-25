@@ -149,7 +149,7 @@ has the cases.
   ask again about anything this message settled. Setup doesn't start the daemon.
   Leave setup's router-line question out of that message (its `router_line` step, which shows a line naming
   `OPENRIG_SESSION_NAME` and `rig skill loadout`): a newcomer can't judge it, and with no answer OpenRig writes nothing,
-  while every seat still finds its own skills. Raise it only if they ask what OpenRig writes into `CLAUDE.md` or
+  while seats still find their own skills. Raise it only if they ask what OpenRig writes into `CLAUDE.md` or
   `AGENTS.md`, in plain words ("OpenRig can add one line to each agent's CLAUDE.md or AGENTS.md pointing it at its own
   skills; without it they still find them"), and save their answer with `rig setup --router-line yes` or `no`.
   Leave the openrig plugin out of that list: it's offered later (step 2), and in Codex with the config writes you name
@@ -175,11 +175,11 @@ commands; if the two ever differ, this step is right.
   runs it, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
   `rig preflight` and `rig doctor` don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
   **If they sign in to Claude with a setup token** (`CLAUDE_CODE_OAUTH_TOKEN` in their shell, from `claude setup-token`),
-  a daemon you start from your own tool may not have it: there `claude auth status` can say logged out while it says
-  logged in (`oauth_token`) in their terminal, and the kernel then reads as blocked on Claude's sign-in. When that
-  happens, don't ask them to run `claude auth login`: ask them to run `rig daemon stop` and then `rig daemon start` in
-  a terminal of their own, outside this app, where the token is set, then read `rig status` again. A normal Claude
-  sign-in (`/login`) isn't affected.
+  a daemon you start from your own tool may not have it (Claude Code doesn't pass that token to the commands it runs):
+  there `claude auth status` can say logged out while it says logged in (`oauth_token`) in their terminal, and the
+  kernel then reads as blocked on Claude's sign-in. When that happens, don't ask them to run `claude auth login`: ask
+  them to run `rig daemon stop` and then `rig daemon start` in their own terminal, where their token is set, then read
+  `rig status` again. You never handle the token yourself.
   Keep it. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
   the goal: if no one is registered, make that offer, whether or not the start's output named it, and register only
   on the person's yes.
