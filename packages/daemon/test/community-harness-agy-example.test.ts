@@ -570,6 +570,8 @@ describe("the documented agy example runner", () => {
     const deadline = Date.now() + 10_000;
     // Held on the record's file: seat.launch() also needs the pipe, which isn't read while this loop holds the event loop.
     while (!seat.launchText() && Date.now() < deadline) { /* hold the event loop: the pipe isn't read meanwhile */ }
+    // The record must have appeared while the loop held: otherwise this run didn't make the race at all.
+    expect(seat.launchText()).not.toBe("");
     await waitFor(seat.launch, "the launch record");
     expect(seat.out()).toContain('MCP left out "bad"');
   });
