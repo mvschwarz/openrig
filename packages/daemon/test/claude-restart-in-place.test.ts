@@ -1,6 +1,9 @@
 // #3766 — in-place restart of one Claude Code seat, driven through the public SeatLifecycleService surface against a fake
 // tmux, process table, Claude launcher and OS reads. The real pane identity and resume-rotation checks run on those fakes.
 import fs from "node:fs";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -54,6 +57,8 @@ interface WorldOptions {
   runningOptions?: string[];
   /** The conversation the running Claude's command line names (default: the stored one). */
   runningToken?: string;
+  /** The agent exited (a crash): the pane holds only its own idle shell, which owns the foreground. */
+  agentExited?: boolean;
   /** The launcher evidence the restart reads; default: reconstructed (never retained), as in slice 01's production. */
   launcher?: Partial<ClaudeLauncherEvidence>;
   /** The target file's ctime, in ms; default one minute before the running Claude started. */
@@ -225,12 +230,13 @@ function world(options: WorldOptions = {}) {
       ? [claudeRow(100, 1, runningArgs), shimChild(101, 100), ...siblingRows]
       : [claudeRow(100, 1, runningArgs), ...claudeChildren, ...siblingRows];
   rows = rows.map(asRunningFile);
+  if (options.agentExited) rows = [shellRow(100, 100)];
   let authLabel = "team-sub";
   let authFile = "/home/u/.tokens/team-sub";
   /** The Claude processes still running when each resume was dispatched. */
   const runningAtDispatch: number[][] = [];
   const claudePids = () => rows.filter((row) => /claude/.test(row.command) && ![600, 700, 701].includes(row.pid)).map((row) => row.pid);
-  let paneCommand = "claude";
+  let paneCommand = options.agentExited ? "bash" : "claude";
   let dead = false;
   let relaunched = false;
   let stopped = false;
@@ -1575,6 +1581,25 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     // The restart's own launch marker replaced the old one: the old process's rotation no longer covers anything.
     const row = w.db.prepare("SELECT resume_launch_process FROM sessions WHERE id = ?").get(w.session.id) as { resume_launch_process: string };
     expect(JSON.parse(row.resume_launch_process)).toMatchObject({ token: TOKEN, pid: 300 });
+  });
+
+  // A crashed agent (killed, its pane back at a shell prompt): there is no Claude to restart, so the refusal says the agent
+  // isn't running and names the commands that bring it back on its conversation: the snapshot launch would select filled
+  // in, or, with none, the snapshot to take first. Same code.
+  it.each([true, false])("an agent that exited to its shell is refused with what brings it back, before any effect (snapshot: %s)", async (withSnapshot) => {
+    const w = world({ shape: "shell_backed", agentExited: true });
+    let snapshotId = "";
+    if (withSnapshot) {
+      const rigRepo = new RigRepository(w.db);
+      snapshotId = new SnapshotCapture({ db: w.db, rigRepo, sessionRegistry: w.sessionRegistry, eventBus: w.eventBus,
+        snapshotRepo: new SnapshotRepository(w.db), checkpointStore: new CheckpointStore(w.db) }).captureSnapshot(w.node.rigId, "manual").id;
+    }
+    const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { ok: false; code: string; message: string; guidance?: string };
+    expect(result).toMatchObject({ ok: false, code: "resume_binding_unverified" });
+    expect(result.message).toBe(`${SEAT}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`);
+    expect(result.guidance).toContain(`rig seat stop ${SEAT} --reason "<why>", then `);
+    expect(result.guidance).toContain(withSnapshot ? `rig launch r dev.claude --snapshot-id ${snapshotId}` : "rig snapshot r, then rig launch r dev.claude");
+    expect(effects(w.calls)).toEqual([]);
   });
 
   it("a running process naming another conversation, with no rotation, is refused before any effect", async () => {

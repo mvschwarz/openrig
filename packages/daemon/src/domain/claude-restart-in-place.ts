@@ -11,9 +11,10 @@ import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegis
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
-  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
+  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyPaneIdleShell,
   type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { waitPaneDead, type PaneCutoverTiming } from "./pane-cutover.js";
@@ -618,6 +619,18 @@ export class ClaudeInPlaceRestart {
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid, getPaneCommand: pane => this.deps.tmux.getPaneCommand(pane) }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
+      // The agent exited (a crash, its pane back at a prompt): the same two-sample idle-shell proof a launch uses. There's no
+      // Claude to restart; the stop and launch that bring it back on its conversation are named, with the snapshot launch
+      // would select. Same code: readers key on it.
+      if (await verifyPaneIdleShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) }, listProcesses: () => this.listProcesses() }).catch(() => false)) {
+        const selected = new SnapshotRepository(this.deps.db).selectRestoreUsable(target.seat.rigId);
+        const launch = selected.ok ? `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id ${selected.snapshot.id}`
+          : `rig snapshot ${target.seat.rigName}, then rig launch ${target.seat.rigName} ${target.seat.logicalId}`;
+        return { ok: false, code: "resume_binding_unverified",
+          message: `${target.sessionName}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`,
+          guidance: `To bring it back on its conversation: rig seat stop ${target.sessionName} --reason "<why>", then ${launch} `
+            + `(the stop closes the pane; the launch resumes the conversation the snapshot records, or says what it would do instead).` };
+      }
       return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
     }
     const process = native.process;
