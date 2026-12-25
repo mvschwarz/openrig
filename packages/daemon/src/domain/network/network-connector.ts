@@ -1085,16 +1085,19 @@ function carryOwedWork(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, car
 
 /** The links of work the network sent, moved from the item its receipt names (`from`) to the item that holds the work now,
  *  inside the caller's transaction: its receipt, so that item's close is the hub item's one result, and the requester
- *  questions asked about it, so its own id asks the requester. Each such question still open also records the work's wait at
- *  `session`, the seat it's on now (carriedRequesterWaitVersion), so its refusal still puts back the wait the work had
- *  before it was asked. Returns the events to publish once the caller's transaction commits. */
+ *  questions asked about it, so its own id asks the requester. Each such question still open, or already refused, also
+ *  records the work's wait at `session`, the seat it's on now (carriedRequesterWaitVersion), so a refusal still puts back
+ *  the wait the work had before it was asked, walking back through earlier refused questions. Returns the events to publish once the caller's transaction commits. */
 function carryLinks(deps: Pick<NetworkConnectorDeps, "db" | "queueRepo">, from: string, to: string, session: string): PersistedEvent[] {
   const { db, queueRepo } = deps;
   db.prepare("UPDATE network_receipts SET local_qitem_id = ? WHERE local_qitem_id = ?").run(to, from);
   const events: PersistedEvent[] = [];
-  for (const { id } of db.prepare("SELECT local_qitem_id AS id FROM network_requests WHERE requester_local_qitem_id = ? AND settled_at IS NULL").all(from) as Array<{ id: string }>) {
+  // A question refused before the carry too: a later question's refusal walks back through it (firstOpenPriorState), and
+  // there its recorded wait is checked against the seat the work is on now.
+  for (const { id, refused } of db.prepare(`SELECT local_qitem_id AS id, outcome = 'refused' AS refused FROM network_requests
+      WHERE requester_local_qitem_id = ? AND (settled_at IS NULL OR outcome = 'refused')`).all(from) as Array<{ id: string; refused: number }>) {
     const question = queueRepo.getById(id);
-    const version = question && OPEN.has(question.state) ? carriedRequesterWaitVersion(question, session) : null;
+    const version = question && (refused || OPEN.has(question.state)) ? carriedRequesterWaitVersion(question, session) : null;
     if (version) events.push(...queueRepo.addTagsWithinTransaction({ qitemId: id, actorSession: LOCAL_SOURCE, tags: [version] }).persistedEvents);
   }
   db.prepare("UPDATE network_requests SET requester_local_qitem_id = ? WHERE requester_local_qitem_id = ?").run(to, from);

@@ -6688,6 +6688,37 @@ describe("network connector", () => {
         expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "check-before", destinationSession: NEW });
       });
 
+      // The earlier question refused before the carry, the later one after it: the walk back reaches the earlier one, whose
+      // recorded wait is read against the new seat too.
+      it("work whose earlier question to its requester was refused before a carry, and the later one after it, waits on the item it waited on before them", async () => {
+        const { reader, oldNode, lab } = await validSeat();
+        hub.requesterQuestions = true;
+        const ASKS = "hub-asks-around-carry";
+        hub.add(ASKS, "Summarize the release notes", `${VALID}@${HOST}`, READER);
+        Object.assign(hub.items.get(ASKS)!, { sourceSession: PEER, sourceConnection: PEER_CONNECTION });
+        expect(await pass(reader.id)).toMatchObject({ taken: 1 });
+        const [work] = runs(ASKS);
+        await repo.create({ qitemId: "check-around", sourceSession: VALID, destinationSession: "dev-helper@lab", body: "Check the numbers first.", nudge: false });
+        await repo.update({ qitemId: work!.qitemId, actorSession: VALID, state: "blocked", blockedOn: "check-around" });
+        hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        expect((await originateNetworkRequest(deps, bindings.get(reader.id)!, { requesterOf: work!.qitemId, requestId: "q-before", body: "Which audience?" })).state).toBe("unknown");
+        expect((await originateNetworkRequest(deps, bindings.get(reader.id)!, { requesterOf: work!.qitemId, requestId: "q-after", body: "Which format?" })).state).toBe("unknown");
+        // The next pass creates the earlier question only, and the hub refuses it, before the carry.
+        hub.refuseCreate = (input) => (input.requestId?.includes("q-before") || JSON.stringify(input).includes("Which audience?")
+          ? new HubError("refused", "This item already waits on a question to its requester.", "question_open")
+          : new HubError("unavailable", "The hub couldn't be reached: socket hang up"));
+        await pass(reader.id);
+        expect(repo.getById("q-before")).toMatchObject({ state: "failed" });
+        expect(repo.getById(work!.qitemId)).toMatchObject({ state: "blocked", blockedOn: "q-after" });
+        hub.refuseCreate = null;
+        relaunchRenamed(lab, oldNode);
+        const successor = (await carry(NEW, reader.id)).body.carried.moved[0]!.to;
+        hub.refuseCreate = (input) => (input.requesterOf ? new HubError("refused", "This item already waits on a question to its requester.", "question_open") : null);
+        await pass(reader.id);
+        expect(repo.getById("q-after")).toMatchObject({ state: "failed" });
+        expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "check-around", destinationSession: NEW });
+      });
+
       // Controlled: the carry runs while the account hasn't answered a list sent for the seat before it was carried, and the
       // account then refuses that seat's name. Red before: that answer ended the binding on its new seat, the carry's own list
       // left it out, and the same carry again was refused as having nothing to carry.
