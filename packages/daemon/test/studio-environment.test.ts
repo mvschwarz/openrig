@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
+import { agentAppsSocket, localStudioComposition, studioAgentApps, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
 import { agentPortRefusal, LOCAL_SOCKET_MAX_BYTES, localSocketPath, readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
 import { helperPorts, serverHooksRefusal, startManagedStudio, StudioStaysOff } from "../src/domain/studio-startup.js";
 
@@ -65,6 +65,54 @@ describe("with an environment file", () => {
     // Without the key, the slots are Core's own beside the UI port, as without a file.
     const plain = localStudioComposition({ ...options(), environmentFile: { file: "/e.json", door: "/d.mjs", origins: [] } }).uiConfig as { previews: { slots: Array<{ port: number }> } };
     expect(plain.previews.slots.map((x) => x.port)).toEqual([24481, 24482, 24483, 24484]);
+  });
+});
+
+describe("agents open the apps: the SDK gets Core's agent hooks only with a door, a local socket and an agent port", () => {
+  const hooks = "/payload/ui/server/agent-hooks.mjs";
+  const env: StudioEnvironment = { file: "/e.json", door: "/opt/door/door.mjs", origins: [], localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 };
+  it("all three, and Core's hooks there: the SDK loads the hooks with the door inside, and the UI learns the agent socket", () => {
+    const { uiConfig, runtime } = localStudioComposition({ ...options(), environmentFile: env, agentHooksModule: hooks });
+    expect(runtime.sdkEnvironment!.STUDIO_SERVER_HOOKS).toBe(hooks);
+    expect(runtime.sdkEnvironment!.OPENRIG_STUDIO_DOOR).toBe("/opt/door/door.mjs");
+    expect(runtime.sdkEnvironment!.OPENRIG_STUDIO_AGENT_APPS_SOCKET).toBe("/home/owner/.studio-ui/apps-agent.sock");
+    expect(uiConfig).toMatchObject({ door: "/opt/door/door.mjs", localSocket: env.localSocket, agentPort: 24450, agentAppsSocket: "/home/owner/.studio-ui/apps-agent.sock" });
+    // The UI itself still loads the bare door: people's admission is the door's, in both processes.
+    expect((uiConfig as Record<string, unknown>).door).toBe("/opt/door/door.mjs");
+  });
+  it("any one missing: the SDK gets the bare door, as before, and nothing about agent apps is written", () => {
+    const cases: Array<[StudioEnvironment, string | undefined]> = [
+      [env, undefined],                                     // Core's hooks not given (not there, or studio.json names its own)
+      [{ ...env, agentPort: undefined }, hooks],            // no agent port
+      [{ ...env, localSocket: undefined, agentPort: undefined }, hooks],   // no local socket
+    ];
+    for (const [e, h] of cases) {
+      const plain = localStudioComposition({ ...options(), environmentFile: e });
+      const { uiConfig, runtime } = localStudioComposition({ ...options(), environmentFile: e, ...(h ? { agentHooksModule: h } : {}) });
+      expect(runtime.sdkEnvironment!.STUDIO_SERVER_HOOKS).toBe("/opt/door/door.mjs");
+      expect(runtime.sdkEnvironment).not.toHaveProperty("OPENRIG_STUDIO_DOOR");
+      expect(runtime.sdkEnvironment).not.toHaveProperty("OPENRIG_STUDIO_AGENT_APPS_SOCKET");
+      expect(uiConfig).not.toHaveProperty("agentAppsSocket");
+      expect(JSON.stringify({ uiConfig, runtime })).toBe(JSON.stringify({ uiConfig: plain.uiConfig, runtime: plain.runtime }));
+    }
+  });
+  it("no environment file: Core's hooks are never given, and the composition is 0.8.0's byte for byte", () => {
+    const { uiConfig, runtime } = localStudioComposition({ ...options(), agentHooksModule: hooks });
+    expect(sha(JSON.stringify(uiConfig, null, 2) + "\n")).toBe("26acb2f64795ebebf8e24cc592b69af7dbe213efc6edb353f23e06db73d27dd2");
+    expect(sha(JSON.stringify(runtime))).toBe("a58d7079b0c222aa75542a0f1fdaf3f6700e9cfe4284701699d8ae423606c57c");
+    expect(studioAgentApps(undefined, hooks)).toBeUndefined();
+  });
+  it("the agent socket: in the local socket's folder, never its name or Files', and none when the path can't be a socket", () => {
+    expect(agentAppsSocket("/home/owner/.studio-ui/local.sock")).toBe("/home/owner/.studio-ui/apps-agent.sock");
+    expect(agentAppsSocket("/home/owner/.studio-ui/apps-agent.sock")).toBe("/home/owner/.studio-ui/apps-agent-2.sock");
+    expect(agentAppsSocket("/home/owner/s/files.sock")).toBe("/home/owner/s/apps-agent.sock");
+    // A local socket within the limit whose folder leaves no room for the agent socket's name: none, and the SDK keeps the bare door.
+    const deep = `/home/owner/${"d".repeat(LOCAL_SOCKET_MAX_BYTES - "/home/owner/".length - 3)}/s`;
+    expect(localSocketPath(deep)).toBe(deep);
+    expect(agentAppsSocket(deep)).toBeUndefined();
+    const { runtime, uiConfig } = localStudioComposition({ ...options(), environmentFile: { ...env, localSocket: deep }, agentHooksModule: hooks });
+    expect(runtime.sdkEnvironment!.STUDIO_SERVER_HOOKS).toBe("/opt/door/door.mjs");
+    expect(uiConfig).not.toHaveProperty("agentAppsSocket");
   });
 });
 

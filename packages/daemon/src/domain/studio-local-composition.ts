@@ -5,7 +5,7 @@ import type { StudioRuntimeOptions } from "./studio-runtime.js";
 import type { StudioTeamListener } from "./studio-team-terminal.js";
 import { funnelsReaching, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
-import type { StudioEnvironment } from "./studio-environment.js";
+import { localSocketPath, type StudioEnvironment } from "./studio-environment.js";
 
 export interface LocalStudioCompositionOptions {
   uiEntry: string;
@@ -69,6 +69,28 @@ export interface LocalStudioCompositionOptions {
   /** A checked environment file (studio-environment.ts): its door goes to both the UI (studio-ui.json `door`) and the SDK
    *  (STUDIO_SERVER_HOOKS), and its settings into the UI's config. Absent: both are exactly the local Studio's. */
   environmentFile?: StudioEnvironment;
+  /** Core's agent hooks for the SDK (the UI's server/agent-hooks.mjs), when Core may give them: the file is there and the workspace
+   *  studio.json names no serverHooks of its own (the SDK reads studio.json's first). With an environment file that has a localSocket and
+   *  an agentPort, the SDK gets these hooks instead of the bare door: the door decides every person's request as before, and an agent's
+   *  app requests come from the UI over a socket beside the local socket (studioAgentApps). Absent: the SDK gets the door, as before. */
+  agentHooksModule?: string;
+}
+
+/** The agent socket's file name, beside the local socket; another when the local socket already has that name. */
+export const AGENT_APPS_SOCKET_NAME = "apps-agent.sock";
+/** Where an agent's app requests reach the SDK (agent-hooks.mjs): a socket in the local socket's own folder, under a name that is never the
+ *  local socket's or Files' (files.sock). Undefined when that path doesn't fit a socket (localSocketPath: at most 103 bytes). */
+export function agentAppsSocket(localSocket: string): string | undefined {
+  const name = path.basename(localSocket) === AGENT_APPS_SOCKET_NAME ? "apps-agent-2.sock" : AGENT_APPS_SOCKET_NAME;
+  const at = path.join(path.dirname(localSocket), name);
+  return localSocketPath(at) ?? undefined;
+}
+/** The SDK's agent hooks and their socket, when this Studio serves its apps to agents: an environment file (a door) with a localSocket and
+ *  an agentPort, Core's agent hooks module, and a socket path that fits. Otherwise undefined, and the SDK gets the bare door. */
+export function studioAgentApps(env: StudioEnvironment | undefined, hooks: string | undefined): { hooks: string; socket: string } | undefined {
+  if (!env?.door || !env.localSocket || env.agentPort === undefined || !hooks) return undefined;
+  const socket = agentAppsSocket(env.localSocket);
+  return socket ? { hooks, socket } : undefined;
 }
 
 /** Shipped apps need the catalog's explicit keep selection as well as SDK activation. This is a new Studio's
@@ -207,6 +229,7 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
   // internet visitor write that Host. So a funnel that may reach the SDK's port where Tailscale's marker can't be relied on closes
   // the SDK (STUDIO_FUNNEL_EXPOSED), as Studio closes itself.
   const sdkFunnels = funnelsReaching(served.funnel, options.sdkPort);
+  const agentApps = studioAgentApps(options.environmentFile, options.agentHooksModule);
   const sdkExposed = sdkFunnels.length ? `Tailscale Funnel forwards ${sdkFunnels.map((p) => `${p.origin || "an address it can't read"} (${
     p.target === null ? "to a target Core can't read" : p.handler === "tcp" ? "a TCP forward" : "a Tailscale too old to mark it, or of unknown version"
   })`).join(", ")} to this Studio's SDK, and this Studio has no sign-in` : "";
@@ -237,6 +260,8 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     // An environment file's door (a server hooks module the UI loads, as the SDK does, for every request and upgrade) and the
     // settings that go with it, as the UI reads them. Only with a file: without one, the UI's config is the local Studio's, key for key.
     ...(options.environmentFile ? environmentFileUiConfig(options.environmentFile) : {}),
+    // Where the UI sends an agent's app requests (host.mjs agentAppsSocketOf), only when the SDK gets Core's agent hooks.
+    ...(agentApps ? { agentAppsSocket: agentApps.socket } : {}),
   };
   // The UI's Files place reads files; the shipped SDK Files app supplies editing.
   const sdkConfig = { ...localStudioInitialConfig(options.roots), appsRoot: options.appsRoot, port: options.sdkPort };
@@ -273,8 +298,11 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
       // Herdr and ttyd. Always set, empty without one, so the SDK's /team/ then says it isn't configured.
       STUDIO_TEAM_SOCKET: options.team?.socket ?? "",
       // An environment file's door is the SDK's server hooks module too (contract/server-hooks.md): one module admits every request
-      // and upgrade on both the UI and the SDK. Only with a file; without one the SDK keeps its loopback gate, as before.
-      ...(options.environmentFile ? { STUDIO_SERVER_HOOKS: options.environmentFile.door } : {}),
+      // and upgrade on both the UI and the SDK. Only with a file; without one the SDK keeps its loopback gate, as before. When this
+      // Studio serves its apps to agents, the SDK's hooks are Core's agent hooks, which load that same door (OPENRIG_STUDIO_DOOR) for
+      // every person's request and add the agent socket (OPENRIG_STUDIO_AGENT_APPS_SOCKET) that only the UI sends on.
+      ...(options.environmentFile ? { STUDIO_SERVER_HOOKS: agentApps ? agentApps.hooks : options.environmentFile.door } : {}),
+      ...(agentApps ? { OPENRIG_STUDIO_DOOR: options.environmentFile!.door, OPENRIG_STUDIO_AGENT_APPS_SOCKET: agentApps.socket } : {}),
       SIGNIN_HOME: options.signIn.home, SIGNIN_MACHINE: options.signIn.box,
       SIGNIN_AGENT_HOME: options.signIn.agentHome, SIGNIN_CODEX_HOME: options.signIn.codexHome,
       SIGNIN_CLAUDE_CONFIG_DIR: options.signIn.claudeConfigDir, SIGNIN_TMUX_SOCKET: options.signIn.tmuxSocket,
