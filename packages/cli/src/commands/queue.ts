@@ -6,7 +6,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHos
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
 import { realDeps } from "./daemon.js";
-import { enumArg, positiveIntArg } from "../cli-error.js";
+import { enumArg, positiveIntArg, printCommandError } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
@@ -1607,8 +1607,7 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
   const session = explicit ?? resolveSenderSession();
   if (session) return session;
 
-  console.error(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`);
-  process.exitCode = 1;
+  printCommandError(`--${optionName} is required when OPENRIG_SESSION_NAME is not set and reconciled tmux pane metadata does not resolve a session`, "session_required");
   return undefined;
 }
 
