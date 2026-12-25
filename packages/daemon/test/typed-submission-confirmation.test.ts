@@ -14,7 +14,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport, type SendOpts } from "../src/domain/session-transport.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { DeliveryGuardError } from "../src/domain/seat-delivery-guard.js";
+import { DeliveryGuardError, SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 
 const SEAT = "dev-impl@my-rig";
 const UNSETTLED_WARNING = "OpenRig's earlier message to 'dev-impl@my-rig' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.";
@@ -787,6 +787,65 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const after = await send(s, "check 22: reply pong22", undefined, () => true);
     expect(after).toMatchObject({ ok: false });
     expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744j: the same when the Enter throws rather than returning a failure: the result still carries the warning.
+  it("a follow-up whose Enter throws after going over an unreadable leftover still says it may have joined it", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 23: reply pong23", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendKeys: ReturnType<typeof vi.fn> }).sendKeys.mockImplementationOnce(async () => { throw new Error("tmux client died"); });
+    // The daemon's sends go through the delivery guard (no protection set here), whose catch turns a throw after the write into a result.
+    const nodeId = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const occupant = (s.transport as unknown as { currentOccupant: (id: string) => string | null }).currentOccupant(nodeId);
+    Object.assign(s.tmux, { deliveryGuard: new SeatDeliveryGuard({ prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }) } as never, () => ({ nodeId, session: SEAT, pane: "%1", occupant })) });
+    const after = await send(s, "check 24: reply pong24", undefined, () => true);
+    expect(after).toMatchObject({ ok: false, inputPhase: "written" });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744l: a follow-up that goes over an unreadable leftover but ends before any input keeps the earlier record, so the
+  // send after it still reads the box and still says it may have joined it.
+  it("a follow-up cancelled while it reads an unreadable leftover's box keeps the earlier record", async () => {
+    const s = seat();
+    const { thaw } = freeze(s);
+    await send(s, "check 25: reply pong25", undefined, () => true);
+    thaw(false);
+    const caller = new AbortController();
+    const tmux = s.tmux as unknown as { capturePaneContent: ReturnType<typeof vi.fn> };
+    // The leftover's own box read (its long capture) is where the caller gives up.
+    tmux.capturePaneContent.mockImplementation(async (_t: string, lines?: number) => { if (lines === 200) caller.abort(); return "a screen with no input box on it\n"; });
+    const cancelled = await send(s, "check 26: reply pong26", { signal: caller.signal }, () => true);
+    expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    tmux.capturePaneContent.mockImplementation(async () => "a screen with no input box on it\n");
+    const after = await send(s, "check 27: reply pong27", undefined, () => true);
+    expect(after).toMatchObject({ ok: true });
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+  it("a follow-up whose paste is refused before any input keeps the earlier record", async () => {
+    const s = seat();
+    const { f, thaw } = freeze(s);
+    await send(s, "check 28: reply pong28", undefined, () => true);
+    thaw(false); f.unreadable = true;
+    (s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> }).sendText.mockImplementationOnce(async () =>
+      ({ ok: false as const, code: "send_failed", inputIssued: false, message: "the pane check failed; nothing was written" }));
+    const refused = await send(s, "check 29: reply pong29", undefined, () => true);
+    expect(refused).toMatchObject({ ok: false, inputPhase: "not_reached" });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(1);
+    const after = await send(s, "check 30: reply pong30", undefined, () => true);
+    expect(after.warning).toContain(UNSETTLED_WARNING);
+  });
+
+  // I744m: a draft the readiness check already saw (drafts delivered) means the box wasn't read clear before the paste,
+  // so a failed Enter records no leftover, as when the box read itself saw the draft.
+  it("a failed Enter after a paste over a draft the readiness check saw records no leftover", async () => {
+    const s = seat({ draft: "my own note", failedEnters: 1 });
+    draftAtPrompt(s);
+    const first = await send(s, "check 31: reply pong31", undefined, () => true);
+    expect(first).toMatchObject({ ok: false });
+    expect((s.transport as unknown as { ownLeftovers: Map<string, unknown> }).ownLeftovers.size).toBe(0);
   });
 
   // A failed Enter leaves its text in the box for certain: over a box that can't be read once tmux answers, the next

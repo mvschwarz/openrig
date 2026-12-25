@@ -3858,7 +3858,9 @@ export class SessionTransport {
       if ((error as { inputWritten?: boolean }).inputWritten === true) {
         // Only a throw before the Enter key reached the adapter positively means Enter was never sent.
         const enter = (error as { enterAttempted?: boolean }).enterAttempted === true ? "the submission (Enter) outcome is unconfirmed" : "Enter was not sent";
-        return { ok: false, sessionName, sent: true, outcome: "failed", inputPhase: "written",
+        // A write over an unreadable earlier leftover keeps its warning that the two may have joined (I744j).
+        const joined = (error as { joinedWarning?: string }).joinedWarning;
+        return { ok: false, sessionName, sent: true, outcome: "failed", inputPhase: "written", ...(joined ? { warning: joined } : {}),
           ...(error instanceof DeliveryGuardError && error.inputReadFailure ? { inputReadFailure: error.inputReadFailure } : {}), reason: (error as { code?: string }).code ?? "submit_refused",
           error: `Text was written to '${sessionName}' but ${enter}: ${(error as Error).message}` };
       }
@@ -4108,6 +4110,8 @@ export class SessionTransport {
     let overrideBeforePaste: (() => Promise<void>) | undefined;
     // Set when this send goes over an unreadable earlier leftover of OpenRig's (below), with the warning it carries.
     let joinedUnreadLeftover: string | undefined;
+    // That earlier leftover's record, while this send hasn't reached input yet (cleared at the write, put back if none came).
+    let heldLeftover: { occupant: string | null; text: string; pastedAt: number; unsettled?: true } | undefined;
     const observe = (result: SendResult): SendResult => {
       // This send went over an earlier leftover it couldn't read: a failure after its write began keeps that warning too.
       if (!result.ok && joinedUnreadLeftover && (result.inputPhase === "attempted" || result.inputPhase === "written")) {
@@ -4752,7 +4756,8 @@ export class SessionTransport {
     let boxReadClear = false;
     // The box was read before the paste and wasn't clear (a draft, or a reading that failed): text there afterwards isn't
     // OpenRig's alone, so no leftover is recorded for it, whichever way the paste or Enter then fails.
-    let boxReadNotClear = false;
+    // A draft the readiness check already saw (delivered over) counts too: the box read below is skipped then (I744m).
+    let boxReadNotClear = draftAdvised;
     let boxReadAt = this.now().getTime();
     if (boxRuntime && draftChoice) {
       boxReadAt = this.now().getTime();
@@ -4811,7 +4816,8 @@ export class SessionTransport {
       } else if (seen === "unreadable") {
         const silent = await notAnswering();
         if (silent) return observe({ ...silent, ...(waitMode ? waitEvidence : {}) });
-        this.ownLeftovers.delete(sessionMeta.nodeId!);
+        // Kept until this send's input may start: a send that ends before that leaves the earlier record as it was.
+        heldLeftover = unconfirmed;
         joinedUnreadLeftover = `OpenRig's earlier message to '${sessionName}' may still be in its input box, unsubmitted (OpenRig couldn't confirm it was submitted, and the box couldn't be read): this message may have joined it.`;
         sendAdvisory = [sendAdvisory, joinedUnreadLeftover].filter(Boolean).join(" ");
       } else this.ownLeftovers.delete(sessionMeta.nodeId!);
@@ -4889,6 +4895,7 @@ export class SessionTransport {
         return observe({ ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "send_failed", outcome: "failed", error: (error as Error).message });
       }
     }
+    if (heldLeftover) this.ownLeftovers.delete(sessionMeta.nodeId!);
     const textResult = await this.runStage(
       "session_transport.send_text",
       () => {
@@ -4914,6 +4921,13 @@ export class SessionTransport {
     });
     if (textResult.ok && opts?.deliverNowOrNotAtAll) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
     if (!textResult.ok) inputReceived?.cancel?.();
+    // Ended before any input (refused, cancelled, or the server stopped answering at the buffer step): the earlier record
+    // goes back, unless something newer took its place.
+    if (!textResult.ok && heldLeftover && !this.ownLeftovers.has(sessionMeta.nodeId!)) {
+      const code = typeof textResult.code === "string" ? textResult.code : "";
+      if (textResult.inputIssued === false || code === CALLER_CANCELLED || code === "recipient_binding_changed" || enterWithheld(code)
+        || code.startsWith("override_input_") || code === HELD_RETRY_NOT_ADMITTED) this.ownLeftovers.set(sessionMeta.nodeId!, heldLeftover);
+    }
     if (!textResult.ok && textResult.code === CALLER_CANCELLED && cancel?.aborted) {
       return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
     }
@@ -5085,7 +5099,7 @@ export class SessionTransport {
       if (!enterIssued && error instanceof DeliveryGuardError && error.code === "recipient_binding_changed") return observe(changedRecipient(true));
       // A refusal thrown by a check (the guard's or the sender's) isn't an Enter that failed: nothing is recorded.
       if (!enterStoppedByCheck && !(error instanceof DeliveryGuardError) && !boxReadNotClear) noteUnsubmitted();
-      if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued });
+      if (error && typeof error === "object") Object.assign(error, { inputWritten: true, enterAttempted: enterIssued, ...(joinedUnreadLeftover ? { joinedWarning: joinedUnreadLeftover } : {}) });
       throw error;
     }
     try { opts?.onInputEffect?.("submitted"); } catch { /* Observation cannot change a completed submission. */ }
