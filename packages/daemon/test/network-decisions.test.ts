@@ -69,6 +69,19 @@ describe("a network's decisions in this machine's stream", () => {
     expect(stream.list({ hintTag: "decision", limit: 500 })).toHaveLength(250);
   });
 
+  it("says so when another network's decision already has the id, and keeps the first", async () => {
+    const lines: string[] = [];
+    await syncNetworkDecisions(stream, { networkId: "netbbbbbbbbbbbbbbbbbbbbbbbbbb", localSession: "s@r" },
+      hubOf([record(1, { scope: { network: "netbbbbbbbbbbbbbbbbbbbbbbbbbb" }, decision: "Keep it at 14 days" })]));
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hubOf([record(1)]), () => true, (l) => lines.push(l));
+    expect(lines).toEqual([`network decision ${record(1).id} from ${NET} wasn't copied: the stream already has a different item with that id`]);
+    expect(JSON.parse(stream.getById(record(1).id)!.body).decision).toBe("Keep it at 14 days");
+    // The same decision again is no news.
+    await syncNetworkDecisions(stream, { networkId: "netbbbbbbbbbbbbbbbbbbbbbbbbbb", localSession: "s@r" },
+      hubOf([record(1, { scope: { network: "netbbbbbbbbbbbbbbbbbbbbbbbbbb" }, decision: "Keep it at 14 days" })]), () => true, (l) => lines.push(l));
+    expect(lines).toHaveLength(1);
+  });
+
   it("does nothing without a network id, or with a hub that doesn't offer decisions", async () => {
     expect(await syncNetworkDecisions(stream, { networkId: null, localSession: "s@r" }, hubOf([record(1)]))).toBe(0);
     expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, {})).toBe(0);

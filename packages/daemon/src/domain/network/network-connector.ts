@@ -402,7 +402,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     // The decisions the network's people made, copied into this machine's stream, where a hub offers them. Never the pass's failure:
     // the next pass reads them again.
     if (live() && deps.streams && binding.networkId) {
-      try { if (await hub.offers("rig_decisions")) await syncNetworkDecisions(deps.streams, binding, hub, live); }
+      try { if (await hub.offers("rig_decisions")) await syncNetworkDecisions(deps.streams, binding, hub, live, deps.log); }
       catch (error) { deps.log?.(`network decisions for ${binding.localSession} weren't read this pass: ${error instanceof Error ? error.message : String(error)}`); }
     }
     if (!currentRevision()) return { ...result, error: "credential_changed" };

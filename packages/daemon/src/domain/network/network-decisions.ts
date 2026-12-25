@@ -17,7 +17,7 @@ const cursors = new WeakMap<DecisionStream, Map<string, string>>();
 
 /** Copy the network's decisions recorded since the last read into the stream. -> how many it read (written or already there). */
 export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick<NetworkBinding, "networkId" | "localSession">,
-  hub: Pick<HubSession, "decisions">, live: () => boolean = () => true): Promise<number> {
+  hub: Pick<HubSession, "decisions">, live: () => boolean = () => true, log?: (line: string) => void): Promise<number> {
   const networkId = binding.networkId;
   if (!networkId || !hub.decisions) return 0;
   let byNetwork = cursors.get(stream);
@@ -29,14 +29,21 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
       // A record that names another network isn't this one's to keep (a hub answers only its own; this holds that).
       const scoped = (decision.scope as { network?: unknown } | undefined)?.network;
       if (scoped !== undefined && scoped !== networkId) continue;
-      stream.emit({
+      const body = JSON.stringify({ ...decision, scope: { ...(decision.scope as object | undefined), network: networkId } });
+      const kept = stream.emit({
         streamItemId: decision.id,
         sourceSession: binding.localSession,
-        body: JSON.stringify({ ...decision, scope: { ...(decision.scope as object | undefined), network: networkId } }),
+        body,
         format: "json",
         hintType: "decision",
         hintTags: ["decision", `network:${networkId}`],
       });
+      // The stream keeps the first item with an id. A decision id is unique within its network, so another network's decision from the
+      // same minute with the same title could have it already: said, never silently taken as this one.
+      const keptBody = (kept as { body?: unknown } | null)?.body;
+      if (typeof keptBody === "string" && keptBody !== body) {
+        log?.(`network decision ${decision.id} from ${networkId} wasn't copied: the stream already has a different item with that id`);
+      }
       read++;
     }
     if (page.length) byNetwork.set(networkId, since = page[page.length - 1]!.at);
