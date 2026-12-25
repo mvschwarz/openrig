@@ -92,6 +92,20 @@ describe("findByName", () => {
     } finally { fs.chmodSync(path.join(root, "locked"), 0o755); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("searches a real OpenRig project to the end: its own plugin folders (.claude/plugins/shared:openrig-core/hooks/scripts) sit 5 deep, so one match is still the one (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-in-project-"));
+    fs.mkdirSync(path.join(root, "guides"), { recursive: true });
+    fs.writeFileSync(path.join(root, "guides", "STYLE.md"), "x");
+    for (const h of [".claude", ".codex"]) {
+      const d = path.join(root, h, "plugins", "shared:openrig-core", "hooks", "scripts");
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "activity.sh"), "x");
+    }
+    const found = findByName(root, "STYLE.md");
+    expect([...found]).toEqual([path.join(root, "guides", "STYLE.md")]);
+    expect(found.complete).toBeUndefined();
+  });
+
   it("says a search the depth bound cut is incomplete: a twin deeper down may exist (#5439)", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-depth-"));
     write(path.join(root, "a", "STYLE.md"), "x");

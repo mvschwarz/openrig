@@ -100,9 +100,11 @@ const PLACEHOLDER = /[<>{}$…]|\.\.\.|\*/;
 function defaultExists(p: string): boolean { try { fs.statSync(p); return true; } catch { return false; } }
 function defaultRead(p: string): string | null { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }
 
-/** Files named `name` under `root`, at most 4 folders deep, skipping dependency and VCS folders; bounded. When the bound cut the
+/** Files named `name` under `root`, at most 12 folders deep, skipping dependency and VCS folders; bounded. When the bound cut the
  *  search short, the list carries `complete: false`: one file found is then not "the one file by that name". */
-export function findByName(root: string, name: string, { maxDepth = 4, maxEntries = 20000 } = {}): string[] & { complete?: boolean } {
+// maxDepth 12 (#5439): at 4, every project OpenRig sets up was cut by its own plugin folders (.claude/plugins/shared:openrig-core/
+// hooks/scripts is 5 deep), so a one-match repair was never offered. maxEntries is what bounds the cost; depth only stops a runaway tree.
+export function findByName(root: string, name: string, { maxDepth = 12, maxEntries = 20000 } = {}): string[] & { complete?: boolean } {
   const out: string[] & { complete?: boolean } = [];
   let seen = 0;
   let cut = false;
@@ -334,7 +336,7 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
           repair = oneLineRepair(src.file, fileText, sourceLine, written, fixed, `Point it at ${fixed}, the one file named ${nodePath.basename(abs)} there.`) ?? undefined;
         }
       } else if (candidates.length > 1) decide = `There are ${candidates.length} files named ${nodePath.basename(abs)} there; which one it should read is yours to say.`;
-      else if (candidates.length === 1 && !searchedAll) decide = `${candidates[0]} may be it, but there are too many files there to be sure it's the only one; say if it is.`;
+      else if (candidates.length === 1 && !searchedAll) decide = `${candidates[0]} may be it, but the search there stopped short (too many files, or a folder it couldn't read), so it can't be sure it's the only one; say if it is.`;
       else if (!("file" in src)) decide = src.why;
       else decide = `No file named ${nodePath.basename(abs)} is near it; say where it went, or remove the line.`;
       add({ severity: "gap", kind: "path", ref: written, at: at(line), piece: pieceRef(p),
