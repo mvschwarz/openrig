@@ -356,26 +356,29 @@ export function codexCredentialStore(codexHome: string): string | null | undefin
 // lists profiles sees it), as host-bindings.ts does. The lock is advisory: a save that can't get it goes ahead.
 // The wait blocks the daemon, whose provider switch saves on its only thread, so it's short: a whole save took about 4 ms,
 // and 128 ms at worst in 1,000 beside four processes writing to disk. A lock older than the stale time counts as left by
-// a crash, so a save that really runs that long can lose its lock to another, the same gap host-bindings.ts names.
+// a crash, so a save that really runs that long can lose its lock to another. It then leaves that one's lock alone.
+// What stays: a save held up just between checking a lock folder's time and removing it can remove a newer lock.
 const PROFILE_LOCK_RETRY_MS = 5;
 const PROFILE_LOCK_WAIT_MS = 300;
 const PROFILE_LOCK_STALE_MS = 2_000;
 const profileLockSleep = new Int32Array(new SharedArrayBuffer(4));
 
-function acquireProfileLock(lockDir: string): boolean {
+/** The lock's time once this save holds it, null when it can't be had. A lock taken over from it is at least the stale
+ *  time younger, so the time tells the two apart (an inode number can be used again at once). */
+function acquireProfileLock(lockDir: string): number | null {
   const deadline = Date.now() + PROFILE_LOCK_WAIT_MS;
   for (;;) {
     try {
       fs.mkdirSync(lockDir);
-      return true;
+      return fs.statSync(lockDir).mtimeMs;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
       try {
         if (Date.now() - fs.statSync(lockDir).mtimeMs > PROFILE_LOCK_STALE_MS) fs.rmdirSync(lockDir);
       } catch {
         /* released or taken over meanwhile: try again */
       }
-      if (Date.now() >= deadline) return false;
+      if (Date.now() >= deadline) return null;
       Atomics.wait(profileLockSleep, 0, 0, PROFILE_LOCK_RETRY_MS);
     }
   }
@@ -384,11 +387,13 @@ function acquireProfileLock(lockDir: string): boolean {
 /** Runs `write` holding the lock of the profile at `target`, or without it when it can't be had (`locked` false). */
 function withProfileLock<T>(target: string, write: (locked: boolean) => T): T {
   const lockDir = `${target}.lock`;
-  const locked = acquireProfileLock(lockDir);
+  const held = acquireProfileLock(lockDir);
   try {
-    return write(locked);
+    return write(held !== null);
   } finally {
-    if (locked) try { fs.rmdirSync(lockDir); } catch { /* best-effort: a lock left behind goes stale */ }
+    if (held !== null) try {
+      if (fs.statSync(lockDir).mtimeMs === held) fs.rmdirSync(lockDir);
+    } catch { /* best-effort: a lock left behind goes stale */ }
   }
 }
 
@@ -407,12 +412,23 @@ export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult;
 export function authSave(paths: CodexAuthPaths, name: string, expected: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" };
 export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent"): AuthSaveResult | { ok: false; reason: "name_taken" } {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
+  const target = path.join(paths.profileDir, `${name}.json`);
+  const refused = (): { ok: false; reason: "name_taken" | "io_error" } | null => {
+    if (expected !== "absent") return null;
+    try {
+      return fs.lstatSync(target, { throwIfNoEntry: false }) ? { ok: false, reason: "name_taken" } : null;
+    } catch {
+      return { ok: false, reason: "io_error" };
+    }
+  };
+  // A taken name is refused even with no login to save. The check that decides is the one under the lock.
+  const early = refused();
+  if (early) return early;
   const activeStat = sourceStat(paths.activeAuth);
   if (activeStat === null || !activeStat.isFile()) {
     const store = codexCredentialStore(paths.codexHome);
     return { ok: false, reason: "not_configured", ...(store && store !== "file" ? { store } : {}) };
   }
-  const target = path.join(paths.profileDir, `${name}.json`);
   // Refuse a symlinked profile-dir BEFORE mkdir/chmod so we never follow it out of CODEX_HOME or
   // mutate the outside target's mode.
   const pdStat = lstatSafe(paths.profileDir);
@@ -431,22 +447,18 @@ export function authSave(paths: CodexAuthPaths, name: string, expected?: "absent
   // Parent must REALLY resolve inside CODEX_HOME (defeats a symlinked auth-profiles parent).
   if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
   return withProfileLock(target, (locked) => {
-    if (expected === "absent") {
-      try {
-        if (fs.lstatSync(target, { throwIfNoEntry: false })) return { ok: false, reason: "name_taken" };
-      } catch {
-        return { ok: false, reason: "io_error" };
-      }
-    }
+    const taken = refused();
+    if (taken) return taken;
     // The existing target must not be a symlink/hardlink/non-regular file (defeats writing secret bytes through an
     // inode that lives outside CODEX_HOME).
     if (!destReplaceable(target)) return { ok: false, reason: "unsafe_path" };
     const replaced = lstatSafe(target) !== null;
     // Thread this lstat so copyOntoFresh can confirm the opened fd is still the same inode (dev/ino) it was checked as:
     // a swap of the active auth in the check-then-use window fails safe. It's read here, since a switch may have
-    // replaced the active auth during the wait for the lock.
+    // replaced the active auth during the wait for the lock. There was a login above, so not finding it now is a failed
+    // save, never "not_configured": a provider switch goes ahead on that one, without a copy to undo with.
     const srcStat = sourceStat(paths.activeAuth);
-    if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "not_configured" };
+    if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "io_error" };
     if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
     return { ok: true, name, path: target, mode: "600", replaced, ...(locked ? {} : { withoutLock: true as const }) };
   });
