@@ -57,7 +57,9 @@ export function overheadLines(r: OverheadReading): string[] {
     const out = [`${r.rig.name}: coordination overhead since ${r.window.since}${r.window.until ? ` until ${r.window.until}` : ""} (read ${r.observedAt})`];
     const t = r.team.shares;
     out.push(t ? `team ${pct(t.overhead)} of model cost on coordination (C ${pct(t.C)}, O ${pct(t.O)}; P ${pct(t.P)}, H ${pct(t.H)}) over ${callsOf(r.team.tally)} calls, ${r.team.seatsMeasured} seat(s)${r.team.seatsRough ? `, ${r.team.seatsRough} Codex (rough)` : ""}`
-        : "team: not measurable yet (no model calls read in this window)");
+        : callsOf(r.team.tally) > 0
+            ? `team: ${callsOf(r.team.tally)} calls over ${r.team.seatsMeasured} seat(s), no cost recorded, so no share to give`
+            : "team: not measurable yet (no model calls read in this window)");
     for (const s of r.seats) {
         if (s.shares)
             out.push(`  ${s.logicalId}: ${pct(s.shares.overhead)} (C ${pct(s.shares.C)}, O ${pct(s.shares.O)}, P ${pct(s.shares.P)}, H ${pct(s.shares.H)}) ${callsOf(s.tally)} calls${s.rough ? ", rough" : ""}${partialOf(s) ? `, ${partialOf(s)}` : ""}`);

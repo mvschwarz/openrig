@@ -229,6 +229,17 @@ describe("the read stays cheap on a big rig", () => {
     expect(out.seats[0]).toMatchObject({ status: "no_calls", transcripts: { read: 1, unreadable: 0 } });
   });
 
+  it("an old transcript checked against its recorded conversation reads only its start, never the whole file", async () => {
+    const f = join(tmp(), "old-big.jsonl"), { c, open } = counting();
+    writeFileSync(f, claudeTranscript(13, { turns: 2000 }).join("\n") + "\n");
+    expect(statSync(f).size).toBeGreaterThan(256 * 1024);
+    utimesSync(f, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    const cache = new TranscriptTurnCache(256, open);
+    expect(await cache.read(f, "claude-code", { notBefore: Date.parse("2026-06-01T00:00:00Z"), expectedId: "session-13" })).toEqual({ ok: true, turns: [] });
+    expect(c.bytes).toBeLessThanOrEqual(64 * 1024);
+    expect(cache.size).toBe(0);
+  });
+
   it("a long first read lets the daemon do other work between chunks", async () => {
     const d = tmp(), f = join(d, "long.jsonl"), lines = claudeTranscript(9, { turns: 40 });
     let text = "";
@@ -362,6 +373,27 @@ describe("a seat is credited only with its own conversation", () => {
     const p = createCodexRolloutParser();
     for (const line of codexRollout(4, { id: "thread-b" })) p.feed(line);
     expect(p.nativeId).toBe("thread-b");
+  });
+
+  it("a transcript last written before the window still has its identity checked: the answer doesn't depend on what was read before", async () => {
+    const d = tmp(), f = join(d, "old.jsonl");
+    writeFileSync(f, claudeTranscript(12, { turns: 2, sessionId: "another-id" }).join("\n") + "\n");
+    utimesSync(f, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    const notBefore = Date.parse("2026-06-01T00:00:00Z");
+    // Cold: never read before.
+    expect(await new TranscriptTurnCache().read(f, "claude-code", { notBefore, expectedId: "recorded-id" })).toEqual({ ok: false, mismatch: true });
+    // Warm: read once without the window, then again with it.
+    const warm = new TranscriptTurnCache();
+    await warm.read(f, "claude-code");
+    expect(await warm.read(f, "claude-code", { notBefore, expectedId: "recorded-id" })).toEqual({ ok: false, mismatch: true });
+    // Its own old transcript still answers with nothing in the window.
+    expect(await new TranscriptTurnCache().read(f, "claude-code", { notBefore, expectedId: "another-id" })).toEqual({ ok: true, turns: [] });
+  });
+
+  it("Codex: a rollout whose first line is empty identifies nothing, as the raw-record route reads it", async () => {
+    const f = join(tmp(), "rollout.jsonl");
+    writeFileSync(f, "\n" + codexRollout(4, { id: "thread-b" }).join("\n") + "\n");
+    expect(await new TranscriptTurnCache().read(f, "codex", { expectedId: "thread-b" })).toEqual({ ok: false, mismatch: true });
   });
 
   it("a record with calls that names no conversation is refused, never guessed", async () => {

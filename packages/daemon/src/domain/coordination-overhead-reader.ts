@@ -12,6 +12,7 @@ import type Database from "better-sqlite3";
 import fs from "node:fs";
 import { nativeSessionsForNode, nativeSessionRecord } from "./native-session-history.js";
 import { contextSampleOwnership } from "./context-sample-ownership.js";
+import { nativeIdFromLine } from "./native-record-identity.js";
 import {
   createClaudeTranscriptParser, createCodexRolloutParser, emptyTally, mergeTallies, ms, sharesOf, tallyTurns,
   type OverheadShares, type OverheadTally, type OverheadTurn, type TranscriptParser,
@@ -108,7 +109,14 @@ export class TranscriptTurnCache {
       const st = await fh.stat();
       if (!st.isFile()) return { ok: false };
       let f = this.files.get(path);
-      if (!f && opts.notBefore !== undefined && st.mtimeMs < opts.notBefore) return { ok: true, turns: [] };
+      if (!f && opts.notBefore !== undefined && st.mtimeMs < opts.notBefore) {
+        // Nothing in the window, so its turns aren't parsed; but whose record it is still decides, as it does for a cached file.
+        if (opts.expectedId === undefined) return { ok: true, turns: [] };
+        const id = await headIdentity(fh, runtime, st.size);
+        if (id === opts.expectedId) return { ok: true, turns: [] };
+        if (id !== undefined) return { ok: false, mismatch: true };
+        // The start of the file didn't say whose it is: read it in full, as any uncached file is.
+      }
       // A different file at the path, or one that shrank, is read again from the start.
       if (!f || f.runtime !== runtime || f.ino !== st.ino || st.size < f.offset) {
         f = { runtime, ino: st.ino, offset: 0, rest: Buffer.alloc(0), parser: runtime === "codex" ? createCodexRolloutParser() : createClaudeTranscriptParser(), usedAt: 0 };
@@ -124,7 +132,8 @@ export class TranscriptTurnCache {
         let nl: number;
         while ((nl = data.indexOf(0x0a)) >= 0) {
           const line = data.subarray(0, nl).toString("utf8");
-          if (line) f.parser.feed(line);
+          // Every line, an empty one included, as the raw reader reads them: an empty first line leaves a Codex rollout unidentified.
+          f.parser.feed(line);
           data = data.subarray(nl + 1);
         }
         // A last line still being written waits for its newline.
@@ -156,6 +165,22 @@ export class TranscriptTurnCache {
 
   /** How many files it holds (tests). */
   get size(): number { return this.files.size; }
+}
+
+/** How much of an old record's start is read for its identity on each read (it isn't cached, so this repeats). */
+const HEAD = 64 * 1024;
+
+/** The conversation a record names, from its first 64 KiB only, by the raw reader's rule: undefined when that doesn't decide. */
+async function headIdentity(fh: fs.promises.FileHandle, runtime: OverheadRuntime, size: number): Promise<string | undefined> {
+  const buf = Buffer.alloc(Math.min(HEAD, size));
+  const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+  let data = buf.subarray(0, bytesRead), nl: number;
+  while ((nl = data.indexOf(0x0a)) >= 0) {
+    const id = nativeIdFromLine(data.subarray(0, nl).toString("utf8"), runtime);
+    if (id !== undefined) return id;
+    data = data.subarray(nl + 1);
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------- which files belong to a seat's window

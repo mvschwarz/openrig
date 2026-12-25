@@ -123,4 +123,16 @@ describe("rig telemetry overhead: the human reading says when a seat was read on
     expect(lines.find((l) => l.startsWith("coverage:"))).toMatch(/; 2 read in part$/);
     expect(lines.at(-1)).toMatch(/add --json$/);
   });
+  it("a team whose counted calls carry no cost says how many calls, not that there were none", async () => {
+    const { overheadLines } = await import("../src/commands/telemetry.js");
+    const base = { rig: { name: "demo" }, window: { since: "2026-12-24T10:00:00.000Z", until: null }, observedAt: "2026-12-24T11:00:00.000Z" };
+    const seat = { logicalId: "ops", runtime: "claude-code", status: "measured", reason: "no_cost_recorded", rough: false, shares: null,
+      tally: { calls: { P: 2, C: 1, O: 0, H: 0 } }, transcripts: { read: 1, unreadable: 0 } };
+    const noCost = overheadLines({ ...base, team: { shares: null, seatsMeasured: 1, seatsRough: 0, tally: { calls: { P: 2, C: 1, O: 0, H: 0 } } },
+      seats: [seat], coverage: { seats: 1, measured: 1, noCalls: 0, unknown: 0 } });
+    expect(noCost[1]).toBe("team: 3 calls over 1 seat(s), no cost recorded, so no share to give");
+    const none = overheadLines({ ...base, team: { shares: null, seatsMeasured: 0, seatsRough: 0, tally: { calls: { P: 0, C: 0, O: 0, H: 0 } } },
+      seats: [], coverage: { seats: 0, measured: 0, noCalls: 0, unknown: 0 } });
+    expect(none[1]).toBe("team: not measurable yet (no model calls read in this window)");
+  });
 });
