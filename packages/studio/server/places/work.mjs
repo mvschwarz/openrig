@@ -336,17 +336,47 @@ export async function libraryOf(roots, projectDir) {
   }
   // The library's own name, as Work names any project (project.yaml metadata.name), for the crumbs on its pages.
   const name = projectTitle((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text ?? "");
-  return { status, projects, ...(name ? { name } : {}) };
+  // When the intake timer checks next (its last check plus its interval, as the kit records each tick), for "Next check for new sessions".
+  const nextCheckAt = nextCheckOf((await readText(roots, nodePath.join(projectDir, ".organize", "intake-tick.json"))).text);
+  return { status, projects, ...(name ? { name } : {}), ...(nextCheckAt ? { nextCheckAt } : {}) };
 }
 
-/** A library's offer to add the person's Claude chats stands only while this machine has no network connection: Core's GET
- *  /api/network/bindings read and listing none. Any binding, or a read that fails, and it isn't offered (never a guess).
- *  @param {any} daemon @param {any} library libraryOf's, or null */
+/** The intake timer's next check from the kit's tick record ({ at, everyMs }), or null: nothing recorded, words that aren't a time, or a
+ *  record so old the timer can't be running (more than two intervals past its due time), so nothing is promised. @param {string | null} text */
+export function nextCheckOf(text, now = Date.now()) {
+  let o = null; try { o = JSON.parse(String(text ?? "")); } catch { return null; }
+  const at = Date.parse(String(o?.at ?? "")), every = Number(o?.everyMs);
+  if (!Number.isFinite(at) || !Number.isFinite(every) || every < 60_000 || every > 24 * 3600_000) return null;
+  const next = at + every;
+  return now - next > 2 * every ? null : new Date(next).toISOString();
+}
+
+/** Whether the library's Operator is running, by Core's own reading of its kernel seat (the one the agents' pages read): false when its
+ *  session isn't running, or a shell is in front of the agent (agentLiveness not_verified, shell_foreground: the agent quit); true when it
+ *  runs; null when Core couldn't be read or doesn't list it. @param {any} daemon */
+export async function operatorRunning(daemon, operator = "operator-agent@kernel") {
+  const ps = await Promise.resolve(daemon("/api/ps")).catch(() => null);
+  const rigs = ps?.status === 200 && Array.isArray(ps.body) ? ps.body : null;
+  const kernel = rigs?.find((/** @type {any} */ r) => r?.name === "kernel" && typeof r?.rigId === "string");
+  if (!kernel) return null;
+  const n = await Promise.resolve(daemon(`/api/rigs/${encodeURIComponent(kernel.rigId)}/nodes`)).catch(() => null);
+  const node = n?.status === 200 && Array.isArray(n.body) ? n.body.find((/** @type {any} */ x) => x?.canonicalSessionName === operator) : null;
+  if (!node || typeof node.sessionStatus !== "string") return null;
+  if (node.sessionStatus !== "running") return false;
+  return !(node.agentLiveness?.state === "not_verified" && node.agentLiveness?.reason === "shell_foreground");
+}
+
+/** What a library's page says about the person's Claude chats, by this machine's network connection (Core's GET /api/network/bindings):
+ *  "ask" when a binding is active (in any chat, ask "Who's on my OpenRig network?"), "join" when the read lists none active (put this
+ *  computer on the network first). A read that fails says nothing (never a guess). And while its first pass reads, whether the Operator
+ *  runs (operatorRunning), so a stopped one isn't said to be reading. @param {any} daemon @param {any} library libraryOf's, or null */
 export async function withChatsOffer(daemon, library) {
   if (!library) return library;
   const r = await Promise.resolve(daemon("/api/network/bindings")).catch(() => null);
   const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : Array.isArray(r.body?.bindings) ? r.body.bindings : null) : null;
-  return Array.isArray(list) && list.length === 0 ? { ...library, offerChats: true } : library;
+  const chats = !Array.isArray(list) ? null : list.some((/** @type {any} */ b) => b?.state === "active") ? "ask" : "join";
+  const running = library.status?.reading ? await operatorRunning(daemon) : null;
+  return { ...library, ...(chats ? { chats } : {}), ...(typeof running === "boolean" ? { operatorRunning: running } : {}) };
 }
 
 async function readSlice(roots, missionDir, ref) {

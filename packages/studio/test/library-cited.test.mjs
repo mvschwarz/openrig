@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseSpec, parseProof, derive, citedLine, citedSources, sourcesStatus } from "../server/places/lib/planproof.mjs";
-import { handle } from "../server/places/work.mjs";
+import { handle, nextCheckOf, operatorRunning } from "../server/places/work.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const CHAT = "Deck review · Claude chat · Dec 10 · https://claude.ai/chat/abc";
@@ -117,7 +117,7 @@ test("a project page and a thread page carry the library and the thread's lines;
   assert.equal("library" in (await get(plain, "project=mine&missions=1")), false);
 });
 
-test("the chats offer stands only while Core lists no network binding; any binding, or a failed read, and it isn't offered", async () => {
+test("the chats line follows this machine's network: the ask with an active binding, how to join with none active, nothing when unread", async () => {
   const cfg = library();
   const read = async (q, bindings) => {
     let body;
@@ -128,11 +128,13 @@ test("the chats offer stands only while Core lists no network binding; any bindi
   };
   for (const q of ["project=mine&missions=1", "project=mine&mission=deck"]) {
     const lib = (b) => read(q, b).then((x) => x.library ?? x.mission.library);
-    assert.equal((await lib({ status: 200, body: { bindings: [], installations: [] } })).offerChats, true, `${q}: no binding`);
-    assert.equal((await lib({ status: 200, body: [] })).offerChats, true, `${q}: an empty list`);
-    assert.equal("offerChats" in (await lib({ status: 200, body: { bindings: [{ id: "b1", state: "revoked", hubSeat: "x-lead@team@host-1a2b3c4d", networkId: "net7f3a9c" }] } })), false, `${q}: a binding, in any state`);
-    assert.equal("offerChats" in (await lib({ status: 503, body: null })), false, `${q}: a failed read`);
-    assert.equal("offerChats" in (await lib({ status: 200, body: { error: "odd" } })), false, `${q}: an answer that isn't a list`);
+    const b = (state) => ({ id: "b1", state, hubSeat: "x-lead@team@host-1a2b3c4d", networkId: "net7f3a9c" });
+    assert.equal((await lib({ status: 200, body: { bindings: [], installations: [] } })).chats, "join", `${q}: no binding`);
+    assert.equal((await lib({ status: 200, body: [] })).chats, "join", `${q}: an empty list`);
+    assert.equal((await lib({ status: 200, body: { bindings: [b("revoked")] } })).chats, "join", `${q}: only a revoked binding`);
+    assert.equal((await lib({ status: 200, body: { bindings: [b("revoked"), b("active")] } })).chats, "ask", `${q}: an active binding`);
+    assert.equal("chats" in (await lib({ status: 503, body: null })), false, `${q}: a failed read`);
+    assert.equal("chats" in (await lib({ status: 200, body: { error: "odd" } })), false, `${q}: an answer that isn't a list`);
   }
 });
 
@@ -147,4 +149,34 @@ test("a session cited at several places is one source, opened at the first place
   assert.deepEqual(citedSources("Code session in ~/a · Dec 9 · session:/x/a.jsonl#1, #2, #3")?.[0]?.offsets, [1, 2, 3]);
   assert.equal(citedSources("Code session in ~/a · Dec 9 · session:/x/a.jsonl#1")?.[0]?.offsets, undefined, "one place: as before");
   assert.equal(citedSources("Code session in ~/a · Dec 9 · session:/x/a.jsonl#1, and more"), null, "words after the places aren't a source");
+});
+
+test("the Status's own Updated stamp is read as its time: the day a first pass finished", () => {
+  const md = (lines) => `# Sources read\n\n## Status\n\n${lines.join("\n")}\n`;
+  assert.deepEqual(sourcesStatus(md(["10 of 10 sessions read.", "Updated Dec 25, 2026, 07:12 UTC."])),
+    { read: 10, total: 10, reading: false, line: "10 of 10 sessions read.", updatedAt: "2026-12-25T07:12:00.000Z" });
+  assert.equal(sourcesStatus(md(["10 of 10 sessions read."])).updatedAt, undefined, "no stamp, no time");
+  assert.equal(sourcesStatus(md(["10 of 10 sessions read.", "Updated Dex 25, 2026, 07:12 UTC."])).updatedAt, undefined, "a stamp that isn't one");
+});
+
+test("the next check is the kit's last tick plus its interval; a missing, odd or long-stale record promises nothing", () => {
+  const now = Date.parse("2026-12-25T07:05:00Z"), at = "2026-12-25T07:00:00Z";
+  assert.equal(nextCheckOf(JSON.stringify({ at, everyMs: 600_000 }), now), "2026-12-25T07:10:00.000Z");
+  assert.equal(nextCheckOf(null, now), null); assert.equal(nextCheckOf("not json", now), null);
+  assert.equal(nextCheckOf(JSON.stringify({ at: "soon", everyMs: 600_000 }), now), null);
+  assert.equal(nextCheckOf(JSON.stringify({ at, everyMs: 5 }), now), null, "an interval that isn't the timer's");
+  assert.equal(nextCheckOf(JSON.stringify({ at, everyMs: 600_000 }), Date.parse("2026-12-25T08:00:00Z")), null, "a timer this far behind isn't running");
+});
+
+test("the Operator's running state is Core's own reading of its kernel seat: stopped, a shell in front, running, or unknown", async () => {
+  const daemon = (node, { ps = [{ rigId: "r-kernel", name: "kernel" }] } = {}) => async (u) =>
+    u === "/api/ps" ? { status: 200, body: ps } : u === "/api/rigs/r-kernel/nodes" ? { status: 200, body: node ? [node] : [] } : { status: 404, body: null };
+  const op = (x) => ({ canonicalSessionName: "operator-agent@kernel", logicalId: "operator.agent", ...x });
+  assert.equal(await operatorRunning(daemon(op({ sessionStatus: "running" }))), true);
+  assert.equal(await operatorRunning(daemon(op({ sessionStatus: "exited" }))), false, "its session ended");
+  assert.equal(await operatorRunning(daemon(op({ sessionStatus: "running", agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "bash", observedAt: "x" } }))), false, "the agent quit: a shell in front");
+  assert.equal(await operatorRunning(daemon(op({ sessionStatus: null }))), null, "Core doesn't say");
+  assert.equal(await operatorRunning(daemon(null)), null, "no Operator listed");
+  assert.equal(await operatorRunning(daemon(op({ sessionStatus: "running" }), { ps: [] })), null, "no kernel rig");
+  assert.equal(await operatorRunning(async () => { throw new Error("down"); }), null, "Core unreachable");
 });

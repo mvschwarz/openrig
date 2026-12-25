@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { toHtml } from "./browser/tpl-string.mjs";
 import { makeRouter } from "../web/shell/router.mjs";
 import work from "../web/places/work/index.mjs";
-import { LWORDS, chatsTpl, plainTitle, progressWords, progressTpl, firstLookTpl, countsWords, sourceTpl, rowsTpl, correctionBody, holdQueue, outcomeOf, toastWords, canRetry, sessionModel, sessionTpl, libraryHome, libraryMission } from "../web/places/work/library.mjs";
+import { LWORDS, OPERATOR, chatsTpl, plainTitle, progressWords, progressState, nextCheckWords, progressTpl, firstLookTpl, countsWords, sourceTpl, rowsTpl, correctionBody, holdQueue, outcomeOf, toastWords, canRetry, sessionModel, sessionTpl, libraryHome, libraryMission } from "../web/places/work/library.mjs";
 import { citedLine } from "../server/places/lib/planproof.mjs";
 
 const R = makeRouter([work]);
@@ -208,25 +208,29 @@ test("the pages: the library lists its projects with their counts; a project sho
   assert.doesNotMatch(words(out), INTERNAL);
 });
 
-test("'Add your Claude chats too': shown once a project exists and there's no network connection; never otherwise", () => {
+test("the chats line, once a project exists: the ask on a network, how to join one off it, nothing when Studio can't tell", () => {
   let out = null; const draw = (_el, t) => { out = toHtml(t); };
   const offer = (o) => (out.match(/data-chats-offer/g) ?? []).length;
   const lib = (x = {}) => ({ status: { read: 48, total: 48, reading: false }, projects: [{ id: "deck", title: "Client deck" }], name: "Claude work", ...x });
   const listed = (library, missions) => ({ ok: true, title: "Claude work", library, missions });
   const deck = [{ id: "deck", ok: true, title: "Mission — Client deck", workshape: "sdlc", slices: [] }];
-  libraryHome({}, { project: "mine" }, { items: [] }, listed(lib({ offerChats: true }), deck), ctx, draw);
-  assert.equal(offer(), 1, "the library's page, with a project and no binding");
-  assert.ok(out.includes(`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>`));
+  libraryHome({}, { project: "mine" }, { items: [] }, listed(lib({ chats: "ask" }), deck), ctx, draw);
+  assert.equal(offer(), 1, "the library's page, with a project, on a network");
+  assert.ok(out.includes(`<p class="lib-offer" data-chats-offer="ask">${LWORDS.chats}</p>`));
   assert.match(LWORDS.chats, /^Add your Claude chats too: in any chat, ask \u201cWho\u2019s on my OpenRig network\?\u201d$/);
-  libraryMission({}, { mission: "deck", project: "mine" }, { items: [] }, { ok: true, mission: { id: "deck", folderKey: "deck", project: "mine", title: "Mission — Client deck", library: lib({ offerChats: true }) },
+  libraryHome({}, { project: "mine" }, { items: [] }, listed(lib({ chats: "join" }), deck), ctx, draw);
+  assert.ok(out.includes(`<p class="lib-offer" data-chats-offer="join">${LWORDS.chatsJoin}</p>`), "off a network: how to join first");
+  assert.equal(LWORDS.chatsJoin, "To bring your chats in too, put this computer on your OpenRig network: on app.openrig.ai, Add a location, then Connect a computer you run.");
+  assert.ok(!out.includes("Who\u2019s on my OpenRig network"), "never the ask off a network");
+  libraryMission({}, { mission: "deck", project: "mine" }, { items: [] }, { ok: true, mission: { id: "deck", folderKey: "deck", project: "mine", title: "Mission — Client deck", library: lib({ chats: "ask" }) },
     slices: [{ key: "01-slides", title: "Slice 01 — Slides", cited }], items: [] }, ctx, draw);
   assert.equal(offer(), 1, "a project's page");
   assert.ok(out.indexOf("data-chats-offer") < out.indexOf("v2-title"), "where the progress line is or would be, above the title");
-  libraryHome({}, { project: "mine" }, { items: [] }, listed(lib({ offerChats: true }), []), ctx, draw);
+  libraryHome({}, { project: "mine" }, { items: [] }, listed(lib({ chats: "ask" }), []), ctx, draw);
   assert.equal(offer(), 0, "no project yet");
   libraryHome({}, { project: "mine" }, { items: [] }, listed(lib(), deck), ctx, draw);
-  assert.equal(offer(), 0, "a binding exists, or the read failed: the server sends no offerChats");
-  assert.equal(toHtml(chatsTpl({ offerChats: "yes" }, true)), "", "only the server's own true");
+  assert.equal(offer(), 0, "the network read failed: the server sends no chats, and nothing is guessed");
+  assert.equal(toHtml(chatsTpl({ chats: "yes" }, true)), "", "only the server's own two answers");
 });
 
 test("a library mission filed the missions-and-slices way (no cited lines) gets Work's mission and slice pages; one with cited lines keeps the library's", async () => {
@@ -252,4 +256,37 @@ test("a library mission filed the missions-and-slices way (no cited lines) gets 
       assert.equal(/class="v2-page wk-page lib-page"/.test(mel.innerHTML), library, `${name}: the mission page is ${library ? "the library's" : "Work's"}`);
     }
   } finally { if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument; }
+});
+
+test("Work's sorting line: reading, stopped with the Operator's own Restart, done for the day it finished, then the next check in the person's time", () => {
+  const now = Date.parse("2026-12-25T15:00:00Z"), today = new Date(now).toISOString(), lastWeek = "2026-12-18T09:00:00.000Z";
+  const time = () => "7:10 AM";
+  // The shell's router knows the agents place; this one knows Work only, so an agent's address is spelled here.
+  const actx = { ...ctx, href: (/** @type {any} */ r) => (r.agent ? `/agents/${r.agent}?restart=${r.restart}` : ctx.href(r)) };
+  const lib = (x = {}) => ({ projects: [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }], ...x });
+  // Reading: the count moves, the Operator runs (or Core couldn't say).
+  assert.equal(progressState({ read: 3, total: 10, reading: true }, { lib: lib({ operatorRunning: true }), now }), "reading");
+  assert.equal(progressState({ read: 3, total: 10, reading: true }, { lib: lib(), now }), "reading", "unknown isn't stopped");
+  // Stopped: Core reads the Operator not running; never "reading" then.
+  const stopped = { read: 11, total: 12, reading: true };
+  assert.equal(progressWords(stopped, { lib: lib({ operatorRunning: false }), now }), "Your Operator stopped, so sorting paused at 11 of 12.");
+  const sh = toHtml(progressTpl(stopped, { lib: lib({ operatorRunning: false }), ctx: actx, now }));
+  assert.ok(!/is reading your sessions/.test(sh), sh);
+  assert.ok(sh.includes(`href="/agents/${OPERATOR}?restart=1"`) && sh.includes(`>${LWORDS.restart}</a>`), "Restart opens the Operator's own restart, as Needs you's does");
+  // Done: finished today, for the rest of the day, with its projects counted.
+  const done = { read: 10, total: 10, reading: false, updatedAt: today };
+  assert.equal(progressWords(done, { lib: lib(), now }), "Your Operator has read your sessions: 4 projects so far. It checks for new ones every 10 minutes.");
+  assert.equal(progressWords(done, { lib: lib({ projects: [{ id: "a" }] }), now }), "Your Operator has read your sessions: 1 project so far. It checks for new ones every 10 minutes.");
+  // Folded on a later day: only the next check, small and muted, in this browser's time.
+  const old = { ...done, updatedAt: lastWeek };
+  assert.equal(progressState(old, { lib: lib(), now }), "between"); assert.equal(progressWords(old, { lib: lib(), now }), "");
+  const next = "2026-12-25T15:10:00.000Z";
+  assert.equal(nextCheckWords(old, { lib: lib({ nextCheckAt: next }), now, time }), "Next check for new sessions: 7:10 AM.");
+  assert.equal(nextCheckWords(done, { lib: lib({ nextCheckAt: next }), now, time }), "Next check for new sessions: 7:10 AM.", "under the done line too");
+  assert.equal(nextCheckWords(old, { lib: lib(), now, time }), "", "no record: nothing");
+  assert.equal(nextCheckWords(old, { lib: lib({ nextCheckAt: "2026-12-25T14:00:00.000Z" }), now, time }), "", "a check that's already late isn't promised");
+  assert.equal(nextCheckWords({ read: 3, total: 10, reading: true }, { lib: lib({ nextCheckAt: next }), now, time }), "", "not while the first pass reads");
+  const between = toHtml(progressTpl(old, { lib: lib({ nextCheckAt: next }), ctx: actx, now }));
+  assert.ok(between.includes('<p class="lib-next" data-next-check>Next check for new sessions:'), between);
+  assert.ok(!between.includes("lib-progress"), "no done line on a later day");
 });

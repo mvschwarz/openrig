@@ -11,6 +11,13 @@ import { teachMissions, TEACH_LIBRARY } from "./teaching.mjs";
 
 export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
+  // The first pass finished today (shown for the rest of that day, then folded into the next check's line).
+  done: (/** @type {number} */ n) => `Your Operator has read your sessions: ${n} ${n === 1 ? "project" : "projects"} so far. It checks for new ones every 10 minutes.`,
+  // After the first pass, small and muted: the person's own clock, and only when the kit recorded the timer's last check.
+  next: (/** @type {string} */ time) => `Next check for new sessions: ${time}.`,
+  // Core reads the Operator stopped while the count waits: never "reading" while it isn't.
+  stopped: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator stopped, so sorting paused at ${read} of ${total}.`,
+  restart: "Restart",
   starting: "Your Operator is starting. Your first missions appear here in a minute.",
   soon: "Your first missions appear here in a minute.",
   none: "No missions yet. New ones appear here as your Operator files them.",
@@ -19,8 +26,9 @@ export const LWORDS = Object.freeze({
   // The title over an empty library (no project filed yet), and the kicker over one of its projects: the one place to change each.
   home: "Missions",
   project: "Mission",
-  // Offered once the library has a project, while this machine has no network connection (the server's offerChats).
+  // Offered once the library has a project: on a network (the server's chats "ask"), the ask; off one ("join"), how to join first.
   chats: "Add your Claude chats too: in any chat, ask \u201cWho\u2019s on my OpenRig network?\u201d",
+  chatsJoin: "To bring your chats in too, put this computer on your OpenRig network: on app.openrig.ai, Add a location, then Connect a computer you run.",
   label: { done: "Done", open: "Open", next: "Next" },
   from: "From",
   seeSession: "See the session",
@@ -56,24 +64,51 @@ export const plainTitle = (/** @type {unknown} */ t) => (typeof t === "string" ?
 const day = (/** @type {unknown} */ iso) => { const t = Date.parse(String(iso ?? "")); return Number.isFinite(t) ? new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : ""; };
 
 // ---- The progress line, and the first look ----
-/** The first-pass line while reading is still going, or nothing. "Your Operator is starting" only on the empty first look (firstLook): next
- *  to projects already filed it isn't true of what the person sees. @param {any} status SOURCES.md's (server sourcesStatus)
- *  @param {{ firstLook?: boolean }} [o] */
-export function progressWords(status, { firstLook = true } = {}) {
-  if (status?.notStarted) return firstLook ? LWORDS.starting : "";
-  if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return LWORDS.reading(status.read, status.total);
+/** The Operator a stopped pass's Restart opens (its agent page's own restart, as Work's team recovery and Needs you open it). */
+export const OPERATOR = "operator-agent@kernel";
+const sameDay = (/** @type {unknown} */ iso, /** @type {number} */ now) => { const t = Date.parse(String(iso ?? "")); return Number.isFinite(t) && new Date(t).toDateString() === new Date(now).toDateString(); };
+/** Where the first pass stands, each state with its own line: "starting" (the empty first look only), "reading" (the count moves),
+ *  "stopped" (Core reads the Operator stopped while the count waits), "done" (finished, for the rest of the person's day it finished on),
+ *  "between" (finished before today: only the next check is said), or "". @param {any} status SOURCES.md's (server sourcesStatus)
+ *  @param {{ firstLook?: boolean, lib?: any, now?: number }} [o] */
+export function progressState(status, { firstLook = true, lib = null, now = Date.now() } = {}) {
+  if (status?.notStarted) return firstLook ? "starting" : "";
+  if (status?.reading && Number.isFinite(status.read) && Number.isFinite(status.total)) return lib?.operatorRunning === false ? "stopped" : "reading";
+  if (Number.isFinite(status?.read) && Number.isFinite(status?.total) && status.total > 0 && status.read >= status.total) return sameDay(status.updatedAt, now) ? "done" : "between";
   return "";
 }
-/** The offer to add Claude chats, quietly, under the progress line (or where it would be): only with a project, and only while the
- *  server says this machine has no network connection. @param {any} lib the page's library @param {boolean} hasProject */
-export const chatsTpl = (lib, hasProject) => (hasProject && lib?.offerChats === true ? html`<p class="lib-offer" data-chats-offer>${LWORDS.chats}</p>` : nothing);
-/** The progress line over filed projects, or over the empty first look (firstLook). @param {any} status @param {{ firstLook?: boolean }} [o] */
-export const progressTpl = (/** @type {any} */ status, { firstLook = false } = {}) => { const w = progressWords(status, { firstLook });
-  return w ? html`<p class="lib-progress" role="status"><span class="or-dot waiting" aria-hidden="true"></span><span>${w}</span></p>` : nothing; };
-/** Before any project exists: the progress line and one plain sentence, never an empty page. @param {any} status */
-export function firstLookTpl(status) {
-  if (status?.notStarted) return progressTpl(status, { firstLook: true });   // its own words already say the projects are coming
-  return html`${progressTpl(status, { firstLook: true })}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
+/** The progress line's words for its state, or "". "Your Operator is starting" only on the empty first look (firstLook): next to projects
+ *  already filed it isn't true of what the person sees. @param {any} status @param {{ firstLook?: boolean, lib?: any, now?: number }} [o] */
+export function progressWords(status, { firstLook = true, lib = null, now = Date.now() } = {}) {
+  const st = progressState(status, { firstLook, lib, now });
+  return st === "starting" ? LWORDS.starting : st === "reading" ? LWORDS.reading(status.read, status.total) : st === "stopped" ? LWORDS.stopped(status.read, status.total)
+    : st === "done" ? LWORDS.done(Array.isArray(lib?.projects) ? lib.projects.length : 0) : "";
+}
+/** "Next check for new sessions: 7:00 AM." after the first pass, in the person's own time (this browser's), or "" when the kit recorded no
+ *  check, or it's already past (a timer that's late isn't promised). @param {any} status @param {{ lib?: any, now?: number, time?: (d: Date) => string }} [o] */
+export function nextCheckWords(status, { lib = null, now = Date.now(), time = (d) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) } = {}) {
+  const st = progressState(status, { lib, now }), at = Date.parse(String(lib?.nextCheckAt ?? ""));
+  return (st === "done" || st === "between") && Number.isFinite(at) && at > now - 60_000 ? LWORDS.next(time(new Date(at))) : "";
+}
+/** The line about the person's Claude chats, quietly, under the progress line (or where it would be), only with a project: the ask when
+ *  this machine is on a network (the server's chats "ask"), how to join one when it isn't ("join"), nothing when Studio couldn't tell.
+ *  @param {any} lib the page's library @param {boolean} hasProject */
+export const chatsTpl = (lib, hasProject) => (!hasProject ? nothing : lib?.chats === "ask" ? html`<p class="lib-offer" data-chats-offer="ask">${LWORDS.chats}</p>`
+  : lib?.chats === "join" ? html`<p class="lib-offer" data-chats-offer="join">${LWORDS.chatsJoin}</p>` : nothing);
+/** The progress line over filed projects, or over the empty first look (firstLook), with the next check under it. A stopped pass offers
+ *  Restart, the Operator's own. @param {any} status @param {{ firstLook?: boolean, lib?: any, ctx?: any, now?: number }} [o] */
+export const progressTpl = (/** @type {any} */ status, { firstLook = false, lib = null, ctx = null, now = Date.now() } = {}) => {
+  const st = progressState(status, { firstLook, lib, now }), w = progressWords(status, { firstLook, lib, now }), next = nextCheckWords(status, { lib, now });
+  const dot = st === "stopped" ? "offline" : st === "done" ? "ok" : "waiting";
+  const line = w ? html`<p class="lib-progress" role="status" data-progress=${st}><span class=${`or-dot ${dot}`} aria-hidden="true"></span><span>${w}</span>${
+    st === "stopped" && ctx?.href ? html`<a class="or-link lib-restart" href=${ctx.href({ agent: OPERATOR, restart: "1" })}>${LWORDS.restart}</a>` : nothing}</p>` : nothing;
+  return html`${line}${next ? html`<p class="lib-next" data-next-check>${next}</p>` : nothing}`;
+};
+/** Before any project exists: the progress line and one plain sentence, never an empty page. @param {any} status
+ *  @param {{ lib?: any, ctx?: any, now?: number }} [o] */
+export function firstLookTpl(status, { lib = null, ctx = null, now = Date.now() } = {}) {
+  if (status?.notStarted) return progressTpl(status, { firstLook: true, lib, ctx, now });   // its own words already say the projects are coming
+  return html`${progressTpl(status, { firstLook: true, lib, ctx, now })}<p class="v2-none lib-first">${status?.reading ? LWORDS.soon : LWORDS.none}</p>`;
 }
 /** "3 open · 1 next · 2 done" over a project's threads (the project list's counts), or "". @param {any[]} slices */
 export function countsWords(slices) {
@@ -257,7 +292,7 @@ export function libraryHome(el, r, d, plan, ctx, draw) {
     m.intent ? html`<span class="sub">${m.intent}</span>` : nothing}<span class="sub">${countsWords(m.slices) || LWORDS.empty}</span></a>`;
   // The library's own page carries no kind label, only its name; before any project exists its title is "Missions".
   draw(el, html`<div class="v2-page wk-page lib-page"><div class="v2-headtext"><h1 class="v2-title">${ms.length ? plan.title || r.project : LWORDS.home}</h1></div>${teachMissions(TEACH_LIBRARY)}${
-    ms.length ? html`${progressTpl(status)}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status)}${workTpl(d?.items, ctx)}</div>`);
+    ms.length ? html`${progressTpl(status, { lib: plan.library, ctx })}${chatsTpl(plan.library, true)}<div class="relcards">${ms.map(card)}</div>` : firstLookTpl(status, { lib: plan.library, ctx })}${workTpl(d?.items, ctx)}</div>`);
 }
 
 /** A project (a library mission): its threads, each with its rows. @param {any} el @param {any} r @param {any} d @param {any} plan @param {any} ctx @param {(el: any, t: any) => void} draw */
@@ -268,7 +303,7 @@ export function libraryMission(el, r, d, plan, ctx, draw) {
   const paint = () => {
     const base = { ctx, r, ui: st.ui, act: st.act, projects: lib.projects, mission, keys: /** @type {string[]} */ ([]) };
     draw(el, html`<div class="v2-page wk-page lib-page">${crumbsTpl([html`<a href=${homeHref(ctx, project)}>${lib.name || project}</a>`])}${
-      progressTpl(lib.status)}${chatsTpl(lib, true)}<div class="v2-headtext"><p class="v2-kicker">${LWORDS.project}</p><h1 class="v2-title">${plainTitle(m.title) || m.id}</h1>${m.intent ? html`<p class="wk-iline">${m.intent}</p>` : nothing}</div>${
+      progressTpl(lib.status, { lib, ctx })}${chatsTpl(lib, true)}<div class="v2-headtext"><p class="v2-kicker">${LWORDS.project}</p><h1 class="v2-title">${plainTitle(m.title) || m.id}</h1>${m.intent ? html`<p class="wk-iline">${m.intent}</p>` : nothing}</div>${
       threads.length ? threads.map((s) => html`<section class="lib-thread"><h2 class="lib-h2"><a href=${ctx.href({ work: { slice: s.key, mission: m.id, ...(project ? { project } : {}), folder: true } })}>${plainTitle(s.title) || s.key}</a></h2>${rowsTpl(s.cited, base, s.key)}</section>`)
         : html`<p class="v2-none">${LWORDS.empty}</p>`}${workTpl(plan.items ?? d?.items, ctx)}</div>`);
   };
@@ -283,7 +318,7 @@ export function libraryThread(el, r, d, plan, ctx, draw) {
   const paint = () => {
     const base = { ctx, r, ui: st.ui, act: st.act, projects: lib.projects, mission, keys: /** @type {string[]} */ ([]) };
     draw(el, html`<div class="v2-page wk-page lib-page">${crumbsTpl([html`<a href=${homeHref(ctx, project)}>${lib.name || project}</a>`,
-      html`<a href=${ctx.href({ work: { mission: m.id, ...(project ? { project } : {}) } })}>${plainTitle(m.title) || m.id}</a>`])}${progressTpl(lib.status)}<div class="v2-headtext"><h1 class="v2-title">${plainTitle(s.title) || s.key}</h1></div>${
+      html`<a href=${ctx.href({ work: { mission: m.id, ...(project ? { project } : {}) } })}>${plainTitle(m.title) || m.id}</a>`])}${progressTpl(lib.status, { lib, ctx })}<div class="v2-headtext"><h1 class="v2-title">${plainTitle(s.title) || s.key}</h1></div>${
       rowsTpl(s.cited, base, s.key)}${workTpl(s.items, ctx)}</div>`);
   };
   const st = menuState(el, paint, { project, mission, ctx });
