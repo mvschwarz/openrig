@@ -444,3 +444,31 @@ test("hostedInNetwork: only the shown network's Hosted machines when Core holds 
   assert.deepEqual((await call(async () => { throw new Error("hub down"); })).hostedInNetwork, ["Hosted machine 1"], "a failed read: as before");
   assert.deepEqual((await call(undefined)).hostedInNetwork, ["Hosted machine 1"]);
 });
+
+// Any Studio shows the whole team: the network's machines this Core has no route to yet are listed apart (unrouted), one per machine, so
+// only Agents shows them (with what the network knows) and no reader asks for their agents through an id that can't route.
+test("unrouted: the network's machines with no route from here, apart from the machines, named and kinded, once each; never an address", async (t) => {
+  const s = state();
+  s.hosts = [...HOSTS.map((h) => (h.id === "laptop" ? { ...h, machineId: "host-laptop1" } : h)),
+    { id: "directory:host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", transport: null, status: "unrouted", terminal: false,
+      directory: [{ networkId: "net1", kind: "hosted", displayName: "Hosted machine 1", self: false }] },
+    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net1", kind: "own", displayName: "Rosa's VPS" }] },
+    { id: "directory:vps-1", machineId: "vps-1", name: "Rosa's VPS", transport: null, status: "unrouted", directory: [{ networkId: "net2", kind: "own" }] },
+    { id: "directory:host-laptop1", machineId: "host-laptop1", name: "laptop", transport: null, status: "unrouted", directory: [] },
+    { id: "directory:me", machineId: "me", name: "This one", transport: null, status: "unrouted", self: true },
+    { id: "directory:bad id", machineId: "bad id", name: "x", transport: null, status: "unrouted" },
+    { id: "directory:host-n0name", machineId: "host-n0name", name: "", transport: null, status: "unrouted" }];
+  const { get, seen } = await serve(t, s);
+  const r = await get("/api/places/machines/");
+  assert.deepEqual(r.body.unrouted, [
+    { id: "host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", kind: "hosted" },
+    { id: "vps-1", machineId: "vps-1", name: "Rosa's VPS", kind: "own" },
+    { id: "host-n0name", machineId: "host-n0name", name: "Unnamed machine", unnamed: true, kind: "own" }]);
+  assert.equal(r.body.machines.some((m) => m.machineId === "host-aa25b3a4" || m.id === "vps-1"), false, "not among the machines whose agents are read");
+  assert.equal(JSON.stringify(r.body.unrouted).includes("http"), false, "never an address");
+  assert.equal(seen.some((x) => x.path.includes("host-aa25b3a4") || x.path.includes("vps-1")), false, "nothing read through them");
+});
+test("unrouted: absent when every network machine has a route (or there's no directory)", async (t) => {
+  const { get } = await serve(t, state());
+  assert.equal("unrouted" in (await get("/api/places/machines/")).body, false);
+});

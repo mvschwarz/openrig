@@ -43,7 +43,8 @@ export const MWORDS = {
   runOn: (/** @type {string} */ machine) => `To use it now, run this in a terminal on ${machine}:`,
   copyCommand: "Copy command",
   noAttach: (/** @type {string} */ agent, /** @type {string} */ machine) => `The command to attach to ${agent} on ${machine} isn't available here.`,
-  cant: (name) => `${name} can't be reached right now.`,
+  // A machine whose read failed: the one way Agents says it (its row, its page, the wall), never a count or "no agents" from a failed read.
+  cant: (name) => `Can't reach ${name} right now.`,
   // A machine that dials this Studio in: its own state when it isn't connected.
   dialWaiting: (/** @type {string} */ name) => `Waiting for ${name} to connect. Its OpenRig dials this Studio by itself once it's running.`,
   // What was seen (its connection was refused), not a cause: a refusal also comes from a forgotten entry or an unreadable key.
@@ -419,5 +420,11 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     if (!signal?.aborted) onMachine?.(o);
     return o;
   }));
+  // The network's machines this Core has no route to yet (the server's unrouted list): each a machine with nothing read from it, so Agents
+  // shows it with what the network knows, never as unreachable (nothing tried to reach it). No read is made for them.
+  for (const m of !failed && Array.isArray(list.unrouted) ? list.unrouted : []) {
+    if (!m || typeof m.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(m.id) || typeof m.name !== "string" || !m.name) continue;
+    out.push({ machine: { id: `net-${m.id}`, name: m.name.slice(0, 60), machineId: m.id, kind: m.kind === "hosted" ? "hosted" : "own", ...(m.unnamed === true ? { unnamed: true } : {}) }, agents: [], unrouted: true });
+  }
   return failed ? Object.assign(out, { listWhy }) : out;
 }

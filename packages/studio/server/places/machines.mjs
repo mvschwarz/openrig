@@ -305,7 +305,20 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
       const nets = new Set(dirs.map(({ d }) => d.networkId).filter((n) => typeof n === "string" && n));
       const recs = dirs.filter(({ d }) => d.kind === "hosted").map(({ h, d }) => ({ net: typeof d.networkId === "string" ? d.networkId : null, name: String(d.displayName || h.name || "").trim() })).filter((x) => x.name);
       const hostedInNetwork = hostedNames(recs, nets, null);
-      const value = { machines: out, ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
+      // The network's other machines this Core has no route to yet (Core's unrouted directory entries: a Hosted machine, a member's computer):
+      // listed apart from the machines, so readers of a machine's agents never ask for theirs, and only Agents shows them, with what the
+      // network knows (any Studio shows the whole team). One per machine: a routed entry for the same machine already claimed its record.
+      const routedIds = new Set(out.map((m) => m.machineId).filter(Boolean));
+      const unrouted = [];
+      for (const h of r.body.hosts) {
+        if (!h || h.status !== "unrouted" || h.self === true || typeof h.machineId !== "string" || !HOST_ID.test(h.machineId) || routedIds.has(h.machineId)) continue;
+        const recsOf = Array.isArray(h.directory) ? h.directory.filter((d) => d && typeof d === "object") : [];
+        const name = (typeof h.name === "string" ? h.name : "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
+        routedIds.add(h.machineId);
+        unrouted.push({ id: h.machineId, machineId: h.machineId, name: name || UNNAMED_MACHINE, ...(name ? {} : { unnamed: true }), kind: recsOf.some((d) => d.kind === "hosted") ? "hosted" : "own" });
+        if (unrouted.length >= MAX_MACHINES) break;
+      }
+      const value = { machines: out, ...(unrouted.length ? { unrouted } : {}), ...(hostedInNetwork.length ? { hostedInNetwork } : {}), [HOSTED]: recs, [NETS]: nets };
       list = { at: now(), value };
       return value;
     })().finally(() => { listFlight = null; }));

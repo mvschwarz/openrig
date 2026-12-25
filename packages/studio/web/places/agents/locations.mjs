@@ -33,6 +33,12 @@ export const LWORDS = Object.freeze({
   // (never "not connected", which reads as an error); the one way in is its machine's own Studio; the hover says where the row comes from.
   invState: (/** @type {string} */ act, /** @type {string} */ state) => (act === "working" || act === "busy" ? "Working" : act === "idle" ? "Idle" : state === "stopped" ? "Stopped" : ""),
   seenThrough: "Seen through your network",
+  // A machine of the network this Studio has no route to yet (any Studio shows the whole team): what the network knows of its agents,
+  // said plainly on its page, and that they're view-only here.
+  networkOnly: (/** @type {string} */ name) => `What your network knows of ${name}'s agents: their names and when each was last heard from. This Studio can't read ${name} itself yet, so you can talk to them through your network, but not operate them from here.`,
+  networkOnlyNone: (/** @type {string} */ name) => `Your network lists no agents on ${name}. This Studio can't read ${name} itself yet.`,
+  // A machine whose read failed: the one way it's said, on its row and its page, never a count or "no agents" from a failed read.
+  cantReach: (/** @type {string} */ name) => MWORDS.cant(name),
   openInStudio: (/** @type {string} */ machine) => `Open in ${machine}'s Studio ↗`,
   /** "104 agents in 5 locations · 79 working now" */
   allSub: (/** @type {number} */ n, /** @type {number} */ l, /** @type {number} */ w) => `${n} agent${n === 1 ? "" : "s"} in ${l} location${l === 1 ? "" : "s"} · ${w} working now`,
@@ -57,12 +63,9 @@ export const LWORDS = Object.freeze({
   needYou: (/** @type {number} */ n) => `${n} need${n === 1 ? "s" : ""} you`,
   stuck: (/** @type {number} */ n) => `${n} stuck`, offline: (/** @type {number} */ n) => `${n} offline`, idle: (/** @type {number} */ n) => `${n} idle`,
   more: (/** @type {number} */ n) => `+ ${n} more`,
-  // A Location row whose own Studio answers elsewhere (another machine OpenRig hosts): its agents are on its own Studio.
-  elsewhere: (/** @type {string} */ name) => `${name}'s agents are on its own Studio.`, openIt: "Open its Studio",
   // What a read couldn't say, as the old sidebar said it (kept words).
   netCant: "Network agents can't be loaded right now.", netMissing: "Some agents on the network may be missing: their list couldn't be read just now.",
   // A machine whose agents couldn't be read and were never read never "No agents" unless a read returned none.
-  agentsUnread: (/** @type {string} */ name) => `Couldn't read ${name}'s agents. Try again.`,
   // Before the lead's first sign-in its team hasn't started (Core starts it then): what's true, and the one step, not "couldn't be read".
   leadNotUp: "Your team starts once its lead is signed in.", openSignins: "Go to Sign-ins",
   netBounded: "Showing the first of more agents.",
@@ -186,7 +189,7 @@ export function stateOf(s, now = Date.now()) {
  *   setup notes (Core never delivered its held startup)
  * @typedef {{ key: string, name: string, sub: string, kind: "here" | "machine" | "hosted" | "rig" | "chat" | "coding" | "personal" | "elsewhere" | "internet",
  *   rows: Row[], why: string, page: string, reach: null | { id: string, addresses: any }, readAt: string | null, reached?: Far[], via?: string, link?: string, services?: Svc[], team?: string,
- *   theirs?: boolean, machineId?: string }} Loc  team: a Hosted machine's team (its rig's name)  via: a paired machine's primary (this machine), which it nests under
+ *   theirs?: boolean, machineId?: string, unrouted?: boolean, unreachable?: boolean }} Loc  team: a Hosted machine's team (its rig's name)  via: a paired machine's primary (this machine), which it nests under
  *   machineId: a paired machine's own id (Core's), which the network's entry for the same computer joins
  *   theirs: a computer of the network's owner, on a network the viewer is a member of (never "your computer")
  * @typedef {{ id: string, name: string, via: string, stale: boolean, asOf: number | null }} Far  A machine its primary reaches, view only
@@ -363,8 +366,18 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     rows: agents.map((a) => local(a, "here", { machine: hereName, machineId: null }, a.id)) });
   // A machine this one's Core paired (its host registry) is reached through this machine (a paired machine): it
   // nests under this machine as "<name> · through <this machine>", never "· your computer" (only this machine is) and never "Unnamed machine".
+  /** @type {Map<string, Loc[]>} the network's machines this Studio can't read yet, by name, for placing their agents */
+  const unroutedByName = new Map();
   for (const o of Array.isArray(others) ? others : []) {
     const m = o?.machine; if (!m?.id) continue;
+    // A machine of the network with no route from here (unrouted): a location of its own, filled below from the network's list.
+    if (o.unrouted === true) {
+      const loc = /** @type {Loc} */ ({ key: `m:${m.id}`, name: String(m.name), ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: LWORDS.seenThrough,
+        kind: "machine", unrouted: true, why: "", page: "", reach: null, readAt: null, rows: [] });
+      locations.push(loc);
+      if (m.unnamed !== true) { const k = String(m.name).trim().toLowerCase(); unroutedByName.set(k, [...(unroutedByName.get(k) ?? []), loc]); }
+      continue;
+    }
     const key = `m:${m.id}`, name = pairedName(m, o.agents);
     // A machine that dials this Studio in when its link is refused or it has never connected, that's the reason shown, with
     // what to do, not "couldn't read it".
@@ -372,7 +385,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     // Its rigs that couldn't be read (the server's unreadRigs for that machine), named as the old sidebar did, never "0 agents" alone
     // (a machine whose rigs all failed read "Running · 0 agents").
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
-    locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy || o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
+    // Its read failed (not a refused or waiting dial-in, said above): "Can't reach <name> right now", the one rule, whatever the server said.
+    const unreachable = !linkWhy && !o.pending && !!o.why;
+    locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy || o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine",
+      ...(unreachable ? { unreachable: true } : {}), why: linkWhy || (unreachable ? LWORDS.cantReach(name) : String(o.listWhy ?? "")) || rigsWhy, page: m.page ?? "", reach: null,
       readAt: linkWhy ? null : o.lastSeen ?? null, ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
       rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
         isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
@@ -404,6 +420,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
       // While it's disconnected, since when (the kit folds it into Not connected a week later).
       ...(a.connection === "disconnected" || a.connection === "removed" ? { goneSince: typeof (a.disconnectedAt ?? last) === "string" ? (a.disconnectedAt ?? last) : null } : {}),
       ...(typeof a.owner?.id === "string" && a.owner.id && whose !== "yours" && whose !== "shared" ? { whoseId: a.owner.id } : {}) };
+    // An OpenRig agent the network places on a machine this Studio can't read yet (its runsOn machine, by name, when exactly one such
+    // machine has that name): listed under that machine, view-only, rather than in Other computers.
+    const on = where === "elsewhere" && typeof a.place === "string" ? unroutedByName.get(a.place.trim().toLowerCase()) : undefined;
+    if (on?.length === 1) { const { place: _p, ...placed } = r; on[0].rows.push({ ...placed, loc: on[0].key }); continue; }
     netRows[where].push(r);
   }
   // Where those greyed agents are, "<name> · not reachable · as of <time>".

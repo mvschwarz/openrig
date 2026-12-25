@@ -672,6 +672,31 @@ test("the open Agents page reads the roster again on its tick, so a newly launch
   } finally { Date.now = realNow; globalThis.setTimeout = realSet; }
 });
 
+// Any Studio shows the whole team, live: an agent started on another machine shows without a reload, on the same tick (no second timer).
+test("the open Agents page reads the other machines again on its tick, so an agent started on another machine appears without a reload", async () => {
+  forgetMachines();
+  let clock = 0, started = false, machineReads = 0;
+  const realNow = Date.now, realSet = globalThis.setTimeout;
+  Date.now = () => realNow() + clock;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 15_000 ? realSet(() => { clock += 16_000; fn(...a); }, 5) : realSet(fn, ms, ...a);
+  try {
+    const box = (name) => ({ id: `${name}@box`, seat: `${name}@box`, name, rig: "box", pod: "box", app: "claude-code", state: "running" });
+    const ctx = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) }
+      : p === "/api/places/machines/" ? { machines: [{ id: "box-1", name: "Rosa's box" }] }
+      : p === "/api/places/machines/box-1/agents" ? (machineReads++, { agents: [box("box-lead"), ...(started ? [box("box-newcomer")] : [])] })
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} });
+    const el = fakeEl({}), ac = new AbortController();
+    const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+    for (let i = 0; i < 100 && !/box-lead/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    assert.match(el.innerHTML, /box-lead/); assert.doesNotMatch(el.innerHTML, /box-newcomer/);
+    started = true;
+    for (let i = 0; i < 200 && !/box-newcomer/.test(el.innerHTML); i++) await new Promise((r) => realSet(r, 5));
+    ac.abort(); await p.catch(() => {});
+    assert.match(el.innerHTML, /box-newcomer/, "the new agent on the other machine is drawn without a reload");
+    assert.ok(machineReads >= 2 && machineReads < 10, `read again on the tick, at most once per kept read (${machineReads})`);
+  } finally { Date.now = realNow; globalThis.setTimeout = realSet; forgetMachines(); }
+});
+
 test("multi-machine regressions: an added machine's page adds no location; another machine's unread rigs are named; a failed machine list is said", async () => {
   const { buildModel } = await import("../web/places/agents/locations.mjs");
   const m = buildModel({ hereName: "desk", agents: [], others: [{ machine: { id: "m2", name: "box two" }, agents: [], unreadRigs: ["research", "ops"] }] });

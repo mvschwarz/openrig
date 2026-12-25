@@ -1,0 +1,102 @@
+// Any Studio shows the whole team. A person on one computer's Studio whose network has other machines sees every machine, each with its
+// agents from the best read there is:
+// - a machine this Core reaches (paired, or dialing in) is read live, as before;
+// - a machine of the network with no route from here yet (Core's unrouted directory entry, e.g. a Hosted machine seen from a computer)
+//   is a location of its own, with the agents the network places on it, said plainly as the network's knowledge;
+// - a machine whose read failed says "Can't reach <machine> right now", never a count or "no agents" from that read.
+// Invented machines and seats only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { toHtml } from "./browser/tpl-string.mjs";
+import { buildModel, topologyOf, LWORDS } from "../web/places/agents/locations.mjs";
+import { locationTpl } from "../web/places/agents/views.mjs";
+import { otherMachinesAgents, forgetMachines, MWORDS } from "../web/places/agents/machines.mjs";
+
+const ago = (/** @type {number} */ m) => new Date(Date.now() - m * 60000).toISOString();
+const seat = (/** @type {string} */ name, /** @type {string} */ rig) => ({ id: `${name}@${rig}`, name, rig, pod: "", app: "claude-code", state: "running",
+  capabilities: { conversation: true, terminal: true }, about: { activity: "idle", lastActivity: ago(30) } });
+const HERE = [seat("advisor-lead", "kernel"), seat("dev-build", "starter")];
+const NET = { network: { id: "net1", name: "Maya's network" }, agents: [
+  { id: "h1", name: "studio-lead", app: "openrig", place: "Hosted machine 1", lastCallAt: ago(2) },
+  { id: "h2", name: "studio-builder", app: "openrig", place: "hosted machine 1 ", lastCallAt: ago(40) },
+  { id: "t1", name: "twin-a", app: "openrig", place: "Twin", lastCallAt: ago(1) },
+  { id: "v1", name: "vps-worker", app: "openrig", place: "Somewhere else", lastCallAt: ago(5) },
+  { id: "c1", name: "ChatGPT 1", app: "chatgpt", place: "Hosted machine 1", lastCallAt: ago(3) }] };
+const unrouted = (/** @type {string} */ id, /** @type {string} */ name, extra = {}) => ({ machine: { id: `net-${id}`, name, machineId: id, kind: "hosted", ...extra }, agents: [], unrouted: true });
+
+test("a machine of the network with no route from here is a location of its own, holding the OpenRig agents the network places on it", () => {
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [unrouted("host-aa25b3a4", "Hosted machine 1")] });
+  const box = m.locations.find((l) => l.key === "m:net-host-aa25b3a4");
+  assert.ok(box, "the Hosted machine is listed"); assert.equal(box.name, "Hosted machine 1"); assert.equal(box.unrouted, true); assert.equal(box.kind, "machine");
+  assert.equal(box.sub, LWORDS.seenThrough, "said as the network's knowledge, never 'not reachable' (nothing tried to reach it)");
+  assert.deepEqual(box.rows.map((r) => r.name).sort(), ["studio-builder", "studio-lead"], "its OpenRig agents by name, whatever the case or spacing of the name");
+  assert.ok(box.rows.every((r) => r.net && r.loc === box.key && r.conversation && !r.terminal), "talked to through the network, never a terminal from here");
+  assert.ok(box.rows.every((r) => !/^(Working|Idle)/.test(r.words)), "never 'Working' or 'Idle': only a live read knows that");
+  const other = m.locations.find((l) => l.key === "elsewhere");
+  assert.deepEqual(other?.rows.map((r) => r.name).sort(), ["twin-a", "vps-worker"], "the rest stay in Other computers");
+  assert.ok(m.locations.find((l) => l.key === "chat")?.rows.some((r) => r.name === "ChatGPT 1"), "a chat agent stays a chat agent");
+  // The tree: the machine at top level (not under this machine: nothing reaches it through here), its agents under it.
+  const node = topologyOf(m).nodes.find((n) => n.id === box.key);
+  assert.ok(node, "the tree lists it"); assert.equal(node.children.length, 2);
+});
+
+test("an agent's machine is matched only when exactly one such machine has its name; an unnamed machine is never matched", () => {
+  const twins = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [unrouted("box-a", "Twin"), unrouted("box-b", "Twin"),
+    unrouted("box-c", "Unnamed machine", { unnamed: true })] });
+  assert.ok(twins.locations.filter((l) => l.unrouted).every((l) => l.rows.length === 0), "two machines named Twin: neither guesses");
+  assert.ok(twins.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.name === "twin-a"));
+  const none = buildModel({ hereName: "Maya's Mac", agents: HERE, net: { ...NET, agents: [{ id: "x", name: "y", app: "openrig", place: "Unnamed machine", lastCallAt: ago(1) }] },
+    others: [unrouted("box-c", "Unnamed machine", { unnamed: true })] });
+  assert.equal(none.locations.find((l) => l.unrouted)?.rows.length, 0);
+});
+
+test("its page says what the network knows, plainly: talk through the network, not operate from here; no resources and no count from a read that didn't happen", () => {
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: NET, others: [unrouted("host-aa25b3a4", "Hosted machine 1"), unrouted("vps-1", "Rosa's VPS")] });
+  const ctx = { lead: "advisor-lead@kernel", has: () => true, cloud: {}, href: () => "/", store: { get: (/** @type {any} */ _k, /** @type {any} */ d) => d, set() {} } };
+  const page = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:net-host-aa25b3a4"), ctx));
+  assert.match(page, /data-network-only/);
+  assert.ok(page.includes(LWORDS.networkOnly("Hosted machine 1").replace(/'/g, "&#39;")) || page.includes(LWORDS.networkOnly("Hosted machine 1")), "the plain line");
+  assert.match(page, /studio-lead/); assert.match(page, /studio-builder/);
+  assert.doesNotMatch(page, /data-metric=|Running|Terminal/, "no resources, no 'Running', no terminal");
+  const empty = toHtml(locationTpl(m, m.locations.find((l) => l.key === "m:net-vps-1"), ctx));
+  assert.ok(empty.includes(LWORDS.networkOnlyNone("Rosa's VPS").replace(/'/g, "&#39;")) || empty.includes(LWORDS.networkOnlyNone("Rosa's VPS")));
+  assert.doesNotMatch(empty, /0 agents|No agents/, "never 'no agents' as if it were read");
+});
+
+test("a machine whose read failed: 'Can't reach <machine> right now', the one rule, whatever the server said; never 'Running · 0 agents'", () => {
+  const failed = { machine: { id: "laptop", name: "Rosa's laptop" }, agents: [], why: "Rosa's laptop couldn't be reached just now." };
+  const m = buildModel({ hereName: "Maya's Mac", agents: HERE, net: null, others: [failed] });
+  const l = m.locations.find((x) => x.key === "m:laptop");
+  assert.equal(l?.unreachable, true); assert.equal(l?.why, "Can't reach Rosa's laptop right now."); assert.equal(l?.why, MWORDS.cant("Rosa's laptop"));
+  assert.equal(l?.sub, LWORDS.notReachable);
+  const ctx = { lead: "advisor-lead@kernel", has: () => true, cloud: {}, href: () => "/", store: { get: (/** @type {any} */ _k, /** @type {any} */ d) => d, set() {} } };
+  const page = toHtml(locationTpl(m, l, ctx));
+  assert.match(page, /data-unreachable/); assert.ok(page.includes("Can&#39;t reach Rosa&#39;s laptop right now.") || page.includes("Can't reach Rosa's laptop right now."));
+  assert.doesNotMatch(page, /Running|0 agents|data-metric=/, "no state, count or resources from a failed read");
+  // Read before: its last good read is kept and said as of when ("Showing what it had at"), not "can't reach" over live-looking rows.
+  const stale = buildModel({ hereName: "Maya's Mac", agents: HERE, net: null, others: [{ ...failed, agents: [seat("lap-dev", "lap")], lastSeen: ago(3) }] }).locations.find((x) => x.key === "m:laptop");
+  assert.equal(stale?.rows.length, 1); assert.ok(stale?.readAt);
+  // A refused dial-in keeps its own reason (what to do), not the generic rule.
+  const refused = buildModel({ hereName: "Maya's Mac", agents: HERE, net: null, others: [{ machine: { id: "lap2", name: "Lap", link: "refused" }, agents: [], why: "x" }] }).locations.find((x) => x.key === "m:lap2");
+  assert.equal(refused?.unreachable, undefined); assert.equal(refused?.why, MWORDS.dialRefused("Lap"));
+});
+
+test("the read: the server's unrouted machines come through as machines with nothing read from them; no read is made for them; a failed list brings none", async () => {
+  forgetMachines();
+  const asked = /** @type {string[]} */ ([]);
+  const api = async (/** @type {string} */ p) => {
+    asked.push(p);
+    if (p === "/api/places/machines/") return { machines: [{ id: "laptop", name: "Rosa's laptop" }], unrouted: [{ id: "host-aa25b3a4", machineId: "host-aa25b3a4", name: "Hosted machine 1", kind: "hosted" },
+      { id: "bad id", name: "x" }, { id: "vps-1", name: "" }] };
+    if (p === "/api/places/machines/laptop/agents") return { agents: [{ id: "lap-dev@lap", seat: "lap-dev@lap", name: "lap-dev", state: "running" }] };
+    return null;
+  };
+  const out = await otherMachinesAgents({ api }, undefined);
+  assert.deepEqual(out.map((o) => o.machine.id), ["laptop", "net-host-aa25b3a4"]);
+  assert.deepEqual(out[1], { machine: { id: "net-host-aa25b3a4", name: "Hosted machine 1", machineId: "host-aa25b3a4", kind: "hosted" }, agents: [], unrouted: true });
+  assert.equal(asked.some((p) => p.includes("host-aa25b3a4") || p.includes("vps-1")), false, "nothing read through them");
+  forgetMachines();
+  const down = await otherMachinesAgents({ api: async (/** @type {string} */ p) => (p === "/api/places/machines/" ? { ok: false, why: "no list", unrouted: [{ id: "a1", name: "A" }] } : null) }, undefined);
+  assert.equal(down.length, 0);
+  forgetMachines();
+});
