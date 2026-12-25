@@ -141,6 +141,14 @@ describe("TalkGate", () => {
     const g = new TalkGate({ foreground: async () => "claude", screen: async () => menu, composer: async () => null });
     await g.admit({ type: "keys", keys: ["Up"] });
     expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    // As Claude Code draws it: the typed row and the menu's highlighted row both start with "❯"; what Enter runs is the highlighted one.
+    const live = ["", RULE, "❯ /exi", RULE, "  ❯ /exit                            Exit the CLI"].join("\n");
+    const h = new TalkGate({ foreground: async () => "claude", screen: async () => live, composer: async () => null });
+    await h.admit({ type: "keys", keys: ["Up"] });
+    expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    const exp = new TalkGate({ foreground: async () => "claude", screen: async () => live.replace("❯ /exi", "❯ /exp").replace("❯ /exit                            Exit the CLI", "❯ /export                          Export the conversation"), composer: async () => null });
+    await exp.admit({ type: "keys", keys: ["Up"] });
+    expect(await exp.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
     // With the menu open on an ordinary line, Enter passes.
     const ok = new TalkGate({ foreground: async () => "claude", screen: async () => menu.replace("❯ /exit", "❯ /help"), composer: async () => null });
     await ok.admit({ type: "keys", keys: ["Up"] });
@@ -154,6 +162,8 @@ describe("TalkGate", () => {
     footer = "  Press Ctrl-C again to exit";
     expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
     expect(await g.admit({ type: "text", text: "\x03" })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+    footer = "  ctrl+c again to exit";   // a lowercase Claude Code
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toMatchObject({ ok: false, key: "a second Ctrl-C" });
     footer = "  ctrl + c again to quit";   // Codex's words
     expect(await g.admit({ type: "keys", keys: ["C-c"] })).toMatchObject({ ok: false, key: "a second Ctrl-C" });
     expect(talkLine({ why: "leave", key: "a second Ctrl-C" }, "x")).toBe("Talk doesn't send a second Ctrl-C, which would leave a command line behind. Switch to Full terminal if you mean it.");
