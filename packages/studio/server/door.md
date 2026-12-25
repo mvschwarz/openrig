@@ -41,6 +41,15 @@ never starts without the door it was given. Unset the setting to go back to the 
 
 A `studio.json` that names `serverHooks` is accepted only when it names this same door; any other keeps Studio off.
 
+### Keep the door outside Studio's folders
+
+Keep the door module and the environment file outside every folder Studio shows in Files, and out of the agents' working folders.
+Studio never refuses an edit to them, because a refusal there would protect nothing: someone your door admits can type into an
+agent's terminal, or ask an agent, and agents work as the same user OpenRig runs as. So the boundary is where the files live. Put
+them where only the computer's operator can write: owned by root, or by OpenRig's user, in a folder no Studio root or agent folder
+includes. Changing them takes effect at Studio's next start, and so does an edit you didn't mean, so treat them as you would any
+setting that decides who gets in.
+
 ## Writing a door
 
 The default export is `install(ctx)`, which may be async. It returns admission:
