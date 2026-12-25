@@ -1098,3 +1098,18 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 openrig-shell[narrow] .v2a-chint{display:none}
 .v2a-cbar > .or-btn{flex:none}   /* the request's words keep one line; the line beside them wraps */
 @media (prefers-reduced-motion: reduce){ .v2a-composer .box.v2a-cbox{transition:none} }
+
+/* Type on a phone: the keys its keyboard lacks (term-keys.mjs), under the footer. Shown on a touch screen, and anywhere while the phone
+   keyboard is up, when it rides on top of the keyboard (--v2a-kb: the keyboard's height, from the visual viewport). Every key in view: on a
+   phone they wrap to two rows (one sideways-scrolling row hid the menu's digits past the edge). */
+.v2a-keys{display:none;flex-wrap:wrap;gap:4px;padding-top:8px}
+/* Only while the phone keyboard is up ([data-kb], or inside a fitted terminal): with it down the row would sit in the terminal's own box and
+   cover its last lines. Tapping the terminal brings the keyboard, and the row with it. */
+.v2a-keys[data-kb]{display:flex;position:fixed;left:0;right:0;bottom:var(--v2a-kb,0px);z-index:40;padding:6px 8px;background:var(--or-panel);box-shadow:inset 0 1px 0 var(--or-line)}
+/* Type on a phone with its keyboard up (term-keys.mjs fitToKeyboard): the whole terminal takes the part of the screen still in view
+   (--v2a-kbtop, --v2a-kbh), the key row at its foot, so the keyboard and the row never cover its bottom lines (where a menu is). Its box
+   gets shorter and the terminal's own fit keeps the cursor's row in view. After the phone and short-page frame rules, and above them. */
+:root .bigterm.v2a-term[data-kbfit]{position:fixed;left:0;right:0;top:var(--v2a-kbtop,0px);height:var(--v2a-kbh,100%);z-index:40;margin:0;padding:6px 8px;min-height:0;border-radius:0;box-shadow:none}
+.v2a-term[data-kbfit] .v2a-termbar{margin-bottom:4px}
+.v2a-term[data-kbfit] .in{padding-top:4px}
+.v2a-term[data-kbfit] .v2a-keys{display:flex;position:static;padding:6px 0 0;background:none;box-shadow:none}

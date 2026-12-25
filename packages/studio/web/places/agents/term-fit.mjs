@@ -41,6 +41,19 @@ export function fitTerminal({ width, cols, ratio = 0.6, height = 0, rows = 0, ro
   return { font: wide, bottom: wide > whole };
 }
 
+/**
+ * Where a terminal taller than its box scrolls to (its scrollTop, px) when the whole screen can't be shown: the cursor's row (where the
+ * agent takes input) and the two after it (Claude Code's status line), and on down to the screen's last row with text when that fits with
+ * the cursor's row still in view. Claude Code parks its cursor on a menu's chosen option, so "Esc to cancel" rows below it was cut off on a
+ * phone (a 24-row pane in a 198 px box at the 9 px floor). In a box too short for both, the cursor's own row wins: never past its top.
+ * `cursor` and `lastText` are screen rows (0-based; `lastText` -1 for none), `rowH` the drawn row height, `boxH` the box's visible height.
+ */
+export function scrollToKeep({ cursor, lastText = -1, rowH, boxH, maxScroll }) {
+  if (!(rowH > 0) || !(cursor >= 0)) return 0;
+  const bottom = Math.max(cursor + 3, lastText + 1) * rowH;
+  return Math.max(0, Math.min(maxScroll, cursor * rowH, bottom - boxH));
+}
+
 /** The font's cell width per pixel of font size, measured once in the browser (0.6 when it can't be measured). */
 export function charRatio(family = MONO, doc = globalThis.document) {
   try {

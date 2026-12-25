@@ -1,0 +1,318 @@
+// Fleet on a phone: an agent's terminal in Type has the keys a phone keyboard lacks (Esc, Tab, arrows, Ctrl-C, Enter, 1-4), each sent as
+// the same frame a computer's key sends; a digit typed at a numbered menu goes as a key, not as a paste; a character iOS Safari types that
+// xterm drops still goes; and the main Agents view has a search that works with the chips.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
+import { frameFor, termConnection } from "../web/places/agents/term-socket.mjs";
+import { KEY_ROW, KWORDS, keyRowTpl, wireKeyRow, typedFallback, keyboardGap, KEYBOARD_PX, followKeyboard, keyboardFit, fitToKeyboard, TOUCH_MEDIA, KB_TINY_PX } from "../web/places/agents/term-keys.mjs";
+import { terminal } from "../web/places/agents/index.mjs";
+import { buildModel, LWORDS, findRows, matcher, search } from "../web/places/agents/locations.mjs";
+import { agentsMain, shownRows, mainFindTpl, VWORDS, _setMainQuery } from "../web/places/agents/views.mjs";
+import { forgetMachines } from "../web/places/agents/machines.mjs";
+
+// ---- the digit at a numbered menu ------------------------------------------------------------------------------------------------------
+test("a lone digit goes as a key (Core pastes text, and a menu ignores a paste); a pasted number and letters stay text", () => {
+  for (const d of "0123456789") assert.deepEqual(frameFor(d), { type: "keys", keys: [d] }, `digit ${d}`);
+  assert.deepEqual(frameFor("42"), { type: "text", text: "42" }, "a pasted number is still a paste");
+  assert.deepEqual(frameFor("y"), { type: "text", text: "y" });
+  assert.deepEqual(frameFor("1\r"), { type: "text", text: "1\r" });
+  assert.deepEqual(frameFor("\x1b"), { type: "keys", keys: ["Escape"] }, "the named keys are as before");
+});
+
+// ---- the key row -------------------------------------------------------------------------------------------------------------------------
+test("the key row: Esc, Tab, the four arrows, Ctrl-C, Enter and 1-4, each as the frame a computer's key sends", () => {
+  const frames = Object.fromEntries(KEY_ROW.map((k) => [k.key, frameFor(k.data)]));
+  assert.deepEqual(KEY_ROW.map((k) => k.label), ["Esc", "Tab", "↑", "↓", "←", "→", "Ctrl-C", "Enter", "1", "2", "3", "4"]);
+  assert.deepEqual(frames, {
+    esc: { type: "keys", keys: ["Escape"] }, tab: { type: "keys", keys: ["Tab"] },
+    up: { type: "keys", keys: ["Up"] }, down: { type: "keys", keys: ["Down"] }, left: { type: "keys", keys: ["Left"] }, right: { type: "keys", keys: ["Right"] },
+    "ctrl-c": { type: "keys", keys: ["C-c"] }, enter: { type: "keys", keys: ["Enter"] },
+    1: { type: "keys", keys: ["1"] }, 2: { type: "keys", keys: ["2"] }, 3: { type: "keys", keys: ["3"] }, 4: { type: "keys", keys: ["4"] },
+  });
+});
+
+test("the key row is a labelled toolbar of buttons, each with a name a screen reader says", () => {
+  const h = toHtml(keyRowTpl());
+  assert.match(h, new RegExp(`^<div class="v2a-keys" role="toolbar" aria-label="${KWORDS.row}" data-term-keys>`));
+  assert.equal((h.match(/<button class="or-btn small v2a-key" type="button"/g) ?? []).length, 12);
+  for (const [key, name, label] of [["esc", "Escape", "Esc"], ["up", "Up arrow", "↑"], ["ctrl-c", "Control C", "Ctrl-C"], ["3", "3", "3"]])
+    assert.ok(h.includes(`data-term-key="${key}" aria-label="${name}">${label}</button>`), key);
+});
+
+/** A stand-in for the row: its listeners, and buttons that know their key and whether they're disabled. */
+function fakeRow() {
+  const on = {};
+  const button = (key, disabled = false) => ({ dataset: { termKey: key }, disabled, closest() { return this; } });
+  const ev = (target) => ({ target, prevented: false, preventDefault() { this.prevented = true; } });
+  return { on, button, ev, addEventListener: (type, fn) => { (on[type] ??= []).push(fn); }, fire(type, e) { for (const fn of on[type] ?? []) fn(e); return e; } };
+}
+
+test("a key sends on pointerdown and keeps the focus (default stopped); its click isn't a second press; a keyboard's click sends", () => {
+  const row = fakeRow(), sent = []; let t = 1000;
+  wireKeyRow(row, (d) => sent.push(d));
+  const down = row.fire("pointerdown", row.ev(row.button("up")));
+  assert.equal(down.prevented, true, "the terminal keeps the focus and the phone keyboard stays up");
+  assert.equal(row.fire("mousedown", row.ev(row.button("up"))).prevented, true, "the mouse event a press brings doesn't move the focus either");
+  t += 120; row.fire("click", row.ev(row.button("up")));
+  assert.deepEqual(sent, ["\x1b[A"], "one press, one key");
+  t += 5000; row.fire("click", row.ev(row.button("enter")));
+  assert.deepEqual(sent, ["\x1b[A", "\r"], "Tab to it and press Enter (or a screen reader's activation): it sends");
+  row.fire("pointerdown", row.ev(row.button("esc", true)));
+  assert.deepEqual(sent, ["\x1b[A", "\r"], "a disabled key (the terminal is down) sends nothing");
+  row.fire("pointerdown", row.ev({ closest: () => null }));
+  assert.equal(sent.length, 2, "a press between the keys is nothing");
+});
+
+test("a press held over a second still sends once (the guard is the press, not a timer); a cancelled press leaves no click to swallow", () => {
+  const row = fakeRow(), sent = [];
+  wireKeyRow(row, (d) => sent.push(d));
+  row.fire("pointerdown", row.ev(row.button("enter")));
+  row.fire("click", row.ev(row.button("enter")));   // its click, however late
+  assert.deepEqual(sent, ["\r"], "a held press is one key");
+  row.fire("pointerdown", row.ev(row.button("up")));
+  row.fire("pointercancel", {});                     // a scroll took the press
+  row.fire("click", row.ev(row.button("enter")));    // a later keyboard activation
+  assert.deepEqual(sent, ["\r", "\x1b[A", "\r"], "after a cancel, the next click is its own press");
+});
+
+test("the row rides on the phone keyboard: marked while it covers the screen, with its height", () => {
+  assert.equal(keyboardGap({ innerHeight: 844, vv: { height: 508, offsetTop: 0 } }), 336);
+  assert.equal(keyboardGap({ innerHeight: 844, vv: { height: 844, offsetTop: 0 } }), 0);
+  assert.equal(keyboardGap({ innerHeight: 844, vv: null }), 0);
+  const attrs = new Map(), style = new Map(), vvOn = {};
+  const row = { toggleAttribute: (n, on) => (on ? attrs.set(n, "") : attrs.delete(n)), style: { setProperty: (k, v) => style.set(k, v) } };
+  const vv = { height: 844, offsetTop: 0, addEventListener: (t, fn) => { vvOn[t] = fn; } };
+  followKeyboard(row, undefined, { innerHeight: 844, visualViewport: vv });
+  assert.equal(attrs.has("data-kb"), false, "no keyboard: in its place under the terminal");
+  vv.height = 844 - KEYBOARD_PX - 256; vvOn.resize();
+  assert.equal(attrs.has("data-kb"), true); assert.equal(style.get("--v2a-kb"), `${KEYBOARD_PX + 256}px`);
+  vv.height = 844; vvOn.resize(); assert.equal(attrs.has("data-kb"), false, "the keyboard went down");
+});
+
+// ---- the terminal above the phone keyboard -------------------------------------------------------------------------------------------
+test("with the keyboard up in Type on a phone, the terminal takes the part of the screen still in view; otherwise it stays in the page", () => {
+  const up = { height: 508, offsetTop: 0 }, phone = { innerHeight: 844, vv: up, typing: true, touch: true };
+  assert.deepEqual(keyboardFit(phone), { top: 0, height: 508 }, "844 tall, a 336 px keyboard: the top 508 px");
+  assert.deepEqual(keyboardFit({ ...phone, vv: { height: 420.4, offsetTop: 87.6 } }), { top: 88, height: 420 }, "iOS scrolled the page for the input: the visible part, wherever it is");
+  assert.equal(keyboardFit({ ...phone, typing: false }), null, "Watch: never");
+  assert.deepEqual(keyboardFit({ ...phone, touch: false }), { top: 0, height: 508 }, "the keyboard is the signal, not a touch media query (an iOS Simulator driven by a mouse reports a fine pointer)");
+  assert.equal(keyboardFit({ ...phone, innerHeight: 508 }), null, "a computer's window made short: innerHeight moves with the viewport, so no gap, never moved");
+  assert.equal(keyboardFit({ ...phone, vv: { height: 844, offsetTop: 0 } }), null, "no keyboard");
+  assert.equal(keyboardFit({ ...phone, vv: { height: 422, offsetTop: 0, scale: 2 } }), null, "a pinch-zoom (scale 2) shrinks the viewport too, but it is no keyboard");
+  assert.equal(keyboardGap({ innerHeight: 844, vv: { height: 422, offsetTop: 0, scale: 2 } }), 0, "and the key row isn't raised for it");
+  assert.deepEqual(keyboardFit({ ...phone, vv: { height: 508, offsetTop: 0, scale: 1 } }), { top: 0, height: 508 }, "the keyboard keeps scale 1");
+  assert.equal(keyboardFit({ ...phone, vv: { height: 844 - KEYBOARD_PX + 1, offsetTop: 0 } }), null, "less than a keyboard (the address bar moving)");
+  assert.equal(keyboardFit({ ...phone, vv: null }), null, "no visual viewport");
+});
+
+/** A terminal frame, a visual viewport whose events the test fires, and the settle timer the test runs. */
+function phoneKb({ typing = true, touch = true } = {}) {
+  const attrs = new Set(), style = new Map(), on = {}, timers = [], heard = [];
+  const frame = { toggleAttribute: (n, v) => (v ? attrs.add(n) : attrs.delete(n)), style: { setProperty: (k, v) => style.set(k, v), removeProperty: (k) => style.delete(k) } };
+  const vv = { height: 844, offsetTop: 0, addEventListener: (t, fn) => { (on[t] ??= []).push(fn); } };
+  const win = { innerHeight: 844, visualViewport: vv, matchMedia: (q) => ({ matches: q === TOUCH_MEDIA && touch }) };
+  const ac = new AbortController();
+  fitToKeyboard(frame, { typing, signal: ac.signal, win, onChange: (u) => heard.push(u), later: (fn) => { const t = { fn, live: true }; timers.push(t); return () => { t.live = false; }; } });
+  const fire = (type, h, top = 0) => { vv.height = h; vv.offsetTop = top; for (const fn of on[type] ?? []) fn(); };
+  const settle = () => { const due = timers.splice(0); for (const t of due) if (t.live) t.fn(); return due.filter((t) => t.live).length; };
+  return { attrs, style, on, heard, fire, settle, ac };
+}
+
+test("the keyboard comes up: after it settles the frame is pinned to the visible part; it goes down: the frame is back as it was", () => {
+  const k = phoneKb();
+  assert.equal(k.attrs.has("data-kbfit"), false, "no keyboard: in the page");
+  k.fire("resize", 700); k.fire("resize", 560); k.fire("resize", 508);   // the keyboard slides in over several events
+  assert.equal(k.attrs.has("data-kbfit"), false, "nothing moves while it's still sliding");
+  assert.equal(k.settle(), 1, "the events made one move, after the last");
+  assert.equal(k.attrs.has("data-kbfit"), true);
+  assert.equal(k.style.get("--v2a-kbtop"), "0px"); assert.equal(k.style.get("--v2a-kbh"), "508px");
+  assert.deepEqual(k.heard, [true], "told once that it came up (the view goes to the newest lines)");
+  k.fire("scroll", 508, 120); k.settle();
+  assert.equal(k.style.get("--v2a-kbtop"), "120px", "the page panned under the keyboard: it follows");
+  k.fire("resize", 844, 0); k.settle();
+  assert.equal(k.attrs.has("data-kbfit"), false, "the keyboard went down");
+  assert.equal(k.style.has("--v2a-kbtop") || k.style.has("--v2a-kbh"), false, "and nothing of the fit is left on the frame");
+  assert.deepEqual(k.heard, [true, false]);
+});
+
+test("a change of a few pixels while the keyboard is up doesn't move the terminal (no refit storm)", () => {
+  const k = phoneKb(); let writes = 0;
+  k.fire("resize", 508); k.settle();
+  const set = k.style.set.bind(k.style); k.style.set = (a, b) => { writes++; return set(a, b); };
+  k.fire("resize", 508 - (KB_TINY_PX - 1)); k.settle(); k.fire("scroll", 508, KB_TINY_PX - 1); k.settle();
+  assert.equal(writes, 0, "under KB_TINY_PX: left as it is");
+  assert.equal(k.style.get("--v2a-kbh"), "508px");
+  k.fire("resize", 508 - 44); k.settle();   // the suggestion bar came up: a real change
+  assert.equal(k.style.get("--v2a-kbh"), "464px");
+  assert.deepEqual(k.heard, [true], "still up: no second 'came up'");
+});
+
+test("in Watch the terminal never leaves the page; a closed tab leaves nothing pending", () => {
+  const watch = phoneKb({ typing: false });
+  assert.equal(watch.on.resize, undefined, "Watch: not even listening");
+  const k = phoneKb();
+  k.fire("resize", 508); k.ac.abort();
+  assert.equal(k.settle(), 0, "the pending move was let go with the tab");
+  assert.equal(k.attrs.has("data-kbfit"), false);
+});
+
+// ---- the connection's one door -----------------------------------------------------------------------------------------------------------
+function fakeTerm() {
+  let handler = null;
+  return { options: {}, focus() {}, blur() {}, write() {}, onData: (fn) => { handler = fn; }, type: (d) => handler?.(d) };
+}
+function fakeSocket() {
+  const s = { sent: [], readyState: 0, send: (d) => s.sent.push(JSON.parse(d)), close() { s.readyState = 3; } };
+  return s;
+}
+
+test("the key row and a dropped character go through the terminal's door: only in Type and while open, as xterm's own keys go", () => {
+  const term = fakeTerm(), ws = fakeSocket();
+  const conn = termConnection({ connect: () => ws, term, typing: true, onState: () => {} });
+  conn.input("\x1b"); assert.deepEqual(ws.sent, [], "nothing goes before the socket opens");
+  ws.readyState = 1; ws.onopen();
+  conn.input("\x1b"); conn.input("2"); term.type("\x1b[B");
+  assert.deepEqual(ws.sent, [{ type: "keys", keys: ["Escape"] }, { type: "keys", keys: ["2"] }, { type: "keys", keys: ["Down"] }]);
+  assert.equal(conn.typed, 1, "typed counts what xterm handed on, not the key row");
+  ws.onclose({ code: 1006, reason: "" }); conn.input("\r");
+  assert.equal(ws.sent.length, 3, "nothing goes once it's down, and nothing is kept for later");
+  const watch = fakeSocket(), wconn = termConnection({ connect: () => watch, term: fakeTerm(), typing: false, onState: () => {} });
+  watch.readyState = 1; watch.onopen(); wconn.input("\r");
+  assert.deepEqual(watch.sent, [], "Watch sends nothing, whatever asks");
+});
+
+// ---- the character iOS Safari types that xterm drops ---------------------------------------------------------------------------------
+/** A terminal's box with xterm's input inside it: listeners by phase; xterm's own handling runs at the target, between them. */
+function fakeBox() {
+  const textarea = { id: "xterm-helper-textarea" }, cap = {}, bub = {};
+  let xtermAt = {};
+  const later = [];
+  return {
+    textarea, later, xterm: (type, fn) => { xtermAt[type] = fn; },
+    addEventListener: (type, fn, o) => { ((o?.capture ? cap : bub)[type] ??= []).push(fn); },
+    fire(type, e = {}) { const ev = { target: textarea, ...e }; for (const fn of cap[type] ?? []) fn(ev); xtermAt[type]?.(ev); for (const fn of bub[type] ?? []) fn(ev); },
+    run() { while (later.length) later.shift()(); },
+  };
+}
+
+test("iOS Safari's order (keyCode 229, the input a task later): xterm sends nothing, so the character is sent once", () => {
+  const box = fakeBox(), sent = []; let count = 0;
+  typedFallback({ root: box, textarea: box.textarea, count: () => count, send: (d) => sent.push(d), later: (fn) => box.later.push(fn) });
+  box.fire("keydown", { keyCode: 229 }); box.run();   // xterm's own 0 ms look finds nothing yet
+  box.fire("input", { inputType: "insertText", data: "1" }); box.fire("keyup");
+  box.run();
+  assert.deepEqual(sent, ["1"]);
+});
+
+test("where xterm takes the key itself (a computer, Android's order, no keydown at all), nothing is sent twice", () => {
+  const box = fakeBox(), sent = []; let count = 0;
+  typedFallback({ root: box, textarea: box.textarea, count: () => count, send: (d) => sent.push(d), later: (fn) => box.later.push(fn) });
+  // A computer: xterm sends on the keydown and stops the input.
+  box.xterm("keydown", () => { count++; }); box.fire("keydown", { keyCode: 49 }); box.fire("keyup"); box.run();
+  // Android: keydown 229 sets xterm's 0 ms look, the input lands before it runs, and xterm's look sends it first.
+  box.xterm("keydown", () => { box.later.push(() => { count++; }); });
+  box.fire("keydown", { keyCode: 229 }); box.fire("input", { inputType: "insertText", data: "2" }); box.run(); box.fire("keyup");
+  // No keydown: xterm's own input handler sends it.
+  box.xterm("input", () => { count++; }); box.fire("input", { inputType: "insertText", data: "3" }); box.run();
+  assert.deepEqual(sent, [], "xterm sent each one");
+  assert.equal(count, 3);
+});
+
+test("composition, pastes and autocorrect are xterm's own; the fallback leaves them", () => {
+  const box = fakeBox(), sent = [];
+  typedFallback({ root: box, textarea: box.textarea, count: () => 0, send: (d) => sent.push(d), later: (fn) => box.later.push(fn) });
+  for (const e of [{ inputType: "insertCompositionText", data: "に" }, { inputType: "insertText", data: "x", isComposing: true }, { inputType: "insertFromPaste", data: "abc" },
+    { inputType: "insertReplacementText", data: "the" }, { inputType: "deleteContentBackward", data: null }]) { box.fire("keydown"); box.fire("input", e); box.run(); box.fire("keyup"); }
+  assert.deepEqual(sent, []);
+});
+
+// ---- the key row is Type's only ----------------------------------------------------------------------------------------------------------
+async function drawTerminal(mode) {
+  const el = fakeEl({ querySelector: () => null, querySelectorAll: () => [] }), ac = new AbortController();
+  // The terminal's own script never loads in node: the tab is drawn, then waits for it (and is let go).
+  globalThis.document ??= /** @type {any} */ ({ createElement: () => ({}), head: { append() {} }, addEventListener() {}, hidden: false });
+  const ctx = { store: { get: (k, d) => (k === "termMode" ? mode : d), set() {} }, go() {},
+    api: async () => ({ watch: true, type: true, ws: "/api/studio/agents/lead%40team/terminal/ws", text: "", geometry: { cols: 80, rows: 24 } }) };
+  terminal(el, { id: "lead@team", name: "lead", state: "running" }, ctx, ac.signal).catch(() => {});
+  await new Promise((r) => setTimeout(r, 20)); ac.abort();
+  return el.innerHTML;
+}
+
+test("the key row is drawn in Type only, never in Watch", async () => {
+  const type = await drawTerminal("type"), watch = await drawTerminal("watch");
+  assert.match(type, /data-wm="type" aria-pressed="true"/); assert.match(type, /data-term-keys/);
+  assert.match(watch, /data-wm="watch" aria-pressed="true"/); assert.doesNotMatch(watch, /data-term-keys|v2a-key/);
+});
+
+// ---- Agents search on a phone ------------------------------------------------------------------------------------------------------------
+const agent = (name, rig, extra = {}) => ({ id: `${name}@${rig}`, name, rig, pod: "dev", app: "codex", state: "running", capabilities: { conversation: true, terminal: true }, about: {}, ...extra });
+const ROSTER = [agent("ferry.lead", "voyage", { about: { activity: "working" } }), agent("ferry.check", "voyage"), agent("web-builder", "desk", { about: { activity: "working" } }), agent("scout", "research")];
+const model = () => buildModel({ hereName: "harbor-box", hereSub: LWORDS.hosted, agents: ROSTER, net: null, list: null });
+
+test("the search uses the sidebar's own matching (name or id, any case) and works with the chips", () => {
+  const all = model().rows, names = (rows) => rows.map((r) => r.name).sort();
+  assert.deepEqual(names(findRows(all, "FER")), ["ferry.check", "ferry.lead"]);
+  assert.deepEqual(names(findRows(all, "  voyage ")), ["ferry.check", "ferry.lead"], "the id holds the rig");
+  assert.equal(findRows(all, "").length, all.length, "nothing typed: everyone");
+  const both = shownRows(all, "fer", "working");
+  assert.deepEqual(names(both.found), ["ferry.check", "ferry.lead"], "the chips count what the search finds");
+  assert.deepEqual(names(both.rows), ["ferry.lead"], "search AND chip");
+  assert.deepEqual(names(shownRows(all, "", "working").rows), ["ferry.lead", "web-builder"], "a chip alone, as before");
+  // One matcher: the tree's search finds the same seats.
+  const seats = search(model(), "fer").filter((f) => f.type === "seat").map((f) => f.row.name).sort();
+  assert.deepEqual(seats, names(findRows(all, "fer")));
+  assert.equal(matcher("   "), null);
+});
+
+test("the search field is the kit's, on a phone only, said for a screen reader, with no autocorrect", () => {
+  const h = toHtml(mainFindTpl("fer", () => {}));
+  assert.match(h, /^<label class="or-search v2-mainfind v2-phone-only">/);
+  assert.match(h, new RegExp(`<input type="search" data-main-find placeholder="${VWORDS.find}" aria-label="${VWORDS.find}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">`));
+});
+
+async function drawMain(q, filter = "all") {
+  forgetMachines(); _setMainQuery(q);
+  const store = new Map([["filter", filter]]);
+  const ctx = { lead: "ferry.lead@voyage", workspace: "harbor-box", has: () => false, cloud: {}, live() {},
+    href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}` : "/"), store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
+    api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: structuredClone(ROSTER) } : p === "/api/places/machines/" ? { machines: [] }
+      : p === "/api/places/needs/items" ? { items: [] } : p.startsWith("/api/studio/agents/latest") ? { agents: [] } : {} };
+  const el = fakeEl({}), ac = new AbortController();
+  const p = agentsMain(el, { in: "", view: "cards", size: "" }, ctx, ac.signal);
+  await new Promise((r) => setTimeout(r, 20)); ac.abort(); await p.catch(() => {});
+  _setMainQuery("");
+  return el.innerHTML;
+}
+
+test("All agents on a phone: the locations fold into one row, so the agents show first; a pinned agent keeps its row", async () => {
+  const h = await drawMain("");
+  assert.match(h, /<details class="or-disclosure v2-places v2-phone-only"><summary><span class="or-tree-label">Locations<\/span><span class="or-tree-count">\d+<\/span>/, "folded, with its count");
+  assert.doesNotMatch(h, /data-key="all"|data-key="pinned"/, "the title says All agents, and only the lead is pinned (by default), which the Talk button already is");
+  assert.ok(h.indexOf("v2-places") < h.indexOf("v2-chips") && h.indexOf("v2-chips") < h.indexOf("or-agent-card"), "the fold, the chips, then the cards");
+  const { phoneTopTpl } = await import("../web/places/agents/views.mjs");
+  const loc = { key: "here", name: "harbor-box", kind: "here", rows: [], sub: "" };
+  const none = toHtml(phoneTopTpl([{ key: "all", count: 0 }, { key: "pinned", count: 0 }, { head: "Locations" }, { key: "add", label: "Add a location", href: "/agents/add-machine" }], { rows: [], locations: [loc] }, true, false, () => {}));
+  assert.match(none, /<details [^>]*\bopen\b/, "no agents yet: the rows stand open, adding is the thing to do"); assert.match(none, /data-key="add"/);
+  const pinned = toHtml(phoneTopTpl([{ key: "pinned", label: "Pinned", count: 2, href: "/agents?in=pinned" }, { head: "Locations" }], { rows: [{ needsMe: true, stuck: false }], locations: [loc] }, true, false, () => {}));
+  assert.match(pinned, /data-key="pinned"[\s\S]*<details/, "pinned agents keep their own row, above the fold"); assert.match(pinned, /<summary>[\s\S]*or-dot waiting[\s\S]*<\/summary>/, "what needs you inside shows on the folded row");
+  const css = readFileSync(new URL("../web/shell/studio.css", import.meta.url), "utf8");
+  assert.match(css, /openrig-shell\[narrow\] \.v2-chips\{flex-wrap:nowrap;overflow-x:auto/, "the chips keep to one line"); assert.match(css, /openrig-shell\[narrow\] \.v2-chips > \.v2-chip-zero\{display:none\}/);
+  assert.match(css, /\.v2-chips > \.or-chip\[aria-pressed="true"\]\{position:sticky;left:0;right:0/, "the picked chip stays in sight (dev1)");
+});
+
+test("the main view: the search above the chips; typing narrows the cards and the chips' counts; nothing found says what was typed", async () => {
+  const none = await drawMain("");
+  assert.match(none, /data-main-find[\s\S]*v2-drill[\s\S]*v2-chips/, "the search, then the levels, then the chips");
+  assert.match(none, /data-filter="all" aria-pressed="true">All <span class="or-chip-count">4<\/span>/);
+  const fer = await drawMain("fer");
+  assert.match(fer, /data-filter="all" aria-pressed="true">All <span class="or-chip-count">2<\/span>/, "the chips count what it finds");
+  assert.match(fer, /ferry\.lead/); assert.match(fer, /ferry\.check/); assert.doesNotMatch(fer, /web-builder|scout/);
+  assert.doesNotMatch(fer, /v2-drill/, "while it holds words, the levels give way to what it finds");
+  const working = await drawMain("fer", "working");
+  assert.match(working, /ferry\.lead/); assert.doesNotMatch(working, /ferry\.check/, "search AND chip");
+  const nothing = await drawMain("zzz");
+  assert.ok(nothing.includes(`<p class="v2-none" role="status" data-main-none>No agents match 'zzz'</p>`), "nothing found says what was typed");
+  assert.equal(VWORDS.noneFound("zzz"), "No agents match 'zzz'");
+});

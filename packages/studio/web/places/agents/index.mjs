@@ -23,8 +23,9 @@ import { networkAgentLink, networkAgentLinkHref } from "../../shell/crossing.mjs
 import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, NET_LOC, LWORDS, dayMonth, isUpkeepLine } from "./locations.mjs";
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
-import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
+import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE, scrollToKeep } from "./term-fit.mjs";
 import { termConnection, frameFor, sendKeysOnce, pressUnstick, interruptResting, INTERRUPT_REST_MS } from "./term-socket.mjs";
+import { keyRowTpl, wireKeyRow, followKeyboard, fitToKeyboard, typedFallback } from "./term-keys.mjs";
 import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
 import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
@@ -1322,9 +1323,10 @@ export const TWORDS = Object.freeze({
   live: "Live", watch: "Watch", type: "Type", mode: "Mode", noType: "Typing isn't available on this machine",
   started: (/** @type {string} */ t) => `started ${t}`,
   typing: (/** @type {string} */ name) => `You're typing into ${name}'s terminal.`,   // keys go straight to its terminal, so not 'typing to' (that reads like Talk)
-  // At a prompt, Claude Code keeps its message box active under the choices: a number typed there goes into the box, not the choice
-  // ("Send or clear your message to answer"), in any terminal. So the line says how to choose.
-  typingPrompt: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, use ↑ ↓ and Enter; a number types into its message box.`,
+  // A numbered menu takes a number as the choice, Claude Code's and Codex's alike: a typed digit goes as a key press (term-socket.mjs frameFor),
+  // and the phone's key row has 1-4. Only when a draft already sits in Claude Code's message box does a digit go there, and Claude Code then
+  // says so on its own screen ("Send or clear your message to answer").
+  typingMenu: (/** @type {string} */ name) => `You're typing into ${name}'s terminal. To choose, type or tap its number, or use ↑ ↓ and Enter.`,
   watching: "Watching. Choose Type to take part.",
   /** While it waits at a prompt: where to answer, and the same question's ref in Needs you when it has one. */
   answer: (/** @type {string} */ ref) => `Watching. Choose Type to answer in the terminal${ref ? `; the same question is ${ref} in Needs you` : ""}.`,
@@ -1332,7 +1334,7 @@ export const TWORDS = Object.freeze({
 });
 /** The footer's line in Watch or Type, from Core's state and Needs you's ref for its open question. @param {any} a */
 export function termLine(a, { typing = false, canType = false, ref = "" } = {}) {
-  if (typing) return atPermission(a) ? TWORDS.typingPrompt(a.name) : TWORDS.typing(a.name);
+  if (typing) return atPermission(a) ? TWORDS.typingMenu(a.name) : TWORDS.typing(a.name);
   if (!atPermission(a)) return TWORDS.watching;
   return canType ? TWORDS.answer(ref) : TWORDS.answerNoType(a.name, ref);
 }
@@ -1411,7 +1413,9 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const toType = () => choose("type");
   /** @type {Map<string, any> | null} */ let asks = null; let ref = "";
   const idle = () => termLine(a, { typing: mode === "type", canType: !!r.ws && !typingOff, ref });
-  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
+  render(html`<div class="bigterm v2a-term" style="flex:1;display:flex;flex-direction:column;min-height:0">${bar}<div style="flex:1;min-height:0;position:relative;display:flex;flex-direction:column"><div id="tv" class="tv" style="flex:1;min-height:0"></div><div id="tdown" role="alert" style="display:none;position:absolute;inset:0;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px;background:color-mix(in srgb,var(--term) 88%,transparent)"></div><div id="twatch" class="twatch" role="status" hidden></div></div><div class="in"><span id="tl" class=${mode === "type" ? "v2a-typing" : "v2a-watching"}>${idle()}</span><span id="tfit" class="v2a-fit" data-fit></span>${sizeNote}<span id="twide" class="v2a-watching" style="margin-left:auto" hidden>${TWORDS.wide}</span></div>${
+    // Type on a phone: Esc, Tab, the arrows, Ctrl-C, Enter and 1-4, which its keyboard lacks (./term-keys.mjs). Never in Watch.
+    mode === "type" && r.ws ? keyRowTpl() : nothing}${mode === "type" && r.ws && !paired ? html`<form id="tcompose" class="row v2a-compose" style="gap:6px;align-items:flex-end" aria-label=${COMPOSER_WORDS.label}><textarea id="tcbox" rows="1" style="flex:1;min-height:40px;font-size:16px" placeholder=${COMPOSER_WORDS.placeholder} data-compose-box></textarea><label class="or-btn small" data-compose-picture>${COMPOSER_WORDS.picture}<input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden id="tcfile"></label><button class="or-btn small primary" type="submit" data-compose-send>${COMPOSER_WORDS.send}</button></form><p id="tcsaid" class="lab lab2" role="status" style="margin:4px 0 0"></p>` : nothing}</div>`, mount(el));
   el.querySelectorAll("[data-wm]").forEach((b) => b.onclick = () => choose(String(b.dataset.wm)));
   const tv = el.querySelector("#tv"), tl = el.querySelector("#tl");
   // The LIVE line and the footer follow Core's state (a prompt answered: never 'waiting' after the answer) and Needs you's ref. The footer
@@ -1461,9 +1465,11 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const keepCursor = () => {
       if (!anchored) return;
       const h = screenH() / term.rows; if (!(h > 0)) return;
-      const y = term.buffer.active.cursorY, below = (y + 3) * h;   // the cursor's row and the two after it (Claude Code's status line)
-      // In a box too short for all three, the cursor's own row wins: never scroll past its top.
-      tv.scrollTop = Math.max(0, Math.min(tv.scrollHeight - tv.clientHeight, y * h, below - tv.clientHeight));
+      // Text below the cursor stays in view too when it fits (a menu's "Esc to cancel" under the chosen option): scrollToKeep.
+      const b = term.buffer.active, y = b.cursorY;
+      let lastText = -1;
+      for (let i = term.rows - 1; i > y + 2; i--) if (b.getLine(b.baseY + i)?.translateToString(true).trim()) { lastText = i; break; }
+      tv.scrollTop = scrollToKeep({ cursor: y, lastText, rowH: h, boxH: tv.clientHeight, maxScroll: tv.scrollHeight - tv.clientHeight });
     };
     const refit = () => {
       const f = fitOf(term.cols, term.rows);
@@ -1508,6 +1514,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     // Input only into an OPEN socket (./term-socket.mjs). Down: the terminal takes no input, and the overlay says so with Reconnect. A
     // new socket after a drop; after a reconnect that never opened, a reload. The reload is the person's own click, so it can't loop.
     const tdown = el.querySelector("#tdown"), typing = mode === "type";
+    const keysRow = typing ? el.querySelector("[data-term-keys]") : null;
     let quietTried = false;   // the one quiet reconnect this mount gets after the broker race (one-shot, not rate-limited)
     const conn = termConnection({
       // A paired agent's pane isn't on this machine, so its size comes in the socket: Core sends a geometry frame to a socket opened with
@@ -1519,6 +1526,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       onState: (s, info) => {
         if (signal.aborted || !tdown) return;
         open = s === "open"; live();
+        keysRow?.querySelectorAll("button").forEach((/** @type {any} */ b) => { b.disabled = !open; });   // a key does nothing while it's down
         if (s !== "down") { tdown.style.display = "none"; render(nothing, tdown); tl.textContent = s === "open" ? idle() : TERM_DOWN.connecting(a.name); return; }
         // Down: the overlay says what happened, once (the footer used to say "<agent> isn't running." again under it).
         tl.textContent = "";
@@ -1540,6 +1548,19 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         tdown.style.display = "flex";
       },
     });
+    if (typing) {
+      // The key row sends through the terminal's own door (only while it's open), and rides on top of the phone keyboard.
+      wireKeyRow(keysRow, (d) => conn.input(d), signal);
+      followKeyboard(keysRow, signal);
+      // The keyboard and the key row covered most of the terminal on a phone, menu and all: while the keyboard is up, the whole terminal
+      // takes the part of the screen still in view (its ResizeObserver refits the font and keeps the cursor's row in view), and the view
+      // goes to the newest lines, where the prompt is. That moves only this page's frame; the agent's pane keeps its size (Fit to my phone,
+      // below, is the person's explicit resize of the pane).
+      fitToKeyboard(el.querySelector(".v2a-term"), { typing, signal, onChange: (up) => { if (up) term.scrollToBottom(); } });
+      // A phone's character that xterm drops (iOS Safari's keyCode 229 order) still goes; no suggestion bar fills xterm's input.
+      term.textarea?.setAttribute("autocomplete", "off");
+      typedFallback({ root: tv, textarea: term.textarea, count: () => conn.typed, send: (d) => conn.input(d), signal });
+    }
     // Fit to my phone (./term-fit-phone.mjs): offered while typing; whoever holds it is shown to every viewer, with a way to give it back.
     const tfit = el.querySelector("#tfit");
     const lease = fitLease({ send: (frame) => conn.send(frame) });

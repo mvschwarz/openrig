@@ -11,11 +11,16 @@
 
 import { fitFrame } from "./term-fit-phone.mjs";
 import { notWaitingNow } from "./term-composer.mjs";
+import { KEY_ROW } from "./term-keys.mjs";
 
 // Keys Core's terminal takes by name (tmux key names); everything else goes as literal text.
 const NAMED = { "\r": "Enter", "\x7f": "BSpace", "\t": "Tab", "\x1b": "Escape", "\x03": "C-c", "\x04": "C-d", "\x1a": "C-z", "\x0c": "C-l",
   "\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left", "\x1b[H": "Home", "\x1b[F": "End", "\x1b[3~": "DC", "\x1b[5~": "PPage", "\x1b[6~": "NPage" };
-export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : { type: "text", text: data };
+// A lone digit goes as a key too (tmux's name for it is the digit). Core puts text into the pane as a bracketed paste, and a full-screen
+// agent reads a paste as a paste, not a key press: a digit typed at a numbered menu went in as a pasted "1" and the menu ignored it. As a key
+// it selects, as it does in a real terminal. One keystroke is one onData, so a typed digit is always lone; a pasted number ("42") stays text.
+const DIGIT = /^[0-9]$/;
+export const frameFor = (data) => NAMED[data] ? { type: "keys", keys: [NAMED[data]] } : DIGIT.test(data) ? { type: "keys", keys: [data] } : { type: "text", text: data };
 
 const OPEN = 1;
 
@@ -60,13 +65,20 @@ export function termConnection({ connect, term, typing, onState, onGeometry = nu
     ws.onerror = () => { if (my === gen) down({ error: true, code: 0, reason: "" }); };
   };
   // Input only while THIS socket is open; never buffered (xterm doesn't fire onData while stdin is disabled, and this checks again).
-  if (typing) term.onData((d) => { if (state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frameFor(d))); });
+  // The phone's key row and the characters a phone's keyboard got past xterm (./term-keys.mjs) come in through the same door (input), so
+  // they follow the same rule. typed: how many times xterm handed input on (typedFallback tells from it whether xterm took a character).
+  let typed = 0;
+  const input = (/** @type {string} */ d) => { if (typing && state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frameFor(d))); };
+  if (typing) term.onData((d) => { typed++; input(d); });
   open();
   return {
     /** A new socket (the old one, if any, is let go first and can't change the state any more). */
     reconnect() { const old = ws; gen++; try { old?.close(); } catch { /* closed */ } open(); },
     /** A control frame (Fit to my phone's fit, renew and release), only into an OPEN socket; never buffered. */
     send(frame) { if (state === "open" && ws?.readyState === OPEN) ws.send(JSON.stringify(frame)); },
+    /** Input from outside xterm (the key row, a character xterm dropped): sent as xterm's own would be, only in Type and while open. */
+    input,
+    get typed() { return typed; },
     /** The tab is going away: let the socket go quietly. */
     close() { gen++; try { ws?.close(); } catch { /* closed */ } },
     get state() { return state; },
@@ -110,7 +122,9 @@ export const interruptResting = (/** @type {number | undefined} */ at, now = Dat
 
 /** The keys the conversation page's unstick buttons send: clear a menu (Escape), choose an option (1-4), or
  *  interrupt what the agent is doing (C-c, Ctrl-C). An interrupt is a key, never a stop of the seat: the agent keeps running. */
-export const UNSTICK_KEYS = Object.freeze({ escape: ["Escape"], "1": ["1"], "2": ["2"], "3": ["3"], "4": ["4"], interrupt: ["C-c"] });
+// The same keys as the terminal's phone row (term-keys.mjs KEY_ROW), named the way that row's keys go to Core (frameFor), so the two can't differ.
+const rowKeys = (/** @type {string} */ k) => frameFor(/** @type {any} */ (KEY_ROW.find((x) => x.key === k)).data).keys;
+export const UNSTICK_KEYS = Object.freeze({ escape: rowKeys("esc"), "1": rowKeys("1"), "2": rowKeys("2"), "3": rowKeys("3"), "4": rowKeys("4"), interrupt: rowKeys("ctrl-c") });
 
 /**
  * Send keys through the terminal's own input path, Type mode's socket (Core's humanInput typing guard applies, as it does to a person
