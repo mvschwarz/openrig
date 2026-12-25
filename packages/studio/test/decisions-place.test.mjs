@@ -686,3 +686,24 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
+
+test("Already done on a Decide card records the person's 'Already done.' and writes no Decisions record: it isn't a decision", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const items = await call(needs, core.d, cfg, { p: "/items" });
+  const it = items.body.items.find((i) => i.id === ASK);
+  // The page sends what the card showed, as for any quick answer; the server keeps the words its own and records nothing in Decisions.
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, already: true, text: "anything the page sent", operationId: "op-already-0001", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(r.code, 200, JSON.stringify(r.body)); assert.equal(r.body.outcome, "recorded");
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0, "no decision record");
+});
+
+test("a card of steps (each question has a 'done' option) writes no Decisions record when its last step is ticked: steps aren't decisions", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  core.rows.set(ASK, { ...core.rows.get(ASK), humanQuestions: [{ id: "nas", question: "Connect the NAS", options: [{ id: "done", label: "Done" }, { id: "not-yet", label: "Not yet" }] }] });
+  const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+  const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { nas: "done" }, operationId: "op-steps-0001", viewKey: "maya", decision: { kind: "one-time" } } });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  assert.equal(r.body.decision, undefined); assert.equal(r.body.decisionWhy, undefined);
+  assert.equal(core.stream.filter((s) => (s.hintTags ?? []).includes("decision")).length, 0);
+});
