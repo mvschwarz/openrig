@@ -75,6 +75,9 @@ interface BridgeReceipt {
   /** An automatic delivery (a queue wake that wasn't sent explicitly): a rig's delivery drain holds it, as it holds the
    *  typed path's. A direct send isn't automatic, and passes a drain as a typed direct send does. */
   automatic?: boolean;
+  /** Any queue wake, explicit (drain-exempt) ones too: its row's wake ladder sends it again, so a typed fallback that wrote
+   *  nothing doesn't keep it. */
+  queueWake?: boolean;
   /** OpenRig's automatic retry of a message held for a draft (#3991): a drain holds it too, as its pass does on the typed
    *  path. It isn't a queue wake, so it doesn't end when a queue row is claimed, closed or moved. */
   heldRetry?: boolean;
@@ -85,7 +88,7 @@ interface BridgeReceipt {
   ackedAt?: string;
 }
 interface QueuedRow { outboxId: string; body: string; senderSession: string; sessionName: string; auditPointer: string | null; queuedAt: string;
-  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; heldRetry: boolean }
+  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; queueWake: boolean; heldRetry: boolean }
 
 export type HookBridgeEvent = Extract<RigEvent, { type: `transport.hook_bridge_${string}` }>;
 
@@ -263,7 +266,8 @@ export class HookBridge {
     const outbox = new OutboxHandler(this.db);
     const queuedAt = new Date(this.now()).toISOString();
     const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt, ...(opts.admission ? { admission: opts.admission } : {}),
-      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.retryAdmission ? { heldRetry: true } : {}) };
+      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.queueWake ? { queueWake: true } : {}),
+      ...(opts.retryAdmission ? { heldRetry: true } : {}) };
     // An id already settled (delivered, failed, held elsewhere) isn't queued again, and isn't reported queued: null, and
     // nothing changed, so the send takes the path a reused id takes without the bridge.
     const settled = this.db.prepare("SELECT 1 FROM outbox_entries WHERE outbox_id = ? AND delivery_state NOT IN ('pending', 'sending')");
@@ -294,7 +298,7 @@ export class HookBridge {
       const receipt = JSON.parse(r.guard_delivery) as BridgeReceipt;
       return { outboxId: r.outbox_id, body: r.body, senderSession: r.sender_session, sessionName: r.destination_session, auditPointer: r.audit_pointer, queuedAt: receipt.queuedAt,
         occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
-        heldRetry: receipt.heldRetry === true };
+        queueWake: receipt.queueWake === true || receipt.automatic === true, heldRetry: receipt.heldRetry === true };
     });
   }
 
@@ -402,7 +406,8 @@ export class HookBridge {
    *  queue marker); false when anything else settled or took it. */
   requeue(nodeId: string, sessionName: string, row: QueuedRow, reason: string): boolean {
     const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt: row.queuedAt,
-      ...(row.admission ? { admission: row.admission } : {}), ...(row.automatic ? { automatic: true } : {}), ...(row.heldRetry ? { heldRetry: true } : {}) };
+      ...(row.admission ? { admission: row.admission } : {}), ...(row.automatic ? { automatic: true } : {}), ...(row.queueWake ? { queueWake: true } : {}),
+      ...(row.heldRetry ? { heldRetry: true } : {}) };
     const requeued = this.db.prepare(`UPDATE outbox_entries SET guard_delivery = ?
       WHERE outbox_id = ? AND delivery_state = 'sending' AND guard_delivery IS NULL`).run(JSON.stringify(receipt), row.outboxId).changes === 1;
     if (requeued) this.deps.emit?.({ type: "transport.hook_bridge_fallback", nodeId, sessionName, outboxIds: [row.outboxId], reason: `kept for the bridge: ${reason}` });

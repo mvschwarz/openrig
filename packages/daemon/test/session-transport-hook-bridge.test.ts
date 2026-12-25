@@ -312,6 +312,24 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.bridge.queued(s.nodeId)).toEqual([]);
   });
 
+  // An explicit notification is a queue wake sent drain-exempt (not "automatic" for the drain): its ladder sends it again
+  // too, so it isn't kept either.
+  it("ends an explicit (drain-exempt) queue wake whose typed fallback met a frozen tmux as today", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nexplicit notice\n---", { actorSession: "peer@team", queueWake: true, drainExempt: true } as never);
+    const id = queued.outboxIds![0]!;
+    expect(queued.outcome).toBe("bridged");
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async () => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return notAnswering(s.sessionName) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("failed");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
   it("ends a handed-back message whose write may have happened as today, not queued again", async () => {
     const s = await seat();
     s.optInAndArm();

@@ -3667,10 +3667,10 @@ export class SessionTransport {
         if (result.reason === "delivery_drain_held") continue;
         // The seat's tmux server didn't answer, and nothing was typed: a plain message stays the bridge's (put back if the
         // handback had taken it), for a later turn boundary or sweep to deliver once, with every check. A queue wake isn't
-        // kept (the wake ladder sends it again), nor a watchdog duty (its own receipt retries it, and never late). The seat's
+        // kept, an explicit (drain-exempt) one included (the wake ladder sends it again), nor a watchdog duty (its own receipt retries it, and never late). The seat's
         // loop stops, so nothing behind it overtakes it.
         if (result.reason === "tmux_unavailable" && result.sent === false && result.inputPhase === "not_reached"
-          && !row.automatic && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)
+          && !row.queueWake && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)
           && (bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
             || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed"))) break;
         // Its wake no longer applies: ended not delivered at the handback.
