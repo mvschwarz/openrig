@@ -18,6 +18,7 @@ import { readNamedSessionPid } from "../adapters/session-pane-lookup.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { readNativeProcessLaunches, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { runsClaude } from "./claude-restart-in-place.js";
+import { commandNamesClaude, processArgv } from "./native-process-lineage.js";
 import { getNodeInventoryForAllRigs } from "./node-inventory.js";
 import { readProcessTable, type ProcessTableRow } from "./process-table.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -55,14 +56,26 @@ const AGENT_NAMED_RUNTIMES = new Set(["claude-code", "codex"]);
 
 /** Whether a process is the seat's agent, for a runtime OpenRig can tell by its process. A Claude Code seat's is a process
  *  whose own executable is Claude, as the in-place Claude restart tells a Claude from its children (runsClaude): argv[0]
- *  names `claude` or the native installer's versioned file, or node's script is the npm package's cli.js; a process whose
- *  arguments merely mention claude isn't it. A Codex seat's is the process the OS names exactly `codex`, as the native
- *  lineage takes Codex's own process; a `codex-helper`, or node running Codex's launcher script, isn't it. */
+ *  names `claude` or the native installer's versioned file, or node's script is the npm package's cli.js; or node running
+ *  Claude itself in a form that rule doesn't take (nodeRunsClaude). A process whose arguments merely mention claude isn't
+ *  it. A Codex seat's is the process the OS names exactly `codex`, as the native lineage takes Codex's own process; a
+ *  `codex-helper`, or node running Codex's launcher script, isn't it. */
 function isRuntimeAgent(row: ProcessTableRow | undefined, runtime: string | null): boolean {
   if (!row) return false;
-  if (runtime === "claude-code") return runsClaude(row);
+  if (runtime === "claude-code") return runsClaude(row) || nodeRunsClaude(row);
   if (runtime === "codex") return row.executableName === "codex";
   return false;
+}
+
+/** node running Claude Code itself in the two forms runsClaude doesn't take: npm's `claude` bin link as node's script
+ *  (`node /usr/local/bin/claude --resume …`, as a `#!/usr/bin/env node` link runs), and Claude Code's entry script under a
+ *  node the OS doesn't name `node` (on Linux, Node 24 can name it MainThread). So node is read from argv[0] and its
+ *  script from argv[1]; a helper that names claude only in a later argument isn't it. */
+function nodeRunsClaude(row: ProcessTableRow): boolean {
+  const argv = processArgv(row.command);
+  const script = argv[1] ?? "";
+  return (argv[0] ?? "").split("/").pop() === "node"
+    && (/(?:^|\/)(?:@anthropic-ai\/)?claude-code\/cli\.m?js$/.test(script) || commandNamesClaude(script));
 }
 
 /** The pane's descendants that `take` accepts, nearest first (breadth-first), up to `limit`. */

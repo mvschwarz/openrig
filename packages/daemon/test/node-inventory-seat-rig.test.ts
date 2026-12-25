@@ -328,6 +328,30 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     expect(sessions.claudeLaunch(live.session.id)).toMatchObject({ pid: 4242, rigCli: OLD });
   });
 
+  it("takes node running Claude itself: npm's claude bin link as its script, or Claude Code's entry script under a node the OS names MainThread", async () => {
+    const { OLD, NEW, link, oldBinRig } = installs();
+    const oldLink = link(OLD);
+    const newLink = link(NEW);
+    const { sessions, live, bare } = rigWithSeats({ OLD, oldBinRig });
+    const { bySeat, read } = await liveReport(sessions, {
+      panes: { "dev-live@team": 100, "dev-bare@team": 200 },
+      rows: [
+        // A helper the pane's shell started first, then the seat's Claude, run by node through npm's bin link.
+        proc(100, 1, "zsh", "-zsh"), proc(150, 100, "node", "node /opt/tools/watch.js"),
+        proc(4242, 100, "node", "node /usr/local/bin/claude --resume t"),
+        // Claude Code's entry script, under a node the OS names MainThread (Linux, Node 24).
+        proc(200, 1, "bash", "-bash"),
+        proc(4343, 200, "MainThread", "node /opt/tools/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume u"),
+      ],
+      environments: { 150: { PATH: path.dirname(newLink) }, 4242: { PATH: path.dirname(oldLink) }, 4343: { PATH: path.dirname(oldLink) } },
+    });
+    expect(bySeat.get("dev-live@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
+    expect(bySeat.get("dev-bare@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
+    expect(read).not.toContain(150);
+    expect(sessions.claudeLaunch(live.session.id)).toMatchObject({ pid: 4242, rigCli: OLD });
+    expect(sessions.claudeLaunch(bare.session.id)).toMatchObject({ pid: 4343, rigCli: OLD });
+  });
+
   it("is unknown, and adds nothing to the record, when the agent's pid is another process's after its environment was read", async () => {
     const { OLD, link, oldBinRig } = installs();
     const oldLink = link(OLD);
