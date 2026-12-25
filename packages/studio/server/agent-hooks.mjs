@@ -33,12 +33,12 @@
 //
 // When the socket can't be made (its folder fails the check, its path is too long or taken by something that isn't a socket), one
 // boot log line says why and the runtime runs on with the door alone: people are unaffected, and an agent finds no apps to open.
-import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { AGENT_SEAT, prepareLocalSocket } from "./local-socket.mjs";
+import { studioServer } from "./http-server.mjs";
 
 export const DOOR_ENV = "OPENRIG_STUDIO_DOOR";
 export const SOCKET_ENV = "OPENRIG_STUDIO_AGENT_APPS_SOCKET";
@@ -119,7 +119,7 @@ export async function listenAgentSocket(sock, { route, log, home = homedir() }) 
     if (typeof sock !== "string" || !path.isAbsolute(sock) || Buffer.byteLength(sock) > SOCKET_MAX_BYTES) throw new Error(`the agent socket path isn't an absolute path of at most ${SOCKET_MAX_BYTES} bytes`);
     prepareLocalSocket(sock, { home });
   } catch (e) { log(`agents: no agent socket (${/** @type {any} */ (e)?.message ?? e}); agents find no apps here`); return null; }
-  const server = http.createServer(agentHandler(route));
+  const server = studioServer(agentHandler(route));   // the same header handling as every Studio server
   server.on("upgrade", (_req, socket) => { try { socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } });
   server.on("clientError", (_e, socket) => { try { socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } });
   const ok = await new Promise((resolve) => {
