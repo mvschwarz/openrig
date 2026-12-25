@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ClaudeCodeAdapter, replaceClaudeFragment } from "../src/adapters/claude-code-adapter.js";
+import { ClaudeCodeAdapter, ReadOnlyFragmentTargetError, replaceClaudeFragment } from "../src/adapters/claude-code-adapter.js";
 import { replaceFile } from "../src/adapters/replace-file.js";
 import { isClaudeFragmentEntry, type ProjectionPlan } from "../src/domain/projection-planner.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
@@ -27,7 +27,7 @@ afterEach(() => {
   for (const db of dbs.splice(0)) db.close();
   // Give back write and read permission so the temp seat can be removed.
   for (const root of roots.splice(0)) {
-    for (const rel of ["seat/.claude/settings.local.json", "seat/.mcp.json"]) { try { fs.chmodSync(nodePath.join(root, rel), 0o700); } catch { /* absent */ } }
+    for (const rel of ["seat", "seat/.claude", "seat/.claude/settings.local.json", "seat/.mcp.json"]) { try { fs.chmodSync(nodePath.join(root, rel), 0o700); } catch { /* absent */ } }
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -56,6 +56,7 @@ function seat(target: (typeof TARGETS)[number], existing: string | null, fragmen
     exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile,
     regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
     replaceFragment: replaceClaudeFragment,
+    statMode: (p: string) => fs.statSync(p).mode,
     homedir: nodePath.join(root, "home"),
   };
   const written = new Map<string, string>();
@@ -353,10 +354,82 @@ describe.skipIf(process.getuid?.() === 0)("a read-only project file is left as i
       expect(JSON.parse(s.read()!)).toMatchObject({ owner_note: "keep me", [target.key]: { changed: true } });
     });
   }
+
+  for (const target of TARGETS) {
+    it(`${target.rel}: writable target inside a read-only parent directory reports safe-replacement failure, not read-only target`, async () => {
+      const s = seat(target, '{ "owner_note": "keep me" }');
+      const entries = s.plan.entries.filter(isClaudeFragmentEntry);
+      await s.adapter.project(s.plan, s.binding);
+      const locked = s.read()!;
+      const parentDir = nodePath.dirname(s.targetPath);
+      fs.chmodSync(s.targetPath, 0o644);
+      fs.chmodSync(parentDir, 0o555);
+      const before = snapshot(s.targetPath);
+      fs.writeFileSync(s.fragmentPath, JSON.stringify({ [target.key]: { changed: true } }));
+
+      const result = s.adapter.refreshRuntimeFragments(entries, s.binding);
+      expect(result).toMatchObject({
+        projected: [], skipped: ["spec-fragment"], failed: [],
+        warnings: [expect.stringContaining("couldn't be written safely")],
+      });
+      expect(result.warnings?.[0]).not.toContain("it is read-only");
+      expect(snapshot(s.targetPath)).toEqual(before);
+      expect(s.read()).toBe(locked);
+
+      fs.chmodSync(parentDir, 0o700);
+      expect(s.adapter.refreshRuntimeFragments(entries, s.binding)).toMatchObject({ projected: ["spec-fragment"], skipped: [], failed: [] });
+      expect(JSON.parse(s.read()!)).toMatchObject({ owner_note: "keep me", [target.key]: { changed: true } });
+    });
+  }
 });
 
-describe("read-only mount and immutable write errors (EROFS / EPERM)", () => {
-  for (const target of TARGETS) for (const code of ["EROFS", "EPERM"] as const) {
+describe("mode-bit read-only guard works regardless of caller UID (including root)", () => {
+  for (const target of TARGETS) for (const [label, mode] of [["mode 0444", 0o444], ["mode 0400", 0o400]] as const) {
+    it(`${target.rel} with ${label}: merge, fallback refresh, and replaceClaudeFragment refuse before writing`, async () => {
+      const original = '{ "owner_note": "managed" }\n';
+      const s = seat(target, original);
+      fs.chmodSync(s.targetPath, mode);
+      const before = snapshot(s.targetPath);
+      const writeFile = vi.fn();
+      const recorded: string[] = [];
+      const adapter = new ClaudeCodeAdapter({
+        tmux: {} as TmuxAdapter,
+        fsOps: {
+          readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+          writeFile,
+          exists: (p: string) => fs.existsSync(p),
+          mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
+          copyFile: replaceFile,
+          statMode: (p: string) => fs.statSync(p).mode,
+        },
+        recordProjection: (p: string) => { recorded.push(p); },
+      });
+
+      const projection = await adapter.project(s.plan, s.binding);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(projection.failed).toEqual([]);
+      expect(projection.skipped).toContain("spec-fragment");
+      expect(projection.warnings).toEqual([`Left ${s.targetPath} as it is: it is read-only. The fragment ${s.fragmentPath} wasn't applied; ${SENTENCE}`]);
+      expect(recorded).toEqual([]);
+
+      const refresh = adapter.refreshRuntimeFragments(s.plan.entries.filter(isClaudeFragmentEntry), s.binding);
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(refresh).toMatchObject({
+        projected: [], skipped: ["spec-fragment"], failed: [],
+        warnings: [expect.stringContaining("it is read-only")],
+      });
+      expect(recorded).toEqual([]);
+
+      expect(() => replaceClaudeFragment(s.targetPath, '{"changed":true}', original, s.cwd)).toThrow(ReadOnlyFragmentTargetError);
+      expect(snapshot(s.targetPath)).toEqual(before);
+      expect(s.read()).toBe(original);
+      expect(fs.readdirSync(nodePath.dirname(s.targetPath)).filter(name => name.startsWith(".openrig-fragment-"))).toEqual([]);
+    });
+  }
+});
+
+describe("read-only mount, permission, and immutable write errors (EACCES / EROFS / EPERM)", () => {
+  for (const target of TARGETS) for (const code of ["EACCES", "EROFS", "EPERM"] as const) {
     it(`${target.rel}: existing target throwing ${code} is skipped with a read-only warning and never recorded`, async () => {
       const s = seat(target, '{ "owner_note": "managed" }');
       const recorded: string[] = [];
@@ -389,16 +462,31 @@ describe("read-only mount and immutable write errors (EROFS / EPERM)", () => {
       });
       expect(recorded).toEqual([]);
 
-      const adapterWithReplace = new ClaudeCodeAdapter({
+      const adapterWithTargetReadOnlyReplace = new ClaudeCodeAdapter({
         tmux: {} as TmuxAdapter,
-        fsOps: { ...baseFsOps, replaceFragment: (p: string) => { throw errnoError(code, `read-only target ${p}`); } },
+        fsOps: { ...baseFsOps, replaceFragment: (p: string) => { throw new ReadOnlyFragmentTargetError(code, p); } },
         recordProjection: (p: string) => { recorded.push(p); },
       });
-      const refreshReplace = adapterWithReplace.refreshRuntimeFragments(entries, s.binding);
+      const refreshReplace = adapterWithTargetReadOnlyReplace.refreshRuntimeFragments(entries, s.binding);
       expect(refreshReplace).toMatchObject({
         projected: [], skipped: ["spec-fragment"], failed: [],
         warnings: [expect.stringContaining("it is read-only")],
       });
+      expect(recorded).toEqual([]);
+
+      // Staging/directory errors from replaceFragment (plain errno, not ReadOnlyFragmentTargetError) must keep the
+      // generic safe-replacement warning rather than blaming the target file.
+      const adapterWithStagingError = new ClaudeCodeAdapter({
+        tmux: {} as TmuxAdapter,
+        fsOps: { ...baseFsOps, replaceFragment: (p: string) => { throw errnoError(code, `cannot stage beside ${p}`); } },
+        recordProjection: (p: string) => { recorded.push(p); },
+      });
+      const refreshStaging = adapterWithStagingError.refreshRuntimeFragments(entries, s.binding);
+      expect(refreshStaging).toMatchObject({
+        projected: [], skipped: ["spec-fragment"], failed: [],
+        warnings: [expect.stringContaining("couldn't be written safely")],
+      });
+      expect(refreshStaging.warnings?.[0]).not.toContain("it is read-only");
       expect(recorded).toEqual([]);
     });
   }
