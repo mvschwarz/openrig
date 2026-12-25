@@ -82,8 +82,7 @@ When a team seat brings you a choice that is the person's (a row to you, or a me
 `rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
 adding the seat's options with `--human-questions-file` when it gave some. The seat's row is what they judge the
 question by, and an ask to `human@host` isn't taken without it. Their address is their
-`<id>@external` when they're registered: `rig gateway human list` lists them (a new kernel registers its owner as
-`owner`, so usually `owner@external`); only when nobody is listed, `human@host`. Hold the seat's row on it
+`<id>@external` when they're registered: `rig gateway human list` lists them (Studio registers this machine's person as owner when it starts, so it's usually owner@external); only when nobody is listed, `human@host`. Hold the seat's row on it
 (`rig queue block <seat's row> --on <ask id>`), and tell them here, in these words:
 "<agent> has a question for you: <the question in one line>. It's waiting in Needs you in Studio
 (<Studio's address>/needs), or you can answer here." Studio's address comes from `rig ui open --json` (a plain `rig` command that opens nothing).
