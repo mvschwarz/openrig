@@ -397,12 +397,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         continue;
       }
       try {
-        this.fs.mkdirp(nodePath.dirname(target));
+        if (previous === null) this.fs.mkdirp(nodePath.dirname(target));
         const content = JSON.stringify(merged, null, 2);
         if (this.fs.replaceFragment) this.fs.replaceFragment(target, content, previous, binding.cwd);
         else this.fs.writeFile(target, content);
-      } catch {
-        keep("the replacement file couldn't be written safely");
+      } catch (error) {
+        keep(previous !== null && isReadOnlyFileError(error)
+          ? "it is read-only"
+          : "the replacement file couldn't be written safely");
         continue;
       }
       projected.push(...ids);
@@ -1680,9 +1682,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
   }
 
-  /** Merge a JSON fragment into a project file. An existing target that can't be read, or isn't a JSON object (it
-   *  doesn't parse, or it holds an array or a single value), belongs to its owner: it's left as it is, nothing is
-   *  merged, and a warning says so. Returns whether the fragment was applied. */
+  /** Merge a JSON fragment into a project file. An existing target that can't be read, is read-only, or isn't a JSON
+   *  object (it doesn't parse, or it holds an array or a single value), belongs to its owner: it's left as it is,
+   *  nothing is merged, and a warning says so. Returns whether the fragment was applied. */
   private mergeJsonFragment(sourcePath: string, targetPath: string, type: ClaudeJsonFragmentType, warnings: string[], skipUnavailableSource: boolean): boolean {
     let fragment: Record<string, unknown>;
     try {
@@ -1697,8 +1699,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       warnings.push(`Left ${targetPath} as it is: ${reason}. The fragment ${sourcePath} wasn't applied; once the file is fixed, the next fresh launch applies it (resuming or restoring the session doesn't).`);
       return false;
     };
+    const existed = this.fs.exists(targetPath);
     let existing: Record<string, unknown> = {};
-    if (this.fs.exists(targetPath)) {
+    if (existed) {
       let text: string;
       try { text = this.fs.readFile(targetPath); } catch { return leave("it couldn't be read"); }
       if (text.trim() !== "") {
@@ -1711,8 +1714,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       }
     }
     const merged = mergeJsonObjects(existing, fragment);
-    this.fs.mkdirp(nodePath.dirname(targetPath));
-    this.fs.writeFile(targetPath, JSON.stringify(merged, null, 2));
+    if (!existed) this.fs.mkdirp(nodePath.dirname(targetPath));
+    try {
+      this.fs.writeFile(targetPath, JSON.stringify(merged, null, 2));
+    } catch (error) {
+      if (existed && isReadOnlyFileError(error)) return leave("it is read-only");
+      throw error;
+    }
     this.recordFragmentProjection(targetPath, fragmentRecordContent(type, merged), warnings);
     return true;
   }
@@ -2070,6 +2078,11 @@ function hashContent(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+function isReadOnlyFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "EACCES" || code === "EPERM" || code === "EROFS";
+}
+
 function claudeFragmentTarget(cwd: string, type: ClaudeJsonFragmentType): string {
   return nodePath.resolve(cwd, type === "claude_mcp_fragment" ? ".mcp.json" : ".claude/settings.local.json");
 }
@@ -2084,6 +2097,9 @@ export function replaceClaudeFragment(path: string, content: string, previous: s
   const target = nodePath.join(directory, nodePath.basename(path));
   const previousFile = fs.lstatSync(target, { throwIfNoEntry: false });
   if (previousFile && (!previousFile.isFile() || previousFile.nlink !== 1)) throw new Error("Fragment target is not a private regular file");
+  // Refuse to replace a read-only target before staging: POSIX rename(2) in a writable directory would otherwise
+  // clobber a 0444 file, and a read-only bind mount would create and delete a temp file before failing with EBUSY.
+  if (previousFile) fs.accessSync(target, fs.constants.W_OK);
   const temporary = nodePath.join(directory, `.openrig-fragment-${randomUUID()}`);
   const fd = fs.openSync(temporary, "wx", 0o600);
   try {
