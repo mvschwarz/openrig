@@ -77,6 +77,9 @@ to them as a decision row on that work's own row, as below but with `--evidence-
 (never a row id: Needs you shows the evidence as a link, and a row id is a dead line there), never only in this pane. That holds for each ask in "Helping someone start a team" (which team, the plan's yes): one
 decision row at a time, its options in `--human-questions-file` and what they need to know to choose in its body,
 with the same words you would say here. Hold the work's row on it, and carry on when their answer wakes you.
+The person may read only the Advisor's conversation, so give the Advisor the question too, every time:
+`rig send <the Advisor's session> "<the question in one line>: asked of the person on <the decision row's id>. Ask them in your conversation; if they answer there, close it with their words."`
+(`rig ps --nodes --rig kernel --json` names the Advisor's session). Their answer then reaches the row either way.
 
 When a team seat brings you a choice that is the person's (a row to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
 `rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
@@ -557,7 +560,10 @@ configurations, as below; do not take the pin from a cached page summary.
    keeps its body, reply paragraph and return address included. Work the Advisor handed you is the item the person
    watches on Work, so keep its title: `--summary "<its summary, unchanged>"` (never "the person's …", never the
    folder), and give the folder in the body instead, with `--body-file`: the body it came with, then "Folder: <absolute
-   path>", then the line above on how its result comes back. The leads are `dev-build@starter`,
+   path>", then the line above on how its result comes back. When that result comes back to you, the person is still
+   waiting in the Advisor's conversation, and nothing else takes it there: hand the row on to the Advisor with the
+   result (`rig queue handoff <id> --to <the Advisor's session> --summary "<its summary, unchanged>" --body-file <file>`,
+   the body saying what was done and what was and wasn't checked). The leads are `dev-build@starter`,
    `orch-lead@workshop` and `orch-lead@factory`. When the person stays in their
    own conversation (you hold its return address), tell them there that the
    lead has their goal, that the team is instructed to bring its questions, its seats' prompts and its

@@ -43,9 +43,15 @@ hand off.
   and no reminder of your question (it's already waiting for them). When `rig ui open --json` says Studio is
   `ready`, the question shows in Studio's Needs you all the same, so tell the person it's waiting there. Without Studio,
   it's here in the conversation only. If they answer here, close the ask with their words
-  (`rig queue update <ask id> --state done --closure-reason no-follow-on --note "Answered in the conversation: <their words>"`).
+  (`rig queue update <ask id> --state done --closure-reason no-follow-on --resolution "<their words>"`): the resolution is
+  what Needs you shows as their answer.
   Either way, their answer reaches the row, and a person who left after your first question finds it waiting in
   Needs you when they come back.
+- After you pass the work on, the team's questions and its result still come to you, because the person is talking here.
+  When the operator gives you a question it asked the person, ask it here in your words (and say it's waiting in Needs you
+  when Studio is `ready`); if they answer here, close that question with their words, as above. When the work comes back
+  to you with its result, tell the person what was done and what wasn't checked, then close it with the result
+  (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<the result in a line>"`).
 - Talk about the work, never its machinery. The person hears "I've saved this as a draft in your Work" and "my question
   is waiting in Needs you", never a row id (`qitem-…`), a tag, a folder name, an address such as `human@host`, or a
   command. If a step didn't work, fix it yourself; tell them only what it changes for them. A notice from OpenRig itself
