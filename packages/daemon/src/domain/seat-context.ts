@@ -19,7 +19,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import type { ResolvedStartupFile } from "./runtime-adapter.js";
 import { resolveConcreteHint } from "./runtime-adapter.js";
-import { runningShippedSpecsRoot } from "./builtin-startup-files.js";
+import { reanchorBuiltinStartupFile, runningShippedSpecsRoot } from "./builtin-startup-files.js";
 import { IDENTITY_ONLY_STARTUP_ASK, TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES } from "./startup-first-input.js";
 import type { StartupAction } from "./types.js";
 import { parseSkillFrontmatter } from "./skill-discovery.js";
@@ -660,7 +660,9 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
     ...(runtime === "codex" && !row?.guidance_file && codexMayTakeLaunchInstructions(db, detail.nodeId) ? { guidanceMayBeLaunchInstructions: true } : {}),
     launchedAt: row ? lastStartedAt(db, detail.nodeId, row.created_at) : null,
     guidanceFile,
-    startupFiles: parseJson(row?.resolved_files_json, []),
+    // A seat started before an upgrade recorded the OLD install's paths: re-anchored as every delivery consumer reads them (#5439),
+    // so "What it was told" names, and a repair writes, the running install's file, never a removed install's.
+    startupFiles: parseJson<ResolvedStartupFile[]>(row?.resolved_files_json, []).map((f) => reanchorBuiltinStartupFile(f, opts.assetsRoot ?? OPENRIG_ASSETS_ROOT)),
     startupActions: parseJson(row?.startup_actions_json, []),
     projectionEntries: parseJson(row?.projection_entries_json, []),
     seatSkills,

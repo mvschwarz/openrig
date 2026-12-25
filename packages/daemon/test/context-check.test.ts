@@ -79,6 +79,22 @@ describe("findByName", () => {
     expect(cut.length).toBeLessThan(30);
     expect(cut.complete).toBe(false);
   });
+
+  it("says a search the depth bound cut is incomplete: a twin deeper down may exist (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-depth-"));
+    write(path.join(root, "a", "STYLE.md"), "x");
+    write(path.join(root, "b", "c", "d", "STYLE.md"), "x");
+    const shallow = findByName(root, "STYLE.md", { maxDepth: 2 });
+    expect([...shallow]).toEqual([path.join(root, "a", "STYLE.md")]);
+    expect(shallow.complete).toBe(false);
+    const deep = findByName(root, "STYLE.md", { maxDepth: 4 });
+    expect(deep).toHaveLength(2);
+    expect(deep.complete).toBeUndefined();
+    // Within the bound with nothing deeper, it's complete.
+    const flat = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-flat-"));
+    write(path.join(flat, "a", "STYLE.md"), "x");
+    expect(findByName(flat, "STYLE.md", { maxDepth: 1 }).complete).toBeUndefined();
+  });
 });
 
 describe("foreignPath", () => {
@@ -154,6 +170,23 @@ describe("checkSeatContext", () => {
     const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find((f) => f.ref === "/nowhere/at/all.md")!;
     expect(finding.severity).toBe("note");
     expect(finding.repair).toBeUndefined();
+  });
+
+  it("never repairs another install's shipped file either, even outside the running install's folders (#5439)", () => {
+    // The probe's path: a managed block whose source is a built-in from an install that isn't the running one (a seat from before an upgrade).
+    const s = seat(() => "# dev1-impl");
+    const text = `# OpenRig culture\nRead ${s.home}/docs/playbook.md before you start.`;
+    write(path.join(s.home, "docs", "team", "playbook.md"), "the playbook");
+    const run = (owner: string) => {
+      const src = write(path.join(owner, "guidance", "CULTURE-default.md"), text);
+      fs.writeFileSync(s.guidanceFile, `# dev1-impl\n\n${block("CULTURE-default.md", text)}\n`);
+      const files = [{ path: "CULTURE-default.md", absolutePath: src, ownerRoot: owner, deliveryHint: "guidance_merge" as const, required: true, appliesOn: ["fresh_start" as const] }];
+      return checkSeatContext(buildSeatContext({ ...s.input, startupFiles: files }), s.env({ protectedRoots: [] }))
+        .findings.find((x) => x.kind === "path" && x.severity === "gap")!;
+    };
+    const rigOwn = run(path.join(s.root, "rig-assets"));
+    expect(rigOwn.repair?.file, "a source that isn't OpenRig's is repairable").toBe(path.join(s.root, "rig-assets", "guidance", "CULTURE-default.md"));
+    expect(run(path.join(s.root, "old", "node_modules", "@openrig", "cli", "daemon", "assets")).repair, "another install's shipped file never is").toBeUndefined();
   });
 
   it("says a path from another machine is a note, and a typo in this machine's tree is a gap", () => {

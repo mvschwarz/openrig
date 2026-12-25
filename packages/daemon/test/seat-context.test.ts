@@ -285,3 +285,36 @@ describe("readSeatContext for a taken-down seat", () => {
     }
   });
 });
+
+describe("readSeatContext after an upgrade (#5439)", () => {
+  it("re-anchors a built-in startup file recorded under the old install, so it reads as OpenRig's from the running install, never 'the rig's startup file'", async () => {
+    const { cloneAllMigrationsTestDb } = await import("./helpers/test-db-template.js");
+    const { RigRepository } = await import("../src/domain/rig-repository.js");
+    const { readSeatContext } = await import("../src/domain/seat-context.js");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-upgrade-"));
+    const saved = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = path.join(root, "openrig");
+    try {
+      const OLD = "/mise/installs/npm-openrig-cli/0.6.2/node_modules/@openrig/cli/daemon/assets";
+      const running = path.join(root, "running", "assets");
+      fs.mkdirSync(path.join(running, "guidance"), { recursive: true });
+      fs.writeFileSync(path.join(running, "guidance", "openrig-start.md"), "# OpenRig Start\nnew words\n");
+      const db = cloneAllMigrationsTestDb();
+      const rigs = new RigRepository(db);
+      const rigId = rigs.createRig("acme").id;
+      const node = rigs.addNode(rigId, "dev.build", { runtime: "claude-code", cwd: path.join(root, "work") });
+      const stored = [{ path: "openrig-start.md", absolutePath: `${OLD}/guidance/openrig-start.md`, ownerRoot: OLD, deliveryHint: "send_text", required: true, appliesOn: ["fresh_start", "restore"] }];
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', ?, '[]', 'claude-code')").run(node.id, JSON.stringify(stored));
+      const ctx = readSeatContext(db, rigId, "dev.build", { assetsRoot: running })!;
+      const piece = ctx.pieces.find((p) => p.title === "OpenRig Start" || p.source.path?.endsWith("openrig-start.md"));
+      expect(piece, JSON.stringify(ctx.pieces.map((p) => [p.kind, p.title, p.source]))).toBeTruthy();
+      expect(piece!.source.layer).toBe("openrig");
+      expect(piece!.source.path).toBe(path.join(running, "guidance", "openrig-start.md"));
+      expect(JSON.stringify(ctx.pieces)).not.toContain(OLD);
+      db.close();
+    } finally {
+      if (saved === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = saved;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

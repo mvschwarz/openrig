@@ -20,6 +20,7 @@ import os from "node:os";
 import nodePath from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { ContextPiece, SeatContext } from "./seat-context.js";
+import { isShippedOpenRigPath } from "./builtin-startup-files.js";
 
 export type FindingKind = "path" | "context-ref" | "skill" | "routing" | "guidance";
 
@@ -107,14 +108,14 @@ export function findByName(root: string, name: string, { maxDepth = 4, maxEntrie
   let cut = false;
   const walk = (dir: string, depth: number) => {
     if (seen > maxEntries) { cut = true; return; }
-    if (depth > maxDepth) return;
     let ents: fs.Dirent[] = [];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
       if (++seen > maxEntries) { cut = true; return; }
       if (e.isSymbolicLink()) continue;
       const p = nodePath.join(dir, e.name);
-      if (e.isDirectory()) { if (!/^(node_modules|\.git|dist|\.cache|\.npm)$/.test(e.name)) walk(p, depth + 1); }
+      // A folder past the depth bound isn't read, so the search is incomplete: a twin may sit below it (#5439).
+      if (e.isDirectory()) { if (!/^(node_modules|\.git|dist|\.cache|\.npm)$/.test(e.name)) { if (depth + 1 > maxDepth) cut = true; else walk(p, depth + 1); } }
       else if (e.isFile() && e.name === name) out.push(p);
     }
   };
@@ -203,7 +204,9 @@ export function foreignPath(p: string, exists: (p: string) => boolean, home: str
 function pieceRef(p: ContextPiece) { return { order: p.order, title: p.title, source: p.source.describe }; }
 
 /** Where a piece's text can be repaired: its own file and the line offset of the text in it, or why it can't. */
+// Also any recognized install's shipped files, not only the running one's (#5439).
 function protectedFileOf(env: CheckEnv, f: string): boolean {
+  if (isShippedOpenRigPath(f)) return true;
   return env.protectedRoots.some((r) => { const rel = nodePath.relative(r, f); return rel === "" || (!rel.startsWith("..") && !nodePath.isAbsolute(rel)); });
 }
 
