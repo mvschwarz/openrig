@@ -213,7 +213,7 @@ export interface EraseOptions {
 
 type Stage = "ledger" | "select" | "events" | "rows" | "unlinked" | "rig";
 type CopyTable = "outbox_entries" | "inbox_entries" | "stream_reader_actions" | "stream_dispositions";
-export type EraseGap = { code: "workflow-reference" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
+export type EraseGap = { code: "workflow-reference" | "open-successor" | "not-found" | "changed-during-run" | "unreadable-event" | "ledger-unresolved"; qitemId: string };
 
 export interface EraseReport {
   ok: true;
@@ -329,6 +329,26 @@ function workflowReferenced(st: Statements, ids: string[]): Set<string> {
       OR EXISTS (SELECT 1 FROM workflow_failure_occurrences WHERE failed_packet_id = j.value OR redrive_packet_id = j.value)
       OR EXISTS (SELECT 1 FROM workflow_instances WHERE status IN ('active', 'waiting')
                   AND current_frontier_json LIKE '%"' || j.value || '"%')`).all({ ids: JSON.stringify(ids) }) as Array<{ id: string }>;
+  return new Set(rows.map((row) => row.id));
+}
+
+/** How far down a chain of handoffs the hold below looks, as far as the connector follows one (FINAL_ITEM_HOPS). */
+const SUCCESSOR_HOPS = 20;
+
+/** Rows that were handed on or replaced with a successor still open, directly or through later handoffs (the rows whose
+ *  handed_off_from names them, and theirs, up to 20 hops): the work goes on, and its history can still be read back
+ *  through every one of them (a carried network request's refusal walks back through each row it was handed on from).
+ *  Routine retention keeps them until that work closes; a person's erase by id and an account deletion don't. */
+function openSuccessorHeld(st: Statements, ids: string[]): Set<string> {
+  if (ids.length === 0) return new Set();
+  const rows = st.get(`WITH RECURSIVE down(root, id, hop) AS (
+        SELECT value, value, 0 FROM json_each(@ids)
+        UNION ALL
+        SELECT down.root, s.qitem_id, down.hop + 1 FROM down JOIN queue_items s ON s.handed_off_from = down.id
+          WHERE down.hop < ${SUCCESSOR_HOPS})
+      SELECT DISTINCT down.root AS id FROM down JOIN queue_items q ON q.qitem_id = down.id
+        WHERE down.hop > 0 AND q.state IN ('pending', 'in-progress', 'blocked')`)
+    .all({ ids: JSON.stringify(ids) }) as Array<{ id: string }>;
   return new Set(rows.map((row) => row.id));
 }
 
@@ -1130,7 +1150,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       if (seen === 0) break;
       const referenced = workflowReferenced(st, rows.map((row) => row.qitemId));
       for (const id of referenced) report.gaps.push({ code: "workflow-reference", qitemId: id });
-      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId)));
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, rows.map((row) => row.qitemId).filter((id) => !referenced.has(id))) : new Set<string>();
+      for (const id of held) report.gaps.push({ code: "open-successor", qitemId: id });
+      candidates.push(...rows.filter((row) => !referenced.has(row.qitemId) && !held.has(row.qitemId)));
       if (last !== null) after = last;
       offset += seen;
       if (seen < batchSize) break;
@@ -1155,6 +1177,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           source_session AS source, destination_session AS destination FROM queue_items WHERE qitem_id IN ${IDS}`)
         .all({ ids: JSON.stringify(chunkIds) }) as Current[]).map((row) => [row.qitemId, row]));
       const referenced = workflowReferenced(st, chunkIds);
+      // Rechecked at the batch too: a row handed on after selection may have an open successor now.
+      const held = scope.kind === "routine" ? openSuccessorHeld(st, chunkIds) : new Set<string>();
       const plan: BatchPlan = { rows: [], absent: [], dropped: [], owned: { scrub: [], delete: [] }, kept: [],
         counts: { transitions: 0, archivedTransitions: 0, missionControl: 0 }, events: { rewrite: [], remove: [], seqs: [] }, unreadable: [] };
       for (const candidate of chunk) {
@@ -1165,6 +1189,8 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
           else plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
         } else if (referenced.has(candidate.qitemId)) {
           plan.dropped.push({ code: "workflow-reference", qitemId: candidate.qitemId });
+        } else if (held.has(candidate.qitemId)) {
+          plan.dropped.push({ code: "open-successor", qitemId: candidate.qitemId });
         } else if (scope.kind === "members" && !accountRow(now.source, now.destination)) {
           // Rerouted since selection (a fallback, say): no longer the account's own row.
           plan.dropped.push({ code: "changed-during-run", qitemId: candidate.qitemId });
