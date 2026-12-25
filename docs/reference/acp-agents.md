@@ -212,7 +212,7 @@ Every event's data carries the run's `runId` and its time `at`; the table lists 
 | `session.update` | every `session/update` for the run's session, any kind, as received | `{sessionId, update}` |
 | `permission.requested` | right after the permission row is created | `{requestId, toolCall, options: [{optionId, name, kind}], permissionQitemId}` |
 | `permission.answered` | where the answer goes back to the agent | `{requestId, optionId, permissionQitemId, outcome: "selected"}`, or `{requestId, outcome: "cancelled"}` with `permissionQitemId` once its row exists |
-| `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. `error` is the agent's own JSON-RPC code and message; any other failure has a fixed code and message, never local text: `agent_not_started`, `session_missing` (the session to load doesn't exist), `load_session_unsupported`, `daemon_unreachable` or `run_failed`. The run record and the row's note keep the full summary. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
+| `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. `error` is the agent's own JSON-RPC code and message; any other failure has a fixed code and message, never local text: `agent_not_started`, `session_missing` (the session to load doesn't exist), `load_session_unsupported` or `run_failed`. The run record and the row's note keep the full summary. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
 
 A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
 An event is capped at 64 KiB: a larger one has its longest strings shortened and carries `truncated: true`.
@@ -238,13 +238,16 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
 
   A connector never skips a number. If one did, a reader already past it wouldn't hear of it: it's a gap only for those
   who read from before it, once the run ends or a gap next to it is recorded.
+- An idle stream sends a comment every 15 s, which an SSE client ignores. A reader that falls behind isn't waited for:
+  what the run's bound drops before its turn is a gap to it.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
 - **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
-  leaves the claim the run started under: released, closed, handed off, moved to another seat or claimed again. It
-  appends a `not-received` gap from the next number, for anything the connector may have sent that didn't arrive, then
-  `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later
-  batches are refused (`run_ended`). A run whose row stays claimed stays open until someone acts on the row, since its
+  leaves the claim the run started under: released, closed, parked, handed off, moved to another seat or claimed again.
+  It appends a `not-received` gap from the next number, for anything the connector may have sent that didn't arrive,
+  then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later
+  batches are refused (`run_ended`). It means the same for a connector that's still there: park a row while its agent
+  works, and the run's stream ends, though the agent may work on. A run whose row stays claimed stays open until someone acts on the row, since its
   connector may still be running: `rig exec status` says when a connector is gone.
 
 **What's kept:**
@@ -273,17 +276,17 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
   erasure. Once a run is removed, its stream answers 404, as for a run never seen.
 - **Erasure:** erasing the run's row deletes its events, scrub and delete alike; erasing a permission row removes the
   tool call and options from the run events that name it ([queue erasure](queue-erasure.md)). Both hold for a stream
-  that's open: a reader behind the run isn't sent what was erased before its turn came. The transcript files aren't
-  touched.
+  that's open: a reader behind the run isn't sent what was erased before its turn came, though what was already handed to
+  its connection can't be called back. The transcript files aren't touched.
 
 **How the connector reports:** it sends batches to `POST /api/exec/runs/<runId>/events` with the seat's own client,
-once the run holds its row. Each batch names the claim the run took (the row's `claimedAt`). The daemon accepts it only
+once the run holds its row; a run that never held it reports nothing. Each batch names the claim the run took (the row's `claimedAt`). The daemon accepts it only
 from the seat holding the run's row, and only while that claim stands, so a report held up past a release isn't taken
 under a later claim, even by the same seat. A run whose first report comes too late is never recorded, and reads as a run
-never seen. A seat's runtime switch keeps the claim. While the daemon is away the connector keeps
-up to 1,000 events and tries again; whatever it has to drop is reported as `not-received`, never skipped silently
-(`mixed`, once events next to it are trimmed). At the run's end it waits a few seconds at most for what's left, so a run
-never hangs on its report. An event's number can be 1,000,000,000 at most.
+never seen. A seat's runtime switch keeps the claim. While the daemon is away the connector keeps up to 1,000 events and
+tries again; whatever it has to drop is reported as `not-received`, never skipped silently (`mixed`, once events next to
+it are trimmed). At the run's end it waits a few seconds at most for what's left, so a run never hangs on its report. An
+event's number can be 1,000,000,000 at most.
 
 ## Limits
 

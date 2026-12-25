@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EXEC_RUN_MAX_SEQ, ExecRunEvents } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
-import { execRunRoutes } from "../src/routes/exec-runs.js";
+import { execRunRoutes, streamRunEvents } from "../src/routes/exec-runs.js";
 import { startQueueRetentionScheduler } from "../src/index.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { createTestApp } from "./helpers/test-app.js";
@@ -38,7 +38,7 @@ function fixture(bounds: { maxEvents?: number; maxBytes?: number } = {}, opts: {
     await repo.create({ qitemId, sourceSession: OTHER, destinationSession: destination, body: "Synthetic run row", nudge: false });
     repo.claim({ qitemId, destinationSession: destination });
   };
-  return { db, repo, events, post, get, claimed };
+  return { db, repo, events, post, get, claimed, request: app.request };
 }
 
 /** The request's TCP peer, as the Node server gives it. */
@@ -856,12 +856,22 @@ describe("exec run events: a run is under the claim its connector took", () => {
     f.repo.routeToFallback("qitem-a", OTHER, "the seat is gone");
     expect((await live).map((e) => [e.event, e.data.outcome ?? e.data.reason])).toEqual([["gap", "not-received"], ["run.outcome", "unknown"]]);
   });
+
+  it("ends a run whose row is parked, at once: the daemon can't tell whether its agent works on", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.repo.create({ qitemId: "qitem-blocker", sourceSession: SEAT, destinationSession: OTHER, body: "Synthetic blocker", nudge: false });
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const live = frames(await f.get("run-a", "?replay=none"), 10, 1500);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    f.repo.update({ qitemId: "qitem-a", actorSession: SEAT, state: "blocked", blockedOn: "qitem-blocker" });
+    expect((await live).map((e) => [e.event, e.data.outcome ?? e.data.reason])).toEqual([["gap", "not-received"], ["run.outcome", "unknown"]]);
+  });
 });
 
 describe("exec run events: a reader slower than the run", () => {
   const ask = (seq: number) => ({ seq, type: "permission.requested", at: NOW, data: { requestId: 7, permissionQitemId: "qitem-ask",
     toolCall: { title: "secret tool" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } });
-  /** A reader that takes frames only when told to. The stream holds two ahead of it: one taken, one on its way. */
+  /** A reader that takes frames only when told to. The connection holds two ahead of it. */
   function slow(response: Response) {
     const reader = response.body!.getReader(), decoder = new TextDecoder();
     return async (count: number) => {
@@ -911,10 +921,71 @@ describe("exec run events: a reader slower than the run", () => {
       await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
       const rest = await take(10);
       expect(rest.at(-1)).toMatchObject({ event: "gap", data: { reason: "erased" } });
-      // Only what was already on its way when it was erased.
+      // Only what the connection already had when it was erased.
       expect(rest.length - 1).toBeLessThanOrEqual(2);
     });
   }
+
+  it("costs the daemon no more than the run keeps: it gets what's left once it reads, with the rest as a gap", async () => {
+    const f = fixture({ maxEvents: 5 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const take = slow(await f.get("run-a", "?replay=none"));
+    await settled();
+    for (let seq = 2; seq <= 60; seq++) {
+      await f.post("run-a", { qitemId: "qitem-a", events: [update(seq)] });
+      if (seq <= 3) await settled(); // the connection takes these two
+    }
+    await f.post("run-a", { qitemId: "qitem-a", events: [{ seq: 61, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    await settled();
+    const sent = await take(100);
+    // The connection's two, then the run as it's kept: one gap, the last events, the outcome.
+    expect(sent.map((e) => e.event === "gap" ? `${e.data.fromSeq}-${e.data.toSeq} ${e.data.reason}` : e.data.update?.content.text ?? e.event))
+      .toEqual(["chunk 2", "chunk 3", "4-57 trimmed", "chunk 58", "chunk 59", "chunk 60", "run.outcome"]);
+  });
+
+  for (const how of ["its grant is revoked", "the run is erased"]) {
+    it(`is let go at once when ${how}, though it takes nothing`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(3), update(4), update(5)] });
+      let may = true, letGo = 0;
+      const subscribe = f.events.subscribe.bind(f.events);
+      vi.spyOn(f.events, "subscribe").mockImplementation((...args) => { const off = subscribe(...args); return () => { letGo += 1; off(); }; });
+      const app = new Hono(); app.get("/", (c) => streamRunEvents(c, f.events, "run-a", { allowed: () => may, tickMs: 10 }));
+      const take = slow(await app.request("/"));
+      await settled();
+      expect(letGo).toBe(0);
+      if (how === "the run is erased") await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
+      else may = false;
+      await expect.poll(() => letGo).toBeGreaterThan(0);
+      // It never took anything until now: what the connection had, and for an erasure that it was erased.
+      const rest = await take(10);
+      expect(rest.slice(0, 2).map((e) => e.event)).toEqual(["run.state", "session.update"]);
+      expect(rest.slice(2).map((e) => e.data.reason)).toEqual(how === "the run is erased" ? ["erased"] : []);
+    });
+  }
+
+  it("an idle stream sends a comment now and then, and goes on after it", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const app = new Hono(); app.get("/", (c) => streamRunEvents(c, f.events, "run-a", { tickMs: 10 }));
+    const reader = (await app.request("/?replay=none")).body!.getReader();
+    const read = async () => new TextDecoder().decode((await reader.read()).value);
+    expect(await read()).toBe(": keepalive\n\n");
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(2)] });
+    let next = await read();
+    while (next.startsWith(":")) next = await read();
+    expect(next).toContain("id: 2");
+    await reader.cancel();
+  });
+
+  it("a HEAD opens no stream, since nothing would ever read it", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const subscribe = vi.spyOn(f.events, "subscribe");
+    const head = (runId: string) => f.request(`/api/exec/runs/${runId}/events`, { method: "HEAD" }, from("127.0.0.1"));
+    expect([(await head("run-a")).status, (await head("run-never")).status]).toEqual([200, 404]);
+    expect(subscribe).not.toHaveBeenCalled();
+  });
 });
 
 describe("exec run events: the sweep's batch size", () => {

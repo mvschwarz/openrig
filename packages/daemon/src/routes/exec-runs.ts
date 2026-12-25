@@ -50,14 +50,16 @@ const eventFrame = (event: ExecRunEvent) => ({
 /**
  * One run's events as SSE (frames above); a gap is `event: gap` with `{runId, fromSeq, toSeq, reason}`, in place, with no
  * id. What's kept is replayed by default (`?replay=all`), then live events; `Last-Event-ID` resumes after it, and
- * `?replay=none` sends only what arrives from now on. Live events are subscribed before the replay is read, and sent once.
+ * `?replay=none` sends only what arrives from now on. Each is sent once. An idle stream sends a comment every 15 s.
  * An erased run's stream says so (`gap`, `erased`) and closes. A run never seen is 404 with no content.
  */
 export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, runId: string,
-  opts: { allowed?: () => boolean; recheckMs?: number } = {}) {
+  opts: { allowed?: () => boolean; tickMs?: number } = {}) {
   if (!events) return unavailable(c);
   const run = events.run(runId);
   if (!run) return c.body(null, 404);
+  // Hono answers a HEAD through this handler and drops the body, so a stream opened for one would never be read or closed.
+  if (c.req.method === "HEAD") return c.body(null, 200);
   const replayAll = c.req.query("replay") !== "none";
   const lastRaw = c.req.header("Last-Event-ID");
   const last = lastRaw !== undefined && /^\d+$/.test(lastRaw.trim()) ? Number(lastRaw.trim()) : null;
@@ -69,44 +71,52 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
       await send({ kind: "gap", gap: { runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" } });
       return;
     }
-    // What's still to go out, in order: the replay, then live items as they're stored. Each goes once the reader has
-    // taken the one before, and is checked as it goes, so an erasure or a lost grant covers all a slow reader hasn't
-    // been sent yet.
-    const waiting: ExecRunItem[] = [];
+    // What's still to go out is read from the store a part at a time: first the replay, then, once that's sent, whatever
+    // was stored meanwhile. So a reader that falls behind costs one replay's memory at most, and hears of what the run's
+    // bound trimmed before its turn as a gap. Each item goes once the reader has taken the one before, and is checked as
+    // it goes, so an erasure or a lost grant covers all that hasn't been handed to the connection.
+    let waiting: ExecRunItem[] = [];
+    let stored = true;
+    let quiet = false;
     let erased: ExecRunGap | null = null;
     let over = false;
     let wake = () => {};
-    const stop = () => { over = true; wake(); };
-    stream.onAbort(stop);
-    // A caller with a credential (the app route) is checked again before each item and every `recheckMs`: once it no
-    // longer may read the run, the stream ends.
+    // At once, even while the reader is stalled on an item.
+    const release = () => { waiting = []; clearInterval(timer); unsubscribe(); };
+    const stop = () => { over = true; release(); wake(); };
+    // A caller with a credential (the app route) is checked again before each item and every `tickMs`: once it no longer
+    // may read the run, the stream ends.
     const allowed = () => { if (!over && opts.allowed && !opts.allowed()) stop(); return !over; };
-    const recheck = opts.allowed ? setInterval(allowed, opts.recheckMs ?? 15_000) : null;
-    const unsubscribe = events.subscribe(runId, (item) => { waiting.push(item); wake(); }, (gap) => { erased = gap; wake(); });
+    const timer = setInterval(() => { if (allowed()) { quiet = true; wake(); } }, opts.tickMs ?? 15_000);
+    const unsubscribe = events.subscribe(runId, () => { stored = true; wake(); }, (gap) => { erased = gap; release(); wake(); });
+    stream.onAbort(stop);
     try {
       let sentUpTo = last ?? (replayAll ? 0 : run.lastSeq);
       // A run whose outcome is already at or before where this stream starts has nothing more to send.
       const outcome = events.outcomeSeq(runId);
       if (outcome !== null && outcome <= sentUpTo) return;
-      for (const item of events.replay(runId, sentUpTo)) waiting.push(item);
       while (!erased && allowed()) {
-        const item = waiting.shift();
-        if (!item) {
-          await new Promise<void>((resolve) => { wake = resolve; });
-          continue;
+        if (waiting.length === 0 && stored) {
+          stored = false;
+          waiting = events.replay(runId, sentUpTo);
         }
-        // Sent once each: a gap reaching back over what was sent starts after it.
-        if (itemEnd(item) <= sentUpTo) continue;
-        const next: ExecRunItem = item.kind === "gap" ? { kind: "gap", gap: { ...item.gap, fromSeq: Math.max(item.gap.fromSeq, sentUpTo + 1) } } : item;
-        sentUpTo = itemEnd(next);
-        await send(next);
-        // The run's terminal event: once it's sent, replayed or live, the stream ends.
-        if (next.kind === "event" && next.event.type === "run.outcome") return;
+        const item = waiting.shift();
+        if (item) {
+          sentUpTo = itemEnd(item);
+          await send(item);
+          // The run's terminal event: once it's sent, replayed or live, the stream ends.
+          if (item.kind === "event" && item.event.type === "run.outcome") return;
+        } else if (quiet) {
+          // An idle stream sends no bytes, and a client or a proxy may end it for that; a comment keeps it open.
+          quiet = false;
+          await stream.write(": keepalive\n\n");
+        } else {
+          await new Promise<void>((resolve) => { wake = resolve; });
+        }
       }
       if (erased && !over) await send({ kind: "gap", gap: erased });
     } finally {
-      if (recheck) clearInterval(recheck);
-      unsubscribe();
+      release();
     }
   });
 }
