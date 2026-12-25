@@ -41,14 +41,14 @@ never starts without the door it was given. Unset the setting to go back to the 
 
 A `studio.json` that names `serverHooks` is accepted only when it names this same door; any other keeps Studio off.
 
-### Keep the door where OpenRig's user can't write it
+### Admit only people you'd trust with OpenRig's user
 
-Studio never refuses an edit to the door module or the environment file, because a refusal there would protect nothing: someone
-your door admits can type into an agent's terminal, or ask an agent, and agents work as the same user OpenRig runs as. So the
-boundary is who can write the files. Put them where OpenRig's user can't write them: owned by root or another account, and read-only
-to OpenRig's user (Studio only needs to read them), outside every Studio root and agent folder. A file OpenRig's user can write can be
-changed through an agent, wherever it lives. Changing them takes effect at Studio's next start, so treat them as you would any
-setting that decides who gets in.
+Someone your door admits can type into an agent's terminal, or ask an agent, and agents work as the same user OpenRig runs as. So
+they can change anything that user can, including the door module, its environment file and the `studio.environment_file` setting
+that names them, and the change takes effect at Studio's next start. Studio doesn't refuse edits to these files in Files, because
+that would protect nothing. Keep both files outside every folder Studio shows and out of the agents' working folders, owned by root
+and not writable by OpenRig's user, so they aren't changed by accident. But admit only people you'd trust with OpenRig's user on
+this computer.
 
 ## Writing a door
 
