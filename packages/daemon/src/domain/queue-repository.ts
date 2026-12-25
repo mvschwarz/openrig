@@ -156,6 +156,8 @@ import { NOTED_ON_QUEUED_ROW, QUEUED_AS_ROW, isQueueOnlyDeliveryCode } from "./w
 import { parkedRowNotePrefix, queuedAsRowNote } from "./park-wake-text.js";
 import { armQueueWait, backOffQueueWait, refreshQueueWaits, evaluateQueueWait, retargetQueueWait, isQueueWait } from "./queue-wait-backoff.js";
 import { parseHumanQuestions, unansweredQuestions, describeTypedReplyPlacement, formatHumanAnswers, humanAnswerText, type HumanQuestion, type HumanAnswers, type TypedHumanReply, type RecordHumanAnswerResult } from "@openrig/work-rules/human-questions";
+/** A step: a question its asker filed with an option of id "done" (an ask of steps is ticked off one step at a time). */
+export const isStepQuestion = (q: HumanQuestion): boolean => q.options.some((o) => o.id === "done");
 import { slackMicros } from "./gateway/slack/state-store.js";
 import { askBackRoute, RUNNER_CLOSE_WAITS, terminalAnswerMeaning } from "./receiver-context.js";
 import { runSyncSite, runSyncSiteWhenSlow } from "./sync-site-wrap.js";
@@ -4226,6 +4228,55 @@ export class QueueRepository {
       for (const event of events) this.eventBus.notifySubscribers(event);
       deliverWakes();
     }
+  }
+
+  /**
+   * One step of an ask marked done (an ask filed as steps: each question offers an option with id "done"), while others are still
+   * open: the asker hears at once, in one progress reply that wakes it and leaves the ask open. The same person's same step is one reply,
+   * so a retry, or the step answered done again after a change, sends nothing twice. The last step's answer is the ordinary full answer.
+   */
+  returnStepProgress(input: { qitemId: string; actorSession: string; questionId: string; nudge?: boolean; identityProvenance?: string;
+    identityPrincipal?: string }, envelope?: { readonly register: NotifyRegister; readonly afterCommit: (wake: () => void) => void }): { qitemId: string; created: boolean } {
+    const events: PersistedEvent[] = [];
+    const wakes: QueueCreateInput[] = [];
+    const result = this.db.transaction((): { qitemId: string; created: boolean } => {
+      const ask = this.getByIdOrThrow(input.qitemId);
+      const qitemId = humanAnswerId(ask.qitemId, `progress:${JSON.stringify([input.actorSession, input.questionId, "done"])}`);
+      if (this.getById(qitemId)) return { qitemId, created: false };
+      const steps = (ask.humanQuestions ?? []).filter(isStepQuestion), answers = ask.humanAnswers ?? {};
+      const step = steps.find(q => q.id === input.questionId);
+      if (!step || answers[input.questionId] !== "done") return { qitemId, created: false };
+      const done = steps.filter(q => answers[q.id] === "done").length, left = steps.length - done;
+      const open = unansweredQuestions(ask.humanQuestions ?? [], answers);
+      const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
+      const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
+        summary: `Step done: ${ask.summary ?? ask.qitemId}`,
+        body: `${input.actorSession} marked ${JSON.stringify(step.question)} done: ${done} of ${steps.length} done, ${left} to go.`
+          + `
+
+---
+In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answer). Still open: ${open.map(q => `${q.id}: ${q.question}`).join("; ") || "none"}.`
+          + " Check that the step is really done before you build on it; the full answer comes when the last one is.",
+        tags: ["human-answer-progress", ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))],
+        inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
+      let created: ReturnType<QueueRepository["createWithinTransaction"]>;
+      try {
+        created = this.createWithinTransaction(create);
+      } catch (error) {
+        // The asker's rig isn't known here: no progress line can go back, and the step stays recorded on the ask (the full answer is kept
+        // when the set completes, as createHumanAnswer keeps it).
+        if (error instanceof QueueRepositoryError && error.code === "unknown_destination_rig") return { qitemId, created: false };
+        throw error;
+      }
+      events.push(created.persistedEvent);
+      if (this.outbox) this.stageHandoffWake(qitemId, create.sourceSession, create.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge);
+      wakes.push(create);
+      events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
+        transitionNote: `Step ${input.questionId} done; told the asker as ${qitemId}` }).persistedEvents);
+      return { qitemId, created: true };
+    })();
+    this.announceAnswerRows(events, wakes, envelope);
+    return result;
   }
 
   /**

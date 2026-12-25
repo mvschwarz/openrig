@@ -211,6 +211,18 @@ answer was already recorded, that final answer set stays intact and the typed
 reply remains in its correlated reply row. Keep the brief complete: the questions
 add buttons, they do not replace the explanation.
 
+Work the person does in **steps** (connect the drive, copy the files, check the
+backup) goes in one decision with one question per step, each with options
+`[{"id": "done", "label": "Done"}, {"id": "not-yet", "label": "Not yet"}]`.
+Studio's Needs you shows each step as a line they tick on its own, so the card
+stays partly done instead of all or nothing. Each step marked done while others
+are open sends you a reply tagged `human-answer-progress`
+("<person> marked "<step>" done: 2 of 3 done, 1 to go."), which wakes you and
+leaves the decision open; the last step's answer is the ordinary full reply. A
+person may also answer `Already done.` for the whole card: check that the work
+really is done, then carry on, and tell them if it isn't. Check a ticked step
+the same way before you build on it.
+
 If an existing agent-owned row must wait for a **decision**, block it on the **new live qitem ID**
 (`rig queue block <work-id> --on <human-qitem-id> ...`), not on the human address.
 Completion of the human qitem resumes its dependants. Blocking on the human as
