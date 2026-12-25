@@ -450,13 +450,13 @@ describe("NodeLauncher", () => {
       return result.message;
     };
     const lookAndStop = `Look at it with \`${tmuxAttachCommand("r01-dev1-impl")}\`; if it isn't needed, stop it with `
-      + "`tmux kill-session -t '=r01-dev1-impl:'`, then try again.";
+      + `\`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'\`, then try again.`;
 
     it("another OpenRig home's: names that home and how to give this home its own tmux server", async () => {
       expect(await launch(() => path.join(homes, "a"))).toBe(`tmux session "r01-dev1-impl" already exists on this daemon's tmux `
         + `server, started by another OpenRig home (${path.join(homes, "a")}). Every home uses the same session names, so two homes on `
         + "one tmux server can't both run this seat; the other home's session was left alone. Give this home its own tmux server: "
-        + "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon.");
+        + "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
     });
 
     it("this home's own, from an earlier run its records no longer list: how to look at it and stop it", async () => {
@@ -476,7 +476,7 @@ describe("NodeLauncher", () => {
       expect(await launch(owner)).toBe("tmux session \"r01-dev1-impl\" already exists on this daemon's tmux server, and it doesn't "
         + "name the OpenRig home that started it (you or another program may have made it, or an older OpenRig). It was left "
         + `running. ${lookAndStop} To keep this home's seats apart from other sessions, give it its own tmux server: run `
-        + "`rig config set terminal.tmux_server isolated`, then restart this home's daemon.");
+        + "`rig config set terminal.tmux_server isolated`, then restart this home's daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
     });
   });
 

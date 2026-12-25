@@ -55,7 +55,8 @@ describe("the daemon's tmux server", () => {
   // name psmux holds it under, not the logical one, so copying it stops the session it named.
   it("the stop command names the session exactly, and on native Windows by the name psmux holds it under", () => {
     setDaemonTmuxServer([]);
-    expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe("tmux kill-session -t '=r01-dev1-impl:'");
+    // On tmux's default socket too, the stop names it, so a shell attached to another server can't act on a namesake there.
+    expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe(`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'`);
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     try {

@@ -194,7 +194,14 @@ export function tmuxAttachCommand(session: string, command: readonly string[] = 
  *  name, as tmuxAttachCommand's is, with the same command formatting. */
 export function tmuxKillSessionCommand(session: string, command: readonly string[] = daemonAttachCommand): string {
   if (!command[0] || [...command, ...daemonServerArgs, session].some(value => value.includes("\0"))) throw new Error("Invalid kill command argv");
-  if (process.platform !== "win32") return `${tmuxOnDaemonServer(command)} kill-session -t ${shellWord(`=${session}:`, true)}`;
+  if (process.platform !== "win32") {
+    // A stop names the daemon's server even when that's tmux's default socket: copied into a shell attached to another
+    // tmux server, it would otherwise act on that server's session of the same name.
+    const uid = process.getuid?.();
+    const server = daemonServerArgs.length || uid === undefined ? tmuxOnDaemonServer(command)
+      : `${command.map(value => shellWord(value)).join(" ")} -S ${shellWord(path.join(process.env.TMUX_TMPDIR?.trim() || "/tmp", `tmux-${uid}`, "default"))}`;
+    return `${server} kill-session -t ${shellWord(`=${session}:`, true)}`;
+  }
   const target = escapeFinalSeparator("=" + bindNativeSessionName(session).physical);
   const argv = [...command, ...daemonServerArgs, "kill-session", "-t", target];
   if (argv.some(value => value === "" || value.includes('"'))) return nativeViewerCommand(argv, "powershell.exe");

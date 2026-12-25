@@ -551,7 +551,7 @@ async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: str
   const look = `Look at it with \`${tmuxAttachCommand(name)}\`; if it isn't needed, stop it with `
     + `\`${tmuxKillSessionCommand(name)}\`, then try again.`;
   // psmux, on native Windows, has no server of a home's own, so the isolation step isn't offered there.
-  const isolate = "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon";
+  const isolate = "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead)";
   if (started.owner === "other") {
     return `${lead}, started by another OpenRig home (${started.home}). Every home uses the same session names, so two homes on `
       + `one tmux server can't both run this seat; the other home's session was left alone. `

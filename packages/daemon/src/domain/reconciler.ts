@@ -3,7 +3,7 @@ import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
 import { isMissingTmuxServer, probeShowsNoServer, type SessionProbe, type TmuxAdapter } from "../adapters/tmux.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
-import { readProcessTable, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { readProcessTable, readProcessTableCensus, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
@@ -49,6 +49,9 @@ interface ReconcilerDeps {
   tmuxAdapter: TmuxAdapter;
   /** The OS process table; injectable for tests. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
+  /** The table with the pids it couldn't see (Linux hidepid), for a strict check: a recorded process hidden from this user
+   *  isn't shown gone. Default readProcessTableCensus; none when only `readProcesses` is given (a test's own table). */
+  readProcessCensus?: () => Promise<ProcessTableCensus>;
   /** The process listing the empty-shell check reads (#888); injectable for tests. */
   listPaneProcesses?: NativeProcessLister;
 }
@@ -64,6 +67,7 @@ export class Reconciler {
   private eventBus: EventBus;
   private tmuxAdapter: TmuxAdapter;
   private readProcesses: () => Promise<ProcessTableRow[]>;
+  private readProcessCensus: (() => Promise<ProcessTableCensus>) | null;
   private listPaneProcesses?: NativeProcessLister;
 
   constructor(deps: ReconcilerDeps) {
@@ -79,6 +83,7 @@ export class Reconciler {
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.readProcesses = deps.readProcesses ?? readProcessTable;
+    this.readProcessCensus = deps.readProcessCensus ?? (deps.readProcesses ? null : readProcessTableCensus);
     this.listPaneProcesses = deps.listPaneProcesses;
   }
 
@@ -153,10 +158,18 @@ export class Reconciler {
     const processes = () => (table ??= this.readProcesses().catch(() => null));
     /** The seat's recorded process: still running, or, with `strict` (positive proof asked for, or a pending stop),
      *  unknowable because the process table couldn't be read while there was a recorded process to look for. */
+    let hidden: Promise<number[] | null> | null = null;
+    const hiddenPids = () => (hidden ??= this.readProcessCensus ? this.readProcessCensus().then((c) => c.permissionHiddenPids, () => null) : Promise.resolve([]));
     const census = async (session: { nodeId: string; sessionName: string }, strict: boolean) => {
       let consulted = false;
       const running = await recordedProcessStillRunning(this.db, session, () => { consulted = true; return processes(); });
-      return { running, unreadable: !running && strict && consulted && (await processes()) === null };
+      if (running || !strict || !consulted) return { running, unreadable: false };
+      if ((await processes()) === null) return { running, unreadable: true };
+      // A recorded process hidden from this user (hidepid) isn't shown gone either.
+      const evidence = new SeatIdentityStore(this.db).getProcessEvidence(session.nodeId);
+      const recorded = [evidence?.panePid, evidence?.pid].filter((pid): pid is number => typeof pid === "number" && pid > 0);
+      const hiddenNow = recorded.length ? await hiddenPids() : [];
+      return { running, unreadable: hiddenNow === null || recorded.some((pid) => hiddenNow.includes(pid)) };
     };
     // With positive proof asked for, terminal history is probed too: each session name is probed once per reconcile.
     const probes = new Map<string, Promise<SessionProbe>>();
@@ -346,7 +359,7 @@ export function otherHomeSessionNotice(other: { sessionName: string; home: strin
   if (opts.stillRunsElsewhere) return `${lead} Its last observed process still runs, so this home's seat is on another tmux server: the line for it below says what to do.`;
   return `${lead} Every home uses the same session names, so two homes on one tmux server can't both run this seat. `
     + (opts.nativeWindows ? "Run one of the two homes at a time on this machine."
-      : "Give this home its own tmux server: rig config set terminal.tmux_server isolated, then restart the daemon.");
+      : "Give this home its own tmux server: rig config set terminal.tmux_server isolated, then restart the daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
 }
 
 /** #2940: positive proof that the seat's process recorded for this very session is gone: the evidence names the session,

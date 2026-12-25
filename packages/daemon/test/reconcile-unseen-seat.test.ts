@@ -203,6 +203,17 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
     expect(status()).toBe("running");
   });
 
+  // A Linux table that hides this seat's recorded processes from this user (hidepid) doesn't show them gone: behind another
+  // home's namesake, the row stays as it was, undetermined, rather than detached for good.
+  it("isn't this seat, and recorded processes hidden from this user leave its row as it was, undetermined", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux,
+      readProcesses: afterReboot, readProcessCensus: async () => ({ rows: await afterReboot(), permissionHiddenPids: [4241] }) } as never)
+      .reconcile(rigId, { home: path.join(homes, "b") });
+    expect(result).toMatchObject({ detached: 0, undetermined: [{ sessionId, cause: "the process table couldn't be read" }] });
+    expect(status()).toBe("running");
+  });
+
   it.each([
     ["this home's", (b: string) => b],
     ["this home's, spelled through a symlink", (b: string) => { const link = `${b}-link`; if (process.platform !== "win32") fs.symlinkSync(b, link); return process.platform === "win32" ? b : link; }],
@@ -241,7 +252,7 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
       + "home (/homes/a), so it isn't this home's seat; this home's seat is treated as not on this server.";
     expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: false })).toBe(`${lead} Every home uses the same `
       + "session names, so two homes on one tmux server can't both run this seat. Give this home its own tmux server: rig config set "
-      + "terminal.tmux_server isolated, then restart the daemon.");
+      + "terminal.tmux_server isolated, then restart the daemon (an OPENRIG_TMUX_SERVER set where the daemon starts wins over this setting: change it there instead).");
     expect(otherHomeSessionNotice(other, { stillRunsElsewhere: true, nativeWindows: false })).toBe(`${lead} Its last observed process `
       + "still runs, so this home's seat is on another tmux server: the line for it below says what to do.");
     expect(otherHomeSessionNotice(other, { stillRunsElsewhere: false, nativeWindows: true })).toBe(`${lead} Every home uses the same `
