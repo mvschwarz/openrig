@@ -318,7 +318,11 @@ configurations, as below; do not take the pin from a cached page summary.
      RPC runner. If they want OMP's interactive terminal, set that member to
      `runtime: omp-tui`. For seat credentials, see `rig context get reference/rig-spec.md`.
    - **A built-in team needs a provider they don't have:** author an adapted
-     copy. Copy the shipped spec's whole folder (the folder of `sourcePath`
+     copy. Adapting keeps every seat: never drop a seat because its provider
+     is missing, and never start a team with a seat left out, unless the
+     person asks for a smaller team. For `starter`
+     with only Claude Code signed in, that's the builder and the reviewer,
+     both on Claude Code. Copy the shipped spec's whole folder (the folder of `sourcePath`
      from the preview) to one outside the spec library, for example
      `<workspace.root>/adapted/<team>/` (`rig config get workspace.root`); a
      copy in `workspace.specs_root` or `~/.openrig/specs` would shadow the
