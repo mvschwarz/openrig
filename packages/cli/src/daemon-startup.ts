@@ -360,6 +360,13 @@ export function notCarriedGroups(names: readonly string[]): { provider: string[]
   return groups;
 }
 
+/** The folder `rig daemon startup on` writes this user's systemd unit to, as the earlier samples did: $XDG_CONFIG_HOME's
+ *  systemd/user when this shell sets an absolute one, else ~/.config/systemd/user. */
+export function systemdUserUnitDir(userHome: string, xdgConfigHome: string | undefined): string {
+  const config = xdgConfigHome && path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(userHome, ".config");
+  return path.join(config, "systemd", "user");
+}
+
 /** The file `rig daemon startup --print` prints for this platform, where it goes, and how to load it (for stderr). */
 export function renderStartupFile(install: StartupInstall, target: StartupFileTarget): { manager: StartupManager; name: string; path: string; content: string; guidance: string[] } {
   const names = startupNames(install.home);
@@ -401,8 +408,7 @@ export function renderStartupFile(install: StartupInstall, target: StartupFileTa
     };
   }
   if (target.platform === "linux") {
-    const config = target.xdgConfigHome && path.isAbsolute(target.xdgConfigHome) ? target.xdgConfigHome : path.join(target.userHome, ".config");
-    const dir = path.join(config, "systemd", "user");
+    const dir = systemdUserUnitDir(target.userHome, target.xdgConfigHome);
     const file = path.join(dir, names.unit);
     return {
       manager: "systemd", name: names.unit, path: file, content: renderSystemdUnit(install, names.unit),
@@ -450,6 +456,8 @@ export interface StartupProbeDeps {
   uid: number | undefined;
   user: string | undefined;
   install: StartupInstall;
+  /** XDG_CONFIG_HOME, when this shell sets it: where this user's systemd unit files are (systemdUserUnitDir). */
+  xdgConfigHome?: string;
 }
 
 /** The environment a registration gives the daemon, against this shell's: `rig daemon startup on` records it, and a
@@ -474,6 +482,9 @@ export interface StartupRegistration {
   name?: string;
   /** The name is the fixed one the earlier samples used. */
   earlierName?: boolean;
+  /** Under the earlier name, and whose home it runs couldn't be read: it may run another home's daemon, so it reads unknown,
+   *  and nothing here turns it off or says to; `on` and `rig destroy` name it, with how to look. */
+  homeUnknown?: true;
   /** Where the agent's plist or the unit's file is. */
   file?: string;
   startsAtLogin: StartupVerdict | "not-checked";
@@ -490,7 +501,8 @@ export interface StartupRegistration {
   /** systemd only: whether the user manager runs at boot and after logout (loginctl's Linger). `untilRestart`: the unit is
    *  enabled only until this machine restarts, so it doesn't start at boot whatever linger says. */
   linger?: { verdict: StartupVerdict; reason?: string; untilRestart?: true };
-  /** Something found under the earlier name that isn't this home's. */
+  /** With no registration: something found under the earlier name that isn't this home's, or why systemctl's answer was
+   *  read from the unit folder instead. */
   note?: string;
   /** The environment it gives the daemon, against this shell's (present once a file was read). */
   environment?: StartupEnvironment;
@@ -751,7 +763,16 @@ export function readExecStart(value: string, expectedEntry: string): { program?:
 
 async function readSystemdUnit(deps: StartupProbeDeps, unit: string): Promise<StartupRegistration & { home?: string; homeUnread?: string }> {
   const enabled = readIsEnabled(await deps.exec("systemctl", ["--user", "is-enabled", unit]));
-  if (!enabled.state) return { manager: "systemd", name: unit, registered: true, startsAtLogin: "unknown", reason: enabled.reason };
+  if (!enabled.state) {
+    // No answer from systemctl (not installed, no user manager from this shell, a timeout, an error): a unit that
+    // `rig daemon startup on` wrote, or the earlier samples did, is a file in this user's unit folder. With none there, this
+    // home has no such unit; one there, or a folder that can't be read, stays unknown.
+    const file = path.join(systemdUserUnitDir(deps.userHome, deps.xdgConfigHome), unit);
+    const state = deps.fileState(file);
+    if (state === "missing") return { manager: "systemd", name: unit, registered: false, startsAtLogin: "no", note: `${enabled.reason}, and ${file} isn't there` };
+    return { manager: "systemd", name: unit, registered: true, startsAtLogin: "unknown",
+      ...(state === "present" ? { file, reason: enabled.reason } : { reason: `${enabled.reason}, and ${file} couldn't be read (${state.failure})` }) };
+  }
   if (enabled.state === "not-found") return { manager: "systemd", name: unit, registered: false, startsAtLogin: "no" };
   const shown = await deps.exec("systemctl", ["--user", "show", unit, "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "-p", "MainPID",
     "-p", "FragmentPath", "-p", "NeedDaemonReload", "-p", "ExecStart", "-p", "Environment", "-p", "EnvironmentFiles"]);
@@ -836,18 +857,33 @@ export async function readStartupRegistration(deps: StartupProbeDeps): Promise<S
   const first = await read(own);
   if (first.registered) return strip(first);
   const second = await read(earlier);
-  if (!second.registered) return { manager, name: own, registered: false, startsAtLogin: "no" };
-  // A registration under the earlier name is this home's only when it runs this home's daemon; when its home couldn't be
-  // read, that's unknown, not this home's and not another's.
-  if (second.home === undefined && second.startsAtLogin !== "unknown") {
-    return { ...strip(second), earlierName: true, startsAtLogin: "unknown",
-      reason: `whether it runs this home's daemon couldn't be read (${(second as { homeUnread?: string }).homeUnread ?? "its OPENRIG_HOME wasn't read"})` };
-  }
+  if (!second.registered) return { manager, name: own, registered: false, startsAtLogin: "no", ...(first.note ? { note: first.note } : {}) };
   if (second.home !== undefined && path.resolve(second.home) !== deps.install.home) {
     return { manager, name: own, registered: false, startsAtLogin: "no",
       note: `${manager === "launchd" ? "launchd agent" : "systemd user unit"} ${earlier}, the name the earlier samples used, is there for OPENRIG_HOME=${second.home}` };
   }
+  // A registration under the earlier name is this home's only when it runs this home's daemon; when its home couldn't be
+  // read (or nothing about it could), that's unknown, not this home's and not another's.
+  if (second.home === undefined) return earlierHomeUnknown(second);
   return { ...strip(second), earlierName: true };
+}
+
+/** A registration under the earlier samples' fixed name whose home couldn't be read: unknown, flagged so nothing turns it off
+ *  or says to, since it may run another home's daemon. */
+function earlierHomeUnknown(read: StartupRegistration & { home?: string; homeUnread?: string }): StartupRegistration {
+  const { home: _home, homeUnread, ...registration } = read;
+  return { ...registration, earlierName: true, homeUnknown: true, startsAtLogin: "unknown",
+    reason: `whether it runs this home's daemon couldn't be read (${homeUnread ?? registration.reason ?? "its OPENRIG_HOME wasn't read"})` };
+}
+
+/** The registration under the earlier samples' fixed name when whose home it runs couldn't be read, else undefined: `rig
+ *  daemon startup on` and `rig destroy` name it, with how to look, and leave it as it is. */
+export async function readEarlierHomeUnknown(deps: StartupProbeDeps): Promise<StartupRegistration | undefined> {
+  const manager: StartupManager | null = deps.platform === "darwin" ? "launchd" : deps.platform === "linux" ? "systemd" : null;
+  if (!manager) return undefined;
+  const read: StartupRegistration & { home?: string; homeUnread?: string } = manager === "launchd"
+    ? await readLaunchdLabel(deps, EARLIER_STARTUP_NAMES.label) : await readSystemdUnit(deps, EARLIER_STARTUP_NAMES.unit);
+  return read.registered && read.home === undefined ? earlierHomeUnknown(read) : undefined;
 }
 
 /** The registration under the fixed name the earlier samples used, when it is this home's (or can't be told apart from it):
@@ -958,5 +994,6 @@ export function realStartupProbeDeps(install: StartupInstall): StartupProbeDeps 
     uid: process.getuid?.(),
     user,
     install,
+    xdgConfigHome: process.env["XDG_CONFIG_HOME"],
   };
 }

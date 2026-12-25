@@ -353,28 +353,56 @@ describe("rig daemon status on Linux: the systemd user unit for this home", () =
     expect(startupStatusLines(reg)).toEqual(["Starts at login: no (no systemd user unit for this home). Turn it on with: rig daemon startup on"]);
   });
 
-  it("systemd 252 or earlier failing to get the unit file state for another reason: unknown, and the earlier name isn't tried", async () => {
+  it("systemd 252 or earlier failing to get the unit file state for another reason, with this home's unit file there: unknown, and the earlier name isn't tried", async () => {
     for (const why of ["Access denied", "Connection timed out"]) {
       const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: ok("", 1, `Failed to get unit file state for ${UNIT}: ${why}\n`) });
-      const reg = await readStartupRegistration(probeDeps("linux", exec));
+      const reg = await readStartupRegistration(probeDeps("linux", exec, { [UNIT_FILE]: "present" }));
       expect(reg.startsAtLogin, why).toBe("unknown");
       expect(exec.calls, why).toEqual([`systemctl --user is-enabled ${UNIT}`]);
     }
   });
 
-  it("a user manager that can't be reached: unknown, never no, and the earlier name isn't tried as if this one were absent", async () => {
+  it("a user manager that can't be reached, with this home's unit file there: unknown, never no, and the earlier name isn't tried as if this one were absent", async () => {
     const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: BUS_FAILURE });
-    const reg = await readStartupRegistration(probeDeps("linux", exec));
-    expect(reg.startsAtLogin).toBe("unknown");
+    const reg = await readStartupRegistration(probeDeps("linux", exec, { [UNIT_FILE]: "present" }));
+    expect(reg).toMatchObject({ startsAtLogin: "unknown", file: UNIT_FILE });
     expect(exec.calls).toEqual([`systemctl --user is-enabled ${UNIT}`]);
     expect(startupStatusLines(reg)[0]).toBe(`Starts at login: unknown (systemd user unit ${UNIT}: systemctl --user is-enabled exited 1: Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)). This isn't evidence that it isn't set up.`);
   });
 
-  it("is-enabled that isn't installed, times out or prints a word it doesn't document: unknown", async () => {
+  it("is-enabled that isn't installed, times out or prints a word it doesn't document, with this home's unit file there: unknown", async () => {
     for (const answer of [{ code: null, stdout: "", stderr: "", failure: "systemctl isn't installed" }, { code: null, stdout: "", stderr: "", failure: "systemctl timed out after 5 s" }, ok("maybe\n")]) {
-      const reg = await readStartupRegistration(probeDeps("linux", scripted({ [`systemctl --user is-enabled ${UNIT}`]: answer })));
+      const reg = await readStartupRegistration(probeDeps("linux", scripted({ [`systemctl --user is-enabled ${UNIT}`]: answer }), { [UNIT_FILE]: "present" }));
       expect(reg.startsAtLogin, JSON.stringify(answer)).toBe("unknown");
     }
+  });
+
+  // A container, WSL without systemd, a `sudo -u` shell or CI: systemctl can't answer, and no unit file for this home is in
+  // the user's unit folder, so there's no unit here to read as this home's.
+  it("no answer from systemctl and no unit file for either name in the user's unit folder: no, with why", async () => {
+    for (const answer of [BUS_FAILURE, { code: null, stdout: "", stderr: "", failure: "systemctl isn't installed" }]) {
+      const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: answer, [`systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]: answer });
+      const reg = await readStartupRegistration(probeDeps("linux", exec));
+      expect(reg, JSON.stringify(answer)).toMatchObject({ registered: false, startsAtLogin: "no" });
+      expect(startupStatusLines(reg)[0]).toMatch(new RegExp(`^Starts at login: no \\(no systemd user unit for this home; systemctl --user is-enabled.+, and ${UNIT_FILE.replace(/[.]/g, "\\.")} isn't there\\)\\. Turn it on with: rig daemon startup on$`));
+      expect(exec.calls).toEqual([`systemctl --user is-enabled ${UNIT}`, `systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]);
+    }
+    // XDG_CONFIG_HOME moves the folder, as it moves where on writes the unit.
+    const xdgUnit = `/srv/you-config/systemd/user/${UNIT}`;
+    const reg = await readStartupRegistration(probeDeps("linux", scripted({ [`systemctl --user is-enabled ${UNIT}`]: BUS_FAILURE }), { [xdgUnit]: "present" }, { xdgConfigHome: "/srv/you-config" }));
+    expect(reg).toMatchObject({ registered: true, startsAtLogin: "unknown", file: xdgUnit });
+    // A folder that can't be read stays unknown, with why.
+    const unread = await readStartupRegistration(probeDeps("linux", scripted({ [`systemctl --user is-enabled ${UNIT}`]: BUS_FAILURE }), { [UNIT_FILE]: { failure: "EACCES" } }));
+    expect(unread).toMatchObject({ registered: true, startsAtLogin: "unknown" });
+    expect(unread.reason).toContain(`and ${UNIT_FILE} couldn't be read (EACCES)`);
+  });
+
+  it("the earlier samples' unit whose state systemctl can't give, with its file there: unknown, and flagged as a home that couldn't be read", async () => {
+    const EARLIER_UNIT_FILE = `${LINUX_HOME}/.config/systemd/user/${EARLIER_STARTUP_NAMES.unit}`;
+    const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: BUS_FAILURE, [`systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]: BUS_FAILURE });
+    const reg = await readStartupRegistration(probeDeps("linux", exec, { [EARLIER_UNIT_FILE]: "present" }));
+    expect(reg).toMatchObject({ name: EARLIER_STARTUP_NAMES.unit, earlierName: true, homeUnknown: true, startsAtLogin: "unknown" });
+    expect(reg.reason).toMatch(/^whether it runs this home's daemon couldn't be read \(systemctl --user is-enabled exited 1: Failed to connect/);
   });
 
   it("a unit for another install (another node, another entry, another home): matches no", async () => {

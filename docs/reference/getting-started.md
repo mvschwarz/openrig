@@ -1307,6 +1307,8 @@ rig daemon startup on
 - **It turns off a registration under the fixed names earlier versions of this page
   used** (`openrig-daemon.service`, `local.openrig.daemon`) when it runs this home's
   daemon, so two don't both start it at login. Its file stays, for you to delete.
+  One whose home can't be read may run another home's daemon, so it's left as it
+  is, and `on` names it with the command that shows which home it runs.
 - **When the manager can't be reached from this shell** (no systemd user manager, or
   no desktop session on a Mac reached over SSH), it says so and changes nothing.
   When it can't write or load the files, it puts back what was there, reads it back,
@@ -1354,10 +1356,10 @@ not the environment of the shell you run a later command in.
 - **Every start goes through the manager:** `rig daemon start`, and the starts
   `rig up`, `rig start`, `rig context` and the TUI make (`systemctl --user start`;
   `launchctl kickstart`, or `bootstrap` when the agent isn't loaded). A `--port`,
-  `--host` or `--db` other than this home's config, or `--allow-db-conflict`, asks
-  for another daemon than the manager's, so it runs the daemon by hand for that
-  start, and says so. `--no-kernel` goes through the manager, which boots the kernel
-  as it does at login and after a crash, and says so.
+  `--host` or `--db` other than this home's config, `--allow-db-conflict`, or
+  `--no-kernel` asks for another daemon than the manager's (whose daemon boots its
+  kernel, as it does at login and after a crash), so it runs the daemon by hand for
+  that start, and says so.
 - **`rig daemon stop` goes through it,** so the manager doesn't start the daemon again
   behind your back: `systemctl --user stop`, or `launchctl bootout`, after which the
   agent stays in LaunchAgents and loads again at the next login. The stop checks the
@@ -1387,11 +1389,15 @@ throughout.
   blocks the check), it's still stopped through the manager, judged by its PID, and
   started again by hand. When that stop can't be confirmed, nothing is removed, and
   it says so.
+- **When whether the manager runs a daemon now can't be read** (`systemctl --user show`
+  or `launchctl print` fails), nothing is stopped or removed, and it says so.
 - **When a step fails,** it says which registration is still there, beside the
   daemon it starts by hand.
 - **`rig destroy`** does the same removal, starting no daemon, before it removes this
   home's state, so no daemon starts for the destroyed home at the next login. When
   the manager can't be reached, it removes the files and prints the commands left.
+  A registration under the earlier fixed names whose home can't be read is named,
+  with the command that shows which home it runs, and left as it is.
 
 ### What the manager relies on
 
@@ -1512,7 +1518,11 @@ on. A unit enabled only until the machine restarts
 agent whose own file sets `Disabled` reads no unless `launchctl enable` overrides
 it. An `EnvironmentFile=` other than the one `on` writes can't be read, and systemd
 gives it precedence, so with one the home, port and database read unknown. A probe
-that fails, or whose answer can't be read, reads `unknown`, not `no`. It also reads
+that fails, or whose answer can't be read, reads `unknown`, not `no`. On Linux, when
+`systemctl --user` gives no answer at all (no user manager from this shell, as in a
+container or a `sudo -u` shell), a unit whose file isn't in your unit folder
+(`~/.config/systemd/user`, or `$XDG_CONFIG_HOME/systemd/user`) reads `no`, with the
+reason; one whose file is there still reads `unknown`. It also reads
 the fixed names earlier versions of this page used, `openrig-daemon.service` and
 `local.openrig.daemon`, as this home's when they run this home's daemon, and as
 unknown when the home they run can't be read.

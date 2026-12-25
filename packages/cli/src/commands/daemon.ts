@@ -356,10 +356,11 @@ function reportKernelStart(alreadyRunning: string, outcome: RunningDaemonKernelS
 }
 
 /** The flags of a `rig daemon start` that ask for another daemon than the OS manager's would be: a port, bind host or
- *  database other than this home's config (which a registration that matches runs), or --allow-db-conflict. Such a start
- *  runs the daemon by hand. The same values the manager's daemon has (the TUI's start names its port) go through it. */
+ *  database other than this home's config (which a registration that matches runs), --allow-db-conflict, or --no-kernel
+ *  (the manager's daemon boots its kernel, as at login and after a crash). Such a start runs the daemon by hand. The same
+ *  values the manager's daemon has (the TUI's start names its port) go through it. */
 export function flagsTheManagerCantCarry(
-  flags: { port?: number; host?: string; db?: string; allowDbConflict?: boolean },
+  flags: { port?: number; host?: string; db?: string; allowDbConflict?: boolean; noKernel?: boolean },
   config: { port: number; host: string | undefined; db: string },
 ): string[] {
   return [
@@ -367,6 +368,7 @@ export function flagsTheManagerCantCarry(
     flags.host !== undefined && flags.host !== config.host && "--host",
     flags.db !== undefined && flags.db !== config.db && "--db",
     flags.allowDbConflict && "--allow-db-conflict",
+    flags.noKernel && "--no-kernel",
   ].filter((flag): flag is string => typeof flag === "string");
 }
 
@@ -462,7 +464,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
         // when it matches. A flag that asks for other ones runs the daemon by hand for this start, as before, and says so.
         const byHandFlags = flagsTheManagerCantCarry({
           port: opts.port !== undefined ? effectivePort : undefined, host: opts.host, db: opts.db !== undefined ? databaseFlagPath(opts.db) : undefined,
-          allowDbConflict: opts.allowDbConflict,
+          allowDbConflict: opts.allowDbConflict, noKernel: skipKernel,
         }, { port: config.daemon.port, host: resolveBindIntent({ flagHost: undefined, envBindHost: process.env["OPENRIG_BIND_HOST"], fileConfigHost: configStore.resolveFileValue("daemon.host") as string | undefined }).host, db: databaseFlagPath(config.db.path) });
         let state: Awaited<ReturnType<typeof startDaemon>>;
         try {
@@ -526,8 +528,6 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log(state.bearerChecks
             ? `Bearer checks, from the environment rig daemon startup on recorded: ${bearerChecksPhrase(state.bearerChecks)}.`
             : "Bearer checks: unknown (the daemon's record names none).");
-          // The manager's own starts, at login and after a crash, boot the kernel too; this start doesn't make a second owner.
-          if (skipKernel) console.error(`--no-kernel isn't something the ${state.managedBy} carries: the daemon it starts boots its kernel, as it does at login and after a crash. To start one without it: rig daemon startup off, then rig daemon start --no-kernel.`);
         } else {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
           console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);

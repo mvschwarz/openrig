@@ -18,6 +18,7 @@ import {
 import {
   environmentFileHolds,
   ranWith,
+  readEarlierHomeUnknown,
   readEarlierRegistration,
   SECRET_NAME,
   readLaunchctlPrint,
@@ -307,6 +308,8 @@ export async function turnStartupOn(ctx: StartupControlDeps): Promise<boolean> {
   if (unchanged && runsUnderIt) {
     ctx.out(`Already on: the ${kind} ${placed.name} starts this home's daemon at login and runs it now (pid ${runningPid}), with this install and this shell's environment. Nothing changed.`);
     for (const line of startupStatusLines(await readStartupRegistration(probe), probe.user, { pid: runningPid })) ctx.out(line);
+    const unknownHome = await readEarlierHomeUnknown(probe);
+    if (unknownHome) ctx.out(homeUnknownWords(unknownHome, probe));
     return true;
   }
 
@@ -398,6 +401,8 @@ export async function turnStartupOn(ctx: StartupControlDeps): Promise<boolean> {
   ctx.out(`  Recorded this shell's environment for it: ${install.privateEnv.length} more variables in ${envFile} (private, 0600)${secrets.length ? `, among them ${secrets.join(", ")}` : ""}. To change it later, run rig daemon startup on again from the shell it should have.`);
   for (const line of leftOutLines(install.leftOut)) ctx.out(line);
   for (const line of startupStatusLines(after, probe.user, { pid: started.pid })) ctx.out(line);
+  const unknownHome = await readEarlierHomeUnknown(probe);
+  if (unknownHome) ctx.out(homeUnknownWords(unknownHome, probe));
   return true;
 }
 
@@ -428,6 +433,13 @@ export async function turnStartupOff(ctx: StartupControlDeps): Promise<boolean> 
   const unreachable = await managerUnreachable(probe);
   if (unreachable) {
     ctx.err(`Nothing changed: ${unreachable}.`);
+    return false;
+  }
+  // Whether the manager runs a daemon now couldn't be read: removing the registration could stop that daemon untracked
+  // (launchd's bootout) or leave it running with no unit (systemd), so nothing is removed, as when its stop can't be confirmed.
+  const runUnread = [ours, earlier].find((found) => found?.now?.startsWith("unknown"));
+  if (runUnread) {
+    ctx.err(`Nothing was removed: whether the ${kind} ${runUnread.name} runs a daemon now couldn't be read (${runUnread.now!.replace(/^unknown \((.*)\)$/, "$1")}). Check it with rig daemon status, then run rig daemon startup off again.`);
     return false;
   }
 
@@ -469,8 +481,6 @@ export async function turnStartupOff(ctx: StartupControlDeps): Promise<boolean> 
     // A daemon started by hand keeps running; otherwise the person gets one back.
     handBack = runningPid === undefined;
   }
-  // Whether the manager runs a daemon at all couldn't be read: then neither is "not running".
-  const runUnread = [ours, earlier].map((registration) => registration?.now).find((now) => now?.startsWith("unknown"));
 
   try {
     await unregister(ctx, placed, envFile, Boolean(ours), earlier);
@@ -487,8 +497,8 @@ export async function turnStartupOff(ctx: StartupControlDeps): Promise<boolean> 
     if (!(await startAgain(ctx, "the daemon"))) return false;
   } else if (runningPid !== undefined) {
     ctx.out(`The daemon that runs now (pid ${runningPid}) was started by hand, and keeps running.`);
-  } else if (status.state === "unverified" || runUnread) {
-    ctx.out(`Whether a daemon runs now couldn't be read (${status.state === "unverified" ? statusGuardMessage(status).fact : `the ${kind}: ${runUnread}`}). Check it with rig daemon status; if none runs, start it with rig daemon start.`);
+  } else if (status.state === "unverified") {
+    ctx.out(`Whether a daemon runs now couldn't be read (${statusGuardMessage(status).fact}). Check it with rig daemon status; if none runs, start it with rig daemon start.`);
   } else {
     ctx.out("The daemon isn't running; start it with rig daemon start.");
   }
@@ -554,6 +564,13 @@ function registrationWords(registration: StartupRegistration): string {
   if (!registration.registered) return `No ${kind} starts this home's daemon at login now`;
   if (registration.startsAtLogin === "yes") return `The ${kind} ${registration.name} is still there and starts this home's daemon at login`;
   return `The ${kind} ${registration.name} is still there, but doesn't start at login (${registration.reason})`;
+}
+
+/** A registration under the earlier samples' name whose home couldn't be read (homeUnknown), for `on` and `rig destroy`: it
+ *  may run another home's daemon, so it's named with how to see whose, and never turned off here or said to be. */
+function homeUnknownWords(registration: StartupRegistration, probe: Pick<StartupProbeDeps, "uid">): string {
+  const look = registration.manager === "systemd" ? `systemctl --user cat ${registration.name}` : `launchctl print gui/${probe.uid ?? "$(id -u)"}/${registration.name}`;
+  return `The ${kindOf(registration.manager!)} ${registration.name} (the name the earlier samples used) is there, and ${registration.reason}, so it was left as it is: it may run another home's daemon. To see which home's daemon it runs: ${look}`;
 }
 
 /** After `on` failed part way: puts back each file as it was (one that can't be put back doesn't stop the next), reloads
@@ -632,8 +649,10 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
     const ours = registration.registered && !registration.earlierName;
     const earlier = await readEarlierRegistration(probe);
     const fileThere = files.read(placed.path) !== null;
-    if (!ours && !earlier && !fileThere && registration.startsAtLogin !== "unknown") {
+    // Nothing of this home's own: at most an earlier-named registration whose home couldn't be read, which is named and left.
+    if (!ours && !earlier && !fileThere && (registration.startsAtLogin !== "unknown" || registration.homeUnknown)) {
       if (remove(envFile)) lines.push(`Removed ${envFile}.`);
+      if (registration.homeUnknown) lines.push(homeUnknownWords(registration, probe));
       return { lines, remaining };
     }
     const unreachable = await managerUnreachable(probe);
@@ -657,7 +676,8 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
     remove(envFile);
     // Read back: anything that still starts (or may start) this home's daemon at login. A file left turned off doesn't.
     const after = await readStartupRegistration(probe);
-    if (after.startsAtLogin === "yes" || after.startsAtLogin === "unknown") {
+    if (after.homeUnknown) lines.push(homeUnknownWords(after, probe));
+    else if (after.startsAtLogin === "yes" || after.startsAtLogin === "unknown") {
       lines.push(`${registrationWords(after)}.`);
       if (!remaining.length) remaining.push(...stepsFor(after.name ?? placed.name));
     }

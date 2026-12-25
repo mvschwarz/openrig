@@ -1133,14 +1133,15 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
 const MANAGER_PID_WAIT_MS = 15_000;
 const MANAGER_POLL_MS = 250;
 
-/** The PID the manager runs, once it names one (other than `notPid`, for a restart); undefined when it named none in time. */
-async function waitForManagedPid(manager: DaemonManager, deps: LifecycleDeps, opts: { notPid?: number; waitMs?: number } = {}): Promise<number | undefined> {
+/** The PID the manager runs, once it names one (other than `notPid`, for a restart); undefined when it named none in time;
+ *  `unread` when its last answer couldn't be read, so the daemon isn't said to have ended. */
+async function waitForManagedPid(manager: DaemonManager, deps: LifecycleDeps, opts: { notPid?: number; waitMs?: number } = {}): Promise<number | undefined | { unread: string }> {
   const deadline = Date.now() + (opts.waitMs ?? MANAGER_PID_WAIT_MS);
   const sleep = deps.sleep ?? defaultSleep;
   for (;;) {
     const main = await manager.mainPid();
     if (typeof main === "number" && main !== opts.notPid) return main;
-    if (Date.now() >= deadline) return undefined;
+    if (Date.now() >= deadline) return main !== null && typeof main === "object" ? { unread: main.unknown } : undefined;
     await sleep(MANAGER_POLL_MS);
   }
 }
@@ -1196,6 +1197,9 @@ async function startManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
     catch (error) { throw new ManagedStartError("manager", error instanceof Error ? error.message : String(error)); }
   }
   const pid = before ?? await waitForManagedPid(manager, deps);
+  if (typeof pid === "object") {
+    throw new ManagedStartError("daemon", `${manager.describe} was asked to start the daemon, but which PID it runs couldn't be read (${pid.unread}). Check it with rig daemon status.`);
+  }
   if (pid === undefined) {
     throw new ManagedStartError("daemon", `${manager.describe} started the daemon, but it ended at once.${endedBecause(deps, logOffset)}`);
   }
@@ -2106,6 +2110,9 @@ export async function restartDaemon(opts: StartOptions, deps: LifecycleDeps): Pr
     catch (error) { throw new ManagedStartError("manager", error instanceof Error ? error.message : String(error)); }
     // The old daemon's own shutdown runs first (up to its 10 s budget), then the manager starts the new one.
     const pid = await waitForManagedPid(manager, deps, { notPid: state.pid, waitMs: DAEMON_STOP_WAIT_MS + MANAGER_PID_WAIT_MS });
+    if (typeof pid === "object") {
+      throw new ManagedStartError("daemon", `${manager.describe} was asked to restart the daemon (pid ${state.pid}), but which PID it runs now couldn't be read (${pid.unread}). Check it with rig daemon status.`);
+    }
     if (pid === undefined) {
       throw new ManagedStartError("daemon", `${manager.describe} was asked to restart the daemon (pid ${state.pid}), but names no new one.${endedBecause(deps, logOffset)} Check it with rig daemon status.`);
     }

@@ -132,6 +132,19 @@ describe("rig daemon start, once the OS manager has this home's daemon", () => {
     expect(w.spawn).not.toHaveBeenCalled();
   });
 
+  it("a manager whose PID can't be read after the start: says so, never 'ended at once', and nothing is spawned", async () => {
+    const w = world();
+    (w.manager.mainPid as ReturnType<typeof vi.fn>).mockResolvedValueOnce(null).mockResolvedValue({ unknown: "systemctl --user show exited 1: Failed to connect to bus" });
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => (clock += 1_000));
+    const error = await startDaemon({ port: 7433 }, w.deps).catch((e: unknown) => e as ManagedStartError);
+    expect(error).toBeInstanceOf(ManagedStartError);
+    expect(error.stage).toBe("daemon");
+    expect(error.message).toBe("systemd user unit openrig-daemon-abc.service was asked to start the daemon, but which PID it runs couldn't be read (systemctl --user show exited 1: Failed to connect to bus). Check it with rig daemon status.");
+    expect(w.manager.calls).toEqual(["start"]);
+    expect(w.spawn).not.toHaveBeenCalled();
+  });
+
   it("a manager that can't be asked: a ManagedStartError at the manager stage, nothing spawned", async () => {
     const w = world();
     (w.manager.start as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("systemctl --user start openrig-daemon-abc.service exited 1: Job failed"));
@@ -242,6 +255,22 @@ describe("rig daemon restart", () => {
     expect((await restartDaemon({ port: 7433 }, w.deps)).how).toBe("start");
     expect(w.manager.calls).toEqual(["start"]);
   });
+
+  it("a manager whose PID can't be read after the restart: says so, never 'names no new one'", async () => {
+    const w = world({ managerRunning: true });
+    const old = w.main()!;
+    const mainPid = w.manager.mainPid as ReturnType<typeof vi.fn>;
+    (w.manager.restart as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      w.manager.calls.push("restart");
+      mainPid.mockResolvedValue({ unknown: "systemctl --user show exited 1: Failed to connect to bus" });
+    });
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => (clock += 1_000));
+    const error = await restartDaemon({ port: 7433 }, w.deps).catch((e: unknown) => e as ManagedStartError);
+    expect(error).toBeInstanceOf(ManagedStartError);
+    expect(error.message).toBe(`systemd user unit openrig-daemon-abc.service was asked to restart the daemon (pid ${old}), but which PID it runs now couldn't be read (systemctl --user show exited 1: Failed to connect to bus). Check it with rig daemon status.`);
+    expect(w.spawn).not.toHaveBeenCalled();
+  });
 });
 
 describe("the commands' words", () => {
@@ -286,6 +315,10 @@ describe("which rig daemon start flags run the daemon by hand once the manager h
     expect(flagsTheManagerCantCarry({ port: 7500, host: "127.0.0.2", db: "/elsewhere.sqlite", allowDbConflict: true }, config))
       .toEqual(["--port", "--host", "--db", "--allow-db-conflict"]);
     expect(flagsTheManagerCantCarry({ host: "100.64.0.9" }, { ...config, host: "100.64.0.9" })).toEqual([]);
+  });
+  it("--no-kernel asks for another daemon than the manager's, which boots its kernel: by hand", () => {
+    expect(flagsTheManagerCantCarry({ noKernel: true }, config)).toEqual(["--no-kernel"]);
+    expect(flagsTheManagerCantCarry({ port: 7433, noKernel: false }, config)).toEqual([]);
   });
 });
 

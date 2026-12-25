@@ -152,9 +152,14 @@ const SECRET = "sk-drill-secret-value";
 /** A /healthz probe this shell is kept from making (a sandbox's EPERM): the daemon's state is unverified, not down. */
 const blocked = () => Object.assign(new Error("fetch failed"), { cause: { code: "EPERM" } });
 
+/** What `on` and `rig destroy` say about `linuxWorld({ earlierUnknownHome })`'s unit under the earlier samples' name. */
+const EARLIER_UNKNOWN_WORDS = "The systemd user unit openrig-daemon.service (the name the earlier samples used) is there, and whether it runs this home's daemon couldn't be read (its EnvironmentFile= may set OPENRIG_HOME), so it was left as it is: it may run another home's daemon. To see which home's daemon it runs: systemctl --user cat openrig-daemon.service";
+
 /** `anyPort`: this home's daemon.port is 0 with an explicit loopback bind, so the daemon the manager starts picks its own
- *  port; nothing answers on the default one. */
-function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDaemon?: boolean; anyPort?: boolean; systemd252?: boolean } = {}) {
+ *  port; nothing answers on the default one. `userManager: false`: this shell reaches no systemd user manager, so
+ *  systemctl --user answers nothing. `earlierUnknownHome`: a unit under the earlier samples' name runs a daemon, and an
+ *  EnvironmentFile= of its own keeps its home from being read. */
+function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDaemon?: boolean; anyPort?: boolean; systemd252?: boolean; earlierUnknownHome?: boolean } = {}) {
   const install = startupInstall({
     daemonEnv: buildDaemonEnv({ PATH: "/usr/bin:/bin", HOME: "/home/you", TZ: "UTC", OPENAI_API_KEY: SECRET, TMUX: "/tmp/tmux-1000/default,1,0", SSH_AUTH_SOCK: "/tmp/agent.1" },
       { port: over.anyPort ? 0 : 7433, ...(over.anyPort ? { host: "127.0.0.1" } : {}), db: `${HOME}/openrig.sqlite` }),
@@ -215,8 +220,14 @@ function linuxWorld(over: { userManager?: boolean; startFails?: boolean; handDae
       if (next) return next;
     }
     if (key === "systemctl --user show -p Version") return over.userManager === false ? ok("", 1, "Failed to connect to bus: No medium found\n") : ok("Version=259 (259-1)\n");
+    if (over.userManager === false && key.startsWith("systemctl --user is-enabled ")) return ok("", 1, "Failed to connect to bus: No medium found\n");
     if (key === `systemctl --user is-enabled ${unit}`) return unitText() === undefined ? missingUnit(unit) : ok(enabled ? "enabled\n" : "disabled\n", enabled ? 0 : 1);
-    if (key === "systemctl --user is-enabled openrig-daemon.service") return missingUnit("openrig-daemon.service");
+    if (key === "systemctl --user is-enabled openrig-daemon.service") return over.earlierUnknownHome ? ok("enabled\n") : missingUnit("openrig-daemon.service");
+    if (over.earlierUnknownHome && key.startsWith("systemctl --user show openrig-daemon.service -p LoadState")) {
+      return ok(["LoadState=loaded", "ActiveState=active", "SubState=running", "MainPID=4100", "FragmentPath=/home/you/.config/systemd/user/openrig-daemon.service",
+        "NeedDaemonReload=no", "ExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=4100 ; code=(null) ; status=0/0 }",
+        "Environment=PATH=/usr/bin:/bin", "EnvironmentFiles=/home/you/other-home.env (ignore_errors=no)", ""].join("\n"));
+    }
     if (key.startsWith(`systemctl --user show ${unit} -p LoadState`)) return showUnit();
     if (key === `systemctl --user show ${unit} -p MainPID -p ActiveState`) return ok(`MainPID=${unitPid}\nActiveState=${unitPid ? "active" : "inactive"}\n`);
     if (key === "systemctl --user daemon-reload" || key === `systemctl --user reset-failed ${unit}`) return ok();
@@ -363,6 +374,14 @@ describe("rig daemon startup on, on Linux", () => {
     expect(world.err[0]).toMatch(new RegExp(`^Couldn't turn it on: the systemd user unit ${world.unit} is written and turned on, but the manager didn't start it: systemctl --user start ${world.unit} exited 1`));
     expect(world.err[1]).toMatch(/^Started the daemon by hand again, as rig daemon start does \(pid \d+\)\.$/);
   });
+
+  it("an earlier-named unit whose home can't be read: left as it is, and on names it with how to see whose it is", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld({ earlierUnknownHome: true });
+    expect(await turnStartupOn(world.ctx)).toBe(true);
+    expect(world.manager.keys().filter((key) => key.includes("openrig-daemon.service") && /\b(disable|stop|mask)\b/.test(key))).toEqual([]);
+    expect(world.out).toContain(EARLIER_UNKNOWN_WORDS);
+  });
 });
 
 describe("rig daemon startup off, on Linux", () => {
@@ -387,6 +406,26 @@ describe("rig daemon startup off, on Linux", () => {
     world.out.length = 0;
     expect(await turnStartupOff(world.ctx)).toBe(true);
     expect(world.out).toEqual(["Already off: no systemd user unit starts this home's daemon. Nothing changed."]);
+  });
+
+  it("whether systemd runs a daemon now can't be read: nothing is stopped or removed, and it says why, never 'started by hand'", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    const managed = world.pid();
+    const before = world.manager.keys().length;
+    world.answer(`systemctl --user show ${world.unit} -p LoadState -p ActiveState -p SubState -p MainPID -p FragmentPath -p NeedDaemonReload -p ExecStart -p Environment -p EnvironmentFiles`,
+      ok("", 1, "Failed to connect to bus: Connection timed out\n"));
+    world.out.length = 0;
+    world.err.length = 0;
+    expect(await turnStartupOff(world.ctx)).toBe(false);
+    expect(world.err).toEqual([`Nothing was removed: whether the systemd user unit ${world.unit} runs a daemon now couldn't be read (systemctl --user show exited 1: Failed to connect to bus: Connection timed out). Check it with rig daemon status, then run rig daemon startup off again.`]);
+    expect(world.out).toEqual([]);
+    expect(world.files.has(world.unitPath)).toBe(true);
+    expect(world.files.has(world.envFile)).toBe(true);
+    expect(world.alive.has(managed)).toBe(true);
+    expect(world.manager.keys().slice(before).filter((key) => /^systemctl --user (disable|stop|daemon-reload)\b/.test(key))).toEqual([]);
+    expect(world.spawn).not.toHaveBeenCalled();
   });
 });
 
@@ -788,12 +827,44 @@ describe("rig destroy retires this home's registration with off's own steps, and
     expect(await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined })).toEqual({ lines: [], remaining: [] });
     expect(world.manager.keys().filter((key) => /^systemctl --user (disable|daemon-reload)\b/.test(key))).toEqual([]);
   });
+
+  it("nothing registered, and no user manager from this shell (a container, a sudo -u shell): nothing is said about a login unit", async () => {
+    const world = linuxWorld({ userManager: false });
+    expect(await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined })).toEqual({ lines: [], remaining: [] });
+  });
+
+  it("Linux, beside an earlier-named unit whose home can't be read: this home's unit goes, and the other is named with how to look, never told to be disabled", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld({ earlierUnknownHome: true });
+    await turnStartupOn(world.ctx);
+    await stopForDestroy(world);
+    const before = world.manager.keys().length;
+    const retired = await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined });
+    const ran = world.manager.keys().slice(before);
+    expect(ran).toContain(`systemctl --user disable ${world.unit}`);
+    expect(ran.filter((key) => key.includes("openrig-daemon.service") && /\b(disable|stop|mask)\b/.test(key))).toEqual([]);
+    expect(retired).toEqual({ lines: [`Removed the systemd user unit ${world.unit} that started this home's daemon at login, and its private environment file.`, EARLIER_UNKNOWN_WORDS], remaining: [] });
+  });
+
+  it("Linux, only an earlier-named unit whose home can't be read: nothing of this home's is there, so nothing runs; it's named with how to look", async () => {
+    const world = linuxWorld({ earlierUnknownHome: true });
+    expect(await retireStartupRegistration({ probe: world.ctx.probe, files: world.ctx.files, xdgConfigHome: undefined })).toEqual({ lines: [EARLIER_UNKNOWN_WORDS], remaining: [] });
+    expect(world.manager.keys().filter((key) => /^systemctl --user (disable|daemon-reload|stop|reset-failed)\b/.test(key))).toEqual([]);
+  });
 });
 
 describe("rig daemon start on a home with no login registration, on systemd 252 or earlier", () => {
   it("starts the daemon by hand and says nothing about an OS manager, as on 253", async () => {
     const said = vi.spyOn(console, "error").mockImplementation(() => {});
     const world = linuxWorld({ systemd252: true });
+    await startDaemon(world.ctx.startOptions, world.ctx.lifecycle);
+    expect(world.spawn).toHaveBeenCalledTimes(1);
+    expect(said.mock.calls.flat().join("\n")).not.toContain("OS manager");
+  });
+
+  it("no user manager from this shell and no unit file for this home: starts the daemon by hand and says nothing about an OS manager", async () => {
+    const said = vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld({ userManager: false });
     await startDaemon(world.ctx.startOptions, world.ctx.lifecycle);
     expect(world.spawn).toHaveBeenCalledTimes(1);
     expect(said.mock.calls.flat().join("\n")).not.toContain("OS manager");
