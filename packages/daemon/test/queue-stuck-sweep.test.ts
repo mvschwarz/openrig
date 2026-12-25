@@ -3536,6 +3536,28 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(await unclaimedFinding(last)).toEqual([]);
   });
 
+  it("#5196: a handoff successor whose newest wake has a delivery state OpenRig doesn't write doesn't say nothing was typed", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "relay@r",
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const src = await repo.create({ sourceSession: "asker@r", destinationSession: "relay@r", body: "work", nudge: false });
+    const handed = (await repo.handoff({ qitemId: src.qitemId, fromSession: "relay@r", toSession: "worker@r", nudge: false })).created.qitemId;
+    const later = (await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    // The later held wake from the same sender folds the successor's (#2430); the successor is then woken again at the seat,
+    // and that wake's delivery state is one OpenRig doesn't write.
+    hold(handed); hold(later);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'relay@r', 'worker@r', 'wake again', ?, 'paused', ?)`)
+      .run(`wake-intent-${handed}-again`, handed, new Date(Date.now() + 1000).toISOString());
+    for (const id of [handed, later]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    const ladder = repo.waitingView(handed)!.nextBackstop;
+    expect(ladder.held).toBeUndefined();
+    expect(ladder.note).toBe(`Held earlier by worker@r's typing guard, and it isn't retried; whether a wake for ${handed} is still held at `
+      + `worker@r couldn't be read (unrecognised delivery state "paused"), so it's treated as unclaimed work (rig queue show ${handed}). `
+      + `One notice goes out if it's still waiting then.`);
+  });
+
   it("a registered alias without an intent (owner@kernel) is suppressed like its @external address", async () => {
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "owner@kernel", body: "Pick option A or B",
       summary: "A or B?", evidenceRef: "rig queue show qitem-fixture", humanAlert: true });
