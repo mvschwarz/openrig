@@ -1142,7 +1142,7 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
    conversation.
 2. For any seat it can't bring back, `rig launch <rig> <seat>` (or `rig launch <rig> --seats a,b`). It resumes that
    seat's recorded conversation; after a hard kill, the same conversations came back.
-3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap`, which starts a new
+3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
    conversation with a recap of the seat's earlier work.
 
 None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions

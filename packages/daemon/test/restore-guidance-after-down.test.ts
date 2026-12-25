@@ -40,6 +40,7 @@ import { replaceFile } from "../src/adapters/replace-file.js";
 import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { folderPresent } from "../src/domain/cwd-resolution.js";
 import { getNodeDetail } from "../src/domain/node-inventory.js";
+import { restoreRefusalNext } from "../src/domain/existing-rig-restore.js";
 
 const TOKEN = "tok-lead";
 
@@ -946,5 +947,13 @@ describe("an older saved selection whose openrig-start.md has no ownerRoot", () 
   it("with its ownerRoot, the same entry anchors the block (control)", () => {
     const guidance = seatGuidance(snapshot(true), "/team/work", undefined, () => true, () => "text");
     expect(guidance?.items.map((item) => item.blockId)).toEqual(["SOP.md", "openrig-start.md", "openrig-context-entry.md"]);
+  });
+});
+
+// The refusal's next step names commands that run as written: the fresh start needs its reason (rig seat launch refuses it without).
+describe("rig up --existing's refusal names commands that run as written", () => {
+  it("names rig launch first, then the fresh start with its --reason", () => {
+    expect(restoreRefusalNext("poc")).toBe("Bring each seat back with: rig launch poc <seat> (or --seats a,b), which resumes its recorded conversation. "
+      + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap --reason \"<why>\"");
   });
 });

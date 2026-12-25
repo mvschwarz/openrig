@@ -22,7 +22,7 @@ import { SessionRegistry } from "./session-registry.js";
  *  conversation), and a fresh start only for a seat with none to resume. Words only; nothing parses them (the code does). */
 export function restoreRefusalNext(rig = "<rig>"): string {
   return `Bring each seat back with: rig launch ${rig} <seat> (or --seats a,b), which resumes its recorded conversation. `
-    + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap";
+    + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap --reason \"<why>\"";
 }
 
 export interface ExistingRigRestoreDeps {
