@@ -172,8 +172,12 @@ describe("rig start while daemon start restores an existing kernel", () => {
     expect(kept.errors).not.toContain(DAEMON_RESTART_HINT);
     expect(kept.logs).not.toContain("rigs to restore");
     expect(kept.exitCode).toBe(1);
+    // A rig list that can't be read doesn't say whether the kernel rig is still there: both ways are given, never a guess.
     const unreadable = await run("bootstrap_failed", 200, 503);
-    expect(unreadable.errors).toContain(`Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
+    expect(unreadable.errors).toContain("Fix: deal with the kernel's reason above. Whether the kernel rig is still there couldn't be read: "
+      + "check with `rig ps --nodes --rig kernel`. If it's listed and none of its seats runs, bring them back with `rig up kernel --existing`; "
+      + "if some run, bring back each seat that doesn't run with `rig launch kernel <seat>`, one seat per command. If it isn't listed, "
+      + `restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}). Then rerun: rig start`);
   });
 });
 
