@@ -9,7 +9,7 @@ const APPROVAL = "  Would you like to run the following command?\n\n  $ touch /t
 const WORKING = "• Working (3s • esc to interrupt)\n\n› \n\n  test-model · ~/code";
 
 /** One 59x2 window that draws nothing until it's enlarged. */
-function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: boolean; height?: number; boundPane?: string | null } = {}) {
+function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: boolean; height?: number; boundPane?: string | null; boundSession?: string } = {}) {
   const small = { width: 59, height: opts.height ?? 2 };
   const state = { ...small, own: null as string | null, recorded: "" };
   const read = async () => {
@@ -38,7 +38,8 @@ function tinyWindow(screen: string, opts: { resizeFails?: boolean; readThrows?: 
   const transport = Object.create(SessionTransport.prototype) as SessionTransport;
   Object.assign(transport, { tmuxAdapter: tmux, now: () => new Date(), sleep: async () => {} });
   const reader = makeLivePermissionPromptReader({ tmuxAdapter: tmux as unknown as TmuxAdapter, claudeInTmux: () => true,
-    boundPane: () => opts.boundPane === undefined ? "%1" : opts.boundPane, transport: () => transport });
+    binding: () => ({ tmuxSession: opts.boundSession ?? "worker@rig", tmuxPane: opts.boundPane === undefined ? "%1" : opts.boundPane }),
+    transport: () => transport });
   const restored = () => expect(state).toEqual({ ...small, own: null, recorded: "" });
   return { tmux, reader, restored };
 }
@@ -65,15 +66,37 @@ describe("reading a Codex permission prompt in a pane too small to draw", () => 
       fixture.restored();
     });
 
+  it("stays unestablished, without reading or resizing, when the binding names another session", async () => {
+    const fixture = tinyWindow(WORKING, { boundSession: "successor@rig", height: 40 });
+    const read = vi.spyOn(fixture.tmux, "capturePaneContent");
+    expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.tmux.resizeWindow).not.toHaveBeenCalled();
+  });
+
+  // After a tmux server restart an old pane id can belong to another session, whose ordinary screen says nothing here.
+  it.each([
+    ["doesn't list the bound pane in the session", async () => [{ id: "%7", index: 0, cwd: "/", width: 120, height: 40, active: true }]],
+    ["can't list the session's panes", async () => { throw new Error("tmux failed"); }],
+  ])("stays unestablished, without reading or resizing, when tmux %s", async (_, listPanes) => {
+    const fixture = tinyWindow(WORKING, { height: 40 });
+    Object.assign(fixture.tmux, { listPanes });
+    const read = vi.spyOn(fixture.tmux, "capturePaneContent");
+    expect(await fixture.reader("worker@rig", "codex", { enlarge: true })).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.tmux.resizeWindow).not.toHaveBeenCalled();
+  });
+
   // The seat's pane %1 is in window @2; a person has since opened another window, now current, showing an idle prompt.
   const withAnotherWindow = (opts: Parameters<typeof tinyWindow>[1] = {}) => {
     const fixture = tinyWindow(APPROVAL, opts);
     const seatRead = fixture.tmux.capturePaneContent;
     const read = async (target?: string) => target === "%1" ? seatRead() : WORKING;
     const seatPanes = fixture.tmux.listPanes;
-    // By session name tmux lists the current window's panes.
-    const listPanes = async (target?: string) => target === "@2" ? seatPanes()
-      : [{ id: "%2", index: 0, cwd: "/", width: 59, height: 2, active: true }];
+    // By session name tmux lists the current window's panes, or with allWindows every pane of the session.
+    const current = { id: "%2", index: 0, cwd: "/", width: 59, height: 2, active: true };
+    const listPanes = async (target?: string, allWindows?: boolean) => target === "@2" ? seatPanes()
+      : allWindows ? [...await seatPanes(), current] : [current];
     Object.assign(fixture.tmux, { capturePaneContent: read, capturePaneScreen: read, listPanes });
     const seatWindow = fixture.tmux.readWindow.getMockImplementation()!;
     fixture.tmux.readWindow.mockImplementation((async (target: string) =>

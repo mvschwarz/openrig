@@ -963,6 +963,46 @@ describe("OPR.0.4.1.10 rig send prompt/permission guard (keystone)", () => {
       expect(sendKeys).not.toHaveBeenCalled();
     });
 
+  it.each([
+    ["codex", { waitForIdleMs: 1_000 }],
+    ["claude-code", { readinessFromPaneOnly: true, waitForIdleMs: 1_000 }],
+  ])("a %s turn that starts during the enlarged read means the seat isn't idle", async (runtime, options) => {
+    const fixedNow = new Date("2026-10-11T05:00:00.000Z");
+    const seat = "dev-qa@my-rig";
+    const node = rigRepo.addNode(rigId, "dev.qa", { role: "worker", runtime });
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(node.id, seat).id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: "%1" });
+    if (runtime === "codex") seedCodexHook(fixedNow, "PermissionRequest", 600_000, seat);
+    const { sendText, sendKeys } = spies();
+    let height = 2, own: string | null = null, recorded = "", started = false;
+    const read = async () => {
+      if (height < 24) return "\n\n";
+      if (!started) {
+        started = true;
+        agentActivityStore.recordHookEvent({ runtime, sessionName: seat, hookEvent: "UserPromptSubmit",
+          occurredAt: fixedNow.toISOString(), now: fixedNow });
+      }
+      return "› \n\n  test-model · ~/code";
+    };
+    const tmux = Object.assign(mockTmux({ capturePaneContent: read, sendText, sendKeys }), {
+      readWindow: async () => ({ id: "@2", userOption: recorded }),
+      listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 59, height, active: true }],
+      getWindowLocalOption: async () => own,
+      setWindowOption: async (_t: string, _o: string, value: string) => { recorded = value; return { ok: true as const }; },
+      resizeWindow: async (_t: string, _w: number, h: number) => { height = h; own = "manual"; return { ok: true as const }; },
+      restoreWindowOption: async (_t: string, option: string, value: string | null) => {
+        if (option === "window-size") own = value; else recorded = value ?? "";
+        return { ok: true as const };
+      },
+      capturePaneScreen: read,
+    });
+    const result = await makeTransport(tmux, { now: () => fixedNow }).send(seat, "follow up", options);
+    expect(started).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it("a clock-stale pending permission still fails safe on an unreadable pane", async () => {
     const fixedNow = new Date("2026-10-11T05:00:00.000Z");
     const seat = seedCodexSeat();

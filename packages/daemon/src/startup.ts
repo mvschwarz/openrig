@@ -775,9 +775,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         return context?.runtime === "claude-code"
           && sessionRegistry.getBindingForNode(context.nodeId)?.attachmentType === "tmux";
       },
-      boundPane: (sessionName) => {
+      binding: (sessionName) => {
         const context = sessionRegistry.findResumeContextByName(sessionName);
-        return context ? sessionRegistry.getBindingForNode(context.nodeId)?.tmuxPane : null;
+        return context ? sessionRegistry.getBindingForNode(context.nodeId) : null;
       },
       transport: () => permissionReadTransport,
     }),

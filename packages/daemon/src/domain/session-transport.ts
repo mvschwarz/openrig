@@ -1205,15 +1205,21 @@ export function makeLivePermissionPromptReader(deps: {
   tmuxAdapter: TmuxAdapter;
   /** Claude is read only while its seat is bound to a tmux pane. */
   claudeInTmux: (sessionName: string) => boolean;
-  /** The pane the seat is bound to. A Codex screen is read only there, never in whichever window is current. */
-  boundPane: (sessionName: string) => string | null | undefined;
+  /** The seat's tmux binding. A Codex screen is read only in its pane, never in whichever window is current. */
+  binding: (sessionName: string) => { tmuxSession: string | null; tmuxPane: string | null } | null;
   /** The transport once it's built, for enlarging a Codex pane too small to read. */
   transport: () => Pick<SessionTransport, "readEnlarged"> | undefined;
 }): (sessionName: string, runtime: string, opts?: { enlarge: boolean }) => Promise<boolean | null> {
   return async (sessionName, runtime, opts) => {
     if (runtime === "claude-code" && !deps.claudeInTmux(sessionName)) return null;
-    const pane = runtime === "codex" ? deps.boundPane(sessionName) : null;
-    if (runtime === "codex" && !pane) return null;
+    const binding = runtime === "codex" ? deps.binding(sessionName) : null;
+    // A handed-over node's binding names its new session while the old name can still be polled.
+    const pane = binding?.tmuxSession === sessionName ? binding.tmuxPane : null;
+    if (runtime === "codex") {
+      // A pane id kept across a tmux server restart can belong to another session now.
+      const panes = pane ? await listNamedSessionPanes(deps.tmuxAdapter, sessionName, true).catch(() => []) : [];
+      if (!panes.some((candidate) => candidate.id === pane)) return null;
+    }
     const probe = () => probeSessionActivity({ sessionName, runtime, attachmentType: "tmux", tmuxAdapter: deps.tmuxAdapter,
       visibleScreenOnly: runtime === "claude-code", ...(pane ? { binding: { nodeId: null, occupant: null, pane } } : {}) });
     let activity = await probe();
@@ -5741,6 +5747,11 @@ export class SessionTransport {
       if (latest && latest.eventSeq !== hookActivity?.eventSeq
           && (latestHookPermissionPending(latest, input.runtime) || latestHookWaitsOnPerson(latest, input.runtime))) {
         return { ...latest, state: "needs_input" };
+      }
+      // Nor is a turn that started meanwhile.
+      if (latest && latest.eventSeq !== hookActivity?.eventSeq && latest.evidenceSource === "runtime_hook"
+          && latest.stale !== true && latest.state === "running" && this.hookFreshForSend(latest, this.now())) {
+        return latest;
       }
     }
     // A Codex empty-composer placeholder is also on screen while Codex streams with its status
