@@ -78,9 +78,14 @@ function readStoredGrants(file: string): StoredMcpGrant[] | null {
     text = fs.readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
+    throw new Error(`${file} can't be read (${(err as NodeJS.ErrnoException).code ?? (err as Error).message}). It must be the token file rig mcp token add writes.`);
   }
-  const parsed: unknown = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${file} isn't valid JSON (${(err as Error).message}). Fix it, or remove it and add the grants again with rig mcp token add.`);
+  }
   if (!parsed || typeof parsed !== "object" || !("principals" in parsed) || !Array.isArray(parsed.principals)) {
     throw new Error(`${file} must hold { "principals": [...] }`);
   }
