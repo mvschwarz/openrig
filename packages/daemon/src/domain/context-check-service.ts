@@ -21,6 +21,11 @@ import type { EventBus } from "./event-bus.js";
 import { SettingsStore, resolveLegacyTopologyRigsRoot } from "./user-settings/settings-store.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 
+/** How a repair's `by` came (A1): with the operator's token; named by a client on this machine (a seat's own header, which this daemon
+ *  doesn't check against the seat); a person's answer on its Needs you card; or with no operator token configured, unverified. A local
+ *  caller may act on another seat's repair (a trusted room): the record says so as attribution, never as that seat's own act. */
+export type RepairVia = "operator-token" | "local-client" | "needs-you" | "unverified";
+
 export interface StoredRepair extends ContextRepair {
   /** When the change reaches the seat, in a person's words (takesEffect): the card says what the CLI and Studio say. */
   takesEffect?: string;
@@ -33,10 +38,11 @@ export interface StoredRepair extends ContextRepair {
   findingId: string;
   message: string;
   createdAt: string;
-  /** Set when it was applied: when, by whose accept, and whether the check afterwards still found the gap. */
-  applied?: { at: string; by: string | null; gone: boolean };
+  /** Set when it was applied: when, by whose accept, and whether the check afterwards still found the gap. `by` is attribution (the name the
+   *  caller gave), never an established identity; `via` says how that name came (A1). */
+  applied?: { at: string; by: string | null; via?: RepairVia | null; gone: boolean };
   /** Set when a person put the line back (undoRepair); `applied` is then cleared. */
-  undone?: { at: string; by: string | null };
+  undone?: { at: string; by: string | null; via?: RepairVia | null };
   /** The finding's kind (a dead path, a context reference that doesn't load), for the card's title. */
   kind?: string;
   /** Set when an Accept didn't apply it: when, and Core's reason, so the card's receipt can say why. Cleared when it's applied. */
@@ -54,6 +60,9 @@ export interface CheckDeps {
   specsRoot?: string;
   home?: string;
   now?: () => Date;
+  /** Tests only: called at the moments another writer could change the file (A2/A3): "staged" (a write's new text is staged, before its
+   *  revision check and rename) and "applied" (an apply's change is made, before its record is written). */
+  moment?: (at: "staged" | "applied", file: string) => void;
 }
 
 const REPAIR_ID = /^[0-9a-f]{16}$/;
@@ -192,10 +201,11 @@ function insideRewrittenBlock(ctx: SeatContext, file: string, line: number): boo
 }
 
 /** Apply a kept repair: the person's accept is the authority; the file's hash, the allow list and the line guard it. */
-export function applyRepair(deps: CheckDeps, id: string, by: string | null = null): ApplyResult {
+export function applyRepair(deps: CheckDeps, id: string, by: string | null = null, via: RepairVia | null = null): ApplyResult {
   const { changed, ...result } = applyRepairOnce(deps, id);
   if (!result.ok) return result;
-  const record = { ...result.repair, refused: undefined, applied: result.repair.applied ?? { at: (deps.now?.() ?? new Date()).toISOString(), by, gone: result.gone } };
+  if (changed) deps.moment?.("applied", result.repair.file);
+  const record = { ...result.repair, refused: undefined, applied: result.repair.applied ?? { at: (deps.now?.() ?? new Date()).toISOString(), by, via, gone: result.gone } };
   try {
     fs.writeFileSync(nodePath.join(repairsDir(deps.openrigHome), `${id}.json`), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
   } catch (e) {
@@ -203,10 +213,15 @@ export function applyRepair(deps: CheckDeps, id: string, by: string | null = nul
     // never applied. So the change this call made is taken back, and the answer says nothing changed.
     const why = (e as Error).message;
     if (!changed) return { ok: false, code: "not_recorded", message: `The change was already in ${result.repair.file}, but its record couldn't be kept (${why}), so undo can't find it.`, repair: result.repair };
-    let back: string | null = "the line isn't the one this repair wrote";
+    // Taken back only while the file is exactly what this apply wrote (A3): a matching line alone could be someone else's revision.
+    let back: string | null = "the file changed after this repair wrote it";
     try {
-      const lines = fs.readFileSync(result.repair.file, "utf8").split("\n");
-      if (lines[result.repair.line - 1] === result.repair.after) { lines[result.repair.line - 1] = result.repair.before; back = writeLines(result.repair.file, lines); }
+      const now = fs.readFileSync(result.repair.file, "utf8");
+      if (now === changed) {
+        const lines = now.split("\n"); lines[result.repair.line - 1] = result.repair.before;
+        const w = writeLines(result.repair.file, lines, now, deps.moment);
+        back = w === "changed" ? "the file changed after this repair wrote it" : w;
+      }
     } catch (r) { back = (r as Error).message; }
     return { ok: false, code: "not_recorded", repair: result.repair, message: back === null
       ? `This repair's record couldn't be kept (${why}), so its change was taken back. Nothing changed.`
@@ -215,8 +230,8 @@ export function applyRepair(deps: CheckDeps, id: string, by: string | null = nul
   return { ...result, repair: record };
 }
 
-/** changed: this call wrote the file (not only found the change already there). */
-function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult & { changed?: boolean } {
+/** changed: the text this call wrote (absent when it only found the change already there). */
+function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult & { changed?: string } {
   const repair = readRepair(deps, id);
   if (!repair) return { ok: false, code: "not_found", message: "That repair isn't kept on this machine. Run the check again for a current one." };
   const ctx = readSeatContext(deps.db, repair.rigId, repair.logicalId, { ...(deps.home ? { home: deps.home } : {}), ...(deps.assetsRoot ? { assetsRoot: deps.assetsRoot } : {}) });
@@ -236,17 +251,22 @@ function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult & { changed?:
   const lines = text.split("\n");
   if (lines[repair.line - 1] !== repair.before) return { ok: false, code: "line_moved", message: `Line ${repair.line} of ${repair.file} isn't the line the check read. Run the check again.`, repair };
   lines[repair.line - 1] = repair.after;
-  const failed = writeLines(repair.file, lines);
+  const failed = writeLines(repair.file, lines, text, deps.moment);
+  if (failed === "changed") return { ok: false, code: "changed", message: `${repair.file} changed while this repair was being written, so it wasn't applied. Run the check again.`, repair };
   if (failed) return { ok: false, code: "write_failed", message: `${repair.file} can't be written: ${failed}`, repair };
   const recheck = checkSeat(deps, repair.rigId, repair.logicalId);
-  return { ok: true, repair, gone: !stillThere(recheck, repair), recheck, takesEffect: takesEffect(ctx, repair.file), changed: true };
+  return { ok: true, repair, gone: !stillThere(recheck, repair), recheck, takesEffect: takesEffect(ctx, repair.file), changed: lines.join("\n") };
 }
 
-/** Write `lines` to `file` in one step (a temporary file beside it, then a rename), keeping its mode. */
-function writeLines(file: string, lines: string[]): string | null {
+/** Write `lines` to `file` in one step (a temporary file beside it, then a rename), keeping its mode, only while the file is still the text
+ *  this write was made from (`read`): checked right before the rename, so a save in between is never overwritten (A2). "changed": the file
+ *  changed, nothing was written. (The rename itself can't compare and swap: what's left is the moment between that check and the rename.) */
+function writeLines(file: string, lines: string[], read: string, moment?: CheckDeps["moment"]): string | null | "changed" {
   const tmp = `${file}.context-repair-${process.pid}`;
   try {
     fs.writeFileSync(tmp, lines.join("\n"), { mode: fs.statSync(file).mode & 0o777 });
+    moment?.("staged", file);
+    if (fs.readFileSync(file, "utf8") !== read) { fs.rmSync(tmp, { force: true }); return "changed"; }
     fs.renameSync(tmp, file);
     return null;
   } catch (e) {
@@ -258,12 +278,12 @@ function writeLines(file: string, lines: string[]): string | null {
 
 export type UndoResult =
   | { ok: true; repair: StoredRepair; back: boolean; recheck: SeatCheckResult | null; takesEffect: string }
-  | { ok: false; code: "not_found" | "not_applied" | "not_allowed" | "line_moved" | "write_failed"; message: string; repair?: StoredRepair };
+  | { ok: false; code: "not_found" | "not_applied" | "not_allowed" | "line_moved" | "write_failed" | "changed"; message: string; repair?: StoredRepair };
 
 /** Put an applied repair's line back as it was, under the same rules as applying it, and check the seat again (`back`: the gap is
  *  found again). The line is found where the repair wrote it, or, if other edits moved it, as the only line with that text; anywhere
  *  else it refuses and says which line to put back by hand. A line already back reads as done. */
-export function undoRepair(deps: CheckDeps, id: string, by: string | null = null): UndoResult {
+export function undoRepair(deps: CheckDeps, id: string, by: string | null = null, via: RepairVia | null = null): UndoResult {
   const repair = readRepair(deps, id);
   if (!repair) return { ok: false, code: "not_found", message: "That repair isn't kept on this machine." };
   if (!repair.applied) return { ok: false, code: "not_applied", message: "That repair hasn't been applied, so there's nothing to undo.", repair };
@@ -289,12 +309,13 @@ export function undoRepair(deps: CheckDeps, id: string, by: string | null = null
   }
   if (at !== -1) {
     lines[at] = repair.before;
-    const failed = writeLines(repair.file, lines);
+    const failed = writeLines(repair.file, lines, text, deps.moment);
+    if (failed === "changed") return { ok: false, code: "changed", message: `${repair.file} changed while the line was being put back, so it wasn't changed. Undo again to try once more.`, repair };
     if (failed) return { ok: false, code: "write_failed", message: `${repair.file} can't be written: ${failed}`, repair };
   }
   // The check first (it keeps the repairs it finds, this one again if the gap is back), then this record says it was undone.
   const recheck = checkSeat(deps, repair.rigId, repair.logicalId);
-  const record: StoredRepair = { ...(readRepair(deps, id) ?? repair), applied: undefined, undone: { at: (deps.now?.() ?? new Date()).toISOString(), by } };
+  const record: StoredRepair = { ...(readRepair(deps, id) ?? repair), applied: undefined, undone: { at: (deps.now?.() ?? new Date()).toISOString(), by, via } };
   try { fs.writeFileSync(nodePath.join(repairsDir(deps.openrigHome), `${id}.json`), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 }); } catch { /* the line is back; only its record isn't */ }
   // Back: the check offers this same fix again (a finding's id names its line, which other edits may have moved).
   const back = recheck?.findings.some((f) => f.id === repair.findingId || (f.repair?.file === repair.file && f.repair.after === repair.after)) ?? false;
@@ -454,7 +475,7 @@ export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, 
       let note: string;
       try {
         const answer = repairAnswerOf(row);
-        const result = applyRepair(deps(), id, answer?.by ?? event.actorSession ?? null);
+        const result = applyRepair(deps(), id, answer?.by ?? event.actorSession ?? null, "needs-you");
         if (!result.ok && result.code !== "not_found") {
           try {
             const file = nodePath.join(repairsDir(deps().openrigHome), `${id}.json`);

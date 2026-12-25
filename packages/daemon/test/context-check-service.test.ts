@@ -90,19 +90,53 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
   });
 
+  // The record can't be written however privileged the run (I1LoF): at the moment the change is made, a folder takes the record's place.
+  const recordBlocked = (record: string, then?: () => void) => ({
+    moment: (at: string) => { if (at !== "applied") return; fs.renameSync(record, `${record}.kept`); fs.mkdirSync(record); then?.(); } });
+  const unblock = (record: string) => { if (fs.existsSync(`${record}.kept`)) { fs.rmSync(record, { recursive: true, force: true }); fs.renameSync(`${record}.kept`, record); } };
+
   it("an apply whose record can't be kept takes its change back and says so, so a later undo isn't told it was never applied (IyK-P)", () => {
     const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
     const before = fs.readFileSync(culture, "utf8");
     const record = path.join(repairsDir(deps().openrigHome), `${inRig.repair!.id}.json`);
-    fs.chmodSync(record, 0o400);
     try {
-      const applied = applyRepair(deps(), inRig.repair!.id);
+      const applied = applyRepair({ ...deps(), ...recordBlocked(record) }, inRig.repair!.id);
       expect(applied).toMatchObject({ ok: false, code: "not_recorded", message: expect.stringContaining("taken back") });
       expect(fs.readFileSync(culture, "utf8")).toBe(before);
-    } finally { fs.chmodSync(record, 0o600); }
+    } finally { unblock(record); }
     // With its record writable again, the same repair applies, and its undo finds it.
     expect(applyRepair(deps(), inRig.repair!.id).ok).toBe(true);
     expect(undoRepair(deps(), inRig.repair!.id).ok).toBe(true);
+  });
+
+  it("a save in between is never overwritten: apply and undo stop and say the file changed (A2)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const saved = `${fs.readFileSync(culture, "utf8")}\nA line the person just saved.`;
+    const saving = { moment: (at: string, file: string) => { if (at === "staged") fs.writeFileSync(file, saved); } };
+    expect(applyRepair({ ...deps(), ...saving }, inRig.repair!.id)).toMatchObject({ ok: false, code: "changed", message: expect.stringContaining("changed while this repair was being written") });
+    expect(fs.readFileSync(culture, "utf8")).toBe(saved);
+    // Undo too: apply on the saved file's fresh check, then a save while the line goes back.
+    const again = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    expect(applyRepair(deps(), again.repair!.id).ok).toBe(true);
+    const later = `${fs.readFileSync(culture, "utf8")}\nAnother saved line.`;
+    expect(undoRepair({ ...deps(), moment: (at: string, file: string) => { if (at === "staged") fs.writeFileSync(file, later); } }, again.repair!.id))
+      .toMatchObject({ ok: false, code: "changed" });
+    expect(fs.readFileSync(culture, "utf8")).toBe(later);
+  });
+
+  it("a take-back never reverses someone else's revision: it says the change couldn't be taken back, never 'Nothing changed' (A3)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const record = path.join(repairsDir(deps().openrigHome), `${inRig.repair!.id}.json`);
+    let theirs = "";
+    try {
+      // Another writer's revision after the apply keeps the repaired line where it was, and adds its own.
+      const applied = applyRepair({ ...deps(), ...recordBlocked(record, () => { theirs = `${fs.readFileSync(culture, "utf8")}\nTheir own line.`; fs.writeFileSync(culture, theirs); }) }, inRig.repair!.id);
+      expect(applied).toMatchObject({ ok: false, code: "not_recorded" });
+      if (applied.ok) return;
+      expect(applied.message).toContain("couldn't be taken back (the file changed after this repair wrote it)");
+      expect(applied.message).not.toContain("Nothing changed");
+      expect(fs.readFileSync(culture, "utf8")).toBe(theirs);
+    } finally { unblock(record); }
   });
 
   it("says the gap is still there when the file it points to went away after the check", () => {

@@ -106,8 +106,11 @@ describe("/api/context", () => {
     const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
     const bySeat = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local);
     expect(bySeat.status).toBe(200);
-    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: "dev2-qa@acme" } });
+    // Another seat's repair (dev1.impl's) acted on by dev2-qa: allowed in this trusted room, and recorded as attribution with how the name
+    // came, never as the repair seat's own act (A1).
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: "dev2-qa@acme", via: "local-client" } });
     expect((await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local)).status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ undone: { by: "dev2-qa@acme", via: "local-client" } });
     // A seat header from off this machine, or naming another host, isn't a seat here.
     expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, { incoming: { socket: { remoteAddress: "203.0.113.9" } } })).status).toBe(401);
     expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme@other-host" } }, local)).status).toBe(401);
@@ -115,6 +118,7 @@ describe("/api/context", () => {
     // The operator's bearer, with no seat.
     const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { authorization: "Bearer op-secret" } });
     expect(applied.status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: null, via: "operator-token" } });
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
   });
 
@@ -134,6 +138,9 @@ describe("/api/context", () => {
     const elsewhere = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope", seat: "my-existing-claude" }), headers: { "content-type": "application/json" } });
     expect(elsewhere.status).toBe(404);
     expect((await app.request("/api/context/seat?seat=my-existing-claude&rig=nope")).status).toBe(404);
+    // Nothing after the "@" is not found, never a lookup that repeats until the stack runs out (I1LoC).
+    expect((await app.request("/api/context/seat?seat=missing@")).status).toBe(404);
+    expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ seat: "missing@" }), headers: { "content-type": "application/json" } })).status).toBe(404);
     expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
     expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
   });

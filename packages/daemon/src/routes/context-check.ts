@@ -11,7 +11,7 @@ import type Database from "better-sqlite3";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
 import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
-import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps } from "../domain/context-check-service.js";
+import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps, type RepairVia } from "../domain/context-check-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { fromLocalClient, transportSenderSession } from "./require-sender-identity.js";
 import type { RigRepository } from "../domain/rig-repository.js";
@@ -48,7 +48,8 @@ export function resolveSeatRef(db: Database.Database, seat: string, rig?: string
     return hit ? { rigId, logicalId: hit.logical_id } : null;
   }
   const at = seat.lastIndexOf("@");
-  if (at <= 0) return null;
+  // Nothing after the "@" (`missing@`) names no rig: not found, never the same lookup again (I1LoC).
+  if (at <= 0 || at === seat.length - 1) return null;
   return resolveSeatRef(db, seat, seat.slice(at + 1));
 }
 function canonical(logicalId: string, rigName: string): string {
@@ -62,6 +63,13 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
   // machine the way its queue writes do (a client here that names its seat, naming no other host), or a caller presenting the operator
   // bearer; anything else is refused. With none configured, as before (#5439). Seats never hold the bearer: an agent's own repair is
   // taken as that seat, and recorded as it.
+  // How the caller's name came, for the record's attribution (A1): the same tests the gate runs, never a new refusal.
+  const viaOf = (c: Context): RepairVia => {
+    const token = opts.operatorToken ?? null;
+    if (!token) return "unverified";
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header("Authorization") ?? "")?.[1];
+    return presented && constantTimeEqual(presented, token) ? "operator-token" : "local-client";
+  };
   const seatOrOperator: MiddlewareHandler = async (c, next) => {
     const token = opts.operatorToken ?? null;
     if (!token) return next();
@@ -135,7 +143,7 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
   // Apply and undo are recorded with whoever asked (`by`: the calling seat, or none for a person's own terminal); neither is refused
   // for being an agent's call. The session header names a caller; it isn't authentication (Build's read of #5439, C3).
   router.post("/repairs/:id/undo", seatOrOperator, (c) => {
-    const result = undoRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
+    const result = undoRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null, viaOf(c));
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
     return c.json({ error: result.code, message: result.message, ...(result.repair ? { repair: result.repair } : {}) }, status);
@@ -144,7 +152,7 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
   router.post("/repairs/:id/apply", seatOrOperator, (c) => {
     // A person applies a repair from their own terminal or by accepting its card (the daemon applies that itself); the usual way for an
     // agent is to propose it to a person (rig context repair propose).
-    const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
+    const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null, viaOf(c));
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" || result.code === "not_recorded" ? 500 : 409;
     return c.json({ error: result.code, message: result.message, ...(result.repair ? { repair: result.repair } : {}) }, status);

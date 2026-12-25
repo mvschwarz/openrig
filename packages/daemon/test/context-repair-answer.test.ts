@@ -94,7 +94,7 @@ describe("a context repair in Needs you", () => {
       relay: { attributedTo: PERSON, text: "Yes, apply it", channel: "terminal", questionId: "repair", optionId: "accept" } } as never);
     await new Promise((r) => setTimeout(r, 20));
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
-    expect(readRepair(deps(), repairId)!.applied, "the person it was relayed for applied it, not the agent that relayed it").toMatchObject({ by: PERSON });
+    expect(readRepair(deps(), repairId)!.applied, "the person it was relayed for applied it, not the agent that relayed it").toMatchObject({ by: PERSON, via: "needs-you" });
     expect((await answerRow(qitemId))?.resolution).toMatch(/^Accepted: repair .* was applied, and the gap is gone\.$/);
   });
 
@@ -154,7 +154,7 @@ describe("a context repair in Needs you", () => {
     expect(res.status).toBe(200);
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
     // The person answered with the primary user's authority, which the queue records as human@host.
-    expect(readRepair(deps(), repairId)!.applied).toMatchObject({ by: "human@host", gone: true });
+    expect(readRepair(deps(), repairId)!.applied).toMatchObject({ by: "human@host", via: "needs-you", gone: true });
     expect(checkSeat(deps(), rigId, "dev1.impl")!.counts.gaps).toBe(0);
     // The card says what happened, and OpenRig closes the answer that came back to it.
     expect(notes(qitemId).some((n) => n.startsWith(`Applied repair ${repairId}`) && n.includes("Checked again: that gap is gone."))).toBe(true);

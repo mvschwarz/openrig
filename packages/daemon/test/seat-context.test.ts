@@ -235,6 +235,19 @@ describe("buildSeatContext", () => {
       expect([after(ctx, one), after(ctx, stop), after(ctx, last)]).toEqual([false, true, true]);
     }
   });
+
+  it("a harness that isn't a typed runtime keeps folding past an empty file, as a community harness's first input does (I1Ln9)", () => {
+    const f = fixture();
+    const identity = { type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" } as const;
+    const one = path.join(f.root, "one.md"), empty = path.join(f.root, "empty.md"), last = path.join(f.root, "last.md");
+    fs.writeFileSync(one, "# One\nfirst"); fs.writeFileSync(empty, ""); fs.writeFileSync(last, "# Last\nshort");
+    const typed = (p: string) => ({ path: path.basename(p), absolutePath: p, ownerRoot: f.root, deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const ctx = buildSeatContext({ rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "community-harness", cwd: f.cwd,
+      launchedAt: "2026-12-24T08:30:57.000Z", guidanceFile: f.guidanceFile, startupActions: [identity], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home, changedAt: () => null,
+      startupFiles: [one, empty, last].map(typed) });
+    const after = (file: string) => ctx.pieces.find((p) => p.file === file)!.notes.some((n) => n.startsWith("Typed after the first input"));
+    expect([after(one), after(empty), after(last)]).toEqual([false, false, false]);
+  });
 });
 
 describe("lastStartedAt", () => {
