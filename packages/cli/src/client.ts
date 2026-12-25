@@ -666,8 +666,11 @@ export class DaemonClient {
     const read = init.method === "GET" || init.method === "HEAD";
     let lastError: DaemonConnectionError | undefined;
     let attemptsMade = 0;
+    // The retry line announces an attempt before its wait; when the deadline ends during that wait, the attempt never runs.
+    let announced = 0;
     const gaveUp = () => {
-      if (retryLog && attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
+      const cut = announced > attemptsMade ? `: the deadline ended before attempt ${announced}` : "";
+      if (retryLog && attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s${cut}; the last error follows.\n`);
     };
     try {
       const identity = await untilAborted(signal, () => this.identityFor());
@@ -719,6 +722,7 @@ export class DaemonClient {
           // Spread attempts across the full window so callers don't hit the accept queue in lockstep.
           const windowMs = Math.min(policy.retryCapMs, policy.retryBaseMs * 2 ** (attempt - 1));
           const waitMs = Math.max(0, Math.min(remaining(), Math.floor(Math.random() * windowMs)));
+          announced = attempt + 1;
           if (retryLog) process.stderr.write(`[openrig] Daemon request retry: attempt ${attempt + 1}/${attempts}, waiting ${waitMs}ms.\n`);
           if (waitMs > 0) {
             let waitTimer: ReturnType<typeof setTimeout> | undefined;
