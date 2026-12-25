@@ -12,8 +12,8 @@ applies-when: |
   Project UI.
 siblings: [content-surfaces.md, daemon-core.md, ../ui/project-and-for-you.md]
 prerequisite-reads: [../README.md, daemon-core.md]
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: d4dd47ed506966bbea252753e1039dbd66223540
+last-updated: 2026-12-25
 ---
 
 # Workspace Primitive — RigSpec.workspace, Migrations 038/039, Missions/Projects/Slices
@@ -26,7 +26,7 @@ through `whoami` / node-inventory and gate per-item repo scope. Alongside it, a
 the Project UI's mission / slice surfaces.
 
 > Paths are relative to `packages/daemon/src/` unless prefixed `packages/` or
-> `docs/`. Verified against source at main `e8f0ab340db773392ec8be75b072d1c0f3068a50`. Each count sits beside
+> `docs/`. Verified against source at main `d4dd47ed506966bbea252753e1039dbd66223540`. Each count sits beside
 > the command that produces it; run the commands from the repository root.
 > The files / markdown / progress / steering surfaces are in the sibling
 > `content-surfaces.md`.
@@ -447,7 +447,7 @@ plus a `readiness` field. Read-only; composes already-shipped tables +
 disk + dogfood-evidence. **v1 removed the v0 hardcoded legacy phase taxonomy**
 (`discovery`/`product-lab`/`delivery`/…): `StoryEvent.phase` is now an
 open-ended string-or-null — the spec-defined `step.id` when bound to a
-`workflow_instance`, else `null` (UI groups under "Untagged"). When no
+`workflow_instance`, else `null` (the UI labels such events `untagged`). When no
 workflow runtime is constructed the projector silently degrades to v0
 behavior (`specGraph`, `phaseDefinitions` and `currentStep` all `null`;
 `workflowBinding` is still read from `workflow_instances`).
