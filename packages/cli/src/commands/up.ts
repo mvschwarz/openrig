@@ -744,7 +744,10 @@ wait expires, check rig ps before deciding what to do next.
         // printed BEFORE the "Rig restored" line so it's visible in the typical
         // top-of-output scan.
         if (snapshotKind && snapshotKind !== "auto-pre-down") {
-          console.log(`Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
+          // A snapshot OpenRig took itself (a fresh launch, a handover, ...) is named automatic: only a `rig snapshot` is manual.
+          console.log(snapshotKind === "manual"
+            ? `Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+            : `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
