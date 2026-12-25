@@ -19,10 +19,10 @@ last-updated: 2026-10-08
 # Adapters and Runtimes
 
 How OpenRig drives the agent harnesses. Pod-aware launches go through a
-`RuntimeAdapter`: six adapter classes implement one contract of five required
+`RuntimeAdapter`: seven adapter classes implement one contract of five required
 methods. Legacy (non-pod-aware) restore resumes through separate resume
-adapters (`ClaudeResumeAdapter`, `CodexResumeAdapter`, `PiResumeAdapter` and
-`OmpResumeAdapter` in `packages/daemon/src/adapters/*-resume.ts`), which are not
+adapters (`ClaudeResumeAdapter`, `CodexResumeAdapter`, `PiResumeAdapter`,
+`OmpResumeAdapter` and `OmpTuiResumeAdapter` in `packages/daemon/src/adapters/*-resume.ts`), which are not
 `RuntimeAdapter`s. A separate resume-honesty layer answers the question "did
 this harness *actually* resume, or did it silently fresh-launch?" truthfully
 rather than optimistically.
@@ -33,54 +33,55 @@ rather than optimistically.
 
 ## 1. The five-method RuntimeAdapter contract
 
-`RuntimeAdapter` is `packages/daemon/src/domain/runtime-adapter.ts:143`
+`RuntimeAdapter` is `packages/daemon/src/domain/runtime-adapter.ts:301`
 (`interface RuntimeAdapter`). Every adapter declares a `readonly runtime`
-string (`runtime-adapter.ts:146`) and implements five required methods
-(`runtime-adapter.ts:152–176`; **5** =
+string (`runtime-adapter.ts:308`) and implements five required methods
+(`runtime-adapter.ts:335–381`; **5** =
 `sed -n '/^export interface RuntimeAdapter/,/^}/p' packages/daemon/src/domain/runtime-adapter.ts | grep -c -E '^  [a-zA-Z]+\('`):
 
 | Method | Signature (`runtime-adapter.ts`) | Responsibility |
 |---|---|---|
-| `listInstalled` | `(binding)` `:153` | List currently installed/projected resources for a node. |
-| `project` | `(plan, binding)` `:156` | Project resources from a `ProjectionPlan` to the runtime's target locations. |
-| `deliverStartup` | `(files, binding, sendInteractiveText?)` `:160` | Deliver resolved startup files to the runtime. The startup orchestrator passes the optional third argument for Claude Code only, so Claude's `send_text` files go through the checked send described in `agent-spec-and-startup.md`. |
-| `launchHarness` | `(binding, opts)` `:170` | Launch the harness inside the bound tmux session; return a resume token. |
-| `checkReady` | `(binding)` `:176` | Probe whether the harness is responsive and ready. |
+| `listInstalled` | `(binding)` `:335` | List currently installed/projected resources for a node. |
+| `project` | `(plan, binding)` `:338` | Project resources from a `ProjectionPlan` to the runtime's target locations. |
+| `deliverStartup` | `(files, binding, sendInteractiveText?)` `:345` | Deliver resolved startup files to the runtime. The startup orchestrator passes the optional third argument for Claude Code and OMP TUI (`omp-tui`), so their `send_text` files go through the checked send described in `agent-spec-and-startup.md`. |
+| `launchHarness` | `(binding, opts)` `:355` | Launch the harness inside the bound tmux session; return a resume token. |
+| `checkReady` | `(binding)` `:381` | Probe whether the harness is responsive and ready. |
 
-The interface also has two optional members: `claudeManagedLaunch` (`:145`)
-and `skillTargetPath?()` (`:150`), implemented by `PiRuntimeAdapter`
-(`pi-runtime-adapter.ts:118`) and overridden by `OmpRuntimeAdapter`
-(`omp-runtime-adapter.ts:12`).
+The interface also has 13 optional members, among them `claudeManagedLaunch` (`:307`)
+and `skillTargetPath?()` (`:317`), implemented by `PiRuntimeAdapter`
+(`pi-runtime-adapter.ts:214`), overridden by `OmpRuntimeAdapter`
+(`omp-runtime-adapter.ts:12`), and implemented by `OmpTuiRuntimeAdapter` (`omp-tui-runtime-adapter.ts:195`).
 
 Startup *action* execution (`slash_command` / `send_text`) is explicitly **not**
-part of this contract — the contract docstring (`runtime-adapter.ts:137–142`)
+part of this contract — the contract docstring (`runtime-adapter.ts:287–292`)
 states actions belong to the `StartupOrchestrator` *after* `checkReady()`. The
 orchestrator delivery split is in `agent-spec-and-startup.md`.
 
 ### `launchHarness` opts and the fork seam
 
 `launchHarness` opts is `{ name: string; resumeToken?: string; forkSource?:
-ForkSource }` (`runtime-adapter.ts:172`).
+ForkSource }` plus optional `firstInputText`, `resumeType`, `observeClaudeReopen`, `beforeNativeDispatch` and
+`inPlace` (`runtime-adapter.ts:357–367`).
 
-Per the contract docstring (`runtime-adapter.ts:162–169`) `resumeToken` and
+Per the contract docstring (`runtime-adapter.ts:347–354`) `resumeToken` and
 `forkSource` are mutually exclusive — if both are provided the adapter **must
 refuse** with a clear error, not guess; `forkSource` triggers a fork and the
 captured token is the NEW post-fork token, never the parent. `ForkSource` is
-`runtime-adapter.ts:132` (`kind: "native_id" | "artifact_path" | "name" |
-"last"`, `:133`; v1 MVP accepts `native_id` only — other shapes rejected at
-schema validation, docstring `:122–131`, and by the Claude, Codex and Pi
+`runtime-adapter.ts:278` (`kind: "native_id" | "artifact_path" | "name" |
+"last"`, `:279`; v1 MVP accepts `native_id` only — other shapes rejected at
+schema validation, docstring `:268–277`, and by the Claude, Codex, Pi and OMP TUI
 adapters themselves).
 
 ### `HarnessLaunchResult` is a discriminated union with an honest failure arm
 
-`HarnessLaunchResult` is a **discriminated union** (`runtime-adapter.ts:97–102`):
+`HarnessLaunchResult` is a **discriminated union** (`runtime-adapter.ts:172–245`), shown here by its core fields:
 `| { ok: true; resumeToken?; resumeType?; appliedLaunch? }`
 `| { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence? }`.
 The failure arm carries a typed `recovery` hint
-(`HarnessLaunchRecovery = "retry_fresh" | "attention_required"`, `:95`) and
+(`HarnessLaunchRecovery = "retry_fresh" | "attention_required"`, `:168`) and
 optional `evidence` (last-N pane lines, flowed through to
 `RestoreNodeResult.attentionEvidence` for `attention_required` outcomes,
-`:99–102`). This is the honest-failure shape, not a smoothed optional `error`.
+`:204–206`). This is the honest-failure shape, not a smoothed optional `error`.
 
 Readiness has its own attention codes (`ATTENTION_REQUIRED_READINESS_CODES` in `runtime-adapter.ts`):
 `trust_gate`, `hook_trust_gate`, `update_gate`, `login_required`, `mcp_gate`,
@@ -108,7 +109,7 @@ previous behavior. MCP approval detection still takes precedence over the
 login-refusal check.
 
 Pane dimensions are optional, observed after the capture. Their read has a
-250 ms deadline so a hung `listPanes` cannot indefinitely delay the failure
+250 ms deadline so a hung pane listing cannot indefinitely delay the failure
 result or its event. On timeout, error, ambiguous pane identity or invalid
 dimensions, the unavailable dimensions are `null`; late results are ignored.
 The deadline bounds this diagnostic wait, not the underlying tmux command.
@@ -124,16 +125,16 @@ login-refusal UI, and its scenario runner does not bind the restore action.
 
 ## 2. The runtime adapters
 
-**6** classes implement `RuntimeAdapter`
+**7** classes implement `RuntimeAdapter`
 (`git grep -l 'implements RuntimeAdapter' packages/daemon/src | wc -l`):
-`ClaudeCodeAdapter`, `CodexRuntimeAdapter`, `PiRuntimeAdapter`,
+`ClaudeCodeAdapter`, `CodexRuntimeAdapter`, `CommunityHarnessRuntimeAdapter`, `PiRuntimeAdapter`,
 `OmpTuiRuntimeAdapter`, `StubRuntimeAdapter` and `TerminalAdapter`. All live under
 `packages/daemon/src/adapters/` (Architecture Rule 1: **0** files there import
 Hono, `git grep -l 'from "hono' -- packages/daemon/src/adapters | wc -l`).
 `OmpRuntimeAdapter` (Oh My Pi) extends `PiRuntimeAdapter`, so the daemon wires
 **7** runtime keys — `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `stub`, `terminal`
-(`startup.ts:989`, and the same map at `:1259`;
-`grep 'adapters: {' packages/daemon/src/startup.ts | grep -o -E '"[a-z-]+": ' | wc -l`).
+(`startup.ts:1755–1764`, and the same keys at `:1663`;
+`sed -n '/withCommunityHarnessResolver({/,/^  }, /p' packages/daemon/src/startup.ts | grep -c -E '^    "[a-z-]+": '`).
 
 ### Launch posture
 
@@ -144,10 +145,10 @@ member's or rig's `permission_policy`: `builtinLaunchPosture()`
 built-in (`locked`, `standard`, `open`) to `floor`.
 `resolvePermissionPolicyAttachment()` (`:172`) resolves the attachment, and
 `rigspec-instantiator.ts` binds the result: the member attachment
-(`resolveMemberPolicyAttachment`, `:1922`), then the persisted node or rig
-attachment (`:2007`), then the floor, set on the binding as `launchPosture`
-(`:2159`). `NativePermissionStore.apply()`
-(`native-permission-store.ts:238`) then overlays a seat's explicit
+(`resolveMemberPolicyAttachment`, `:2911`), then the persisted node or rig
+attachment (`:2918–2919`), then the floor, set on the binding as `launchPosture`
+(`:3191`). `NativePermissionStore.apply()`
+(`native-permission-store.ts:467`) then overlays a seat's explicit
 `rig seat set-permissions` choice, or the kernel operational or team default
 described below. `bundle-behaviour.ts` is the read-only
 preview of the same mapping for an unopened bundle (see
@@ -155,15 +156,15 @@ preview of the same mapping for an unopened bundle (see
 
 `packages/daemon/src/adapters/yolo-mode.ts` turns the posture into flags:
 
-- **Claude Code** (`claudePostureFlag`): an explicit `permissionMode` becomes
-  `--permission-mode <mode>` (`:43`); `auto` becomes
-  `--permission-mode auto` (`:47`); `full_bypass` becomes
-  `--dangerously-skip-permissions`; otherwise the floor is
-  `--permission-mode acceptEdits` (`:50`). For a seat with no resolved
-  posture, the instance-wide YOLO setting `OPENRIG_YOLO=1` (`:27`; off by
+- **Claude Code** (`claudePostureFlag`, `:41`): an explicit `permissionMode` becomes
+  `--permission-mode <mode>` (`:49`); `auto` becomes
+  `--permission-mode auto` (`:52`); `full_bypass` becomes
+  `--dangerously-skip-permissions` (`:54`); otherwise the floor is
+  `--permission-mode acceptEdits`, or no flag for a seat on Claude's own mode (`claudeNativeDefault`, `:55`). For a seat with no resolved
+  posture, the instance-wide YOLO setting `OPENRIG_YOLO=1` (or `true`, `:27–28`; off by
   default) selects the bypass; a resolved posture always wins (`:26`).
-- **Codex** (`codexPostureArg`, `:62`): `full_bypass` becomes
-  `-s danger-full-access -a never` (`:67`); for a seat with no resolved
+- **Codex** (`codexPostureArg`, `:79`): `full_bypass` becomes
+  `-s danger-full-access -a never` (`:84`); for a seat with no resolved
   posture, `OPENRIG_YOLO=1` becomes `-s danger-full-access`; otherwise the
   seat's `-p <profile>` or `-s workspace-write`. Codex with `auto` gets the
   same: its selected profile, or the `-s workspace-write` floor without one.
@@ -178,40 +179,41 @@ non-bypass `permissionMode` is set), and Codex gets
 It never changes permissions or native settings files. `rig up
 --non-interruptive` and `--no-non-interruptive` save the choice; otherwise the
 rig spec's `non_interruptive`, then the setting `launch.non_interruptive`,
-supplies the default (`packages/daemon/src/domain/bootstrap-orchestrator.ts:739`).
+supplies the default (`packages/daemon/src/domain/bootstrap-orchestrator.ts:883`).
 
 **Kernel operational default.** `NativePermissionStore.launchOverride()`
-(`native-permission-store.ts:47`) gives a Claude Code or Codex seat in the
+(`native-permission-store.ts:209`) gives a Claude Code or Codex seat in the
 persisted rig named `kernel` operational launch arguments when the seat has no
 explicit permission choice, its member and rig declare no permission policy,
-and (for Codex) it has no `-p` profile (`launchDefault`, `:28`). Fresh start,
+and (for Codex) it has no `-p` profile (`launchDefault`, `:201`; `resolveLaunchDefaultFromMetadata`, `:79–94`). Fresh start,
 continue, restore and handover all take this decision per launch.
-`operationalLaunchArgs()` (`packages/daemon/src/adapters/kernel-authority.ts:56`)
+`operationalLaunchArgs()` (`packages/daemon/src/adapters/kernel-authority.ts:115`)
 then replaces the non-interruptive arguments for that seat:
 
-- Claude Code keeps the floor, `--permission-mode acceptEdits`, and gets
+- Claude Code keeps the floor, `--permission-mode acceptEdits` (no flag for a seat on Claude's own mode), and gets
   `--settings` whose `permissions.allow` is `KERNEL_CLAUDE_ALLOW`
-  (`:9`): `Skill`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebFetch`, `Bash(<command>:*)`
+  (`packages/daemon/assets/claude-permission-policies.cjs:5`): `Skill`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebFetch`, `Bash(<command>:*)`
   for 39 operational commands (`rig`, `tmux`, `node`, `npm`, `git`, `ssh`, `python3` and
-  others), `Bash(command -v:*)` (`:16`), two read-only provider login checks (`Bash(claude auth status:*)`,
-  `Bash(codex login status:*)`, `:18`), and `Read(~/**)` (`:19`), plus the `PreToolUse`
+  others), `Bash(command -v:*)` (`:12`), two read-only provider login checks (`Bash(claude auth status:*)`,
+  `Bash(codex login status:*)`, `:14`), and `Read(~/**)` (`:15`), plus the `PreToolUse`
   hook described under the team default. It is not
   the bypass flag, and the user's own ask and deny rules still apply.
 - Codex gets the `full_bypass` posture, `-s danger-full-access -a never`, plus
-  the two notice flags above.
+  `-c check_for_update_on_startup=false` and the two notice flags above.
 
 It writes no settings file. If the rig lookup fails, the seat keeps its floor.
 `rig seat status` reports the source as "kernel operational default"
-(`kernel_default`, `native-permission-store.ts:182`).
+(`kernel_default`, `native-permission-store.ts:408`).
 
-**Team default.** Under the same conditions, a Claude Code or Codex seat in any
-other rig gets `teamPermissionDefault` instead (`native-permission-store.ts:38`,
-`:56`), on the same launch paths. A Claude Code seat at the floor with no native
-permission mode keeps `--permission-mode acceptEdits` and gets
-`--settings` (`kernel-authority.ts:64–66`):
-`TEAM_CLAUDE_ALLOW` (`:33`) is `Skill`, `Read(./**)`, `Glob`, `Grep`,
-`Bash(rig:*)`, eight read-only shell commands and 17 test-runner commands, and
-`TEAM_CLAUDE_ASK` (`:40`) asks before 30 `rig` commands: the 23 that start, stop or
+**Team default.** Under the same conditions, or when the declared policy is `builtin:standard` or `builtin:open` and the
+seat has no native rules of its own, a Claude Code or Codex seat in any
+other rig gets `teamPermissionDefault` instead (`native-permission-store.ts:75–93`,
+`:151`), on the same launch paths. A Claude Code seat at the floor with no native
+permission mode keeps `--permission-mode acceptEdits` (no flag on Claude's own mode) and gets
+`--settings` (`kernel-authority.ts:199–203`), whose allow list is `teamClaudeAllow()` (`:94`, `TEAM_CLAUDE_ALLOW` plus the Press digests operations when vendored):
+`TEAM_CLAUDE_ALLOW` (`claude-permission-policies.cjs:28`) is `Skill`, `Read(./**)`, `Glob`, `Grep`,
+`Bash(rig:*)`, eight read-only shell commands and 19 test-runner commands, and
+`TEAM_CLAUDE_ASK` (`:35`) asks before 30 `rig` commands: the 23 that start, stop or
 remove teams or agents (such as `up`, `down`, `seat stop`, `seat restart` and `bundle install`),
 and seven kept for a person: `import` (its `--instantiate` mode launches nodes), `seat
 set-permissions`, `seat decide-permission` (it answers a seat's permission prompt, its own included)
@@ -224,18 +226,18 @@ which settles the permission requests a person answered. When a command names `d
 that setting through the seat's own `rig` and compares it with `OPENRIG_SESSION_NAME`; a setting it can't read keeps
 the ask. The list was
 42 before: 15 commands were removed and 2 added (`seat restart` and `policy permissions
-apply`), 13 fewer prompts. The settings carry the allow list and a
+apply`), 13 fewer prompts; `seat decide-permission` was added later. The settings carry the allow list and a
 `PreToolUse` Bash hook, `packages/daemon/assets/claude-team-permissions.cjs`, that applies
-both lists (`kernel-authority.ts:43–53`): it asks before a lifecycle command unless the
-command only asks for `--help` or `-h`, allows a simple literal command that matches an
-allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:235`,
-`:241`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
-rules (`kernel-authority.ts:46`). A Codex seat launching at
+both lists (`kernel-authority.ts:99–112`): it asks before a lifecycle command unless the
+command only asks for `--help` or `-h` or uses its read-only form (`LIFECYCLE_READ_FLAGS`), allows a simple literal command that matches an
+allow rule, and otherwise leaves the decision to Claude (`claude-team-permissions.cjs:256`,
+`:262`). Without the hook file, the settings carry both lists as plain `allow` and `ask`
+rules (`kernel-authority.ts:106`). A Codex seat launching at
 `-s workspace-write` gets `--add-dir` for the workspace root (`workspace.root`)
 and its pod's state directory, each created first and skipped with a warning if
 it is the home directory or an ancestor of it
-(`packages/daemon/src/domain/codex-team-workspace.ts:18`), on fresh, fork and
-resume launches (`codex-runtime-adapter.ts:378`, `codex-resume.ts:103`) when
+(`packages/daemon/src/domain/codex-team-workspace.ts:50`), on fresh, fork and
+resume launches (`codex-runtime-adapter.ts:2264`, `codex-resume.ts:219`) when
 Codex is older than `0.178.0` (or its version is unknown, in which case resume
 and fork emit a warning naming the unknown version when `--add-dir` is kept).
 Codex `>= 0.178.0` restores each conversation's saved workspace folders on resume
@@ -243,7 +245,7 @@ and refuses `--add-dir` on both `resume` and `fork`, so there resume and fork
 leave it out and fresh launches keep it. The version is read from the seat's own
 launch binary, `launch_wrapper`, `PATH`, `CODEX_HOME` and working directory
 (`packages/daemon/src/domain/codex-version.ts`); a prerelease is judged by
-major.minor and named in the launch's warnings.
+major.minor (a 0.178.0 prerelease only from 0.178.0-alpha.7) and named in the launch's warnings.
 On `>= 0.178.0` resume, a `workspace-write` envelope with no writable roots of
 its own (stored `[]` or left out) leaves `sandbox_workspace_write.writable_roots`
 out so the saved folders come back, and a nonempty list is kept (it replaces
