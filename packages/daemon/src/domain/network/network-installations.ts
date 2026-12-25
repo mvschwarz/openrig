@@ -750,7 +750,7 @@ export class NetworkInstallationStore {
           const problem = listedProblem(listed, local, location);
           if (problem) throw new NetworkBindingError("account_unexpected", problem, 502);
           return bindings.create({ session: input.session, hubUrl: answer.mcp, hubSeat: listed.hubSeat, connection: listed.connection, network: answer.network.id,
-            token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId } });
+            token: listed.bearer, allowHttp: current.allowHttp, installation: { id: current.id, name: local, account: current.installationId }, nodeId });
         } catch (error) {
           // Best effort: nothing here holds that bearer, so the account is asked to stop listing the seat. If that fails,
           // the error says so, whatever failed here; the account may still list it.

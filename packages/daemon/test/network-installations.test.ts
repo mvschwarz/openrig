@@ -1120,6 +1120,33 @@ describe("a hosted member connected through the account", () => {
     expect(await connectMember("planner@my-rig")).toMatchObject({ status: 409, data: { error: "seat_already_connected" } });
   });
 
+  // ItZHt: a local seat that takes the member's name while the account is listing it. The connect was checked for the member,
+  // so it binds the member or nothing: never the seat, whose binding would give it the member's work on every later pass.
+  it("binds nothing when a local seat takes the member's name while the account lists it", async () => {
+    await enroll();
+    let added = false;
+    const racing: AccountFetch = async (url, init) => {
+      const body = JSON.parse(init.body!) as { participants?: Sent[] };
+      if (!added && body.participants?.some((p) => p.local === "trip-planner@my-rig")) { added = true; seat("trip", "planner", "my-rig"); }
+      return account.fetch(url, init);
+    };
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, isHostedMember: (s) => hostedSeats.has(s) });
+    const raced = new Hono();
+    raced.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await next(); });
+    raced.route("/api/network", networkRoutes({ home, accountFetch: racing, selfHostId: () => hostId, accountTimeoutMs: 1000, hostname: () => "box-1",
+      osDisplayName: async () => null }));
+    const res = await raced.request("/api/network/bindings", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: "trip-planner@my-rig" }) });
+    const data = await res.json() as Record<string, any>;
+    expect(added).toBe(true);
+    // Red before: 201, a binding on the new seat's node (member null) under the member's network name.
+    expect({ status: res.status, error: data.error }).toEqual({ status: 409, error: "seat_changed" });
+    expect(data.message).toContain("trip-planner@my-rig now names a local seat");
+    expect((await status()).bindings).toEqual([]);
+    // The account was asked to stop listing it: the last list sent doesn't name it with a connection.
+    expect(account.puts.at(-1)!.some((p) => p.local === "trip-planner@my-rig" && p.connection)).toBe(false);
+  });
+
   it("a names refusal of a member keeps today's words, keeps the enrollment and connects nothing", async () => {
     const enrolled = await enroll();
     account.participantsAnswer = { status: 400, body: { error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." } };
