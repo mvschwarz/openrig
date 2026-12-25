@@ -24,7 +24,7 @@ const TYPES = /** @type {Record<string, string>} */ (Object.freeze({
 export const inlineType = (p) => TYPES[String(p).split(".").pop()?.toLowerCase() ?? ""] ?? null;
 
 /** A page's reference as a path inside its folder, or null: relative only (no scheme, no leading "/" or "//"), its query and fragment
- *  dropped, each segment decoded once, never empty, ".", "..", a dot file or folder, a backslash or NUL. `base` is the referring file's
+ *  dropped, each segment decoded once, never empty, ".", "..", a dot file or folder, a backslash, NUL or a character reference left undecoded. `base` is the referring file's
  *  folder, relative to the page's folder ("" for the page itself, "css" for css/site.css). @param {string} ref @param {string} [base] */
 export function inlineRef(ref, base = "") {
   const r = String(ref ?? "").trim();
@@ -33,7 +33,7 @@ export function inlineRef(ref, base = "") {
   let segs; try { segs = bare.split("/").map((x) => decodeURIComponent(x)); } catch { return null; }
   const out = base ? base.split("/") : [];
   for (const s of segs) {
-    if (!s || s === "." || s === ".." || s.startsWith(".") || /[\\\0/]/.test(s)) return null;
+    if (!s || s === "." || s === ".." || s.startsWith(".") || /[\\\0/]/.test(s) || /&[a-z][a-z0-9]*;/i.test(s)) return null;
     out.push(s);
   }
   return out.length ? out.join("/") : null;
@@ -62,7 +62,8 @@ export function srcsetCandidates(v) {
     if (i >= s.length) break;
     let j = i; while (j < s.length && !/\s/.test(s[j])) j++;
     let url = s.slice(i, j), desc = "";
-    if (/,+$/.test(url)) url = url.replace(/,+$/, "");
+    let e = url.length; while (e > 0 && url[e - 1] === ",") e--;
+    if (e < url.length) url = url.slice(0, e);
     else { let k = j; while (k < s.length && s[k] !== ",") k++; desc = s.slice(j, k).trim(); j = k; }
     if (!url) return null;
     out.push({ url, desc }); i = j;
@@ -71,47 +72,105 @@ export function srcsetCandidates(v) {
 }
 
 const RAW_TEXT = new Set(["script", "style", "textarea", "title", "noscript", "xmp", "iframe", "noembed", "noframes"]);
+const WS = (/** @type {string | undefined} */ c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
 /** One attribute, walked in order with its quotes: its name (lower case), where its name starts, its value (decoded, null when it has none) and
  *  the value's place (quotes included), all as offsets in the page. @typedef {{ name: string, nameAt: number, value: string | null, from: number, to: number }} Attr */
+/** A tag's attributes, from just after its name to its closing ">", walked with their quotes (a ">" inside a quoted value doesn't end it).
+ *  `end` is just past the tag, or -1 when the page ends first. @param {string} s @param {number} j @returns {{ attrs: Attr[], end: number }} */
+function walkAttrs(s, j) {
+  const attrs = [];
+  while (j < s.length) {
+    while (j < s.length && (WS(s[j]) || (s[j] === "/" && s[j + 1] !== ">"))) j++;
+    if (s[j] === ">") return { attrs, end: j + 1 };
+    if (s[j] === "/" && s[j + 1] === ">") return { attrs, end: j + 2 };
+    const nameAt = j; let k = j; while (k < s.length && !WS(s[k]) && s[k] !== "/" && s[k] !== ">" && (s[k] !== "=" || k === j)) k++;
+    const an = s.slice(j, k).toLowerCase(); j = k;
+    let w = j; while (w < s.length && WS(s[w])) w++;
+    if (s[w] !== "=") { if (an) attrs.push({ name: an, nameAt, value: null, from: j, to: j }); continue; }
+    j = w + 1; while (j < s.length && WS(s[j])) j++;
+    const q = s[j];
+    if (q === '"' || q === "'") { const c = s.indexOf(q, j + 1); if (c < 0) return { attrs, end: -1 }; attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j + 1, c)), from: j, to: c + 1 }); j = c + 1; }
+    else { let c = j; while (c < s.length && !WS(s[c]) && s[c] !== ">") c++; attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j, c)), from: j, to: c }); j = c; }
+  }
+  return { attrs, end: -1 };
+}
+/** Where a script's body ends, read through the tokenizer's escape states as a browser reads it: after "<!--", a "<script" makes the next
+ *  "</script" not the end, until "-->". -1 when it never ends. @param {string} s @param {number} from */
+function scriptClose(s, from) {
+  const re = /<!--|-->|<\/?script(?=[\s/>])/gi; re.lastIndex = from;
+  let state = 0;   // 0: script data, 1: escaped, 2: double escaped
+  for (let m; (m = re.exec(s)); ) {
+    const t = m[0].toLowerCase();
+    if (t === "<!--") { if (state === 0) { let k = re.lastIndex; while (s[k] === "-") k++; if (s[k] === ">") re.lastIndex = k + 1; else state = 1; } }
+    else if (t === "-->") state = 0;
+    else if (t === "<script") { if (state === 1) state = 2; }
+    else if (state === 2) state = 1;
+    else return m.index;
+  }
+  return -1;
+}
+const COMMENT_END = /--!?>/g;
 /**
  * The page's start tags, each with its attributes and, for a raw-text element, its body: one pass that never goes back over what it has
- * passed. Comments, declarations and closing tags pass through untouched. A tag left unclosed at the end stops the scan.
+ * passed. Comments, declarations and end tags (their attributes walked with their quotes too) pass through untouched. A tag left unclosed
+ * at the end stops the scan.
  * @param {string} html @returns {{ at: number, end: number, name: string, attrs: Attr[], body?: { from: number, to: number }, close?: number }[]}
  */
 export function scanTags(html) {
   const s = String(html), tags = []; let i = 0;
   while (i < s.length) {
     const lt = s.indexOf("<", i); if (lt < 0) break;
-    if (s.startsWith("<!--", lt)) { const e = s.indexOf("-->", lt + 4); i = e < 0 ? s.length : e + 3; continue; }
+    if (s.startsWith("<!--", lt)) {
+      const k = lt + 4;
+      if (s[k] === ">") { i = k + 1; continue; }
+      if (s[k] === "-" && s[k + 1] === ">") { i = k + 2; continue; }
+      COMMENT_END.lastIndex = k; const m = COMMENT_END.exec(s); i = m ? m.index + m[0].length : s.length; continue;
+    }
+    if (s[lt + 1] === "/" && /[a-z]/i.test(s[lt + 2] ?? "")) {
+      let j = lt + 2; while (j < s.length && !WS(s[j]) && s[j] !== "/" && s[j] !== ">") j++;
+      const { end } = walkAttrs(s, j); if (end < 0) break; i = end; continue;
+    }
     if (s[lt + 1] === "!" || s[lt + 1] === "?" || s[lt + 1] === "/") { const e = s.indexOf(">", lt + 1); i = e < 0 ? s.length : e + 1; continue; }
     if (!/[a-z]/i.test(s[lt + 1] ?? "")) { i = lt + 1; continue; }
-    let j = lt + 1; while (j < s.length && /[^\s/>]/.test(s[j])) j++;
-    const name = s.slice(lt + 1, j).toLowerCase(), attrs = [];
-    let end = -1;
-    while (j < s.length) {
-      while (j < s.length && (/\s/.test(s[j]) || (s[j] === "/" && s[j + 1] !== ">"))) j++;
-      if (s[j] === ">") { end = j + 1; break; }
-      if (s[j] === "/" && s[j + 1] === ">") { end = j + 2; break; }
-      const nameAt = j; let k = j; while (k < s.length && /[^\s/>=]/.test(s[k])) k++;
-      const an = s.slice(j, k).toLowerCase(); j = k === j ? j + 1 : k;
-      let w = j; while (w < s.length && /\s/.test(s[w])) w++;
-      if (s[w] !== "=") { if (an) attrs.push({ name: an, nameAt, value: null, from: j, to: j }); continue; }
-      j = w + 1; while (j < s.length && /\s/.test(s[j])) j++;
-      const q = s[j];
-      if (q === '"' || q === "'") { const c = s.indexOf(q, j + 1); if (c < 0) { j = s.length; break; } attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j + 1, c)), from: j, to: c + 1 }); j = c + 1; }
-      else { let c = j; while (c < s.length && /[^\s>]/.test(s[c])) c++; attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j, c)), from: j, to: c }); j = c; }
-    }
+    let j = lt + 1; while (j < s.length && !WS(s[j]) && s[j] !== "/" && s[j] !== ">") j++;
+    const name = s.slice(lt + 1, j).toLowerCase();
+    const { attrs, end } = walkAttrs(s, j);
     if (end < 0) break;
     const tag = { at: lt, end, name, attrs };
     if (RAW_TEXT.has(name)) {
-      // Its body runs to its own closing tag, however that tag is spaced (</script >): never scanned for tags itself.
-      const re = new RegExp(`</${name}(?=[\\s/>])`, "gi"); re.lastIndex = end; const m = re.exec(s);
-      const close = m ? m.index : s.length, gt = m ? s.indexOf(">", close) : -1, closeEnd = gt < 0 ? s.length : gt + 1;
-      tags.push({ ...tag, body: { from: end, to: close }, close: closeEnd }); i = closeEnd; continue;
+      // Its body runs to its own end tag, however that tag is spaced (</script >) or whatever it carries: never scanned for tags itself.
+      let close = -1;
+      if (name === "script") close = scriptClose(s, end);
+      else { const re = new RegExp(`</${name}(?=[\\s/>])`, "gi"); re.lastIndex = end; const m = re.exec(s); close = m ? m.index : -1; }
+      const closeEnd = close < 0 ? -1 : walkAttrs(s, close + 2 + name.length).end;
+      tags.push({ ...tag, body: { from: end, to: close < 0 ? s.length : close }, close: closeEnd < 0 ? s.length : closeEnd }); i = closeEnd < 0 ? s.length : closeEnd; continue;
     }
     tags.push(tag); i = end;
   }
   return tags;
+}
+
+/** The url(...)s in CSS, by a hand scan that passes over comments and strings and looks at each character a bounded number of times: each
+ *  one's span (the whole url(...)) and its reference. @param {string} css @returns {{ from: number, to: number, ref: string }[]} */
+export function cssUrlSpans(css) {
+  const s = String(css), out = []; let i = 0;
+  /** Just past a CSS string that opens at i (at its line's end when it's left open). @param {number} i */
+  const skipString = (i) => { const q = s[i]; let j = i + 1; while (j < s.length && s[j] !== q && s[j] !== "\n") j += s[j] === "\\" ? 2 : 1; return Math.min(j + 1, s.length); };
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "/" && s[i + 1] === "*") { const e = s.indexOf("*/", i + 2); i = e < 0 ? s.length : e + 2; continue; }
+    if (c === '"' || c === "'") { i = skipString(i); continue; }
+    if ((c === "u" || c === "U") && s.slice(i, i + 4).toLowerCase() === "url(" && !/[\w-]/.test(s[i - 1] ?? "")) {
+      let j = i + 4; while (j < s.length && WS(s[j])) j++;
+      let ref = null, k = j;
+      if (s[j] === '"' || s[j] === "'") { k = skipString(j); if (k - 1 > j && s[k - 1] === s[j]) ref = s.slice(j + 1, k - 1); }
+      else { while (k < s.length && !WS(s[k]) && !")\"'(".includes(s[k])) k++; ref = s.slice(j, k); }
+      if (ref !== null) { let e = k; while (e < s.length && WS(s[e])) e++; if (s[e] === ")") { out.push({ from: i, to: e + 1, ref }); i = e + 1; continue; } }
+      i = Math.max(i + 4, k); continue;
+    }
+    i++;
+  }
+  return out;
 }
 
 /**
@@ -140,12 +199,17 @@ export async function inlinePage(html, read) {
   const spend = (n) => { if (added + n > INLINE_OUTPUT_MAX) return false; added += n; return true; };
   /** An image or font reference as a data: URI, or null to leave it as written. An SVG reference with a fragment (icons.svg#mask) names one
    *  part of the file, so it stays as written. @param {string} ref @param {string} base */
+  const uris = new Map();
   const dataUri = async (ref, base) => {
     const r = String(ref);
     if (r.includes("#") && /\.svg$/i.test(r.split(/[?#]/, 1)[0])) return null;
     const p = inlineRef(r, base); const t = p && inlineType(p); if (!t || t === "text/css" || t === "text/javascript") return null;
-    const b = await get(p); if (!b) return null;
-    const uri = `data:${t};base64,${Buffer.from(b).toString("base64")}`;
+    let uri = uris.get(p);
+    if (uri === undefined) {
+      const b = await get(p); if (!b) return null;
+      if (`data:${t};base64,`.length + Math.ceil(b.byteLength / 3) * 4 > INLINE_OUTPUT_MAX - added) return null;   // no room: never encoded
+      uri = `data:${t};base64,${Buffer.from(b).toString("base64")}`; uris.set(p, uri);
+    }
     if (!spend(uri.length)) return null;
     inlined++; return uri;
   };
@@ -153,12 +217,12 @@ export async function inlinePage(html, read) {
    *  so it still names the same file once the CSS sits in the page. @param {string} css @param {string} base */
   const cssUrls = async (css, base) => {
     const parts = []; let at = 0;
-    for (const m of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]*))\s*\)/gi)) {
-      parts.push(css.slice(at, m.index)); at = m.index + m[0].length;
-      const ref = m[1] ?? m[2] ?? m[3] ?? "";
+    for (const u of cssUrlSpans(css)) {
+      parts.push(css.slice(at, u.from)); at = u.to;
+      const ref = u.ref;
       const d = await dataUri(ref, base);
       const relative = !!ref && !/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith("/") && !ref.startsWith("#");
-      parts.push(d ? `url("${d}")` : relative && base ? `url("${base}/${ref.replace(/"/g, "%22")}")` : m[0]);
+      parts.push(d ? `url("${d}")` : relative && base ? `url("${base}/${ref.replace(/"/g, "%22")}")` : css.slice(u.from, u.to));
     }
     parts.push(css.slice(at)); return parts.join("");
   };
@@ -181,9 +245,12 @@ export async function inlinePage(html, read) {
     let out = null;
     if (t.name === "link") {
       const rel = (attrOf(t.attrs, "rel")?.value ?? "").toLowerCase().split(/\s+/);
-      // An alternate, disabled or integrity-pinned stylesheet stays a link: inlining would apply a theme that isn't selected, or skip the
-      // check its integrity pin asks the browser to make.
-      if (rel.includes("stylesheet") && !rel.includes("alternate") && !attrOf(t.attrs, "disabled") && !attrOf(t.attrs, "integrity")) {
+      // A stylesheet stays a link when inlining would change what it does: alternate, disabled or titled (a theme that isn't selected, or a
+      // named set), integrity-pinned (the check its pin asks the browser to make), not text/css, or with an id or an event handler (a
+      // script that finds it, or waits for its load).
+      const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
+      const keep = t.attrs.some((a) => a.name.startsWith("on") || ["id", "title", "disabled", "integrity"].includes(a.name)) || (type !== "" && type !== "text/css");
+      if (rel.includes("stylesheet") && !rel.includes("alternate") && !keep) {
         const p = inlineRef(attrOf(t.attrs, "href")?.value ?? ""); const b = p && inlineType(p) === "text/css" ? await get(p) : null;
         if (b) {
           const media = attrOf(t.attrs, "media")?.value;
@@ -193,13 +260,15 @@ export async function inlinePage(html, read) {
         }
       }
     } else if (t.name === "script" && attrOf(t.attrs, "src") && t.body && !page.slice(t.body.from, t.body.to).trim()) {
-      // Only a classic script that runs where it stands: a deferred, async or module script runs at another time once inlined, and an
-      // integrity-pinned one would skip its check, so each stays external.
+      // Only a classic script that runs where it stands: a deferred, async or module script runs at another time once inlined, an
+      // integrity-pinned one would skip its check, and an event handler (onload) would never fire, so each stays external. So does one
+      // whose text has "<!--" or "<script": inline, that text changes where the browser ends the script.
       const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
-      if (!attrOf(t.attrs, "defer") && !attrOf(t.attrs, "async") && !attrOf(t.attrs, "integrity") && type !== "module") {
+      if (!attrOf(t.attrs, "defer") && !attrOf(t.attrs, "async") && !attrOf(t.attrs, "integrity") && type !== "module" && !t.attrs.some((a) => a.name.startsWith("on"))) {
         const p = inlineRef(attrOf(t.attrs, "src")?.value ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
-        if (b) {
-          const body = breakClose(Buffer.from(b).toString("utf8"), "script");
+        const js = b ? Buffer.from(b).toString("utf8") : "";
+        if (b && !/<!--|<script/i.test(js)) {
+          const body = breakClose(js, "script");
           if (spend(body.length)) { inlined++; out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${body}</script>`; }
         }
       }

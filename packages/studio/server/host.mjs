@@ -3812,7 +3812,6 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
   try { return /arg\(\s*["']--socket["']/.test(read(path.join(appsRoot, "providers/studio-host/host-server.mjs"))); } catch { return false; }
 }
 
-/** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
 /** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
  *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory.
  *  @param {any} res @param {number} max @returns {Promise<Uint8Array | null>} */
@@ -3828,6 +3827,7 @@ export async function readBounded(res, max) {
     return b && b.byteLength <= max ? b : null;
   } catch { return null; }
 }
+/** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
     const url = new URL(u);

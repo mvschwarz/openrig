@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { inlinePage, srcsetCandidates, scanTags, INLINE_FILE_MAX, INLINE_OUTPUT_MAX } from "../server/places/lib/inline-page.mjs";
+import { inlinePage, srcsetCandidates, scanTags, cssUrlSpans, INLINE_FILE_MAX, INLINE_OUTPUT_MAX } from "../server/places/lib/inline-page.mjs";
 import { filesBridge, readBounded } from "../server/host.mjs";
 
 const enc = (s) => new TextEncoder().encode(s);
@@ -71,4 +71,52 @@ test("an img's style url() inlines; a srcset's data: URL keeps its comma; an ent
   assert.equal((await inlinePage(`<img srcset="data:image/png;base64,AAAA 1x, b.png 2x">`, r)).html, `<img srcset="data:image/png;base64,AAAA 1x, ${A} 2x">`);
   const kept = `<div style="background:url(https://cdn.example/a.png?x=1&amp;y=2), url(a.png)">`;
   assert.equal((await inlinePage(kept, r)).html, `<div style="background:url(https://cdn.example/a.png?x=1&amp;y=2), url(&quot;${A}&quot;)">`);
+});
+
+// Each scan looks at a character a bounded number of times: 200k characters well inside a second (a quadratic scan takes many seconds here).
+const quick = async (label, f) => { const t0 = Date.now(); await f(); const ms = Date.now() - t0; assert.ok(ms < 1000, `${label}: ${ms} ms`); };
+test("a stylesheet's url( followed by a long run of spaces, and a srcset URL ending in a long run of commas, are read in linear time", async () => {
+  await quick("css spaces", () => inlinePage(`<style>a{b:url(${" ".repeat(200000)}</style>`, reader({})));
+  await quick("css url(url(", () => inlinePage(`<style>${'url("'.repeat(40000)}</style>`, reader({})));
+  await quick("linked css", () => inlinePage(`<link rel="stylesheet" href="s.css">`, reader({ "s.css": `a{b:url(${" ".repeat(200000)}` })));
+  await quick("srcset commas", () => inlinePage(`<img srcset="a.png${",".repeat(200000)}x">`, reader({ "a.png": "A" })));
+  await quick("comments", () => inlinePage("<!-- -->".repeat(100000), reader({})));
+});
+
+test("a url( inside a CSS string or comment is the CSS's text, never a reference", async () => {
+  assert.deepEqual(cssUrlSpans(`a{content:"url(a.png)"} /* url(a.png) */ b{c:url( 'a.png' )}`).map((u) => u.ref), ["a.png"]);
+  assert.equal((await inlinePage(`<style>a{content:"url(a.png)"}</style>`, reader({ "a.png": "A" }))).html, `<style>a{content:"url(a.png)"}</style>`);
+});
+
+test("a script's end is found as a browser finds it: an escaped <script> inside <!-- … --> doesn't end it, and an end tag's quoted > doesn't end the tag", async () => {
+  const r = reader({ "a.js": "x()" });
+  const inert = `<script><!--<script></script><script src=a.js></script>--></script>`;
+  assert.equal((await inlinePage(inert, r)).html, inert, "one inert script to a browser: nothing inlined into it");
+  const endAttr = `</p a="><script src=a.js></script>">`;
+  assert.equal((await inlinePage(endAttr, r)).html, endAttr, "inside an end tag's attribute: not a script");
+  assert.equal((await inlinePage(`<!--><script src=a.js></script>`, r)).html, `<!--><script>x()</script>`, "<!--> is an empty comment");
+  assert.equal((await inlinePage(`<!-- a --!><script src=a.js></script>`, r)).html, `<!-- a --!><script>x()</script>`, "--!> ends a comment");
+});
+
+test("a script whose text has <!-- or <script stays external: inline, it would change where the browser ends it", async () => {
+  for (const js of ["var a = '<!--<script>';", "if (a <script) b()", "x = '<!--'"]) {
+    const tag = `<script src="a.js"></script>`;
+    assert.equal((await inlinePage(tag, reader({ "a.js": js }))).html, tag, js);
+  }
+});
+
+test("a link with an id, title, event handler or a type other than text/css, and a script with an event handler, stay external", async () => {
+  const r = reader({ "s.css": "a{}", "a.js": "x()" });
+  for (const tag of [`<link rel="stylesheet" href="s.css" onload="go()">`, `<link rel="stylesheet" href="s.css" id="theme">`, `<link rel="stylesheet" href="s.css" title="Dark">`,
+    `<link rel="stylesheet" href="s.css" type="text/plain">`, `<script src="a.js" onload="ready()"></script>`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.equal((await inlinePage(`<link rel="stylesheet" type="text/css" href="s.css">`, r)).html, "<style>a{}</style>");
+});
+
+test("an image named past the budget is never encoded again for each reference, and an undecoded character reference is never read", async () => {
+  let reads = 0; const big = new Uint8Array(INLINE_FILE_MAX - 1);
+  await quick("16k refs", () => inlinePage(`<img src="a.png">`.repeat(16000), async (p) => { reads++; return p === "a.png" ? big : null; }));
+  assert.equal(reads, 1);
+  const asked = []; await inlinePage(`<img src="a&period;png"><img src="&sol;x.png">`, async (p) => { asked.push(p); return null; });
+  assert.deepEqual(asked, []);
 });
