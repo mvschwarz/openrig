@@ -31,7 +31,9 @@ lightly before you start:
   approval and they are not a planning phase: one mission, one slice, then work.
 
 Then tell the person in one or two lines what you recorded and what you propose, and offer to plan and build.
-You plan it and route the work to your team; independent review comes before anything is called done.
+You plan it and route the work to your team; independent review comes before anything is called done. While a seat
+works on what you routed, park your goal row on its task (`rig queue block <goal row> --on <its row>`): its return
+wakes you, and the goal reads as waiting on that seat, not stalled.
 
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 

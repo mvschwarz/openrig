@@ -32,7 +32,8 @@ lightly before you start:
 
 Then tell the person in one or two lines what you recorded and what you propose, and offer to plan and build.
 You build it, and `dev-review` checks the uncommitted change before you commit it or call it done; commit first only if
-the person asks. A change made after the review goes back to `dev-review` before you call it done. If the reviewer can't run (it waits on a sign-in or a prompt), tell the person what it waits on and ask
+the person asks. A change made after the review goes back to `dev-review` before you call it done. While the reviewer works, park your goal row on its task (`rig queue block <goal row> --on <review row>`): the review's
+return wakes you, and the goal reads as waiting on review, not stalled. If the reviewer can't run (it waits on a sign-in or a prompt), tell the person what it waits on and ask
 before committing without the review.
 
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
