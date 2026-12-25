@@ -499,7 +499,7 @@ export function gatewayRoutes(opts: {
                   }),
               },
             });
-            if (nobodyRegistered) value = { ...value, onlineStatus: `${value.onlineStatus}. No person is registered yet, so there was no backlog to seed; `
+            if (nobodyRegistered) value = { ...value, onlineStatus: `${value.onlineStatus}. No person is registered yet, so there was no person's backlog to seed; `
               + "register one with rig gateway human add so Slack has someone to deliver to." };
           } else value.onlineStatus = "slack connector disabled";
           saveConfig({ ...cfg, enabled }, home);
