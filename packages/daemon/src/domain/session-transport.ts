@@ -93,10 +93,13 @@ const INPUT_BOX_READ_DEADLINE_MS = 500;
 const SUBMIT_REPORT_FIRST_LOOK_MS = 1000;
 
 /** Where a typed message to a Claude or Codex seat stands after its Enter (#14). `reported`: the seat reported taking a
- *  prompt. `clear`: its input box reads empty, and it's a Codex seat or one whose hooks aren't known to report. `unconfirmed`: neither, and
+ *  prompt. `clear`: OpenRig's own text is no longer in its input box, and it's a Codex seat or one whose hooks aren't known
+ *  to report; `empty` says the box actually read empty (on a seat whose hooks don't report, a box that couldn't be read or
+ *  showed something else also ends the send's look as `clear`, without it). `unconfirmed`: neither, and
  *  `staged` says OpenRig's own text is still in the box, and `label` that it showed only as a collapsed paste label, which
  *  a later send never takes for OpenRig's. `retries`: how many more Enters went onto that text. */
-type TypedSubmission = ({ state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string; label?: true })
+type TypedSubmission = ({ state: "reported"; retries: number } | { state: "clear"; retries: number; empty?: true }
+  | { state: "unconfirmed"; retries: number; staged: boolean; reason: string; label?: true })
   & { harness?: "Claude" | "Codex" };
 // What a look at the box says about OpenRig's own staged text: still there, replaced or cleared, or no reading at all.
 type Ownership = "own" | "changed" | "unreadable";
@@ -107,12 +110,14 @@ type GuardedEnter = (staged: string, stillOwn: () => Promise<Ownership>, cancell
 
 /** One try of the bounded follow-up for a paste the draft-aware guard left unsubmitted (submitWithheldPaste). `submitted`:
  *  OpenRig's Enter went in and the seat took it (its report, or its box then read empty). `pressed`: the Enter went in
- *  and the paste still showed. Without an Enter: the box read empty (`clear`), showed the paste with other input
- *  (`mixed`) or input OpenRig can't show is its paste alone (`other`), couldn't be read, or a dialog was open
- *  (`needs_input`); the try was held by the seat's level (`held`) or refused at the input (`refused`); or there was
- *  nothing to try (`none`, `not_admitted` for a paste no admitted delivery made, `unsupported` for another runtime). */
+ *  and the seat wasn't seen to take it (the paste still showed, or the box then read as something else or couldn't be
+ *  read). Without an Enter: the box read empty (`clear`), showed the paste with other input (`mixed`) or input OpenRig
+ *  can't show is its paste alone (`other`), couldn't be read, or a dialog was open (`needs_input`); the try was held by
+ *  the seat's level (`held`), paused by a drain or an owed restore that began while it waited (`paused`), or refused at
+ *  the input (`refused`); or there was nothing to try (`none`, `not_admitted` for a paste no admitted delivery made,
+ *  `unsupported` for another runtime). */
 export interface WithheldPasteTry {
-  outcome: "submitted" | "pressed" | "clear" | "mixed" | "other" | "unreadable" | "not_pressed" | "needs_input" | "held" | "refused" | "none" | "not_admitted" | "unsupported";
+  outcome: "submitted" | "pressed" | "clear" | "mixed" | "other" | "unreadable" | "not_pressed" | "needs_input" | "held" | "paused" | "refused" | "none" | "not_admitted" | "unsupported";
   /** The deliveries the paste belonged to. */
   outboxIds?: string[];
   reported?: true;
@@ -3114,9 +3119,10 @@ export class SessionTransport {
    *  one try: under the seat's delivery lease, at the admission the paste's own delivery had (a level that holds that input
    *  now holds the try too, so a queue-only seat's own notices still never type), and only for a Claude Code or Codex
    *  seat that shows no dialog. The guard presses Enter only while the input reads exactly that paste as OpenRig's, then
-   *  the Enter is confirmed as a typed message's is (#14): Claude's report that it took it, or the box read again. One
-   *  Enter per try; nothing is typed or cleared, and text another hand left is never touched. */
-  async submitWithheldPaste(sessionName: string): Promise<WithheldPasteTry> {
+   *  the Enter is confirmed from the box (#14): taken once it reads empty, with or without Claude's report, since a report
+   *  doesn't say which prompt the seat took. One Enter per try; nothing is typed or cleared, and text another hand left is never touched. `admitted`, the
+   *  follow-up's own condition (no drain or owed restore), is read again under the lease and right before the Enter. */
+  async submitWithheldPaste(sessionName: string, admitted?: () => boolean): Promise<WithheldPasteTry> {
     const guard = this.tmuxAdapter.deliveryGuard;
     const record = this.withheldPasteRecord(sessionName);
     if (!guard || !record || record.disowned) return { outcome: "none" };
@@ -3125,9 +3131,16 @@ export class SessionTransport {
     const runtime = meta.runtime === "claude-code" || meta.runtime === "codex" ? meta.runtime : null;
     if (!runtime || !meta.nodeId) return { outcome: "unsupported" };
     const readTarget = meta.pane ?? sessionName;
+    const stillAdmitted = () => {
+      let ok = false;
+      try { ok = !admitted || admitted(); } catch { /* a condition that can't be read presses nothing */ }
+      return ok;
+    };
     const tried = await guard.operation<WithheldPasteTry>(sessionName, async () => {
       // A delivery that waited ahead of this try for the lease may have submitted or replaced the paste.
       if (guard.withheldRecord(meta.nodeId!)?.withheld?.attemptId !== record.withheld?.attemptId) return { outcome: "none" };
+      // A drain or an owed restore that began while this try waited for the lease.
+      if (!stillAdmitted()) return { outcome: "paused" };
       // As before a typed message's Enter: a dialog takes no Enter. A draft in the box is what this try is for.
       const readiness = await this.classifySendReadiness({ sessionName, runtime, attachmentType: meta.attachmentType });
       if (readiness.state === "needs_input" && !(readiness.reason === "prompt_draft" && readiness.evidenceSource === "pane_heuristic")) {
@@ -3137,9 +3150,11 @@ export class SessionTransport {
       try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, meta.nodeId!, sessionName) : null; }
       catch { /* confirmed from the box below */ }
       try {
-        const pressed = await this.runStage("session_transport.withheld_paste_enter", () => this.tmuxAdapter.pressWithheldPaste(sessionName),
-          (result) => result.ok ? "ok" : "failed");
-        if (!pressed.ok) return { outcome: "refused", reason: pressed.code };
+        // Read again with the guard's checks, before its last read of the input and right before the key.
+        const pressed = await this.runStage("session_transport.withheld_paste_enter", () => this.tmuxAdapter.pressWithheldPaste(sessionName, () => {
+          if (!stillAdmitted()) throw new DeliveryGuardError(HELD_RETRY_NOT_ADMITTED, "A drain or an owed restore began while this try waited; nothing was pressed.");
+        }), (result) => result.ok ? "ok" : "failed");
+        if (!pressed.ok) return pressed.code === HELD_RETRY_NOT_ADMITTED ? { outcome: "paused" } : { outcome: "refused", reason: pressed.code };
         const tried = pressed.leftover ?? "none";
         if (tried !== "submitted" && tried !== "pressed") return { outcome: tried, outboxIds: record.outboxIds };
         // #14: tmux taking the Enter isn't proof the seat took it. One look (and Claude's report, where its hooks report);
@@ -3147,7 +3162,13 @@ export class SessionTransport {
         const submission = watch && record.pastedAt !== undefined ? await this.confirmTypedSubmission({ sessionName, readTarget, runtime,
           text: record.text, pastedAt: record.pastedAt, watch }).catch(() => undefined) : undefined;
         const stillStaged = submission?.state === "unconfirmed" && submission.staged;
-        const taken = !stillStaged && (tried === "submitted" || submission?.state === "reported" || submission?.state === "clear");
+        // Taken only on evidence about this paste: the guard's own read after the Enter found the input empty, or the box
+        // read empty. A report says the seat took a prompt, not which one (a person may have submitted their own), so it
+        // counts with the box then read empty. A box that couldn't be read, or showed something else, is no evidence.
+        const boxEmpty = async () => this.ownTypedText(sessionName, await this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)
+          .catch(() => null), record.text, record.pastedAt!, runtime).then(seen => seen === "clear", () => false);
+        const taken = !stillStaged && (tried === "submitted" || (submission?.state === "clear" && submission.empty === true)
+          || (submission?.state === "reported" && await boxEmpty()));
         // The guard's own read after the Enter may have ended the record already (as pressed): the confirmation says taken.
         if (taken) {
           guard.settleLeftoverAt(meta.nodeId!, "submitted");
@@ -3156,14 +3177,14 @@ export class SessionTransport {
         // A wake whose row moved on while its paste sat there is submitted all the same, and said to be superseded.
         const superseded = this.guardedDelivery?.wakeSuperseded(record.outboxIds) === true;
         return { outcome: taken ? "submitted" : "pressed", outboxIds: record.outboxIds,
-          ...(submission?.state === "reported" ? { reported: true as const } : {}), ...(superseded ? { superseded: true as const } : {}) };
+          ...(taken && submission?.state === "reported" ? { reported: true as const } : {}), ...(superseded ? { superseded: true as const } : {}) };
       } finally {
         watch?.stop();
       }
     }, async () => ({ outcome: "held" }), record.admission);
     // A try that read the input, or met a dialog or a changed seat, counts toward the follow-up's bound; one the seat's level
     // held, or one with nothing left to try, doesn't.
-    if (!["held", "none", "not_admitted", "unsupported", "clear", "submitted"].includes(tried.outcome)) guard.countLeftoverTry(meta.nodeId, record.withheld?.attemptId);
+    if (!["held", "paused", "none", "not_admitted", "unsupported", "clear", "submitted"].includes(tried.outcome)) guard.countLeftoverTry(meta.nodeId, record.withheld?.attemptId);
     return tried;
   }
 
@@ -5196,12 +5217,14 @@ export class SessionTransport {
     for (;;) {
       let seen = await look();
       if (runtime === "codex" && !ownStillThere(seen)) {
-        if (seen === "clear") return { state: watch.submitted ? "reported" : "clear", retries };
+        if (seen === "clear") return watch.submitted ? { state: "reported", retries } : { state: "clear", retries, empty: true };
         return result({ state: "unconfirmed", retries, staged: false,
           reason: again(seen === "unreadable" ? "its input box couldn't be read" : "its input box did not confirm that this message was submitted") });
       }
       if (runtime !== "codex" && watch.submitted) return { state: "reported", retries };
-      if (seen !== "full" && seen !== "collapsed" && !hooked()) return { state: "clear", retries };
+      // Not OpenRig's own text any more: on a seat whose hooks don't report, that ends it as before. `empty` only when the box
+      // actually read empty: a box that couldn't be read, or showed something else, confirms nothing.
+      if (seen !== "full" && seen !== "collapsed" && !hooked()) return { state: "clear", retries, ...(seen === "clear" ? { empty: true as const } : {}) };
       if (seen === "clear") {
         if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
         seen = await look();

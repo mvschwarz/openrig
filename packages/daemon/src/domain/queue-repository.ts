@@ -852,8 +852,8 @@ export interface QueueNudgeTransport {
   withheldPasteRecord?(session: string): import("./seat-delivery-guard.js").WithheldRecord | null;
   /** Every such paste, for the bounded follow-up. */
   withheldPasteRecords?(): import("./seat-delivery-guard.js").WithheldRecord[];
-  /** One try of the bounded follow-up for it (SessionTransport.submitWithheldPaste). */
-  submitWithheldPaste?(session: string): Promise<import("./session-transport.js").WithheldPasteTry>;
+  /** One try of the bounded follow-up for it (SessionTransport.submitWithheldPaste); `admitted` is read again under its lease. */
+  submitWithheldPaste?(session: string, admitted?: () => boolean): Promise<import("./session-transport.js").WithheldPasteTry>;
   configureGuardedWakes?(applicable: (entries: readonly QueueWakeFacts[]) => boolean, fenced?: (qitemId: string) => boolean): void;
   /** Whether a draft-held retry the seat's hook bridge hands back to typing may still go: no drain or pending restore
    *  stops it. A mode change doesn't hold one the bridge already has (#3991). */
@@ -3463,7 +3463,8 @@ export class QueueRepository {
    *  seat is idle under the draft-aware guard, oldest first, each through the existing guarded delivery: it reads the
    *  input again and holds the message again if the input still isn't clear, and every other delivery condition applies.
    *  Each message keeps its own outcome, and the pass stops at the first that isn't delivered, so order holds; one whose own
-   *  paste was refused is withdrawn and no longer holds the rest, so the pass goes on past it. Only a held
+   *  paste was refused is withdrawn and no longer holds the rest, so the pass goes on past it. One the seat's level now
+   *  holds (it changed since) stays held with its sender's later ones, and the pass goes on to other senders'. Only a held
    *  entry is reopened (compare-and-set), so a delivered, in-flight or uncertain one is never sent again. Messages held
    *  before this behaviour, hold-mode messages and other held reasons carry no tag and stay held.
    *
@@ -3486,6 +3487,8 @@ export class QueueRepository {
     this.draftHeldPasses.add(key);
     // Entries this pass has already taken or left (another occupant's custody), so a re-read never takes one twice.
     const seen = new Set<string>();
+    // Senders with a message the seat's level now holds: it stays held, and so does each later one of theirs, in order.
+    const levelHeld = new Set<string>();
     try {
       for (;;) {
         const next = (this.db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state = 'retained'
@@ -3493,21 +3496,26 @@ export class QueueRepository {
           AND EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value = ?)
           ORDER BY ts_dispatched, rowid`).all(...addresses, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>)
           .find(row => !seen.has(row.outbox_id));
-        if (!next) return "done";
+        // Only messages the level holds are left: they wait for it, offered again as a paused pass is.
+        if (!next) return levelHeld.size ? "paused" : "done";
         const { outbox_id } = next;
         seen.add(outbox_id);
         // A restore or drain can start while the preceding send awaited its delivery lease.
         if (paused()) return "paused";
         const entry = this.outbox.getById(outbox_id);
+        if (!entry?.guardBinding) continue;
+        if (levelHeld.has(entry.senderSession)) continue;
         // Retried as it was admitted: an urgent message as urgent, under the mark its body already carries.
-        const urgentBy = entry?.urgency === "urgent" ? urgentLineBy(entry.body) : null;
+        const urgentBy = entry.urgency === "urgent" ? urgentLineBy(entry.body) : null;
         const input = admission(urgentBy !== null);
         const target = this.transport.draftAwareTarget?.(sessionName, input);
-        // Its admission no longer types it draft-aware (the level changed): it stays held, and so do the later ones.
-        if (!target) return "paused";
-        // Match the same complete binding as the transport guard. Earlier-occupant custody remains held and listed,
-        // without being claimed or preventing a later message for the current occupant from going.
-        if (!entry?.guardBinding || JSON.stringify(entry.guardBinding) !== JSON.stringify(target)) continue;
+        // Match the same complete binding as the transport guard, first: earlier-occupant custody remains held and listed,
+        // without being claimed or holding back a message for the current occupant.
+        const current = target ?? this.transport.deliveryTarget?.(sessionName) ?? null;
+        if (current && JSON.stringify(entry.guardBinding) !== JSON.stringify(current)) continue;
+        // Its admission no longer types it draft-aware (the level changed): it stays held, and so do its sender's later
+        // ones. Other senders' messages the level admits still go.
+        if (!target) { levelHeld.add(entry.senderSession); continue; }
         if (!this.outbox.reopenHeld(outbox_id)) return "done";
         if (!this.outbox.claimForDelivery(outbox_id)) return "done";
         let heldFor: string | undefined;
@@ -3566,13 +3574,16 @@ export class QueueRepository {
   /** One try of the bounded follow-up for OpenRig's own paste the draft-aware guard left in a seat's input with its Enter
    *  withheld (DraftHeldReoffer gives a paste at most the wake ladder's retry cap of tries, its retry interval apart): the
    *  transport presses Enter only while the input reads exactly that paste as OpenRig's (submitWithheldPaste). A drain
-   *  or an owed restore pauses it, as it pauses the held-message pass. `tried` counts toward the cap; `skipped` made no
-   *  try (held by the seat's level, nothing to try); `done`: nothing stands any more. */
+   *  or an owed restore pauses it, as it pauses the held-message pass: read here, then again under the try's lease and
+   *  right before its Enter, as a held message's retry reads it (`retryAdmission`), so one that began while the try
+   *  waited presses nothing. `tried` counts toward the cap; `skipped` made no try (held by the seat's level, nothing to
+   *  try); `done`: nothing stands any more. */
   async retryWithheldPaste(sessionName: string): Promise<"tried" | "paused" | "skipped" | "done"> {
     if (!this.transport?.submitWithheldPaste || !this.transport.withheldPasteRecord?.(sessionName)) return "done";
     if (this.draftHeldPaused(sessionName)) return "paused";
     // A wake whose paste the seat took stops saying, on its row, that its input holds it (DraftAwareDelivery.settleWithheld).
-    const tried = await this.transport.submitWithheldPaste(sessionName);
+    const tried = await this.transport.submitWithheldPaste(sessionName, () => !this.draftHeldPaused(sessionName));
+    if (tried.outcome === "paused") return "paused";
     if (tried.outcome === "clear" || tried.outcome === "none") return "done";
     return tried.outcome === "held" || tried.outcome === "not_admitted" || tried.outcome === "unsupported" ? "skipped" : "tried";
   }
@@ -3585,7 +3596,7 @@ export class QueueRepository {
     const target = this.transport?.deliveryTarget?.(destinationSession) ?? null;
     const nodeId = target?.nodeId ?? resolveSessionNodeId(this.db, destinationSession);
     const record = this.transport?.withheldPasteRecord?.(destinationSession) ?? null;
-    const standing = nodeId ? standingWithheldPaste(this.db, nodeId, [destinationSession, target?.session, record?.session]) : null;
+    const standing = nodeId ? standingWithheldPaste(this.db, nodeId, [destinationSession, target?.session, record?.session], target) : null;
     if (!standing) return null;
     const live = !!record && record.withheld?.attemptId === standing.withheld.attemptId;
     const { withheld } = standing;

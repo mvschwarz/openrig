@@ -199,7 +199,7 @@ seatRoutes.get("/held-messages/:seatRef", c => {
     }
     const page = outbox.heldForNode(target.nodeId, Number(c.req.query("limit") ?? 100), Number(c.req.query("offset") ?? 0));
     // Not a held message, but what holds them: OpenRig's own paste still in the seat's input with its Enter withheld.
-    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")]);
+    const withheld = standingWithheldPaste(guard.db, target.nodeId, [target.session, c.req.param("seatRef")], target);
     return c.json({ ...page, items: page.items.map(entry => {
       const delivery = guarded?.lookup(entry.outboxId);
       return delivery ? { ...entry, delivery } : entry;

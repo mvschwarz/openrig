@@ -33,6 +33,7 @@ import { RigRepository, findLatestUsableSnapshot, findLatestUsableSnapshotsForAl
 import { hasCompleteGuidanceBlock, seatGuidanceFile } from "./restore-guidance.js";
 import { resolveNodeWorkspace } from "./workspace/workspace-resolver.js";
 import { standingWithheldPaste } from "./outbox-handler.js";
+import { resolveGuardTarget } from "./seat-delivery-guard.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import {
   buildCodexResumeDisplay,
@@ -1408,13 +1409,16 @@ function buildInventoryItem(
 
 /** What the seat's input holds while OpenRig's own paste there stands unsubmitted (standingWithheldPaste); nothing otherwise.
  *  Read only for a seat whose typing guard is on, where the draft-aware checks run, so every other seat costs one indexed
- *  lookup; a guard turned off since hides it here, and `rig seat held-messages` still shows it. */
+ *  lookup; a guard turned off since hides it here, and `rig seat held-messages` still shows it. Only a paste made for the
+ *  seat's current occupant and pane, as the guard binds them. */
 function inputHolds(db: Database.Database, nodeId: string, sessionName: string | null): { inputHolds?: string } {
   if (!sessionName) return {};
+  let current: ReturnType<typeof resolveGuardTarget> = null;
   try {
     if (!db.prepare("SELECT 1 FROM seat_delivery_guards WHERE node_id = ? AND (desired != 0 OR effective != 0)").get(nodeId)) return {};
+    current = resolveGuardTarget(db, nodeId);
   } catch { return {}; }
-  const standing = standingWithheldPaste(db, nodeId, [sessionName]);
+  const standing = standingWithheldPaste(db, nodeId, [sessionName], current);
   return standing ? { inputHolds: standing.notice } : {};
 }
 

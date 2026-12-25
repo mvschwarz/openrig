@@ -1588,8 +1588,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (!row || isSweepExempt(row)) return null;
       // The query's own predicate, on the row as it is now. A failed wake is the couldn't-wake finding's, except at a seat
       // that's listening, which gets none (undeliveredCandidate): listening isn't a pickup, so that row stays in this net.
+      // So is a wake whose paste stands in the seat's input with its Enter withheld, past the bounded follow-up: its
+      // finding names the paste and goes around the seat, which this net's would not.
       if (row.state !== "pending" || row.claimedAt || !row.destinationSession || row.tsCreated > cutoff) return null;
-      if (startsWithCI(row.lastNudgeResult, "failed:")
+      if ((startsWithCI(row.lastNudgeResult, "failed:") || !!deps.queueRepo.withheldWakeStuck?.(row, now.getTime()))
         && (isHumanNotice(row) || polledRow(row) || !listeningNow(row.destinationSession))) return null;
       if (deps.queueRepo.isLocalHumanDecisionWithoutGateway(row)) return null;
       const actionableAt = pendingSince(deps.db, row.qitemId) ?? row.tsCreated;

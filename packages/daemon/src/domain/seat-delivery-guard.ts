@@ -26,8 +26,9 @@ interface Lease {
   inputFrame?: string;
   /** `pastedAt`: when notePasted saw the paste go in (epoch ms). */
   staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
-  /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it.
-   *  `pressed`: its Enter went in and the input still showed it, so it stays recorded for a later try (#14's rule). */
+  /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it: its
+   *  Enter went in and the input then read empty. `pressed`: its Enter went in and the input didn't then read empty, so
+   *  whether the seat took it is unknown; one still showing exactly the paste stays recorded for a later try (#14's rule). */
   ownLeftover?: "recognized" | "submitted" | "pressed";
   /** The deliveries the leftover this lease submitted belonged to, so this delivery's result can say whether that wake
    *  was superseded. */
@@ -68,8 +69,8 @@ export interface WithheldPaste {
 export type LeftoverReading = "own" | "mixed" | "other" | "unreadable";
 
 /** One bounded follow-up try at a paste the guard left unsubmitted (submitLeftover): Enter went in and the input then read
- *  empty (`submitted`) or still showed the paste (`pressed`); or no Enter, because the input read empty (`clear`), showed
- *  other input, couldn't be read, or nothing is recorded (`none`). */
+ *  empty (`submitted`), or didn't (`pressed`: it still showed the paste, showed something else or couldn't be read); or no
+ *  Enter, because the input read empty (`clear`), showed other input, couldn't be read, or nothing is recorded (`none`). */
 export type LeftoverTry = "submitted" | "pressed" | "clear" | "none" | "not_pressed" | Exclude<LeftoverReading, "own">;
 
 /** A paste this guard left unsubmitted at a seat, as the follow-up, the stuck sweep and the display surfaces read it. The
@@ -719,7 +720,9 @@ export class SeatDeliveryGuard {
       else if (leftover !== undefined) this.readLeftover(target, input, false);
       throw unknown(input);
     }
-    if (leftover === "recognize" && !submit && this.readLeftover(target, input, false) === "own") {
+    // A paste whose own admission the seat's level now holds (an OpenRig notice at queue-only, say) isn't submitted by
+    // another delivery either: the input holds it, so this delivery is held as for any draft.
+    if (leftover === "recognize" && !submit && this.readLeftover(target, input, false) === "own" && this.leftoverAdmitted(target.nodeId)) {
       lease.ownLeftover = "recognized";
       return;
     }
@@ -831,6 +834,16 @@ export class SeatDeliveryGuard {
     return part ? "mixed" : "other";
   }
 
+  /** Whether the seat's level still lets the recorded paste's own input type: the input its delivery was admitted as.
+   *  A paste no delivery admitted (OpenRig's lifecycle text) has no admission to check. Nothing recorded: false. */
+  private leftoverAdmitted(nodeId: string): boolean {
+    const left = this.leftovers.get(nodeId);
+    if (!left) return false;
+    if (!left.admission) return true;
+    const config = this.configuration(nodeId);
+    return !holds(config.desired, left.admission) && !holds(config.effective, left.admission);
+  }
+
   /** Reads a recorded paste against the input. An input read empty ends it (cleared or submitted at the seat; which is
    *  unknown), as does a changed occupant or pane; otherwise what the input showed is kept for the stuck sweep's finding.
    *  With `disown`, a reading that isn't `own` takes away its Enter authority for good, as the #2429 check after
@@ -873,32 +886,37 @@ export class SeatDeliveryGuard {
 
   /** #2429: the paste this guard left unsubmitted, recognized for this delivery, is submitted ahead of it. The delivery's
    *  own checks come first; one that refuses leaves the record for the next delivery. Then the input is read again, since
-   *  the checks can wait, and the Enter goes only on the same paste; `enter` repeats the synchronous checks before its key,
-   *  and one that refuses throws and keeps the record. A paste still shown as OpenRig's after its Enter wasn't taken: it
-   *  stays recorded, for one more bounded try later (#14's rule). Returns the input as it then reads. */
+   *  the checks can wait, and the Enter goes only on the same paste, while the seat's level still admits the paste's own
+   *  input; `enter` repeats the synchronous checks before its key, and one that refuses throws and keeps the record. The
+   *  Enter counts as taken only when the input then reads empty. A paste still shown as OpenRig's after its Enter wasn't
+   *  taken: it stays recorded, for one more bounded try later (#14's rule). Input read as anything else, or not read at
+   *  all, leaves it pressed: whether the seat took it is unknown. Returns the input as it then reads. */
   private async pressLeftover(target: GuardTarget, lease: Lease, input: ComposerInput, read: () => Promise<ComposerInput | null>,
     unknown: (reading: ComposerInput | null) => DeliveryGuardError, leftover: { checks: () => Promise<void>; enter: () => Promise<boolean> }): Promise<ComposerInput> {
     const left = this.leftovers.get(target.nodeId);
     if (!left || this.readLeftover(target, input, true) !== "own") return input;
     await leftover.checks();
     const still = await read();
-    const owned = this.readLeftover(target, still?.state === "unknown" ? null : still, true) === "own";
+    const owned = this.readLeftover(target, still?.state === "unknown" ? null : still, true) === "own" && this.leftoverAdmitted(target.nodeId);
     const entered = owned && await leftover.enter();
     if (!entered) {
-      // A key that reported a failure may still have gone in: the paste isn't OpenRig's to press again.
-      if (owned) this.settleLeftover(target.nodeId, left, "pressed");
+      // A key that reported a failure may still have gone in: the paste isn't OpenRig's to press again. Nor is it known
+      // to be gone, so it stays recorded and named, with no Enter authority, until the input reads empty.
+      if (owned) left.disowned = true;
       return input;
     }
     this.leftovers.delete(target.nodeId);
-    lease.ownLeftover = "submitted";
+    lease.ownLeftover = "pressed";
     lease.ownLeftoverIds = [...left.outboxIds ?? []];
     await this.sleep(OWN_INPUT_REREAD_MS);
     const after = await read();
     if (after && after.state !== "unknown" && this.attribute(left, target, after) === "own") {
       left.lastRead = { at: new Date().toISOString(), reading: "own" };
       this.leftovers.set(target.nodeId, left);
-      lease.ownLeftover = "pressed";
-    } else this.settleLeftover(target.nodeId, left, after?.state === "empty" ? "submitted" : "pressed");
+    } else if (after?.state === "empty") {
+      lease.ownLeftover = "submitted";
+      this.settleLeftover(target.nodeId, left, "submitted");
+    } else this.settleLeftover(target.nodeId, left, "pressed");
     if (!after || after.state === "unknown") throw unknown(after);
     return after;
   }
@@ -924,7 +942,7 @@ export class SeatDeliveryGuard {
     // pressLeftover moves it on to submitted or pressed once its Enter goes in.
     const outcome = () => lease.ownLeftover as Lease["ownLeftover"];
     try { await this.pressLeftover(target, lease, input!, read, unknown, leftover); }
-    catch (error) { if (outcome() === "recognized") throw error; /* the Enter went in; the read after it couldn't be read */ }
+    catch (error) { if (outcome() === "recognized") throw error; /* the Enter went in; the read after it couldn't be read: pressed */ }
     return outcome() === "submitted" ? "submitted" : outcome() === "pressed" ? "pressed" : "not_pressed";
   }
 
@@ -949,7 +967,7 @@ export class SeatDeliveryGuard {
     return lease?.ownLeftover === "submitted" ? [...lease.ownLeftoverIds ?? []] : [];
   }
 
-  /** Whether this delivery pressed Enter on the paste the guard left unsubmitted and the input still showed it after. */
+  /** Whether this delivery pressed Enter on the paste the guard left unsubmitted and the input didn't then read empty. */
   pressedOwnLeftover(name: string): boolean {
     const target = this.maybeTarget(name);
     return !!target && this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "pressed";

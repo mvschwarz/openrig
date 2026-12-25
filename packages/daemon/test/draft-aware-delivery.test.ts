@@ -4120,6 +4120,194 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(keys(f)).toHaveLength(3);
   });
 
+  /** Each Enter goes through as the fixture's own (`lose`: the first `lose` of them don't reach the seat; `fail`: the
+   *  first `fail` report a failure and don't reach it; `onEnter` runs at each); once one has gone, `unreadable` makes
+   *  every later read of the input fail: the composer's, and with `pane` the pane's too. */
+  function afterEnter(f: ReturnType<typeof fixture>, opts: { lose?: number; fail?: number; onEnter?: () => void; unreadable?: boolean; pane?: boolean }) {
+    const adapter = f.tmux as unknown as { sendKeysUnchecked(pane: string, keys: string[]): Promise<{ ok: boolean }> };
+    const send = adapter.sendKeysUnchecked.bind(f.tmux);
+    let lose = opts.lose ?? 0, fail = opts.fail ?? 0, entered = false;
+    vi.spyOn(adapter, "sendKeysUnchecked").mockImplementation(async (pane, keys) => {
+      if (keys.includes("Enter")) { entered = true; opts.onEnter?.(); }
+      if (keys.includes("Enter") && fail-- > 0) { f.writes.push("keys:failed"); return { ok: false }; }
+      if (keys.includes("Enter") && lose-- > 0) { f.writes.push("keys:lost"); return { ok: true }; }
+      return send(pane, keys);
+    });
+    if (!opts.unreadable) return;
+    const composer = vi.mocked(f.tmux.captureComposerSnapshot).getMockImplementation()!;
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async (...args) => entered ? null : composer(...args));
+    if (!opts.pane) return;
+    const pane = vi.mocked(f.tmux.capturePaneContent).getMockImplementation()!;
+    vi.mocked(f.tmux.capturePaneContent).mockImplementation(async (...args) => entered ? null : pane(...args));
+  }
+
+  it("names the paste only for the occupant and pane it was made for: a handover's successor in the same pane isn't told its input holds it", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const id = (await f.send("withheld", multiLine, { verify: false })).outboxIds![0]!;
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toContain(id);
+    // A handover puts a new occupant in the same seat and pane, with an input of its own.
+    f.db.prepare("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('ga2','a',2,'g9','fresh')").run();
+    expect((await heldMessages(f)).inputHolds).toBeUndefined();
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBeUndefined();
+    expect(f.repo.withheldPasteFinding("worker@test")).toBeNull();
+  });
+
+  it("a wake recorded before another send but pasted after it is still named while it stands", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const item = await f.repo.create({ sourceSession: "sender@test", destinationSession: "worker@test", body: "queued work", nudge: false });
+    f.repo.stageWakeIntent(item.qitemId, "sender@test", "worker@test", null, true);
+    const id = `wake-intent-${item.qitemId}`;
+    // Another send reaches the seat while the wake waits (a wake window defers it), then the wake's paste goes in.
+    expect(await f.send("between", "between work", { verify: false })).toMatchObject({ ok: true, sent: true });
+    await f.repo.deliverWakeForSuccessor(item.qitemId, "worker@test", true, "sender@test");
+    expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_input_changed" });
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(f.repo.withheldPasteFinding("worker@test")?.standing.outboxId).toBe(id);
+  });
+
+  it("a message the seat's level now holds stays held with its sender's later ones, and another sender's admitted message still goes", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    f.bodies.a = "a person's draft";
+    const routine = await f.transport.send("worker@test", "routine from pm", { actorSession: "pm@test", verify: false });
+    const pmUrgent = await f.transport.send("worker@test", "urgent from pm", { actorSession: "pm@test", verify: false, urgent: { by: "pm@test" } });
+    const qaUrgent = await f.transport.send("worker@test", "urgent from qa", { actorSession: "qa@test", verify: false, urgent: { by: "qa@test" } });
+    for (const held of [routine, pmUrgent, qaUrgent]) expect(held).toMatchObject({ outcome: "retained", sent: false });
+    await f.guard.set("a", { mode: "urgent-only" }, "human@test", "only urgent messages now");
+    f.bodies.a = "";
+    // The routine message waits for the level, and pm's later one waits behind it; qa's urgent one is typed.
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("paused");
+    expect([routine, pmUrgent, qaUrgent].map(r => f.outbox.getById(r.outboxIds![0]!)!.deliveryState)).toEqual(["retained", "retained", "delivered"]);
+    expect(f.submissions).toHaveLength(1);
+    expect(f.submissions[0]).toContain("urgent from qa");
+  });
+
+  it.each(["restore", "drain"])("a %s that begins while the follow-up's try waits for the seat's lease pauses it, with no Enter", async control => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    expect(await f.send("withheld", multiLine, { verify: false })).toMatchObject({ reason: "draft_input_changed" });
+    let restorePending = false;
+    const repo = new QueueRepository(f.db, new EventBus(f.db), { transport: f.transport,
+      hasPendingPostCompactStage: () => restorePending, loadHumanRegistry: () => ({ ok: true, entities: [], warnings: [] }) });
+    repo.attachOutbox(f.outbox);
+    const drain = new RigDeliveryDrainStore(f.db), jobs = new WatchdogJobsRepository(f.db);
+    // Another operation holds the seat's lease, so the try waits for it; the restore or drain begins meanwhile.
+    const gate = signal(), holding = signal();
+    const holder = f.guard.operation("worker@test", async () => { holding.release(); await gate.ready; });
+    await holding.ready;
+    const tried = repo.retryWithheldPaste("worker@test");
+    if (control === "restore") restorePending = true;
+    else drain.begin("rig", { drainId: "fixture-follow-up", owner: "human@test", reviewAt: new Date(Date.now() + 60_000).toISOString() }, jobs);
+    gate.release(); await holder;
+    expect(await tried).toBe("paused");
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(multiLine);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ tries: 0 });
+  });
+
+  it("at queue-only, a later agent's send doesn't submit OpenRig's own notice left in the input: it's held, as for any draft", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    expect(await f.send("notice", multiLine, { verify: false, openrigNotice: true })).toMatchObject({ reason: "draft_input_changed" });
+    await f.guard.set("a", { mode: "queue-only" }, "human@test", "a person types here");
+    const next = await f.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(multiLine);
+    expect(f.transport.withheldPasteRecord("worker@test")).not.toBeNull();
+  });
+
+  it("an Enter on its own earlier paste whose next read fails isn't called submitted", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const id = (await f.send("withheld", multiLine, { verify: false })).outboxIds![0]!;
+    afterEnter(f, { unreadable: true });
+    const next = await f.send("next", "next work", { verify: false });
+    expect(keys(f)).toHaveLength(1);
+    expect(next.ownPasteSubmitted).toBeUndefined();
+    expect(next.warning).toContain("didn't then read empty, so whether the seat took it is unconfirmed");
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "pressed" });
+  });
+
+  it("the follow-up's Enter whose result can't be read stays pressed: not submitted, and the row isn't told the seat took it", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    afterEnter(f, { unreadable: true, pane: true });
+    expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "pressed", outboxIds: [id] });
+    expect(keys(f)).toHaveLength(1);
+    expect(receipt(f, id).withheldResolved).toMatchObject({ how: "pressed" });
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toMatch(/^indeterminate:/);
+  });
+
+  it("the follow-up's Enter that didn't take stays OpenRig's for the next try when a box it can't tie to the paste isn't an empty one", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { id } = await wake(f);
+    // The Enter doesn't reach the seat; a terminal client was active since the paste, so the confirmation's own look reads
+    // "other" on a seat whose hooks don't report.
+    afterEnter(f, { lose: 1 });
+    f.hooks.clients = () => `0|${nowSec()}\n`;
+    const left = f.bodies.a;
+    expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "pressed" });
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ lastRead: { reading: "own" }, tries: 1 });
+    expect(f.bodies.a).toBe(left);
+    expect(f.submissions).toEqual([]);
+  });
+
+  it("the follow-up's Enter that tmux reports failed gives up its Enter authority, but the paste stays named while it may still be there", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { id } = await wake(f);
+    afterEnter(f, { fail: 1 });
+    expect((await f.transport.submitWithheldPaste("worker@test")).outcome).not.toBe("submitted");
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ disowned: true });
+    // No Enter authority: the follow-up offers it no more tries, and the next send doesn't press it.
+    expect(f.repo.withheldPasteSeats()).toEqual([]);
+    expect(await f.send("next", "next work", { verify: false })).toMatchObject({ outcome: "retained", reason: "draft_input_busy" });
+    expect(f.submissions).toEqual([]);
+  });
+
+  it("a prompt report during the follow-up's Enter doesn't settle the wake while its paste still shows", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    // The Enter doesn't reach the seat; the seat reports taking some prompt meanwhile (a person's own, say).
+    const bus = (f.transport as unknown as { eventBus: EventBus }).eventBus;
+    afterEnter(f, { lose: 1, onEnter: () => bus.emit({ type: "agent.activity", rigId: "rig", nodeId: "a", sessionName: "worker@test", runtime: "claude-code",
+      activity: { state: "running", reason: "UserPromptSubmit", evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), eventAt: new Date().toISOString(),
+        rawEvent: "UserPromptSubmit" } } as never) });
+    const tried = await f.transport.submitWithheldPaste("worker@test");
+    expect(tried).toMatchObject({ outcome: "pressed" });
+    expect(tried.reported).toBeUndefined();
+    expect(receipt(f, id).withheldResolved).toBeUndefined();
+    expect(f.transport.withheldPasteRecord("worker@test")).toMatchObject({ lastRead: { reading: "own" }, tries: 1 });
+    expect(f.repo.getById(item.qitemId)!.lastNudgeResult).toMatch(/^indeterminate:/);
+  });
+
+  it("a past-follow-up withheld wake older than the unclaimed-work age keeps its couldn't-wake finding, sent around the seat", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    f.hooks.sleep = ms => { if (ms === 200 && f.bodies.a) f.bodies.a += " and a person's own words"; };
+    const { item } = await wake(f);
+    f.hooks.sleep = undefined;
+    const { run } = followUp(f);
+    for (let i = 0; i < 3; i++) await run(300_000);
+    // Its row is past the unclaimed-work age too.
+    await runStuckSweep({ db: f.db, queueRepo: f.repo, status: createStuckSweepStatus(), unclaimedAgeMinutes: 0, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null });
+    const [finding, ...more] = findingsFor(f, item.qitemId);
+    expect(more).toEqual([]);
+    expect(finding!.destinationSession).toBe("sender@test");
+    const toSeat = f.repo.list({ limit: 500 }).filter(row => (row.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && row.destinationSession === "worker@test");
+    expect(toSeat).toEqual([]);
+  });
+
   it.each([["queue-only", undefined], ["urgent-only", { by: "lead@test" }], ["openrig-urgent", { by: "lead@test" }]] as const)(
     "at %s, a deliberate message held for a person's draft is typed once the input is clear", async (level, urgent) => {
     const f = fixture(undefined, { runtime: "claude-code" });

@@ -340,7 +340,7 @@ export class DraftAwareDelivery {
         warning: [result.warning, "OpenRig first submitted its own earlier paste, left unsubmitted in this seat's input.",
           superseded ? `That paste was queue wake ${earlier[0]}, whose row had moved on: it was superseded.` : undefined].filter(Boolean).join(" ") };
     } else if (this.guard.pressedOwnLeftover(session)) result = { ...result,
-      warning: [result.warning, "OpenRig pressed Enter on its own earlier paste, left unsubmitted in this seat's input, but the input still showed it; it stays OpenRig's for a later try."].filter(Boolean).join(" ") };
+      warning: [result.warning, "OpenRig pressed Enter on its own earlier paste, left unsubmitted in this seat's input, but the input didn't then read empty, so whether the seat took it is unconfirmed. While the input still shows exactly that paste, it stays OpenRig's for a later try."].filter(Boolean).join(" ") };
     // A claimed checked send's ID does deduplicate (one effect), as an activity-bound one does.
     if (opts.deliveryId && !opts.committedOutboxIds && opts.expectedActivity === undefined && !opts.deliveryClaimed) result = { ...result,
       warning: [result.warning, "Delivery IDs do not deduplicate requests; this is a new input attempt."].filter(Boolean).join(" ") };
