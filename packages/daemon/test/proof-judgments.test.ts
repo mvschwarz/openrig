@@ -45,6 +45,56 @@ function fixture() {
 }
 
 describe("attributed proof judgments and derived readiness", () => {
+  it.each([
+    ["copied-receipt", "covered"], ["proof-directory", "covered"], ["slice-directory", "covered"],
+    ["copied-receipt", "changed"], ["copied-receipt", "missing"], ["copied-receipt", "hash-free"],
+  ])("keeps coverage unknown for a %s from another scope with %s bytes", (moved, bytes) => {
+    const f = fixture(), file = join(f.root, "page.html"), receipt = join(f.alpha, "proof/judgments/00000001.md");
+    f.write(file, "Reviewed page");
+    let original = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } }).judgment;
+    if (bytes === "hash-free") {
+      const { id: _id, subjectHash: _hash, ...payload } = original;
+      original = { ...payload, id: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
+      f.write(receipt, `---\n${YAML.stringify(original)}---\n`);
+    }
+    let selected = f.beta;
+    if (moved === "slice-directory") {
+      selected = join(f.mission, "slices/03-relocated"); fs.renameSync(f.alpha, selected);
+    } else {
+      f.write(join(selected, "SPEC.md"), fs.readFileSync(join(f.alpha, "SPEC.md"), "utf8"));
+      if (moved === "proof-directory") {
+        fs.renameSync(join(selected, "proof"), join(selected, "saved-proof"));
+        fs.renameSync(join(f.alpha, "proof"), join(selected, "proof"));
+      } else {
+        fs.mkdirSync(join(selected, "proof/judgments"), { recursive: true });
+        fs.copyFileSync(receipt, join(selected, "proof/judgments/00000001.md"));
+      }
+    }
+    if (bytes === "changed") f.write(file, "Replacement page");
+    if (bytes === "missing") fs.unlinkSync(file);
+    const hash = vi.spyOn(proofFs, "hashFile");
+    try {
+      const item = readSliceReadiness(selected).items[0]!;
+      expect(item).toMatchObject({ state: "unknown", judgment: original, subjectCoverage: { state: "unknown" },
+        judges: [{ actor: "judge@trial", subjectCoverage: { state: "unknown" } }] });
+      expect(item.subjectCoverage).not.toHaveProperty("currentSha256");
+      expect(hash.mock.calls.some(([target]) => target === file)).toBe(false);
+    } finally { hash.mockRestore(); }
+  });
+
+  it.each(["item", "policy"])("retains item and judge coverage for a same-scope %s change", changed => {
+    const f = fixture(), file = join(f.root, "page.html"), spec = join(f.alpha, "SPEC.md");
+    f.write(file, "Reviewed page"); f.write(spec, "## Proof contract\n- [ ] The page is usable. <!-- proof-item: page -->\n");
+    const original = f.judge({ ...f.input(), subject: { kind: "artifact", ref: file } }).judgment;
+    if (changed === "item") f.write(spec, "## Proof contract\n- [ ] The page is accessible. <!-- proof-item: page -->\n");
+    else {
+      const project = YAML.parse(fs.readFileSync(join(f.root, "project.yaml"), "utf8"));
+      project.proofPolicy.everyJudge = true; f.write(join(f.root, "project.yaml"), project);
+    }
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "unknown", judgment: original,
+      subjectCoverage: { state: "covered" }, judges: [{ actor: "judge@trial", subjectCoverage: { state: "covered" } }] });
+  });
+
   it.each(["slice-file", "slice-directory", "absolute", "project-relative"])("keeps the inferred subject's link name for %s evidence", mode => {
     const f = fixture(), first = join(f.alpha, "proof/first/evidence.md"), second = join(f.alpha, "proof/second/evidence.md");
     f.write(first, "Reviewed evidence"); f.write(second, "Replacement evidence");

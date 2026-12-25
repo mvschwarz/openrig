@@ -15,7 +15,8 @@ export interface Evidence { ref: string; sha256: string }
 export type SubjectCoverage =
   | { state: "not-recorded"; reason: string }
   | { state: "covered" | "changed"; ref: string; recordedSha256: string; currentSha256: string }
-  | { state: "missing" | "unknown"; ref: string; recordedSha256: string; reason: string };
+  | { state: "missing"; ref: string; recordedSha256: string; reason: string }
+  | { state: "unknown"; ref?: string; recordedSha256?: string; reason: string };
 export type ProofSubjectRead = { ref: string; scope: string | null; reason: string } & (
   | { state: "unknown" | "not-recorded"; judgment: null }
   | { state: SubjectCoverage["state"]; judgment: Judgment; readiness: ItemReadiness["state"]; coverage: SubjectCoverage }
@@ -309,15 +310,17 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
     policy = readPolicy(dir, io, root); policyRead = true;
     receipts = ledger(dir, io);
     const scopeRoot = root ?? workspaceOf(dir, io, false), promises = readProofContract(dir, io);
+    const scope = path.relative(scopeRoot, dir).split(path.sep).join("/");
     const coverage = new Map<string, SubjectCoverage>();
     const subjectCoverage = (j: Judgment | null): SubjectCoverage => {
       if (!j) return readSubjectCoverage(scopeRoot, null, io, observe);
+      if (j.scope !== scope) return { state: "unknown", reason: "Judgment was recorded for a different slice scope",
+        ...(j.subjectHash ? { ref: j.subjectHash.ref, recordedSha256: j.subjectHash.sha256 } : {}) };
       if (!coverage.has(j.id)) coverage.set(j.id, readSubjectCoverage(scopeRoot, j, io, observe));
       return coverage.get(j.id)!;
     };
     if (new Set(promises.map(p => p.id)).size !== promises.length) throw new JudgmentError("item_ambiguous", "Repeated item identity; give distinct promises explicit <!-- proof-item: id --> markers");
     items = promises.map(p => {
-      const scope = path.relative(scopeRoot, dir).split(path.sep).join("/");
       const revision = hash([scope, p.id, p.text, policy?.revision ?? null]);
       // `judgment` stays the item's latest receipt from any judge: corrections chain on it.
       const judgment = receipts.filter(r => r.itemId === p.id).at(-1) ?? null;
