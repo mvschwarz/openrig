@@ -500,12 +500,16 @@ unseen — which makes messages the one delivery channel that never gets skipped
 your context, your compaction and your replacement — and it is the only thing that does.
 
 **What carries over a restart, compaction or handover, and what may not.** The records always persist: queue rows,
-their history, missions and slices, and snapshots. A seat's transcript is different: it's a bounded copy of its pane's
+their history, missions and slices, and snapshots (each rig keeps the newest 10 of each kind, periodic and event, so an
+older snapshot is pruned). A seat's transcript is different: it's a bounded copy of its pane's
 recent lines (1000 by default), rewritten as the pane changes, so only its session-boundary markers carry over. The conversation itself is conditional:
-`rig up --existing` resumes a seat's native conversation when its resume token still works. When it doesn't,
+`rig up --existing` resumes a seat's native conversation when its resume token still works (for a seat whose restore
+policy is `resume_if_possible`, an agent seat's default). When it doesn't,
 a seat that has run before isn't started fresh on its own: nothing is started for it, and the output names the command
 to start just that seat fresh (`rig seat launch <seat> --fresh --reason "<why>"`). A seat that has no saved startup
-context either isn't offered a fresh start: the output says so, and asks you to restore its original session by hand. OpenRig's managed compaction is off by default
+context either isn't offered a fresh start: the output says so, and asks you to restore its original session by hand.
+A seat set to `relaunch_fresh` or `checkpoint_only` starts a fresh conversation without trying to resume (an ordinary
+terminal seat defaults to `relaunch_fresh`). OpenRig's managed compaction is off by default
 (`policies.claude_compaction.enabled`). When a Claude seat that loads the `openrig-core` plugin compacts, that
 plugin's restore packet helps it rebuild its working context. A Codex seat with that plugin gets a refocus reminder
 pointing at its project's context after it compacts, not a restore packet. A handover's successor gets its context from the
