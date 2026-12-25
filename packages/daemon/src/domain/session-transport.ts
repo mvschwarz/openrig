@@ -38,7 +38,7 @@ import {
   type ComposerSnapshot,
 } from "./composer-prompts.js";
 export { inspectStartupStagedText } from "./startup-submission-evidence.js";
-import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError } from "./outbox-handler.js";
+import { HELD_RETRY_NOT_ADMITTED, OutboxHandler, OutboxHandlerError, WATCHDOG_OCCURRENCE_PREFIX } from "./outbox-handler.js";
 import { declaredCapabilities, readSendOutcome, type WrittenFact } from "./connection-contract.js";
 import { confirmedUnwrittenRetry, DraftAwareDelivery, type GuardedDeliverySummary, type QueueWakeFacts } from "./draft-aware-delivery.js";
 import type Database from "better-sqlite3";
@@ -3665,6 +3665,14 @@ export class SessionTransport {
         }
         // A drain that began since the selection holds it: untouched, and what's behind it may still go.
         if (result.reason === "delivery_drain_held") continue;
+        // The seat's tmux server didn't answer, and nothing was typed: a plain message stays the bridge's (put back if the
+        // handback had taken it), for a later turn boundary or sweep to deliver once, with every check. A queue wake isn't
+        // kept (the wake ladder sends it again), nor a watchdog duty (its own receipt retries it, and never late). The seat's
+        // loop stops, so nothing behind it overtakes it.
+        if (result.reason === "tmux_unavailable" && result.sent === false && result.inputPhase === "not_reached"
+          && !row.automatic && !outboxId.startsWith(WATCHDOG_OCCURRENCE_PREFIX)
+          && (bridge.queued(nodeId).some((queued) => queued.outboxId === outboxId)
+            || bridge.requeue(nodeId, entry.destinationSession, row, "the seat's tmux server didn't answer, so nothing was typed"))) break;
         // Its wake no longer applies: ended not delivered at the handback.
         if (result.reason === "draft_wake_superseded" && result.sent === false) { typed.push({ outboxId, result }); continue; }
         if (result.reason === "guard_target_changed" && result.sent === false) {

@@ -268,6 +268,64 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(s.writes).toContain("paste");
     expect(new OutboxHandler(s.db).getById(id)?.deliveryState).not.toBe("sending");
   });
+  // A plain message handed back for typing whose fallback met a tmux server that didn't answer while its paste was prepared
+  // (nothing typed: tmux_unavailable, not_reached) goes back to the bridge's queue, and the next sweep after the server
+  // answers types it once, with every check. Before, it ended failed and nothing sent it again.
+  const notAnswering = (sessionName: string) => ({ ok: false as const, sessionName, sent: false, inputPhase: "not_reached" as const,
+    reason: "tmux_unavailable", error: `The tmux server for '${sessionName}' is not answering. Nothing was typed into '${sessionName}'.` });
+  it.each(["released", "still queued"] as const)("keeps a plain message whose typed fallback met a frozen tmux (%s), and types it once after", async (when) => {
+    const s = await seat();
+    s.optInAndArm();
+    const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" });
+    const id = queued.outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async () => {
+      if (when === "released") s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture: handed back, then the paste's buffer step froze");
+      return notAnswering(s.sessionName) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("sending");
+    expect(s.bridge.queued(s.nodeId).map((row) => row.outboxId)).toEqual([id]);
+    expect(s.writes).toEqual([]);
+    vi.mocked(s.transport.send).mockRestore();
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map((t) => t.outboxId)).toEqual([id]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).not.toBe("sending");
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes.filter((w) => w === "paste")).toHaveLength(1);
+  });
+
+  // A queue wake isn't kept: the wake ladder sends a wake for its row again, so keeping it too could wake the seat twice.
+  it("ends a queue wake whose typed fallback met a frozen tmux as today; the wake ladder sends it again", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const repo = queueOn(s);
+    const { id } = await handoffTo(s, repo);
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async () => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return notAnswering(s.sessionName) as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("failed");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
+  it("ends a handed-back message whose write may have happened as today, not queued again", async () => {
+    const s = await seat();
+    s.optInAndArm();
+    const id = (await s.transport.send(s.sessionName, "From: peer@team\n---\nhello\n---", { actorSession: "peer@team" })).outboxIds![0]!;
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS + 1);
+    vi.spyOn(s.transport, "send").mockImplementationOnce(async () => {
+      s.bridge.releaseForTyping(s.nodeId, s.sessionName, id, "fixture");
+      return { ok: false, sessionName: s.sessionName, reason: "send_failed", inputPhase: "attempted", error: "tmux did not answer; the write may still have happened." } as never;
+    });
+    await s.transport.sweepHookBridge();
+    expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("indeterminate");
+    expect(s.bridge.queued(s.nodeId)).toEqual([]);
+  });
+
   // #3270 round 1: exactly once on the fallback.
   it("types each queued message once when two sweeps overlap", async () => {
     const s = await seat();

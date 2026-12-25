@@ -396,6 +396,19 @@ export class HookBridge {
     return released;
   }
 
+  /** A message handed back for typing (releaseForTyping) whose typed send wrote nothing because the seat's tmux server didn't
+   *  answer goes back to the bridge's queue as it was queued, under the same id: it's the bridge's again, delivered once at a
+   *  turn boundary or by a later typed fallback with every check. Only while the typed send still holds it (sending, with no
+   *  queue marker); false when anything else settled or took it. */
+  requeue(nodeId: string, sessionName: string, row: QueuedRow, reason: string): boolean {
+    const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt: row.queuedAt,
+      ...(row.admission ? { admission: row.admission } : {}), ...(row.automatic ? { automatic: true } : {}), ...(row.heldRetry ? { heldRetry: true } : {}) };
+    const requeued = this.db.prepare(`UPDATE outbox_entries SET guard_delivery = ?
+      WHERE outbox_id = ? AND delivery_state = 'sending' AND guard_delivery IS NULL`).run(JSON.stringify(receipt), row.outboxId).changes === 1;
+    if (requeued) this.deps.emit?.({ type: "transport.hook_bridge_fallback", nodeId, sessionName, outboxIds: [row.outboxId], reason: `kept for the bridge: ${reason}` });
+    return requeued;
+  }
+
   /** A queued message whose occupant is gone isn't typed into the seat's new one: it ends not delivered, and says why. */
   abandon(nodeId: string, sessionName: string, outboxId: string, reason: string): boolean {
     const ended = this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'failed',
