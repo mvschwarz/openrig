@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -656,8 +657,7 @@ Guide: rig context get reference/acp-agents.md`)
       const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
       const rig = opts.rig ?? (seat && sessionRigOf(seat));
       if (!rig) {
-        console.error("No current rig. Use rig exec history --rig <name> outside a managed seat.");
-        process.exitCode = 1;
+        printCommandError("No current rig. Use rig exec history --rig <name> outside a managed seat.", "no_current_rig", opts.json);
         return;
       }
       let files: string[];
@@ -683,7 +683,7 @@ Guide: rig context get reference/acp-agents.md`)
     .action(async (target: string, opts: { json?: boolean; wait?: boolean }) => {
       const runId = readRun(target) ? target : rowRun(target);
       const run = runId ? readRun(runId) : undefined;
-      if (!run) { console.error(`No rig exec run for ${target} on this machine`); process.exitCode = 1; return; }
+      if (!run) { printCommandError(`No rig exec run for ${target} on this machine`, "exec_run_not_found", opts.json); return; }
       const waiter = armWait(opts.wait);
       try {
         const current = await reconcileRun(run, queueFor);
