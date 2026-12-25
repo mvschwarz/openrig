@@ -26,9 +26,14 @@ export interface StudioEnvironment {
   account?: { url: string; workspace?: string };
   machinePage?: { studio: string };
   network?: false | { module: string; binding?: string };
+  /** Where the door signs a person out, for the account menu's Sign out: a path on the Studio's own origin ("/…") that the page POSTs
+   *  to, or an https URL. Without it the menu has no Sign out. */
+  signOut?: string;
+  /** Where people are invited, for the account menu's Invite people: an https URL or a path on the Studio's own origin. */
+  invite?: string;
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network", "signOut", "invite"] as const;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -143,7 +148,21 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
       && (n.binding === undefined || typeof n.binding === "string")) env.network = { module: n.module, ...(typeof n.binding === "string" ? { binding: n.binding } : {}) };
     else throw off("has a network that isn't false or { module: \"modules/….mjs\", binding? }");
   }
+  for (const key of ["signOut", "invite"] as const) {
+    if (raw[key] === undefined) continue;
+    const link = doorLink(raw[key]);
+    if (!link) throw off(`has a ${key} that isn't a path on the Studio's own address ("/…") or an https URL`);
+    env[key] = link;
+  }
   return env;
+}
+
+/** A link the door handles (signOut, invite): a path on the Studio's own origin ("/…", never "//…"), or an https URL with no user name or
+ *  password; no spaces, backslashes or control characters, at most 2048 characters. The Studio UI checks it the same way (host.mjs doorLinkOf). */
+export function doorLink(v: unknown): string | null {
+  if (typeof v !== "string" || !v || v.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(v)) return null;
+  if (v.startsWith("/")) return v.startsWith("//") ? null : v;
+  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : null; } catch { return null; }
 }
 
 /** An https URL with no user name or password in it. */

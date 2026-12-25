@@ -171,6 +171,27 @@ describe("reading the environment file", () => {
     await refused(write({ door: doorFile, account: { url: "javascript:alert(1)" } }), "account");
     await refused(write({ door: doorFile, network: { module: "../x.mjs" } }), "network");
   });
+
+  it("signOut and invite: a same-origin path or an https URL, read into the env and on into the UI's config", async () => {
+    const { doorFile, write } = setup();
+    const env = await readStudioEnvironment(write({ door: doorFile, signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" }), quiet);
+    expect(env).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    const { uiConfig } = localStudioComposition({ ...options(), environmentFile: env });
+    expect(uiConfig).toMatchObject({ signOut: "/door/sign-out", invite: "https://people.example.test/invite?for=studio" });
+    // The other way round is fine too: an https sign-out, a path to invite.
+    expect(await readStudioEnvironment(write({ door: doorFile, signOut: "https://studio.example.test/out", invite: "/people" }), quiet))
+      .toMatchObject({ signOut: "https://studio.example.test/out", invite: "/people" });
+    // Unset: neither is read, and the UI's config carries neither.
+    const plain = await readStudioEnvironment(write({ door: doorFile }), quiet);
+    expect(plain.signOut).toBeUndefined(); expect(plain.invite).toBeUndefined();
+    const base = localStudioComposition({ ...options(), environmentFile: plain }).uiConfig as Record<string, unknown>;
+    expect(base).not.toHaveProperty("signOut"); expect(base).not.toHaveProperty("invite");
+    for (const key of ["signOut", "invite"]) {
+      for (const bad of ["", "//elsewhere.example.test/out", "http://studio.example.test/out", "javascript:alert(1)", "relative/out", "/a b",
+        "/a\\b", "https://user:pass@studio.example.test/out", "/x\u0000", 42, null, { url: "/out" }, `/${"x".repeat(2048)}`])
+        await refused(write({ door: doorFile, [key]: bad }), `a ${key} that isn't a path`);
+    }
+  });
 });
 
 describe("a declared port", () => {
