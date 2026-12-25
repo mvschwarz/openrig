@@ -21,7 +21,8 @@ export type ExecRunEventType = (typeof EXEC_RUN_EVENT_TYPES)[number];
  *  its shape; this only keeps the bound). */
 export const EXEC_RUN_EVENT_MAX_BYTES = 64 * 1024;
 
-/** Per run, over either bound the oldest `session.update`s are trimmed; every other type is kept. */
+/** Per run, counting every type. Over either bound, events are trimmed oldest first: `session.update`s, then states and
+ *  session events, then permission history; `run.outcome` is never trimmed. */
 export const EXEC_RUN_DEFAULT_BOUNDS = { maxEvents: 5_000, maxBytes: 8 * 1024 * 1024 } as const;
 
 export interface ExecRunEvent {
