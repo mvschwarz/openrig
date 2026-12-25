@@ -262,7 +262,7 @@ function effortNote(seat: string, effort: Awaited<ReturnType<NonNullable<ClaudeS
     const recovery = "The recovery command (a plain restore) launches the seat's explicit effort choice at that time, else the snapshot's effort";
     if (keepEffort) {
       return `the relaunch was asked to keep the running effort ${keepEffort}, but it didn't report resuming. ${recovery}; `
-        + `to keep ${keepEffort}, run rig seat set-effort ${seat} ${keepEffort} first.`;
+        + `to keep ${keepEffort}, run rig seat set-effort ${seat} --effort ${keepEffort} --reason "<why>" first.`;
     }
     if (effort === null) {
       return `the running effort couldn't be read, and the relaunch didn't report resuming. ${recovery}; rig seat set-effort ${seat} <level> chooses one first.`;
