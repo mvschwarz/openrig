@@ -251,11 +251,19 @@ function captureSubject(root: string, subject: Judgment["subject"]): Evidence | 
   if (subject.kind !== "artifact") return undefined;
   try {
     const resolvedRoot = path.resolve(root), realRoot = fs.realpathSync(root), file = path.resolve(root, parseAddress(subject.ref).ref);
-    // Preserve names inside the workspace, including internal directory/leaf links. For another project-root alias
-    // (including macOS /var), resolve the parent only; an outside leaf link pointing in still has an outside parent.
-    const prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
-    const named = prefix ? path.join(realRoot, path.relative(prefix, file))
-      : path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+    // Resolve only the project-root alias; keep internal directory/leaf names for later retargeting checks.
+    let prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
+    if (!prefix) {
+      const ancestors: string[] = [];
+      for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+        ancestors.push(dir);
+        if (dir === path.dirname(dir)) break;
+      }
+      // The outermost match is the root alias even if an internal link also points back to the root.
+      prefix = ancestors.reverse().find(base => fs.realpathSync(base) === realRoot);
+    }
+    if (!prefix) return undefined;
+    const named = path.join(realRoot, path.relative(prefix, file));
     if (named !== realRoot && !named.startsWith(realRoot + path.sep)) return undefined;
     const target = contained(realRoot, named), sha256 = proofFs.hashFile!(target);
     return sha256 === null ? undefined : { ref: path.relative(realRoot, named).split(path.sep).join("/"), sha256 };

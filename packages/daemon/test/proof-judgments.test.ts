@@ -177,6 +177,22 @@ describe("attributed proof judgments and derived readiness", () => {
     expect(readSliceReadiness(f.alpha).items[0]!.subjectCoverage.state).toBe("changed");
   });
 
+  it.each([
+    { catalogAlias: false, first: "first" }, { catalogAlias: true, first: "first" },
+    { catalogAlias: false, first: "." }, { catalogAlias: true, first: "." },
+  ])("preserves internal directory names through a root alias: %j", ({ catalogAlias, first }) => {
+    const f = fixture(), holder = fs.mkdtempSync(join(tmpdir(), "proof-root-directory-alias-")); fixtures.push(holder);
+    const rootAlias = join(holder, "project"); fs.symlinkSync(f.root, rootAlias, "junction");
+    f.write(join(f.root, first, "page.html"), "reviewed"); f.write(join(f.root, "second", "page.html"), "replacement");
+    const current = join(f.root, "current"); fs.symlinkSync(join(f.root, first), current, "junction");
+    const result = recordJudgment(catalogAlias ? join(rootAlias, "missions") : f.missions,
+      { ...f.input(), subject: { kind: "artifact", ref: join(rootAlias, "current", "page.html") } }, "judge@trial", "transport:v1");
+    expect(result.readiness.items[0]!.subjectCoverage.state).toBe("covered");
+    fs.unlinkSync(current); fs.symlinkSync(join(f.root, "second"), current, "junction");
+    expect(readSliceReadiness(f.alpha).items[0]).toMatchObject({ state: "accepted", judgment: result.judgment,
+      subjectCoverage: { state: "changed", ref: "current/page.html" } });
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));
