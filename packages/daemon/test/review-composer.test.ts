@@ -940,7 +940,19 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     expect(r.plan.concise.text).toContain("R1. Book a class.");
   });
 
-  it("leaves the pristine scaffold's bracketed R unauthored", () => {
+  it("counts an R written as Studio's Work counts it (R1) or R1 -)", () => {
+    for (const line of ["- R1) Book a class. Observable: it shows.", "- R1 - Book a class. Observable: it shows."]) {
+      expect(composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec(line) })).phase, line).toBe("spec");
+    }
+  });
+
+  it("leaves the pristine scaffold's R example, inside its comment, unauthored", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("<!-- One bullet per promise.\n     For example: - R1. What the person gets. Observable: what someone could see. -->") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+
+  it("leaves an older bracketed R hint unauthored", () => {
     const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- [R1. What the person gets, in their words. Observable: what someone could see.]") }));
     expect(r.phase).toBe("intent");
     expect(r.plan.concise.text).toBeNull();

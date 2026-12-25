@@ -1162,9 +1162,10 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   // move together, never apart.
   const miniReqsAuthored = hasAuthoredMiniReqs(miniReqs);
   // A slice in Studio's plan shape carries `## Requirements` (`- R1. … Observable: …`) in place of the older pair: its R list is the
-  // concise plan and the authored signal, read once here for both. A bracketed scaffold bullet (`- [R1. …]`) is not an R.
+  // concise plan and the authored signal, read once here for both. The scaffold's example R sits inside a comment, and an older
+  // bracketed bullet (`- [R1. …]`) is not an R. The R match is Studio's Work's: R1. R1: R1) or R1 -.
   const requirementsBody = miniReqsAuthored ? null : extractSection(currentSpec, "Requirements");
-  const requirementsAuthored = requirementsBody !== null && /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?R\d+[.:]/m.test(requirementsBody);
+  const requirementsAuthored = requirementsBody !== null && /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?R\d{1,3}\b[.:)\s-]/m.test(requirementsBody);
   const miniReqsIsAuthored = miniReqsAuthored || requirementsAuthored;
   const conciseText = miniReqsAuthored ? miniReqs : requirementsAuthored ? requirementsBody : null;
   const phase = derivePhase({

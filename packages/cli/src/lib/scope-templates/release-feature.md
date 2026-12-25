@@ -20,9 +20,8 @@ depends_on: {{depends_on}}
 
 <!-- One bullet per promise, numbered R1, R2, …: `- R1. <the promise>. Observable: <the check>.` Keep an R's number when its
      wording changes (record the change in PROOF.md). Studio's Work reads this list: it counts each R against PROOF.md's `## R<n>`.
-     Pair each R with its proof via `rig proof add … --evidences R1` (media attached with `--media`). -->
-
-- [R1. What the person gets from this feature, in their words. Observable: what someone could see or run that shows it, then any engineering detail.]
+     Pair each R with its proof via `rig proof add … --evidences R1` (media attached with `--media`).
+     For example: - R1. What the person gets from this feature, in their words. Observable: what someone could see or run that shows it, then any engineering detail. -->
 
 ## Out of scope
 

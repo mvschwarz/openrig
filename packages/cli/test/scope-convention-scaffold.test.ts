@@ -173,8 +173,14 @@ describe("OPR.0.4.4.23 convention scaffold — exhaustive over SliceTemplateKind
       ).toBe(true);
       const at = CONVENTION_SECTIONS.map((section) => rendered.indexOf(`${section}\n`));
       for (let i = 1; i < at.length; i++) expect(at[i - 1], `kind "${kind}" section order broken`).toBeLessThan(at[i]!);
-      // The scaffold's R is a bracketed placeholder: no template ships an authored-looking `- R1.` bullet.
+      // The scaffold's R is an example inside the comment: no template ships an authored-looking `- R1.` bullet, and with the comments
+      // removed (as Studio's Work reads it) Requirements and Out of scope are empty, so Work quotes no sample words.
       expect(rendered, `kind "${kind}" ships an authored R`).not.toMatch(/^\s*[-*+]\s+R\d+[.:]/m);
+      const bare = rendered.replace(/<!--[\s\S]*?-->/g, "");
+      for (const section of ["## Requirements", "## Out of scope"]) {
+        const body = bare.slice(bare.indexOf(`${section}\n`) + section.length + 1).split(/\n## /)[0]!;
+        expect(body.trim(), `kind "${kind}": ${section} shows words outside its comment`).toBe("");
+      }
     }
   });
 

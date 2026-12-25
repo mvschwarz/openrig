@@ -445,7 +445,8 @@ intent → mini-requirements + proof contract → (UI slices: mockups)
 
 SPEC.md's `## Requirements` is the plan's list of promises; PROOF.md answers
 each one under its own heading. Studio's Work counts "N of M proven" from
-these, and reads nothing of the older lists.
+these. It doesn't count the older lists: an older numbered list shows as
+written, under "Requirements aren't numbered yet".
 
 ```markdown
 ## Requirements
@@ -486,9 +487,9 @@ Visitors can book classes; cancelling is next.
   new wording goes into SPEC.md's R as well.
 - `Evidence:` lines are relative paths under `proof/`, URLs or work items.
   `rig proof add <slice> … --evidences R1` records an artifact against an R.
-- A new slice's scaffold writes these sections with a bracketed `- [R1. …]`
-  and commented-out examples, which neither the audit nor Studio counts as
-  authored: Work reads it as a plan not yet written.
+- A new slice's scaffold writes these sections with their guidance and an
+  example R1 inside comments, which neither the audit nor Studio reads: Work
+  shows a plan not yet written, with no sample words.
 
 ## B1. The older proof contract format
 

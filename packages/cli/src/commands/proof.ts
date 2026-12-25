@@ -143,7 +143,8 @@ export function parseRequirementItems(doc: string): Array<{ id: string; text: st
   if (start === -1) return null;
   const items: Array<{ id: string; text: string }> = [];
   for (let i = start + 1; i < lines.length && !/^##\s/.test(lines[i]!); i++) {
-    const m = /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?(R\d+)[.:]/.exec(lines[i]!);
+    // The same R as Studio's Work counts (planproof.mjs): `R1.`, `R1:`, `R1)`, `R1 -` or `R1 <text>`.
+    const m = /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?(R\d{1,3})\b[.:)\s-]/.exec(lines[i]!);
     if (m) items.push({ id: m[1]!.toUpperCase(), text: lines[i]!.replace(/^\s*[-*+]\s+/, "").trim() });
   }
   return items;
