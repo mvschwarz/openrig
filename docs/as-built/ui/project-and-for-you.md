@@ -29,9 +29,13 @@ and the maintenance-notice dismissal (see
 [`shell-and-routing.md`](shell-and-routing.md)).
 
 > These surfaces are the **classic UI** (`packages/ui`). Since 0.8.0 Studio (`packages/studio`) is
-> the main UI, and the classic UI is served under `/classic/`, only to a browser on the daemon's own
-> computer, so `/for-you`, `/project` and `/` here are `/classic/for-you`, `/classic/project` and
-> `/classic/` in a browser (`docs/reference/classic-ui-migration.md`).
+> the main UI, and the classic UI is served under `/classic/`, so `/for-you`, `/project` and `/` here
+> are `/classic/for-you`, `/classic/project` and `/classic/` in a browser
+> (`docs/reference/classic-ui-migration.md`). The daemon serves it only to a request whose TCP peer is
+> loopback and that carries no forwarding header; a proxy or tunnel on its computer that adds none, such
+> as an SSH port forward, makes a request from elsewhere look local (see
+> [`shell-and-routing.md`](shell-and-routing.md)). The migration guide asks operators not to let other people reach the daemon that way
+> (`docs/reference/classic-ui-migration.md`, "It opens only on that computer").
 
 > Paths are relative to `packages/ui/src/` unless prefixed `docs/` or
 > `packages/`. Verified at `d4dd47ed` (package version 0.7.1). The web UI
@@ -188,8 +192,12 @@ For You uses `answer` for asks with questions (below).
 Asks with structured questions are the exception (`FeedCard.tsx`
 `hasQuestionControls`). A local ask renders `FeedCardQuestionAsk`, which records
 each answer with the `answer` verb, in place of APPROVE. A remote one shows
-"Answer in the TUI on host …". A runner-permission ask keeps APPROVE. No closing
-action is offered until the queue item has loaded.
+"Answer in the TUI on host …". A runner-permission ask keeps APPROVE. An event
+card that arrives before its queue item has loaded offers no closing action until
+it loads (`FeedCard.tsx:439`–`440`, `questionsKnown`). An attention card built from
+the queue row carries the row's `humanQuestions` in its payload
+(`lib/attention-feed.ts:69`), so one without questions offers APPROVE before the
+queue item loads.
 
 > Source: `components/for-you/FeedCard.tsx:583-595` (`bare` `:586`,
 > `enabledVerbs` `:588`, `oneClickVerbs` `:589`),

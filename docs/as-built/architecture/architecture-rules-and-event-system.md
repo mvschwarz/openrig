@@ -103,9 +103,10 @@ system-level invariants.
     handles edge cases from error messages.
 22. `rig ask` is context engineering: gathers evidence, does NOT call an
     external LLM. The agent IS the LLM. The exception is the explicit `--wake`
-    flag (`packages/cli/src/commands/ask.ts:153`): an explicitly native seat is
-    asked through its live run channel (`ask.ts:26`, `:231`); typed seats and
-    runtime IDs get one headless question against an existing agent session
+    flag (`packages/cli/src/commands/ask.ts:153`): an explicitly native seat named
+    without a generation is asked through its live run channel (`ask.ts:26`, `:231`);
+    a seat named with a generation (`member@rig@2`, `ask.ts:110`–`117`), typed seats
+    and runtime IDs get one headless question against an existing agent session
     (`codex exec resume` or `claude -p --resume`, `packages/cli/src/ask-wake.ts:58`–`60`).
 23. Spec library truth is YAML on disk; daemon owns the structured
     review/index/cache layer.

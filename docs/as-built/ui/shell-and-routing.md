@@ -26,9 +26,17 @@ assembled and what routes it mounts.
 > non-test; 304 at the previous stamp `e8f0ab34`). The web UI is in
 > maintenance mode (`docs/reference/developing.md`).
 >
-> Since 0.8.0 this package is the **classic UI**: Studio (`packages/studio`) is what the daemon's
-> address opens, and the classic UI is served under `/classic/`, only to a browser on the daemon's own
-> computer; `rig ui open --classic` opens it (`docs/reference/classic-ui-migration.md`).
+> Since 0.8.0 this package is the **classic UI**. When Studio (`packages/studio`) is packaged, the
+> daemon's address opens Studio; when it isn't (a source checkout, say), other pages on the daemon's
+> address redirect to the same page under `/classic/` (`packages/daemon/src/server.ts:1205`–`1206`).
+> The classic UI is served under `/classic/` only to a request whose TCP peer is loopback and that
+> carries no forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`,
+> `X-Forwarded-Proto`, `X-Real-IP` or `Via`; `fromThisComputer`,
+> `packages/daemon/src/routes/require-sender-identity.ts:307`–`311`). A proxy or tunnel on the daemon's
+> computer that adds none, such as an SSH port forward, makes a request from elsewhere look local, and
+> the classic UI opens through it. The migration guide asks operators not to let other people reach the daemon that way
+> (`docs/reference/classic-ui-migration.md`, "It opens only on that computer"). `rig ui open --classic`
+> opens it.
 
 ## 1. Package shape
 
@@ -191,7 +199,10 @@ and rig event surfaces. That connection carries stored events only:
 `view.changed` is delivered on the live view streams (`/api/views/sse`) and
 is not stored, so it no longer appears in the activity feed, as a For You
 observation card or in the telemetry export (entries stored by older
-versions still replay unless the opt-in events retention, `retention.events_days`, is set; by default it keeps them). `useGlobalEvents` reports whether that connection
+versions still replay until the opt-in events retention removes them: `retention.events_days` is 0
+by default, which keeps every event; set to a positive number of days while `retention.enabled` is on
+(its default), the daily sweep deletes `view.changed` rows older than that; `pruneEvents` and
+`PRUNABLE_EVENT_TYPES` in `packages/daemon/src/domain/queue-retention.ts`). `useGlobalEvents` reports whether that connection
 is up and refetches review, slice and mission data on reconnect and on
 `proof.*` events. Reduced-motion preference is honoured for pulse/packet
 animation. (Daemon SSE surfaces: `/api/events`, `/api/stream/watch`,
