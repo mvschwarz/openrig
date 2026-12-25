@@ -1118,3 +1118,26 @@ test("a pinned network id still shows a binding waiting for its ids as waiting, 
   const o = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [other] }).deps).agents();
   assert.equal(o.notSetUp, true);
 });
+
+test("a pinned network's own ended binding is shown, never displaced by another binding still waiting for its ids", async () => {
+  const ended = binding({ id: "netb-endd000000000000005", state: "disconnected", updatedAt: "2026-12-22T09:00:00.000Z" });
+  const waiting = binding({ id: "netb-wait000000000000006", networkId: null, connectionId: null });
+  for (const bindings of [[ended, waiting], [waiting, ended]]) {
+    const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r)); assert.equal(r.ended?.network?.id, NET);
+  }
+});
+
+test("ended bindings that both know their network: the newer wins in either order; a known network wins over a later unknown one", async () => {
+  const older = binding({ id: "netb-oldr000000000000007", state: "revoked", updatedAt: "2026-12-10T09:00:00.000Z" });
+  const newer = binding({ id: "netb-newr000000000000008", state: "disconnected", updatedAt: "2026-12-20T09:00:00.000Z" });
+  for (const bindings of [[older, newer], [newer, older]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r.ended));
+  }
+  const unknownLater = binding({ id: "netb-unkn000000000000009", hubSeat: `ws-abcd1234-lead@n-${NET}`, networkId: null, connectionId: null, state: "revoked", updatedAt: "2026-12-24T09:00:00.000Z" });
+  for (const bindings of [[unknownLater, older], [older, unknownLater]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.at, "2026-12-10T09:00:00.000Z", JSON.stringify(r.ended));
+  }
+});

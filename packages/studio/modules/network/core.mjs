@@ -159,9 +159,11 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
     if (!Array.isArray(list)) return { why: WHY.unreachable, unread: true };
     const valid = list.filter((b) => b && typeof b.id === "string");
-    // A pinned network id also keeps an active binding still waiting for its ids (no network yet), so it reads as waiting, never as
-    // "not on this machine"; another network's binding is still never shown.
-    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned || (networkOf(b) === null && b.state === "active"))) : valid;
+    // A pinned network: its own bindings, as confirmed. Only when it has none here, an active binding still waiting for its ids (no
+    // network yet) stands in, so it reads as waiting, never as "not on this machine"; it never displaces the pin's own (an ended one
+    // included), and another network's known binding is never shown.
+    const own = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    const usable = pinned && !own.length && !/^netb-/.test(pinned) ? valid.filter((b) => networkOf(b) === null && b.state === "active") : own;
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
