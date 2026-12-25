@@ -1291,6 +1291,10 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
             else console.error(outcome === "denied" ? "The pairing was denied on this machine. Nothing was handed over."
               : outcome === "expired" ? "The attempt expired before it was approved. Make a new one on the home machine."
               : outcome === "unknown" ? "This link's outcome isn't known. Check rig host dial-home --status before trying again."
+              // The connection never opened: what answered instead, and that the link command wasn't used (nothing reached the home).
+              : outcome === "unreached" && st.lastLink?.why
+                ? `The link didn't start: ${st.lastLink.why}`
+              : outcome === "turned-down" && st.lastLink?.why ? st.lastLink.why
               : st.lastLink?.attempt === opts.attempt.trim() && st.lastLink.why
                 ? `The link didn't complete (${outcome}): this machine refused the pairing. ${st.lastLink.why} Then make a new link command on the home machine: this one was used.`
                 : `The link didn't complete (${outcome}). If the attempt is still open on the home machine, try again; otherwise make a new one there.`);
