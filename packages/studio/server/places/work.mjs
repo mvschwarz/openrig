@@ -862,7 +862,9 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     : null;
   // A row without a project tag casts doubt on the mission's own item list, never on a slice it isn't
   // tagged with. For a slice it IS tagged with, the contract makes it a stated gap, not Not known (below).
-  const UNLABELLED = "Some of this mission's work isn't labelled with its project, so Studio can't tell whether the work is finished.";
+  // Said to the person, with what to do: every row of the mission is then listed under May be related, so the count is theirs.
+  const filed = (rows ?? []).filter((r) => typeof r?.qitemId === "string").length;
+  const UNLABELLED = `${filed} recent ${filed === 1 ? "piece" : "pieces"} of work may belong to this mission. Ask your Advisor to file ${filed === 1 ? "it" : "them"}.`;
   // A SERVICE is read for health, not completion, so a row with no project tag doesn't blank it
   // (below: it isn't counted, and the service says how many there are). SDLC missions keep the stricter rule.
   const missionWhy = identityWhy ?? (unlabelled && !isService ? UNLABELLED : null);
@@ -1079,7 +1081,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
   const missionOpen = isService ? (items ?? []).filter((i) => i.open).length   // a service counts only its own project's rows
     : (rows ?? []).map((r) => c.item(r)).filter((i) => i?.open).length;   // A proposed release's real open work
   const ended = endedRec ? { ...endedRec, open: missionOpen } : null;
-  return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
+  return { ok: true, ...(judge.known ? {} : { stuckWhy: STUCK_UNKNOWN }), ...(missionWhy === UNLABELLED ? { unfiled: filed } : {}), mission: { id: mission, recordedId: missionId, project: projectId ?? (project || null), ...(mspec.text === null && mspec.why !== "missing" ? { specWhy: mspec.why } : {}), identityWhy: missionWhy, title: ms?.title ?? mission, intent: ms?.intent ?? null, shape, ...wsOut, ...(delivered ? { delivered } : {}), ...(lifecycle ? { lifecycle } : {}), folder: { root: mdir.id, path: mdir.rel }, open: missionOpen, ...(spaceFiles ? { files: spaceFiles.entries, filesBounded: spaceFiles.bounded } : {}), listed: !!listed, ...(ended ? { ended } : {}), ...(library ? { library, folderKey: nodePath.basename(mdir.real) } : {}) }, slices: out,
     itemsKnown: missionItemsKnown, itemsWhy: missionItemsWhy, mayBeRelated: [...mayBeRelated, ...possible],
     items: missionWhy ? [] : (items ?? []).map(({ body, ...i }) => i),
     // Drift, shown, never hidden: this mission's work in none of its slices, and its health (open, needs you, stuck, last movement).

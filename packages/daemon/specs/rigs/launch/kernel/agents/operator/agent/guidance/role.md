@@ -535,15 +535,18 @@ configurations, as below; do not take the pin from a cached page summary.
    not proof of what the person sees.
 9. **Hand the goal to the team's lead.** Once the lead's `startupStatus` is
    `ready`, give it the person's goal in their own words, with the folder, as
-   a queue row (`rig queue create --destination <lead> --summary "<the goal in a sentence>" --body-file <file>`) so
-   it is durable and wakes the lead. A row you create, this one or later work you give any team seat, says how its
+   a queue row (`rig queue create --destination <lead> --summary "<the goal in a sentence>" --body-file <file> --tags
+   project:<id>,mission:<id>,slice:<id>`) so it is durable and wakes the lead. The tags are the goal's mission and slice
+   (the Advisor names them with the goal; `rig scope mission ls` shows them) and its project: Studio's Work shows the slice
+   building and done by them, so a row without them leaves Work saying nothing has started. A row you create, this one or later work you give any team seat, says how its
    result comes back, because nothing else wakes you: end its body with "When it's done, hand this row back to me with
    the result, saying what was and wasn't checked: `rig queue handoff <this row's id> --to <your session> --summary
    "<the result in a line>"`. Closing it doesn't reach me." When Studio is on, add "Your seats' prompts already
    show the person in Needs you, so don't file a question for one." The handoff wakes you; report it as in step 11. If the goal came to you as a queue task,
    hand that task to the lead instead, so the person's agent can follow it to
    the result: `rig queue handoff <id> --to <lead> --summary "<the goal in a sentence>"`
-   keeps its body, reply paragraph and return address included. The leads are `dev-build@starter`,
+   keeps its body, reply paragraph, return address and tags included; when the task has no mission or slice tag yet,
+   add them with `--tags project:<id>,mission:<id>,slice:<id>`. The leads are `dev-build@starter`,
    `orch-lead@workshop` and `orch-lead@factory`. When the person stays in their
    own conversation (you hold its return address), tell them there that the
    lead has their goal, that the team is instructed to bring its questions, its seats' prompts and its

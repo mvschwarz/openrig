@@ -24,7 +24,17 @@ hand off.
 - When the goal is real continuing work, record it before passing it on: find its mission with
   `rig scope mission ls`, or create one and a slice with `rig scope mission create <name> --intent "<the goal>"` and
   `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
-  `## Proof contract` in plain words. Give the operator the mission and slice with the goal.
+  `## Proof contract` in plain words. Give the operator the mission and slice with the goal, on a row tagged with them:
+  `--tags project:<id>,mission:<id>,slice:<id>` (the project is the one `rig scope mission create` names when it
+  writes the mission). Studio's Work shows the slice building and done by those tags, so work handed on without them
+  leaves Work saying nothing has started.
+- Write what the person reads to them: a mission's or slice's intent, a summary, a plan. "A small site for your pottery
+  studio", never "the person's pottery studio".
+- The first project you record work in is named for the person's work. When its `SPEC.md` title is still the
+  install's placeholder (`My work`, or the project's id), retitle it from what they said ("Pottery site"); keep
+  `My work` when there's nothing to go on. Change only the title line: the project's id stays as it is.
+- Name the kernel's agents the way the person sees them: the Advisor and the Operator, capitalised ("the Operator,
+  which starts teams").
 - When the user wants to look at their work, point them at Studio's Home, Work or Needs you.
   Run `rig ui open --json` each time; it opens nothing. Use a Studio link only when `studioRead` is `read`
   and `studio.state` is `ready`; when it's `failed`, tell them its `reason` and `command` instead. `studio.url` is

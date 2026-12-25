@@ -288,5 +288,5 @@ test('a service counts its own project\'s rows; project-less rows are named, nev
 test('an SDLC mission keeps its rule: a row without a project still makes completion not known', async () => {
   const rows = [{ qitemId: 'qitem-20261120000000-np000004', summary: 'Unlabelled build step', state: 'pending', tags: ['mission:OPS.2', 'slice:OPS.2.1'], destinationSession: 'dev@ops', tsCreated: ago(2), tsUpdated: ago(1) }];
   const b = await get(fixture(), 'project=ops&mission=builder', rows); assert.equal(b.ok, true, b.why);
-  assert.equal(b.itemsKnown, false); assert.match(b.itemsWhy, /isn't labelled with its project/); assert.equal(b.mission.service, undefined);
+  assert.equal(b.itemsKnown, false); assert.equal(b.itemsWhy, "1 recent piece of work may belong to this mission. Ask your Advisor to file it."); assert.equal(b.unfiled, 1); assert.equal(b.mission.service, undefined);
 });

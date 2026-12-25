@@ -527,13 +527,27 @@ async function sentMain(el, ctx, signal, fresh = false) {
 }
 const sentRowLinks = new WeakSet();
 
+/** The Ask on a mission whose work isn't filed yet, and what it asks the Advisor. */
+export const WORK_ASK = {
+  button: "Ask",
+  /** @param {number} n @param {string} mission */
+  file: (n, mission) => `Please file the ${n} recent ${n === 1 ? "piece" : "pieces"} of work that may belong to the mission "${mission}" under it, so Work shows its progress.`,
+};
 function relatedWork(plan, ctx) {
   const rows = plan.mayBeRelated ?? [];
   if (!rows.length) return "";
   // A projectless row carries a muted 'No project label' mark; the others carry nothing new.
   // 'Mission <id> · <state>', the 'No project label' chip, one optional line.
   const li = (i) => html`<li><a class="lnk" href="${ctx.href({ item: i.id })}">${i.title ? titleHtml(i.title) : "(no summary)"}</a>${i.noProject ? html` <span class="sub" style="display:inline">· no project label</span>` : ""}<span class="sub">${i.missions.map((m) => `Mission ${m}`).join(" · ")} · ${i.stateWords}</span></li>`;
-  const ask = rows.some((i) => i.noProject) ? html`<p class="sub">Adding a project label lets Studio count these; earlier work can stay as it is.</p>` : "";
+  // The mission's own work, unfiled (plan.unfiled): Ask hands the filing to the Advisor, as Home's Ask reaches it (askTargetOf), with
+  // the mission named; the page's note already says what it's for.
+  const askIt = async () => {
+    const ro = await Promise.resolve(ctx.api?.("/api/studio/agents")).catch(() => null);
+    const { askTargetOf } = await import("../home/index.mjs");
+    ctx.askAbout({ agent: ctx.lead ? askTargetOf(ro, ctx.lead) : null, title: WORK_ASK.file(plan.unfiled, plan.mission?.title ?? plan.mission?.id ?? "") });
+  };
+  const ask = plan.unfiled && ctx.askAbout ? html`<p class="sub"><button class="or-btn small secondary" type="button" data-ask-file @click=${askIt}>${WORK_ASK.button}</button></p>`
+    : rows.some((i) => i.noProject) ? html`<p class="sub">Adding a project label lets Studio count these; earlier work can stay as it is.</p>` : "";
   // '<n> more' opens the rest (a native disclosure: keyboard and screen readers work), never a dead end.
   // Folded behind its count (an open list of a thousand unlabelled items ran to the page's end); one click opens it.
   return html`<details class="wk-related"><summary class="h3s">May be related (${rows.length})</summary>${ask}<ul class="outl">${keyed(rows.slice(0, 20), (i) => i.id, li)}</ul>${

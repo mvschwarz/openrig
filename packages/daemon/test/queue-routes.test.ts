@@ -3885,6 +3885,62 @@ describe("queue routes", () => {
       expect((candidateBody.workCandidates as { missionsOnHost: string[] }).missionsOnHost).toEqual(["release"]);
     });
 
+    // A first run: the team's rows named the mission but not the project, so Studio's Work never counted them and the
+    // slice stayed Planned after v1 was built. A row the mission already places gets its project written with it.
+    it("a row naming its mission but not its project gets the project the mission is in, when exactly one project holds it", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      const mission = (project: string, dir: string, id: string) => {
+        const root = path.join(temporaryWorkspace!, project, "work-items", dir);
+        fs.mkdirSync(path.join(root, "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(root, "SPEC.md"), `---\nid: ${id}\n---\n# ${dir}\n`);
+      };
+      for (const project of ["alpha", "beta"]) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "project.yaml"), `id: ${project}\nmissions:\n  root: work-items\n`);
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "SPEC.md"), `---\nid: ${project}\n---\n# ${project}\n`);
+      }
+      mission("alpha", "pottery-website", "OPR.99.0.1");
+      mission("alpha", "shared", "OPR.99.0.2");
+      mission("beta", "shared", "OPR.98.0.2");
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async (tags: string[]) => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags, nudge: false }) });
+        expect(res.status).toBe(201);
+        return await res.json() as { qitemId: string; advisories?: Array<{ code: string; message: string }> };
+      };
+      const tagsOf = (id: string) => queueRepo.getById(id)!.tags;
+
+      // By folder or by the mission's recorded id: the one project that holds it.
+      const byFolder = await create(["mission:pottery-website", "slice:01-site"]);
+      expect(tagsOf(byFolder.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "project:alpha"]);
+      expect(byFolder.advisories).toEqual(expect.arrayContaining([{ code: "project_from_mission",
+        message: "queue create: added project:alpha, the one project whose missions hold mission:pottery-website, so Studio's Work counts this row." }]));
+      expect(tagsOf((await create(["mission:OPR.99.0.1"])).qitemId)).toEqual(["mission:OPR.99.0.1", "project:alpha"]);
+
+      // Never a guess: a mission in two projects, in none, two missions, or a project already named, and the tags stay as given.
+      for (const tags of [["mission:shared"], ["mission:nowhere"], ["mission:pottery-website", "mission:shared"], ["project:beta", "mission:pottery-website"], ["slice:01-site"]]) {
+        const r = await create(tags);
+        expect(tagsOf(r.qitemId)).toEqual(tags);
+        expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+      }
+
+      // A handoff with no tags keeps the source's, and gains the project from its mission too.
+      const src = await create(["slice:01-site"]);
+      db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["mission:pottery-website", "slice:01-site", "gate:build"]), src.qitemId);
+      await app.request(`/api/queue/${src.qitemId}/claim`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+        body: JSON.stringify({ destinationSession: "build@starter" }) });
+      const handed = await app.request(`/api/queue/${src.qitemId}/handoff`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "build@starter" },
+        body: JSON.stringify({ toSession: "review@starter", summary: "review v1", nudge: false }) });
+      expect(handed.status).toBe(201);
+      const h = await handed.json() as { created: { qitemId: string }; advisories?: Array<{ code: string }> };
+      expect(tagsOf(h.created.qitemId)).toEqual(["mission:pottery-website", "slice:01-site", "gate:build", "project:alpha"]);
+      expect((h.advisories ?? []).map((a) => a.code)).toContain("project_from_mission");
+    });
+
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {
       temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-work-project-")));
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");
@@ -4036,6 +4092,13 @@ describe("queue routes", () => {
         expect(claim.status).toBe(200);
         return qitemId;
       };
+      // A row written before the create route added a project from the mission (or by a path that doesn't), so its project
+      // is still inferred when it's read: written straight to the store.
+      const claimedUntagged = async (tags: string[]) => {
+        const row = await queueRepo.create({ sourceSession: "alice@r", destinationSession: "bob@r", body: "work", tags, nudge: false });
+        queueRepo.claim({ qitemId: row.qitemId, destinationSession: "bob@r" });
+        return row.qitemId;
+      };
       type Whoami = {
         currentWork: { workNodePath: string } | null;
         currentWorkBasis: string;
@@ -4056,10 +4119,19 @@ describe("queue routes", () => {
 
       it("infers the only catalog project when its entry lists this seat's rig", async () => {
         const slices = setup("projects:\n  - id: alpha\n    root: alpha\n    rigs: [r]\n");
-        await claimed(["mission:release", "slice:01-work"]);
+        await claimedUntagged(["mission:release", "slice:01-work"]);
         const body = await whoami();
         expect(body.currentWork?.workNodePath).toBe(slices.alpha);
         expect(body.currentWorkBasis).toContain(INFERRED);
+      });
+
+      it("a row created through the route names the one project whose missions hold its mission, so it resolves there", async () => {
+        const slices = setup("projects:\n  - id: alpha\n    root: alpha\n");
+        const qitemId = await claimed(["mission:release", "slice:01-work"]);
+        expect(queueRepo.getById(qitemId)!.tags).toEqual(["mission:release", "slice:01-work", "project:alpha"]);
+        const body = await whoami();
+        expect(body.currentWork?.workNodePath).toBe(slices.alpha);
+        expect(body.currentWorkBasis).not.toContain("inferred");
       });
 
       it("keeps the configured root, unlabelled, for a row whose mission only the configured root holds", async () => {
@@ -4102,7 +4174,7 @@ describe("queue routes", () => {
         { name: "the rig selects an unavailable project", catalog: RIG_SELECTS("gamma") },
       ])("keeps the configured root when $name", async ({ catalog }) => {
         setup(catalog);
-        await claimed(["mission:release", "slice:01-work"]);
+        await claimedUntagged(["mission:release", "slice:01-work"]);
         const body = await whoami();
         expect(body.currentWork).toBeNull();
         expect(body.currentWorkBasis).toContain("typed work did not resolve");

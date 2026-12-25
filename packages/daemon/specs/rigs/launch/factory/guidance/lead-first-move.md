@@ -36,8 +36,10 @@ You plan it and route the work to your team; independent review comes before any
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 
 **When you delegate part of this goal,** read its recorded `returnRoute` with `rig queue show <goal id> --json`.
-If it has one, copy that exact address into the new task:
-`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file>`.
+If it has one, copy that exact address into the new task, with the goal's own `project:`, `mission:` and `slice:`
+tags (`rig queue show <goal id> --json` lists them):
+`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`.
+Studio's Work shows the slice building and done by those tags; a task without them leaves Work saying nothing has started.
 Do this even if you blocked the goal before creating the task. Ask the receiver to claim its task, and say in the body
 where its result belongs: to return it to you, use `rig queue handoff <child id> --to <your address> --body-file <result file>`.
 Keep the person's route for questions; `--return-route self` would send those questions to you instead.
