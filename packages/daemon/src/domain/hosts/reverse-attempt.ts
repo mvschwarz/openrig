@@ -251,7 +251,7 @@ export interface AttemptDialResult { outcome: string; hostId?: string; code?: st
 /** Why an attempt's connection never opened, from one plain GET of the same address: never followed, and with only the door's pass the
  *  attempt was given, minus hop-by-hop headers (a plain GET can't use an attempt: the home's own route answers it 426, before any claim).
  *  "unreached" only when what answered shows nothing reached the home: a sign-in door's own 401, a redirect, or Cloudflare's own refusal
- *  (its 52x, a challenge, or its block page; a `server: cloudflare` or `cf-ray` header alone marks an answer that only passed through it).
+ *  (521-523 or 525-530, a challenge, or its block page; a `server: cloudflare` or `cf-ray` header alone marks an answer that only passed through it).
  *  Anything else is "not-opened": something answered, maybe the home itself, or nothing could be asked (the home may have taken the attempt
  *  before the answer to its connection was lost), so whether the link command was used isn't known. A check cancelled by `signal` learns
  *  nothing and rejects. `timeoutMs` bounds it (at most 5 s). */
@@ -276,9 +276,8 @@ export async function attemptRefusal(opts: { homeUrl: string; attempt: string; h
   // Cloudflare's own refusal is told by its status, its challenge header or its block page; the body is read only to look for that page.
   const viaCloudflare = (r.headers.get("server") ?? "").toLowerCase() === "cloudflare" || r.headers.has("cf-ray");
   let page = "";
-  if (viaCloudflare && r.status >= 400 && !(r.status >= 520 && r.status <= 530) && !r.headers.has("cf-mitigated")) {
-    try { page = (await r.text()).slice(0, 65_536); } catch { /* no page */ }
-  } else void r.body?.cancel().catch(() => {});
+  if (viaCloudflare && r.status >= 400 && !cloudflareStatus(r.status) && !r.headers.has("cf-mitigated")) page = await firstBytes(r, 65_536);
+  else void r.body?.cancel().catch(() => {});
   // The home answers any plain GET here 426, valid attempt or not: it's reachable, but that doesn't say why the connection didn't open.
   if (r.status === 426) return notOpened("The home answered, but the link's connection didn't open. This link command may have been used or expired (make a new one on the home), or something in front of the home doesn't pass WebSocket connections (ask whoever runs it).");
   if (r.status === 401 && r.headers.has("x-openrig-front-door")) return unreached(`A sign-in door in front of ${origin} refused the connection (HTTP 401)`, "Give its pass with --headers-file, or ask whoever runs that machine");
@@ -286,7 +285,7 @@ export async function attemptRefusal(opts: { homeUrl: string; attempt: string; h
     let to = ""; try { to = new URL(r.headers.get("location") ?? "", base).host; } catch { /* no usable location */ }
     return unreached(`${origin} sent the connection elsewhere (HTTP ${r.status}${to ? ` to ${to}` : ""}), often a sign-in page in front of it`, "Not followed. Ask whoever runs that machine, or give the door's pass with --headers-file");
   }
-  if (viaCloudflare && r.status >= 400 && ((r.status >= 520 && r.status <= 530) || r.headers.has("cf-mitigated") || CLOUDFLARE_PAGE.test(page))) {
+  if (viaCloudflare && r.status >= 400 && (cloudflareStatus(r.status) || r.headers.has("cf-mitigated") || CLOUDFLARE_PAGE.test(page))) {
     return unreached(`${origin} refused the connection (HTTP ${r.status} from Cloudflare)`, "Try from another network, or ask whoever runs that machine");
   }
   // Another answer may be the home's own: an older OpenRig without the link route (404), or one failing.
@@ -294,6 +293,18 @@ export async function attemptRefusal(opts: { homeUrl: string; attempt: string; h
 }
 /** Cloudflare's own block or error page (a WAF block: "Attention Required! | Cloudflare", "Sorry, you have been blocked"; its error pages'
  *  cf-error-details), never an answer from the home that only passed through it. */
+/** Cloudflare's own statuses for an origin it couldn't reach or talk to (521-523, 525-530). Not 520 (the origin answered with something
+ *  Cloudflare couldn't read) or 524 (it connected to the origin and waited): both reached the home. */
+const cloudflareStatus = (status: number) => (status >= 521 && status <= 523) || (status >= 525 && status <= 530);
+/** At most `max` bytes of the body as text, then the rest cancelled: a front streaming a large page is never held whole. */
+async function firstBytes(r: Response, max: number): Promise<string> {
+  const reader = r.body?.getReader(); if (!reader) return "";
+  const parts: Uint8Array[] = []; let n = 0;
+  try {
+    while (n < max) { const { done, value } = await reader.read(); if (done || !value) break; parts.push(value); n += value.byteLength; }
+  } catch { /* what was read is enough */ } finally { void reader.cancel().catch(() => {}); }
+  return Buffer.concat(parts.map((p) => Buffer.from(p))).subarray(0, max).toString("utf8");
+}
 const CLOUDFLARE_PAGE = /Attention Required! \| Cloudflare|Sorry, you have been blocked|cf-error-details|cf-error-code|<title>[^<]*\| Cloudflare<\/title>/i;
 const HOP_BY_HOP = new Set(["upgrade", "connection", "host", "keep-alive", "transfer-encoding", "te", "trailer", "proxy-connection",
   "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"]);

@@ -70,11 +70,20 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(r.why).not.toContain("Cloudflare");
     const old = await front(404, { status: 404, headers: CF });
     expect((await dial(old.url)).why).toContain("Check that OpenRig on the home is current");
-    // Cloudflare's own 52x and its challenge are its refusals.
-    for (const [status, headers] of [[522, CF], [403, { ...CF, "cf-mitigated": "challenge" }]] as const) {
+    // Cloudflare's own 521-523 and 525-530 and its challenge are its refusals; a 520 or 524 reached the home, so it's not-opened.
+    for (const [status, headers] of [[522, CF], [526, CF], [403, { ...CF, "cf-mitigated": "challenge" }]] as const) {
       const c = await front(403, { status, headers });
       expect((await dial(c.url)).why).toContain(`refused the connection (HTTP ${status} from Cloudflare). Nothing reached the home`);
     }
+    for (const status of [520, 524]) {
+      const c = await front(403, { status, headers: CF });
+      const r = await dial(c.url);
+      expect(r.outcome).toBe("not-opened");
+      expect(r.why).toContain(`answered HTTP ${status} instead of the home's link`);
+    }
+    // A block page found in the first 64 KB of a much longer body, which is never read whole.
+    const big = await front(403, { status: 403, headers: CF, body: BLOCK_PAGE + "x".repeat(2_000_000) });
+    expect((await dial(big.url)).outcome).toBe("unreached");
   });
 
   it("an address the check can't reach says it couldn't be reached, and that whether the command was used isn't known", async () => {
