@@ -547,6 +547,9 @@ describe("SeatIdentityReconciler.reconcileAll", () => {
   // mismatch with its own reason, agent_exited_to_shell. A shell with another process holding the foreground isn't an idle shell, and isn't marked.
   it.each([
     ["the pane's own shell owns the foreground, alone", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 9999, executableName: "bash", command: "-bash", startedAt: "start" }], true],
+    // Claude suspended with Ctrl+Z: the shell owns the foreground, but the stopped Claude is still its child. `fg` resumes it.
+    ["a Claude suspended to it (Ctrl+Z) is still its child", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 9999, executableName: "bash", command: "-bash", startedAt: "start" },
+      { pid: 10000, ppid: 9999, pgid: 10000, tpgid: 9999, executableName: "claude", command: "claude --resume saved", startedAt: "start", state: "T" }], false],
     ["another process holds the foreground", [{ pid: 9999, ppid: 1, pgid: 9999, tpgid: 10000, executableName: "bash", command: "-bash", startedAt: "start" },
       { pid: 10000, ppid: 9999, pgid: 10000, tpgid: 10000, executableName: "vim", command: "vim notes", startedAt: "start" }], false],
   ] as const)("MISMATCH with a shell in the foreground: agent_exited_to_shell when %s", async (_name, rows, exited) => {

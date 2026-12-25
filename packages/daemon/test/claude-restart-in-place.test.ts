@@ -59,6 +59,8 @@ interface WorldOptions {
   runningToken?: string;
   /** The agent exited (a crash): the pane holds only its own idle shell, which owns the foreground. */
   agentExited?: boolean;
+  /** Claude suspended with Ctrl+Z: the shell owns the foreground, and the stopped Claude is still its child. */
+  agentSuspended?: boolean;
   /** The launcher evidence the restart reads; default: reconstructed (never retained), as in slice 01's production. */
   launcher?: Partial<ClaudeLauncherEvidence>;
   /** The target file's ctime, in ms; default one minute before the running Claude started. */
@@ -231,12 +233,13 @@ function world(options: WorldOptions = {}) {
       : [claudeRow(100, 1, runningArgs), ...claudeChildren, ...siblingRows];
   rows = rows.map(asRunningFile);
   if (options.agentExited) rows = [shellRow(100, 100)];
+  if (options.agentSuspended) rows = [shellRow(100, 100), { ...claudeRow(200, 100, runningArgs), tpgid: 100, state: "T" } as NativeProcessRow];
   let authLabel = "team-sub";
   let authFile = "/home/u/.tokens/team-sub";
   /** The Claude processes still running when each resume was dispatched. */
   const runningAtDispatch: number[][] = [];
   const claudePids = () => rows.filter((row) => /claude/.test(row.command) && ![600, 700, 701].includes(row.pid)).map((row) => row.pid);
-  let paneCommand = options.agentExited ? "bash" : "claude";
+  let paneCommand = options.agentExited || options.agentSuspended ? "bash" : "claude";
   let dead = false;
   let relaunched = false;
   let stopped = false;
@@ -1599,6 +1602,14 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     expect(result.message).toBe(`${SEAT}'s agent isn't running: its pane holds an idle shell, so there is no Claude process to restart. Nothing was stopped.`);
     expect(result.guidance).toContain(`rig seat stop ${SEAT} --reason "<why>", then `);
     expect(result.guidance).toContain(withSnapshot ? `rig launch r dev.claude --snapshot-id ${snapshotId}` : "rig snapshot r, then rig launch r dev.claude");
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  // A Claude suspended to its shell (Ctrl+Z) isn't an exited agent: `fg` resumes it, so the refusal doesn't say it's gone.
+  it("a Claude suspended to its shell isn't called exited", async () => {
+    const w = world({ shape: "shell_backed", agentSuspended: true });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as { ok: boolean; message?: string };
+    expect(result.message ?? "").not.toContain("agent isn't running");
     expect(effects(w.calls)).toEqual([]);
   });
 

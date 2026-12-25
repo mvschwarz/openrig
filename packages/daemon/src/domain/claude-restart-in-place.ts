@@ -11,7 +11,7 @@ import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegis
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
-  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyPaneIdleShell,
+  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyPaneEmptyShell,
   type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { SnapshotRepository } from "./snapshot-repository.js";
@@ -619,10 +619,11 @@ export class ClaudeInPlaceRestart {
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid, getPaneCommand: pane => this.deps.tmux.getPaneCommand(pane) }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
-      // The agent exited (a crash, its pane back at a prompt): the same two-sample idle-shell proof a launch uses. There's no
+      // The agent exited (a crash, its pane back at a prompt): the two-sample idle-shell proof a launch uses, with no child of
+      // the shell at all, so a Claude suspended to it (Ctrl+Z) isn't called gone. There's no
       // Claude to restart; the stop and launch that bring it back on its conversation are named, with the snapshot launch
       // would select. Same code: readers key on it.
-      if (await verifyPaneIdleShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) }, listProcesses: () => this.listProcesses() }).catch(() => false)) {
+      if (await verifyPaneEmptyShell({ target: pane, tmux: { getPanePid: (p) => this.deps.tmux.getPanePid(p) }, listProcesses: () => this.listProcesses() }).catch(() => false)) {
         const selected = new SnapshotRepository(this.deps.db).selectRestoreUsable(target.seat.rigId);
         const launch = selected.ok ? `rig launch ${target.seat.rigName} ${target.seat.logicalId} --snapshot-id ${selected.snapshot.id}`
           : `rig snapshot ${target.seat.rigName}, then rig launch ${target.seat.rigName} ${target.seat.logicalId}`;
