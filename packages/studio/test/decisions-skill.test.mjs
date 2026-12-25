@@ -197,3 +197,21 @@ test("the starter's culture reads the decisions on pickup, before any change, no
   assert.match(starter, /Claim an assigned row, then, before you change anything, read what the person already decided for this work with the packaged `decisions` skill/);
   assert.match(flat("../../daemon/specs/rigs/launch/kernel/culture/CULTURE.md"), /Before you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill/);
 });
+
+// cite prints its own outcome: the stream's "other work is already linked" advice is wrong for a decision many rows cite. Outside a seat,
+// a failed whoami is one plain line, never a stack trace.
+test("cite prints only its outcome; outside a seat the script says so in one line", () => {
+  const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions-cite-"));
+  try {
+    const fake = path.join(tmp, "rig");
+    fs.writeFileSync(fake, `#!/bin/sh\ncase "$1 $2" in\n  "stream act") echo 'Other work is already linked to this item. Consider joining it.' ;;\n  "queue whoami") echo 'session required' >&2; exit 2 ;;\nesac\n`, { mode: 0o755 });
+    const env = { ...process.env, RIG_BIN: fake };
+    const out = execFileSync(process.execPath, [src, "cite", "decision-20261123-0910-db", "qitem-w"], { encoding: "utf8", env });
+    assert.equal(out.trim(), "Cited decision-20261123-0910-db on qitem-w.");
+    let err = "";
+    try { execFileSync(process.execPath, [src], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { err = String(e.stderr); }
+    assert.match(err, /^Your seat couldn't be read \(rig queue whoami\): .*Run this from an agent seat\.\n$/);
+    assert.doesNotMatch(err, /at .*decisions\.mjs/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

@@ -76,7 +76,7 @@
       "claude-compaction-restore/templates/compact-instruction.md": "682c778464517b831902ddc2678c055545899b4751a1d32391ce965d5eb7061d",
       "claude-compaction-restore/templates/post-compact-restore-instruction.md": "10a5a7e5e052f3aa000a4209f386dc4eb90a3c2bba449ca685f124714f59e47a",
       "decisions/SKILL.md": "35d69d33be27befdb50fa7702e0a84a54b35f487f5fc45fcc7d2cb0fb8fab610",
-      "decisions/scripts/decisions.mjs": "1d0aba7aefef53079b0fdc6a9d2dba5d0b442808b0abb4b0f8405767ca95e4fa",
+      "decisions/scripts/decisions.mjs": "37f8a3f0f621bc8671bac00a420d096b7857ce0765cf9acd3b2cf78e1c858293",
       "delegating-work/SKILL.md": "fc5638949ce7600446a04e59dbe94996ea910e94beef1fa71cb7a31fa140fce6",
       "digests/SKILL.md": "60df8b8ecdc50e05a61d5d6930b5869fb6d0b425a5dcfde07e26c44a2eb46e5d",
       "digests/scripts/code-result.mjs": "67dc84a047a73da4c04d2930960e0ad2229e988289018b8faa5bb835d68240dc",

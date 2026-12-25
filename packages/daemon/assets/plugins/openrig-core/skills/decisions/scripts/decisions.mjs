@@ -140,10 +140,16 @@ function main(argv) {
   }
   if (args[0] === "cite") {
     if (!args[1] || !args[2]) { console.error("cite <decision id> <your queue row>"); process.exit(2); }
-    execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { stdio: "inherit" });
+    // Many rows cite one decision, so the stream's "other work is already linked" advice doesn't apply: only the outcome is printed.
+    try { execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+    catch (e) { console.error(`Couldn't cite ${args[1]} on ${args[2]}: ${String(e?.stderr || e?.message || e).trim()}`); process.exit(1); }
+    console.log(`Cited ${args[1]} on ${args[2]}.`);
     return;
   }
-  const me = rig(["queue", "whoami", "--json"]), incomplete = [];
+  let me;
+  try { me = rig(["queue", "whoami", "--json"]); }
+  catch (e) { console.error(`Your seat couldn't be read (rig queue whoami): ${String(e?.stderr || e?.message || e).trim().split("\n")[0]}. Run this from an agent seat.`); process.exit(1); }
+  const incomplete = [];
   const all = readAll(rig, incomplete), work = myWork(rig, me, incomplete);
   const out = forWork(all, work, work.length ? citesOf(all, rig, incomplete) : new Map());
   // Answers to this seat's own asks show even when it has no row in progress.
