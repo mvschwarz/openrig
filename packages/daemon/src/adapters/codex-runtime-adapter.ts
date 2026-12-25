@@ -793,7 +793,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
             };
             if (!hasChoice(parseToml(content)) && !grantLayers.some(layer => layer.state === "read" && hasChoice(parseToml(layer.content)))) {
               content = upsertCodexHookTrust(content, key, hash);
-              if (off.has(event) && handler.command.includes("hooks/scripts/activity-relay.cjs")) {
+              if (off.has(event) && groupIndex === 0 && handlerIndex === 0) {
                 content = upsertCodexHookDisabled(content, key);
                 mirrors[key] = event;
               }
