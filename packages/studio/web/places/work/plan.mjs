@@ -625,10 +625,20 @@ export function executionHtml(d, ctx, named = missionNames(d)) {
   const exOf = (/** @type {any} */ sl) => sl.past ? null : ex.get(sl.key) ?? [...ex.values()].find((e) => e.id && (e.id === sl.id)) ?? null;
   const closedDirs = new Set((x?.closed ?? []).map((/** @type {any} */ c) => c.dir));
   // What a slice comes after, by that slice's name ("After Prices on a phone", never "After M.3.1"): the execution view's depends_on names
-  // a slice by its id or folder; the id stays only where this mission has no slice by it.
-  const afterName = (/** @type {string} */ ref) => { const e2 = [...ex.values()].find((v) => v.id === ref || v.dir === ref);
-    const sl = (d.slices ?? []).find((k) => k.id === ref || k.key === ref || (e2 && (k.key === e2.dir || (e2.id && k.id === e2.id))));
-    return sl ? String(sliceName(sl.title ?? sl.key)) : ref; };
+  // a slice by its folder or its id. An exact folder first, then an id; a name only when exactly one slice is meant, else the reference
+  // as written (two slices sharing an id is an ambiguity, never a guess at one of them).
+  const one = (/** @type {any[]} */ xs) => (xs.length === 1 ? xs[0] : null);
+  const sliceFor = (/** @type {string} */ ref) => {
+    const all = d.slices ?? [], byKey = all.filter((k) => k.key === ref);
+    if (byKey.length) return one(byKey);
+    const byId = all.filter((k) => k.id === ref);
+    if (byId.length) return one(byId);
+    const entries = [...ex.values()], viaDir = entries.filter((v) => v.dir === ref), via = one(viaDir.length ? viaDir : entries.filter((v) => v.id === ref));
+    if (!via) return null;
+    const atDir = all.filter((k) => k.key === via.dir);
+    return atDir.length ? one(atDir) : via.id ? one(all.filter((k) => k.id === via.id)) : null;
+  };
+  const afterName = (/** @type {string} */ ref) => { const sl = sliceFor(ref); return sl ? String(sliceName(sl.title ?? sl.key)) : ref; };
   const link = (/** @type {any} */ sl) => html`<a class="lnk" href="${missionHref(ctx, m, { slice: sl.key })}">${sliceName(sl.title ?? sl.key)}</a>`;
   const counts = (/** @type {any[]} */ xs) => { const t = new Map(); for (const s of xs) t.set(s.state, (t.get(s.state) ?? 0) + 1); return [...t].sort((a, b) => b[1] - a[1]).map(([w, n]) => `${n} ${w}`).join(", "); };
   const glance = x ? (() => { const pct = x.total ? Math.round((x.complete / x.total) * 100) : 0;
