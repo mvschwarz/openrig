@@ -114,8 +114,9 @@ const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await ne
 // A seat whose row still reads running (its tmux session gone from this daemon's server, say after a crash): it may still
 // run on another tmux server, so it cold-starts only on proof that its recorded process ended. Anything less (it still
 // runs, the table can't be read, nothing recorded for this session, a record from before the session began, a recorded
-// process hidden from the daemon, a record that changed during the check) leaves it alone, and the seat's state says why:
-// a second copy of a live agent is the harm. Processes come from a /proc of the test's own, which the process table reads.
+// process hidden from the daemon or left out of its listing, a record that changed during the check or before the launch)
+// leaves it alone, and the seat's state says why: a second copy of a live agent is the harm. Processes come from a /proc of
+// the test's own, which the process table reads.
 describe("SeatColdStarter: a seat whose session still reads running", () => {
   afterEach(() => restoreProc());
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -163,6 +164,31 @@ describe("SeatColdStarter: a seat whose session still reads running", () => {
     expect(f.db.prepare("SELECT count(*) AS n FROM events WHERE node_id = 'n1' AND type = 'node.held'").get()).toEqual({ n: 1 });
     f.db.close();
   });
+  // A launch supersedes the held reason only when it names this seat, as the seat's state reads it: another seat's launch
+  // leaves it standing, so it isn't written again; this seat's own launch clears it, so the next hold is written.
+  it("writes its held reason again after a launch of this seat, not after another seat's", async () => {
+    serveFakeProc(LIVE);
+    const { f, deps } = running();
+    const heldEvents = () => (f.db.prepare("SELECT count(*) AS n FROM events WHERE node_id = 'n1' AND type = 'node.held'").get() as { n: number }).n;
+    const launched = (nodeId: string) => f.db.prepare("INSERT INTO events (rig_id, type, payload) VALUES ('r1', 'restore.subset_completed', ?)")
+      .run(JSON.stringify({ type: "restore.subset_completed", rigId: "r1", result: { nodes: [{ nodeId, status: "resumed" }] } }));
+    const evaluate = async (times: number) => {
+      new SeatColdStarter(deps).notify("dev.impl@fleet");
+      await vi.waitFor(() => expect(f.logs.filter((line) => line.includes("not cold-starting"))).toHaveLength(times));
+    };
+    await evaluate(1);
+    expect(heldEvents()).toBe(1);
+    launched("n2");
+    await evaluate(2);
+    expect(heldEvents()).toBe(1);
+    expect(held(f)).toMatch(/process 4241 still runs/);
+    launched("n1");
+    expect(held(f)).toBeNull();
+    await evaluate(3);
+    expect(heldEvents()).toBe(2);
+    expect(held(f)).toMatch(/process 4241 still runs/);
+    f.db.close();
+  });
   it("is held when the process table can't be read", async () => {
     const root = writeFakeProc([]);
     fs.rmSync(path.join(root, "stat"));
@@ -196,6 +222,20 @@ describe("SeatColdStarter: a seat whose session still reads running", () => {
     expect(held(f)).toEqual(expect.stringMatching(/no proof its last recorded process ended/));
     f.db.close();
   });
+  // Linux's hidepid=2 leaves another user's process out of /proc's listing altogether, with no EPERM to mark it, while the
+  // kernel still says a process holds its pid. Here each recorded pid's directory has no stat, so the listing can't read
+  // it, as for a process that's gone, while the pid is still held.
+  it("is held when its recorded processes are left out of the process listing (hidepid=2)", async () => {
+    const root = writeFakeProc(GONE);
+    for (const pid of [4241, 4242]) fs.mkdirSync(path.join(root, String(pid)));
+    serveProcRoot(root);
+    const { f, starter } = running();
+    starter.notify("dev.impl@fleet");
+    await decided(f);
+    expect(f.launches).toEqual([]);
+    expect(held(f)).toEqual(expect.stringMatching(/no proof its last recorded process ended/));
+    f.db.close();
+  });
   it("is held when a process is recorded for it while the census runs", async () => {
     serveFakeProc(GONE);
     const at: { db?: Database.Database } = {};
@@ -211,6 +251,24 @@ describe("SeatColdStarter: a seat whose session still reads running", () => {
     await decided(f);
     expect(f.launches).toEqual([]);
     expect(f.logs.join("\n")).toMatch(/no proof its last recorded process ended/);
+    f.db.close();
+  });
+  // The proof is taken before the lifecycle lease, and process records are written without it: one written while the
+  // attempt waits (a poll saw the seat's session on this daemon's server) isn't the one proven ended.
+  it("isn't started when a process is recorded for it after the proof, before the launch", async () => {
+    serveFakeProc(GONE);
+    const { f, deps } = running();
+    const inner = deps.deliveryGuard.lifecycle.bind(deps.deliveryGuard);
+    deps.deliveryGuard = { lifecycle: (ids: string[], fn: () => Promise<unknown>) => inner(ids, async () => {
+      new SeatIdentityStore(f.db).upsert({ nodeId: "n1", verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 5252, observedPanePid: 5251, observedCommand: "pi", matchedLayer: 1 },
+        sessionName: "dev-impl@fleet", observedAt: new Date().toISOString() } as never);
+      return fn();
+    }) } as never;
+    new SeatColdStarter(deps).notify("dev.impl@fleet");
+    await decided(f);
+    expect(f.launches).toEqual([]);
+    expect(f.logs.join("\n")).toMatch(/not cold-starting: its session or process record changed after the proof/);
     f.db.close();
   });
 });

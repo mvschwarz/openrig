@@ -390,13 +390,15 @@ export async function recordedProcessStillRunning(
  *  hidden from it (EPERM/EACCES: a live process this daemon can't read is not an ended one); and no recorded pid is a
  *  process that started at or before the observation. `census` must begin its census when called, after the evidence
  *  is read: a process recorded before then is listed if it still runs, while one recorded during the census may have
- *  started after it began, so it can't be listed. Anything else is not evidence of an end (false), unlike
+ *  started after it began, so it can't be listed. It's given the recorded pids: the process table's own census
+ *  (readProcessTableCensusNow) then lists as hidden one that Linux's hidepid=2 leaves out of /proc's listing while a
+ *  process still holds it. Anything else is not evidence of an end (false), unlike
  *  recordedProcessStillRunning's null, which also covers "can't tell". Limit: the proof covers only the LAST recorded
  *  process; a replacement no poll had recorded by the second read, followed by a lost socket, is outside it. */
 export async function recordedProcessEnded(
   db: Database.Database,
   session: { nodeId: string; sessionName: string; createdAt: string | null | undefined },
-  census: () => Promise<ProcessTableCensus | null>,
+  census: (pids: number[]) => Promise<ProcessTableCensus | null>,
 ): Promise<boolean> {
   const store = new SeatIdentityStore(db);
   const evidence = store.getProcessEvidence(session.nodeId);
@@ -407,7 +409,7 @@ export async function recordedProcessEnded(
   const pids = [evidence.panePid, evidence.pid]
     .filter((pid): pid is number => typeof pid === "number" && pid > 0);
   if (!pids.length || Number.isNaN(observedAt) || Number.isNaN(createdAt) || observedAt < createdAt) return false;
-  const table = await census();
+  const table = await census(pids);
   if (!table) return false;
   const after = store.getProcessEvidence(session.nodeId);
   if (after?.observedAt !== evidence.observedAt || after.sessionName !== evidence.sessionName

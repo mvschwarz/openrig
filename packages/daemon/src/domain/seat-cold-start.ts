@@ -41,6 +41,8 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTableCensusNow, type ProcessTableCensus } from "./process-table.js";
 import type { EventBus } from "./event-bus.js";
+import { deriveHeldReason } from "./node-inventory.js";
+import { SeatIdentityStore } from "./seat-identity-store.js";
 
 /** Minimum time between cold-start attempts for one seat. */
 export const COLD_START_MIN_INTERVAL_MS = 60_000;
@@ -184,8 +186,9 @@ export interface SeatColdStartDeps {
   /** Reads the seat's persisted rig spec (opt-in source of truth). */
   getNodeLaunchRecipe: (nodeId: string) => { rigSpec: RigSpec } | null;
   /** A process census begun when called (default: readProcessTableCensusNow), for a seat whose session still reads
-   *  running: it may run on another tmux server, so it's cold-started only on proof its recorded process ended. */
-  readProcessCensus?: () => Promise<ProcessTableCensus>;
+   *  running: it may run on another tmux server, so it's cold-started only on proof its recorded process ended. It's
+   *  given the recorded pids, so one the listing leaves out while a process still holds it counts as hidden. */
+  readProcessCensus?: (pids: number[]) => Promise<ProcessTableCensus>;
   /** Records a cold start held back for want of that proof as the seat's held reason (`node.held`), where its state is read. */
   eventBus?: Pick<EventBus, "emit">;
   log?: (line: string) => void;
@@ -306,7 +309,8 @@ export class SeatColdStarter {
   private async attempt(seat: SeatRow): Promise<void> {
     const now = this.currentTime();
     try {
-      if (!await this.eligible(seat, now)) return;
+      const proven: { record?: string } = {};
+      if (!await this.eligible(seat, now, proven)) return;
       let launchStarted = false;
       try {
         await this.deps.deliveryGuard.lifecycle([seat.nodeId], async () => {
@@ -331,6 +335,12 @@ export class SeatColdStarter {
           ?? ((this.resolveSeat(seat.logicalId, seat.rigName, seat.boundSession ?? `${seat.logicalId.replace(".", "-")}@${seat.rigName}`)?.nodeId !== seat.nodeId)
             ? "the seat changed during the probes" : null);
         if (afterProbes) { this.log(`${seat.logicalId}: not cold-starting: ${afterProbes}`); return; }
+        // The exit proof ran before this lease, and process records are written without it: a newer session or record
+        // (a poll saw the seat's session on this server) isn't the one proven ended. The next arrival looks again.
+        if (proven.record !== undefined && this.exitRecord(seat.nodeId) !== proven.record) {
+          this.log(`${seat.logicalId}: not cold-starting: its session or process record changed after the proof that its recorded process ended`);
+          return;
+        }
         // Claim the attempt window BEFORE the (slow) launch. The in-memory join above covers
         // simultaneous arrivals; this row covers a second drain pass, a ladder retry, or a
         // restart mid-launch, so one dormant seat still gets exactly one launch per window.
@@ -378,8 +388,9 @@ export class SeatColdStarter {
     return success;
   }
 
-  /** Every maintainer-term gate; each refusal is a no-op (the queue keeps today's semantics). */
-  private async eligible(seat: SeatRow, now: Date): Promise<boolean> {
+  /** Every maintainer-term gate; each refusal is a no-op (the queue keeps today's semantics). A running seat's exit proof
+   *  leaves the session and record it was taken on in `proven`, for the launch to check under its lease. */
+  private async eligible(seat: SeatRow, now: Date, proven: { record?: string } = {}): Promise<boolean> {
     const refuse = (why: string): false => {
       this.log(`${seat.logicalId}: not cold-starting: ${why}`);
       return false;
@@ -406,13 +417,16 @@ export class SeatColdStarter {
     // A session that still reads running, absent from this daemon's tmux server, may be on another server (the daemon
     // restarted elsewhere): a second copy of a live agent is the harm, so it goes only on proof that its recorded process
     // ended (recordedProcessEnded: evidence for this session since it began, a census begun after that evidence was read,
-    // no recorded pid hidden from it, the evidence unchanged by then). Unknown isn't gone: the cold start is held instead.
+    // no recorded pid hidden from it or left out of its listing while a process holds it, the evidence unchanged by then;
+    // then the same session and evidence when the launch begins). Unknown isn't gone: the cold start is held instead.
     const newest = this.deps.db.prepare("SELECT status, created_at FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(seat.nodeId) as { status: string; created_at: string | null } | undefined;
     if (newest?.status === "running") {
       // Begun when first asked, so after recordedProcessEnded has read the evidence it tests; never begun without evidence.
       const begun: { census?: Promise<ProcessTableCensus | null> } = {};
-      const readCensus = () => begun.census ??= (this.deps.readProcessCensus ?? readProcessTableCensusNow)().catch(() => null);
+      const readCensus = (pids: number[]) => begun.census ??= (this.deps.readProcessCensus ?? readProcessTableCensusNow)(pids).catch(() => null);
       const session = { nodeId: seat.nodeId, sessionName: physical };
+      // Read in the same step as the proof's own first read of the record, which it then requires unchanged.
+      proven.record = this.exitRecord(seat.nodeId);
       if (!await recordedProcessEnded(this.deps.db, { ...session, createdAt: newest.created_at }, readCensus)) {
         const read = begun.census ? await begun.census : undefined;
         const still = read ? await recordedProcessStillRunning(this.deps.db, session, async () => read.rows) : null;
@@ -433,22 +447,26 @@ export class SeatColdStarter {
 
   /** Leaves a seat whose session still reads running alone, and says so where its state is read: the seat's held reason
    *  (the inventory's heldReason, from the latest `node.held`), written again only when that wouldn't already show it.
-   *  A later launch of the seat supersedes it, as it does a restore's hold. The queued work stays owed. */
+   *  A later launch of this seat supersedes it, as it does a restore's hold. The queued work stays owed. */
   private hold(seat: SeatRow, why: string): false {
     const detail = `its session still reads running and isn't on this daemon's tmux server, and ${why}, so it may still be running on another tmux server`;
     this.log(`${seat.logicalId}: not cold-starting: ${detail}`);
     const reason = `cold start not taken: ${detail}. Check that it has stopped, then start it with: rig launch ${seat.rigName} ${seat.logicalId}`;
     try {
-      const latest = this.deps.db.prepare("SELECT seq, payload FROM events WHERE node_id = ? AND type = 'node.held' ORDER BY seq DESC LIMIT 1")
-        .get(seat.nodeId) as { seq: number; payload: string } | undefined;
-      const shown = latest && (JSON.parse(latest.payload) as { reason?: unknown }).reason === reason
-        && !this.deps.db.prepare(`SELECT 1 FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled')
-          AND type IN ('restore.completed', 'restore.subset_completed') AND seq > ? LIMIT 1`).get(seat.rigId, latest.seq);
-      if (!shown) this.deps.eventBus?.emit({ type: "node.held", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, reason });
+      // The inventory's own reading, so only a launch that names this seat makes it write the reason again.
+      if (deriveHeldReason(this.deps.db, seat.rigId, seat.nodeId, null) !== reason) {
+        this.deps.eventBus?.emit({ type: "node.held", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, reason });
+      }
     } catch (err) {
       this.log(`${seat.logicalId}: couldn't record the held cold start: ${err instanceof Error ? err.message : String(err)}`);
     }
     return false;
+  }
+
+  /** What an exit proof is taken on: the seat's newest session and its recorded process (pids and observation time). */
+  private exitRecord(nodeId: string): string {
+    const newest = this.deps.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
+    return JSON.stringify([newest?.id ?? null, new SeatIdentityStore(this.deps.db).getProcessEvidence(nodeId)]);
   }
 
   /** Positive presence of another running seat of the rig, by awaited tmux probes. */
