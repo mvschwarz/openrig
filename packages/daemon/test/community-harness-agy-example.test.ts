@@ -855,6 +855,8 @@ describe("the documented agy example runner", () => {
     const seat = start(openrig, { env: { OPENRIG_RESUME_REF: "gone-1", FAKE_CAPS: JSON.stringify({ sessionCapabilities: { resume: {}, list: {} } }) },
       ...(selected ? { mcp: () => ({ mcpServers: { local: { command: process.execPath } } }) } : {}) });
     expect(await seat.exited).toBe(3);
+    // The record counts as seen once the runner's line after it is read, which "exit" can come before: "close" comes after it.
+    await seat.closed;
     expect(seat.launch()).toMatchObject({ harness: "agy", error: "missing" });
     const log = seat.log();
     expect(requests(log, "session/resume")).toHaveLength(1);
