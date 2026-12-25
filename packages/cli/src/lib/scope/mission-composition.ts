@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isMap, isSeq, parseDocument } from "yaml";
+import { isMap, isSeq, parseDocument, visit } from "yaml";
 import { ScopeCliError } from "./types.js";
 import { pendingCompletedSliceRefs, markSliceRegistrationsVerified } from "./slice-claims.js";
 import {
@@ -209,7 +209,11 @@ function loadMissionComposition(missionPath: string): LoadedComposition | null {
 function renderEdit(loaded: LoadedComposition, members: MissionSliceMembership[]): MissionCompositionEdit {
   const { document } = loaded;
   const slices = document.getIn(["composition", "slices"]);
-  if (isSeq(slices)) {
+  // An alias ties entries together: changing or removing one node would change
+  // or break another. Such a list is written new from its resolved values.
+  let hasAlias = false;
+  visit(document, { Alias: () => { hasAlias = true; return visit.BREAK; } });
+  if (isSeq(slices) && !hasAlias) {
     // Authored comments and extra keys live on the existing nodes, so reuse them.
     const authored = new Map(loaded.members.map((member, index) => [member.ref, { node: slices.items[index], active: member.active }]));
     if (slices.items.length === 0) slices.flow = false;

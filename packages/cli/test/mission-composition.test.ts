@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parse } from "yaml";
 import {
   applyMissionCompositionEdits,
   planMissionMembershipAdd,
@@ -103,6 +104,18 @@ composition:
     fs.writeFileSync(path.join(dir, "mission.yaml"), manifest);
     expect(planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", true)!.updated)
       .toBe(manifest.replace("active: *off", "active: true"));
+  });
+
+  it.each([
+    ["the anchor", "slices/01-first/slice.yaml", "slices/02-second/slice.yaml"],
+    ["the alias", "slices/02-second/slice.yaml", "slices/01-first/slice.yaml"],
+  ])("leaves the other member active when the one with %s is switched off or removed", (_, ref, other) => {
+    fs.writeFileSync(path.join(dir, "mission.yaml"),
+      "kind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml\n      order: 10\n      active: &on true\n    - ref: slices/02-second/slice.yaml\n      order: 20\n      active: *on\n");
+    const slices = (updated: string) => (parse(updated) as { composition: { slices: { ref: string; active: boolean }[] } }).composition.slices;
+    expect(slices(planMissionMembershipSetActive(dir, ref, false)!.updated).map((s) => [s.ref, s.active]).sort())
+      .toEqual([[ref, false], [other, true]].sort());
+    expect(slices(planMissionMembershipRemove(dir, ref)!.updated).map((s) => [s.ref, s.active])).toEqual([[other, true]]);
   });
 
   it("removes a member and keeps the others as written", () => {
