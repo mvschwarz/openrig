@@ -13,25 +13,39 @@ export interface RequirementItem {
   text: string;
   /** The promise as Work shows it: after the label, before "Observable:", wrapped lines joined ("Book a class."). */
   promise: string;
+  /** The bullet's 1-based line in the document as given, so a citation points at the authored R, never an example that repeats it. */
+  line: number;
 }
 
 /**
  * The first requirements section of a document: its R items and its body (HTML comments and fenced blocks removed, as Work reads
  * it), or null when there's no such section. HTML comments and fenced blocks aren't the plan (the scaffold's own example sits in a
  * comment), the heading may carry a one-word qualifier ("Key requirements", never "Non-requirements"), a bullet is indented at most
- * three spaces, and a `**R1. …**` label loses its bold. A bracketed scaffold bullet (`- [R1. …]`) is not an R.
+ * three spaces, and a `**R1. …**` label loses its bold, read over the whole bullet (its wrapped lines joined first, as Work joins
+ * them), so a bold label that wraps is still an R. A bracketed scaffold bullet (`- [R1. …]`) is not an R.
  */
 export function requirementsSection(doc: string): { items: RequirementItem[]; body: string } | null {
   let fence: string | null = null, inReq = false, found = false;
   const items: RequirementItem[] = [], body: string[] = [];
-  let last: { item: RequirementItem; rest: string } | null = null;
-  const settle = () => { if (last) last.item.promise = last.rest.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i)[0]!.trim(); };
-  for (const line of doc.replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
+  // The bullet being read: its first line as written, its whole text with wrapped lines joined, and its line number.
+  let open: { first: string; whole: string; line: number } | null = null;
+  const settle = () => {
+    if (!open) return;
+    const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(open.whole.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
+    if (m) items.push({ id: `R${Number(m[1])}`, text: open.first, line: open.line,
+      promise: m[2]!.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i)[0]!.trim() });
+    open = null;
+  };
+  // HTML comments become blank lines rather than vanishing, so every line keeps its number.
+  const lines = doc.replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, "")).split(/\r?\n/);
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n]!;
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) { if (f && f[1]![0] === fence[0] && f[1]!.length >= fence.length && !f[2]!.trim()) fence = null; continue; }
     if (f) { fence = f[1]!; continue; }
     const h = /^##\s+(.+?)\s*#*\s*$/.exec(line);
     if (h) {
+      settle();
       if (inReq) break;   // Work reads the first requirements section only
       inReq = !found && /^(?!non[\s-])(?:[a-z]+[\s-])?requirements\b/i.test(h[1]!);
       found ||= inReq;
@@ -41,18 +55,16 @@ export function requirementsSection(doc: string): { items: RequirementItem[]; bo
     body.push(line);
     const b = /^\s{0,3}[-*+]\s+(.*)$/.exec(line);
     if (!b) {
-      if (last && /^\s{2,}\S/.test(line)) last.rest += " " + line.trim();   // a wrapped bullet
+      if (open && /^\s{2,}\S/.test(line)) open.whole += " " + line.trim();   // a wrapped bullet, as Work joins it (a blank line doesn't end it)
       continue;
     }
-    settle(); last = null;
+    settle();
     const text = b[1]!.trim();
-    const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(text.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
-    if (!m) continue;
-    const item = { id: `R${Number(m[1])}`, text, promise: "" };
-    items.push(item); last = { item, rest: m[2]! };
+    open = { first: text, whole: text, line: n + 1 };
   }
   settle();
-  return found ? { items, body: body.join("\n").trim() } : null;
+  // A multi-line comment's blank lines collapse, so the body reads as it did with the comment removed.
+  return found ? { items, body: body.join("\n").replace(/\n{3,}/g, "\n\n").trim() } : null;
 }
 
 /** Just the R items, or null when the document has no requirements section. */

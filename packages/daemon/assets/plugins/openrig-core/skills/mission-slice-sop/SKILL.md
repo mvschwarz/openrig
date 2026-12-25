@@ -88,7 +88,7 @@ These three are a division of labour, not a chain of gates. One agent may hold a
   ```
   - `Verdict:` is `Proven`, `Not yet`, `Changed` or `Dropped`. `Proven` needs its evidence and a `How:` a person can follow, limits included.
   - A promise that changed keeps its number: `Verdict: Changed`, then a `Change:` block (`kind: what`, `was:`, `to:`, `why:`, `agreed:` naming the decision that agreed it), then `Now: Proven` or `Now: Not yet`. Write the new wording into SPEC.md's R too. A how-only choice is `kind: how` with its reason, and needs no agreement.
-  - A dropped promise is `Verdict: Dropped`, then a `Change:` block with `why:` and `agreed:` inside it (`Change:` / `- why: no longer needed` / `- agreed: <the decision that agreed it>`). Studio reads `why:` and `agreed:` only inside that block.
+  - A dropped promise is `Verdict: Dropped`, then a `Change:` block with `why:` and `agreed:` inside it (`Change:` / `- why: no longer needed` / `- agreed: <the decision that agreed it>`). Studio reads `why:` and `agreed:` only inside that block. Where the project has a proof policy (judges), take the dropped R out of SPEC.md's Requirements too: the policy's readiness counts every R still listed there.
   - `## Result` says in a sentence or two what the person has now, with links.
 
   Put supporting media under `proof/`. State plainly what is proven and what is **not**; an honest `Not yet` is worth more than a checkmark. If a drop verb is in play for this slice, prefer it over hand-placing files so the artifact carries its own provenance.

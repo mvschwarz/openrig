@@ -469,7 +469,9 @@ export function extractProofContractSelected(prd: string | null, readme: string 
   // source "prd" (authored) or null (nothing authored): the shipped behavior —
   // parse the PRD; a pristine/absent PRD yields its own (empty/placeholder)
   // item set, and `source` tells the caller which state it is in.
-  const authoredPrd = !isPristineScaffoldSection(extractSection(prd, "Proof contract"));
+  // A PRD with no contract section, or an empty one, authors no contract: the source is null, so a slice's R list can stand in.
+  const prdBody = extractSection(prd, "Proof contract");
+  const authoredPrd = prdBody !== null && prdBody.trim() !== "" && !isPristineScaffoldSection(prdBody);
   return { items: extractProofContract(prd), fromReadme: false, source: authoredPrd && prd !== null ? "prd" : null };
 }
 
@@ -522,7 +524,9 @@ export function derivePhase(s: PhaseSignals): ReviewPhase {
 function refMatches(ref: string, promised: PromisedItem[], index: number): boolean {
   const trimmed = ref.trim();
   const p = promised[index]!;
-  return trimmed === p.text || trimmed === String(index + 1) || (!!p.rId && (trimmed.toUpperCase() === p.rId || trimmed === p.rawText));
+  // An R is also named by its position as `rig proof add` reads it ("01" is the first R), so the drop it accepted is joined here too.
+  return trimmed === p.text || trimmed === String(index + 1) || (!!p.rId && (trimmed.toUpperCase() === p.rId || trimmed === p.rawText
+    || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)));
 }
 
 export interface ComposedDelivered {
@@ -1075,6 +1079,8 @@ export interface SliceComposeInputs {
   slice: { name: string; id: string | null; title: string; missionId: string | null };
   /** Raw file contents (null = absent). */
   readme: string | null;
+  /** README.md when the node file is SPEC.md (a slice with both): read only as a proof-contract candidate, as readProofContract does. */
+  legacyReadme?: string | null;
   /** Which node filename supplied `readme`; absent preserves legacy caller behavior. */
   nodeFileName?: "SPEC.md" | "README.md";
   prd: string | null;
@@ -1144,7 +1150,9 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   const miniReqs = miniSel.body;
   // The promises: the checkbox contract when one is authored; else, with no contract source at all, SPEC.md's R items (Studio's plan
   // shape), read as the judgment catalog reads them, so DELIVERED and its missing-proof count follow the R list too.
-  const contract = extractProofContractSelected(inputs.prd, legacyReadme, currentSpec);
+  // The contract candidates are readProofContract's (judgments.ts): a README.md beside the SPEC.md node is still a contract source, so
+  // an authored checkbox contract there wins over the R list here exactly as it does for the judge and `rig proof add`.
+  const contract = extractProofContractSelected(inputs.prd, legacyReadme ?? inputs.legacyReadme ?? null, currentSpec);
   const specRequirements = currentSpec === null ? null : requirementsSection(currentSpec);
   const promised: PromisedItem[] = contract.items.length || contract.source ? contract.items
     : (specRequirements?.items ?? []).map((r) => ({ text: r.promise, rawText: r.text, plannedRef: null, rId: r.id }));

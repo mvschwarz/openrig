@@ -58,7 +58,8 @@ const WITH_REQUIREMENTS = TEMPLATE_FILES.filter((f) => requirementsSection(read(
 const WITH_CONTRACT = TEMPLATE_FILES.filter((f) => sectionBody(read(f), "Proof contract") !== null);
 const WITH_MINI_REQS = TEMPLATE_FILES.filter((f) => sectionBody(read(f), "Mini-requirements") !== null);
 const SLICE_TEMPLATES = ["placeholder.md", "bug-fix.md", "research.md", "release-feature.md", "backlog-deprecation.md", "backlog-tech-debt.md"];
-const noComments = (s: string) => s.replace(/<!--[\s\S]*?-->/g, "");
+// Every comment out, an unclosed one to the end, until nothing changes: a removal can't join two halves into a new `<!--`.
+const noComments = (s: string) => { let prev: string; do { prev = s; s = s.replace(/<!--[\s\S]*?(?:-->|$)/g, ""); } while (s !== prev); return s; };
 
 describe("T1 — isScaffoldPlaceholderText unit vectors", () => {
   it("every shipped slice template plans in `## Requirements`, and an untouched one names no R (Work reads it as not written yet)", () => {

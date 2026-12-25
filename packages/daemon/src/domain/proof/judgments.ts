@@ -136,9 +136,8 @@ export function readProofContract(dir: string, io: ScopeFsDeps) {
     // reader as `rig proof add` and the review composer (requirement-items), so all three name the same promises Work shows.
     const spec = contents.spec ?? null;
     if (selected.source || spec === null) return [];
-    const lines = spec.split(/\r?\n/);
     return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, index: index + 1,
-      source: { file: files.spec, line: Math.max(1, lines.findIndex((l) => l.includes(r.text)) + 1) } }));
+      source: { file: files.spec, line: r.line } }));
   }
   const file = files[selected.source], section = resolveAddress(contents[selected.source]!, ["proof-contract"]);
   const logical = parseLogicalCheckboxes(section.text);

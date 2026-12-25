@@ -52,6 +52,22 @@ describe("attributed proof judgments and derived readiness", () => {
     expect(after.items.find((i) => i.id === "R2")!.state).toBe("pending");
   });
 
+  it("an R's citation is its own line in SPEC.md, never an earlier example (commented or fenced) that repeats it", () => {
+    const f = fixture();
+    const spec = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n<!-- For example:\n- R1. Book a class. Observable: it shows. -->\n```md\n- R2. Cancel it. Observable: the place frees.\n```\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n";
+    f.write(join(f.alpha, "SPEC.md"), spec);
+    const lines = spec.split("\n"), at = (text: string) => lines.lastIndexOf(text) + 1;
+    expect(readSliceReadiness(f.alpha).items.map((i) => [i.id, i.source])).toEqual([
+      ["R1", { file: "SPEC.md", line: at("- R1. Book a class. Observable: it shows.") }], ["R2", { file: "SPEC.md", line: at("- R2. Cancel it. Observable: the place frees.") }]]);
+  });
+
+  it("an IMPLEMENTATION-PRD.md with no proof contract section leaves the slice's R list as its promises", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    f.write(join(f.alpha, "IMPLEMENTATION-PRD.md"), "# Plan\n\n## Approach\n\nA booking form.\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => i.id)).toEqual(["R1", "R2"]);
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));
