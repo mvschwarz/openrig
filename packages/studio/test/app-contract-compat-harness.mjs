@@ -265,12 +265,12 @@ export function coreAdds(expected, { via, verb, method }) {
   if (verb === "drive" && isPlain(body.op)) body.op = { ...body.op, by: SEAT };
   if (verb === "focus" && isPlain(body.focus)) body.focus = { ...body.focus, by: SEAT };
   if (verb === "annotations" && Array.isArray(body.records)) {
-    // A host that knows the caller sets `by` (contract/annotations.md): on a board each cell starts empty, every mark is new, so an
-    // agent's mark gets this seat whatever `by` it carried, and a person's mark carries none.
+    // A host that knows the caller sets `by` (contract/annotations.md): on a board each cell starts empty, every mark is new, and every
+    // new mark on Core's agent path is the seat's (source agent, `by` the seat), whatever source or `by` it carried.
     body.records = body.records.map((r) => {
       if (!isPlain(r)) return r;
       const { by: _sent, ...rest } = r;
-      return r.source === "agent" ? { ...rest, by: SEAT } : rest;
+      return { ...rest, source: "agent", by: SEAT };
     });
   }
   return { ...expected, body };

@@ -64,8 +64,6 @@ const mark = (id, fields = {}) => ({
 const board = (scope, records) => ({ status: 200, body: { ok: true, scope, records } });
 const scopeOf = (surface, context) => (context ? `${surface}\u0000${context}` : surface);
 /** On the agent path, the board after the seat writes m3 over a person's m1 and m2: theirs stay, in place, and m3 is added. */
-const KEPT_WITH_M3 = [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" }), mark("m3", { shape: "arrow" })];
-
 // ------------------------------------------------------------------------------------------------------------- three apps' own bodies
 
 // Rig Architect: ops in an `op` field, a whole team with each show-team (its agent instructions).
@@ -277,23 +275,23 @@ const CELLS = [
   {
     name: "annotations: a board is written and read back per scope; a write replaces the whole board; scopes stay apart",
     app: "quickstart",
-    // On the agent path a seat's write replaces only that seat's own marks (Core reads the board first). m1 and m2 are a person's marks,
-    // so they aren't the seat's (a person's mark gets no `by`): a later agent write adds m3 beside them, and an empty one leaves them.
+    // On the agent path a seat's write replaces only that seat's own marks (Core reads the board first). Every mark here was written by
+    // the seat, so each later write replaces the whole board there too, as the contract says.
     steps: [
       { verb: "annotations", body: { scope: "quickstart", records: [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })] }, expect: board("quickstart", [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })]) },
       { verb: "annotations", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m1"), mark("m2", { shape: "circle", selector: null, status: "spatial" })]) },
-      { verb: "annotations", body: { scope: "quickstart", records: [mark("m3", { shape: "arrow" })] }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]), onAgentPath: board("quickstart", KEPT_WITH_M3) },
+      { verb: "annotations", body: { scope: "quickstart", records: [mark("m3", { shape: "arrow" })] }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
       { verb: "annotations", body: { scope: scopeOf("quickstart", "page-2"), records: [mark("m4", { shape: "text" })] }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
       { verb: "annotations", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
       { verb: "annotations", query: { scope: scopeOf("quickstart", "page-2") }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
-      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]), onAgentPath: board("quickstart", KEPT_WITH_M3) },
+      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", [mark("m3", { shape: "arrow" })]) },
       { verb: "annotations", via: "runtime", query: { scope: scopeOf("quickstart", "page-2") }, expect: board(scopeOf("quickstart", "page-2"), [mark("m4", { shape: "text" })]) },
-      { verb: "annotations", body: { scope: "quickstart", records: [] }, expect: board("quickstart", []), onAgentPath: board("quickstart", KEPT_WITH_M3) },
-      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", []), onAgentPath: board("quickstart", KEPT_WITH_M3) },
+      { verb: "annotations", body: { scope: "quickstart", records: [] }, expect: board("quickstart", []) },
+      { verb: "annotations", via: "runtime", query: { scope: "quickstart" }, expect: board("quickstart", []) },
     ],
   },
   {
-    name: "annotations: marks are stored as sent (on the agent path, a new agent mark gets the seat, whatever by it carried)",
+    name: "annotations: marks are stored as sent (on the agent path, every new mark is the seat's, whatever source or by it carried)",
     app: "quickstart",
     steps: [
       {

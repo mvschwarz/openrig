@@ -11,7 +11,7 @@ const { createHost } = hostModule;
 const KEY = "k-0123456789abcdef0123456789abcdef";
 const SEAT = "dev-impl@team";
 
-async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [] } = {}) {
+async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quickstart", frame: "/surfaces/quickstart.html" }], cut = false, huge = false, board = [], liveBoard = false, writeMs = 0 } = {}) {
   const seen = [];
   const sdk = http.createServer((req, res) => {
     let body = ""; req.on("data", (c) => { body += c; }); req.on("end", () => {
@@ -20,6 +20,10 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
       if (cut) { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write('{"ok":'); setTimeout(() => res.destroy(), 20); return; }
       // huge: an answer longer than Studio carries back (1 MB), sent in pieces with no length given.
       if (huge) { res.writeHead(200, { "content-type": "application/json" }); for (let i = 0; i < 17; i++) res.write("x".repeat(64 * 1024)); res.end(); return; }
+      // liveBoard: the runtime keeps the last whole-board write (after writeMs), as the real one does, and reads give what it holds.
+      if (liveBoard && req.method === "POST" && req.url.startsWith("/api/annotations")) {
+        const next = JSON.parse(body).records; setTimeout(() => { board = next; res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); }, writeMs); return;
+      }
       // The runtime's read of a board: the marks it holds for a scope (board).
       if (req.method === "GET" && req.url.startsWith("/api/annotations")) { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, scope: new URL(req.url, "http://x").searchParams.get("scope"), records: board })); return; }
       res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, gen: 1 }));
@@ -43,7 +47,7 @@ async function host(t, { daemonKey = KEY, live = [SEAT], apps = [{ id: "quicksta
     const r = await fetch(`http://127.0.0.1:${cfg.port}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, body: await r.json().catch(() => null) };
   };
-  return { send, seen, cfg };
+  return { send, seen, cfg, board: () => board };
 }
 
 test("the key compare: the same secret matches; another, an empty one or none never does", () => {
@@ -108,13 +112,34 @@ test("the project app's drive with no surface goes to its own surface, not its c
   assert.equal(own.seen.at(-1).body.surface, "site", "a preview with its own address: its registered surface");
 });
 
-// A mark names the agent that made it (the contract's optional `by`, which a host that knows the caller sets): a mark NEW to the stored
-// board gets this seat if it's an agent's, whatever `by` the caller sent; a person's new mark gets none.
-test("annotations: a new agent mark gets this seat (a caller's own by is ignored); a new person's mark gets none", async (t) => {
+// A mark names the agent that made it (the contract's optional `by`, which a host that knows the caller sets): every mark NEW to the
+// stored board comes from this checked, live seat, so it's the seat's (source agent, by the seat), whatever source or `by` the caller
+// sent; so the seat can change or remove it later.
+test("annotations: every new mark on the agent path is this seat's (source agent, by the seat); a caller's own by or source is ignored", async (t) => {
   const h = await host(t);
   await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [
     { id: "m1", source: "agent", note: "new" }, { id: "m2", source: "agent", by: "someone-else@team", note: "claims another" }, { id: "m3", source: "human", by: "x@team", note: "a person's" }] } });
-  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, r.by]), [["m1", SEAT], ["m2", SEAT], ["m3", undefined]]);
+  assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, r.source, r.by]), [["m1", "agent", SEAT], ["m2", "agent", SEAT], ["m3", "agent", SEAT]]);
+});
+
+// Two agents writing marks to one board at once: each write reads the board, merges, and writes it whole, so Studio runs them one at a
+// time per board; otherwise the later write would carry a board without the other's mark.
+test("annotations: two agents writing one board at once both keep their marks", async (t) => {
+  const h = await host(t, { live: [SEAT, "dev-qa@team"], liveBoard: true, writeMs: 40 });
+  const send = (seat, id) => h.send("/api/studio/agent-write/quickstart/annotations", { seat, body: { scope: "quickstart", records: [{ id, source: "agent", note: id }] } });
+  const [a, b] = await Promise.all([send(SEAT, "a1"), send("dev-qa@team", "b1")]);
+  assert.deepEqual([a.status, b.status], [200, 200]);
+  assert.deepEqual(h.board().map((r) => [r.id, r.by]).sort(), [["a1", SEAT], ["b1", "dev-qa@team"]]);
+});
+
+// Each mark is one JSON object with its own id: a null or a number stored on the board stops the layer drawing it for everyone.
+test("annotations: a record that isn't an object, or an id named twice, is refused whole in the contract's words", async (t) => {
+  const h = await host(t);
+  const write = (records) => h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records } });
+  assert.deepEqual(await write([{ id: "ok1", source: "agent" }, null, 5]), { status: 400, body: { ok: false, error: "annotations write record 2 is not an object — each mark is one JSON object" } });
+  assert.deepEqual(await write([[]]), { status: 400, body: { ok: false, error: "annotations write record 1 is not an object — each mark is one JSON object" } });
+  assert.deepEqual(await write([{ id: "d", source: "agent" }, { id: "d", source: "agent" }]), { status: 400, body: { ok: false, error: 'annotations write names mark "d" twice — each mark has its own id' } });
+  assert.equal(h.seen.filter((x) => x.method === "POST").length, 0, "nothing written");
 });
 
 // A mark the board already holds keeps who made it, or that nobody was named, whatever the caller sends: a later save never moves a

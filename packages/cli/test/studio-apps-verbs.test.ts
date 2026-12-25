@@ -82,16 +82,17 @@ describe("rig studio drive|focus|annotate", () => {
     }
   });
 
-  // App context: the app's focus (what it shows, what's selected) and its drive state, read through the same route, in one answer.
-  it("context reads the app's focus and drive state and prints them together; a refusal fails it", async () => {
+  // App context: the app's focus (what it shows, what's selected), read through the same route. Never drive: a drive read counts as the
+  // app polling, so it would make drive report the app listening when nothing does.
+  it("context reads the app's focus only, never drive; a refusal fails it", async () => {
     const calls: string[] = [];
     const client = async () => ({
       get: async <T>(p: string) => { calls.push(p); return { status: 200, data: (p.endsWith("/focus") ? { ok: true, focus: { selection: ["row-3"], view: { page: "team" } } } : { ok: true, gen: 4, appliedGen: 4 }) as T }; },
       post: async <T>() => ({ status: 200, data: {} as T }),
     });
     await run(client as Client, "context", "quickstart");
-    expect(calls.sort()).toEqual(["/api/studio/apps/quickstart/drive", "/api/studio/apps/quickstart/focus"]);
-    expect(JSON.parse(out.at(-1) ?? "{}")).toEqual({ app: "quickstart", focus: { ok: true, focus: { selection: ["row-3"], view: { page: "team" } } }, drive: { ok: true, gen: 4, appliedGen: 4 } });
+    expect(calls).toEqual(["/api/studio/apps/quickstart/focus"]);
+    expect(JSON.parse(out.at(-1) ?? "{}")).toEqual({ app: "quickstart", focus: { ok: true, focus: { selection: ["row-3"], view: { page: "team" } } } });
     await run(fake({ status: 403, data: { ok: false, why: "That isn't a live agent on this machine." } }).client, "context", "quickstart");
     expect([err.at(-1), process.exitCode]).toEqual(["That isn't a live agent on this machine.", 1]);
   });

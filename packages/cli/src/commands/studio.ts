@@ -55,7 +55,7 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
   studio.command("drive")
     .description("Send an app a drive action, in the app contract's words; the person sees the app change")
     .argument("<app>", "The app's id, as Studio's Apps lists it")
-    .argument("[body]", "The drive body as JSON, or @file; omit it to read the app's drive state")
+    .argument("[body]", "The drive body as JSON, or @file; omit it to read the app's drive state (a read counts as the app polling, so its listening then reads true for a while)")
     .option("--since <gen>", "With no body: changes after this generation")
     .action((app: string, body: string | undefined, opts: { since?: string }) =>
       run(app, "drive", body, body === undefined && opts.since ? `since=${encodeURIComponent(opts.since)}` : undefined));
@@ -67,12 +67,13 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     .action((app: string, body: string | undefined, opts: { since?: string }) =>
       run(app, "focus", body, body === undefined && opts.since ? `since=${encodeURIComponent(opts.since)}` : undefined));
   // App context for an agent, through the contract and no new route: what the app shows and what the person has selected (its focus
-  // record's view and selection, written by the app) and where its drive stands (the newest op and the one the app applied).
+  // record's view and selection, written by the app). Not drive: the runtime counts every drive read as the app's page polling, so a
+  // context read would make drive report the app listening when nothing polls it ("measured, not declared").
   studio.command("context")
-    .description("Read what an app is showing and what the person has selected (its focus), and where its drive stands, in one answer")
+    .description("Read what an app is showing and what the person has selected (its focus)")
     .argument("<app>", "The app's id")
     .action(async (app: string) => {
-      const read = async (verb: "focus" | "drive") => {
+      const read = async (verb: "focus") => {
         const { operatorAuthHeaders } = await import("../client.js");
         const res = await (await connect()).get(`/api/studio/apps/${encodeURIComponent(app)}/${verb}`, { headers: operatorAuthHeaders() });
         const data = res.data as { ok?: boolean; why?: string; error?: string; message?: string } | null;
@@ -80,8 +81,7 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
         return data;
       };
       try {
-        const [focus, drive] = await Promise.all([read("focus"), read("drive")]);
-        console.log(JSON.stringify({ app, focus, drive }));
+        console.log(JSON.stringify({ app, focus: await read("focus") }));
       } catch (error) { console.error((error as Error).message); process.exitCode = 1; }
     });
   studio.command("annotate")

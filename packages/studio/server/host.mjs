@@ -2598,6 +2598,14 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
    *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
    *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
+  /** One agent write per board at a time: each reads the board, merges, and writes the whole board back, so two at once would lose
+   *  one's marks (the runtime keeps the last write). Keyed by the board's scope; a turn runs once the one before it has settled. */
+  const boardTurns = new Map();
+  const inBoardTurn = (/** @type {string} */ key, /** @type {() => Promise<any>} */ fn) => {
+    const run = (boardTurns.get(key) ?? Promise.resolve()).then(fn, fn), tail = run.then(() => {}, () => {});
+    boardTurns.set(key, tail); tail.then(() => { if (boardTurns.get(key) === tail) boardTurns.delete(key); });
+    return run;
+  };
   const agentWrite = async (req, res, url) => {
     const key = req.headers["x-openrig-daemon-key"];
     if (!sameSecret(key, cfg.daemonKey)) return json(res, 403, { ok: false, why: "Only this machine's OpenRig can carry an agent's request to its apps." });
@@ -2618,7 +2626,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const e = (registeredApps(cfg) ?? cfg.apps ?? []).find((a) => a?.id === app);
       return typeof e?.surface === "string" ? e.surface : /^\/surfaces\/([A-Za-z0-9._-]+)\.html$/.exec(e?.frame ?? "")?.[1] ?? app;
     })();
-    let body;
+    let body, merge = null, turn = "";
     if (req.method === "POST") {
       // Refused as the runtime refuses, with the contract's { ok: false, error }: an empty body too (an op of nothing but a surface).
       const raw = await readBody(req, 256 * 1024);
@@ -2626,47 +2634,64 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (!b || typeof b !== "object" || Array.isArray(b)) return json(res, 400, { ok: false, error: `${verb} write is not a JSON object — send the app contract's request as one` });
       // A seat writes only its own marks. The runtime replaces a scope's whole board, so the board is read first and the agent's list is
       // applied to the marks that are this seat's (stored with `by` = this seat); every other stored mark (a person's, another agent's, an
-      // older agent mark with no `by`) stays exactly as stored, where it was. In the agent's list: a mark new to the board is added, with
-      // this seat as `by` if it's an agent's (a caller's own `by` is ignored; a person's new mark gets none, so it isn't this seat's to
-      // remove later); one of this seat's own marks is replaced and keeps `by`; one of this seat's marks the list leaves out is removed;
-      // and a mark naming an id the board holds for someone else is ignored (the stored one stays). So no later write moves a mark onto
-      // the agent that happened to carry it, and an agent's write never erases anyone else's.
-      let records = {};
+      // older agent mark with no `by`) stays exactly as stored, where it was. In the agent's list: a mark new to the board is added as
+      // this seat's (source agent, `by` this seat: every write on this path comes from this checked, live seat, and a caller's own `by`
+      // is ignored), so the seat can change or remove it later; one of this seat's own marks is replaced and keeps `by`; one of this
+      // seat's marks the list leaves out is removed; and a mark naming an id the board holds for someone else is ignored (the stored one
+      // stays). So no later write moves a mark onto the agent that happened to carry it, and an agent's write never erases anyone else's.
       if (verb === "annotations" && Array.isArray(b.records)) {
-        const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
-        if (typeof b.scope === "string" && b.scope) read.searchParams.set("scope", b.scope);
-        let held = null;
-        try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
-        if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds." });
-        const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
-        const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
-        const byId = new Map(held.filter((x) => idOf(x) !== null).map((/** @type {any} */ x) => [x.id, x]));
-        /** This seat's held marks as the write gives them, by id; then the marks new to the board, in the write's order. */
-        const replaced = new Map(), added = [];
-        for (const r of b.records) {
-          if (!r || typeof r !== "object" || Array.isArray(r)) { added.push(r); continue; }
-          const { by: _sent, ...rest } = r, k = idOf(r), had = k !== null ? byId.get(k) : undefined;
-          if (had) { if (mine(had)) replaced.set(k, { ...rest, by: seat }); continue; }
-          added.push(r.source === "agent" ? { ...rest, by: seat } : rest);
+        // Each mark is one JSON object with its own id, or the write is refused whole (a stored null stops the layer drawing the board).
+        const ids = new Set();
+        for (const [i, r] of b.records.entries()) {
+          if (!r || typeof r !== "object" || Array.isArray(r)) return json(res, 400, { ok: false, error: `annotations write record ${i + 1} is not an object — each mark is one JSON object` });
+          if (typeof r.id === "string") {
+            if (ids.has(r.id)) return json(res, 400, { ok: false, error: `annotations write names mark "${r.id}" twice — each mark has its own id` });
+            ids.add(r.id);
+          }
         }
-        records = { records: [
-          ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) || k === null ? [x] : replaced.has(k) ? [replaced.get(k)] : []; }),
-          ...added,
-        ] };
+        turn = `${app}\u0000${typeof b.scope === "string" ? b.scope : ""}`;
+        merge = async () => {
+          const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
+          if (typeof b.scope === "string" && b.scope) read.searchParams.set("scope", b.scope);
+          let held = null;
+          try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
+          if (!held) return { fail: [502, "The apps runtime couldn't say which marks it holds."] };
+          const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
+          const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
+          const byId = new Map(held.filter((x) => idOf(x) !== null).map((/** @type {any} */ x) => [x.id, x]));
+          /** This seat's held marks as the write gives them, by id; then the marks new to the board, in the write's order. */
+          const replaced = new Map(), added = [];
+          for (const r of b.records) {
+            const { by: _sent, ...rest } = r, k = idOf(r), had = k !== null ? byId.get(k) : undefined;
+            if (had) { if (mine(had)) replaced.set(k, { ...rest, by: seat }); continue; }
+            added.push({ ...rest, source: "agent", by: seat });
+          }
+          return { body: JSON.stringify({ ...b, records: [
+            ...held.flatMap((/** @type {any} */ x) => { const k = idOf(x); return !mine(x) || k === null ? [x] : replaced.has(k) ? [replaced.get(k)] : []; }),
+            ...added,
+          ], by: seat }) };
+        };
       }
       // The app's own surface for drive unless the request names one; whoever sent it, this seat did it.
-      body = JSON.stringify({ ...b, ...records, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
+      body = JSON.stringify({ ...b, ...(verb === "drive" && typeof b.surface !== "string" ? { surface } : {}), by: seat });
     } else {
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
     }
-    let r; try {
-      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
-    } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
-    let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
-    if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
-    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", "cache-control": "no-store", ...SEC });
-    return res.end(text);
+    /** The request to the runtime and its whole answer, or the 502 to give. */
+    const forward = async (/** @type {string | undefined} */ sent) => {
+      let r; try {
+        r = await fetch(target, { method: req.method, headers: sent ? { "content-type": "application/json" } : {}, body: sent, redirect: "manual", signal: AbortSignal.timeout(15000) });
+      } catch { return { fail: [502, "The apps runtime isn't answering."] }; }
+      let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return { fail: [502, "The apps runtime didn't finish its answer."] }; }
+      if (text === null) return { fail: [502, "The apps runtime's answer was too long to carry back (over 1 MB)."] };
+      return { status: r.status, type: r.headers.get("content-type") ?? "application/json", text };
+    };
+    // A marks write reads, merges and writes back in its board's turn; anything else goes straight through.
+    const out = merge ? await inBoardTurn(turn, async () => { const m = await merge(); return m.fail ? m : forward(m.body); }) : await forward(body);
+    if (out.fail) return json(res, out.fail[0], { ok: false, why: out.fail[1] });
+    res.writeHead(out.status, { "content-type": out.type, "cache-control": "no-store", ...SEC });
+    return res.end(out.text);
   };
   /** The agent listener: the single-use link sets a session cookie for this listener only; every other request needs that cookie. */
   const agentListener = async (req, res) => {
@@ -3627,6 +3652,8 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
   // pipeBody cancels it when the page goes. (A limit on the whole fetch cut every app's stream at 30 s, and the app fell to polling.)
+  // So a runtime that stalls after its headers on an ordinary answer holds this request open until the page leaves; that's the cost
+  // of carrying streams, and the page's own request timeout still applies.
   const answer = new AbortController(), late = setTimeout(() => answer.abort(), cfg.sdkAnswerMs ?? 30000);
   let r; try {
     r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
