@@ -1093,7 +1093,7 @@ export interface StandingWithheldPaste {
 
 /** The newest paste the draft-aware guard left in a seat's input with the Enter withheld, while it stands: its receipt
  *  names the withheld paste and no settlement (the guard records one when the input reads empty or OpenRig's Enter goes
- *  in), and no other delivery is recorded as reaching the input after that paste. Read from the receipts alone, so it
+ *  in), and no other delivery first recorded after that paste reached the input. Read from the receipts alone, so it
  *  survives a daemon restart, which forgets the guard's own record of the paste. Order is the paste's own time, never the
  *  order deliveries were recorded in: a wake recorded earlier can be pasted after a later send (a wake window defers it).
  *  `sessions`: the names deliveries to the seat are addressed by, which keep the read to that seat's own rows. `current`:
@@ -1119,13 +1119,13 @@ export function standingWithheldPaste(db: Database.Database, nodeId: string, ses
     const withheld = receipt.withheldPaste;
     const since = withheld.pastedAt ?? withheld.recordedAt;
     const ids = Array.isArray(receipt.ids) && receipt.ids.every(id => typeof id === "string") ? receipt.ids as string[] : [row.outbox_id];
-    // Another delivery reached the input after this paste, so the input was clear then: delivered after it, or recorded
-    // as written and first recorded after it. One recorded before the paste whose write time isn't kept proves nothing.
+    // Another delivery reached the input after this paste, so the input was clear then: one first recorded after the
+    // paste, and delivered or recorded as written. One recorded before the paste proves nothing either way, even one
+    // delivered after it: its delivered time is when its send settled, which can come after a later paste.
     const reached = db.prepare(`SELECT 1 FROM outbox_entries WHERE json_extract(guard_binding,'$.nodeId')=?
-      AND outbox_id NOT IN (SELECT value FROM json_each(?))
-      AND ((delivery_state='delivered' AND COALESCE(delivered_at, ts_dispatched) > ?)
-        OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1 AND ts_dispatched > ?)) LIMIT 1`)
-      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since, since);
+      AND outbox_id NOT IN (SELECT value FROM json_each(?)) AND ts_dispatched > ?
+      AND (delivery_state='delivered' OR (json_valid(guard_delivery) AND json_extract(guard_delivery,'$.result.sent')=1)) LIMIT 1`)
+      .get(nodeId, JSON.stringify([...new Set([...ids, row.outbox_id])]), since);
     if (reached) return null;
     const heldBehind = (db.prepare(`SELECT outbox_id FROM outbox_entries WHERE delivery_state='retained' AND rowid > ?
       AND json_extract(guard_binding,'$.nodeId')=? AND json_valid(guard_delivery)

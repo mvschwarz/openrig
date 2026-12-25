@@ -4025,6 +4025,30 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
   });
 
+  // A reroute with no wake leaves the row's result naming the paste at its old seat; what then happens to that paste
+  // there doesn't tell the row's new seat anything.
+  it.each(["submitted by the follow-up", "cleared"] as const)("a wake's paste %s at its old seat after its row was sent to another seat with no wake leaves the row's result as it was", async how => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    const before = f.repo.getById(item.qitemId)!.lastNudgeWireResult;
+    expect(before).toContain(`The input holds OpenRig's unsubmitted message ${id} since `);
+    f.repo.routeToFallback(item.qitemId, "sibling@test", "the worker can't take it");
+    if (how === "cleared") {
+      // Someone at the old seat clears its input, and the next delivery there reads it empty.
+      f.bodies.a = "";
+      expect(await f.send("next", "next work", { verify: false })).toMatchObject({ ok: true, sent: true });
+      expect(receipt(f, id).withheldResolved).toMatchObject({ how: "clear" });
+    } else {
+      // The paste is still submitted where it was pasted, and said to be superseded.
+      expect(await f.transport.submitWithheldPaste("worker@test")).toMatchObject({ outcome: "submitted", superseded: true, outboxIds: [id] });
+      expect(receipt(f, id).withheldResolved).toMatchObject({ how: "submitted", superseded: true });
+    }
+    const row = f.repo.getById(item.qitemId)!;
+    expect(row.destinationSession).toBe("sibling@test");
+    expect(row.lastNudgeWireResult).toBe(before);
+  });
+
   // The row moves on after the wake's own paste, at the check just before its Enter: several rows reach a seat at once,
   // and it closes them in one turn while the last one's wake is being typed.
   it.each(["the next send", "the follow-up"])("a wake whose row moved on between its paste and its Enter is kept, named, and submitted once by %s, superseded", async path => {
@@ -4200,6 +4224,27 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(receipt(f, id).withheldPaste).toMatchObject({ reason: "draft_input_changed" });
     expect((await heldMessages(f)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
     expect(f.repo.withheldPasteFinding("worker@test")?.standing.outboxId).toBe(id);
+  });
+
+  it("a send recorded before a wake's paste but settled after it leaves the paste named, and a wake that couldn't wake", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    // An earlier send is recorded and typed; then a wake's paste goes in, and its Enter is withheld.
+    const earlier = await f.send("earlier", "earlier work", { verify: false });
+    expect(earlier).toMatchObject({ ok: true, sent: true });
+    const earlierId = earlier.outboxIds![0]!;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const { item, id } = await wake(f);
+    const since = receipt(f, id).withheldPaste.pastedAt as string;
+    // The earlier send settles only now: its delivered time is after the paste, though its input went in before it.
+    f.db.prepare("UPDATE outbox_entries SET delivered_at=? WHERE outbox_id=?").run(new Date(Date.parse(since) + 1000).toISOString(), earlierId);
+    expect(f.outbox.getById(earlierId)!.deliveryState).toBe("delivered");
+    expect(f.outbox.getById(earlierId)!.tsDispatched < since).toBe(true);
+    expect((await heldMessages(f)).inputHolds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${since}`);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${since}`);
+    expect(f.repo.withheldPasteFinding("worker@test")?.standing.outboxId).toBe(id);
+    // Past the follow-up's span, it's still a wake that couldn't wake, for the stuck sweep's finding.
+    expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
   });
 
   it("a message the seat's level now holds stays held with its sender's later ones, and another sender's admitted message still goes", async () => {

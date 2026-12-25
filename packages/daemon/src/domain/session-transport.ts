@@ -3118,10 +3118,13 @@ export class SessionTransport {
   /** The bounded follow-up for OpenRig's own paste the draft-aware guard left in a seat's input with its Enter withheld,
    *  one try: under the seat's delivery lease, at the admission the paste's own delivery had (a level that holds that input
    *  now holds the try too, so a queue-only seat's own notices still never type), and only for a Claude Code or Codex
-   *  seat that shows no dialog. The guard presses Enter only while the input reads exactly that paste as OpenRig's, then
-   *  the Enter is confirmed from the box (#14): taken once it reads empty, with or without Claude's report, since a report
-   *  doesn't say which prompt the seat took. One Enter per try; nothing is typed or cleared, and text another hand left is never touched. `admitted`, the
-   *  follow-up's own condition (no drain or owed restore), is read again under the lease and right before the Enter. */
+   *  seat that shows no dialog. The guard presses Enter only while the input reads exactly that paste as OpenRig's. The
+   *  Enter counts as taken (#14) when the guard's own read after it found the input empty, when the box then read empty on
+   *  a Codex seat or a seat whose hooks don't report, or when the seat reported a prompt and the box then read empty (a
+   *  report doesn't say which prompt the seat took). On a Claude seat whose hooks report, an empty box with no report stays
+   *  unconfirmed, and the try is `pressed`. One Enter per try; nothing is typed or cleared, and text another hand left is
+   *  never touched. `admitted`, the follow-up's own condition (no drain or owed restore), is read again under the lease and
+   *  right before the Enter. */
   async submitWithheldPaste(sessionName: string, admitted?: () => boolean): Promise<WithheldPasteTry> {
     const guard = this.tmuxAdapter.deliveryGuard;
     const record = this.withheldPasteRecord(sessionName);
