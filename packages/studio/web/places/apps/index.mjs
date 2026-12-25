@@ -36,6 +36,9 @@ export const AWORDS = Object.freeze({
   chatOpenPage: "Open its page", openApp: (/** @type {string} */ name) => `Open ${name}`,
 });
 const short = (/** @type {unknown} */ who) => String(who ?? "").split("@")[0];
+/** An agent as a person reads it: a kernel seat by its KERNEL-WORDS name ("Operator" for operator-agent@kernel), else its short name. */
+export const seatName = (/** @type {unknown} */ who) => (/@kernel$/.test(String(who ?? ""))
+  ? (([p]) => p.charAt(0).toUpperCase() + p.slice(1))(short(who).split("-")) : short(who));
 
 // Apps draws through the template layer: the sidebar keeps one render root, so drawing it again (Archived opened, a search, the
 // list refreshed after Archive) updates only what changed; rows are keyed, so the control you pressed stays the same element.
@@ -334,7 +337,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const archived = apps.filter((a) => a.archived);
     // Who builds a new app, in the person's words: a kernel seat by its KERNEL-WORDS name ("your Operator", not
     // "ask operator-agent"), else the lead's short name.
-    const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${(([p]) => p[0].toUpperCase() + p.slice(1))(short(ctx.lead).split("-"))}` : short(ctx.lead)) : "";
+    const lead = ctx.lead ? (/@kernel$/.test(ctx.lead) ? `your ${seatName(ctx.lead)}` : short(ctx.lead)) : "";
     // The board's "/" shows in the field (its .or-key hint); the shell's one installSearchKey (kit 1.13.0) moves focus there.
     const draw = () => {
       if (signal.aborted) return;
@@ -400,7 +403,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // then covers the menu, and its own way back closes it).
     // An app with no keeper (Core's registered apps carry none) talks to this Studio's lead, as its own open-agent does (chatRef); the
     // lead isn't named as its keeper.
-    const talkTo = chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : short(talkTo);
+    const talkTo = chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : seatName(talkTo);
     const talkHref = talker ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: talkTo } }) : "";
     const talkKey = talker ? `app-agent:${talkTo}` : "";
     let talking = !!talkKey && new URL(location.href).searchParams.get("peek") === talkKey;

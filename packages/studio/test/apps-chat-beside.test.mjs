@@ -87,6 +87,14 @@ test("an app with no keeper (Core's registered apps carry none) still offers Tal
   assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/loose\?peek=app-agent:lead@team" data-app-talk-menu>Talk to lead<\/a>/);
 });
 
+test("Talk to names a kernel agent as the person knows it: Talk to Operator, not Talk to operator-agent", async (t) => {
+  const p = page([LOOSE], { lead: "operator-agent@kernel" }); t.after(() => p.done());
+  await p.open("loose");
+  assert.match(p.el.innerHTML, /data-app-talk aria-pressed="false">Talk to Operator<\/button>/);
+  p.part("[data-app-talk]").onclick();
+  assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "operator-agent@kernel" }], "it still opens the seat itself");
+});
+
 test("no keeper and no lead: no Talk to (there's no one to name)", async (t) => {
   const p = page([LOOSE], { lead: null }); t.after(() => p.done());
   await p.open("loose");
