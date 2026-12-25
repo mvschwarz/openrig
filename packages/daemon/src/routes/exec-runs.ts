@@ -66,49 +66,44 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
 
   return streamSSE(c, async (stream) => {
     const send = (item: ExecRunItem) => stream.writeSSE(item.kind === "event"
-      ? eventFrame(events.asKept(item.event)) : { event: "gap", data: JSON.stringify(item.gap) });
+      ? eventFrame(item.event) : { event: "gap", data: JSON.stringify(item.gap) });
     if (run.erasedAt) {
       await send({ kind: "gap", gap: { runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" } });
       return;
     }
-    // What's still to go out is read from the store a part at a time: first the replay, then, once that's sent, whatever
-    // was stored meanwhile. So a reader that falls behind costs one replay's memory at most, and hears of what the run's
-    // bound trimmed before its turn as a gap. Each item goes once the reader has taken the one before, and is checked as
-    // it goes, so an erasure or a lost grant covers all that hasn't been handed to the connection.
-    let waiting: ExecRunItem[] = [];
-    let stored = true;
+    // Each item is read from the store when its turn comes, once the reader has taken the one before. So a reader that
+    // falls behind costs one item's memory, and nothing it's sent is older than the store: what was trimmed, erased or
+    // removed before its turn is a gap, or isn't there.
     let quiet = false;
     let erased: ExecRunGap | null = null;
     let over = false;
     let wake = () => {};
     // At once, even while the reader is stalled on an item.
-    const release = () => { waiting = []; clearInterval(timer); unsubscribe(); };
+    const release = () => { clearInterval(timer); unsubscribe(); };
     const stop = () => { over = true; release(); wake(); };
     // A caller with a credential (the app route) is checked again before each item and every `tickMs`: once it no longer
     // may read the run, the stream ends.
     const allowed = () => { if (!over && opts.allowed && !opts.allowed()) stop(); return !over; };
     const timer = setInterval(() => { if (allowed()) { quiet = true; wake(); } }, opts.tickMs ?? 15_000);
-    const unsubscribe = events.subscribe(runId, () => { stored = true; wake(); }, (gap) => { erased = gap; release(); wake(); });
+    const unsubscribe = events.subscribe(runId, () => wake(), (gap) => { erased = gap; release(); wake(); });
     stream.onAbort(stop);
     try {
       let sentUpTo = last ?? (replayAll ? 0 : run.lastSeq);
-      // A run whose outcome is already at or before where this stream starts has nothing more to send.
-      const outcome = events.outcomeSeq(runId);
-      if (outcome !== null && outcome <= sentUpTo) return;
+      // A row can leave the run's claim with no event to say so, so the stream looks, now and at every tick.
+      events.endAbandoned(run.qitemId);
       while (!erased && allowed()) {
-        if (waiting.length === 0 && stored) {
-          stored = false;
-          waiting = events.replay(runId, sentUpTo);
-        }
-        const item = waiting.shift();
+        const item = events.next(runId, sentUpTo);
         if (item) {
           sentUpTo = itemEnd(item);
           await send(item);
           // The run's terminal event: once it's sent, replayed or live, the stream ends.
           if (item.kind === "event" && item.event.type === "run.outcome") return;
+        } else if (!events.run(runId) || (events.outcomeSeq(runId) ?? Infinity) <= sentUpTo) {
+          return; // removed by the daily sweep while the reader was behind, or its outcome is where this stream starts
         } else if (quiet) {
           // An idle stream sends no bytes, and a client or a proxy may end it for that; a comment keeps it open.
           quiet = false;
+          events.endAbandoned(run.qitemId);
           await stream.write(": keepalive\n\n");
         } else {
           await new Promise<void>((resolve) => { wake = resolve; });

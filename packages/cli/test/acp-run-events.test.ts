@@ -31,6 +31,10 @@ function daemon(results: RunEventSendResult[] = ["ok"]) {
   return { batches, send };
 }
 
+/** `levels` objects, one in another. */
+const nested = (levels: number) => JSON.parse(`${'{"in":'.repeat(levels)}1${"}".repeat(levels)}`) as Record<string, unknown>;
+const levelsOf = (value: unknown): number => { let levels = 0; for (let at = value; at && typeof at === "object"; at = (at as { in?: unknown }).in) levels += 1; return levels; };
+
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 describe("the connector's run event reporter", () => {
@@ -160,6 +164,37 @@ describe("the connector's run event reporter", () => {
     expect(event.data).toMatchObject({ update: { sessionUpdate: "agent_message_chunk", content: { type: "text" } } });
   });
 
+  it("cuts what's nested past 200 levels, however deep, keeping the rest of the event, and the outcome still arrives", async () => {
+    const d = daemon();
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready(CLAIMED);
+    reporter.emit("session.update", nested(200));
+    reporter.emit("permission.requested", { requestId: 7, toolCall: nested(1_005), permissionQitemId: "qitem-ask" });
+    reporter.emit("session.update", { update: nested(10_000), text: "x".repeat(200 * 1024) });
+    reporter.emit("run.outcome", { outcome: "completed" });
+    await reporter.close();
+    const [whole, asked, deepest, outcome] = d.batches.flatMap((b) => b.events);
+    expect(whole).toMatchObject({ seq: 1, data: nested(200) });
+    expect(whole!.truncated).toBeUndefined();
+    expect(asked).toMatchObject({ seq: 2, truncated: true, data: { requestId: 7, permissionQitemId: "qitem-ask" } });
+    expect(levelsOf(asked!.data.toolCall)).toBe(199);
+    expect(deepest).toMatchObject({ seq: 3, truncated: true });
+    expect(levelsOf(deepest!.data.update)).toBe(199);
+    expect(Buffer.byteLength(JSON.stringify(deepest!.data))).toBeLessThanOrEqual(RUN_EVENT_MAX_BYTES);
+    expect(outcome).toMatchObject({ seq: 4, type: "run.outcome", data: { outcome: "completed" } });
+  });
+
+  it("an event it can't read at all is sent empty, marked truncated, and never throws into the run", async () => {
+    const d = daemon();
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.ready(CLAIMED);
+    const unreadable = { get update(): never { throw new Error("unreadable"); } };
+    expect(() => reporter.emit("session.update", unreadable)).not.toThrow();
+    reporter.emit("run.outcome", { outcome: "completed" });
+    await reporter.close();
+    expect(d.batches.flatMap((b) => b.events)).toMatchObject([{ seq: 1, type: "session.update", data: {}, truncated: true }, { seq: 2, type: "run.outcome" }]);
+  });
+
   it("gives up waiting at close when the daemon never answers, so a run never hangs on its report", async () => {
     const reporter = new RunEventReporter(() => new Promise<RunEventSendResult>(() => {}), { qitemId: "qitem-task", retryMs: 5, closeWaitMs: 50 });
     reporter.ready(CLAIMED);
@@ -217,6 +252,20 @@ describe("the connector reports what it does", () => {
     expect(outcome.stopReason).toBe("end_turn");
     expect(e.events[0]!.data).toEqual({ sessionId: "fake-session-1", loaded: false });
     expect(e.events.slice(2, 5).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
+  });
+
+  it("a run whose agent sends an update nested 3,000 levels ends as it would have, and what follows is still reported", async () => {
+    const q = memoryQueue("scenario:nested 3000");
+    const d = daemon();
+    const events = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    const outcome = await runAcpAssignment(q.queue, run({ events }));
+    events.emit("run.outcome", runOutcome(outcome));
+    await events.close();
+    expect(outcome).toMatchObject({ kind: "completed", text: "done" });
+    const sent = d.batches.flatMap((b) => b.events);
+    expect(sent.map((e) => e.type)).toEqual(["session.bound", "prompt.started", "session.update", "session.update", "run.outcome"]);
+    expect(sent.map((e) => e.truncated ?? false)).toEqual([false, false, true, false, false]);
+    expect(sent.at(-1)!.data).toMatchObject({ outcome: "completed" });
   });
 
   it("a permission: requested right after its row is created, with that row's id, and answered with the option sent to the agent", async () => {

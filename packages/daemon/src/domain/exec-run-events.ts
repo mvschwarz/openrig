@@ -24,9 +24,11 @@ import type { EventBus } from "./event-bus.js";
 export const EXEC_RUN_EVENT_TYPES = ["run.state", "session.bound", "prompt.started", "session.update", "permission.requested", "permission.answered", "run.outcome"] as const;
 export type ExecRunEventType = (typeof EXEC_RUN_EVENT_TYPES)[number];
 
-/** One stored event's data at most: a larger one is kept as `{}` with `truncated` (the connector cuts it first, knowing
- *  its shape; this only keeps the bound). */
+/** One stored event's data at most, in bytes of JSON and in levels of objects and arrays: a larger or deeper one is kept as
+ *  `{}` with `truncated` (the connector cuts it first, knowing its shape; this only keeps the bounds). JSON.stringify and
+ *  SQLite's JSON functions fail on a value nested far deeper. */
 export const EXEC_RUN_EVENT_MAX_BYTES = 64 * 1024;
+export const EXEC_RUN_EVENT_MAX_DEPTH = 200;
 
 /** A run's highest number a connector can use: far more than any run has, and far below where JavaScript stops counting
  *  exactly, so the daemon can always number the ending it adds after it. */
@@ -75,6 +77,11 @@ export interface ExecRunBatch {
 /** A refusal, with the HTTP status and code the route answers with. */
 export class ExecRunRefusal extends Error {
   constructor(readonly status: 400 | 404 | 409, readonly code: string, message: string) { super(message); }
+}
+
+/** Whether `value` has more than `levels` levels of objects and arrays. */
+function deeperThan(value: unknown, levels: number): boolean {
+  return typeof value === "object" && value !== null && (levels === 0 || Object.values(value).some((item) => deeperThan(item, levels - 1)));
 }
 
 /** Tells the streams open on a run that there's more to read (`stored:<runId>`) or that it's erased (`erased:<runId>`,
@@ -126,7 +133,8 @@ export class ExecRunEvents {
     this.maxBytes = bounds.maxBytes ?? EXEC_RUN_DEFAULT_BOUNDS.maxBytes;
     // A run whose connector is gone (killed, crashed) reports nothing more. Its row going out of the run's claim
     // (released, closed, parked, handed off, moved to another seat, claimed again) is what ends it; at start, rows that did so
-    // while the daemon was down.
+    // while the daemon was down. A few releases publish none of these (a seat's handover, a queue transfer's last step): a
+    // stream looks at the claim itself, when it opens and at every tick.
     bus?.subscribe((event) => {
       if (event.transient || !["queue.unclaimed", "queue.claimed", "queue.updated", "queue.handed_off", "qitem.fallback_routed"].includes(event.type)) return;
       const qitemId = (event as { qitemId?: unknown }).qitemId;
@@ -134,7 +142,8 @@ export class ExecRunEvents {
     });
     if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) {
       for (const { qitem_id } of this.db.prepare("SELECT DISTINCT qitem_id FROM exec_runs WHERE erased_at IS NULL").all() as Array<{ qitem_id: string }>) {
-        this.endAbandoned(qitem_id);
+        // One run that can't be ended doesn't keep the daemon from starting.
+        try { this.endAbandoned(qitem_id); } catch (error) { console.error(`exec runs on ${qitem_id} couldn't be checked at start:`, error); }
       }
     }
   }
@@ -241,9 +250,9 @@ export class ExecRunEvents {
         const { runId: _runId, qitemId: _qitemId, at: _at, ...sent } = event.data;
         // A permission row erased before its event arrives: the event is kept as erasure leaves the ones already stored.
         const own = this.asKept({ type: event.type, data: sent }).data;
-        let dataJson = JSON.stringify(own);
+        let dataJson = deeperThan(own, EXEC_RUN_EVENT_MAX_DEPTH) ? null : JSON.stringify(own);
         let truncated = event.truncated === true;
-        if (Buffer.byteLength(dataJson) > EXEC_RUN_EVENT_MAX_BYTES) { dataJson = "{}"; truncated = true; }
+        if (dataJson === null || Buffer.byteLength(dataJson) > EXEC_RUN_EVENT_MAX_BYTES) { dataJson = "{}"; truncated = true; }
         const permission = event.type.startsWith("permission.") && typeof event.data.permissionQitemId === "string" ? event.data.permissionQitemId : null;
         const at = typeof event.at === "string" && event.at ? event.at : now;
         accepted += insert.run(runId, event.seq, batch.qitemId, event.type, dataJson, truncated ? 1 : 0, permission, at).changes;
@@ -358,9 +367,8 @@ export class ExecRunEvents {
     this.db.prepare("UPDATE exec_runs SET first_kept_seq = MAX(first_kept_seq, ?) WHERE run_id = ?").run(ranges.at(-1)![1] + 1, runId);
   }
 
-  /** An event as erasure leaves it: a permission event whose permission row has been erased has no tool call or options.
-   *  The store asks as an event arrives, and a stream as it sends one it read before. */
-  asKept<T extends Pick<ExecRunEvent, "type" | "data">>(event: T): T {
+  /** An event as erasure leaves it: a permission event whose permission row has been erased has no tool call or options. */
+  private asKept<T extends Pick<ExecRunEvent, "type" | "data">>(event: T): T {
     const permission = event.type.startsWith("permission.") ? event.data.permissionQitemId : null;
     if (typeof permission !== "string" || !this.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = @permission AND content_erased_at IS NOT NULL
       UNION ALL SELECT 1 FROM queue_erased_ids WHERE qitem_id = @permission`).get({ permission })) return event;
@@ -373,33 +381,29 @@ export class ExecRunEvents {
     return (this.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = ? AND type = 'run.outcome' ORDER BY seq LIMIT 1").get(runId) as { seq: number } | undefined)?.seq ?? null;
   }
 
-  /** What's kept after `afterSeq`, in sequence order: each event, and each gap where events aren't (cut to begin after
-   *  `afterSeq`). */
-  replay(runId: string, afterSeq: number): ExecRunItem[] {
-    const events = (this.db.prepare("SELECT * FROM exec_run_events WHERE run_id = ? AND seq > ? ORDER BY seq").all(runId, afterSeq) as Array<{
-      run_id: string; seq: number; qitem_id: string; type: ExecRunEventType; data_json: string; truncated: number; at: string;
-    }>).map((row): ExecRunItem => ({ kind: "event", event: { runId, qitemId: row.qitem_id, seq: row.seq, type: row.type, at: row.at,
-      data: JSON.parse(row.data_json), ...(row.truncated ? { truncated: true as const } : {}) } }));
-    // Gaps never overlap, so only the last that starts at or before `afterSeq` can reach past it: a stream reads on from
-    // there after each event it sends, without going through the run's earlier gaps.
-    const gaps = (this.db.prepare(`SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = @runId AND to_seq > @afterSeq
-      AND from_seq >= COALESCE((SELECT MAX(from_seq) FROM exec_run_gaps WHERE run_id = @runId AND from_seq <= @afterSeq), 0)`).all({ runId, afterSeq }) as Array<{
-      from_seq: number; to_seq: number; reason: ExecRunGapReason;
-    }>).map((row): ExecRunItem => ({ kind: "gap", gap: { runId, fromSeq: Math.max(row.from_seq, afterSeq + 1), toSeq: row.to_seq, reason: row.reason } }));
-    return [...events, ...gaps].sort((a, b) => itemSeq(a) - itemSeq(b));
+  /** The first thing kept after `afterSeq`: an event, or a gap where events aren't (cut to begin after `afterSeq`); null
+   *  when there's nothing. A stream asks for each item as its turn comes, so what it sends is what's kept by then. */
+  next(runId: string, afterSeq: number): ExecRunItem | null {
+    const event = this.db.prepare("SELECT * FROM exec_run_events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT 1").get(runId, afterSeq) as {
+      qitem_id: string; seq: number; type: ExecRunEventType; data_json: string; truncated: number; at: string;
+    } | undefined;
+    // Gaps never overlap, so only the last that starts at or before `afterSeq` can reach past it: the search begins there,
+    // not at the run's first gap.
+    const gap = this.db.prepare(`SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = @runId AND to_seq > @afterSeq
+      AND from_seq >= COALESCE((SELECT MAX(from_seq) FROM exec_run_gaps WHERE run_id = @runId AND from_seq <= @afterSeq), 0)
+      ORDER BY from_seq LIMIT 1`).get({ runId, afterSeq }) as { from_seq: number; to_seq: number; reason: ExecRunGapReason } | undefined;
+    const fromSeq = gap ? Math.max(gap.from_seq, afterSeq + 1) : Infinity;
+    if (gap && fromSeq < (event?.seq ?? Infinity)) return { kind: "gap", gap: { runId, fromSeq, toSeq: gap.to_seq, reason: gap.reason } };
+    return event ? { kind: "event", event: { runId, qitemId: event.qitem_id, seq: event.seq, type: event.type, at: event.at,
+      data: JSON.parse(event.data_json), ...(event.truncated ? { truncated: true as const } : {}) } } : null;
   }
 
-  /** Calls `onStored` whenever the run may have more to replay, and `onErased` once, at its erasure. */
+  /** Calls `onStored` whenever the run may have more to send, and `onErased` once, at its erasure. */
   subscribe(runId: string, onStored: () => void, onErased: (gap: ExecRunGap) => void): () => void {
     live.on(`stored:${runId}`, onStored);
     live.on(`erased:${runId}`, onErased);
     return () => { live.off(`stored:${runId}`, onStored); live.off(`erased:${runId}`, onErased); };
   }
-}
-
-/** Where an item sits in the run's sequence: an event's number, a gap's first. */
-function itemSeq(item: ExecRunItem): number {
-  return item.kind === "event" ? item.event.seq : item.gap.fromSeq;
 }
 
 /**
@@ -421,7 +425,10 @@ export function eraseExecRunEvents(db: Database.Database, qitemIds: string[], er
     // The seat and the claim's time go with the row.
     db.prepare("UPDATE exec_runs SET erased_at = ?, session = '', claimed_at = NULL WHERE run_id = ?").run(erasedAt, run.run_id);
   }
-  db.prepare(`UPDATE exec_run_events SET data_json = json_remove(data_json, '$.toolCall', '$.options')
+  // An erasure never fails on what an agent sent: JSON that SQLite can't read (nested past its limit) goes whole.
+  db.prepare(`UPDATE exec_run_events SET truncated = CASE WHEN json_valid(data_json) THEN truncated ELSE 1 END,
+      data_json = CASE WHEN json_valid(data_json) THEN json_remove(data_json, '$.toolCall', '$.options')
+        ELSE json_object('permissionQitemId', permission_qitem_id) END
     WHERE permission_qitem_id IN (SELECT value FROM json_each(?))`).run(ids);
   if (runs.length === 0) return;
   // After the batch's transaction: a stream ends only on an erasure that committed.

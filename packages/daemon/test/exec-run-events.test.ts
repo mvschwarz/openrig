@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { EXEC_RUN_MAX_SEQ, ExecRunEvents } from "../src/domain/exec-run-events.js";
+import { EXEC_RUN_MAX_SEQ, ExecRunEvents, type ExecRunItem } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { execRunRoutes, streamRunEvents } from "../src/routes/exec-runs.js";
@@ -46,6 +46,8 @@ const from = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress }
 
 const update = (seq: number, text = `chunk ${seq}`) => ({ seq, type: "session.update", at: NOW,
   data: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+/** `levels` objects, one in another. */
+const nested = (levels: number) => JSON.parse(`${'{"in":'.repeat(levels)}1${"}".repeat(levels)}`) as Record<string, unknown>;
 const state = (seq: number, value: string) => ({ seq, type: "run.state", at: NOW, data: { state: value } });
 
 /** Reads SSE frames until `count` are in or the stream ends; `event` is the SSE event name, `message` when none. */
@@ -119,6 +121,38 @@ describe("exec run events: ingest", () => {
     expect(row.truncated).toBe(1);
     expect(row.data_json.length).toBeLessThanOrEqual(64 * 1024);
   });
+});
+
+describe("exec run events: data nested without a limit", () => {
+  const ask = (toolCall: Record<string, unknown>) => ({ seq: 1, type: "permission.requested", at: NOW, data: { requestId: 7, toolCall, permissionQitemId: "qitem-ask" } });
+
+  it("is kept whole to 200 levels; deeper, the event is stored cut, marked truncated", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const events = [{ ...update(1), data: nested(200) }, { ...update(2), data: nested(201) }, { ...update(3), data: nested(5_000) }];
+    expect((await f.post("run-a", { qitemId: "qitem-a", events })).status).toBe(200);
+    const rows = f.db.prepare("SELECT data_json, truncated FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all();
+    expect(rows).toEqual([{ data_json: JSON.stringify(nested(200)), truncated: 0 }, { data_json: "{}", truncated: 1 }, { data_json: "{}", truncated: 1 }]);
+  });
+
+  for (const how of ["scrub", "delete", "the daily pass"] as const) {
+    for (const stored of [false, true]) {
+      it(`never keeps its permission row from being erased (${how})${stored ? ", though it's stored whole" : ""}`, async () => {
+        const f = fixture(); await f.claimed("qitem-a");
+        await f.repo.create({ qitemId: "qitem-ask", sourceSession: SEAT, destinationSession: OTHER, body: "Synthetic ask", nudge: false });
+        await f.post("run-a", { qitemId: "qitem-a", events: [ask(nested(1_005))] });
+        if (stored) f.db.prepare("UPDATE exec_run_events SET data_json = ?, truncated = 0").run(JSON.stringify(ask(nested(1_005)).data));
+        if (how === "the daily pass") {
+          f.repo.claim({ qitemId: "qitem-ask", destinationSession: OTHER });
+          await f.repo.update({ qitemId: "qitem-ask", actorSession: OTHER, state: "done", closureReason: "no-follow-on", transitionNote: "test" } as never);
+          await runQueueRetentionSweep(f.db, { nowIso: new Date(Date.now() + 10 * 86_400_000).toISOString(), closedContentDays: 1, execRunEventsRetentionDays: 0 });
+        } else await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-ask", action: how }] }, apply: true, nowIso: NOW });
+        expect(f.db.prepare("SELECT body FROM queue_items WHERE qitem_id = 'qitem-ask'").get()).toEqual(how === "delete" ? undefined : { body: "" });
+        const row = f.db.prepare("SELECT data_json, truncated FROM exec_run_events WHERE run_id = 'run-a'").get() as { data_json: string; truncated: number };
+        expect(row.truncated).toBe(1);
+        expect(JSON.parse(row.data_json)).toEqual(stored ? { permissionQitemId: "qitem-ask" } : {});
+      });
+    }
+  }
 });
 
 describe("exec run events: the stream", () => {
@@ -421,6 +455,55 @@ describe("exec run events: a run whose connector is gone", () => {
     });
   }
 
+  for (const [how, release] of [
+    ["a seat's handover", (f: ReturnType<typeof fixture>) => {
+      f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = 'gen-retired' WHERE qitem_id = 'qitem-a'").run();
+      expect(f.repo.releaseClaimsByGeneration("gen-retired")).toBe(1);
+    }],
+    // As the last step of a queue transfer closes it.
+    ["a queue transfer", (f: ReturnType<typeof fixture>) => { f.db.prepare("UPDATE queue_items SET state = 'canceled', closure_reason = 'superseded' WHERE qitem_id = 'qitem-a'").run(); }],
+  ] as const) {
+    it(`ends a run whose row ${how} released with no event to say so: at an open stream's next tick, and when one opens`, async () => {
+      const f = fixture(); await f.claimed("qitem-a"); await f.claimed("qitem-b");
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
+      await f.post("run-b", { qitemId: "qitem-b", events: [state(1, "started")] });
+      const app = new Hono(); app.get("/:run", (c) => streamRunEvents(c, f.events, c.req.param("run"), { tickMs: 10 }));
+      const open = frames(await app.request("/run-a?replay=none"), 10, 1500);
+      const other = frames(await app.request("/run-b?replay=none"), 10, 200);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(f.events.outcomeSeq("run-a")).toBeNull(); // ticks alone end nothing
+      release(f);
+      expect((await open).map(shown)).toEqual(ending(3));
+      expect(await other).toEqual([]); // its row is still claimed
+    });
+
+    it(`ends it for a reader who comes after ${how} released its row, with or without the replay`, async () => {
+      for (const [query, before] of [["", [["run.state", "1"]]], ["?replay=none", []]] as const) {
+        const f = fixture(); await f.claimed("qitem-a");
+        await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+        release(f);
+        expect((await frames(await f.get("run-a", query), 10, 500)).map(shown), query).toEqual([...before, ...ending(2)]);
+      }
+    });
+  }
+
+  it("a run that can't be ended when the daemon starts stops neither the daemon nor the ending of the others", async () => {
+    const f = fixture({}, { hearsRows: false });
+    for (const name of ["a", "b"]) {
+      await f.claimed(`qitem-${name}`);
+      await f.post(`run-${name}`, { qitemId: `qitem-${name}`, events: [state(1, "started")] });
+    }
+    f.db.prepare("UPDATE queue_items SET state = 'pending', claimed_at = NULL").run();
+    const read = f.repo.getById.bind(f.repo);
+    vi.spyOn(f.repo, "getById").mockImplementation((id) => { if (id === "qitem-a") throw new Error("unreadable row"); return read(id); });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const restarted = new ExecRunEvents(f.db, f.repo, {});
+      expect([restarted.outcomeSeq("run-a"), restarted.outcomeSeq("run-b")]).toEqual([null, 3]);
+      expect(logged).toHaveBeenCalledTimes(1);
+    } finally { logged.mockRestore(); }
+  });
+
   it("keeps the bounds when it adds the outcome: a full run trims to make room, and keeps the outcome", async () => {
     const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), state(3, "running")] });
@@ -703,8 +786,8 @@ describe("exec run events: one outcome, last, whatever order batches come in", (
       const next = random(seed), pick = (n: number) => 1 + Math.floor(next() * n);
       const f = fixture({ maxEvents: 6 }); await f.claimed("qitem-a");
       let ended: number | null = null;
-      let items: ReturnType<typeof f.events.replay> = [];
-      const range = (item: (typeof items)[number]) => item.kind === "event" ? [item.event.seq, item.event.seq] as const : [item.gap.fromSeq, item.gap.toSeq] as const;
+      let items: ExecRunItem[] = [];
+      const range = (item: ExecRunItem) => item.kind === "event" ? [item.event.seq, item.event.seq] as const : [item.gap.fromSeq, item.gap.toSeq] as const;
       // Every number the run ever kept, by this test's own account: what a gap's reason is checked against.
       const everKept = new Set<number>();
       for (let batch = 0; batch < 25; batch++) {
@@ -732,7 +815,8 @@ describe("exec run events: one outcome, last, whatever order batches come in", (
         // Retention counts from here, so it's set with the outcome and never without it.
         const { ended_at } = f.db.prepare("SELECT ended_at FROM exec_runs WHERE run_id = 'run-a'").get() as { ended_at: string | null };
         expect(ended_at !== null, `seed ${seed}`).toBe(ended !== null);
-        items = f.events.replay("run-a", 0);
+        items = [];
+        for (let item = f.events.next("run-a", 0); item; item = f.events.next("run-a", range(item)[1])) items.push(item);
         const outcomes = items.filter((i) => i.kind === "event" && i.event.type === "run.outcome");
         const gaps = items.flatMap((i) => i.kind === "gap" ? [i.gap] : []);
         expect(outcomes.length, `seed ${seed}`).toBeLessThanOrEqual(1);
@@ -872,8 +956,12 @@ describe("exec run events: a reader slower than the run", () => {
   const ask = (seq: number) => ({ seq, type: "permission.requested", at: NOW, data: { requestId: 7, permissionQitemId: "qitem-ask",
     toolCall: { title: "secret tool" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } });
   /** A reader that takes frames only when told to. The connection holds two ahead of it. */
+  const reading: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
+  // Before the database closes: a reader left open keeps its stream, with its subscription and timer.
+  afterEach(async () => { await Promise.all(reading.splice(0).map((reader) => reader.cancel().catch(() => {}))); });
   function slow(response: Response) {
     const reader = response.body!.getReader(), decoder = new TextDecoder();
+    reading.push(reader);
     return async (count: number) => {
       const out: Array<{ event: string; data: any }> = [];
       const deadline = Date.now() + 1000;
@@ -941,6 +1029,35 @@ describe("exec run events: a reader slower than the run", () => {
     // The connection's two, then the run as it's kept: one gap, the last events, the outcome.
     expect(sent.map((e) => e.event === "gap" ? `${e.data.fromSeq}-${e.data.toSeq} ${e.data.reason}` : e.data.update?.content.text ?? e.event))
       .toEqual(["chunk 2", "chunk 3", "4-57 trimmed", "chunk 58", "chunk 59", "chunk 60", "run.outcome"]);
+  });
+
+  it("is told of what was trimmed while it was in the middle of a replay, never sent it", async () => {
+    const f = fixture({ maxEvents: 6 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [1, 2, 3, 4, 5, 6].map((seq) => update(seq)) });
+    const take = slow(await f.get("run-a"));
+    await settled();
+    // The connection has the first two; 3 to 6 still wait when 7 to 10 push them out.
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(7, "running"), state(8, "running"), state(9, "running"), { seq: 10, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    const kept = (f.db.prepare("SELECT seq FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all() as Array<{ seq: number }>).map((r) => r.seq);
+    expect(kept).toEqual([5, 6, 7, 8, 9, 10]);
+    const sent = await take(100);
+    expect(sent.map((e) => e.event === "gap" ? `${e.data.fromSeq}-${e.data.toSeq} ${e.data.reason}` : e.data.update?.content.text ?? e.event))
+      .toEqual(["chunk 1", "chunk 2", "3-4 trimmed", "chunk 5", "chunk 6", "run.state", "run.state", "run.state", "run.outcome"]);
+  });
+
+  it("gets no more of a run the daily sweep removes while it's in its replay, and its stream ends", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [1, 2, 3, 4, 5].map((seq) => update(seq)).concat({ seq: 6, type: "run.outcome", at: NOW, data: { outcome: "completed" } } as never) });
+    f.db.prepare("UPDATE exec_runs SET ended_at = ?").run(new Date(Date.parse(NOW) - 40 * 86_400_000).toISOString());
+    let letGo = 0;
+    const subscribe = f.events.subscribe.bind(f.events);
+    vi.spyOn(f.events, "subscribe").mockImplementation((...args) => { const off = subscribe(...args); return () => { letGo += 1; off(); }; });
+    const take = slow(await f.get("run-a"));
+    await settled();
+    expect((await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 30 })).execRunsDeleted).toBe(1);
+    // Only what the connection already had when it was removed.
+    expect((await take(100)).map((e) => e.data.update?.content.text)).toEqual(["chunk 1", "chunk 2"]);
+    expect(letGo).toBeGreaterThan(0);
   });
 
   it("is told each number once, in order, when more is stored while it's behind and after a gap", async () => {

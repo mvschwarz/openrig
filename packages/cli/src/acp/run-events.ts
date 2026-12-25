@@ -26,6 +26,10 @@ export function runOutcome(ended: { kind: string; summary?: string; stopReason?:
 /** One event's data at most, as the daemon keeps it; a larger one is cut, marked `truncated`. */
 export const RUN_EVENT_MAX_BYTES = 64 * 1024;
 
+/** How many levels of objects and arrays one event's data can have, as the daemon keeps it; what's nested deeper is cut.
+ *  Far more than a real update has, and well below where JSON.stringify, structuredClone or SQLite's JSON functions fail. */
+export const RUN_EVENT_MAX_DEPTH = 200;
+
 export interface RunEvent { seq: number; type: RunEventType; at: string; data: Record<string, unknown>; truncated?: true }
 export interface RunEventBatch { qitemId: string; claimedAt: string | null; events: RunEvent[]; lost?: Array<{ fromSeq: number; toSeq: number }> }
 /** What sending a batch came to: taken; not taken but worth trying again; or refused for good (the run's row was claimed
@@ -54,11 +58,14 @@ export interface RunEventReporterOptions {
   closeWaitMs?: number;
 }
 
-/** Cuts `data` to `max` bytes of JSON by shortening its longest strings, keeping its shape; `{}` when that can't do it. */
+/** Cuts `data` to `RUN_EVENT_MAX_DEPTH` levels, with `…` for what's below, and to `max` bytes of JSON by shortening its
+ *  longest strings, keeping its shape; `{}` when that can't do it. */
 export function cutToSize(data: Record<string, unknown>, max = RUN_EVENT_MAX_BYTES): { data: Record<string, unknown>; truncated: boolean } {
   // Most events are small: an upper bound on their JSON size, from string lengths alone, skips serializing them.
-  if (jsonBytesAtMost(data) <= max || Buffer.byteLength(JSON.stringify(data)) <= max) return { data, truncated: false };
-  const copy = structuredClone(data) as Record<string, unknown>;
+  if (jsonBytesAtMost(data) <= max) return { data, truncated: false };
+  // The depth comes first: nothing below may walk or serialize a value nested without a limit.
+  if (!deeperThan(data, RUN_EVENT_MAX_DEPTH) && Buffer.byteLength(JSON.stringify(data)) <= max) return { data, truncated: false };
+  const copy = atMostDeep(data, RUN_EVENT_MAX_DEPTH) as Record<string, unknown>;
   for (let pass = 0; pass < 64; pass++) {
     const size = Buffer.byteLength(JSON.stringify(copy));
     if (size <= max) return { data: copy, truncated: true };
@@ -80,6 +87,19 @@ export function cutToSize(data: Record<string, unknown>, max = RUN_EVENT_MAX_BYT
     (found.holder as Record<string | number, unknown>)[found.key] = `${text.slice(0, keep)}…`;
   }
   return Buffer.byteLength(JSON.stringify(copy)) <= max ? { data: copy, truncated: true } : { data: {}, truncated: true };
+}
+
+/** Whether `value` has more than `levels` levels of objects and arrays. */
+function deeperThan(value: unknown, levels: number): boolean {
+  return typeof value === "object" && value !== null && (levels === 0 || Object.values(value).some((item) => deeperThan(item, levels - 1)));
+}
+
+/** A copy of `value` with `levels` levels of objects and arrays at most, and `…` in place of what's nested deeper. */
+function atMostDeep(value: unknown, levels: number): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  if (levels === 0) return "…";
+  if (Array.isArray(value)) return value.map((item) => atMostDeep(item, levels - 1));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, atMostDeep(item, levels - 1)]));
 }
 
 /** An upper bound on `value`'s JSON size in bytes, without serializing it: a UTF-16 unit is at most 6 bytes escaped. */
@@ -132,10 +152,12 @@ export class RunEventReporter implements RunEventSink {
     this.closeWaitMs = options.closeWaitMs ?? 5_000;
   }
 
+  /** Never throws: it's called where the run reads its agent and where it ends, and a report must not change either. */
   emit(type: RunEventType, data: Record<string, unknown>, at?: string): void {
     const seq = ++this.seq;
     if (this.stopped) return;
-    const cut = cutToSize(data);
+    let cut: ReturnType<typeof cutToSize>;
+    try { cut = cutToSize(data); } catch { cut = { data: {}, truncated: true }; }
     this.buffer.push({ seq, type, at: at ?? new Date().toISOString(), data: cut.data, ...(cut.truncated ? { truncated: true as const } : {}) });
     while (this.buffer.length > this.maxBuffered) {
       const dropped = this.buffer.shift()!;

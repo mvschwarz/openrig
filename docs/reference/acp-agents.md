@@ -215,7 +215,8 @@ Every event's data carries the run's `runId` and its time `at`; the table lists 
 | `run.outcome` | last: the run's terminal event | `{outcome, stopReason?, error?: {code, message}, usage?}`; `outcome` is `completed`, `stopped`, `cancelled`, `failed` or `unknown`. `error` is the agent's own JSON-RPC code and message; any other failure has a fixed code and message, never local text: `agent_not_started`, `session_missing` (the session to load doesn't exist), `load_session_unsupported` or `run_failed`. The run record and the row's note keep the full summary. From the daemon: `{outcome: "unknown", endedBy: "daemon"}` (below). |
 
 A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
-An event is capped at 64 KiB: a larger one has its longest strings shortened and carries `truncated: true`.
+An event is capped at 64 KiB and 200 levels of nesting: a larger one has its longest strings shortened, a deeper one has
+`…` for what's nested below, and either carries `truncated: true`.
 
 **Reading it:** `GET /api/exec/runs/<runId>/events` on the daemon, as server-sent events. It takes a client on this
 machine, any seat's or yours, with no token. A request from another machine, or one a proxy or another host's daemon
@@ -239,13 +240,16 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
   A connector never skips a number. If one did, a reader already past it wouldn't hear of it: it's a gap only for those
   who read from before it, once the run ends or a gap next to it is recorded.
 - An idle stream sends a comment every 15 s, which an SSE client ignores. A reader that falls behind isn't waited for:
-  what the run's bound drops before its turn is a gap to it.
+  each event is read as its turn comes, so what the run's bound drops before then is a gap to it. If the daily sweep
+  removes the run meanwhile, its stream ends there.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
 - **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
   leaves the claim the run started under: released, closed, parked, handed off, moved to another seat or claimed again.
   It appends a `not-received` gap from the next number, for anything the connector may have sent that didn't arrive,
-  then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later
+  then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. That's at once, except when
+  a seat's handover or a queue transfer released the row: then it's within 15 s on an open stream, and otherwise when
+  someone next reads the run, the row next changes or the daemon starts. The old connector's later
   batches are refused (`run_ended`). It means the same for a connector that's still there: park a row while its agent
   works, and the run's stream ends, though the agent may work on. A run whose row stays claimed stays open until someone
   acts on the row, since its connector may still be running: `rig exec status` says when a connector is gone.

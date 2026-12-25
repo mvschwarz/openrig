@@ -7,6 +7,7 @@
 //   wait-file      waits for the given file before completing, for waiter interruption tests
 //   empty          a zero usage_update and end_turn with no content (an upstream failure the agent didn't surface)
 //   error          a JSON-RPC error carrying the original code, message and data
+//   nested <n>     a tool_call_update with 70 KB of text and an input nested <n> levels, then a chunk, "done"
 //   hang           never answers the prompt
 // FAKE_ACP_LOAD=1 advertises loadSession. FAKE_ACP_COMPANION_PID_FILE starts a detached companion that outlives
 // stdin close (like Hermes's gateway) and writes its pid there. FAKE_ACP_IGNORE_EOF=1 keeps the agent itself running
@@ -38,6 +39,13 @@ async function prompt(id, { sessionId, prompt }) {
   if (name === "error") return send({ id, error: { code: -32603, message: "Internal error", data: { details: "context length exceeded" } } });
   if (name === "empty") {
     update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1000 });
+    return send({ id, result: { stopReason: "end_turn" } });
+  }
+  if (name === "nested") {
+    let rawInput = 1;
+    for (let i = 0; i < Number(arg); i++) rawInput = { in: rawInput };
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "call-nested", rawInput, text: "x".repeat(70 * 1024) });
+    chunk(sessionId, "done");
     return send({ id, result: { stopReason: "end_turn" } });
   }
   if (name === "slow") {
