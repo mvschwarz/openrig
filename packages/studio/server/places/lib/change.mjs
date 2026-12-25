@@ -65,17 +65,17 @@ const within = (child, parent) => { const rel = path.relative(parent, child); re
  * git looks upward from a folder, so a Files root inside a larger repository would otherwise reach files outside that root.
  */
 export async function findCheckout(dirs, { base, revision }, { run = git, allowed = () => true } = {}) {
-  let timedOut = false;
+  let timedOut = false, outside = false;
   for (const d of dirs) {
     const r = await commitIn(d, revision, run);
     if (!r.ok) { timedOut ||= r.timedOut === true; continue; }
     if (base) { const b = await commitIn(d, base, run); if (!b.ok) { timedOut ||= b.timedOut === true; continue; } }
     const top = await run(d, ["rev-parse", "--show-toplevel"], { max: 4096, ms: 3000 });
     const dir = top.ok && top.out.trim() ? top.out.trim() : d;
-    if (!allowed(dir, d)) continue;
+    if (!allowed(dir, d)) { outside = true; continue; }   // found, but outside the read scope: skipped, and said so
     return { dir };
   }
-  return { dir: null, timedOut };
+  return { dir: null, timedOut, ...(outside ? { outside } : {}) };
 }
 /** Whether a checkout may be read: its top-level is inside one of the Files roots, or it's a seat's own launch folder's repository (where an
  *  agent of this daemon works, which Studio already shows). */
@@ -187,7 +187,9 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   const key = `${target}\0${JSON.stringify([Object.values(where?.roots ?? {}).sort(), [...(where?.seatDirs ?? [])].sort()])}`;
   if (kept.has(key)) return withTests(kept.get(key));
   const found = await findCheckout(candidates(where, c.repo, fsx), c, { run, allowed: readScope(where) }), dir = found.dir;
-  if (!dir) return { ok: false, why: found.timedOut ? "This change couldn't be read just now." : "This change isn't in any folder this Studio reads.", forge: c.href };
+  // Found only in a repository outside the read scope: said as found, with what to do, and never the outside path.
+  if (!dir) return { ok: false, why: found.outside ? "Studio found this change, but in a repository outside the folders it may read. To open it here, share that repository's own folder in Files."
+    : found.timedOut ? "This change couldn't be read just now." : "This change isn't in any folder this Studio reads.", forge: c.href };
   // A single commit is its own change from its parent; a short id is expanded so the page names the exact commits.
   const full = async (rev) => (await run(dir, ["rev-parse", "--verify", `${rev}^{commit}`], { max: 200, ms: 3000 })).out?.trim() || rev;
   const revision = await full(c.revision);

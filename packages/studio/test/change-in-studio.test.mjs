@@ -274,7 +274,12 @@ test("a Files root inside a larger repository doesn't reach that repository's ot
   const t = `outer@${base}..${g(outer, "rev-parse", "HEAD")}`;
   const a = await readChange(t, { roots: { work: path.join(outer, "shared") } });
   assert.equal(a.ok, false);
-  assert.equal(a.why, "This change isn't in any folder this Studio reads.");
+  assert.equal(a.why, "Studio found this change, but in a repository outside the folders it may read. To open it here, share that repository's own folder in Files.");
+  assert.doesNotMatch(JSON.stringify(a), new RegExp(outer.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "no outside path in the answer");
+  // A folder that doesn't hold the commits at all still reads as not found.
+  _resetChanges();
+  const none = await readChange(t, { roots: { work: fs.mkdtempSync(path.join(os.tmpdir(), "change-none-")) } });
+  assert.equal(none.why, "This change isn't in any folder this Studio reads.");
   const b = await readChange(t, { roots: {}, seatDirs: [outer] });
   assert.equal(b.ok, true, "a seat's launch folder is its own, authorized checkout");
   // And a cached answer isn't served once its scope is gone.
