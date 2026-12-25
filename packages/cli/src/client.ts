@@ -145,11 +145,19 @@ export class DaemonTimeoutError extends DaemonConnectionError {
   }
 }
 
+/** The cause code given to a port Node's fetch refuses to use (its blocked-port list: 1, 7, 9 …). fetch rejects it before
+ *  connecting, with a cause whose message is exactly "bad port" and no OS code, so the request never left. */
+const FETCH_BAD_PORT = "ERR_FETCH_BAD_PORT";
+function isFetchBadPort(err: unknown): boolean {
+  const cause = (err as { cause?: { message?: unknown; code?: unknown } } | null | undefined)?.cause;
+  return cause !== undefined && cause !== null && cause.message === "bad port" && cause.code === undefined;
+}
+
 // Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
 // socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
 // ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
 const NOT_CONNECTED_CODES = new Set([
-  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL", FETCH_BAD_PORT,
 ]);
 
 export function requestMayHaveArrived(err: unknown): boolean {
@@ -700,7 +708,8 @@ export class DaemonClient {
           const retryable = !requestMayHaveArrived(err) || (read && (
             err instanceof DaemonTimeoutError || err.causeCode === "EHOSTUNREACH" || err.causeCode === "ENETUNREACH"
           ));
-          if (!retryable) throw err;
+          // A port fetch refuses will be refused on every attempt: say so at once.
+          if (!retryable || err.causeCode === FETCH_BAD_PORT) throw err;
           if (remaining() <= 0 || deadline.signal.aborted || attempt >= attempts) {
             gaveUp();
             throw err;
@@ -771,6 +780,13 @@ export class DaemonClient {
       // Headers prove that the daemon received the request, but not that a write
       // finished. A dropped body must preserve unknown-outcome guidance.
       if (responseStatus !== undefined) throw new DaemonResponseError(responseStatus, "");
+      if (!init.signal?.aborted && isFetchBadPort(err)) {
+        const port = new URL(url).port;
+        throw new DaemonConnectionError(
+          `Cannot connect to the OpenRig daemon at ${this.baseUrl}: port ${port} is one Node refuses to connect to; pick another port in OPENRIG_URL`,
+          FETCH_BAD_PORT,
+        );
+      }
       const causeCode = init.signal?.aborted ? undefined : connectionErrorCode(err);
       throw new DaemonConnectionError(
         `Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${msg}${causeCode && !msg.includes(causeCode) ? ` (${causeCode})` : ""}`,
