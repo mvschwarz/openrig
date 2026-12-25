@@ -455,6 +455,39 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(reply!.body).toContain(`Who answered: "Ship the draft?": visitor@example.com for ${SAID}; "When?": ${SAID}; "Where?": sam@external`);
   });
 
+  // A person's later ordinary answer to the same question (registered here by then) is theirs, as themselves: an older vouch on that
+  // question, a visitor's, is never brought back for it.
+  it("a registered person's later ordinary answer to a question never takes back an older vouch's words", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const sams = await ask("sam@external", { humanQuestions: TWO });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes",
+      auditNotes: vouch({ operationId: "op-g1", actedBy: "visitor@example.com" }) })).status).toBe(200);
+    expect(addHumanFragment({ entityId: "maya", class: "human", displayName: "maya", address: PERSON,
+      connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "vault://slack/maya", role: "primary", handle: "UMAYA" }],
+      prefs: { deliveryClass: "B" } }, home)).toMatchObject({ ok: true });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "ship", optionId: "no",
+      auditNotes: vouch({ operationId: "op-g2" }) })).status).toBe(200);
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "sam@external", questionId: "when", optionId: "now",
+      auditNotes: { operationId: "op-g3" } }, null)).status).toBe(200);
+    const [reply] = replies(sams.qitemId);
+    expect(reply!.body).toContain(`Who answered: "Ship the draft?": ${PERSON}; "When?": sam@external`);
+    expect(reply!.body).not.toContain("visitor@example.com");
+  });
+
+  // Each answer the journal takes over keeps its own act's words: a person who changed an answer before the first relay has the first
+  // act's words on the first entry and the second's on the second.
+  it("the relay journal keeps each earlier answer's own act's words, when the person changed it before the first relay", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const relayed = await ask("sam@external", { humanQuestions: TWO });
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, questionId: "when", optionId: "now",
+      auditNotes: vouch({ operationId: "op-j1", actedBy: "visitor@example.com" }) })).status).toBe(200);
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, questionId: "when", optionId: "monday",
+      auditNotes: vouch({ operationId: "op-j2" }) })).status).toBe(200);
+    repo.writeRelayedAnswer({ qitemId: relayed.qitemId, actorSession: "reviewer@team", relay: { attributedTo: "sam@external", text: "Yes", channel: "meeting", questionId: "ship", optionId: "yes" } });
+    const entries = (repo.getById(relayed.qitemId)!.relayedAnswers!.directAnswers ?? []).filter((a) => a.questionId === "when");
+    expect(entries.map((a) => [a.text, a.reportedAs])).toEqual([["Now", `visitor@example.com for ${SAID}`], ["Monday", SAID]]);
+  });
+
   // Architecture finding: a person registered here answers on the ordinary path, and the home's words are only ever the ones the
   // admission wrote. Words a request supplies in its own audit notes are never kept or read back as the home's.
   it("words a request supplies as the home's are never kept, and never name anyone", async () => {

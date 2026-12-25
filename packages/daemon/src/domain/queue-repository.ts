@@ -3927,16 +3927,17 @@ export class QueueRepository {
   }
   /** The home's words for this person's admitted answer on this ask (Mission Control's answer record, route linked-home), "" when
    *  the record has none, or null when there's no such record. Only an answer counts: an annotation's notes were the caller's own
-   *  on an older daemon, and the person was admitted only for an answer. With a question, only the record of the answer that took
-   *  that question counts (its `answered` note, written once the answer was recorded), so one person's answers each keep their own
-   *  words. The words and the question are only ever OpenRig's: a request's own notes never supply them. */
-  private homeVouchedWords(askId: string, actor: string, questionId?: string): string | null {
+   *  on an older daemon, and the person was admitted only for an answer. With an act (the transition an answer wrote), only the record
+   *  of that act counts (its `answeredIn` note, written once the answer was recorded, vouched or not): each answer keeps its own act's
+   *  words, and a registered person's ordinary answer is never given an older vouch. The words and the act are only ever OpenRig's: a
+   *  request's own notes never supply them. */
+  private homeVouchedWords(askId: string, actor: string, act?: number): string | null {
     this.hasMissionControlActions ??= !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_control_actions'").get();
     if (!this.hasMissionControlActions) return null;
     const row = this.db.prepare(`SELECT json_extract(audit_notes_json, '$.vouchedBy') AS words FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?
       AND action_verb = 'answer' AND json_extract(audit_notes_json, '$.route') = 'linked-home'
-      ${questionId === undefined ? "" : "AND json_extract(audit_notes_json, '$.answered') = ?"} ORDER BY acted_at DESC LIMIT 1`)
-      .get(...(questionId === undefined ? [askId, actor] : [askId, actor, questionId])) as { words: unknown } | undefined;
+      ${act === undefined ? "" : "AND json_extract(audit_notes_json, '$.answeredIn') = ?"} ORDER BY acted_at DESC LIMIT 1`)
+      .get(...(act === undefined ? [askId, actor] : [askId, actor, act])) as { words: unknown } | undefined;
     return row ? (typeof row.words === "string" ? row.words : "") : null;
   }
   /** Who gave each recorded answer of an ask, by question: the person whose click or words recorded it last, with the home's words for
@@ -3949,7 +3950,7 @@ export class QueueRepository {
       let questionId: unknown;
       try { questionId = (JSON.parse(note.slice("human-answer-recorded: ".length)) as { questionId?: unknown }).questionId; } catch { continue; }
       if (typeof questionId !== "string") continue;
-      const words = this.homeVouchedWords(askId, t.actorSession, questionId);
+      const words = this.homeVouchedWords(askId, t.actorSession, t.transitionId);
       out.set(questionId, { actor: t.actorSession, ...(words ? { vouchedBy: words } : {}) });
     }
     return out;
@@ -4145,7 +4146,7 @@ export class QueueRepository {
               ?? (transitions.slice(index + 1).some(later => later.transitionNote === note) ? undefined : typedAnswers.get(note));
             if (!answer) return [];
             // A person the home vouched for keeps the home's words for that answer, as an answer made after the first relay does.
-            const reportedAs = answer.questionId ? this.homeVouchedWords(ask.qitemId, transition.actorSession, answer.questionId) : null;
+            const reportedAs = this.homeVouchedWords(ask.qitemId, transition.actorSession, transition.transitionId);
             return [{ ...answer, by: transition.actorSession, at: transition.ts, ...(reportedAs ? { reportedAs } : {}) }];
           }) };
         }
@@ -8039,6 +8040,7 @@ export class QueueRepository {
         : input.optionId;
       const answers: HumanAnswers = { ...(item.humanAnswers ?? {}), [questionId]: answer };
       const complete = unansweredQuestions(item.humanQuestions, answers).length === 0;
+      let wroteTransition: number | undefined;
       if (JSON.stringify(item.humanAnswers?.[questionId]) !== JSON.stringify(answer) || (episodeKey && !recordedInCurrentPark)) {
         const transition = this.transitionLog.append({ qitemId: input.qitemId, state: item.state, actorSession: input.actorSession,
           transitionNote: `human-answer-recorded: ${JSON.stringify(typed ? { questionId, typed: true } : { questionId, optionId: input.optionId })}`,
@@ -8046,8 +8048,11 @@ export class QueueRepository {
         this.db.prepare("UPDATE queue_items SET human_answers = ?, ts_updated = ? WHERE qitem_id = ?")
           .run(JSON.stringify(answers), transition.ts, input.qitemId);
         changed = { summary: item.summary ?? null, answered: item.humanQuestions.length - unansweredQuestions(item.humanQuestions, answers).length, questionId };
+        wroteTransition = transition.transitionId;
       }
-      return { status: "recorded" as const, answers, complete, questions: item.humanQuestions, questionId };
+      // The transition this act wrote, when it wrote one: Mission Control's record of the act names it, so the home's words for this answer
+      // are read from this act's own record (answerContributors), never another act's.
+      return { status: "recorded" as const, answers, complete, questions: item.humanQuestions, questionId, ...(wroteTransition !== undefined ? { transitionId: wroteTransition } : {}) };
     })();
     // The click is on the ask before anyone hears of it; a failed event never takes it back or holds up its return.
     if (changed && result.status === "recorded") {
