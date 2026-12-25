@@ -173,8 +173,9 @@ const arg = (n, d) => { const i = argv.indexOf(n); return i > -1 && argv[i + 1] 
 
 /** The one line a Studio configured for a sign-in stops with. */
 export const NO_SIGNIN = "This Studio has no sign-in, so it won't start with one configured. To run it as the local Studio on this computer, remove frontDoor from its config (or set it to \"desk\"), then start it again";
-/** This Studio has no sign-in, so it has no use for a local socket: it refuses one. */
-export const LOCAL_SOCKET_REFUSED = "a local socket is configured, and this Studio has no sign-in to use one with: remove localSocket from its config. Refusing to start";
+/** A local socket skips the door, so it's only for a Studio behind one: without a door this Studio refuses one (its TCP page is this
+ *  computer's own already, and there's no sign-in to skip). */
+export const LOCAL_SOCKET_REFUSED = "a local socket is configured, and this Studio has no door to use one with: remove localSocket from its config, or name a door. Refusing to start";
 /** The mode: always "desk", the local Studio with no sign-in. frontDoor unset or "desk" is that; any other word refuses to start with
  *  NO_SIGNIN, rather than run without the sign-in it was configured for. */
 export function frontDoorOf(v) {
@@ -241,19 +242,23 @@ export function studioHostArgs({ socket, roots, versioned = [] }) {
 export function loadConfig(file, env = process.env, { log = (line) => console.log(line) } = {}) {
   const c = JSON.parse(fs.readFileSync(file, "utf8"));
   const frontDoor = frontDoorOf(c.frontDoor);
-  if (typeof c.localSocket === "string" && c.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
+  const door = doorOf(c.door);
   const home = env.HOME ?? "";
   const abs = (p) => path.resolve(String(p).startsWith("~") ? path.join(home, String(p).slice(1)) : String(p));
+  const localSocket = typeof c.localSocket === "string" && c.localSocket ? c.localSocket : null;
+  if (localSocket && !door) throw new Error(LOCAL_SOCKET_REFUSED);
+  if (localSocket && !localSocket.startsWith("~/") && !path.isAbsolute(localSocket)) throw new Error(`localSocket must be an absolute path, got ${JSON.stringify(localSocket)}`);
   return {
     port: Number(c.port ?? 9440),
     // Always "desk": the TCP port is this computer's own local page, with no sign-in (frontDoorOf).
     frontDoor,
-    // localSocket: a local page on a unix socket. This Studio has no sign-in, so it refuses one (above, and createHost for a host built
+    // localSocket: a local page on a unix socket (made 0600 in a 0700 folder: prepareLocalSocket), for processes on this machine running as
+    // this user. Its requests skip the door; agents reach their routes there. Only behind a door (above, and createHost for a host built
     // without loadConfig).
-    localSocket: null,
+    localSocket: localSocket ? abs(localSocket) : null,
     // The agent listener: a loopback port where an agent seat on this box opens this box's apps, to check what it built through the real
     // routes before it tells the person it's ready. It admits only a single-use link minted over the local socket (loopback isn't a
-    // boundary here: the tunnel runs as another user), so the link is the gate. Never the ingress. Off unless set.
+    // boundary: another user on this machine can reach it), so the link is the gate. Never the ingress. Off unless set.
     agentPort: Number.isInteger(c.agentPort) && c.agentPort >= 1024 && c.agentPort <= 65535 ? c.agentPort : null,
     daemon: String(c.daemon ?? env.OPENRIG_URL ?? "http://127.0.0.1:7433").replace(/\/$/, ""),
     bearer: c.bearerEnv ? env[c.bearerEnv] ?? "" : "",
@@ -310,7 +315,7 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     network: c.network === false ? false : c.network && typeof c.network.module === "string" && /^modules\/[a-z0-9/_-]+\.mjs$/.test(c.network.module) ? { module: c.network.module, binding: c.network.binding ?? null } : null,
     // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
     // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
-    door: doorOf(c.door),
+    door,
     // How long the door may take to decide (doorTimeoutOf): a whole number of milliseconds from 500 to 30000; null, DOOR_TIMEOUT_MS.
     doorTimeoutMs: doorTimeoutOf(c.doorTimeoutMs),
     // Behind a door: where the door signs a person out (POSTed from the account menu's Sign out) and where people are invited (the menu's
@@ -2019,8 +2024,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
     return Boolean(h?.status?.available && h?.liveness?.alive);
   };
-  // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
-  if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
+  // A local socket (and the agent listener beside it) skips the door, so without one this Studio refuses both.
+  if (cfg.localSocket && !cfg.door) throw new Error(LOCAL_SOCKET_REFUSED);
   if (cfg.agentPort && !cfg.localSocket) throw new Error("an agent port is configured without a local socket: refusing to start");
   if (cfg.agentPort && cfg.agentPort === cfg.port) throw new Error("the agent port can't be the ingress port: refusing to start");
   const door = async (req) => {
@@ -2843,7 +2848,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const url = new URL(req.url, "http://x");
-    // What this machine lets an agent do, so a check can tell "not here yet" from "the app failed".
+    // What this machine offers an agent, so a check can tell "not here yet" from "the app failed". entry: whether it has an agent port for
+    // the links below. apps: whether this Studio serves its apps to an agent, which it doesn't yet, door or not: the apps runtime admits a
+    // request only through the door (or, with none, its loopback gate as the owner), neither carries an agent's seat, and sdkProxy forwards
+    // no agent's request. So false, matching what an app request from an agent gets.
     if (url.pathname === "/api/studio/agent" && req.method === "GET") return json(res, 200, { ok: true, seat, apps: false, entry: Boolean(cfg.agentPort) });
     if (url.pathname === "/api/studio/agent-entry" && req.method === "POST") {
       const bad = requestGuard(req, cfg, { write: true });
@@ -2941,8 +2949,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
-    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it.
-    if (theDoor) {
+    // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it,
+    // and the local socket's requests skip it: only processes on this machine running as this user reach that socket (0600, in a 0700
+    // folder), and they come with no sign-in; such a request is admitted with no person of its own.
+    if (theDoor && !fromLocalSocket(req)) {
       const principal = await admitHttp(theDoor, req, res, doorMs);
       if (!principal) return;
       req.openrigPrincipal = principal;
@@ -3798,8 +3808,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // An agent opens apps over plain requests only: no terminal, no Herdr socket, no shell.
     if (isAgentRequest(req)) { try { socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"); } catch { socket.destroy(); } return; }
     if (!(await door(req))) { try { socket.end(`HTTP/1.1 403 Forbidden\r\n${req.openrigRefusal ? `x-openrig-refused: ${req.openrigRefusal}\r\n` : ""}connection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } return; }
-    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession).
-    if (theDoor) {
+    // Every live connection goes through the door too, and stays open only while the principal's sign-in lasts (holdSession); the local
+    // socket's skip it, as its requests do.
+    if (theDoor && !fromLocalSocket(req)) {
       const principal = await admitUpgrade(theDoor, req, socket, head, doorMs);
       if (!principal) return;
       if (!holdSession(socket, principal)) return refuseSocket(socket, "403 Forbidden");
@@ -4418,6 +4429,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const configFile = arg("--config", "studio-ui.json");
   // A config this Studio can't run (a sign-in configured, a malformed key) stops it with one plain line, not a stack.
   let cfg; try { cfg = loadConfig(configFile); } catch (e) { console.error(`studio-ui: ${/** @type {any} */ (e)?.message ?? e}`); process.exit(1); }
+  // The local socket's folder, checked (or made) before anything listens; one that can't be used stops it with one plain line too.
+  /** @param {string} sock */
+  const localSocketReady = (sock) => { try { return prepareLocalSocket(sock); } catch (e) { console.error(`studio-ui: ${/** @type {any} */ (e)?.message ?? e}`); process.exit(1); } };
+  if (cfg.localSocket) localSocketReady(cfg.localSocket);
   let files = null;
   /** @type {((roots: Record<string, string>) => void) | null} */ let restartFiles = null;
   // studio-host listens on a unix socket in a private 0700 folder, never a port (filesTarget): loopback isn't a boundary when another
@@ -4427,7 +4442,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   if (cfg.appsRoot && Object.keys(cfg.roots).length) {
     let where; try { where = filesTarget(cfg); } catch (e) { console.error(`studio-ui: ${e.message}`); process.exit(1); }
     if (!studioHostTakesSocket(cfg.appsRoot)) console.error("studio-ui: this Apps' studio-host can't listen on a private socket (Apps 0.2.100 and later can), so Files is off");
-    else if (cfg.localSocket) { prepareLocalSocket(cfg.localSocket); filesSock = where.socket; }
+    else if (cfg.localSocket) { localSocketReady(cfg.localSocket); filesSock = where.socket; }
     else { try { prepareLocalSocket(where.socket); filesSock = where.socket; } catch (e) { console.error(`studio-ui: Files is off: ${e.message}`); } }
   }
   if (filesSock) {
@@ -4461,7 +4476,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const server = attachHost(studioServer(), tcp);
   // A local page on the unix socket only. Every request on it is local, set here and only here.
   if (cfg.localSocket) {
-    prepareLocalSocket(cfg.localSocket);
+    localSocketReady(cfg.localSocket);
     const asLocalSocket = (fn) => asLocal((req, ...rest) => { req.openrigLocalSocket = true; return fn(req, ...rest); });
     const local = attachHost(studioServer(), Object.assign(asLocalSocket(handler), { upgrade: asLocalSocket(handler.upgrade), door: async () => true }));
     local.listen(cfg.localSocket, () => { try { fs.chmodSync(cfg.localSocket, 0o600); } catch { /* the folder is 0700 either way */ } console.log(`studio-ui: local page on ${cfg.localSocket}`); });

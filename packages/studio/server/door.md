@@ -39,6 +39,8 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `invite` | Optional. Where people are invited: an https URL or a path on Studio's own address. With it, the account menu offers **Invite people**, and People's Invite people opens it too. |
 | `doorTimeoutMs` | Optional. How long your door may take to decide a request, in milliseconds: a whole number from 500 to 30000. Without it, 2000 (see **Fail closed** below). |
 | `pressDuties` | Optional. `false` turns off this Studio's own Press duties (its scheduled posts and front page). Set it on a Studio whose Press duties another Studio on the same machine performs, so the posts aren't made twice. Without it, or `true`, this Studio performs them as usual. |
+| `localSocket` | Optional. Studio's local socket, for agents and scripts on this computer (see **The local socket and the agent port** below): an absolute path of at most 103 bytes, with no control characters, inside the home folder of the user OpenRig runs as. Studio makes the socket's folder (its parent must exist) or checks it: a real folder that user owns, mode 0700, with no folder above it writable by another user. The socket itself is 0600. |
+| `agentPort` | Optional, and only with `localSocket`. A loopback port from 1024 to 65535 where an agent on this computer opens the link it was given over the local socket. Never the UI's `port` or one of its `previews`; Studio's own ports are chosen around it. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
@@ -88,7 +90,7 @@ export default async function install(ctx) {
   bound is the UI host's, the public entry; on the SDK's own loopback port a door that never answers leaves that request
   waiting.
 - **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
-  supervisor must always be able to ask.
+  supervisor must always be able to ask, and requests on the local socket (below).
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
   `next` stay on the answer the UI host sends, so set or renew your cookie there.
 - **Check that a change came from your own pages.** Server hooks replace the SDK's loopback gate, so a door that admits
@@ -191,6 +193,26 @@ ending a preview at a sign-out would need a list of ended sign-ins that the slot
 gives one (your door's name for it, which your tunnel brings to the slot's port), else at the slot's loopback address or
 the owner's Tailscale Serve address for its port. From one of your `origins` with none of those, Apps says that previews
 open only on the computer that runs them.
+
+### The local socket and the agent port
+
+Agents and scripts running on this computer have no sign-in of their own. Behind a door, two listeners let them reach Studio
+without one. Both are only for a Studio behind a door: the environment file always names one, and a Studio config
+(`studio-ui.json`) that names a `localSocket` without a `door` doesn't start. Without a door, Studio's own port already answers
+only this computer, so there's no sign-in to skip.
+
+- **The local socket** (`localSocket`). Only processes on this computer running as the user OpenRig runs as can reach it: the
+  socket is 0600, in a folder that is 0700. So its requests and live connections skip your door. They come with no principal, so
+  they act as no person, as a principal that names no registered person does (above). The digests skill's scripts read and write
+  Studio here, since your door answers Studio's TCP port.
+- **An agent on the local socket** names itself with `x-openrig-session`: its seat, which Core must report running on this
+  computer. `GET /api/studio/agent` answers what this Studio offers it, `{ ok, seat, apps, entry }`. `entry` is `true` when an
+  agent port is set, and then `POST /api/studio/agent-entry` with `{ "app": "<id>" }` (and Studio's own `Origin`) makes a link to one of the apps on the agent
+  port, usable once within a minute. `apps` says whether this Studio serves its apps to an agent; it is `false` for now, since the
+  apps runtime admits requests only through your door and nothing carries an agent's seat to it.
+- **The agent port** (`agentPort`) listens on 127.0.0.1 only and answers only at `127.0.0.1:<agentPort>`. Any process on this
+  computer can reach a loopback port, another user's included, so the port serves nothing without a link: opening one sets a
+  cookie for this port alone, good for 30 minutes.
 
 ### No shell Terminal behind a door
 
