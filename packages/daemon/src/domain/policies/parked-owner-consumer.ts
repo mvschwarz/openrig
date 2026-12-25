@@ -124,6 +124,37 @@ export const PARKED_OWNER_EVALUATE_SITE = "parked_owner.evaluate";
 /** A seat that just handed work off or asked a person has only started waiting (#1933): its first reminder waits
  *  until its arbitrated waiting state has been unchanged this long. A seat at a prompt gets no grace. */
 export const PARKED_OWNER_IDLE_GRACE_MS = 5 * 60_000;
+/** #5218: the waiting grace's ceiling. The grace runs from the seat's last arbitrated change, which a redrawing pane or a
+ *  flapping rung can restart every few minutes, so on its own it could hold a reminder back indefinitely. Counted from the
+ *  first recorded waiting-grace skip of the seat's current run of them, it can't slide. */
+export const PARKED_OWNER_WAITING_GRACE_CEILING_MS = 3 * PARKED_OWNER_IDLE_GRACE_MS;
+
+/** When the seat's current run of recorded waiting-grace skips began, from the job's history (newest first), or null when
+ *  there is none. A run breaks where the seat went one grace without such a skip: it worked, or nothing was deferred. */
+export function waitingGraceRunStart(recent: readonly WatchdogHistoryEntry[], seat: string, nowMs: number): number | null {
+  let start: number | null = null;
+  let after = nowMs;
+  for (const e of recent) {
+    const skipped = e.evaluationNotes?.["skippedSeats"];
+    if (!Array.isArray(skipped) || !skipped.some((s) => s?.seat === seat && s?.why === "waiting-grace")) continue;
+    const at = Date.parse(e.evaluatedAt);
+    // A skip dated after now (the wall clock stepped back) can't start the run: it would extend the grace by the step.
+    if (!Number.isFinite(at) || at > nowMs) continue;
+    if (after - at > PARKED_OWNER_IDLE_GRACE_MS) break;
+    start = at;
+    after = at;
+  }
+  return start;
+}
+/** The scheduler evaluates a job at most once per tick of this length (watchdog-scheduler.ts), whatever its interval. */
+const SCHEDULER_TICK_MS = 1000;
+/** How many of the job's history rows the waiting grace reads: one is recorded per tick, so enough to span the ceiling
+ *  at the job's interval, and never fewer than the 25 its other readers use. An interval shorter than the scheduler's
+ *  tick, zero or negative (a scan interval only has to be finite) records one row a tick, so it's read as the tick. */
+export function waitingGraceHistoryRows(intervalSeconds: number): number {
+  const tickMs = Math.max(SCHEDULER_TICK_MS, Number.isFinite(intervalSeconds) ? intervalSeconds * 1000 : 0);
+  return Math.max(25, Math.ceil(PARKED_OWNER_WAITING_GRACE_CEILING_MS / tickMs) + 2);
+}
 /** How long a delivered reminder's rows may stay pending and unclaimed, with the seat idle and nothing changed, before
  *  someone who can act is told. */
 export const PARKED_OWNER_ESCALATE_AFTER_MS = 15 * 60_000;
@@ -330,6 +361,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
         // Missing telemetry or note writes cannot prevent a current input attempt.
         let recent: WatchdogHistoryEntry[] = [];
         try { recent = deps.history.listForJob(job.jobId, 25); } catch { /* telemetry is not admission */ }
+        // #5218: the waiting grace's run is read over the whole ceiling, which at a short interval is more than 25 ticks.
+        // The other readers keep the 25 rows above. A job with a scan interval runs on that (watchdog-due.ts), so it's the tick.
+        let graceHistory = recent;
+        const graceRows = waitingGraceHistoryRows(job.scanIntervalSeconds ?? job.intervalSeconds);
+        if (graceRows > 25) {
+          try { graceHistory = deps.history.listForJob(job.jobId, graceRows); } catch { /* telemetry is not admission */ }
+        }
         const latestRows = new Set<string>();
         for (const e of recent) {
           if (e.outcome === "skipped" || e.outcome === "terminal" || !e.deliveryStatus) continue;
@@ -364,12 +402,12 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             }
           } catch { /* reporting failure is not permission to lose the next message */ }
         }
-        return { d, recent };
+        return { d, recent, graceHistory };
       });
       if (!start) {
         return { action: "skip", reason: "indeterminate-not-parked", notes: { rig: rigName } };
       }
-      const { d, recent } = start;
+      const { d, recent, graceHistory } = start;
 
       // The owner's minimum interval runs from its newest reminder that was typed and sent (the transport accepted the
       // submit, whether or not the screen confirmed it) to the occupant running as that owner now, timed from when that
@@ -540,9 +578,14 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             // how long its waiting state has been unchanged; with no start known, the reminder goes as before. A seat at a
             // prompt gets no grace: this attempt's refusal is what alerts whoever can clear the prompt.
             // Unknown activity does not establish a recent idle handoff, so it gets no waiting-state grace.
+            // #5218: and only once: past the ceiling from the first skip of its current run, the reminder goes however
+            // recently the waiting state last changed.
             const waitingSince = seat.activity.since ? Date.parse(seat.activity.since) : Number.NaN;
+            const nowMs = deps.now?.() ?? Date.now();
+            const runStart = waitingGraceRunStart(graceHistory, seat.sessionName, nowMs);
             if (seat.parked === true && seat.activity.needsInput.count === 0 && Number.isFinite(waitingSince)
-              && (deps.now?.() ?? Date.now()) - waitingSince < PARKED_OWNER_IDLE_GRACE_MS) {
+              && nowMs - waitingSince < PARKED_OWNER_IDLE_GRACE_MS
+              && (runStart === null || nowMs - runStart < PARKED_OWNER_WAITING_GRACE_CEILING_MS)) {
               skipped.push({ seat: seat.sessionName, why: "waiting-grace" });
               return undefined;
             }

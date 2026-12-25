@@ -117,6 +117,140 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
   });
 
+  it("#5218: a working read doesn't retire the finding for an unmoved claim; unanswered, it moves once, and a note closes it", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    expect(finding).toMatchObject({ destinationSession: "worker@r" });
+    // A working read with no queue change (a redrawing pane, a short burst) isn't evidence the claimed work moved.
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    expect(repo.getById(row.qitemId)!.pickup).toEqual({ state: "working" });
+    const working = await sweep();
+    expect(working.findings).not.toContainEqual(expect.objectContaining({ findingQitemId: finding!.qitemId, action: "closed" }));
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending" });
+    // Idle again and unanswered past the bound: the same recovery moves once to the parent route; no second finding opens.
+    activity = { activity: "idle", needsInput: { count: 0, reason: null } };
+    ageFinding(finding!.qitemId, 31);
+    await sweep();
+    const [moved] = open(await findingsFor(row.qitemId));
+    expect(moved).toMatchObject({ destinationSession: "orch@r", handedOffFrom: finding!.qitemId });
+    expect(open(await findingsFor(row.qitemId))).toHaveLength(1);
+    // The owner's note on the row is the answer: the finding closes on the next pass.
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "still on it" });
+    await sweep();
+    expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
+  });
+
+  it("#5218: a heartbeat on the row after the finding opened also closes it on a working read", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    db.prepare("UPDATE queue_items SET last_heartbeat = ? WHERE qitem_id = ?").run(new Date(Date.now() + 1_000).toISOString(), row.qitemId);
+    await sweep();
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "done" });
+  });
+
+  it("#5218: a row transition older than the finding but dated after it (a clock that stepped back) doesn't close it", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    // The row's own transitions all came before the finding's first one, but a backward clock step left them dated later.
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(new Date(Date.now() + 60_000).toISOString(), row.qitemId);
+    activity = { activity: "working", needsInput: { count: 0, reason: null } };
+    await sweep();
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending" });
+  });
+
+  /** The row's current claim, stalled: claimed `minutes` ago with no change since (its transitions keep their order). */
+  const stallCurrentClaim = (qitemId: string, minutes = 60) => {
+    db.prepare("UPDATE queue_items SET claimed_at = ? WHERE qitem_id = ?").run(minutesAgo(minutes), qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(minutesAgo(minutes), qitemId);
+  };
+  const idle = () => { activity = { activity: "idle", needsInput: { count: 0, reason: null } }; };
+  const working = () => { activity = { activity: "working", needsInput: { count: 0, reason: null } }; };
+
+  it("#5218: a finding its parent closed after the item was claimed again doesn't cover the new claim's stall", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [first] = open(await findingsFor(row.qitemId));
+    working();
+    await sweep(); // the claim hasn't moved: the finding stays open
+    idle();
+    ageFinding(first!.qitemId, 31);
+    await sweep();
+    const [atParent] = open(await findingsFor(row.qitemId));
+    expect(atParent).toMatchObject({ destinationSession: "orch@r", handedOffFrom: first!.qitemId });
+    // The owner releases the item and claims it again; then the parent closes the old claim's finding.
+    repo.unclaim(row.qitemId, "worker@r", "starting over");
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    await repo.update({ qitemId: atParent!.qitemId, actorSession: "orch@r", state: "done", closureReason: "no-follow-on", transitionNote: "seen" });
+    // The new claim stalls, with no change on the row since.
+    stallCurrentClaim(row.qitemId);
+    const result = await sweep();
+    const fresh = open(await findingsFor(row.qitemId));
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toMatchObject({ destinationSession: "worker@r" });
+    expect([first!.qitemId, atParent!.qitemId]).not.toContain(fresh[0]!.qitemId);
+    expect(result.findings).toContainEqual(expect.objectContaining({ qitemId: row.qitemId, findingQitemId: fresh[0]!.qitemId, action: "created" }));
+  });
+
+  it("#5218: a finding the sweep closed once the claim moved doesn't cover the next claim's stall either", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [first] = open(await findingsFor(row.qitemId));
+    working();
+    await sweep(); // the claim hasn't moved: the finding stays open
+    expect(repo.getById(first!.qitemId)).toMatchObject({ state: "pending" });
+    // The owner releases the item and claims it again: the fresh claim isn't stalled, so the next pass closes the finding.
+    repo.unclaim(row.qitemId, "worker@r", "starting over");
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    idle();
+    await sweep();
+    expect(repo.getById(first!.qitemId)).toMatchObject({ state: "done" });
+    // The new claim stalls, with no change on the row since.
+    stallCurrentClaim(row.qitemId);
+    await sweep();
+    const fresh = open(await findingsFor(row.qitemId));
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toMatchObject({ destinationSession: "worker@r" });
+    expect(fresh[0]!.qitemId).not.toBe(first!.qitemId);
+  });
+
+  it("#5218: a failed wake's finding, closed once the item was claimed, doesn't cover that claim's stall", async () => {
+    const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work", nudge: false });
+    db.prepare("UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = 'failed:tmux session not found' WHERE qitem_id = ?")
+      .run(minutesAgo(5), row.qitemId);
+    await sweep();
+    const [wake] = open(await findingsFor(row.qitemId));
+    expect(wake!.tags).toContain(`stuck-sweep:undelivered-wake:${row.qitemId}`);
+    // The owner claims the item: the next pass closes the failed wake's finding, after that claim.
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    await sweep();
+    expect(repo.getById(wake!.qitemId)).toMatchObject({ state: "done" });
+    // The claim stalls, with no change on the item since.
+    stallCurrentClaim(row.qitemId);
+    await sweep();
+    const fresh = open(await findingsFor(row.qitemId));
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]).toMatchObject({ destinationSession: "worker@r" });
+    expect(fresh[0]!.tags).toContain(`stuck-sweep:stalled-after-claim:${row.qitemId}`);
+  });
+
+  it("#5218: with no new claim, a finding its parent closed still covers the claim it was about", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [first] = open(await findingsFor(row.qitemId));
+    ageFinding(first!.qitemId, 31);
+    await sweep();
+    const [atParent] = open(await findingsFor(row.qitemId));
+    expect(atParent).toMatchObject({ destinationSession: "orch@r" });
+    await repo.update({ qitemId: atParent!.qitemId, actorSession: "orch@r", state: "done", closureReason: "no-follow-on", transitionNote: "seen" });
+    // The same claim is still stalled: the parent's disposition stands, and nothing new is made.
+    await sweep();
+    expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
+  });
+
   it("claiming a finding does not hide an unanswered task after the bound", async () => {
     const row = await stalledClaim();
     await sweep();
