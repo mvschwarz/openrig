@@ -587,18 +587,30 @@ export const sliceRank = (/** @type {any} */ s) => {
   const w = whereWords(s);
   return s.run?.stuck || s.run?.needsYou ? 0 : w === "Proven" || w === "Done" ? 3 : s.run?.open ? 1 : 2;
 };
+/** The slice table's proof column in a person's words: its heading "Proven", taught once in the heading's title; each slice "Proven" (every
+ *  promise has its proof), "Changed" (its words changed, so its proof can't count yet) or "Not yet", never a count, "unknown" or a blank. */
+export const PROVEN_WORDS = Object.freeze({
+  head: "Proven", teach: "Proven: every promise this slice makes has its proof. Changed: its words changed, so its proof needs another look.",
+  proven: "Proven", changed: "Changed", notYet: "Not yet",
+  of: (/** @type {any} */ s) => {
+    const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
+    if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
+    if (c?.stage?.key === "unknown" && /\bchanged\b/.test(String(c.stage.why ?? ""))) return PROVEN_WORDS.changed;
+    return PROVEN_WORDS.notYet;
+  },
+});
 /** A mission's slices as a table: slice | owner | where it is | next step and who it waits on | proof | last movement. Every name links. */
 export function sliceTable(d, ctx, named = missionNames(d)) {
   const m = d.mission, slices = [...(d.slices ?? [])].filter((s) => !s.proposed).sort((a, b) => sliceRank(a) - sliceRank(b));
   if (!slices.length) return html`<p class="sub">No slices yet.</p>`;
-  const proof = (/** @type {any} */ s) => (s.scope ? (s.scope.total ? `${s.scope.paired} of ${s.scope.total}` : "—") : s.total ? `${s.proven ?? 0} of ${s.total}` : "—");
+  const proof = (/** @type {any} */ s) => PROVEN_WORDS.of(s);
   const owner = (/** @type {any} */ s) => (s.run?.owner?.kind === "agent" ? whoHtml(s.run.owner, named) : s.run?.owner?.name ? s.run.owner.name : s.run?.noOne ? html`<span class="wk-warnw">No one on this</span>` : html`<span class="muted">—</span>`);
   // The next step sits under the slice's name (at a laptop's width six columns crushed every cell): the item, then who it waits on.
   const next = (/** @type {any} */ s) => { const n = s.run?.next; if (!n) return "";
     const who = n.blockedOn ? html`waits on ${waitsHtml(n.blockedOn, ctx, named)}` : n.who ? html`waits on ${n.who.kind === "you" ? "you" : whoHtml(n.who, named)}` : "";
     return html`<span class="wk-snext" title=${String(n.title ?? "")}><span class="lab">Next</span> <a class="wk-snextl" href="${ctx.href({ item: n.id })}">${titleHtml(n.title)}</a>${who ? html` <span class="sub" style="display:inline">· ${who}</span>` : ""}</span>`; };
   const tone = (/** @type {string} */ w) => (w === "Stuck" ? "bad" : w === "Proven" ? "ok" : w === "Paused" || w === "Awaiting proof" ? "wait" : w === "Not known" ? "muted" : "");
-  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof">Proof</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
+  return html`<div class="card tblw wk-slicesw"><table class="tbl wk-slices"><thead><tr><th>Slice</th><th class="wk-c-where">Where</th><th class="wk-c-owner">Owner</th><th class="wk-c-proof" title=${PROVEN_WORDS.teach}>${PROVEN_WORDS.head}</th><th class="wk-c-moved">Moved</th></tr></thead><tbody>${
     repeat(slices, (s) => s.key, (s) => { const w = whereWords(s);
       return html`<tr data-slice=${s.key}><td><a class="lnk wk-sname" href="${missionHref(ctx, m, { slice: s.key })}">${sliceName(s.title)}</a>${
         s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class="wk-c-proof">${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
