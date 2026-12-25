@@ -777,10 +777,36 @@ function walkToMission(root: string, slicePath: string): string | null {
 
 export { tryClaimSliceNN } from "./slice-claims.js";
 
+/** Every slice folder in the mission (slices/ and closed/) whose contract file declares an ID. */
+export function authoredSliceIds(missionAbsPath: string): Array<{ ref: string; id: string }> {
+  const out: Array<{ ref: string; id: string }> = [];
+  for (const subdir of ["slices", "closed"]) {
+    const root = path.join(missionAbsPath, subdir);
+    if (!fs.existsSync(root)) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !SLICE_DIRNAME_RE.test(entry.name)) continue;
+      const nodeFile = resolveNodeFile(path.join(root, entry.name));
+      const id = nodeFile ? pickIdFromFrontmatter(readFrontmatter(nodeFile)) : null;
+      if (id) out.push({ ref: `${subdir}/${entry.name}`, id });
+    }
+  }
+  return out;
+}
+
 /** Find the next available NN for a mission's slices/ folder. Scans
- *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2). */
+ *  BOTH slices/ AND closed/, including ordinal claims, so numbers are never reused (§3.2).
+ *  A slice's ID is `<mission id>.<NN>` but a sibling's authored ID need not match its folder
+ *  number, so the numbers already used in IDs count too. */
 export function nextSliceNN(missionAbsPath: string): number {
   let max = 0;
+  const missionNode = resolveNodeFile(missionAbsPath);
+  const missionId = missionNode ? pickIdFromFrontmatter(readFrontmatter(missionNode)) : null;
+  for (const { id } of authoredSliceIds(missionAbsPath)) {
+    const tail = /\.(\d+)$/.exec(id)?.[1];
+    // With no authored mission ID yet, any sibling's number counts.
+    if (!tail || (missionId && id !== `${missionId}.${tail}`)) continue;
+    max = Math.max(max, Number(tail));
+  }
   for (const subdir of ["slices", "closed"]) {
     const root = path.join(missionAbsPath, subdir);
     if (!fs.existsSync(root)) continue;

@@ -34,7 +34,9 @@ export type FindingKind =
   | "shadowed_node_file"
   // Another mission has a slice folder of the same name, which the slice list and the name-only routes
   // hide. Advisory (low severity): renaming is the person's call.
-  | "slice_name_shared";
+  | "slice_name_shared"
+  // Two slices of one mission declare the same ID. Advisory (low severity): the tool never changes an ID.
+  | "slice_id_shared";
 
 export interface AuditFinding {
   kind: FindingKind;

@@ -441,4 +441,49 @@ describe("public slice creation ordinal claims", () => {
     }
     expect(successful([await create("retry")])[0]!.id).toBe("OPR.0.3.2.2");
   });
+
+  // A sibling's authored ID need not match its folder number.
+  function sibling(folder: string, id: string, missionDir: string = mission) {
+    const dir = path.join(missionDir, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "README.md"), `---\nid: ${id}\n---\n# sibling\n`);
+  }
+
+  it.each(["slices", "closed"])("an ID ahead of its folder number under %s/ is not reused", async (bucket) => {
+    sibling(`${bucket}/02-ahead`, "OPR.0.3.2.3");
+    const slice = successful([await create("next")])[0]!;
+    expect(slice.name).toBe("04-next");
+    expect(slice.id).toBe("OPR.0.3.2.4");
+  });
+
+  it("creates running at once all pass an ID ahead of its folder number", async () => {
+    sibling("slices/02-ahead", "OPR.0.3.2.4");
+    const results = await Promise.all(Array.from({ length: 4 }, (_, index) => create(`at-once-${index}`)));
+    const slices = successful(results);
+    expect(slices.map((slice) => slice.id).sort())
+      .toEqual(["OPR.0.3.2.5", "OPR.0.3.2.6", "OPR.0.3.2.7", "OPR.0.3.2.8"]);
+    for (const slice of slices) expect(Number(slice.name.split("-")[0])).toBe(Number(slice.id.split(".").pop()));
+  }, batchesTimeout(1));
+
+  it("an ID that belongs to another mission does not move the number", async () => {
+    sibling("slices/02-moved-in", "OPR.0.3.9.40");
+    expect(successful([await create("next")])[0]!.id).toBe("OPR.0.3.2.3");
+  });
+
+  it("a move into a mission with an ID ahead of its folder number does not reuse it", () => {
+    const destination = path.join(workspace, "missions", "release-0.3.3");
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(path.join(destination, "README.md"), "---\nid: OPR.0.3.3\n---\n# destination\n");
+    sibling("slices/01-ahead", "OPR.0.3.3.2", destination);
+    execFileSync("git", ["-C", root, "add", "internal-docs"], { env: ownedEnv });
+    execFileSync("git", [
+      "-C", root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base",
+    ], { env: ownedEnv });
+    const stdout = execFileSync(process.execPath, [
+      fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+      "scope", "slice", "move", "01-existing", "release-0.3.3", "--mission", "release-0.3.2",
+      "--workspace", workspace, "--json",
+    ], { env: ownedEnv, encoding: "utf8", timeout: CREATE_LIMIT_MS });
+    expect(JSON.parse(stdout).moved.to).toMatchObject({ name: "03-existing", id: "OPR.0.3.3.3" });
+  });
 });
