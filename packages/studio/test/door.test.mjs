@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, doorLinkOf, viewerOf, holdSession, holdResponse, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
+import { createHost, attachHost, loadConfig, loadDoor, checkDoorFile, doorOf, doorLinkOf, doorTimeoutOf, viewerOf, holdSession, holdResponse, registeredApps, principalPerson, signinCurrent, DOOR_CREDENTIALS, NO_SHELL, DOOR_TIMEOUT_MS } from "../server/host.mjs";
 import { loadServerHooks } from "@openrig/studio/tools/server-hooks.mjs";
 
 const HOST = fileURLToPath(new URL("../server/host.mjs", import.meta.url));
@@ -518,6 +518,19 @@ test("loadConfig reads door and noShell; without them, nothing changes", () => {
   assert.deepEqual([at({}).door, at({}).noShell], [null, false]);
   assert.deepEqual([at({ door, noShell: true }).door, at({ door, noShell: true }).noShell], [door, true]);
   assert.throws(() => at({ door: "relative.mjs" }), /absolute path/);
+});
+
+test("loadConfig reads doorTimeoutMs (a whole number of ms from 500 to 30000) and pressDuties: false; otherwise the defaults", () => {
+  for (const ok of [500, 2000, 30000]) assert.equal(doorTimeoutOf(ok), ok);
+  for (const bad of [undefined, null, 0, 499, 30001, 1500.5, "2000", -1, Infinity]) assert.equal(doorTimeoutOf(bad), null, String(bad));
+  const d = tmp();
+  const at = (c) => { const f = path.join(d, "c.json"); fs.writeFileSync(f, JSON.stringify({ port: 0, ...c })); return loadConfig(f, { HOME: d }); };
+  assert.equal(at({}).doorTimeoutMs, null);
+  assert.equal(at({ doorTimeoutMs: 8000 }).doorTimeoutMs, 8000);
+  assert.equal(at({ doorTimeoutMs: 100 }).doorTimeoutMs, null);
+  assert.equal(at({}).pressDuties, undefined);
+  assert.equal(at({ pressDuties: false }).pressDuties, false);
+  assert.equal(at({ pressDuties: true }).pressDuties, undefined);
 });
 
 test("behind a door, who is viewing is the admitted person: their email, and Core's name for the person the door named; never the owner", async (t) => {

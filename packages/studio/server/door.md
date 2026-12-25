@@ -37,6 +37,8 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
 | `signOut` | Optional. Where your door signs a person out: a path on Studio's own address (`"/…"`, never `"//…"`) or an https URL. With it, the account menu offers **Sign out** (see below). Without it, there is no Sign out. |
 | `invite` | Optional. Where people are invited: an https URL or a path on Studio's own address. With it, the account menu offers **Invite people**, and People's Invite people opens it too. |
+| `doorTimeoutMs` | Optional. How long your door may take to decide a request, in milliseconds: a whole number from 500 to 30000. Without it, 2000 (see **Fail closed** below). |
+| `pressDuties` | Optional. `false` turns off this Studio's own Press duties (its scheduled posts and front page). Set it on a Studio whose Press duties another Studio on the same machine performs, so the posts aren't made twice. Without it, or `true`, this Studio performs them as usual. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
@@ -81,9 +83,10 @@ export default async function install(ctx) {
 
 - **Admit** by calling `next(principal)` with an object. `next()` or `next(null)` admits no one: `403`.
 - **Refuse or redirect** by answering yourself: write the response (a `302` to your sign-in, a `401`) or end the socket.
-- **Fail closed.** If admission throws, rejects, or neither admits nor answers within 2 seconds, the request gets `503`
-  and the upgrade a `503` and a closed socket. Nothing is served on a failure. The 2-second bound is the UI host's, the
-  public entry; on the SDK's own loopback port a door that never answers leaves that request waiting.
+- **Fail closed.** If admission throws, rejects, or neither admits nor answers within 2 seconds (or the environment file's
+  `doorTimeoutMs`), the request gets `503` and the upgrade a `503` and a closed socket. Nothing is served on a failure. The
+  bound is the UI host's, the public entry; on the SDK's own loopback port a door that never answers leaves that request
+  waiting.
 - **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
   supervisor must always be able to ask.
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling

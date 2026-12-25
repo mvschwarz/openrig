@@ -311,6 +311,8 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
     // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
     door: doorOf(c.door),
+    // How long the door may take to decide (doorTimeoutOf): a whole number of milliseconds from 500 to 30000; null, DOOR_TIMEOUT_MS.
+    doorTimeoutMs: doorTimeoutOf(c.doorTimeoutMs),
     // Behind a door: where the door signs a person out (POSTed from the account menu's Sign out) and where people are invited (the menu's
     // Invite people). Each a same-origin path or an https URL (doorLinkOf); unset or unusable, the menu leaves that item out.
     signOut: doorLinkOf(c.signOut),
@@ -399,6 +401,11 @@ export function funnelExposure(funnel, ports) {
 
 /** How long admission may take before the request is refused with 503 (it never passes on a timeout). */
 export const DOOR_TIMEOUT_MS = 2000;
+/** The door timeout a config may set (Core's environment file checks the same range): a whole number of milliseconds from 500 to
+ *  30000, else null and DOOR_TIMEOUT_MS applies. */
+export function doorTimeoutOf(v) {
+  return Number.isInteger(v) && v >= 500 && v <= 30000 ? v : null;
+}
 /** The door's path from config: an absolute path, or null when none is named. Anything else refuses to start. */
 export function doorOf(v) {
   if (v === undefined || v === null) return null;

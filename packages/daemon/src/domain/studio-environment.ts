@@ -31,9 +31,18 @@ export interface StudioEnvironment {
   signOut?: string;
   /** Where people are invited, for the account menu's Invite people: an https URL or a path on the Studio's own origin. */
   invite?: string;
+  /** How long the door may take to decide a request before the UI refuses it with 503, in milliseconds: a whole number from
+   *  DOOR_TIMEOUT_MIN_MS to DOOR_TIMEOUT_MAX_MS. Absent, the UI's own bound (2 seconds). */
+  doorTimeoutMs?: number;
+  /** false: this Studio leaves its Press duties (the scheduled posts and the front page) alone, because another Studio on the same
+   *  machine performs them. Absent, the UI's default: it performs them. */
+  pressDuties?: boolean;
 }
 
-export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network", "signOut", "invite"] as const;
+export const STUDIO_ENVIRONMENT_KEYS = ["door", "port", "origins", "previews", "account", "machinePage", "network", "signOut", "invite", "doorTimeoutMs", "pressDuties"] as const;
+/** The door timeout a file may set, in milliseconds. */
+export const DOOR_TIMEOUT_MIN_MS = 500;
+export const DOOR_TIMEOUT_MAX_MS = 30_000;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNSET = 'rig config set studio.environment_file ""';
 
@@ -153,6 +162,17 @@ export async function readStudioEnvironment(file: string, { uid = process.getuid
     const link = doorLink(raw[key]);
     if (!link) throw off(`has a ${key} that isn't a path on the Studio's own address ("/…") or an https URL`);
     env[key] = link;
+  }
+  if (raw.doorTimeoutMs !== undefined) {
+    const ms = raw.doorTimeoutMs;
+    if (!Number.isInteger(ms) || (ms as number) < DOOR_TIMEOUT_MIN_MS || (ms as number) > DOOR_TIMEOUT_MAX_MS) {
+      throw off(`has a doorTimeoutMs that isn't a whole number of milliseconds from ${DOOR_TIMEOUT_MIN_MS} to ${DOOR_TIMEOUT_MAX_MS}`);
+    }
+    env.doorTimeoutMs = ms as number;
+  }
+  if (raw.pressDuties !== undefined) {
+    if (typeof raw.pressDuties !== "boolean") throw off("has a pressDuties that isn't true or false");
+    env.pressDuties = raw.pressDuties;
   }
   return env;
 }
