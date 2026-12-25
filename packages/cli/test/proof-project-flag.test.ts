@@ -4,7 +4,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
 let readExtra: Record<string, unknown> = {};
 let readFailure: { status: number; data: Record<string, unknown> } | null = null;
-vi.mock("../src/client.js", () => ({
+vi.mock("../src/client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/client.js")>()),
   DaemonClient: class {
     async get(url: string) {
       calls.push({ method: "GET", url });
