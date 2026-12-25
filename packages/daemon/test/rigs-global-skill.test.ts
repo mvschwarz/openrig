@@ -82,8 +82,17 @@ describe("the rigs skill installed globally", () => {
       expect(skill).toContain("Say in one clause what it does");
       expect(plugin).toContain("Say in one clause what it does");
       expect(skill).toContain("Leave setup's router-line question out of that message");
-      expect(skill).toContain("CLAUDE_CODE_OAUTH_TOKEN");
-      expect(skill).toContain("don't ask them to run `claude auth login`");
+      // The setup-token paragraph itself, wraps folded: the person restarts the daemon in their own terminal, and the agent never
+      // handles the token. Checked within that paragraph, so a stray line elsewhere can't satisfy it.
+      const start = skill.indexOf("**If they sign in to Claude with a setup token**");
+      expect(start, "the setup-token paragraph").toBeGreaterThan(-1);
+      const rest = skill.slice(start);
+      const end = rest.search(/\n- \*\*/);
+      const token = (end < 0 ? rest : rest.slice(0, end)).replace(/\s+/g, " ");
+      expect(token).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(token).toContain("don't ask them to run `claude auth login`");
+      expect(token).toContain("ask them to run `rig daemon stop` and then `rig daemon start` in their own terminal, where their token is set");
+      expect(token).toContain("You never handle the token yourself.");
     }
   });
 
