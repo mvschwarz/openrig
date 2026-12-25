@@ -766,7 +766,9 @@ filled-in command.
 Herdr can show a machine you reach over SSH beside your local one; see Herdr's machine-connection guide at
 [herdr.dev](https://herdr.dev). These steps were checked on December 14, 2026 with Herdr 0.9.5 on a Mac, OpenRig 0.7.32
 locally and one Linux machine over SSH with no Herdr server running. They haven't been rerun on a later version, so
-each step is as of that check. They assume Herdr and OpenRig are already installed locally.
+each step is as of that check. They assume Herdr and OpenRig are already installed locally. If `rig setup` reported
+Herdr at a path such as `~/.local/bin/herdr` rather than as `herdr`, add that directory to your local `PATH`, or use
+that path for `herdr` in steps 2 and 3.
 
 1. Check that `ssh workbox` works with a key, where `workbox` is the remote's name in your SSH config.
 2. On your local machine, in an interactive terminal, run `herdr machine add workbox`. In that check it offered to
