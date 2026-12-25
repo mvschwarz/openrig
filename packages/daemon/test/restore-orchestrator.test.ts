@@ -4936,6 +4936,27 @@ describe("RestoreOrchestrator", () => {
     expect(node0.error).toContain("--fresh");
   });
 
+  // A seat recreated after the snapshot runs under a new node id, the one its launch registers; its context, saved under that id, makes the
+  // fresh start good too, so it isn't marked as having none.
+  it("a seat recreated after the snapshot, with a context saved under its new node id, isn't marked as having none", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4d";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const podId = (db.prepare("SELECT pod_id FROM nodes WHERE id = ?").get(node.id) as { pod_id: string }).pod_id;
+    db.prepare("DELETE FROM nodes WHERE id = ?").run(node.id);
+    const live = rigRepo.addNode(snap.rigId, "dev.moved", { runtime: "claude-code", podId });
+    expect(live.id).not.toBe(node.id);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(live.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
+  });
+
   it("a full restore reports a recreated seat's current session to its owner", async () => {
     const { node: savedNode, snap, adapter } = seatWithoutStartupContext("claude-code", "00000000-0000-4000-8000-0000000f7e54");
     db.prepare("DELETE FROM nodes WHERE id = ?").run(savedNode.id);
