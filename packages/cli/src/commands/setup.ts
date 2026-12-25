@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
@@ -902,19 +902,26 @@ export function bashLoginProfile(home: string, exists: (p: string) => boolean): 
 }
 
 /** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
- *  rig's folder to the login profile, and write it only on the person's yes; with no yes, or no way to ask, print the line to
- *  add. A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
+ *  rig's folder to the login profile, and append it only on the person's yes; with no yes, or no way to ask, print the line to
+ *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
+ *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
 export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
-  writeFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void }): Promise<void> {
+  appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void }): Promise<void> {
   if (input.shell !== "bash") return;
   const profile = bashLoginProfile(input.home, input.exists);
-  const current = input.readFile(profile) ?? "";
-  if (current.split("\n").some((l) => l.includes(input.binDir) && /PATH/.test(l))) return;
   const line = `export PATH="${input.binDir.replace(/[\\$`"]/g, "\\$&")}:$PATH"`;
-  const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new terminal won't find yet. Add it to ${profile} so rig works in every new terminal? (y/N)`) : false;
+  const byHand = (why: string) => { input.say(`${why}, so it wasn't changed. To add it yourself, put this line in it:`); input.say(`  ${line}`); };
+  const read = input.readFile(profile);
+  if (read === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+  const current = read ?? "";
+  if (current.split("\n").some((l) => l.includes(input.binDir) && /PATH/.test(l))) return;
+  const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new login shell won't find yet. Add it to ${profile} so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`) : false;
   if (yes) {
-    input.writeFile(profile, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`);
-    input.say(`Added to ${profile}. New terminals find rig from now on.`);
+    try { input.appendFile(profile, `${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`); }
+    catch (e) { return byHand(`Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`); }
+    input.say(`Added this line to ${profile}:`);
+    input.say(`  ${line}`);
+    input.say("New login shells find rig from now on.");
     return;
   }
   input.say(`To add it yourself, put this line in ${profile}:`);
@@ -1074,7 +1081,22 @@ tmux scrollback:
       const doctorDeps = opts.dryRun ? undefined : buildDefaultDoctorDeps(deps);
       const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress, notice });
 
+      // A login shell that can't find rig (a per-user npm prefix): on bash, offer to add its folder, on the person's yes only.
+      // With --json the line goes to stderr with nothing asked, so stdout stays one document.
+      const offerLogin = async (say: (line: string) => void, canAsk: boolean): Promise<void> => {
+        const loginShell = result.verification?.checks.find((c) => c.name === "rig_login_shell");
+        if (opts.dryRun || loginShell?.status !== "warn") return;
+        const env = deps.env ?? process.env;
+        let rigPath = "";
+        try { rigPath = deps.exec("command -v rig").trim(); } catch { rigPath = ""; }
+        if (!rigPath) return;
+        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath),
+          readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
+          ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
+      };
+
       if (opts.json) {
+        await offerLogin((line) => console.error(`rig setup: ${line}`), false);
         console.log(JSON.stringify({ ...result, nextSteps: goldenPathNextSteps() }, null, 2));
         if (!opts.dryRun && !result.ready) process.exitCode = 1;
         return;
@@ -1129,18 +1151,7 @@ tmux scrollback:
       }
       // Every run, as doctor says it: a setup that's ready for the providers chosen can still meet a built-in team's other one.
       console.log("A harness needs a login only when a seat you start runs on it (rerun with --providers to leave it out). A built-in team can use one you didn't select: starter runs its reviewer on Codex.");
-      // A login shell that can't find rig (a per-user npm prefix): on bash, offer to add its folder, on the person's yes only.
-      const loginShell = result.verification?.checks.find((c) => c.name === "rig_login_shell");
-      if (!opts.dryRun && loginShell?.status === "warn") {
-        const env = deps.env ?? process.env;
-        let rigPath = "";
-        try { rigPath = deps.exec("command -v rig").trim(); } catch { rigPath = ""; }
-        if (rigPath) {
-          await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath),
-            readFile: deps.readFile, writeFile: deps.writeFile, exists: deps.exists, say: (line) => console.log(line),
-            ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
-        }
-      }
+      await offerLogin((line) => console.log(line), true);
       // Keep the conversation route available even after a dry run or incomplete setup,
       // before the optional menu so a short output read still includes the handoff.
       console.log("");

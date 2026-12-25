@@ -448,7 +448,7 @@ describe("rig setup", () => {
   // OPR.0.3.3.04.2 (AC-1): the ONE canonical ordered golden path over EXISTING
   // verbs (no mega-command), in sequence, with the durable doc reference.
   // An installing agent follows the person's own setup steps, else the rigs skill's step 2: setup points to them in three lines
-  // instead of a second copy that drifts (program-ux, 12-25). The manual path stays for a person at a terminal, in order, over
+  // instead of a second copy that drifts (a maintainers' decision). The manual path stays for a person at a terminal, in order, over
   // existing verbs only.
   it("AC-1: points an installing agent to the person's own steps or the rigs skill, and keeps the manual path's order", () => {
     const out = goldenPathNextSteps().join("\n");
@@ -510,26 +510,44 @@ describe("rig setup", () => {
   });
 
   // After a per-user npm prefix, a login shell may not find rig. On bash, setup offers to add rig's folder to the login profile and
-  // writes it only on the person's yes; otherwise it prints the line. A profile that already has it is left alone (program-ux, 12-25).
+  // writes it only on the person's yes; otherwise it prints the line. A profile that already has it is left alone (a maintainers' decision).
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask" }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const said: string[] = [], asked: string[] = [];
       await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
-        readFile: (p) => files[p] ?? null, writeFile: (p, c) => { files[p] = c; }, exists: (p) => p in files, say: (l) => said.push(l),
+        readFile: (p) => opts.unreadable ? null : files[p] ?? null,
+        appendFile: (p, c) => { if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c; },
+        exists: (p) => p in files, say: (l) => said.push(l),
         ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
       return { files, said, asked };
     };
     it("asks once, in the person's words, naming the folder and the profile", async () => {
       const { asked } = await run({ answer: false });
-      expect(asked).toEqual([`Your npm puts its programs in ${BIN}, which a new terminal won't find yet. Add it to /home/ada/.profile so rig works in every new terminal? (y/N)`]);
+      expect(asked).toEqual([`Your npm puts its programs in ${BIN}, which a new login shell won't find yet. Add it to /home/ada/.profile so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`]);
     });
     it("on a yes, adds the line to bash's login profile and says so", async () => {
       const { files, said } = await run({ answer: true, files: { "/home/ada/.bash_profile": "# mine\n" } });
       expect(files["/home/ada/.bash_profile"]).toBe(`# mine\n${LINE}\n`);
-      expect(said).toEqual(["Added to /home/ada/.bash_profile. New terminals find rig from now on."]);
+      expect(said).toEqual(["Added this line to /home/ada/.bash_profile:", `  ${LINE}`, "New login shells find rig from now on."]);
+    });
+    // The profile is the person's own file: it's never rewritten, only appended to, and never touched when it can't be read.
+    it("a profile that exists but can't be read is left alone: nothing asked or written, and the line printed", async () => {
+      const { files, said, asked } = await run({ answer: true, unreadable: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(asked).toEqual([]);
+      expect(files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(said).toEqual(["Couldn't read /home/ada/.profile, so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    it("a write that fails after a yes says so and prints the line, instead of ending setup on an error", async () => {
+      const { files, said } = await run({ answer: true, unwritable: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(said).toEqual(["Couldn't write /home/ada/.profile (EACCES: permission denied), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+    });
+    it("on a yes, appends only the line, after a newline when the profile doesn't end with one", async () => {
+      const { files } = await run({ answer: true, files: { "/home/ada/.profile": "# mine" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\n${LINE}\n`);
     });
     it("on a no, or with no way to ask, writes nothing and prints the line to add", async () => {
       for (const answer of [false, "no-ask"] as const) {

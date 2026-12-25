@@ -38,7 +38,7 @@ function fixture(failed: boolean): SetupDeps {
 
 function expectConversationRoute(text: string): void {
   // The installing agent's route is the person's own setup steps, else the rigs skill's step 2: setup points there, with the
-  // tail's handover command, instead of a second copy of the skill's steps (program-ux, 12-25).
+  // tail's handover command, instead of a second copy of the skill's steps (a maintainers' decision).
   expect(text).toContain("Installing agent: if the person gave you their own setup steps (for example openrig.ai's setup.txt), keep following those, and don't describe this part.");
   expect(text).toContain("Otherwise, from here follow the rigs skill's step 2");
   expect(text).toContain("Don't describe these steps to the person.");
