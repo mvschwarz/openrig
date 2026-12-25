@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, bashLoginProfile, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -507,6 +507,48 @@ describe("rig setup", () => {
     expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
     expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));
     expect(reminders[1]).toBeGreaterThan(at("Permission policy (optional"));
+  });
+
+  // After a per-user npm prefix, a login shell may not find rig. On bash, setup offers to add rig's folder to the login profile and
+  // writes it only on the person's yes; otherwise it prints the line. A profile that already has it is left alone (program-ux, 12-25).
+  describe("offering rig's folder for the login shell", () => {
+    const BIN = "/home/ada/.npm-global/bin";
+    const LINE = `export PATH="${BIN}:$PATH"`;
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask" }) => {
+      const files: Record<string, string> = { ...(opts.files ?? {}) };
+      const said: string[] = [], asked: string[] = [];
+      await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
+        readFile: (p) => files[p] ?? null, writeFile: (p, c) => { files[p] = c; }, exists: (p) => p in files, say: (l) => said.push(l),
+        ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
+      return { files, said, asked };
+    };
+    it("asks once, in the person's words, naming the folder and the profile", async () => {
+      const { asked } = await run({ answer: false });
+      expect(asked).toEqual([`Your npm puts its programs in ${BIN}, which a new terminal won't find yet. Add it to /home/ada/.profile so rig works in every new terminal? (y/N)`]);
+    });
+    it("on a yes, adds the line to bash's login profile and says so", async () => {
+      const { files, said } = await run({ answer: true, files: { "/home/ada/.bash_profile": "# mine\n" } });
+      expect(files["/home/ada/.bash_profile"]).toBe(`# mine\n${LINE}\n`);
+      expect(said).toEqual(["Added to /home/ada/.bash_profile. New terminals find rig from now on."]);
+    });
+    it("on a no, or with no way to ask, writes nothing and prints the line to add", async () => {
+      for (const answer of [false, "no-ask"] as const) {
+        const { files, said } = await run({ answer });
+        expect(files).toEqual({});
+        expect(said).toEqual(["To add it yourself, put this line in /home/ada/.profile:", `  ${LINE}`]);
+      }
+    });
+    it("leaves a profile that already has the folder alone, and offers nothing on another shell yet", async () => {
+      const has = await run({ answer: true, files: { "/home/ada/.profile": `export PATH="${BIN}:$PATH"\n` } });
+      expect([has.asked, has.said, has.files["/home/ada/.profile"]]).toEqual([[], [], `export PATH="${BIN}:$PATH"\n`]);
+      const zsh = await run({ shell: "zsh", answer: true });
+      expect([zsh.asked, zsh.said, zsh.files]).toEqual([[], [], {}]);
+    });
+    it("bash's login profile is .bash_profile, else .bash_login, else .profile", () => {
+      expect(bashLoginProfile("/h", (p) => p === "/h/.bash_login")).toBe("/h/.bash_login");
+      expect(bashLoginProfile("/h", (p) => p === "/h/.bash_profile" || p === "/h/.bash_login")).toBe("/h/.bash_profile");
+      expect(bashLoginProfile("/h", () => false)).toBe("/h/.profile");
+    });
   });
 
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {

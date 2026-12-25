@@ -894,6 +894,40 @@ function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
  * next-steps; `rig status`/`rig doctor` only HINT back to it; the durable
  * reference is docs/reference/getting-started.md. Returns the lines to print.
  */
+/** Bash's login profile, as bash reads it: ~/.bash_profile, else ~/.bash_login, else ~/.profile (doctor's rig_login_shell Fix
+ *  names the same files; checked on Linux bash). */
+export function bashLoginProfile(home: string, exists: (p: string) => boolean): string {
+  for (const name of [".bash_profile", ".bash_login"]) if (exists(path.join(home, name))) return path.join(home, name);
+  return path.join(home, ".profile");
+}
+
+/** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
+ *  rig's folder to the login profile, and write it only on the person's yes; with no yes, or no way to ask, print the line to
+ *  add. A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
+export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
+  writeFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void }): Promise<void> {
+  if (input.shell !== "bash") return;
+  const profile = bashLoginProfile(input.home, input.exists);
+  const current = input.readFile(profile) ?? "";
+  if (current.split("\n").some((l) => l.includes(input.binDir) && /PATH/.test(l))) return;
+  const line = `export PATH="${input.binDir.replace(/[\\$`"]/g, "\\$&")}:$PATH"`;
+  const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new terminal won't find yet. Add it to ${profile} so rig works in every new terminal? (y/N)`) : false;
+  if (yes) {
+    input.writeFile(profile, `${current}${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`);
+    input.say(`Added to ${profile}. New terminals find rig from now on.`);
+    return;
+  }
+  input.say(`To add it yourself, put this line in ${profile}:`);
+  input.say(`  ${line}`);
+}
+
+/** One y/N question on this terminal: only a "y" or "yes" is a yes. */
+async function askYesNo(question: string): Promise<boolean> {
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try { return /^\s*y(es)?\s*$/i.test(await rl.question(`${question} `)); } finally { rl.close(); }
+}
+
 export function goldenPathNextSteps(): string[] {
   return [
     "Finish installing (full reference: rig context get reference/getting-started.md).",
@@ -1095,6 +1129,18 @@ tmux scrollback:
       }
       // Every run, as doctor says it: a setup that's ready for the providers chosen can still meet a built-in team's other one.
       console.log("A harness needs a login only when a seat you start runs on it (rerun with --providers to leave it out). A built-in team can use one you didn't select: starter runs its reviewer on Codex.");
+      // A login shell that can't find rig (a per-user npm prefix): on bash, offer to add its folder, on the person's yes only.
+      const loginShell = result.verification?.checks.find((c) => c.name === "rig_login_shell");
+      if (!opts.dryRun && loginShell?.status === "warn") {
+        const env = deps.env ?? process.env;
+        let rigPath = "";
+        try { rigPath = deps.exec("command -v rig").trim(); } catch { rigPath = ""; }
+        if (rigPath) {
+          await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath),
+            readFile: deps.readFile, writeFile: deps.writeFile, exists: deps.exists, say: (line) => console.log(line),
+            ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
+        }
+      }
       // Keep the conversation route available even after a dry run or incomplete setup,
       // before the optional menu so a short output read still includes the handoff.
       console.log("");
