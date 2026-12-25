@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, sameInstallOf, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -514,13 +514,13 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const said: string[] = [], asked: string[] = [];
       await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
         readFile: (p) => opts.unreadable ? null : files[p] ?? null,
         appendFile: (p, c) => { if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c; },
-        exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : {}),
+        exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : opts.otherInstall === null ? { sameInstall: null } : {}),
         ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
       return { files, said, asked };
     };
@@ -577,6 +577,32 @@ describe("rig setup", () => {
       const { asked, said, files } = await run({ answer: true, otherInstall: true });
       expect([asked, files]).toEqual([[], {}]);
       expect(said).toEqual([`The rig this terminal finds (${BIN}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`]);
+    });
+    // Review body (re-read the profile): a writer that appends without a newline while the question waits doesn't join the line.
+    it("re-reads the profile after the yes, so the line starts on its own line", async () => {
+      const files: Record<string, string> = { "/home/ada/.profile": "# mine\n" };
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: (p) => files[p] ?? null,
+        appendFile: (p, c) => { files[p] = (files[p] ?? "") + c; }, exists: (p) => p in files, say: () => {},
+        ask: async () => { files["/home/ada/.profile"] += "export EDITOR=vim"; return true; } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE}\n`);
+    });
+    // I5y6D: when setup can't tell whether the rig on PATH is the running install, it says it couldn't tell, not that they differ.
+    it("an install it can't compare reads unknown: nothing offered or written, and it says it couldn't tell", async () => {
+      const { asked, said, files } = await run({ answer: true, otherInstall: null });
+      expect([asked, files]).toEqual([[], {}]);
+      expect(said).toEqual([`Setup couldn't tell whether the rig this terminal finds (${BIN}) is the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`]);
+    });
+    it("compares the rig on PATH with the running install: the same, another, or unknown when either can't be read", () => {
+      const pkgs: Record<string, string> = { "/a/lib/node_modules/@openrig/cli/package.json": JSON.stringify({ name: "@openrig/cli" }),
+        "/b/lib/node_modules/@openrig/cli/package.json": JSON.stringify({ name: "@openrig/cli" }) };
+      const read = (p: string) => pkgs[p] ?? null;
+      const real = (p: string) => p.replace("/bin/rig", "/lib/node_modules/@openrig/cli/dist/rig.js");
+      const own = "/a/lib/node_modules/@openrig/cli/dist";
+      expect(sameInstallOf(own, "/a/bin/rig", read, real)).toBe(true);
+      expect(sameInstallOf(own, "/b/bin/rig", read, real)).toBe(false);
+      expect(sameInstallOf(own, "/c/bin/rig", read, real)).toBe(null);
+      expect(sameInstallOf("/nowhere", "/a/bin/rig", read, real)).toBe(null);
+      expect(sameInstallOf(own, "/a/bin/rig", read, () => { throw new Error("ENOENT"); })).toBe(null);
     });
     // Ctrl-D at the question is a no: setup prints the line and goes on. Any other failure still stops it.
     it("a cancelled question (Ctrl-D) reads as no; another failure still throws", async () => {

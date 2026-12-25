@@ -901,17 +901,30 @@ export function bashLoginProfile(home: string, exists: (p: string) => boolean): 
   return path.join(home, ".profile");
 }
 
+/** Whether the rig at `rigPath` belongs to the @openrig/cli package running from `ownDir` (doctor's own check): null when
+ *  either package can't be found or the path can't be resolved, so an unknown never reads as another install. */
+export function sameInstallOf(ownDir: string, rigPath: string, readText: (p: string) => string | null, realpath: (p: string) => string): boolean | null {
+  try {
+    const own = openrigCliPackage(ownDir, readText);
+    const found = openrigCliPackage(path.dirname(realpath(rigPath)), readText);
+    return own && found ? found === own : null;
+  } catch { return null; }
+}
+
 /** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
  *  rig's folder to the login profile, and append it only on the person's yes; with no yes, or no way to ask, print the line to
  *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
  *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
 export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
   appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void;
-  /** false: the rig this terminal finds isn't the install running setup (doctor's same check); its folder isn't offered. */
-  sameInstall?: boolean }): Promise<void> {
+  /** false: the rig this terminal finds isn't the install running setup (doctor's same check); null: setup couldn't tell.
+   *  Either way its folder isn't offered. */
+  sameInstall?: boolean | null }): Promise<void> {
   if (input.shell !== "bash") return;
-  if (input.sameInstall === false) {
-    input.say(`The rig this terminal finds (${input.binDir}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`);
+  if (input.sameInstall === false || input.sameInstall === null) {
+    input.say(input.sameInstall === null
+      ? `Setup couldn't tell whether the rig this terminal finds (${input.binDir}) is the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`
+      : `The rig this terminal finds (${input.binDir}) isn't the one running this setup, so no profile change is offered. rig doctor's fix names the folder to add.`);
     return;
   }
   const profile = bashLoginProfile(input.home, input.exists);
@@ -929,7 +942,10 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
   }
   const yes = input.ask ? await input.ask(`Your npm puts its programs in ${input.binDir}, which a new login shell won't find yet. Add it to ${profile} so rig works in new login shells (on a Linux desktop, after your next login)? (y/N)`) : false;
   if (yes) {
-    try { input.appendFile(profile, `${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`); }
+    // Read again after the answer: the separator follows the profile as it is now, not as it was before the question.
+    const latest = input.readFile(profile);
+    if (latest === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+    try { input.appendFile(profile, `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`); }
     catch (e) { return byHand(`Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`); }
     input.say(`Added this line to ${profile}:`);
     input.say(`  ${line}`);
@@ -1114,8 +1130,7 @@ tmux scrollback:
         if (!rigPath) return;
         // Doctor's own check: the rig this terminal finds must be the install that's running, or its folder isn't the one to add.
         const readText = (p: string) => deps.readFile(p);
-        let sameInstall = false;
-        try { const own = openrigCliPackage(import.meta.dirname, readText); sameInstall = !!own && openrigCliPackage(path.dirname(realpathSync(rigPath)), readText) === own; } catch { sameInstall = false; }
+        const sameInstall = sameInstallOf(import.meta.dirname, rigPath, readText, realpathSync);
         await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath), sameInstall,
           readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
           ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
