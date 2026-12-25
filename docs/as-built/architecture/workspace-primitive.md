@@ -449,23 +449,23 @@ disk + dogfood-evidence. **v1 removed the v0 hardcoded legacy phase taxonomy**
 open-ended string-or-null — the spec-defined `step.id` when bound to a
 `workflow_instance`, else `null` (UI groups under "Untagged"). When no
 workflow runtime is constructed the projector silently degrades to v0
-behavior (`workflowBinding`, `specGraph`, `phaseDefinitions` and
-`currentStep` all `null`).
+behavior (`specGraph`, `phaseDefinitions` and `currentStep` all `null`;
+`workflowBinding` is still read from `workflow_instances`).
 
 > Source: `domain/slices/slice-detail-projector.ts:1–20` (six-tab contract +
-> v1 enrichment), `:16–20` (v0 phase taxonomy removed), `:64`
-> (`StoryEvent.phase`), `:177–203` (`SliceDetailPayload`), `:205–213`
-> (optional `workflowSpecCache`); startup degrade path
-> `startup.ts:1749–1760` (comment `:1749–1755`;
-> `workflowSpecCache: workflowRuntime?.specCache` `:1759`).
+> v1 enrichment), `:16–20` (v0 phase taxonomy removed), `:67`
+> (`StoryEvent.phase`), `:180–206` (`SliceDetailPayload`), `:208–216`
+> (optional `workflowSpecCache`), `:239–289` (binding read + v1 fields);
+> startup degrade path `startup.ts:2659–2670` (comment `:2659–2665`;
+> `workflowSpecCache: workflowRuntime?.specCache` `:2669`).
 
 ### 4.3 Slices routes — 0.3.0
 
-`slicesRoutes()` (mounted `server.ts:803` as `/api/slices`) registers **5**
+`slicesRoutes()` (mounted `server.ts:1088` as `/api/slices`) registers **5**
 handlers (`grep -c -E 'app\.(get|post)\(' packages/daemon/src/routes/slices.ts`):
 
-- `GET /` — filter `all|active|done|blocked` (default `all`; anything else is
-  400 `filter_invalid`); optional
+- `GET /` — filter `all|active|done|closed|blocked` (default `all`; case-insensitive;
+  anything else is 400 `filter_invalid`); optional
   `?derived=blocked|in-progress|pending|idle|none|unknown` narrows by
   queue-derived state after `filter` (case-insensitive; unknown values return
   400 `derived_invalid` after the 503 `slices_root_not_configured` check);
@@ -502,25 +502,28 @@ discipline:** literal `/` / `/refresh` / `/:name/proof-asset/*` /
 `/:name/doc/*` are registered BEFORE the dynamic `/:name` so they are not
 shadowed.
 
-> Source: `routes/slices.ts:33–198` (handlers; route-order comments
-> `:36–37`, `:118`, `:126–127`, `:175`; 503s `:40–46`; filters `:31`,
-> `:47–53`; refresh `:54–57`; `boundToWorkflow` `:67–93`; readiness +
-> `missions` sidecar `:99–110`; `/refresh` `:119–124`; proof asset
-> `:131–154`, cache header `:235`, ranges `:237–266`; doc `:158–173`;
-> project scope `:180–190`); mounted `server.ts:803`.
+> Source: `routes/slices.ts:48–346` (handlers; route-order comments
+> `:51–52`, `:262`, `:271–272`, `:333`; 503s `:55`, `:66–72`; filters `:45–46`,
+> `:73–86`; refresh `:88–91`; `boundToWorkflow` `:127–153`; readiness +
+> `missions` sidecar `:230–256`; `/refresh` `:263–269`; proof asset
+> `:276–309`, cache header `:586`, ranges `:588–621`; doc `:313–331`;
+> project scope `:376–401`); queue counts `domain/slices/slice-indexer.ts:30–69`,
+> `:937–1163`; mounted `server.ts:1088`.
 
 ### 4.4 Missions route — 0.3.1
 
-`missionsRoutes()` (mounted `server.ts:814` as `/api/missions`) is the
-mission scope data layer, with **2** handlers
+`missionsRoutes()` (mounted `server.ts:1099` as `/api/missions`) is the
+mission scope data layer, with **3** handlers
 (`grep -c -E 'app\.(get|post)\(' packages/daemon/src/routes/missions.ts`).
 
 `GET /:missionId` returns
-`{ missionId, missionPath, readiness, slices, workflow_spec, topology, status }`:
+`{ missionId, missionPath, readiness, slices, workflow_spec, topology, status,
+parentId, parent, parentWarnings, childMissions }`:
 
 - `slices` — filtered from the SliceIndexer by `missionId`, each with its
   `readiness`;
-- `missionPath` — two levels up from any slice's `slicePath`;
+- `missionPath` — two levels up from the first matching slice's `slicePath`, else
+  `<slicesRoot>/<missionId>` when that folder is a mission with no listed slices;
 - `workflow_spec` — parsed from the frontmatter of the mission's node file
   (`SPEC.md`, else legacy `README.md`) with the same `parseWorkflowSpecRef`
   helper the slice-indexer exports;
@@ -537,24 +540,25 @@ comments kept), otherwise the `status` line in the node file's frontmatter
 (creating `SPEC.md` when the mission has no node file). It is idempotent.
 After a successful write it drops the indexer's mission-status cache so the
 next `/api/slices` read sees the new status. The daemon is the audit-trail surface; the UI keeps an
-optimistic localStorage mirror. 404 `mission_not_found` when no slices match;
-500 `mission_complete_write_failed` on a write error.
+optimistic localStorage mirror. 404 `mission_not_found` when no listed slice
+belongs to the mission; 500 `mission_complete_write_failed` on a write error.
 
-> Source: `routes/missions.ts:45–88` (GET; 503s `:46–64`; 404 `:68–70`;
-> readiness + status `:77–78`; response `:79–87`), `:95–125` (complete; 500
-> `:110–117`; cache drop `:123`), `:132–163` (`writeMissionStatusComplete`;
-> manifest `:133–141`; node file `:145–162`), `:169–171`
-> (`computeMissionPath` up two levels), `:179–186` (`readMissionStatus`),
-> `:192–198` (`readMissionWorkflowSpec`), `:226–236`
-> (`computeMissionTopology`); node-file precedence
-> `domain/scope/node-file.ts:17`; readiness
-> `domain/proof/judgments.ts:288–295`; UI mirror
-> `packages/ui/src/hooks/useCompletedMissions.ts:15`; mounted `server.ts:814`;
+> Source: `routes/missions.ts:47–104` (GET; 503s `:49–66`; 404 `:74–76`;
+> readiness + status `:86–87`; response `:91–103`), `:111` + `:127–156`
+> (complete via `setStatus`; 500 `:145–149`; cache drop `:154`), `:115–122`
+> (`POST /:missionId/status`); `writeMissionStatus`
+> `domain/scope/manifest-editor.ts:141–176` (manifest `:142–149`; node file
+> `:152–175`); `routes/missions.ts:162–164` (`computeMissionPath` up two
+> levels), `:169–171` (`readMissionStatus`), `:177–183`
+> (`readMissionWorkflowSpec`), `:211–221` (`computeMissionTopology`);
+> node-file precedence `domain/scope/node-file.ts:17`; readiness
+> `domain/proof/judgments.ts:352–361`; UI mirror
+> `packages/ui/src/hooks/useCompletedMissions.ts:11–15`; mounted `server.ts:1099`;
 > §0: `routes/missions.ts` absent at `v0.3.0` ⇒ **0.3.1**.
 
 ### 4.5 Projects route — stream classifier — 0.3.0
 
-`projectsRoutes()` (mounted `server.ts:786` as `/api/projects`) backs the
+`projectsRoutes()` (mounted `server.ts:1062` as `/api/projects`) backs the
 `rig project` CLI verb — the **stream-item classifier** (lease lifecycle +
 idempotent classify + operator-verb reclaim + attempt ledger + SSE), NOT the
 Project *workspace UI* (that is the slices/missions surface above; the naming
@@ -569,45 +573,47 @@ overlap is a documented seam). Endpoints:
 - `POST /project` (idempotent on `stream_item_id`);
 - `POST /attempts/begin`, `POST /attempts/:attemptId/abstain`,
   `POST /attempts/:attemptId/fail`, `GET /eligible`;
+- `GET /dispositions/unapplied`, `GET /dispositions/:streamItemId`,
+  `POST /dispositions/:streamItemId/applied`;
 - `GET /lease`, `GET /list`, `GET /sse` + `GET /watch` (SSE);
 - `GET /:projectId`.
 
 **Route-order discipline:** every literal path is registered BEFORE the bare
 `/:projectId` catchall, which comes last.
 
-> Source: `routes/projects.ts:27–375` (handlers; route-order notes `:25`,
-> `:240`, `:309`, `:322`, `:339–340`, `:366`); worker sources `:98–109`;
-> shadow `:111–127`; lease / reclaim / project `:129–237`
-> (`evaluateDeadnessFirst` `:142–144`); attempts and eligible `:239–306`;
-> lease and list `:308–336`; SSE `:338–364`; `/:projectId` `:366–372`;
-> error-code → HTTP mapping `:58–95`; CLI
-> `packages/cli/src/commands/project.ts:46`; mounted `server.ts:786`.
+> Source: `routes/projects.ts:29–420` (handlers; route-order notes `:26–27`,
+> `:246`, `:351`, `:364`, `:384–385`, `:411`); worker sources `:102–113`;
+> shadow `:115–131`; lease / reclaim / project `:133–243`
+> (`evaluateDeadnessFirst` `:134–148`); attempts and eligible `:245–323`;
+> dispositions `:325–348`; lease and list `:350–381`; SSE `:383–409`;
+> `/:projectId` `:411–417`; error-code → HTTP mapping `:60–99`; CLI
+> `packages/cli/src/commands/project.ts:48`; mounted `server.ts:1062`.
 
 ## 5. UI route reality — source-verified at routes.tsx
 
-`packages/ui/src/routes.tsx` is **605** lines (`wc -l < packages/ui/src/routes.tsx`)
+`packages/ui/src/routes.tsx` is **606** lines (`wc -l < packages/ui/src/routes.tsx`)
 and uses TanStack Router (`createRoute({ path, component })` objects), NOT JSX
 `<Route>` (**0** matches: `grep -c '<Route' packages/ui/src/routes.tsx`). The
 mission / project / slice destinations as they exist:
 
 | Path | routes.tsx reality | routes.tsx:NN |
 |---|---|---|
-| `/project` (workspace) | **REAL route** — `WorkspaceScopePage` | `:136–140` |
-| `/project/mission/$missionId` | **REAL route** — `MissionScopePage` | `:142–146` |
-| `/project/slice/$sliceId` | **REAL route** — `SliceScopePage` | `:148–152` |
-| `/files` | **REAL route** — `FilesWorkspace` (see content-surfaces.md) | `:248–252` |
-| `/mission-control` | **`<Navigate to="/for-you" />`** redirect-stub (the Mission Control *system* lives in the daemon at `/api/mission-control`, not as a UI destination) | `:496–500` |
-| `/slices` | **`<Navigate to="/project" />`** redirect-stub | `:503–507` |
-| `/slices/$name` | **`<Navigate to="/project/slice/$sliceId" />`** redirect-stub | `:509–516` |
-| `/progress` | **`<Navigate to="/project" />`** redirect-stub (folds into Project tabs) | `:519–523` |
-| `/steering` | **`<Navigate to="/project" />`** redirect-stub (folds into the Project workspace overview tab) | `:526–530` |
+| `/project` (workspace) | **REAL route** — `WorkspaceScopePage` | `:137–141` |
+| `/project/mission/$missionId` | **REAL route** — `MissionScopePage` | `:143–147` |
+| `/project/slice/$sliceId` | **REAL route** — `SliceScopePage` | `:149–153` |
+| `/files` | **REAL route** — `FilesWorkspace` (see content-surfaces.md) | `:249–253` |
+| `/mission-control` | **`<Navigate to="/for-you" />`** redirect-stub (the Mission Control *system* lives in the daemon at `/api/mission-control`, not as a UI destination) | `:497–501` |
+| `/slices` | **`<Navigate to="/project" />`** redirect-stub | `:504–508` |
+| `/slices/$name` | **`<Navigate to="/project/slice/$sliceId" />`** redirect-stub | `:510–517` |
+| `/progress` | **`<Navigate to="/project" />`** redirect-stub (folds into Project tabs) | `:520–524` |
+| `/steering` | **`<Navigate to="/project" />`** redirect-stub (folds into the Project workspace overview tab) | `:527–531` |
 | `/missions` (top-level) | **NO route** — missions are reached only via `/project/mission/$missionId` | absent: **0** (`grep -c 'path: "/missions"' packages/ui/src/routes.tsx`) |
 | `/markdown` | **NO route** — markdown is a component in file/drawer surfaces, not a destination (see content-surfaces.md) | absent: **0** (`grep -c 'path: "/markdown"' packages/ui/src/routes.tsx`) |
 
-> Source: `packages/ui/src/routes.tsx:136–152` (project routes), `:248–252`
-> (`/files`), `:484–530` (redirect block, which also redirects `/context` to
-> `/topology`), `:539–597` (route tree); `/api/mission-control` mounted
-> `packages/daemon/src/server.ts:790–793`.
+> Source: `packages/ui/src/routes.tsx:137–153` (project routes), `:249–253`
+> (`/files`), `:485–531` (redirect block, which also redirects `/context` to
+> `/topology`), `:540–598` (route tree); `/api/mission-control` mounted
+> `packages/daemon/src/server.ts:1070–1073`.
 
 Net: the daemon `/api/missions` + `/api/slices` + `/api/projects` routes are
 real. The **operator-facing UI** consumes the missions and slices routes
@@ -624,21 +630,21 @@ through the `/project*` destinations; it does not call `/api/projects`
 
 - **Optional + valid-without:** rigs without a `workspace` block stay valid;
   whoami / node-inventory return null and queue target-repo validation fails
-  open (`workspace-resolver.ts:32`, `:62`; `rig-repository.ts:185`, `:193`;
-  `routes/queue.ts:112`).
+  open (`workspace-resolver.ts:32`, `:62`; `rig-repository.ts:461`, `:469`;
+  `routes/queue.ts:557`).
 - **Defensive column access:** `RigRepository` probes for `workspace_json`
-  (`rig-repository.ts:185`, `:193`), node-inventory's own reads fall back to
-  null on error (`node-inventory.ts:724`, `:796–798`), and the queue
-  repository detects `target_repo` (`queue-repository.ts:758`), so partial
+  (`rig-repository.ts:461`, `:469`, `:727–734`), node-inventory's own reads fall back to
+  null on error (`node-inventory.ts:1553–1562`, `:1469–1479`), and the queue
+  repository detects `target_repo` (`queue-repository.ts:1920`), so partial
   test fixtures don't crash. Migrations 038/039 ship separately so a fixture
   can apply only the half it needs (`038_workspace_primitive.ts:12–14`).
 - **Read-only projection, no new state for the tree:** SliceIndexer /
   SliceDetailProjector add NO migration / event type; only the workspace
   declaration (038) + per-item scope (039) touch SQLite
-  (`slice-indexer.ts:14–15`).
+  (`slice-indexer.ts:14–16`).
 - **Advisory, never deletes:** the frontmatter validator never modifies files
   (`frontmatter-validator.ts:12`), and the workspace scaffold never deletes or
-  overwrites operator content (`default-workspace-scaffold.ts:140`;
+  overwrites operator content (`default-workspace-scaffold.ts:120–122`, `:174`;
   `packages/cli/src/commands/config-init-workspace.ts:18`).
 
 ## Open items
@@ -646,14 +652,14 @@ through the `/project*` destinations; it does not call `/api/projects`
 - `resolveWorkspaceContext` honors an `envOverride` **verbatim even when it
   names no declared repo** (`workspace-resolver.ts:39–40`), whereas the queue
   route **rejects** an unknown `target_repo` against the same `repos[]`
-  (`routes/queue.ts:114–120`). These two surfaces apply opposite policies to
+  (`routes/queue.ts:559–566`). These two surfaces apply opposite policies to
   an unknown repo name (whoami trusts the operator; queue validates). The
   resolver's comment at `workspace-resolver.ts:35–36` states the verbatim behavior is intended, but
-  the comment line before it (`workspace-resolver.ts:34`) and `whoami-service.ts:331–332` describe
+  the comment line before it (`workspace-resolver.ts:34`) and `whoami-service.ts:385–386` describe
   a repo-name check that the code does not perform. Stated as-is; the
   divergence is not reconciled in source.
 - The `/api/projects` *classifier* and the `/project*` *workspace UI*
   (slices/missions) share the word "project" but are different subsystems.
   Both accept a workspace catalog project as `?project=<id>`
-  (`routes/projects.ts:105`; `routes/slices.ts:181`). Documented as a naming
+  (`routes/projects.ts:109`; `routes/slices.ts:384`). Documented as a naming
   seam; no source defect.
