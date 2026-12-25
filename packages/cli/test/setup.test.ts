@@ -524,6 +524,8 @@ describe("rig setup", () => {
           // A write that gets part of the line in before it fails (EFBIG under a file-size limit, say).
           // Another writer's line lands first (an editor saving the profile meanwhile).
           if (opts.otherWriter) files[p] = (files[p] ?? "") + "export EDITOR=vim\n";
+          // An editor saving the profile after setup's snapshot and before its write.
+          if (opts.savedBetween) files[p] = "# mine and more, saved again\n";
           // A write that stops inside a multibyte character: the read-back ends with one U+FFFD.
           if (opts.cutMidChar) { files[p] = (files[p] ?? "") + c.slice(0, c.indexOf("\u00e9")) + "\ufffd"; throw new Error("EFBIG: file too large"); }
           if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
@@ -531,7 +533,8 @@ describe("rig setup", () => {
         },
         // What was at the path before the append, without following a link: a broken link is there, though nothing reads.
         // An editor saving the profile after setup read it and before it measured it: the size is the saved file's.
-        sizeBefore: (p) => opts.brokenLink ? "unknown" : opts.savedBetween ? Buffer.byteLength(files[p] ?? "") - 6 : p in files ? Buffer.byteLength(files[p]!) : "absent",
+        sizeBefore: (p) => opts.brokenLink ? "unknown" : p in files ? Buffer.byteLength(files[p]!) : "absent",
+        readBytes: (p) => opts.unreadable || opts.brokenLink || !(p in files) ? null : Buffer.from(files[p]!),
         restore: (p, before) => {
           if (opts.restoreFails) throw new Error("EROFS");
           // As the daemon's own restore does: nothing there before (null, as an earlier restore was told) unlinks the path.
@@ -587,26 +590,39 @@ describe("rig setup", () => {
     it("a failed write after another writer changed the profile leaves both, and says to check it", async () => {
       const { files, said } = await run({ answer: true, partial: true, otherWriter: true, files: { "/home/ada/.profile": "# mine\n" } });
       expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE.slice(0, 8)}`);
-      expect(said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and something else changed it meanwhile, so setup left it as it is. Its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
+      expect(said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and setup couldn't confirm the file holds only what it read and what it wrote (something else may have changed it meanwhile), so it left it as it is. Its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
     });
     // The rollback's offset must describe the same file the own-bytes check compared: a size measured after another save is
     // a different file, so it isn't cut.
-    it("doesn't cut a profile whose measured size isn't the one setup read", async () => {
+    it("doesn't cut a profile saved again between setup's read and its write", async () => {
       const { files, said } = await run({ answer: true, partial: true, savedBetween: true, files: { "/home/ada/.profile": "# mine and more\n" } });
-      expect(files["/home/ada/.profile"]).toBe(`# mine and more\n${LINE.slice(0, 8)}`);
-      expect(said[0]).toContain("so setup left it as it is");
+      expect(files["/home/ada/.profile"]).toBe(`# mine and more, saved again\n${LINE.slice(0, 8)}`);
+      expect(said[0]).toContain("so it left it as it is");
     });
-    // A write cut inside a multibyte character of the folder is still setup's own: it's rolled back.
-    it("rolls back a write cut inside a multibyte character", async () => {
+    // One byte snapshot decides the rollback: a write cut inside a multibyte character, and a profile that isn't UTF-8 text,
+    // are both put back exactly.
+    const bytesSeat = (initial: Buffer, bin: string, cutAfter: (added: Buffer) => number) => {
+      const files: Record<string, Buffer> = { "/home/ada/.profile": initial };
       const said: string[] = [];
-      const files: Record<string, string> = { "/home/ada/.profile": "# mine\n" };
-      const bin = "/home/ada/caf\u00e9/bin";
-      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: bin, readFile: (p) => files[p] ?? null, exists: (p) => p in files,
-        appendFile: (p, c) => { files[p] = (files[p] ?? "") + c.slice(0, c.indexOf("\u00e9")) + "\ufffd"; throw new Error("EFBIG: file too large"); },
-        sizeBefore: (p) => Buffer.byteLength(files[p] ?? ""), restore: (p, before) => { if (typeof before === "number") files[p] = Buffer.from(files[p]!).subarray(0, before).toString(); },
+      const run = () => offerLoginPath({ shell: "bash", home: "/home/ada", binDir: bin,
+        readFile: (p) => files[p]?.toString("utf-8") ?? null, readBytes: (p) => files[p] ?? null, exists: (p) => p in files,
+        appendFile: (p, c) => { const added = Buffer.from(c); files[p] = Buffer.concat([files[p]!, added.subarray(0, cutAfter(added))]); throw new Error("EFBIG: file too large"); },
+        sizeBefore: (p) => files[p]?.length ?? "absent", restore: (p, before) => { if (typeof before === "number") files[p] = files[p]!.subarray(0, before); },
         say: (l) => said.push(l), ask: async () => true });
-      expect(files["/home/ada/.profile"]).toBe("# mine\n");
-      expect(said[0]).toContain("so it wasn't changed");
+      return { files, said, run };
+    };
+    it("rolls back a write cut inside a multibyte character", async () => {
+      const seat = bytesSeat(Buffer.from("# mine\n"), "/home/ada/caf\u00e9/bin", (added) => added.indexOf(Buffer.from("\u00e9")) + 1);
+      await seat.run();
+      expect(seat.files["/home/ada/.profile"]).toEqual(Buffer.from("# mine\n"));
+      expect(seat.said[0]).toContain("so it wasn't changed");
+    });
+    it("rolls back a profile that isn't UTF-8 text exactly", async () => {
+      const latin1 = Buffer.from([0x23, 0x20, 0xe9, 0x74, 0xe9, 0x0a]); // "# ete" with an e-acute (0xe9) in Latin-1, not UTF-8
+      const seat = bytesSeat(latin1, "/home/ada/.npm-global/bin", () => 8);
+      await seat.run();
+      expect(seat.files["/home/ada/.profile"]).toEqual(latin1);
+      expect(seat.said[0]).toContain("so it wasn't changed");
     });
     // The words never quote the profile's own text (it can hold a secret), and a file the write created says so.
     it("a partial write's words quote none of the profile, and name a file the write created", async () => {

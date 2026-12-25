@@ -965,6 +965,8 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
   /** Puts the profile back after an append that failed partway: cut back to its size, or removed when nothing was there. A
    *  path whose size before wasn't known is left as it is. */
   restore?: (p: string, before: number | "absent" | "unknown") => void;
+  /** The profile's bytes, or null when there's no file or it can't be read: the snapshot a rollback is checked against. */
+  readBytes?: (p: string) => Buffer | null;
   /** false: the rig this terminal finds isn't the install running setup (doctor's same check); null: setup couldn't tell.
    *  Either way its folder isn't offered. */
   sameInstall?: boolean | null }): Promise<void> {
@@ -1000,30 +1002,32 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
     // What's at the path can't be told (a link whose target can't be read): a failed write there couldn't be put back, so
     // nothing is written.
     if (input.sizeBefore && before === "unknown") return byHand(`Couldn't tell what ${profile} is (a link whose target can't be read)`);
+    // One byte snapshot just before the write decides any rollback: its length is the offset, its bytes the comparison, so a
+    // profile in any encoding, or a write cut inside a multibyte character, is put back exactly.
+    let snapshot: Buffer | null = null;
+    try { snapshot = input.readBytes?.(profile) ?? null; } catch { snapshot = null; }
     const added = `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`;
     try { input.appendFile(profile, added); }
     catch (e) {
-      // A write can change part of the file before it fails (EFBIG, ENOSPC). Only setup's own bytes are put back: the file as
-      // it was plus the start of this line. Anything else there means another writer changed it meanwhile, and it's left as it
-      // is. It's said to be unchanged only once it reads back as it was. The words never quote the profile's own text.
+      // A write can change part of the file before it fails (EFBIG, ENOSPC). Only setup's own bytes are put back: the
+      // snapshot plus the start of this line. Anything else there means another writer changed it meanwhile, and it's left as
+      // it is. It's said to be unchanged only once it reads back as the snapshot. The words never quote the profile's text.
       const why = `Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`;
-      const was = latest ?? "";
-      let now: string | null = null;
-      try { now = input.readFile(profile); } catch { now = null; }
-      // A write cut inside a multibyte character reads back with one U+FFFD at its end: still setup's own. The rollback's
-      // offset is the size measured before the write, so it must be the size of the text compared here, or it's another
-      // file (saved in between) and isn't cut.
-      const tail = now === null ? "" : now.slice(was.length).replace(/\uFFFD$/, "");
-      const sameFile = typeof before !== "number" || before === Buffer.byteLength(was, "utf-8");
-      const ours = now === null ? latest === null : sameFile && now.startsWith(was) && added.startsWith(tail);
-      if (ours && now !== null && now !== was) try { input.restore?.(profile, before); } catch { /* checked below */ }
+      const readNow = (): Buffer | null => { try { return input.readBytes?.(profile) ?? null; } catch { return null; } };
+      const ownBytes = Buffer.from(added, "utf-8");
+      let now = readNow();
+      const known = input.readBytes !== undefined && (snapshot !== null || before === "absent");
+      const was = snapshot ?? Buffer.alloc(0);
+      const ours = known && (now === null ? snapshot === null
+        : now.length >= was.length && now.subarray(0, was.length).equals(was) && ownBytes.subarray(0, now.length - was.length).equals(now.subarray(was.length)));
+      if (ours && now !== null && now.length !== was.length) try { input.restore?.(profile, snapshot === null ? "absent" : was.length); } catch { /* checked below */ }
       if (ours) {
-        try { now = input.readFile(profile); } catch { now = null; }
-        if (latest === null ? !input.exists(profile) : now === latest) return byHand(why);
+        now = readNow();
+        if (snapshot === null ? !input.exists(profile) : now !== null && now.equals(snapshot)) return byHand(why);
       }
       const partial = `its last line may be part of this one, starting "export PATH=": check the end of the file and remove it`;
-      input.say(!ours ? `${why}, and something else changed it meanwhile, so setup left it as it is. ${partial[0]!.toUpperCase()}${partial.slice(1)}. To add it yourself, put this line in it:`
-        : before === "absent" ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
+      input.say(!ours ? `${why}, and setup couldn't confirm the file holds only what it read and what it wrote (something else may have changed it meanwhile), so it left it as it is. ${partial[0]!.toUpperCase()}${partial.slice(1)}. To add it yourself, put this line in it:`
+        : snapshot === null ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
         : `${why}, and ${partial}. To add it yourself, put this line in it:`);
       input.say(`  ${line}`);
       return;
@@ -1222,6 +1226,7 @@ tmux scrollback:
             try { return statSync(p).size; } catch { return "unknown"; }
           },
           restore: (p, before) => { if (before === "absent") unlinkSync(p); else if (typeof before === "number") truncateSync(p, before); },
+          readBytes: (p) => { try { return readFileSync(p); } catch { return null; } },
           ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
       };
 
