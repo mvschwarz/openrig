@@ -16,8 +16,11 @@ function fakeDaemon(rows) {
 
 test("a cited row handed on since: its open successor's owner is told, once, and the row that handed it on isn't", async () => {
   const { d, posts } = fakeDaemon({
-    "qitem-a": { state: "handed-off", handedOffTo: "qitem-b", destinationSession: "dev-build@bakery", summary: "Booking page" },
-    "qitem-b": { state: "done", closureReason: "handed_off_to", closureTarget: "qitem-c", destinationSession: "dev-qa@bakery" },
+    // Core's shape: handedOffTo and closureTarget name the seat; the face's successors name the row.
+    "qitem-a": { state: "handed-off", handedOffTo: "dev-qa@bakery", closureTarget: "dev-qa@bakery", destinationSession: "dev-build@bakery", summary: "Booking page",
+      successors: [{ qitemId: "qitem-b", destinationSession: "dev-qa@bakery", state: "done", via: "handedOffFrom" }] },
+    "qitem-b": { state: "done", closureReason: "handed_off_to", closureTarget: "dev-review@bakery", destinationSession: "dev-qa@bakery",
+      successors: [{ qitemId: "qitem-c", destinationSession: "dev-review@bakery", state: "in-progress", via: "handedOffFrom" }] },
     "qitem-c": { state: "in-progress", destinationSession: "dev-review@bakery", summary: "Booking page", tags: ["mission:m1"] },
     "qitem-d": { state: "in-progress", destinationSession: "dev-build@bakery", summary: "Classes page" },
   });

@@ -179,8 +179,10 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
     // A cited row handed on since is followed to the open row that carries its work now (8 hops at most), so the seat holding the
     // work, not the one that handed it on, is told; work done under the old version came with it.
     let q = cited, one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
+    // Core lays the successors over a handed-on row (GET /api/queue/:id `successors`; its handedOffTo and closureTarget name a seat).
     for (let hop = 0; hop < 8 && one.status === 200 && (one.body?.state === "handed-off" || (one.body?.state === "done" && one.body?.closureReason === "handed_off_to")); hop++) {
-      const next = [one.body.closureTarget, one.body.handedOffTo].find((x) => typeof x === "string" && x.startsWith("qitem-") && QITEM.test(x));
+      const succ = (Array.isArray(one.body.successors) ? one.body.successors : []).filter((x) => typeof x?.qitemId === "string" && QITEM.test(x.qitemId));
+      const next = (succ.find((x) => ["pending", "in-progress", "blocked"].includes(x.state)) ?? succ.find((x) => x.state === "handed-off" || x.state === "done"))?.qitemId;
       if (!next) break;
       q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
     }
