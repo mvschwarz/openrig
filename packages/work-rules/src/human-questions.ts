@@ -83,7 +83,8 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
       if (o.label.length > MAX_OPTION_LABEL) return fail(`${optionWhere}: label is over Slack's ${MAX_OPTION_LABEL}-character button limit.`);
       if (o.recommended != null && typeof o.recommended !== "boolean") return fail(`${optionWhere}: recommended must be true or false.`);
       if (o.then != null && typeof o.then !== "string") return fail(`${optionWhere}: then must be text.`);
-      const then = typeof o.then === "string" ? o.then.trim() : "";
+      // One line: a line break or run of spaces inside it folds to one space, and the limit counts what is kept.
+      const then = typeof o.then === "string" ? o.then.replace(/\s+/g, " ").trim() : "";
       if (then.length > MAX_OPTION_THEN) return fail(`${optionWhere}: then is over ${MAX_OPTION_THEN} characters; keep it to one line.`);
       if (o.recommended) recommended++;
       // Key order is fixed (id, label, recommended, then): stored JSON, and every revision hashed from it, stays as before for

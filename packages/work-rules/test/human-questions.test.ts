@@ -16,6 +16,15 @@ describe("an option's then: one line on what happens next if the person picks it
     if (r.ok) expect(Object.keys(r.questions[0].options[0])).toEqual(["id", "label", "recommended", "then"]);
   });
 
+  it("is one line: a line break or run of spaces inside it folds to one space, and the length is counted after", () => {
+    const r = parseHumanQuestions(ask([{ id: "a", label: "A", then: "Support updates the help page.\r\n\n  Then\tanswers with 14 days." }, { id: "b", label: "B" }]));
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.questions[0].options[0].then).toBe("Support updates the help page. Then answers with 14 days.");
+    const folded = "x".repeat(MAX_OPTION_THEN - 1) + "\n\n\n" + "y";
+    expect(parseHumanQuestions(ask([{ id: "a", label: "A", then: folded }, { id: "b", label: "B" }])).ok).toBe(false);
+    expect(parseHumanQuestions(ask([{ id: "a", label: "A", then: "x".repeat(MAX_OPTION_THEN - 2) + "\n\n\ny" }, { id: "b", label: "B" }])).ok).toBe(true);
+  });
+
   it("is optional: an option without one, or with a blank one, is stored exactly as before (no then key)", () => {
     const r = parseHumanQuestions(ask([{ id: "a", label: "A" }, { id: "b", label: "B", then: "   " }]));
     expect(r).toEqual({ ok: true, questions: [{ id: "policy", question: "Which refund window?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] });
