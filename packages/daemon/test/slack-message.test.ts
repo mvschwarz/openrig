@@ -18,6 +18,24 @@ describe("person-facing question labels", () => {
   });
 });
 
+describe("a question or option marked irreversible", () => {
+  it("says 'can't be undone' beside it in the accessible text and the option history, once", () => {
+    for (const mode of [{}, { sharedChannel: true }] as Partial<QitemLike>[]) {
+      const message = buildOutboundMessage({ qitemId: "q-irr", summary: "Choose", body: "Pick one.", ...mode,
+        humanQuestions: [{ id: "lease", question: "Sign the lease?", irreversible: true, options: [
+          { id: "sign", label: "Sign it", irreversible: true }, { id: "wait", label: "Not yet" },
+        ] }],
+      }, { sourceLabel: "test" });
+      expect(message.text).toContain("*Sign the lease?* (can't be undone)");
+      // In a DM the buttons are live: the marked choice is said in the question's section, where the person clicks.
+      const sections = JSON.stringify(message.blocks.filter((b) => (b as { type?: string }).type === "section"));
+      if (!mode.sharedChannel) expect(sections).toContain(`\\"Sign it\\" can't be undone.`);
+      expect(message.text.split("\n")).toContain("• Sign it (can't be undone)");
+      expect(message.text.split("\n")).toContain("• Not yet");
+    }
+  });
+});
+
 describe("Slice-11 outbound message — content hygiene (item 7)", () => {
   const opts = { sourceLabel: "vm-openrig-build" };
 

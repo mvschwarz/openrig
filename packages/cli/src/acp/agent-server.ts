@@ -45,7 +45,7 @@ export interface TeamAsk {
   summary: string | null;
   body: string;
   tags: string[];
-  questions: Array<{ id: string; question: string; options: Array<{ id: string; label: string; recommended?: boolean }> }>;
+  questions: Array<{ id: string; question: string; irreversible?: boolean; options: Array<{ id: string; label: string; recommended?: boolean; irreversible?: boolean }> }>;
   /** What's recorded so far, by question id: the chosen option's id, or the words of a typed reply. */
   answers: Record<string, string>;
 }
@@ -282,8 +282,11 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
     for (const q of ask.questions.filter((question) => !(question.id in ask.answers))) {
       if (turn.finished || turn.cancelled) return;
       const toolCallId = `${ask.qitemId}#${q.id}`;
-      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${q.question}`, content: textContent(ask.body) });
-      const label = (o: (typeof q.options)[number]) => (o.recommended ? `${o.label} (recommended)` : o.label);
+      // The question as the person sees it everywhere here: a question the asking agent marked irreversible says so.
+      const heading = `${q.question}${q.irreversible ? " (can't be undone)" : ""}`;
+      emit({ sessionUpdate: "tool_call", toolCallId, kind: "other", status: "pending", title: `${ask.sourceSession} asks: ${heading}`, content: textContent(ask.body) });
+      // A choice the asking agent marked irreversible says so, as a recommended one does.
+      const label = (o: (typeof q.options)[number]) => `${o.label}${o.recommended ? " (recommended)" : ""}${o.irreversible ? " (can't be undone)" : ""}`;
       const named = `${ask.sourceSession}'s question "${q.question}" (${ask.qitemId})`;
       let chosenId: string | undefined;
       turn.outstanding.set(toolCallId, named);
@@ -296,14 +299,14 @@ export function serveAcpAgent(peer: JsonRpcPeer, options: AcpAgentOptions): void
           const values = new Set(shown).size === shown.length ? shown : q.options.map((o, i) => `${shown[i]} (${o.id})`);
           const result = (await peer.request("elicitation/create", {
             sessionId, toolCallId, mode: "form", message: `${ask.sourceSession} asks: ${q.question}`,
-            requestedSchema: { type: "object", required: [q.id], properties: { [q.id]: { type: "string", title: q.question, enum: values } } },
+            requestedSchema: { type: "object", required: [q.id], properties: { [q.id]: { type: "string", title: heading, enum: values } } },
           })) as { action?: string; content?: Record<string, unknown> | null } | undefined;
           const value = result?.action === "accept" ? result.content?.[q.id] : undefined;
           chosenId = typeof value === "string" ? q.options[values.indexOf(value)]?.id : undefined;
         } else {
           const result = (await peer.request("session/request_permission", {
             sessionId,
-            toolCall: { toolCallId, title: `${ask.sourceSession} asks: ${q.question}`, kind: "other", status: "pending" },
+            toolCall: { toolCallId, title: `${ask.sourceSession} asks: ${heading}`, kind: "other", status: "pending" },
             options: q.options.map((o) => ({ optionId: o.id, name: label(o), kind: "allow_once" })),
           })) as { outcome?: { outcome?: string; optionId?: string } } | undefined;
           chosenId = result?.outcome?.outcome === "selected" ? result.outcome.optionId : undefined;
