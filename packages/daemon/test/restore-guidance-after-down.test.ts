@@ -303,7 +303,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     expect(result.warnings).toContain(`Restore: lead's working directory ${cwd} doesn't exist on this machine, so it started in `
       + `${startedIn}. To launch this rig's seats in another directory for this run: rig up poc --existing --cwd <dir>.`);
     expect(result.warnings.join("\n")).toContain(`lacks the OpenRig blocks lead-role, SOP.md, because ${cwd} doesn't exist on this machine`);
-    expect(result.warnings.join("\n")).not.toContain("put back missing blocks");
+    expect(result.warnings.join("\n")).not.toContain("missing startup block");
   });
 
   // `rig up --existing --cwd <dir>` with a folder this machine doesn't have: a restore doesn't create it, so the terminal
@@ -567,7 +567,7 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
 
   it("only a missing block is put back: an existing block keeps its content, and user text is preserved", async () => {
     const { rigId, guidanceFile } = launchedSeat({ userText: "# My project notes\nKeep tests fast.\n" });
-    const { fileAtHarnessStart } = await downThenUpExisting(rigId, guidanceFile, {
+    const { fileAtHarnessStart, result } = await downThenUpExisting(rigId, guidanceFile, {
       betweenDownAndUp: () => {
         // After down: the user's text survived teardown. Someone re-adds the role block with
         // different words; the SOP block is still missing. The sources have changed since.
@@ -585,6 +585,8 @@ describe("a seat's guidance across rig down then rig up --existing (exact resume
     // The missing block is rebuilt from the saved source path's CURRENT bytes (not a byte snapshot).
     expect(fileAtHarnessStart).toContain(MANAGED_BLOCK_START("SOP.md"));
     expect(fileAtHarnessStart).toContain("Current SOP text.");
+    // The restore says what it did, as done: not an instruction to put the block back by hand.
+    expect(result.warnings.join("\n")).toContain(`Restore guidance: lead: OpenRig put back 1 missing startup block (SOP.md) in ${guidanceFile}.`);
   });
 
   it.each([false, true])("replays nothing into the conversation (pod-aware: %s): no startup files delivered, no send_text, no actions", async (podAware) => {

@@ -290,7 +290,8 @@ cited here by number with the code that carries them):
   an `auto-rehydrate` snapshot of current DB state when that state is
   eligible (`routes/up.ts:137–146`). Otherwise it errors with code
   `no_snapshot` and guidance ("… current DB state is insufficient for
-  rehydrate. Start fresh with: rig up <spec-path>", `routes/up.ts:118–123`).
+  rehydrate. Bring each seat back with: rig launch <rig> <seat> …", worded by
+  `restoreRefusalNext` in `domain/existing-rig-restore.ts`).
   Eligibility (`assessCurrentStateRehydrateEligibility`) is the one rule for
   both fallbacks, `chooseRestoreSnapshot` (`rig up --existing`, daemon start)
   and `POST /api/rigs/:id/up` (`rig start`), and restore-check reports it. A

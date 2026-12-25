@@ -2925,7 +2925,7 @@ export class RestoreOrchestrator {
           mkdirp: (path) => mkdirSync(path, { recursive: true }),
         }, managedBlockRecords(this.db));
         if (repair.restored.length > 0) {
-          warnings?.push(`Restore guidance: ${node.logicalId}: put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files.`);
+          warnings?.push(`Restore guidance: ${node.logicalId}: OpenRig put back ${repair.restored.length} missing startup block${repair.restored.length === 1 ? "" : "s"} (${repair.restored.join(", ")}) in ${guidance.targetPath}.`);
         }
         if (repair.refreshed.length > 0) {
           warnings?.push(`Restore guidance: ${node.logicalId}: refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files.`);

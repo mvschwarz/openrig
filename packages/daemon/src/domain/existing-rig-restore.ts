@@ -18,6 +18,13 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { restorableSeats, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
 import { SessionRegistry } from "./session-registry.js";
 
+/** What to do when an existing rig can't be restored as a whole: the same seats first (rig launch resumes each one's recorded
+ *  conversation), and a fresh start only for a seat with none to resume. Words only; nothing parses them (the code does). */
+export function restoreRefusalNext(rig = "<rig>"): string {
+  return `Bring each seat back with: rig launch ${rig} <seat> (or --seats a,b), which resumes its recorded conversation. `
+    + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap";
+}
+
 export interface ExistingRigRestoreDeps {
   rigRepo: RigRepository;
   snapshotRepo: SnapshotRepository;
@@ -56,7 +63,7 @@ export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: strin
         ok: false,
         status: 404,
         body: {
-          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. Start fresh with: rig up <spec-path>`,
+          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext()}`,
           code: "no_snapshot",
           blockers: eligibility.blockers,
         },
