@@ -48,6 +48,26 @@ Pending or blocked work alone supplies none; an active task without a route or w
 This does not establish that a new task belongs to the active goal: an unrelated create during routed active work can
 still inherit. For goal work, naming its route avoids relying on that inference.
 
+When the person says to keep what's there (sample text or photos, say), the goal is done as it is: don't hold it open
+for their own content. In PROOF.md, record each R it changes as a change they agreed to, all six fields, or Work can't
+count it:
+
+```
+## R1
+Verdict: Changed
+Change:
+- kind: what
+- was: <the R's promise, as SPEC says it>
+- to: <what was built, sample content kept>
+- why: sample content kept
+- agreed: <their words>
+Now: Proven
+Evidence: <the file or screenshot>
+How: <what you checked>
+```
+
+Then finish as below. Their own content later is a new goal, not this one.
+
 When the goal is done, record its slice as delivered first: `rig scope slice close <slice> --mission <mission> --in-place
 --reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its proof.
 Then hand the operator's row back to the seat that sent it, with the result and what was and wasn't checked:
