@@ -370,6 +370,14 @@ test("a failed rig read says why in one line, and echoes no environment or later
     && e.message === "rig ps --nodes --json exited 3: daemon not reachable at 127.0.0.1:7433" && !/tok-123|SECRET/.test(e.message));
   assert.throws(() => run(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: "<html>not json at all</html>\\n"`);
   assert.equal(causeOf(new Error("down\nsecond")), "down");
+  // The first 80 bytes of UTF-8, as it says, cut at a character's edge: 60 two-byte characters show 40 of them (80 bytes), never 60.
+  const wide = path.join(dir, "fake-rig-wide");
+  fs.writeFileSync(wide, `#!/bin/sh\nprintf '${"é".repeat(60)}'\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(wide)(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: ${JSON.stringify("é".repeat(40))}`);
+  // A three-byte character that would straddle byte 80 is left out whole, not cut in half.
+  const three = path.join(dir, "fake-rig-three");
+  fs.writeFileSync(three, `#!/bin/sh\nprintf 'a${"€".repeat(30)}'\n`, { mode: 0o700 });
+  assert.throws(() => rigRunWith(three)(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: ${JSON.stringify("a" + "€".repeat(26))}`);
 });
 
 test("unpostedWork: a team whose seats can't be read is named with why", { skip }, async (t) => {

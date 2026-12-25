@@ -44,9 +44,17 @@ export const rigRunWith = (/** @type {string} */ bin) => (/** @type {string[]} *
     const err = /** @type {any} */ (e), said = oneLine(err?.stderr);
     throw new RigReadError(args, `${err?.status != null ? `exited ${err.status}` : err?.signal ? `stopped by ${err.signal}` : `couldn't run (${err?.code ?? "unknown"})`}${said ? `: ${said}` : ""}`);
   }
-  try { return JSON.parse(out); } catch { throw new RigReadError(args, `printed output that wasn't JSON: ${JSON.stringify(String(out).slice(0, 80))}`); }
+  try { return JSON.parse(out); } catch { throw new RigReadError(args, `printed output that wasn't JSON: ${JSON.stringify(firstBytes(String(out), 80))}`); }
 };
 const rigRun = rigRunWith(RIG);
+/** At most `max` bytes of a text's UTF-8, cut at a character's edge, never through one. */
+const firstBytes = (/** @type {string} */ text, /** @type {number} */ max) => {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= max) return text;
+  let end = max;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--; // a continuation byte: back to the character's first byte
+  return bytes.subarray(0, end).toString("utf8");
+};
 /** A failed read's cause in one short line: a RigReadError's own words, else the error's first line. */
 export const causeOf = (/** @type {unknown} */ e) => (e instanceof RigReadError ? e.message : oneLine(/** @type {any} */ (e)?.message) || "no reason given");
 const list = (v, ...keys) => (Array.isArray(v) ? v : keys.map((k) => v?.[k]).find(Array.isArray) ?? []);
