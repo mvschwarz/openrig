@@ -761,7 +761,7 @@ const UNSTICK_QUIET_MS = 8000;
 export const INTERRUPT_REST_MS = 5000;
 /** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
  *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
- *  new one nobody saw, or interrupt work. After a press the row goes away (onDone); it comes back when a later read shows a choice. */
+ *  new one nobody saw, or interrupt work. After Esc or a digit the row goes away (onDone); it comes back when a later read shows a choice. */
 function unstickRow(a, ctx, say, onDone = () => {}) {
   const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
   const send = async (name, words) => {
@@ -773,7 +773,8 @@ function unstickRow(a, ctx, say, onDone = () => {}) {
     const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
     const ok = info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys: UNSTICK_KEYS[name] }) : false;
     say(ok ? UNSTICK_WORDS.sent(words, a.name) : UNSTICK_WORDS.failed(a.name));
-    if (ok) onDone();
+    // Esc or a digit answers the choice, so the row goes. Interrupt doesn't (a dialog can ignore Ctrl-C): the row stays, Interrupt rests.
+    if (ok && name !== "interrupt") onDone();
     return ok;
   };
   for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
