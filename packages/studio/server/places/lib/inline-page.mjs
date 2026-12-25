@@ -39,6 +39,13 @@ export function inlineRef(ref, base = "") {
 export const breakClose = (text, tag) => String(text).replace(new RegExp(`</(${tag})`, "gi"), "<\\/$1");
 const attr = (tag, name) => { const m = new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag); return m ? (m[2] ?? m[3] ?? m[4] ?? "") : null; };
 const dropAttr = (tag, name) => tag.replace(new RegExp(`\\s${name}\\s*=\\s*("[^"]*"|'[^']*'|[^\\s>]+)`, "i"), "");
+/** The first attribute named `name` in a tag, walked in order (a quoted value can hold "style=" text): its value's place in the tag, quotes
+ *  included, or null. @param {string} tag @param {string} name */
+export function attrSpan(tag, name) {
+  const re = /\s([^\s=>/"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?/g; re.lastIndex = tag.search(/[\s>]/);
+  for (let m; (m = re.exec(tag));) { if (m[1].toLowerCase() === name && m[2] !== undefined) { const from = m.index + m[0].length - m[2].length; return { from, to: from + m[2].length, value: m[2] }; } }
+  return null;
+}
 const escAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 
 /**
@@ -78,7 +85,7 @@ export async function inlinePage(html, read) {
   const folderOf = (p) => p.split("/").slice(0, -1).join("/");
   // Each tag the page names a file with, in document order. Inside <script> and <style> bodies nothing is rewritten but CSS url()s in <style>.
   const parts = []; let at = 0;
-  const TAGS = /<link\b[^>]*>|<script\b[^>]*>\s*<\/script\s*>|<img\b[^>]*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-z][^>]*\sstyle\s*=\s*("[^"]*"|'[^']*')[^>]*>/dgi;
+  const TAGS = /<link\b[^>]*>|<script\b[^>]*>\s*<\/script\s*>|<img\b[^>]*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-z][^>]*\sstyle\s*=\s*("[^"]*"|'[^']*')[^>]*>/gi;
   for (const m of page.matchAll(TAGS)) {
     parts.push(page.slice(at, m.index)); at = m.index + m[0].length;
     const tag = m[0]; let out = tag;
@@ -99,12 +106,12 @@ export async function inlinePage(html, read) {
       const open = tag.slice(0, tag.indexOf(">") + 1), body = tag.slice(open.length, tag.search(/<\/style\s*>$/i));
       out = `${open}${await cssUrls(body, "")}</style>`;
     } else {
-      // The style attribute the scan matched, at its own place in the tag: never the same text in another attribute (title="… url(a.png)",
-      // title="tip style='x'").
-      const inner = m[1].slice(1, -1);
-      if (/url\(/i.test(inner) && m.indices?.[1]) {
-        const [from, to] = m.indices[1].map((x) => x - m.index), css = escAttr(await cssUrls(inner.replace(/&quot;/g, '"'), ""));
-        out = `${tag.slice(0, from)}"${css}"${tag.slice(to)}`;
+      // The tag's own style attribute, found by walking its attributes in order: never "style=" text inside another attribute's value
+      // (title="tip style='x'"), before or after the real one.
+      const sp = attrSpan(tag, "style"), inner = sp && /^["']/.test(sp.value) ? sp.value.slice(1, -1) : null;
+      if (sp && inner !== null && /url\(/i.test(inner)) {
+        const css = escAttr(await cssUrls(inner.replace(/&quot;/g, '"'), ""));
+        out = `${tag.slice(0, sp.from)}"${css}"${tag.slice(sp.to)}`;
       }
     }
     parts.push(out);

@@ -101,12 +101,23 @@ test("the style attribute the scan matched is the one rewritten, even when an ea
   assert.equal(html, `<div title="tip style='x'" style="background: url(&quot;data:image/png;base64,QQ==&quot;)">x</div>`);
 });
 
+test("the tag's own style attribute is rewritten when 'style=' text comes after it, in a later attribute's value", async () => {
+  const r = reader({ "a.png": "A", "b.png": "B" });
+  assert.equal((await inlinePage(`<div style="background: url(a.png)" title="tip style='x'">x</div>`, r)).html,
+    `<div style="background: url(&quot;data:image/png;base64,QQ==&quot;)" title="tip style='x'">x</div>`);
+  assert.equal((await inlinePage(`<div style="background: url(a.png)" title="tip style='background: url(b.png)'">x</div>`, r)).html,
+    `<div style="background: url(&quot;data:image/png;base64,QQ==&quot;)" title="tip style='background: url(b.png)'">x</div>`, "the title is never touched");
+});
+
 /** Files' page route over a stand-in studio-host whose answers say their size only for the paths in `sized`. */
-async function sizedBridge(t, files, sized) {
+async function sizedBridge(t, files, sized, reads = { page: 0 }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-len-"));
   for (const [p, body] of Object.entries(files)) fs.writeFileSync(path.join(root, p), body);
   const fetchImpl = async (u) => { const p = new URL(u).searchParams.get("path"), b = fs.readFileSync(p), rel = path.relative(root, p);
-    return new Response(b, { status: 200, headers: { "content-type": p.endsWith(".html") ? "text/html" : "text/css", ...(sized.includes(rel) ? { "content-length": String(b.length) } : {}) } }); };
+    const r = new Response(b, { status: 200, headers: { "content-type": p.endsWith(".html") ? "text/html" : "text/css", ...(sized.includes(rel) ? { "content-length": String(b.length) } : {}) } });
+    // A page read whole by the bridge (text()) is counted; a page streamed on isn't.
+    if (p.endsWith(".html")) { const text = r.text.bind(r); r.text = () => { reads.page++; return text(); }; }
+    return r; };
   const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
   const http = (await import("node:http")).default;
   const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
@@ -127,7 +138,9 @@ test("in a page whose size is said, a file whose size isn't stays a reference wh
 test("a page past INLINE_PAGE_MAX streams as it is, its size said", async (t) => {
   const { INLINE_PAGE_MAX } = await import("../server/places/lib/inline-page.mjs");
   const big = '<link rel="stylesheet" href="s.css">' + " ".repeat(INLINE_PAGE_MAX);
-  const get = await sizedBridge(t, { "p.html": big, "s.css": "a{}" }, ["p.html", "s.css"]);
+  const reads = { page: 0 };
+  const get = await sizedBridge(t, { "p.html": big, "s.css": "a{}" }, ["p.html", "s.css"], reads);
   const out = await get("p.html");
+  assert.equal(reads.page, 0, "the bridge never read the page whole: its own cap kept it streaming");
   assert.equal(out.length, big.length); assert.ok(out.startsWith('<link rel="stylesheet" href="s.css">'), "not inlined");
 });
