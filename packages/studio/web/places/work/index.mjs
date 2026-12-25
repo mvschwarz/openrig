@@ -337,7 +337,7 @@ function missionLevel(el, r, d, plan, ctx, signal, planQ) {
     missionMain(sp.work, r, d, shown, ctx, signal);
     if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
   };
-  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
+  const head = { at: 2, project: r.project ?? m.project ?? "", projectTitle: m.projectTitle ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
   return runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }],
     reread: async () => { const p = await ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { fresh: true }).catch(() => null); if (p?.ok && last) { cur = p; paint(last.body, last.o); } } });
 }
@@ -527,13 +527,35 @@ async function sentMain(el, ctx, signal, fresh = false) {
 }
 const sentRowLinks = new WeakSet();
 
+/** The Ask on a mission whose work isn't filed yet, and what it asks the Advisor. */
+export const WORK_ASK = {
+  button: "Ask",
+  /** @param {number} n @param {string} mission */
+  file: (n, mission) => `Please file the ${n} recent ${n === 1 ? "piece" : "pieces"} of work that may belong to the mission "${mission}" under it, so Work shows its progress.`,
+};
+/** The Ask's filing request, sent as Home's Ask sends one: to the Advisor when the roster lists one available (askTargetOf), whether or
+ *  not a lead is recorded, else the lead; the words go in that conversation's box (setConversationDraft keeps the person's own words
+ *  there), then the conversation opens. With no Advisor and no lead, the agents page opens, as any Ask does. */
+export function askFiling(ctx, plan, ro, { askTargetOf, setConversationDraft }) {
+  const agent = askTargetOf(ro, ctx.lead ?? null) || null, title = WORK_ASK.file(plan.unfiled, plan.mission?.title ?? plan.mission?.id ?? "");
+  if (agent) setConversationDraft(ctx, agent, title);
+  ctx.askAbout({ agent, title });
+}
 function relatedWork(plan, ctx) {
   const rows = plan.mayBeRelated ?? [];
   if (!rows.length) return "";
   // A projectless row carries a muted 'No project label' mark; the others carry nothing new.
   // 'Mission <id> · <state>', the 'No project label' chip, one optional line.
   const li = (i) => html`<li><a class="lnk" href="${ctx.href({ item: i.id })}">${i.title ? titleHtml(i.title) : "(no summary)"}</a>${i.noProject ? html` <span class="sub" style="display:inline">· no project label</span>` : ""}<span class="sub">${i.missions.map((m) => `Mission ${m}`).join(" · ")} · ${i.stateWords}</span></li>`;
-  const ask = rows.some((i) => i.noProject) ? html`<p class="sub">Adding a project label lets Studio count these; earlier work can stay as it is.</p>` : "";
+  // The mission's own work, unfiled (plan.unfiled): Ask hands the filing to the Advisor, as Home's Ask reaches it (askTargetOf), with
+  // the mission named; the page's note already says what it's for.
+  const askIt = async () => {
+    const ro = await Promise.resolve(ctx.api?.("/api/studio/agents")).catch(() => null);
+    const [{ askTargetOf }, { setConversationDraft }] = await Promise.all([import("../home/index.mjs"), import("../agents/index.mjs")]);
+    askFiling(ctx, plan, ro, { askTargetOf, setConversationDraft });
+  };
+  const ask = plan.unfiled && ctx.askAbout ? html`<p class="sub"><button class="or-btn small secondary" type="button" data-ask-file @click=${askIt}>${WORK_ASK.button}</button></p>`
+    : rows.some((i) => i.noProject) ? html`<p class="sub">Adding a project label lets Studio count these; earlier work can stay as it is.</p>` : "";
   // '<n> more' opens the rest (a native disclosure: keyboard and screen readers work), never a dead end.
   // Folded behind its count (an open list of a thousand unlabelled items ran to the page's end); one click opens it.
   return html`<details class="wk-related"><summary class="h3s">May be related (${rows.length})</summary>${ask}<ul class="outl">${keyed(rows.slice(0, 20), (i) => i.id, li)}</ul>${
@@ -1104,7 +1126,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (k === "project") styles("/places/work/services.css");
     // A workstream's page is titled by its recorded name (its items carry it), else its id as before.
     const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${namesFor([r.agent, ...(d.items ?? []).flatMap((/** @type {any} */ i) => [i.assignee, i.from])])(r.agent)}`
-      : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k] : r[k];
+      : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k]
+      : k === "project" ? projectBase(String(r.project), plan?.title) : r[k];   // a project by its name: the plan's, else the sidebar's, else its id
     // Core's project level shows by its own name only (no kind label); missions, slices and the rest by their product term.
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
     if (d.ok === false) { draw(el, html`<div class="v2-page wk-page"><div class="v2-headtext">${k !== "view" && kind ? html`<p class="v2-kicker">${kind}</p>` : ""}<h1 class="v2-title">${title}</h1></div><p class="v2-none">${d.why}</p></div>`); return; }

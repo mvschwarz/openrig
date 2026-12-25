@@ -438,6 +438,22 @@ describe("execution view — S27 (OPR.0.5.6.27)", () => {
     expect((await read()).planned_owners).toHaveLength(1);
   });
 
+  it("does not count a stuck-sweep finding as work on its slice", async () => {
+    db.prepare(
+      `INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tier, tags, body)
+       VALUES ('qitem-recovery-sweep31', ?, ?, 'lead@exec-fixture', ?, 'pending', 'normal', 'light', ?, 'Checked on qitem-lane-31.')`,
+    ).run("2026-08-29T21:40:00.000Z", "2026-08-29T21:40:00.000Z", SEAT_A, JSON.stringify(["stuck-sweep-finding", "stuck-sweep:stalled-after-claim:qitem-lane-31", `mission:${MISSION}`, "slice:OPR.9.9.31"]));
+    const seq = ((await show()).q2_sequencing as Record<string, unknown>[]).find(s => s.slice_id === "OPR.9.9.31")!;
+    expect((seq.work_rows as Record<string, unknown>[]).map(w => w.qitem_id)).not.toContain("qitem-recovery-sweep31");
+    expect((seq.work_rows as Record<string, unknown>[]).map(w => w.qitem_id)).toContain("qitem-lane-31");
+    // Claimed, the finding is still no lane: with the real work closed, the slice reads as nothing in progress.
+    db.prepare("UPDATE queue_items SET state='in-progress', claimed_at=ts_updated WHERE qitem_id='qitem-recovery-sweep31'").run();
+    db.prepare("UPDATE queue_items SET state='done' WHERE qitem_id='qitem-lane-31'").run();
+    const doc = await show();
+    expect((doc.q1_lanes as Record<string, unknown>[]).map((l) => l.qitem_id)).not.toContain("qitem-recovery-sweep31");
+    expect((doc.q1_lanes as Record<string, unknown>[]).some((l) => l.slice === "OPR.9.9.31")).toBe(false);
+  });
+
   it("EC-3: the worktree_path field is Q1's join key; a legacy baton falls back marked fragile", async () => {
     const doc = await show();
     const lanes = doc.q1_lanes as Record<string, unknown>[];

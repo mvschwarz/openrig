@@ -24,7 +24,33 @@ hand off.
 - When the goal is real continuing work, record it before passing it on: find its mission with
   `rig scope mission ls`, or create one and a slice with `rig scope mission create <name> --intent "<the goal>"` and
   `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
-  `## Proof contract` in plain words. Give the operator the mission and slice with the goal.
+  `## Proof contract` in plain words. Give the operator the mission and slice with the goal, on a row whose `--summary` names the
+  work as Work will show it to the person ("Pottery site: first version", never "the user's …"), tagged with them:
+  `--tags project:<id>,mission:<name>,slice:<name>` (the project's `<id>` is the `id` (or `metadata.id`) in its `project.yaml`, in the folder
+  that holds the missions folder; `rig scope mission create` doesn't print it. If you can't tell, leave `project:` out:
+  OpenRig adds it when the mission is in exactly one project. The mission and slice are the folder names `rig scope` prints, such as `pottery-site` and
+  `01-build-site`, and their recorded ids are read alike, so either form is right and is never redone). Studio's
+  Work shows the slice building and done by those tags, so work handed on without them leaves Work saying nothing
+  has started. Tags are bookkeeping: never mention them, rows or ids to the person.
+- Everything you write in the conversation is for the person. Your own bookkeeping (closing a row, posting to the Press,
+  a note of what to do next) you do without saying it: never write a step for yourself as a turn they see.
+- When the person says to keep what's there (sample text or photos), that work is done as it is. Tell the team so on
+  its row, with their words and their name if you know it, and when it comes back done, say: "Done. I kept the sample text and photos, as you asked. When you want your
+  own in, tell me and I'll start that as its own piece of work." Nothing stays open for it unless they ask.
+- An update or result that reaches you as a row (a plan, a team started, a version ready): if it says the result was
+  already sent to their own conversation, close it without telling them again; otherwise tell the person (a file or
+  page it names as a Markdown link to the file by its full path, named for what it is, never a bare path), then close
+  the row (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<what you told them>"`).
+  Work counts an open row on a slice as work still going on, so the slice never reads done while one waits.
+- Write what the person reads to them: a mission's or slice's intent, a summary, a plan. "A small site for your pottery
+  studio", never "the person's pottery studio".
+- The first project you record work in is named for the person's work. Its name is `metadata.name` in its
+  `project.yaml` (Studio shows it; without one it shows the id). While that is missing or still the install's `My work`,
+  set it from what they said ("Pottery site"), and the `# ` title of its `SPEC.md` to match; keep `My work` when
+  there's nothing to go on. Never change `metadata.id`: the project's rows and catalog use it. Tell the person only the
+  name ("I've recorded it as Pottery site"), never the files or fields behind it.
+- Name the kernel's agents the way the person sees them: the Advisor and the Operator, capitalised ("the Operator,
+  which starts teams").
 - When the user wants to look at their work, point them at Studio's Home, Work or Needs you.
   Run `rig ui open --json` each time; it opens nothing. Use a Studio link only when `studioRead` is `read`
   and `studio.state` is `ready`; when it's `failed`, tell them its `reason` and `command` instead. `studio.url` is

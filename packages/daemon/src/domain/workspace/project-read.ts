@@ -7,7 +7,9 @@ import { inferCatalogProject, readProjectCatalog, readProjectCatalogWithRigs, re
 
 /** `aliases` are the former ids the project declares in its project.yaml; rows tagged with one are still this project's.
  *  `aliasWarnings` name the ones it declares that can't apply, and why (#3261). */
-export interface ProjectRead { id: string; root: string; name: string; sourcePath: string | null; missionsRoot: string; rigs?: string[] | null; rigsError?: string; aliases?: string[]; aliasWarnings?: string[]; error?: string }
+export interface ProjectRead { id: string; root: string; name: string; sourcePath: string | null; missionsRoot: string; rigs?: string[] | null; rigsError?: string; aliases?: string[]; aliasWarnings?: string[]; error?: string;
+  /** Set when the read failed before the project's identity and missions root were established: missionsRoot is then only the default. */
+  missionsRootUnknown?: true }
 /** Every id a project's rows can carry: its current id, then its declared former ids. */
 export function projectIds(p: Pick<ProjectRead, "id" | "aliases">): string[] { return [p.id, ...(p.aliases ?? [])]; }
 /** Whether an id is a project's current id or one of its declared former ids. */
@@ -55,6 +57,7 @@ function declaredMissionsRoot(root: string, value: Record<string, any>): string 
 }
 function projectEntry(id: string, root: string, aliases: string[] = [], aliasWarnings: string[] = [], onError?: (err: unknown) => void): ProjectRead {
   let p: ProjectRead = { id, root, name: id, sourcePath: null, missionsRoot: path.join(root, "missions"), aliases, ...(aliasWarnings.length ? { aliasWarnings } : {}) };
+  let established = false;
   try {
     p.root = fs.realpathSync(root);
     const manifest = path.join(p.root, "project.yaml");
@@ -63,9 +66,10 @@ function projectEntry(id: string, root: string, aliases: string[] = [], aliasWar
     if (declared && declared !== id) throw new ProjectReadError("project_identity_conflict", `Catalog ${id} conflicts with project identity ${declared}`);
     p.name = typeof value.metadata?.name === "string" ? value.metadata.name : id;
     p.missionsRoot = declaredMissionsRoot(p.root, value);
+    established = true;
     p.sourcePath = workSource(p.root, p.root);
     if (fs.existsSync(p.missionsRoot)) insideProject(p.root, p.missionsRoot);
-  } catch (err) { p.error = (err as Error).message; onError?.(err); }
+  } catch (err) { p.error = (err as Error).message; if (!established) p.missionsRootUnknown = true; onError?.(err); }
   return p;
 }
 function aliasesOf(aliases: Map<string, string>, id: string): string[] {

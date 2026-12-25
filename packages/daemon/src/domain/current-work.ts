@@ -208,59 +208,6 @@ export function tagValues(tags: string[], prefix: string): string[] {
   return [...new Set(values)];
 }
 
-/**
- * Directories directly under `root` addressed by `wanted` — either because the directory
- * is named that, or because its SPEC.md frontmatter `id` is that. A directory can only
- * match once, so a name hit short-circuits its own frontmatter read.
- *
- * `inspectWorkNodeDirs` requires actual subdirectories (`statSync(...).isDirectory()`),
- * preserves whether `root` could be read as a directory (`ok: true` even when 0 children
- * match, vs `ok: false` with the OS error code when `readdirSync` fails), and records
- * whether any child directory check or `SPEC.md` read failed for a reason other than
- * ordinary absence/non-directory (`incomplete: true` when `statSync` or `readFileSync`
- * throws anything other than `ENOENT`/`ENOTDIR`). `resolveWorkNodeDirs` keeps the
- * historical permissive contract for existing `current-work` consumers.
- */
-export function inspectWorkNodeDirs(
-  root: string,
-  wanted: string,
-): { ok: true; matches: Match[]; incomplete: boolean } | { ok: false; code?: string } {
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(root);
-  } catch (err) {
-    return { ok: false, code: (err as NodeJS.ErrnoException)?.code };
-  }
-  const out: Match[] = [];
-  let incomplete = false;
-  for (const dir of entries.sort()) {
-    const childPath = path.join(root, dir);
-    let isDir = false;
-    try {
-      isDir = fs.statSync(childPath).isDirectory();
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;
-      continue;
-    }
-    if (!isDir) continue;
-    if (dir === wanted) {
-      out.push({ dir, form: "directory name" });
-      continue;
-    }
-    let raw: string;
-    try {
-      raw = fs.readFileSync(path.join(childPath, "SPEC.md"), "utf8");
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;
-      continue;
-    }
-    if (parseFrontmatter(raw)["id"] === wanted) out.push({ dir, form: "frontmatter id" });
-  }
-  return { ok: true, matches: out, incomplete };
-}
-
 const SPEC_SETTLED_NS = 2_000_000_000n;
 const SPEC_ID_CACHE_ROOTS = 256;
 
@@ -285,6 +232,79 @@ export function workNodeIdCacheSizeForTests(root?: string): { roots: number; ent
   let entries = 0;
   for (const [cachedRoot, ids] of specIds) if (root === undefined || cachedRoot === root) entries += ids.size;
   return { roots: specIds.size, entries };
+}
+
+/**
+ * Directories directly under `root` addressed by `wanted` — either because the directory
+ * is named that, or because its SPEC.md frontmatter `id` is that. A directory can only
+ * match once, so a name hit short-circuits its own frontmatter read.
+ *
+ * `inspectWorkNodeDirs` requires actual subdirectories (`statSync(...).isDirectory()`),
+ * preserves whether `root` could be read as a directory (`ok: true` even when 0 children
+ * match, vs `ok: false` with the OS error code when `readdirSync` fails), and records
+ * whether any child directory check or `SPEC.md` read failed for a reason other than
+ * ordinary absence/non-directory (`incomplete: true` when `statSync` or `readFileSync`
+ * throws anything other than `ENOENT`/`ENOTDIR`). `resolveWorkNodeDirs` keeps the
+ * historical permissive contract for existing `current-work` consumers.
+ */
+export function inspectWorkNodeDirs(
+  root: string,
+  wanted: string,
+): { ok: true; matches: Match[]; incomplete: boolean } | { ok: false; code?: string } {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(root);
+  } catch (err) {
+    return { ok: false, code: (err as NodeJS.ErrnoException)?.code };
+  }
+  const out: Match[] = [];
+  const previous = specIds.get(root);
+  const next = new Map<string, { signature: string; id: unknown }>();
+  let incomplete = false;
+  for (const dir of entries.sort()) {
+    const childPath = path.join(root, dir);
+    let isDir = false;
+    try {
+      isDir = fs.statSync(childPath).isDirectory();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;
+      continue;
+    }
+    if (!isDir) continue;
+    const cached = previous?.get(dir);
+    if (dir === wanted) {
+      out.push({ dir, form: "directory name" });
+      if (cached) next.set(dir, cached);
+      continue;
+    }
+    // The same signature-keyed id cache as resolveWorkNodeDirs: a settled, unchanged SPEC.md isn't read again. A read
+    // error still marks the inspection incomplete, exactly as without the cache.
+    const file = path.join(childPath, "SPEC.md");
+    let before: string | null = null;
+    try { before = specSignature(file); } catch { /* the read below decides */ }
+    let id: unknown;
+    if (before !== null && cached?.signature === before) {
+      id = cached.id;
+      next.set(dir, cached);
+    } else {
+      let raw: string;
+      try {
+        raw = fs.readFileSync(file, "utf8");
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") incomplete = true;
+        continue;
+      }
+      id = parseFrontmatter(raw)["id"];
+      if (before !== null) {
+        try { if (specSignature(file) === before) next.set(dir, { signature: before, id }); } catch { /* changed under the read */ }
+      }
+    }
+    if (id === wanted) out.push({ dir, form: "frontmatter id" });
+  }
+  keepSpecIds(root, next);
+  return { ok: true, matches: out, incomplete };
 }
 
 export function resolveWorkNodeDirs(root: string, wanted: string): Match[] {
@@ -335,10 +355,15 @@ export function resolveWorkNodeDirs(root: string, wanted: string): Match[] {
     }
     if (id === wanted) out.push({ dir, form: "frontmatter id" });
   }
+  keepSpecIds(root, next);
+  return out;
+}
+
+/** A root's ids as its latest listing found them, newest root last; the oldest root goes past the cap. */
+function keepSpecIds(root: string, next: Map<string, { signature: string; id: unknown }>): void {
   specIds.delete(root);
   if (specIds.size >= SPEC_ID_CACHE_ROOTS) specIds.delete(specIds.keys().next().value!);
   specIds.set(root, next);
-  return out;
 }
 
 export type CreateScopeCheck =

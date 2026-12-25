@@ -50,6 +50,28 @@ function withoutConversationKeys(tags: string[], prefix: string): string[] {
   return tags.filter((tag) => !tag.startsWith(prefix));
 }
 
+/** A handoff's tags. --tags replaces the source's tags (with --gate's added). --gate alone changes the gate, never the work: the
+ *  successor keeps the source's own tags (the project, mission and slice Studio's Work counts it by) with only its gate: tags
+ *  replaced, read from the source row. A source that can't be read leaves just the gate, and says so. Neither: undefined, and the
+ *  daemon copies the source's tags as they are. */
+async function handoffTags(client: Pick<DaemonClient, "get">, qitemId: string, gateTags: string[], explicitTags: string[], keyPrefix: string): Promise<string[] | undefined> {
+  const dedupe = (xs: string[]) => [...new Set(xs)];
+  let base = explicitTags;
+  if (gateTags.length > 0 && explicitTags.length === 0) {
+    let kept: string[] | null = null;
+    try {
+      const src = await client.get<{ tags?: unknown }>(`/api/queue/${encodeURIComponent(qitemId)}`);
+      const raw = src.status === 200 ? src.data?.tags : undefined;
+      if (Array.isArray(raw)) kept = raw.filter((t): t is string => typeof t === "string" && !t.startsWith("gate:"));
+      else if (src.status === 200 && raw == null) kept = [];
+    } catch { kept = null; }
+    if (kept) base = kept;
+    else process.stderr.write(`warning: rig queue handoff couldn't read ${qitemId}'s tags, so the new item carries only ${gateTags.join(", ")}; give the work's project:, mission: and slice: tags with --tags if it needs them.\n`);
+  }
+  const tags = dedupe(withoutConversationKeys([...gateTags, ...base], keyPrefix));
+  return tags.length > 0 ? tags : undefined;
+}
+
 /** The conversation key lives in the hook bridge script, about 60 KB of CommonJS that Node reads for its exports at every
  *  load. Only the verbs that record or drop a key load it, so `rig queue list` and `rig queue show` start without it. */
 const conversationKeys = () => import("@openrig/daemon/conversation-key");
@@ -2785,8 +2807,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--note-file <path>", NOTE_FILE_HELP)
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
-    .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem; they replace the source's tags (without --tags or --gate it keeps them)")
+    .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Alone, it keeps the source's other tags (its project, mission and slice) and replaces only its gate; with --tags, those replace them.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: durable-artifact pointer for the new qitem. Required by the daemon when the new qitem is human-routed; optional otherwise.")
@@ -2855,11 +2877,9 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
-      const seenTags = new Set<string>();
-      const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
-      const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
+      const keyPrefix = (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX;
       await withClient(deps, async (client) => {
+        const tags = await handoffTags(client, qitemId, gateTags, explicitTags, keyPrefix);
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/handoff`, {
           toSession: hostResolved.destination,
           body: resolvedBody,
@@ -2902,8 +2922,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
-    .option("--tags <tags>", "Comma-separated tags for the new qitem")
-    .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Composes with --tags.")
+    .option("--tags <tags>", "Comma-separated tags for the new qitem; they replace the source's tags (without --tags or --gate it keeps them)")
+    .option("--gate <role>", "OPR.0.4.3.16: mark the new qitem as gate work; translated to a gate:<role> tag (e.g. guard | spec-review). The idle-gate watchdog reads this predicate. Alone, it keeps the source's other tags (its project, mission and slice) and replaces only its gate; with --tags, those replace them.")
     .option("--target-repo <name>", "PL-007: typed repo scope for the new qitem")
     .option("--summary <text>", "OPR.0.4.1.18: short human-readable 1-2 sentence subject of the new qitem — what it is and why this seat — shown on every surface that lists it (RECENT, the story, the needs-you view); --body stays source of truth. Not inherited from the source row. Warned-if-missing.")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: durable-artifact pointer for the new qitem. Required by the daemon when the new qitem is human-routed; optional otherwise.")
@@ -2971,11 +2991,9 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
-      const seenTags = new Set<string>();
-      const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
-      const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
+      const keyPrefix = (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX;
       await withClient(deps, async (client) => {
+        const tags = await handoffTags(client, qitemId, gateTags, explicitTags, keyPrefix);
         const res = await client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/handoff-and-complete`, {
           toSession: hostResolved.destination,
           body: resolvedBody,

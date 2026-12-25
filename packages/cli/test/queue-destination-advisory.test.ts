@@ -736,6 +736,19 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(advisory?.message).not.toContain("mission:source-scope");
   });
 
+  it.each(handoffVerbs)("says the source's own scope tags, sent back with only a gate added (--gate alone), were inherited on $verb", async ({ verb }) => {
+    const receiver = await fixture("receiver");
+    const original = await seedHandoffSource(["mission:source-scope"]);
+    const { app } = forwardingApp(receiver);
+    setSelfHostId(source.hostId);
+    await handoff(app, original.qitemId, verb, { json: true, host: "remote-fixture", tags: ["gate:qa", "mission:source-scope"] });
+
+    const [advisory] = handoffScopeAdvisories(handoffResponses[0]!.data);
+    expect(handoffResponses[0]!.status).toBe(201);
+    expect(advisory?.message).toContain("requested effective scope tags were inherited from the source item");
+    expect(advisory?.message).not.toContain("explicit tags supplied on this handoff");
+  });
+
   it.each(handoffVerbs.flatMap(({ verb, closedState }) => [
     { label: "inherited", sourceTags: ["mission:source-scope"], requestedTags: undefined, expectedScopeTags: ["mission:source-scope"] },
     { label: "explicit", sourceTags: ["mission:source-scope"], requestedTags: ["mission:requested-scope"], expectedScopeTags: ["mission:requested-scope"] },

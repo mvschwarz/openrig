@@ -1884,6 +1884,70 @@ describe("rig queue CLI", () => {
       const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
       expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:guard"]);
     });
+
+    // --gate alone used to replace the source's tags with just the gate, so a hand-on to review lost the work's project, mission
+    // and slice, and Studio's Work stopped counting it.
+    it("handoff --gate alone keeps the source's project, mission and slice tags; only its gate is replaced", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "GET /api/queue/q-src": { status: 200, data: { qitemId: "q-src", tags: ["project:shop", "mission:site", "slice:first", "gate:build"] } },
+          "POST /api/queue/q-src/handoff": { status: 201, data: { qitemId: "q-new" } },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--summary", "review v1", "--json"]);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
+      expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:review", "project:shop", "mission:site", "slice:first"]);
+    });
+
+    it("handoff --gate with --tags still replaces the source's tags, as documented", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "GET /api/queue/q-src": { status: 200, data: { qitemId: "q-src", tags: ["project:shop", "mission:site"] } },
+          "POST /api/queue/q-src/handoff": { status: 201, data: { qitemId: "q-new" } },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--tags", "slice:other", "--summary", "s", "--json"]);
+      expect(calls.some((c) => c.path === "/api/queue/q-src" && c.method === "GET")).toBe(false);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
+      expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:review", "slice:other"]);
+    });
+
+    it("handoff-and-complete --gate alone keeps the source's tags too", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "GET /api/queue/q-src": { status: 200, data: { qitemId: "q-src", tags: ["project:shop", "mission:site", "slice:first"] } },
+          "POST /api/queue/q-src/handoff-and-complete": { status: 201, data: { qitemId: "q-new" } },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "handoff-and-complete", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--resolution", "built v1", "--summary", "s", "--json"]);
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff-and-complete");
+      expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:review", "project:shop", "mission:site", "slice:first"]);
+    });
+
+    it("handoff --gate alone with an unreadable source sends just the gate and says so", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "GET /api/queue/q-src": { status: 500, data: { error: "boom" } },
+          "POST /api/queue/q-src/handoff": { status: 201, data: { qitemId: "q-new" } },
+        },
+      });
+      const errs: string[] = [];
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { errs.push(String(chunk)); return true; });
+      try {
+        const program = createProgram({ queueDeps: deps });
+        program.exitOverride();
+        await program.parseAsync(["node", "rig", "queue", "handoff", "q-src", "--from", "dev@rig", "--to", "review@rig", "--gate", "review", "--summary", "s", "--json"]);
+      } finally { spy.mockRestore(); }
+      const handoff = calls.find((c) => c.path === "/api/queue/q-src/handoff");
+      expect((handoff!.body as { tags: string[] }).tags).toEqual(["gate:review"]);
+      expect(errs.join("")).toMatch(/couldn't read q-src's tags/);
+    });
   });
 
   it("update --state done WITHOUT --closure-reason renders structured hot-potato error and exits non-zero", async () => {
