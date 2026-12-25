@@ -159,7 +159,8 @@ Both appear only behind a door, and only when the environment file names them.
 The page reads your door's answers to what it asks:
 
 - **Signed out.** A refusal the UI host marks `x-openrig-refused: door` with `401` or `403` (your door admitted no one), or a `401`
-  your door answers itself with JSON `{ "ok": false, "why": "Sign in…" }`, shows a band on every page: "You've been signed out of
+  your door answers itself with JSON `{ "ok": false, "why": "Sign in…" }` (or a `403` with that JSON and `x-openrig-front-door:
+  closed`, as a door that checks each sign-in with its issuer answers once the person signed out elsewhere), shows a band on every page: "You've been signed out of
   this Studio. Sign in to answer anything here." with **Sign in**, which opens the same page again so your door can sign the person in
   and bring them back. An answer the person had just written is kept: Needs you says it wasn't sent ("You've been signed out, so your
   answer wasn't sent. It's still here. Sign in, then press Decide again.", and the same for a reply's Send), and its button reads
