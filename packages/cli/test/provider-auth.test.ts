@@ -62,7 +62,8 @@ describe("claude_auth inside Claude Code's tool", () => {
     + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
     + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
     + "saved names, and `rig config set recovery.provider_auth_env_allowlist <those names>,CLAUDE_CODE_OAUTH_TOKEN` adds it. Claude seats that "
-    + "were already running get the token only once relaunched. Before you stop the daemon, check that the terminal you'll start it from "
+    + "were already running get the token only once relaunched. This reaches seats on their default Claude login: a seat with its own account "
+    + "home signs in through that account and doesn't take the shared token, so sign it in there. Before you stop the daemon, check that the terminal you'll start it from "
     + "also has the other credentials your seats use (the allowlist's other names): a daemon passes only what its own terminal has. "
     + "If you haven't signed in, run `claude auth login` "
     + "or open `claude` once, then rerun `rig setup`.";

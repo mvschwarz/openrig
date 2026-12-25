@@ -933,6 +933,12 @@ export function pathAssignmentValue(line: string): string | null {
   return line.slice(m[0].length, i);
 }
 
+/** The folder to offer for the rig a lookup found: absolute, from setup's own folder, the same one the install check
+ *  resolved. A relative lookup result (a relative PATH entry) would otherwise name another folder in a shell started elsewhere. */
+export function loginBinDir(rigPath: string, cwd: string = process.cwd()): string {
+  return path.dirname(path.resolve(cwd, rigPath));
+}
+
 /** A shell word's value as bash reads it, without expansion: single quotes keep everything, double quotes keep everything but
  *  a backslash before $, `, " or \, and outside quotes a backslash keeps the next character. `$PATH` stays as written. */
 export function shellWordValue(word: string): string {
@@ -1006,7 +1012,12 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
     // profile in any encoding, or a write cut inside a multibyte character, is put back exactly.
     let snapshot: Buffer | null = null;
     try { snapshot = input.readBytes?.(profile) ?? null; } catch { snapshot = null; }
-    const added = `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`;
+    // A profile that's there but can't be read as bytes has no rollback to fall back on: nothing is written.
+    if (input.readBytes && snapshot === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
+    // The newline before the line follows the same observation as the rollback: the snapshot's last byte.
+    const endsOpen = input.readBytes ? snapshot !== null && snapshot.length > 0 && snapshot[snapshot.length - 1] !== 0x0a
+      : !!latest && !latest.endsWith("\n");
+    const added = `${endsOpen ? "\n" : ""}${line}\n`;
     try { input.appendFile(profile, added); }
     catch (e) {
       // A write can change part of the file before it fails (EFBIG, ENOSPC). Only setup's own bytes are put back: the
@@ -1216,7 +1227,7 @@ tmux scrollback:
         // Doctor's own check: the rig this terminal finds must be the install that's running, or its folder isn't the one to add.
         const readText = (p: string) => deps.readFile(p);
         const sameInstall = sameInstallOf(import.meta.dirname, rigPath, readText, realpathSync);
-        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath), sameInstall,
+        await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: loginBinDir(rigPath), sameInstall,
           readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
           // An append only adds bytes, so cutting the file back to its size before restores it; a file the append made goes. A
           // link is measured through to its target, and one whose target can't be read is never removed.

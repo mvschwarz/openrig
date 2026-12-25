@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, sameInstallOf, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, offerLoginPath, sameInstallOf, loginBinDir, bashLoginProfile, answerYes, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -623,6 +623,27 @@ describe("rig setup", () => {
       await seat.run();
       expect(seat.files["/home/ada/.profile"]).toEqual(latin1);
       expect(seat.said[0]).toContain("so it wasn't changed");
+    });
+    // The separator follows the same observation as the rollback: a profile saved without its final newline after setup read
+    // it as text still gets the line on a line of its own.
+    it("decides the newline before the line from the byte snapshot", async () => {
+      let wrote = "";
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: () => "# mine\n", readBytes: () => Buffer.from("# mine"),
+        appendFile: (_p, c) => { wrote = c; }, exists: () => true, sizeBefore: () => 6, restore: () => {}, say: () => {}, ask: async () => true });
+      expect(wrote).toBe(`\n${LINE}\n`);
+    });
+    // An existing profile that can't be read as bytes has no rollback to fall back on: nothing is written.
+    it("writes nothing to an existing profile it can't read as bytes", async () => {
+      const said: string[] = []; let wrote = false;
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: BIN, readFile: () => "# mine\n", readBytes: () => null,
+        appendFile: () => { wrote = true; }, exists: () => true, sizeBefore: () => 7, restore: () => {}, say: (l) => said.push(l), ask: async () => true });
+      expect(wrote).toBe(false);
+      expect(said[0]).toBe("Couldn't read /home/ada/.bash_profile, so it wasn't changed. To add it yourself, put this line in it:");
+    });
+    // The folder written is the absolute one setup checked: a relative lookup result is made absolute from setup's folder.
+    it("writes the absolute folder of a relative rig lookup", () => {
+      expect(loginBinDir("node_modules/.bin/rig", "/home/ada/project")).toBe("/home/ada/project/node_modules/.bin");
+      expect(loginBinDir("/home/ada/.npm-global/bin/rig", "/elsewhere")).toBe("/home/ada/.npm-global/bin");
     });
     // The words never quote the profile's own text (it can hold a secret), and a file the write created says so.
     it("a partial write's words quote none of the profile, and name a file the write created", async () => {
