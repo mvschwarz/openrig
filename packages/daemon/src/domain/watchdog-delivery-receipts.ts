@@ -303,7 +303,7 @@ export function withWatchdogReceipts(send: DeliveryFn, deps: {
       }
     })();
     const initialTarget = resolveTarget();
-    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached" };
+    if (!initialTarget) return { status: "failed", deferred: true, sent: false, inputPhase: "not_reached", recipientUnresolved: true };
     if (source.resolveTarget) activeRequest = { ...activeRequest, refreshTarget: resolveTarget };
     // Queue-only artifact receipts commit in the queue writer's transaction, before control returns to this wrapper.
     let queued: typeof selected = [];

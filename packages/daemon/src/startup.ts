@@ -25,7 +25,7 @@ import { makeWatchdogDeliver, watchdogQueueWriters } from "./domain/watchdog-del
 import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
-import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } from "./domain/seat-delivery-guard.js";
+import { SeatDeliveryGuard, resolveAddressedLastRecordedGeneration, resolveAddressedOccupantGeneration, resolveGuardTarget, watchdogTargetNameCarried } from "./domain/seat-delivery-guard.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
@@ -1100,7 +1100,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       await codexAdapter.upgradeCorePluginForResume(row?.node_id, home);
     } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
   };
-  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat, preResolvedVersion) => codexAdapter.conversationPluginOff(home, seat, preResolvedVersion), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, codexVersion: (seat) => detectCodexVersion(seat ?? {}) });
+  const codexResume = new CodexResumeAdapter(tmuxAdapter, { ensureManagedConfig: async (home?: string) => { await codexAdapter.ensureManagedConfig(home); }, conversationPluginOff: (home, seat, preResolvedVersion) => codexAdapter.conversationPluginOff(home, seat, preResolvedVersion), approvalsReviewerArg: (home, seat, approval) => codexAdapter.approvalsReviewerArg(home, seat, approval), upgradeCorePlugin: upgradeCorePluginForRestore, prepareTeamWorkspace, prepareSeatFolder, resolveGitAddDirs: resolveCodexGitAddDirs, seatLaunchEnvironment, codexHome: configuredCodexHome, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, codexVersion: (seat) => detectCodexVersion(seat ?? {}) });
   // OPR.0.4.6.PI1 — the Pi seat-state root + the compiled runner entry (daemon
   // dist). Shared by the Pi runtime adapter, the resume adapter, and the
   // resume-token capture sidecar reader.
@@ -3016,6 +3016,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const seatPoolArmed = seatPoolArming(seatPoolExecutor);
     const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
     lateSeatPoolArm.fn = (nodeId) => armSeatPoolOnLaunch(seatPoolRegistration, nodeId, seatPoolArmed);
+    const resolveWatchdogTargetGeneration = (sessionName: string) => {
+      return resolveAddressedOccupantGeneration(db, sessionRegistry, sessionName);
+    };
     const watchdogPolicyEngine = new WatchdogPolicyEngine({
       deliveryDeferred: (jobId, session) => queueRepoInstance.deliveryDrains.holds(session, jobId),
       jobsRepo: watchdogJobsRepoInstance,
@@ -3044,8 +3047,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // seat the name addresses, not the newest row with that name: an archived generation of the same
       // seat can hold a newer one, and a context watchdog would then read that node's telemetry. An external-CLI seat
       // addressed by its external session name, which the guard's address rules don't match, reads its own.
-      resolveTargetGeneration: (s) => { const target = resolveGuardTarget(db, s); return target ? target.occupant ?? null : resolveExternalCliOccupant(db, s); },
-      targetNameCarried: (s) => sessionRegistry.carriesSessionName(s),
+      resolveTargetGeneration: resolveWatchdogTargetGeneration,
+      resolveLastRecordedTargetGeneration: sessionName => resolveAddressedLastRecordedGeneration(db, sessionName),
+      targetNameCarried: (s) => watchdogTargetNameCarried(db, sessionRegistry, s),
       // Issue #1180 — sampled context use for token/percent context watchdogs,
       // generation-guarded against a predecessor's frozen telemetry.
       resolveContextUsage: (s, occupantGeneration) =>
@@ -3170,7 +3174,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             const guard = deliveryGuard.configuration(target.nodeId);
             return JSON.stringify([target.nodeId, guard.desired.revision, guard.effective.revision, outboxHandlerInstance.retentionUsage(target.nodeId)]);
           },
-          occupantGeneration: (sessionName) => sessionRegistry.currentOccupantGenerationForSession(sessionName),
+          occupantGeneration: resolveWatchdogTargetGeneration,
           // The enforcer is constructed below; read its shared instance at evaluation time.
           hasPendingPostCompactStage: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
           // A seat signed out of its provider gets no reminder until it signs in.
@@ -3275,6 +3279,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         installations: new NetworkInstallationStore(queueRepoInstance.db, OPENRIG_HOME, { selfHostId, log,
           onBindingEnded: (ended) => noteEndedBindingRequests({ db: queueRepoInstance.db, queueRepo: queueRepoInstance }, ended, log),
           machineName: () => thisMachineName({ setting: () => new ContextPackSettingsStore().resolveOne("host.name"), rigNames: () => rigRepo.listUnarchivedRigNames() }) }),
+        // The shared roots an answer's file is read from, as Slack reads a row's evidence.
+        filesAllowlist: () => deps.filesAllowlist ?? [],
         log,
       }, Number.isFinite(pollSeconds) && pollSeconds >= 5 ? { intervalMs: pollSeconds * 1000 } : {});
     }

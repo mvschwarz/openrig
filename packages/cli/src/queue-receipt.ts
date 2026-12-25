@@ -64,7 +64,8 @@ const STARTS_WAKE: ReadonlySet<WriteVerb> = new Set(["create", "handoff", "hando
 const ALWAYS = ["qitemId", "state", "destinationSession", "sourceSession", "tsCreated", "tsUpdated", "priority", "summary",
   "tags", "pickup", "lastNudgeResult", "lastNudgeAttempt"] as const;
 const WHEN_SET = ["tier", "blockedOn", "closureReason", "closureTarget", "closureRequiredAt", "claimedAt", "handedOffTo",
-  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "persisted", "delivery", "senderQitemId"] as const;
+  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "backstopArmed", "persisted", "delivery",
+  "senderQitemId"] as const;
 const SHOWN_WAITING = ["blocker", "nextBackstop"] as const;
 const ROW_KEYS_CONSUMED_ELSEWHERE = new Set<string>(["body", "waiting"]);
 
@@ -190,14 +191,26 @@ export interface WriteReceipt {
 export const QUEUE_BLOCK_REMINDER_COMMAND =
   "rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>";
 
-function backstopLine(b: unknown): string | null {
+function backstopLine(b: unknown, armed: unknown): string | null {
   if (!isRow(b)) return null;
   const parts = [`backstop: ${str(b.mechanism) ?? "unknown"}`];
   if (str(b.dueAt)) parts.push(`due ${b.dueAt}`);
   if (str(b.owner)) parts.push(`owner ${b.owner}`);
   if (isRow(b.recovery)) parts.push(`recovery ${String(b.recovery.qitemId)} (${String(b.recovery.state)})`);
   if (str(b.note)) parts.push(String(b.note));
+  // A park on another host's item says whether the timer or watchdog it asked for is armed; other writes don't, and say nothing.
+  if (typeof armed === "boolean") parts.push(armed ? "armed" : "NOT armed");
   return parts.join(" · ");
+}
+
+/** What the daemon last read of a blocker on another host's item. An unknown state is never shown as a state: the line
+ *  says why it is unknown and what was last seen, if anything. */
+function remoteBlockerLine(r: unknown): string | null {
+  if (!isRow(r)) return null;
+  const where = `remote: ${String(r.hostId)}/${String(r.qitemId)}`;
+  if (r.status === "observed") return `${where} · state ${String(r.state)}${str(r.observedAt) ? ` (observed ${String(r.observedAt)})` : ""}`;
+  const lastSeen = str(r.lastObservedState) ? `; last seen ${String(r.lastObservedState)}${str(r.observedAt) ? ` at ${String(r.observedAt)}` : ""}` : "";
+  return `${where} · state unknown (${str(r.reason) ?? "no reason given"}${lastSeen})`;
 }
 
 function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false): string[] {
@@ -219,10 +232,12 @@ function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false
   if (waiting && isRow(waiting.blocker)) {
     const b = waiting.blocker;
     lines.push(`  blocked on ${String(b.ref)}${b.owner || b.state ? ` (${[b.owner && `owner ${String(b.owner)}`, b.state && `state ${String(b.state)}`].filter(Boolean).join(", ")})` : ""}`);
+    const remote = remoteBlockerLine(b.remote);
+    if (remote) lines.push(`  ${remote}`);
   } else if (r.blockedOn) {
     lines.push(`  blocked on ${String(r.blockedOn)}`);
   }
-  const backstop = waiting ? backstopLine(waiting.nextBackstop) : null;
+  const backstop = waiting ? backstopLine(waiting.nextBackstop, r.backstopArmed) : null;
   if (backstop) lines.push(`  ${backstop}`);
   if (r.closureReason || r.closureTarget) lines.push(`  closure: ${String(r.closureReason ?? "none")}${r.closureTarget ? ` → ${String(r.closureTarget)}` : ""}`);
   if (r.handedOffTo) lines.push(`  handed off to ${String(r.handedOffTo)}`);

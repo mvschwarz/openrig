@@ -36,12 +36,12 @@ describe("the printed Codex resume command", () => {
   it("adds --no-daemon right after codex only for a positively recorded opt-out", () => {
     const core = buildCodexResumeCore("sess 456", null);
     expect(core).toBe("codex -s workspace-write resume 'sess 456'");
-    const displayedFloor = "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess 456'";
+    const displayedFloor = "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess 456'";
     const build = buildNativeResumeCommand as (...args: unknown[]) => string | null;
     expect(build("codex", "sess 456", null, null)).toBe(displayedFloor);
     expect(build("codex", "sess 456", null, null, false)).toBe(displayedFloor);
     expect(build("codex", "sess 456", null, null, true)).toBe(
-      "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess 456'",
+      "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess 456'",
     );
     expect(build("codex", "sess 456", null, "profile's name", true)).toBe(
       build("codex", "sess 456", null, "profile's name", false)!.replace(/^codex /, "codex --no-daemon "),
@@ -111,9 +111,9 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
     it("a recorded opt-out prints --no-daemon in both, with no limitation note", () => {
       record(withChoice(true));
       const { resumeCommand, guidance } = printed();
-      expect(resumeCommand).toBe("codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'");
+      expect(resumeCommand).toBe("codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'");
       expect(guidance.commands).toEqual([
-        "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'",
+        "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'",
         "cd /workspace/app",
       ]);
       expect(guidance.notes).not.toContain(NOT_RECORDED);
@@ -122,9 +122,9 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
     it("a recorded legacy launch prints the command without --no-daemon, with no limitation note", () => {
       record(withChoice(false));
       const { resumeCommand, guidance } = printed();
-      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'");
+      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'");
       expect(guidance.commands).toEqual([
-        "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'",
+        "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'",
         "cd /workspace/app",
       ]);
       expect(guidance.notes).not.toContain(NOT_RECORDED);
@@ -133,9 +133,9 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
     it("an unrecorded choice omits --no-daemon and says it isn't known", () => {
       record(codexFloor);
       const { resumeCommand, guidance } = printed();
-      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'");
+      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'");
       expect(guidance.commands).toEqual([
-        "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'",
+        "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'",
         "cd /workspace/app",
       ]);
       expect(guidance.notes).toContain(NOT_RECORDED);
@@ -145,7 +145,7 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
       record(withChoice(true));
       registry.mintOccupantTenure("node-codex", "handover");
       const { resumeCommand, guidance } = printed();
-      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume 'sess-456'");
+      expect(resumeCommand).toBe("codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume 'sess-456'");
       expect(guidance.notes).toContain(NOT_RECORDED);
     });
   });
@@ -156,10 +156,10 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
     expect(resumeCommand).toBeNull();
     expect(guidance.commands).toEqual([
       "cd /workspace/app",
-      "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     ]);
     expect(guidance.summary).toContain(
-      "Try codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "Try codex --no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     );
     expect(guidance.notes).not.toContain(NOT_RECORDED);
   });
@@ -168,10 +168,10 @@ describe("rig ps resumeCommand and the node detail's recovery guidance", () => {
     const { guidance } = printed();
     expect(guidance.commands).toEqual([
       "cd /workspace/app",
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     ]);
     expect(guidance.summary).toContain(
-      "Try codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume --last",
+      "Try codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume --last",
     );
     expect(guidance.notes).toContain(NOT_RECORDED);
   });

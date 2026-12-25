@@ -5,6 +5,10 @@ import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { REPLY_TO_CHOICE_ACTOR } from "./reply-to-choice.js";
 
+/** Keep byte-identical to the WHERE of migration 239's partial indexes, which let a read that includes it skip every
+ *  other transition. */
+const SLACK_OWNER_NOTICE_NOTE = "transition_note LIKE 'slack-owner-notification-%'";
+
 /** The note a cross-host handoff's delivery record starts with (#4345): a note-only transition by the daemon that keeps what a handoff
  *  delivered while its source kept a canceled, failed or denied state. It is a note, never a state change or a close. */
 export const KEPT_HANDOFF_NOTE_PREFIX = "cross-host-handoff-kept ";
@@ -811,8 +815,10 @@ export class QueueTransitionLog {
   /** Startup catch-up includes retained terminal rows, unlike active-episode selection. */
   postedHumanAskIds(): string[] {
     if (!this.hasOwnerNotificationColumns) return [];
+    // The first term matches the partial indexes of migration 239, so this reads only Slack owner notices.
     return (this.db.prepare(`SELECT DISTINCT qitem_id FROM ${this.localHistorySource}
-      WHERE (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
+      WHERE ${SLACK_OWNER_NOTICE_NOTE}
+        AND (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
         AND qitem_id IN (SELECT qitem_id FROM queue_items)
         AND instr(' ' || transition_note || ' ', ' kind=human-required ') > 0`).all() as Array<{ qitem_id: string }>).map((r) => r.qitem_id);
   }

@@ -21,6 +21,12 @@ describe("local Studio composition", () => {
     expect(config.profileKeep).toEqual(["files", "content", "terminal"]);
   });
 
+  it("always runs the UI with its SDK runtime, the shape Studio's live-sdk-routes test loads", () => {
+    // packages/studio/test/live-sdk-routes.test.mjs builds this config to prove Live's /api/live/* stay with the UI host.
+    expect(localStudioComposition(options()).uiConfig).toMatchObject({ port: 9440, frontDoor: "desk", sdkRuntime: "http://127.0.0.1:9450",
+      origins: ["http://127.0.0.1:9440", "http://localhost:9440"], publicOrigins: [] });
+  });
+
   it("names versioned roots for the UI only when Core gives some", () => {
     expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("versioned");
     expect(localStudioComposition({ ...options(), versioned: [] }).uiConfig).not.toHaveProperty("versioned");
@@ -186,6 +192,14 @@ describe("local Studio composition", () => {
     expect(uiConfig).toMatchObject({ bearerEnv: "OPENRIG_AUTH_BEARER_TOKEN", terminalBearerEnv: "OPENRIG_TERMINAL_BEARER_TOKEN" });
     expect(runtime.uiEnvironment).toMatchObject({ OPENRIG_AUTH_BEARER_TOKEN: "synthetic-operator", OPENRIG_TERMINAL_BEARER_TOKEN: "synthetic-terminal" });
     expect(runtime.sdkEnvironment).toMatchObject({ OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined });
+  });
+
+  it("gives the UI host the daemon's key for agents' app requests, and the SDK never; with no key, neither has one, whatever Core's environment says", () => {
+    const stale = { PATH: "/usr/bin", OPENRIG_STUDIO_DAEMON_KEY: "stale" };
+    const keyed = localStudioComposition({ ...options(), environment: stale, daemonKey: "k-1" }).runtime;
+    expect([{ ...keyed.environment, ...keyed.uiEnvironment }, { ...keyed.environment, ...keyed.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual(["k-1", undefined]);
+    const none = localStudioComposition({ ...options(), environment: stale }).runtime;
+    expect([{ ...none.environment, ...none.uiEnvironment }, { ...none.environment, ...none.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual([undefined, undefined]);
   });
 
   it("tells both children the vendored openrig-core folder, the copy seats load; without one, nothing, whatever Core's environment says", () => {

@@ -187,6 +187,12 @@ describe("community harness presets", () => {
     }
   });
 
+  it("accepts any as a community harness name outside context selection", () => {
+    const dir = presets({ "any.yaml": GOOD.replace("name: synth", "name: any") });
+    expect(loadCommunityHarnessPreset("any", dir)).toMatchObject({ ok: true,
+      preset: { name: "any", command: "synth-harness --serve" } });
+  });
+
   it("lists every preset file, usable or not", () => {
     const dir = presets({ "synth.yaml": GOOD, "codex.yaml": GOOD.replace("name: synth", "name: codex"), "notes.txt": "x" });
     expect(listCommunityHarnessPresets(dir).map(found => found.ok)).toEqual([false, true]);

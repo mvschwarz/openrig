@@ -73,8 +73,9 @@ export function go(to, { replace = false } = {}) {
   // An in-place swap of the address (Needs you's ref becoming its card's own) keeps "← Back to <piece>" (web/shell/back.mjs).
   const kept = replace ? backOf(location.search) : null;
   if (kept && !next.searchParams.has("back") && !/^\/home(?:\/|$)/.test(next.pathname)) next.searchParams.set("back", kept);
+  // The hash stays: an app's deep link (/apps/herdr#rig=pm&seat=…) is read from it by the Apps place.
   const was = location.pathname + location.search;
-  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search);
+  history[replace ? "replaceState" : "pushState"](null, "", next.pathname + next.search + next.hash);
   const n = parse();
   // Only the reading changed (a card opened in the drawer, or the drawer closed): the page stays as it is; only the drawer is drawn.
   // The same address again is a page asking to be drawn again (a terminal's Type or Watch, a Reconnect, a retry), so it is.
@@ -281,7 +282,7 @@ function drawDrawer(sh, peek) {
   }
 }
 /** The page an address shows, without the reading open beside it (its peek). @param {string} href */
-const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); return u.pathname + u.search; };
+const pageOf = (href) => { const u = new URL(href, location.origin); u.searchParams.delete("peek"); u.searchParams.sort(); return u.pathname + u.search; };
 /** One reading's identity: the same file, or the same kind and ref, is the same reading. @param {any} peek */
 const peekKey = (peek) => (!peek ? "" : peek.file ? `file:${peek.file.root}:${peek.file.path}` : `${peek.kind}:${peek.ref ?? ""}`);
 function drawerHtml(peek) {

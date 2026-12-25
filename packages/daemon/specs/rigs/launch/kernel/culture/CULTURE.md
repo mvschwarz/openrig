@@ -57,8 +57,7 @@ machine and have things happen.
   via the agent-driven workflow.
 - **Honest auth-block, not silent fallback.** If neither Claude Code
   nor Codex is authenticated, the daemon refuses to boot the kernel
-  and surfaces a 3-part error (fact / reason / fix) per the
-  building-agent-software skill discipline. No best-effort
+  and surfaces a 3-part error (fact / reason / fix). No best-effort
   half-booted state.
 - **Use the current upgrade path.** The operator loads `openrig-upgrade`,
   follows the supported migration guidance for the installed version,
@@ -94,6 +93,12 @@ words. Look for an existing mission first (`rig scope mission ls`), so new work 
 work carry `project:`, `mission:` and `slice:` tags, so Studio's Work shows who is on it. The records live in the
 project, not the kernel. The light default is one mission and one slice, then the work, with no workflow or review
 ceremony the work doesn't call for.
+
+## A person's decisions stand
+
+When a person answers a question in Studio's Needs you, Studio can keep the answer as a decision (Work › Decisions). Before
+you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill, follow
+it rather than ask again, and cite the decision you act on. A new question goes to them as a queue ask, never only in a pane.
 
 ## What the kernel is NOT
 

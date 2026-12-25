@@ -45,6 +45,8 @@ function fakeDaemonDeps(daemon: FakeDaemon): StatusDeps {
         missingFiles: ref === "plain-world" ? [{ path: "gone.md", role: "notes" }] : [] } };
     }
     if (url.pathname !== "/api/context-packs/library/by-ref/profile") return { status: 404, data: { error: "not_found" } };
+    const runtime = url.searchParams.get("runtime");
+    if (runtime === "missing-example") return { status: 400, data: { error: "invalid_runtime", message: "Unknown context profile runtime 'missing-example'" } };
     if (ref === "onboarding-width" || ref === "plain-world") return { status: 422, data: { error: "no_atoms", message: `pack '${ref}' declares no atoms` } };
     const profile = url.searchParams.get("profile");
     const mission = url.searchParams.get("mission");
@@ -52,7 +54,6 @@ function fakeDaemonDeps(daemon: FakeDaemon): StatusDeps {
     if (profile === "guided" || profile === "codex-coverage" || (profile === "work-guided" && (!mission || !slice))) {
       return { status: 400, data: { error: "profile_context_missing", message: `profile '${profile}' needs situated project/mission/task context; pass both mission and slice` } };
     }
-    const runtime = url.searchParams.get("runtime");
     const piece = { atomId: `${ref}-fresh`, address: `${ref}:FRESH.md`, sourceKind: "library",
       text: `${ref} for ${runtime}${profile ? ` via ${profile}` : ""}${mission ? ` on ${mission}/${slice}` : ""}`, estimatedTokens: 5 };
     if (ref === "warned-world") return { status: 200, data: { pieces: [piece], warnings: ["an advisory"], provenanceWarnings: ["a provenance note"] } };
@@ -529,6 +530,27 @@ skills: []
       expect(profileRequests()).toEqual([
         { ref: "team-world", situation: "fresh", runtime: "codex", profile: "team-codex", rig: "dev-rig", seat: "driver" },
       ]);
+    });
+
+    it.each(["gemini-example", "pi", "claude-code", "", undefined])("preserves environment runtime %j for world delivery without selecting another runtime's profile", async runtime => {
+      if (runtime === undefined) delete process.env["OPENRIG_RUNTIME"];
+      else process.env["OPENRIG_RUNTIME"] = runtime;
+      const expected = !runtime || runtime === "claude-code" ? "claude" : runtime;
+      const result = await deliver("--json");
+      expect(result.exitCode).toBeUndefined();
+      expect(profileRequests().every(request => request.runtime === expected)).toBe(true);
+      const world = worldsOf(result.logs).find(world => world.ref === "world-public");
+      expect(world?.pieces.map(piece => piece.text)).toEqual([`world-public for ${expected}`]);
+      if (expected !== "claude") expect(profileRequests().every(request => request.profile === undefined)).toBe(true);
+    });
+
+    it("reports an unknown world-delivery runtime instead of falling back to Claude", async () => {
+      process.env["OPENRIG_RUNTIME"] = "missing-example";
+      const result = await deliver("--json");
+      expect(result.exitCode).toBe(1);
+      expect(profileRequests()).toHaveLength(2);
+      expect(profileRequests().every(request => request.runtime === "missing-example")).toBe(true);
+      expect(worldsOf(result.logs).every(world => world.error?.includes("Unknown context profile runtime 'missing-example'") && world.pieces.length === 0)).toBe(true);
     });
 
     it("a disabled System World delivers nothing of its own and asks the daemon nothing", async () => {

@@ -116,7 +116,7 @@ it.runIf(process.platform === "win32").each([true, false])("Pi runner posts the 
   const postActivity = vi.fn();
   const runner = new RunnerCore({
     sendRpc() {}, mirrorLine() {}, mirrorAppend() {}, writeSidecar() {},
-    now: () => new Date().toISOString(), postActivity,
+    now: () => new Date().toISOString(), postActivity, sessionFileExists: (file) => fs.existsSync(file),
   }, { sessionName: "pi@native", nodeId: "owned" }, { requestedSessionFile: original });
   runner.handlePiLine(JSON.stringify({
     type: "response", id: "pi-runner-get-state", data: { sessionId: "owned", sessionFile: reported },
