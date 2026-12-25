@@ -37,9 +37,9 @@ it.each([[140, 42], [80, 24]])("native judgments drive outcomes, queue drives wo
   };
   try {
     execution.q2_sequencing[0]!.next_up = true;
-    expect(body()).toContain("OUTCOMES OPEN"); expect(body()).toContain("Planned: planned");
+    expect(body()).toContain("· IN PROGRESS ·"); expect(body()).toContain("Planned: planned");
     expect(body()).toContain("NEXT      one · ready to start");
-    expect(body()).not.toContain("OUTCOMES COMPLETE"); // checked evidence + folded code do not accept an outcome
+    expect(body()).not.toContain("· DONE ·"); // checked evidence + folded code do not accept an outcome
     expect(execution.readiness).toMatchObject({ state: "not-ready", activeSlices: 2 });
     expect(body()).not.toContain("no active slice"); // active work that isn't ready keeps its reading
     execution.q1_lanes = [{ slice: "one", seat: "actual@fixture", qitem_id: "q1", activity: { activity: "working" } }];
@@ -50,21 +50,21 @@ it.each([[140, 42], [80, 24]])("native judgments drive outcomes, queue drives wo
     execution.q2_sequencing[0]!.blocked_on_rows = [{ qitem_id: "q1", blocked_on: "review@fixture" }];
     expect(body()).toContain("blocked"); expect(body()).toContain("waits on review@fixture");
     execution.q1_lanes = []; execution.q2_sequencing[0]!.work_rows = []; execution.q2_sequencing[0]!.blocked_on_rows = [];
-    expect(body()).not.toContain("OUTCOMES COMPLETE"); // handoff alone is not outcome acceptance
+    expect(body()).not.toContain("· DONE ·"); // handoff alone is not outcome acceptance
     judge("one", "accept"); judge("two", "accept");
-    expect(body()).toContain("OUTCOMES COMPLETE"); expect(body()).toContain("active · separate from outcomes");
-    expect(body()).toContain("NEXT      outcomes complete; release");
-    expect(body()).toContain("PROGRESS  2/2 outcomes complete");
-    judge("one", "withdraw"); expect(body()).toContain("OUTCOMES OPEN"); expect(body()).toContain("reopened");
+    expect(body()).toContain("· DONE ·"); expect(body()).toContain("active · separate from outcomes");
+    expect(body()).toContain("NEXT      Every slice is done.");
+    expect(body()).toContain("PROGRESS  2 of 2 slices done");
+    judge("one", "withdraw"); expect(body()).toContain("· IN PROGRESS ·"); expect(body()).toContain("reopened");
     execution.q2_sequencing[0]!.work_rows = [{ qitem_id: "reopened", seat: "actual@fixture", state: "in-progress", summary: "Correct reopened outcome" }];
     expect(body()).toContain("NOW       one · actual · assigned");
-    expect(body()).toContain("NEXT      await current work; outcomes remain");
-    expect(body()).toContain("PROGRESS  1/2 outcomes complete");
-    expect(body()).toContain("OUTCOMES OPEN");
+    expect(body()).toContain("NEXT      Waiting on the work in progress.");
+    expect(body()).toContain("PROGRESS  1 of 2 slices done");
+    expect(body()).toContain("· IN PROGRESS ·");
     execution.q2_sequencing[0]!.blocked_on_rows = [{ qitem_id: "reopened", blocked_on: "review@fixture" }];
     expect(body()).toContain("NOW       one · actual · blocked");
     expect(body()).toContain("waits on review@fixture");
-    expect(body()).toContain("NEXT      await current work; outcomes remain");
+    expect(body()).toContain("NEXT      Waiting on the work in progress.");
     execution.q2_sequencing[0]!.blocked_on_rows = [];
     const screen = renderScreen(view.get(), snap, { cols, rows });
     const text = screen.lines.join("\n");
@@ -84,12 +84,14 @@ it.each(["empty", "unknown-assigned", "unknown-unassigned"])("does not infer com
     q4_ladder: empty ? [] : [{ slice_id: "one" }],
   };
   const text = executionContentLines(execution, undefined, [], null, 120).map(line => line.text).join("\n");
-  expect(text).toContain("OUTCOMES OPEN");
-  expect(text).toContain(`PROGRESS  0/${empty ? 0 : 1} outcomes complete`);
+  expect(text).toContain("· IN PROGRESS ·");
+  expect(text).toContain(`PROGRESS  0 of ${empty ? 0 : 1} slices done`);
   expect(text).toContain("LIFECYCLE unknown · separate from outcomes");
-  expect(text).toContain(assigned ? "NOW       one · actual · assigned" : "NOW       no open slice work in this read");
-  expect(text).toContain(empty ? "NEXT      next eligibility unknown" : assigned ? "NEXT      await current work; outcomes remain open" : "NEXT      one · dependency eligibility unknown");
-  if (!empty) expect(text).toContain("1 proof unknown");
+  expect(text).toContain(assigned ? "NOW       one · actual · assigned" : "NOW       Nothing in progress right now.");
+  if (empty) expect(text).toContain("NEXT      Nothing lined up next yet.");
+  else if (assigned) expect(text).toContain("NEXT      Waiting on the work in progress.");
+  else expect(text).toMatch(/^ {2}NEXT {6}one$/m); // no reason recorded: just the slice
+  expect(text).not.toContain("proof unknown");
 });
 
 it("names a mission with no active slice instead of leaving it to read as open work (#3614)", () => {

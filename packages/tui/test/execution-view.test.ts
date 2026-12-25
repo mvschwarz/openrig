@@ -241,8 +241,8 @@ describe("mission execution story — readable rows over the shipped projections
     expect(body).not.toContain("@—");
     expect(body).not.toMatch(/\?\?/);
     // declared state is kept and attributed; the evidence gap is one compact mission-level drill
-    expect(body).toContain("release-0.5.8 · OUTCOMES OPEN · 20 slices");
-    expect(body).toContain("PROGRESS  0/20 outcomes complete · 0 working");
+    expect(body).toContain("release-0.5.8 · IN PROGRESS · 20 slices");
+    expect(body).toContain("PROGRESS  0 of 20 slices done");
     const gap = lines.find((line) => line.text.includes("evidence gap"))!;
     expect(gap.text).toContain("provenance");
     expect(gap.text).toContain("evidence gap");
@@ -271,7 +271,7 @@ describe("mission execution story — readable rows over the shipped projections
     sequencing[0]!["blocked_on_rows"] = [{ qitem_id: "qitem-pr", blocked_on: "external:pr-merge:45751" }];
     sequencing[2]!["blocked_on_rows"] = [{ qitem_id: "qitem-3", blocked_on: "OPR.0.5.8.1" }];
     const body = text(executionContentLines(execution, executionScopes(), [], null, 160));
-    expect(body).toContain("PROGRESS  0/4 outcomes complete · 1 working · 3 waiting");
+    expect(body).toContain("PROGRESS  0 of 4 slices done · 1 working · 3 waiting");
     expect(body).toContain("working · waits on external:pr");
     expect(body).toContain("blocked · waits on OPR.0.5.8");
     expect(body).toContain("needs input: permission");
@@ -280,8 +280,8 @@ describe("mission execution story — readable rows over the shipped projections
   it("shows each slice once, in wave order, as ordinary words with real assignment, evidence, proof, and next", () => {
     const lines = executionContentLines(executionFixture(), executionScopes(), [], null, 160);
     const body = text(lines);
-    expect(body).toContain("release-0.5.8 · OUTCOMES OPEN · 4 slices");
-    expect(body).toContain("PROGRESS  0/4 outcomes complete · 1 working · 1 waiting");
+    expect(body).toContain("release-0.5.8 · IN PROGRESS · 4 slices");
+    expect(body).toContain("PROGRESS  0 of 4 slices done · 1 working · 1 waiting");
     expect(body).toContain("WAVE active-parallel · 2 slices · 1 working, 1 needs input");
     expect(body).toContain("WAVE foundation · 1 slice · 1 declared done");
     expect(body).toContain("WAVE next-unlock · 1 slice · 1 declared done");
@@ -318,7 +318,7 @@ describe("mission execution story — readable rows over the shipped projections
     fixture.q1_lanes = [];
     fixture.lifecycle_instances = [{ instance_id: "WF", status: "waiting", frontier_packets: [] }];
     const body = text(executionContentLines(fixture, executionScopes(4, () => "done"), [], null, 160));
-    expect(body).toContain("Slices: OUTCOMES OPEN");
+    expect(body).toContain("Slices: IN PROGRESS");
     expect(body).toContain("Mission lifecycle · waiting");
   });
 
@@ -639,7 +639,7 @@ describe("execution drill — one page from source, esc back", () => {
     view.dispatch({ type: "scopes-mission-open", mission: "release-0.5.8" });
     let screen = renderScreen(view.get(), snap, { cols: 110, rows: 40 });
     let body = screen.lines.join("\n");
-    expect(body).toContain("release-0.5.8 · OUTCOMES OPEN");
+    expect(body).toContain("release-0.5.8 · IN PROGRESS");
     expect(body).toContain("evidence gap");
     expect(body).not.toMatch(GLYPH_BLOB);
     expect(body).not.toContain("WAITING");

@@ -10,6 +10,7 @@ import { liveClient } from "../../live.mjs";
 import { stepOf, applyLog, mergeSteps, missionsOf, inMissions, addressParts } from "../../live-log.mjs";
 import { paceOf, lastNight, tabTime, markPlayed, startOf } from "./live-replay.mjs";
 import { sliceStep, sliceClosed, slicePaused, sliceUnread } from "./plan.mjs";
+import { plainTitle } from "./library.mjs";   // the mission's own name, as its page says it
 import { styles } from "./view.mjs";
 import { SLICE_PEEK, AGENT_PEEK, showMoment, shortName, sliceRef, namesOf } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice, an agent
 import { sentence, feedNames } from "./live.mjs";
@@ -85,7 +86,7 @@ export function levelLine({ at, project = "", projectTitle = "", mission = "", m
   const keep = isLive(r) ? { live: true } : {};
   const L = [[LW_WORDS.levels[0], (typeof ctx.workspace === "string" && ctx.workspace.trim()) || LW_WORDS.all, ctx.href({ work: { workspace: "all", ...keep } })],
     [LW_WORDS.levels[1], projectTitle || project, project ? ctx.href({ work: { project, ...keep } }) : ""],
-    [LW_WORDS.levels[2], missionTitle || mission, mission ? ctx.href({ work: { mission, ...(project ? { project } : {}), ...keep } }) : ""],
+    [LW_WORDS.levels[2], plainTitle(missionTitle) || mission, mission ? ctx.href({ work: { mission, ...(project ? { project } : {}), ...keep } }) : ""],
     [LW_WORDS.levels[3], "", ""], [LW_WORDS.levels[4], "", ""]];
   return html`<ol class="lw-lad" aria-label=${LW_WORDS.where}>${L.map(([k, name, href], i) => (name && i <= at
     ? html`<li>${i === at ? html`<span aria-current="page"><span class="lab">${k}</span><b>${name}</b></span>` : html`<a href=${href}><span class="lab">${k}</span><b>${name}</b></a>`}</li>`
