@@ -15,7 +15,9 @@ import { changeOf } from "./briefing.mjs";
 
 export const CAPS = Object.freeze({ files: 300, fileBytes: 120_000, totalBytes: 1_200_000, folders: 80, gitMs: 8_000 });
 const KEEP = 40;
-const SAFE = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off"];
+// Submodules are shown short (one line each), never diffed in turn, so a submodule's own drivers can't run and every file keeps one chunk.
+const SAFE = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-c", "diff.submodule=short"];
+const DIFF = ["--no-ext-diff", "--no-textconv", "--submodule=short", "-M"];
 
 /** git in a folder, read-only: { ok, out, cut } (out is cut at max bytes, and the process ended then), or { ok: false } on any failure. */
 export function git(dir, args, { max = 1 << 20, ms = CAPS.gitMs } = {}) {
@@ -55,18 +57,31 @@ export function candidates({ roots = {}, seatDirs = [] } = {}, repo = "", { read
 
 const commitIn = (dir, rev, run) => run(dir, ["cat-file", "-e", `${rev}^{commit}`], { max: 1024, ms: 3000 });
 
-/** The first folder that holds the commits (base too, when there is one): { dir }, or { dir: null, timedOut } when none does. timedOut says a
- *  folder couldn't be checked in time, so "it isn't here" isn't known. */
-export async function findCheckout(dirs, { base, revision }, { run = git } = {}) {
+const realOf = (d) => { try { return fs.realpathSync(d); } catch { return path.resolve(d); } };
+const within = (child, parent) => { const rel = path.relative(parent, child); return rel === "" || (!!rel && !rel.startsWith("..") && !path.isAbsolute(rel)); };
+/**
+ * The first folder that holds the commits (base too, when there is one): { dir }, or { dir: null, timedOut } when none does. timedOut says a
+ * folder couldn't be checked in time, so "it isn't here" isn't known. allowed(top, dir) says whether a checkout's top-level may be read:
+ * git looks upward from a folder, so a Files root inside a larger repository would otherwise reach files outside that root.
+ */
+export async function findCheckout(dirs, { base, revision }, { run = git, allowed = () => true } = {}) {
   let timedOut = false;
   for (const d of dirs) {
     const r = await commitIn(d, revision, run);
     if (!r.ok) { timedOut ||= r.timedOut === true; continue; }
     if (base) { const b = await commitIn(d, base, run); if (!b.ok) { timedOut ||= b.timedOut === true; continue; } }
     const top = await run(d, ["rev-parse", "--show-toplevel"], { max: 4096, ms: 3000 });
-    return { dir: top.ok && top.out.trim() ? top.out.trim() : d };
+    const dir = top.ok && top.out.trim() ? top.out.trim() : d;
+    if (!allowed(dir, d)) continue;
+    return { dir };
   }
   return { dir: null, timedOut };
+}
+/** Whether a checkout may be read: its top-level is inside one of the Files roots, or it's a seat's own launch folder's repository (where an
+ *  agent of this daemon works, which Studio already shows). */
+export function readScope({ roots = {}, seatDirs = [] } = {}) {
+  const bases = Object.values(roots ?? {}).map(realOf), seats = new Set(seatDirs.map((x) => path.resolve(x)));
+  return (top, from) => seats.has(path.resolve(from)) || bases.some((b) => within(realOf(top), b));
 }
 
 /** git diff --numstat -z output -> [{ path, from?, added, removed, binary }]. */
@@ -82,7 +97,11 @@ export function parseNumstat(out) {
   return files;
 }
 
-const toLineEnd = (text, max) => { const t = text.slice(0, max), nl = t.lastIndexOf("\n"); return nl >= 0 ? t.slice(0, nl + 1) : ""; };
+/** The text up to max UTF-8 bytes, ending at its last full line. */
+const toLineEnd = (text, max) => {
+  const t = Buffer.byteLength(text) > max ? Buffer.from(text).subarray(0, max).toString("utf8") : text;
+  const nl = t.lastIndexOf("\n"); return nl >= 0 ? t.slice(0, nl + 1) : "";
+};
 /** A whole diff -> [{ text, cut }], one per file in git's order (the same order as --numstat with the same options, so files are matched by
  *  place, never by parsing a path git may quote). A typechange (a file becoming a symlink, or the reverse) is one numstat entry but two
  *  chunks under the same "diff --git" line, so a chunk whose header repeats the one before is folded into it. Each file's hunks are cut at
@@ -99,14 +118,14 @@ export function splitDiff(out, fileBytes = CAPS.fileBytes, { totalCut = false } 
   return chunks.map((chunk, i) => {
     const at = chunk.search(/^@@ /m), body = at < 0 ? "" : chunk.slice(at);
     const last = totalCut && i === chunks.length - 1;
-    if (body.length > fileBytes) return { text: toLineEnd(body, fileBytes), cut: true };
-    return last ? { text: toLineEnd(body, body.length), cut: true } : { text: body, cut: false };
+    if (Buffer.byteLength(body) > fileBytes) return { text: toLineEnd(body, fileBytes), cut: true };
+    return last ? { text: toLineEnd(body, Infinity), cut: true } : { text: body, cut: false };
   });
 }
 
 // The tests a delivery recorded with its code result (openrig.code-result/v1 tests, written by code-result.mjs --tests-*): found by the
 // revision in each Files root's code-results/<project>/<slice>/<row>.json, a bounded walk kept for INDEX_MS.
-export const INDEX_MS = 60_000, INDEX_FILES = 2_000;
+export const INDEX_MS = 60_000, INDEX_FILES = 2_000, INDEX_DIRS = 400, MANIFEST_BYTES = 64_000;
 const COUNT = (v) => Number.isInteger(v) && v >= 0 && v < 10_000_000;
 const SHORT = (v, max) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
 /** A manifest's tests record, checked the way the daemon's codeResultOf checks it, or null. */
@@ -115,28 +134,37 @@ export function testsOf(t) {
   if (t.skipped !== undefined && !COUNT(t.skipped)) return null;
   if (t.command !== undefined && !SHORT(t.command, 200)) return null;
   if (t.failing !== undefined && !(Array.isArray(t.failing) && t.failing.length <= 20 && t.failing.every((n) => SHORT(n, 200)))) return null;
+  if (t.at !== undefined && !(SHORT(t.at, 40) && Number.isFinite(Date.parse(t.at)))) return null;   // as the daemon's: a bad time voids the record
   return { passed: t.passed, failed: t.failed, ...(t.skipped !== undefined ? { skipped: t.skipped } : {}), ...(t.command ? { command: t.command } : {}),
-    ...(t.failing?.length ? { failing: t.failing } : {}), ...(SHORT(t.at, 40) && Number.isFinite(Date.parse(t.at)) ? { at: t.at } : {}) };
+    ...(t.failing?.length ? { failing: t.failing } : {}), ...(t.at !== undefined ? { at: t.at } : {}) };
 }
 let index = null;   // { at, key, byRevision: Map(revision -> tests) }
 export function testsFor(revision, roots = {}, { now = Date.now, fsx = fs } = {}) {
   const key = JSON.stringify(Object.values(roots ?? {}).sort());
   if (!index || index.key !== key || now() - index.at > INDEX_MS) {
-    const byRevision = new Map(); let n = 0;
-    const list = (d) => { try { return fsx.readdirSync(d, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
-    for (const base of Object.values(roots ?? {})) {
+    const byRevision = new Map(); let n = 0, dirs = 0;
+    const spent = () => n >= INDEX_FILES || dirs >= INDEX_DIRS;
+    // Each folder listed counts against INDEX_DIRS and each manifest read against INDEX_FILES; the walk stops at either, everywhere.
+    const list = (d) => { if (spent()) return []; dirs++; try { return fsx.readdirSync(d, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
+    // A manifest is read only up to MANIFEST_BYTES; a larger file isn't one code-result.mjs writes, so it's skipped without reading it whole.
+    const small = (f) => { let fd = null; try { fd = fsx.openSync(f, "r"); if (fsx.fstatSync(fd).size > MANIFEST_BYTES) return null;
+      const buf = Buffer.alloc(MANIFEST_BYTES); const got = fsx.readSync(fd, buf, 0, MANIFEST_BYTES, 0); return buf.subarray(0, got).toString("utf8"); }
+      catch { return null; } finally { if (fd !== null) try { fsx.closeSync(fd); } catch { /* closed */ } } };
+    walk: for (const base of Object.values(roots ?? {})) {
       const top = path.join(base, "code-results");
-      for (const p of list(top)) if (p.isDirectory()) for (const sl of list(path.join(top, p.name))) if (sl.isDirectory())
-        for (const f of list(path.join(top, p.name, sl.name))) {
-          if (n >= INDEX_FILES) break;
-          if (!f.isFile() || !f.name.endsWith(".json")) continue;
-          n++;
-          try {
-            const m = JSON.parse(fsx.readFileSync(path.join(top, p.name, sl.name, f.name), "utf8").slice(0, 64_000));
-            const t = m?.kind === "openrig.code-result/v1" && typeof m.revision === "string" ? testsOf(m.tests) : null;
-            if (t) byRevision.set(m.revision, t);
-          } catch { /* not a manifest: skipped */ }
-        }
+      for (const p of list(top)) { if (!p.isDirectory()) continue;
+        for (const sl of list(path.join(top, p.name))) { if (!sl.isDirectory()) continue;
+          for (const f of list(path.join(top, p.name, sl.name))) {
+            if (spent()) break walk;
+            if (!f.isFile() || !f.name.endsWith(".json")) continue;
+            n++;
+            try {
+              const text = small(path.join(top, p.name, sl.name, f.name)); if (text === null) continue;
+              const m = JSON.parse(text);
+              const t = m?.kind === "openrig.code-result/v1" && typeof m.revision === "string" ? testsOf(m.tests) : null;
+              if (t) byRevision.set(m.revision, t);
+            } catch { /* not a manifest: skipped */ }
+          } } }
     }
     index = { at: now(), key, byRevision };
   }
@@ -155,20 +183,32 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   if (!c) return { ok: false, why: "That isn't a change Studio can read." };
   // The diff never changes, so it's kept; the tests are looked up each time, since a delivery may record them after a first look.
   const withTests = (a) => { const t = a.ok ? testsFor(a.change.revision, where?.roots) : null; return t ? { ...a, change: { ...a.change, tests: t } } : a; };
-  if (kept.has(target)) return withTests(kept.get(target));
-  const found = await findCheckout(candidates(where, c.repo, fsx), c, { run }), dir = found.dir;
+  // Kept per change AND per read scope: a root or seat removed since stops serving what it alone allowed.
+  const key = `${target}\0${JSON.stringify([Object.values(where?.roots ?? {}).sort(), [...(where?.seatDirs ?? [])].sort()])}`;
+  if (kept.has(key)) return withTests(kept.get(key));
+  const found = await findCheckout(candidates(where, c.repo, fsx), c, { run, allowed: readScope(where) }), dir = found.dir;
   if (!dir) return { ok: false, why: found.timedOut ? "This change couldn't be read just now." : "This change isn't in any folder this Studio reads.", forge: c.href };
   // A single commit is its own change from its parent; a short id is expanded so the page names the exact commits.
   const full = async (rev) => (await run(dir, ["rev-parse", "--verify", `${rev}^{commit}`], { max: 200, ms: 3000 })).out?.trim() || rev;
   const revision = await full(c.revision);
-  const parent = c.base ? null : await run(dir, ["rev-parse", "--verify", `${revision}^`], { max: 200, ms: 3000 });
-  const base = c.base ? await full(c.base) : parent?.ok ? parent.out.trim() : null;
-  const range = base ? [base, revision] : ["--root", revision];
-  const ns = await run(dir, ["diff", "--no-ext-diff", "--no-textconv", "-M", "--numstat", "-z", ...range], { max: 2 << 20 });
+  // No base: the commit's change from its parent; a root commit (no parent) from the empty tree, never against the working tree. A parent
+  // lookup that fails isn't taken for a root commit.
+  let base = c.base ? await full(c.base) : null, from = base;
+  if (!c.base) {
+    const parents = await run(dir, ["rev-list", "--parents", "-n", "1", revision], { max: 4096, ms: 3000 });
+    if (!parents.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href };
+    const [, first] = parents.out.trim().split(/\s+/);
+    if (first) base = from = first;
+    else { const empty = await run(dir, ["hash-object", "-t", "tree", "--stdin"], { max: 200, ms: 3000 }); if (!empty.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href }; from = empty.out.trim(); }
+  }
+  const range = [from, revision];
+  const ns = await run(dir, ["diff", ...DIFF, "--numstat", "-z", ...range], { max: 8 << 20 });
   if (!ns.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href };
+  // A file list cut at its cap can't give honest totals: said, never a partial list passed off as the change.
+  if (ns.cut) return { ok: false, why: "This change has more files than Studio can list here.", forge: c.href };
   const all = parseNumstat(ns.out);
   const files = all.slice(0, CAPS.files);
-  const d = await run(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U3", ...range], { max: CAPS.totalBytes });
+  const d = await run(dir, ["diff", ...DIFF, "--no-color", "-U3", ...range], { max: CAPS.totalBytes });
   if (!d.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href };
   const hunks = splitDiff(d.out, CAPS.fileBytes, { totalCut: d.cut === true });
   // A file past where the whole read was cut has no diff, and says it was cut; a binary file never has one.
@@ -182,6 +222,6 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
     added: all.reduce((n, f) => n + f.added, 0), removed: all.reduce((n, f) => n + f.removed, 0), cut: d.cut === true || all.length > files.length,
   } };
   if (kept.size >= KEEP) kept.delete(kept.keys().next().value);
-  kept.set(target, answer);
+  kept.set(key, answer);
   return withTests(answer);
 }

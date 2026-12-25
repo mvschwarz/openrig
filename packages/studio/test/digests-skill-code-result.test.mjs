@@ -37,7 +37,8 @@ test("the closing answer links the change in Studio, its repo written as the Pre
   assert.equal(changeHref("https://gitlab.com/demo/app.git", b, r), `/work/change/gitlab.com/demo/app@${b}..${r}`);
   assert.equal(changeHref("ssh://example.com:2222/demo/app.git", b, r), `/work/change/example.com/demo/app@${b}..${r}`, "an ssh remote");
   assert.equal(changeHref("/home/me/work/pantry", b, r), `/work/change/pantry@${b}..${r}`);
+  assert.equal(changeHref("/work/my app#1", b, r), `/work/change/my-app-1@${b}..${r}`, "a local name with a space or # becomes route-safe");
   const { changeLink } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
-  for (const repo of ["https://github.com/demo/app.git", "/home/me/work/pantry"])
+  for (const repo of ["https://github.com/demo/app.git", "/home/me/work/pantry", "/work/my app#1"])
     assert.equal(changeHref(repo, b, r), `/work/change/${changeLink({ repo, base: b, revision: r }).target}`, "the same target the Press uses");
 });

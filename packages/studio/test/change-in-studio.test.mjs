@@ -259,3 +259,87 @@ test("an agent's text links a change in Studio (Work's How it ended, a Needs you
   for (const bad of ["/work/change/pantry", "/work/change/@abcdef1", "/work/change/pantry@xyz", "/work/changes/pantry@abcdef1"])
     assert.doesNotMatch(bad, FALLBACK_PATH, bad);
 });
+
+test("a Files root inside a larger repository doesn't reach that repository's other files; a seat's own checkout still opens", async () => {
+  _resetChanges();
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "change-outer-"));
+  g(outer, "init", "-q");
+  fs.mkdirSync(path.join(outer, "shared"));
+  fs.writeFileSync(path.join(outer, "shared", "note.md"), "shared\n");
+  fs.writeFileSync(path.join(outer, "private.txt"), "secret one\n");
+  g(outer, "add", "-A"); g(outer, "commit", "-qm", "base");
+  const base = g(outer, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(outer, "private.txt"), "secret two\n");
+  g(outer, "add", "-A"); g(outer, "commit", "-qm", "private edit");
+  const t = `outer@${base}..${g(outer, "rev-parse", "HEAD")}`;
+  const a = await readChange(t, { roots: { work: path.join(outer, "shared") } });
+  assert.equal(a.ok, false);
+  assert.equal(a.why, "This change isn't in any folder this Studio reads.");
+  const b = await readChange(t, { roots: {}, seatDirs: [outer] });
+  assert.equal(b.ok, true, "a seat's launch folder is its own, authorized checkout");
+  // And a cached answer isn't served once its scope is gone.
+  const c = await readChange(t, { roots: {}, seatDirs: [] });
+  assert.equal(c.ok, false, "kept per read scope");
+});
+
+test("a root commit is its change from the empty tree, never from the working tree", async () => {
+  _resetChanges();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "change-rootc-"));
+  const dir = path.join(root, "first");
+  fs.mkdirSync(dir); g(dir, "init", "-q");
+  fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
+  g(dir, "add", "-A"); g(dir, "commit", "-qm", "first");
+  fs.writeFileSync(path.join(dir, "a.txt"), "uncommitted edit\n");
+  const a = await readChange(`first@${g(dir, "rev-parse", "HEAD")}`, { roots: { work: root } });
+  assert.equal(a.ok, true, a.why);
+  assert.equal(a.change.base, null);
+  assert.deepEqual(a.change.files.map((f) => [f.path, f.added, f.removed]), [["a.txt", 1, 0]]);
+  assert.match(a.change.files[0].diff, /\+one/);
+  assert.doesNotMatch(a.change.files[0].diff, /uncommitted/);
+});
+
+test("a file list cut at its cap isn't passed off as the change; a 64-character commit id is a change; per-file cuts count bytes", async () => {
+  _resetChanges();
+  const t = `github.com/demo/pantry@${"a".repeat(40)}..${"b".repeat(40)}`;
+  const run = async (dir, args) => args[0] === "cat-file" ? { ok: true } : args[0] === "rev-parse" ? { ok: true, out: `${dir}\n` }
+    : args.includes("--numstat") ? { ok: true, out: "1\t0\ta\0", cut: true } : { ok: true, out: "" };
+  const a = await readChange(t, { roots: {}, seatDirs: ["/srv/one"] }, { run });
+  assert.deepEqual([a.ok, a.why, !!a.forge], [false, "This change has more files than Studio can list here.", true]);
+  _resetChanges();
+  const wide = await readChange(`pantry@${"c".repeat(64)}`, { roots: {} });
+  assert.notEqual(wide.why, "That isn't a change Studio can read.", "SHA-256 commit ids parse");
+  const [cut] = splitDiff(`diff --git a/x b/x\n@@ -0,0 +1 @@\n${"+界界界界\n".repeat(20)}`, 120);
+  assert.equal(cut.cut, true, "120 bytes of 3-byte characters is fewer than 120 characters");
+  assert.ok(Buffer.byteLength(cut.text) <= 120 && cut.text.endsWith("\n"));
+});
+
+test("git shows submodules short, so no submodule's own drivers run and every file keeps one chunk", () => {
+  const src = fs.readFileSync(new URL("../server/places/lib/change.mjs", import.meta.url), "utf8");
+  assert.match(src, /"diff\.submodule=short"/);
+  assert.match(src, /"--submodule=short"/);
+});
+
+test("the tests index reads only small manifests, stops at its folder budget, and a bad time voids the record", async () => {
+  const { testsOf, testsFor, INDEX_DIRS, MANIFEST_BYTES } = await import("../server/places/lib/change.mjs");
+  assert.equal(testsOf({ passed: 1, failed: 0, at: "not-a-time" }), null, "as the daemon reads it");
+  let listed = 0, read = 0;
+  const dirent = (name, dir) => ({ name, isDirectory: () => dir, isFile: () => !dir });
+  const fsx = {
+    readdirSync: (d) => { listed++; return d.endsWith("code-results") ? Array.from({ length: 2000 }, (_, i) => dirent(`p${i}`, true)) : d.split("/").length > 4 ? [dirent("big.json", false)] : [dirent("s", true)]; },
+    openSync: () => 7, fstatSync: () => ({ size: MANIFEST_BYTES + 1 }), readSync: () => { read++; return 0; }, closeSync: () => {},
+  };
+  _resetChanges();
+  assert.equal(testsFor("f".repeat(40), { work: "/r" }, { fsx }), null);
+  assert.ok(listed <= INDEX_DIRS, `${listed} folders listed`);
+  assert.equal(read, 0, "an oversized file is never read");
+});
+
+test("the page keeps the forge link when the request itself fails", async () => {
+  const { changeAnswer } = await import("../web/places/work/change.mjs");
+  const t = `github.com/demo/pantry@${"a".repeat(7)}..${"b".repeat(7)}`;
+  const a = await changeAnswer(t, { api: async () => { throw new Error("offline"); } });
+  assert.equal(a.ok, false);
+  assert.equal(a.forge, "https://github.com/demo/pantry/compare/aaaaaaa...bbbbbbb");
+  const b = await changeAnswer(t, { api: async () => ({ ok: false, status: 0, why: "This Studio didn't answer." }) });
+  assert.deepEqual([b.why, b.forge], ["This Studio didn't answer.", "https://github.com/demo/pantry/compare/aaaaaaa...bbbbbbb"]);
+});

@@ -109,6 +109,9 @@ export function hrefOf(link, press = null) {
   if (t.startsWith("/") && !t.startsWith("//")) return safe(t);
   // A Needs you ref by Studio's own rule (press.NEED_REF, never a copy here).
   if (press?.NEED_REF?.test(t)) return `/needs?ref=${t}`;
+  // A repo on another forge host keeps its own compare page (Studio links only GitHub's and GitLab's from the Change page).
+  const other = /^([\w.-]+\.[a-z]{2,})\/([\w.-]+)\/([\w.-]+)@([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})$/i.exec(t);
+  if (other && !/^(?:github|gitlab)\.com$/i.test(other[1])) return `https://${other[1]}/${other[2]}/${other[3]}/compare/${other[4]}...${other[5]}`;
   if (/^[A-Za-z0-9][\w.-]{0,80}(?:\/[A-Za-z0-9][\w.-]{0,80}){0,2}@(?:[0-9a-f]{7,64}\.\.)?[0-9a-f]{7,64}$/.test(t)) return `/work/change/${t}`;
   return null;
 }

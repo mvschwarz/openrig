@@ -33,6 +33,7 @@ test("a link goes where a reader can open it: https as is, a change as its page 
   assert.equal(hrefOf({ target: `app@${BASE}..${REV}` }), `/work/change/app@${BASE}..${REV}`, "a local repo's change opens in Studio too");
   assert.equal(hrefOf({ target: `app@${REV}` }), `/work/change/app@${REV}`);
   assert.equal(hrefOf({ target: "app@nothex" }), null);
+  assert.equal(hrefOf({ target: `github.example.org/team/app@${BASE}..${REV}` }), `https://github.example.org/team/app/compare/${BASE}...${REV}`, "another forge host keeps its own compare page");
   assert.equal(hrefOf({ target: "//evil.example/x" }), null);
   assert.equal(linkWords("Merged [the change](mention:1) per [the call](mention:2).", [{ target: "https://x.example/c" }, { target: "decision-20300113-0900-x" }]),
     "Merged [the change](https://x.example/c) per the call.");

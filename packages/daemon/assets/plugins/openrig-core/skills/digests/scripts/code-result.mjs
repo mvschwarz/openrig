@@ -49,7 +49,7 @@ export function testsFrom(opt, now = () => new Date().toISOString()) {
 export function changeHref(repo, base, revision) {
   const r = String(repo ?? "");
   const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
-  const name = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : path.basename(r || "repo").replace(/\.git$/, "");
+  const name = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : (path.basename(r || "repo").replace(/\.git$/, "").replace(/[^\w.-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").slice(0, 80) || "repo");
   return `/work/change/${name}@${base}..${revision}`;
 }
 /** One plain path segment (a project, a slice, a row id): no '/', no '..', nothing hidden, so the manifest stays under its folder. */

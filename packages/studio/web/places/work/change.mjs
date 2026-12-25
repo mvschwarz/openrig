@@ -2,7 +2,7 @@
 // A change, opened in Studio (Work › Change, and the one drawer beside any page): the files and lines a code result's commits changed,
 // read from a checkout on this machine by /api/places/change (server/places/lib/change.mjs). A change that can't be read here says why
 // in words, with its forge link when there is one.
-import { html, nothing, render } from "../../shell/tpl.mjs";
+import { html, nothing, render, mount } from "../../shell/tpl.mjs";
 import { styles } from "./view.mjs";
 
 export const CHANGE_WORDS = Object.freeze({
@@ -100,10 +100,12 @@ export function changeView(c) {
 const unreadable = (a) => html`<div class="chg"><p class="muted">${a?.why ?? CHANGE_WORDS.unreadable}</p>${
   a?.forge ? html`<p><a class="lnkin" href=${a.forge} target="_blank" rel="noopener">${CHANGE_WORDS.onForge(a.forge)}</a></p>` : nothing}</div>`;
 
-async function read(target, ctx, machine) {
+export async function changeAnswer(target, ctx, machine) {
   // Another machine's change is read there, never from this Studio's own folders (a same-named repo here would be the wrong one).
   if (machine) return { ok: false, why: `This change is on ${machine}. Open it in that machine's Studio.`, forge: forgeOf(target) };
-  return ctx.api(`/api/places/change/?target=${encodeURIComponent(target)}`).catch(() => null);
+  // A failed request (or an answer without one) still offers the forge's own page when the target names one.
+  const a = await ctx.api(`/api/places/change/?target=${encodeURIComponent(target)}`).catch(() => null);
+  return a?.ok ? a : { ...(a ?? {}), ok: false, why: a?.why ?? CHANGE_WORDS.unreadable, forge: a?.forge ?? forgeOf(target) };
 }
 /** A host/owner/name change's GitHub or GitLab link, for a change this Studio doesn't read (the server's changeOf rule, kept to the two forges). */
 export function forgeOf(target) {
@@ -116,9 +118,11 @@ export function forgeOf(target) {
 /** Work › Change: the whole page. */
 export async function changeMain(el, target, ctx, signal, machine = null) {
   styles("/places/work/change.css");
-  draw(el, html`<div class="chg"><p class="muted">${CHANGE_WORDS.reading}</p></div>`);
-  const a = await read(target, ctx, machine); if (signal.aborted) return;
-  draw(el, a?.ok ? changeView(a.change) : unreadable(a));
+  // A fresh root: Work's own "Reading the work…" doesn't stay above the change.
+  const root = globalThis.document ? mount(el) : el;
+  draw(root, html`<div class="chg"><p class="muted">${CHANGE_WORDS.reading}</p></div>`);
+  const a = await changeAnswer(target, ctx, machine); if (signal.aborted) return;
+  draw(root, a?.ok ? changeView(a.change) : unreadable(a));
 }
 
 /** The one drawer: the same change beside the page it was opened from. */
@@ -126,7 +130,7 @@ export async function changePeek(el, target, ctx, signal) {
   styles("/places/work/change.css");
   const ref = String(target?.ref ?? ""), full = ctx.href({ work: { change: ref } });
   draw(el, html`<div class="chg" style="padding:16px 20px"><p class="muted">${CHANGE_WORDS.reading}</p></div>`);
-  const a = await read(ref, ctx); if (signal.aborted) return null;
+  const a = await changeAnswer(ref, ctx); if (signal.aborted) return null;
   draw(el, html`<div style="padding:16px 20px">${a?.ok ? changeView(a.change) : unreadable(a)}</div>`);
   return { kind: "Change", name: a?.ok ? `${a.change.repo} ${short(a.change.revision)}` : ref, fullHref: full };
 }
