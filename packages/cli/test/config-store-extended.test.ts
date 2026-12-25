@@ -68,6 +68,7 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
@@ -150,14 +151,20 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "specs.builtins_visible",
       "skills.root",
       "skills.router_line.enabled",
+      "skills.core_leave_out",
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
-      "files.allowlist", "progress.scan_roots",
+      "files.allowlist",
+      // The local Studio Files service's socket (the roots it serves are saved through it).
+      "files.studio_socket",
+      "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      // Require sign-in: the managed Studio's environment file.
+      "studio.environment_file",
       "ui.topology_remote_seats",
       // The legacy web client's cap on simultaneously-live terminals; the daemon store
       // resolves it, so `rig config` must accept it too.
@@ -246,6 +253,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id
+      "retention.send_log_text_days", // the send log: a completed message's text
       "retention.erasure_ledger", // queue erasure's replay ledger file
       "stream.intake",
       "retention.batch_size",
@@ -617,6 +625,14 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const raw of ["-1", "1.5"]) {
       expect(() => store.set("retention.events_days", raw)).toThrow();
     }
+  });
+
+  it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
+    new ConfigStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("retention.send_log_text_days")).toMatchObject({ value: 1e21, source: "file" });
+    expect(store.resolve().retention.sendLogTextDays).toBe(1e21);
   });
 
   // OPR.0.3.4.9 — CLI config resolve shape + malformed write rejection.

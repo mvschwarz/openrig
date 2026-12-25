@@ -1,0 +1,439 @@
+/* Home, Needs you and Work: the places' own styles (the design tokens come
+   from the shell's stylesheet). Only what the shell's sheet doesn't already carry. */
+.brief{max-width:780px;padding:28px 32px 48px;display:flex;flex-direction:column;gap:20px}
+.mast{display:flex;flex-direction:column;gap:4px;padding-bottom:16px;box-shadow:inset 0 -1px 0 var(--edge)}
+.mast h2{font:500 32px/36px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+@container st (max-width: 760px){ .brief{padding:24px 24px 40px} }
+.refl{font:500 12px/16px var(--mono);letter-spacing:1px;color:var(--ink);cursor:pointer;white-space:nowrap}
+section.sec{display:flex;flex-direction:column;gap:8px;padding-top:4px}
+section.sec + section.sec{padding-top:20px;box-shadow:inset 0 1px 0 var(--edge)}
+section.sec h3{font:500 21px/28px var(--sans);letter-spacing:-1px;margin:0;text-wrap:balance}
+section.sec p{margin:0;font-size:16px;line-height:28px;color:var(--muted);max-width:54ch}
+section.sec p b{color:var(--ink);font-weight:500}
+section.sec .lnkin{color:var(--ink);text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+section.sec .gone{color:var(--dim)}
+/* Needs you: answering in your own words, withdrawing, and observed outcomes. */
+.ask-card label.own{display:flex;flex-direction:column;gap:4px;min-height:0;box-shadow:none;background:none;padding:0}
+.ask-card textarea,.ask-card .withdraw input{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);border:0;padding:8px 12px;font:400 16px/24px var(--sans);resize:vertical}
+.ask-card textarea:focus-visible,.ask-card .withdraw input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.ask-card .withdraw{display:flex;flex-direction:column;gap:8px}
+.ask-card .why p{margin:0 0 8px;color:var(--muted);font-size:16px;line-height:24px;max-width:54ch}
+/* A long item is clipped to about six lines so its options and Decide stay near the top; Show all opens it. */
+.ask-card .why.clip{max-height:240px;cursor:pointer;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
+.warn{color:var(--wait)}
+.chip[aria-pressed="true"]{color:var(--ink);box-shadow:inset 0 0 0 1px var(--muted)}
+
+/* The collapsed card's preview wraps to two lines instead of widening the page (a long first line made the whole Needs you
+   page scroll sideways; one unwrapped line's width is its min-content, which grew the layout). */
+.ask-card .prevw{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.ask-card .bd{min-width:0} .ask-card .why{overflow-wrap:anywhere}
+/* "Latest": one line per item, newest first; the time in the dim ink, never wrapping. */
+.latest-rows{list-style:none;padding:0;margin:8px 0 12px;display:flex;flex-direction:column;gap:8px}
+.latest-rows li{line-height:22px}
+.latest-rows .lt{color:var(--dim);white-space:nowrap}
+/* A list of links reads as a list, not a wall of underlines: a title underlines on hover and focus; its trailing
+   "· state, who" stays whole on its line. */
+section.sec .latest-rows .lnkin{text-decoration:none}
+section.sec .latest-rows .lnkin:hover,section.sec .latest-rows .lnkin:focus-visible{text-decoration:underline}
+.latest-rows .sub{white-space:nowrap}
+
+/* Focus while deciding (visual only, the other cards stay reachable), the owner's thread inside the
+   card, the path a question came up through and today's session when nothing is waiting. */
+.feed.focus>.ask-card:not(.open){opacity:.45;transition:opacity .2s ease}
+.feed.focus>.ask-card:not(.open):hover,.feed.focus>.ask-card:not(.open):focus-within{opacity:.85}
+/* The same specificity as the dim above (:not(.open)), or reduced motion never applied (computed 0.2s under reduce). */
+@media (prefers-reduced-motion: reduce){ .feed.focus>.ask-card,.feed.focus>.ask-card:not(.open){transition:none} }
+.ask-card .thread{display:flex;flex-direction:column;gap:10px;padding:4px 0}
+.ask-card .tmsg{display:flex;flex-direction:column;gap:2px;min-width:0;max-width:85%;align-self:flex-start}
+.ask-card .tmsg.me{align-self:flex-end;align-items:flex-end}
+.ask-card .tmsg .tl{font:400 12px/16px var(--sans);color:var(--dim)}
+.ask-card .tmsg .tl b{color:var(--ink);font-weight:500}
+.ask-card .tmsg .tx{font-size:16px;line-height:24px;overflow-wrap:anywhere}
+.ask-card .tmsg .tx p{margin:0 0 4px;color:var(--ink)}
+.ask-card .tmsg.me .tx{background:var(--or-raised, var(--panel));box-shadow:inset 0 0 0 1px var(--edge);padding:6px 12px;border-radius:var(--r8);white-space:pre-wrap}
+.ask-card .path{display:block;margin:0}
+#slot-side.needs-dim{opacity:.45;transition:opacity .2s ease}
+#slot-side.needs-dim:hover,#slot-side.needs-dim:focus-within{opacity:.85}
+@media (prefers-reduced-motion: reduce){ #slot-side.needs-dim{transition:none} }
+.session{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;padding:16px 0}
+/* Trust over time: small single-series bar charts on the same days, from zero; recessive axis, ink bars. */
+.trust-chart{margin:8px 0 0;display:flex;flex-direction:column;gap:4px}
+.trust-chart figcaption{font-size:14px;line-height:20px}
+.trust-chart figcaption .sub{display:inline}
+.trust-chart .tbar{fill:var(--ink)}
+.trust-chart .tday:hover .tbar{fill:var(--accent)}
+.trust-chart .taxis{stroke:var(--edge);stroke-width:1}
+.trust-chart .ttick{font:400 11px/1 var(--sans);fill:var(--dim)}
+.trust-chart .ttable summary{font-size:12px;color:var(--dim);cursor:pointer}
+/* Fast triage: the whole card header is one target with a focus ring you can see. */
+.ask-card .hd[data-open]{cursor:pointer;border-radius:var(--r8)}
+.ask-card .hd[data-open]:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+/* On the Decide card: what it saves as, and whether agents keep following it. Quiet, under Decide. */
+.ask-card .dsave{display:flex;flex-direction:column;gap:6px;min-width:0}
+/* "Agents follow this from now on" is a switch: on or off, nothing else to read */
+.ask-card .dswitch{cursor:pointer;width:fit-content}
+.ask-card .dswitch input{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:28px;height:16px;margin:0;border-radius:8px;background:var(--edge);cursor:pointer;transition:background-color .15s ease}
+.ask-card .dswitch input::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted);transition:transform .15s ease,background-color .15s ease}
+.ask-card .dswitch input:checked{background:var(--accent)}
+.ask-card .dswitch input:checked::after{transform:translateX(12px);background:var(--bg)}
+.ask-card .dswitch input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.ask-card .dname{display:flex;align-items:baseline;gap:4px;min-width:0;white-space:nowrap}
+.ask-card .dname > span{flex:none}
+.ask-card .dname > .dq{display:flex;flex:0 1 auto;min-width:0}
+.ask-card .dname [data-dshown]{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ask-card .dname button{flex:none}
+.ask-card .dedit{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px}
+.ask-card .dedit label.own{flex:1 1 240px}
+/* Each answer's result, under it (card-parts.mjs) */
+.ask-card .opt-res{display:block;margin-top:2px;color:var(--muted);font-weight:400;font-size:.875em;line-height:1.45}
+/* The background, folded: why it's the person's call, the facts, who asked */
+.ask-card .nd-bg summary{display:flex;align-items:center;gap:6px;width:fit-content;padding:4px 0;color:var(--ink);cursor:pointer;list-style:none}
+.ask-card .nd-bg summary::-webkit-details-marker{display:none}
+.ask-card .nd-bg .bgchev{display:inline-flex;width:14px;height:14px;transition:transform .15s ease}
+.ask-card .nd-bg .bgchev svg{width:14px;height:14px}
+.ask-card .nd-bg[open] .bgchev{transform:rotate(90deg)}
+.ask-card .nd-bg > .why{margin-top:6px}
+.ask-card textarea[data-own]{field-sizing:content;min-height:44px;max-height:240px}
+.ask-card .nd-term{margin:0}
+.ask-card .dsave p{margin:0}
+.ask-card .dsave input[type="text"]{width:100%;background:var(--bg);color:var(--ink);border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--edge);border:0;padding:6px 10px;font:400 15px/22px var(--sans)}
+.ask-card .dkind{display:flex;gap:8px;align-items:center;min-height:0;box-shadow:none;background:none;padding:0;font-size:14px}
+/* The front page: a masthead, the decisions strip, a lead story, a card per
+   workstream, Headlines only with mark-as-read, and the sidebar's map. Visual pass: a
+   newspaper front page. A serif headline and standfirst, the decisions strip with Needs you at its end, the lead story as a wide card
+   whose whole face opens its edition, a grid of workstream cards that open the same way, Headlines only as a ruled list, and the
+   edition page as stories under rules. The sidebar reads as a map: a green reading bar, unread counts as small badges, a quiet chart. */
+.front{display:flex;flex-direction:column;gap:18px}
+.front .fkick{display:block;font:400 12px/16px var(--mono);letter-spacing:1.5px;text-transform:uppercase;color:var(--dim);text-wrap:balance}
+.front .fmast{display:flex;flex-direction:column;gap:6px}
+.front .fmast>.row{gap:12px;align-items:center;margin-bottom:6px}
+.front .fhead{font:400 34px/40px var(--serif, Georgia, "Times New Roman", serif);letter-spacing:-.4px;margin:4px 0 0;text-wrap:balance;max-width:24ch}
+.front .fmast .fhead{font-size:40px;line-height:45px;margin:0;max-width:20em}
+.front .fstand{margin:4px 0 0;font-size:17px;line-height:26px;color:var(--muted);max-width:60ch}
+/* the lead story and the cards: each face opens its edition (the link stretches over the card; links in the text stay clickable) */
+.front .flead,.front .fcard{position:relative;background:var(--panel);transition:box-shadow .18s ease}
+.front .flead>.lnk::after,.front .fcard h3 .lnkin::after{content:"";position:absolute;inset:0;border-radius:inherit}
+.front :is(.flead,.fcard) :is(p,li,.fbody) a{position:relative;z-index:1}
+.front .flead:has(>.lnk):hover,.front .fcard:has(h3 .lnkin):hover{box-shadow:inset 0 0 0 1px var(--muted)}
+.front .flead:has(>.lnk:focus-visible),.front .fcard:has(h3 .lnkin:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+.front .flead>.lnk:focus-visible,.front .fcard h3 .lnkin:focus-visible{outline:none}
+.front .flead{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px 32px;align-items:end;padding:20px 24px 22px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge)}
+.front .flead .lab{color:var(--accent);font-size:11px;letter-spacing:1.5px}
+.front .flead h3{font:400 28px/34px var(--serif, Georgia, "Times New Roman", serif);letter-spacing:-.3px;margin:10px 0 10px;text-wrap:balance}
+.front .flead>.lnk{padding-bottom:2px;color:var(--accent);font-weight:400;white-space:nowrap}
+.front .flead:hover>.lnk{color:var(--ink)}
+.front .fcard h3,.front .fstory h3{font:500 17px/23px var(--sans);letter-spacing:-.2px;margin:0;text-wrap:balance}
+.front .fcard h3 .lnkin{text-decoration:none;color:var(--ink)}
+.front .fcard:hover h3 .lnkin{text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--dim)}
+.front .fdnr{margin:0 0 4px;color:var(--muted);font-size:15px;line-height:22px}
+.front .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
+.front .fcard{display:flex;flex-direction:column;gap:8px;padding:16px;border-radius:var(--r8);box-shadow:inset 0 0 0 1px var(--edge);min-width:0;min-height:150px}
+.front .fcard .fk{display:flex;align-items:center;gap:8px;min-width:0}
+.front .fcard .fk .lab{font-size:11px;letter-spacing:1.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.front .fcard .sub{margin:0;font-size:14px;line-height:20px;color:var(--muted)}
+.front .fcard>.chip.wait{margin-top:auto}
+.front .dot{width:7px;height:7px;border-radius:50%;background:var(--dim);flex:none}
+.front .dot.ok{background:var(--or-ok, var(--ok))} .front .dot.wait{background:var(--wait)}
+.front .chip.wait{color:var(--wait);align-self:flex-start;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wait) 40%,transparent)}
+.front>.sub:last-child{font-size:14px;line-height:20px}
+/* one workstream's edition: the headline, the byline, then its stories under rules */
+.front>.lnk:first-child{align-self:flex-start;color:var(--muted);font-weight:400}
+.front>.lnk:first-child:hover{color:var(--ink)}
+.front .fstory{padding:16px 0 4px;box-shadow:inset 0 1px 0 var(--edge);gap:8px}
+.front .fstory h3{font-size:18px;line-height:24px}
+.front .fbody p{margin:0 0 4px;color:var(--muted);font-size:14px;line-height:20px} .front .fbody ul{margin:0 0 4px;padding-left:18px;color:var(--muted);font-size:14px;line-height:20px}
+.front .fbody b,.front .flead p b,.front .fstory p b{color:var(--ink);font-weight:500}
+/* A story's or card's "N stories · from N teams", and a team digest opened in place (until the shell's one drawer). */
+.front .fmeta{display:block;margin-top:8px;font-size:13px;line-height:18px;color:var(--dim)}
+.front .fstory .or-link{align-self:flex-start;margin-top:4px}
+.front .fdlines{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:10px}
+.front .fdlines li{display:flex;flex-direction:column;gap:2px;padding-top:10px;box-shadow:inset 0 1px 0 var(--edge)}
+.front .fdlines li p{margin:0;font-size:15px;line-height:22px}
+.front .fdlines .fdlines-links{display:block;font-size:13px;line-height:20px}
+.front .flead p,.front .fstory p{margin:0 0 4px;color:var(--muted);font-size:15px;line-height:23px;max-width:62ch}
+@container st (max-width: 760px){
+  .front{gap:16px}
+  .front .fmast>.row{flex-wrap:wrap}
+  .front .fmast .fhead{font-size:30px;line-height:35px}
+  .front .fhead{font-size:28px;line-height:34px}
+  .front .flead{grid-template-columns:minmax(0,1fr);padding:18px 18px 20px}
+  .front .flead h3{font-size:24px;line-height:30px}
+  .front .flead>.lnk{padding:12px 0 0;box-shadow:inset 0 1px 0 var(--edge);white-space:normal}
+  .front .fcard{min-height:0}
+}
+@media (prefers-reduced-motion: reduce){ .front .flead,.front .fcard{transition:none} }
+
+
+/* Needs you, the visual pass: a clear title, a quiet from-line, the one-tap answer as
+   the card's own accent, a body that lines up under the title, the owner's thread in its own panel, options that answer back when chosen,
+   the decision row set apart, a focus ring you can see from across the room, and a session line that reads as the finish. Visual only:
+   no data-*, role or aria-* changes. */
+.feed{gap:10px}
+.feed>.ask-card{transition:box-shadow .18s ease,background-color .18s ease,opacity .2s ease}
+.feed>.ask-card:not(.open):hover{box-shadow:inset 0 0 0 1px var(--muted)}
+.feed>.ask-card:not(.open) .hd:hover{background:none}
+.ask-card .hd{padding:14px 16px}
+.ask-card .hd .meta{gap:8px;margin-bottom:6px}
+.ask-card .hd .meta .chip{font-size:11px;line-height:14px;padding:2px 6px;letter-spacing:.8px}
+.ask-card .hd .meta .sub{font-size:13px;line-height:18px;color:var(--dim)}
+.ask-card .hd b.ttl{font-size:17px;line-height:24px;letter-spacing:-.2px}
+.ask-card .prevw{margin:2px 0 0 24px;color:var(--muted)}
+.ask-card .hd .path{margin:6px 0 0 24px;font-size:13px;line-height:18px;color:var(--dim)}
+.ask-card .hd .tagline{margin:8px 0 0 24px}
+.ask-card .qa{align-self:center}
+.ask-card .qa .btn.ghost{color:var(--muted)}
+.ask-card .qa .btn.ghost:hover{color:var(--ink);box-shadow:inset 0 0 0 1px var(--muted)}
+/* the open card: a bigger title, and everything below it lines up under the title, not under the chevron */
+.ask-card.open .hd{padding:18px 20px 10px 16px}
+.ask-card.open .hd b.ttl{font-size:20px;line-height:28px;letter-spacing:-.4px}
+.ask-card.open .hd .chev{height:28px}
+.ask-card.open .bd{padding:0 20px 20px 40px;gap:16px}
+.ask-card.open .why p{color:var(--muted)}
+.ask-card .bd>.path{display:flex;align-items:flex-start;gap:8px;font-size:13px;line-height:18px;color:var(--dim)}
+.ask-card .bd>.path::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none;opacity:.8;margin-top:6px}
+/* the owner's thread: its own quiet panel inside the card */
+.ask-card .thread{background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge);border-radius:var(--r8);padding:12px 14px;gap:12px}
+.ask-card .tmsg .tx{font-size:15px;line-height:22px}
+.ask-card .tmsg.me .tx{background:var(--raised);padding:6px 12px;border-radius:12px}
+.ask-card .thread .row{gap:16px;margin-top:2px}
+.ask-card .thread textarea{background:var(--bg)}
+/* options: the recommended one says so in the accent; a chosen one answers back */
+.ask-card .opt{background:var(--panel);padding:12px 14px;transition:box-shadow .15s ease,background-color .15s ease}
+.ask-card .opt:hover{box-shadow:inset 0 0 0 1px var(--muted)}
+.ask-card .opt .rec,.ask-card .qa .btn .rec{color:var(--accent);font-size:11px;line-height:14px;padding:2px 6px;margin-left:10px;border-radius:var(--r4);box-shadow:inset 0 0 0 1px var(--accent-edge);vertical-align:2px}
+.ask-card .opt[aria-pressed="true"]{box-shadow:inset 0 0 0 2px var(--accent);background:var(--raised)}
+.ask-card .opt[aria-pressed="true"] .radio{box-shadow:inset 0 0 0 2px var(--accent)}
+.ask-card .opt[aria-pressed="true"] .radio::after{background:var(--accent)}
+.ask-card label.own .sub{margin-bottom:2px}
+/* the decision row, set apart from the reading above it */
+.ask-card.open .bd>.row:has([data-decide]),.ask-card.open .bd>.row:has([data-layer]){padding-top:16px;box-shadow:inset 0 1px 0 var(--edge)}
+.ask-card [data-decide]{min-width:112px}
+/* keyboard triage: a ring you can see, with a soft halo */
+.ask-card .hd[data-open]:focus-visible{outline:2px solid var(--accent);outline-offset:3px;box-shadow:0 0 0 7px color-mix(in srgb,var(--accent) 14%,transparent)}
+/* the finish: today's session when nothing is waiting */
+.session{margin-top:8px;padding:36px 24px 32px;border-radius:var(--r8);background:var(--featured);box-shadow:inset 0 0 0 1px var(--accent-edge);flex-direction:column;align-items:center;text-align:center;gap:14px}
+.session b{font:500 24px/32px var(--sans);letter-spacing:-.4px;display:inline-flex;align-items:center;gap:12px}
+.session .lnk{color:var(--accent)}
+.session .sess-ck{width:26px;height:26px;border-radius:50%;background:var(--ok);color:var(--on-accent);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.session .sess-ck svg{width:14px;height:14px}
+@container st (max-width: 760px){ .ask-card.open .bd{padding:0 16px 16px 32px} .ask-card .qa{align-self:flex-start;margin:4px 0 0 24px} .ask-card .prevw,.ask-card .hd .path,.ask-card .hd .tagline{margin-left:24px} .session{padding:28px 16px 24px} .session b{font-size:19px;line-height:26px;flex-direction:column;gap:12px} }
+@media (prefers-reduced-motion: reduce){ .feed>.ask-card,.ask-card .opt,.ask-card .dswitch input,.ask-card .dswitch input::after,.ask-card .nd-bg .bgchev{transition:none} }
+
+/* The Press (Home). The sidebar is the kit's tree: days, then a day's front
+   page, journals, the posts each drew on, Other posts, and any file that can't be read. The main area is one piece: a bar with its
+   breadcrumb, Made by and "Also in", then the piece on its sheet (a framed page, a post in Studio's type, or an older edition). */
+.press-side .press-find:empty{display:none}   /* the search and chips go here */
+.press-tree .press-two{height:auto;min-height:26px;padding-top:4px;padding-bottom:4px;align-items:flex-start}
+.press-tree .press-two .or-tree-label{display:flex;flex-direction:column;white-space:normal}
+.press-tree .press-row-main{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.press-tree .press-also-row{display:block;color:var(--or-muted);font-size:var(--or-tag-size);line-height:var(--or-tag-lh);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.press-tree .press-two>.or-tree-toggle,.press-tree .press-two>.or-tree-spacer{margin-top:3px}
+.press-tree .press-two .or-tree-icon{padding-top:2px}
+.press-tree .or-tree-icon .v2-mark{width:14px;height:14px}
+.press-tree .press-broken .or-tree-label,.press-tree .press-broken .or-tree-icon{color:var(--or-wait)}
+.press-first{margin:6px 0 0;padding:10px 5px 0;box-shadow:inset 0 1px 0 var(--or-line);color:var(--or-muted);font-size:var(--or-tag-size);line-height:18px}
+.press-strays{font-size:var(--or-tag-size)}
+.press-page{display:flex;flex-direction:column;min-width:0;padding-bottom:32px}
+.press-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;min-height:52px;padding:8px 28px;box-sizing:border-box;box-shadow:inset 0 -1px 0 var(--or-line)}
+.press-bar .press-crumbs{min-width:0}
+.press-made{display:inline-flex;align-items:center;gap:6px;padding-left:16px;box-shadow:inset 1px 0 0 var(--or-line);color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-made b{color:var(--or-text);font-weight:500}
+.press-alsos{margin-left:auto;display:inline-flex;flex-wrap:wrap;gap:12px}
+/* Page | Cards (step 3): the kit's segmented control at the bar's end, on a front page with stories; the quiet line under it in Cards. */
+.press-views{margin-left:auto;flex:none}
+.press-views~.press-alsos{margin-left:0}
+.press-marksnote{flex:none;margin:8px 28px 0;color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-label-lh)}
+.press-marksnote summary{width:fit-content;cursor:pointer}
+.press-marksnote ul{margin:4px 0 0;padding-left:18px}
+.press-also{color:var(--or-signal);text-decoration:none;font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-also:hover{color:var(--or-signal-hover);text-decoration:underline;text-underline-offset:3px}
+.press-notes{display:flex;flex-direction:column;gap:6px;margin:12px 28px 0;color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-notes p{margin:0}
+.press-notes .or-notice ul{margin:4px 0 0;padding-left:18px}
+.press-sheet{margin:20px 28px 0;border-radius:var(--or-radius-card);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);min-width:0}
+/* A front page or a journal fills the main area under its bar, with no sheet of Studio's own around it (no margin, ring, radius or panel):
+   the page's own colours meet Studio's edges. The main area is a flex column of a definite height (studio.css, .vmain), so the frame takes
+   the height left and only the page inside it scrolls; a sandboxed frame with no scripts can't be sized to its content. The frame starts
+   from a screen's height and shrinks to what's left: on a phone the shell's main row is sized by its content up to the space under the
+   header (studio.css, [narrow]::part(frame)), so a frame that started at 0 would leave that row short. */
+.press-page-framed{flex:1 1 auto;min-height:0;padding-bottom:0}
+.press-framed{flex:1 1 100dvh;display:flex;flex-direction:column;min-width:0;min-height:240px}
+/* The frame element takes Studio's own scheme (the shell's, dark), not the visitor's: a browser paints a frame's canvas only when the page's
+   scheme differs from the element's. A page that sets its ink but no background ("light", press-read.mjs schemeOf) then gets a white canvas, and one that sets
+   a background ("light dark") reads Studio's scheme as its own and its canvas stays clear. With "light dark" here, a visitor whose computer
+   prefers light saw a page with no colours as black text on Studio's dark. */
+.press-frame{display:block;flex:1 1 auto;width:100%;min-height:0;border:0;background:transparent;color-scheme:inherit}
+.press-post{padding:44px 56px 48px}
+.press-post>*{max-width:680px;margin-left:auto;margin-right:auto}
+.press-kicker{margin-top:0;margin-bottom:12px;color:var(--or-signal);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.14em;text-transform:uppercase}
+.press-title{margin-top:0;margin-bottom:12px;color:var(--or-text);font:600 36px/42px var(--or-sans);letter-spacing:-.6px;text-wrap:balance;overflow-wrap:anywhere}
+.press-stand{margin-top:0;margin-bottom:12px;color:var(--or-muted);font-size:18px;line-height:28px}
+.press-byline{margin-top:0;margin-bottom:24px;padding-bottom:18px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-byline b{color:var(--or-text);font-weight:500}
+.press-body{font-size:16px;line-height:27px;overflow-wrap:anywhere}
+.press-body .markdown>:first-child{margin-top:0}
+.press-older{padding:28px 32px 32px}
+.press-brokenmsg{padding:28px 32px}
+.press-brokenmsg .press-title{font-size:22px;line-height:30px;color:var(--or-wait)}
+.press-brokenmsg ul{margin:8px 0 0;padding-left:20px;color:var(--or-text);line-height:26px}
+.press-explainer{display:flex;gap:10px;align-items:flex-start;margin:20px 28px 0;padding:12px 16px;border-radius:var(--or-radius-card);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-muted);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-explainer svg{flex:none;margin-top:2px}
+/* The Press before anything is written: the kit's empty state (1.18.0), a small centred block, not a line in the corner. */
+.press-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--or-space-2);min-height:min(60vh,480px);padding:var(--or-space-6);text-align:center}
+.press-empty p{margin:0;max-width:44ch;color:var(--or-muted);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans);text-wrap:balance}
+/* The Press by default: what the duties need, under the before-first line; the Press a person turned off, with Turn it on. */
+.press-empty .press-needs{font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+.press-side .press-off{margin:6px 0 0;padding:10px 5px 0;box-shadow:inset 0 1px 0 var(--or-line);color:var(--or-muted);font-size:var(--or-tag-size);line-height:18px}
+openrig-shell[narrow] .press-bar{padding:10px 16px}
+openrig-shell[narrow] .press-made{padding-left:0;box-shadow:none}
+openrig-shell[narrow] .press-alsos{margin-left:0}
+openrig-shell[narrow] .press-views{margin-left:0}
+openrig-shell[narrow] .press-marksnote{margin:8px 16px 0}
+openrig-shell[narrow] .press-sheet{margin:12px 16px 0}
+openrig-shell[narrow] .press-notes{margin:10px 16px 0}
+openrig-shell[narrow] .press-post{padding:24px 18px 28px}
+openrig-shell[narrow] .press-title{font-size:28px;line-height:34px}
+openrig-shell[narrow] .press-older,openrig-shell[narrow] .press-brokenmsg{padding:20px 16px}
+openrig-shell[narrow] .press-explainer{margin:12px 16px 0}
+openrig-shell[narrow] .v2-drill{padding:8px 12px}
+openrig-shell:not([narrow]) .press-crumbs li.v2-phone-only + li::before{display:none}   /* "Home" leads the breadcrumb only on a phone */
+.press-older .front :is(.fhead,.flead h3){font-family:var(--or-sans);font-weight:600;letter-spacing:-.4px}   /* v2: sans-serif only */
+/* Work's In flight: Latest and "How much reaches you", moved from Home. */
+.wk-latest{display:flex;flex-direction:column;gap:20px;max-width:780px;margin-top:12px;padding-top:16px;box-shadow:inset 0 1px 0 var(--or-line)}
+
+/* Finding things in the Press. The sidebar's search and three menus over the
+   spine; a filtered spine's line; the results grouped by day; the "Read these days" stepper. The parts are the kit's where it has them
+   (.or-search, .or-menu, .or-chip, .or-chip-rows, .or-tree); the stepper, the result row and the sidebar's menu chips are local. */
+.press-find{display:flex;flex-direction:column;gap:8px;padding:0 0 10px;margin-bottom:6px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.press-q{width:100%;margin:0}
+.press-filters{display:flex;flex-wrap:wrap;gap:6px}
+.press-fpick{display:inline-flex;align-items:center;gap:2px}
+.press-fmenu>summary.or-chip{display:inline-flex;align-items:center;gap:6px;height:26px;min-height:0;min-width:0;padding:0 8px;box-shadow:inset 0 0 0 1px var(--or-line);list-style:none;cursor:pointer;font-size:var(--or-meta-size)}
+.press-fmenu>summary.or-chip.on{color:var(--or-signal);box-shadow:inset 0 0 0 1px var(--or-accent-edge)}
+.press-caret{width:0;height:0;border-left:3.5px solid transparent;border-right:3.5px solid transparent;border-top:4px solid currentColor;opacity:.7}
+.press-hint{color:var(--or-muted)}
+.press-fpanel{min-width:220px;max-height:min(60vh,420px);overflow:auto}
+.press-fpanel>a{display:flex;align-items:baseline;gap:8px}
+.press-fpanel>a .or-chip-count{margin-left:auto}
+.press-fpanel>a small{display:inline;color:var(--or-muted);font-size:12px}
+.press-fpanel>a[aria-current="true"]{color:var(--or-text);font-weight:500}
+.press-fpanel>a[data-zero],.press-fpanel>a[data-zero] .or-chip-count{color:var(--or-placeholder,var(--or-muted))}
+.press-fclear{display:inline-flex;align-items:center;justify-content:center;width:20px;height:24px;color:var(--or-muted);text-decoration:none;font-size:15px}
+.press-fclear:hover{color:var(--or-text)}
+.press-fsum{margin:2px 0 6px;padding:0 5px;color:var(--or-muted);font-size:var(--or-tag-size);line-height:18px}
+.press-tree .press-container .or-tree-label{color:var(--or-text-2,var(--or-muted))}
+/* "Read from here" on a day folder: quiet, at the row's end on hover or focus (always on a touch screen). */
+.press-readfrom{position:relative;z-index:1;flex:none;margin-left:6px;color:var(--or-signal);font-size:var(--or-tag-size);line-height:var(--or-tag-lh);text-decoration:none;white-space:nowrap;opacity:0}
+.or-tree-row:hover>.press-readfrom,.or-tree-row:focus-within>.press-readfrom,.press-readfrom:focus-visible{opacity:1}
+.press-readfrom:hover{text-decoration:underline;text-underline-offset:3px}
+@media (hover:none){.press-readfrom{opacity:1}}
+.v2-drill .or-tree-head{display:flex;align-items:baseline;gap:8px}
+.v2-drill .or-tree-head .press-readfrom{opacity:1;margin-left:auto;text-transform:none;letter-spacing:0}
+/* the results */
+.press-results{padding:20px 28px 40px;gap:14px}
+.press-rhead{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
+.press-rhead .press-q{flex:1 1 320px;width:auto;max-width:none}
+.press-rhead .press-q input{padding-right:64px}
+.press-qclear{position:absolute;right:12px}
+.press-rcount{color:var(--or-text);font-size:var(--or-label-size)}
+.press-order{color:var(--or-muted);font-size:var(--or-meta-size)}
+.press-rclear{font-size:var(--or-meta-size)}
+.press-rsep{color:var(--or-muted);font-size:var(--or-meta-size)}
+.press-rows .or-chip{min-height:26px}
+.press-rows .or-chip[data-zero]{color:var(--or-placeholder,var(--or-muted))}
+.press-wsmore{margin-left:4px}
+.press-rnote{margin:0}
+.press-rday{display:flex;flex-direction:column}
+.press-rdayh{margin:10px 0 0;padding:0 0 8px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.14em;text-transform:uppercase}
+.press-rdayn{margin-left:6px;color:var(--or-placeholder,var(--or-muted))}
+.press-rlist{list-style:none;margin:0;padding:0}
+.press-rlist>li{box-shadow:inset 0 -1px 0 var(--or-line)}
+.press-result{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:4px 14px;align-items:start;padding:14px 4px;color:inherit;text-decoration:none;border-radius:var(--or-radius-control)}
+.press-result:hover{background:var(--or-panel)}
+.press-result:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.press-rglyph{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:var(--or-radius-control);box-shadow:inset 0 0 0 1px var(--or-line)}
+.press-rglyph .or-tree-icon{margin:0}
+.press-rbody{display:flex;flex-direction:column;gap:2px;min-width:0}
+.press-rplace{color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+.press-rtitle{color:var(--or-text);font-weight:500;font-size:16px;line-height:24px;overflow-wrap:anywhere}
+.press-rsum{color:var(--or-text-2,var(--or-muted));font-size:var(--or-label-size);line-height:22px;overflow-wrap:anywhere}
+.press-rby{display:inline-flex;align-items:center;gap:6px;color:var(--or-muted);font-size:var(--or-meta-size);white-space:nowrap}
+.press-rby .v2-mark{width:14px;height:14px}
+.press-hit{background:color-mix(in srgb,var(--or-signal) 22%,transparent);color:inherit;border-radius:2px;padding:0 1px}
+.press-more{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 4px;box-shadow:inset 0 -1px 0 var(--or-line);color:var(--or-text);font-size:var(--or-label-size)}
+.press-nomatch{margin:12px 0}
+/* "Read these days": the days as chips, oldest first; the one being read ringed; Now · Needs you at the end; Stop, Next day */
+.press-steps{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 28px;box-shadow:inset 0 -1px 0 var(--or-line)}
+.press-stepsk{color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.14em;text-transform:uppercase}
+.press-steps ol{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:0;padding:0;list-style:none;min-width:0}
+.press-step{display:inline-flex;align-items:center}
+.press-step+.press-step::before{content:"";width:10px;height:1px;margin:0 4px;background:var(--or-line)}
+.press-step>a{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 10px;border-radius:var(--or-radius-control);color:var(--or-text-2,var(--or-text));font-size:var(--or-meta-size);text-decoration:none;white-space:nowrap}
+.press-step>a:hover{color:var(--or-text);box-shadow:inset 0 0 0 1px var(--or-muted)}
+.press-step>a[aria-current="step"]{color:var(--or-text);box-shadow:inset 0 0 0 1px var(--or-text);background:var(--or-chip-on,transparent)}
+.press-step.done>a{color:var(--or-muted)}
+.press-stepck{display:inline-flex;color:var(--or-ok)}
+.press-now>a{color:var(--or-wait);box-shadow:inset 0 0 0 1px var(--or-amber-ring,var(--or-line))}
+.press-now.here>a{color:var(--or-on-signal);background:var(--or-signal);box-shadow:none}
+.press-stepacts{display:inline-flex;align-items:center;gap:14px;margin-left:auto}
+.press-next{text-decoration:none}
+.press-step>a:focus-visible,.press-stepacts a:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.press-pfind{display:flex;flex-direction:column;gap:8px}
+openrig-shell[narrow] .press-pfind{padding:12px 12px 4px}
+openrig-shell[narrow] .press-results{padding:12px 16px 32px}
+openrig-shell[narrow] .press-result{grid-template-columns:24px minmax(0,1fr);padding:12px 2px}
+openrig-shell[narrow] .press-rby{grid-column:2;white-space:normal}
+openrig-shell[narrow] .press-rows .or-chip-row-label{width:100%}
+openrig-shell[narrow] .press-steps{padding:10px 16px}
+openrig-shell[narrow] .press-steps ol{flex-wrap:nowrap;overflow-x:auto;width:100%}
+openrig-shell[narrow] .press-stepacts{margin-left:0;flex-wrap:wrap}
+/* The destination by Stop and Next only on a phone; on a computer it's the strip's last step. */
+.press-now-act{display:none}
+openrig-shell[narrow] .press-now-act{display:inline-flex;color:var(--or-wait)}
+openrig-shell[narrow] .press-now-act.here{font-weight:600}
+openrig-shell[narrow] .press-steps ol .press-now{display:none}
+/* A day or run with nothing published: greyed and not openable in the day list; the stepper's line in the main area. */
+.or-tree-item.press-nothing{color:var(--muted);cursor:default;opacity:.75}
+.or-tree-item.press-nothing .or-tree-sub{color:inherit}
+.press-nothing-day{margin:24px 0;color:var(--muted)}
+/* Home's Welcome: what this Studio is and the one way to start, before the first post and from Home's list after it. */
+.press-welcome{display:flex;flex-direction:column;gap:12px;max-width:640px}
+.press-welcome-asks{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px}
+.press-welcome-how summary{cursor:pointer}
+.press-welcome-how ul{margin:8px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
+/* Home before the Press (Today): the team's name, one ask, what it made and finished, Needs you's line, then
+   the Press's line, quiet, at the foot. One column; the kit's field and primary button. */
+.press-today{display:flex;flex-direction:column;gap:14px;max-width:680px}
+.press-today h2{margin:0}
+.press-today h3{margin:0 0 6px;font-size:var(--or-body-size);font-weight:600}
+.press-ask{display:flex;gap:8px;align-items:flex-end}
+.press-ask textarea{flex:1;min-height:44px;resize:vertical}
+.press-try{margin:0;color:var(--muted);font-size:var(--or-meta-size)}
+.press-try .v2-none{margin:0}
+.press-today-needs{margin:0}
+.press-today-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.press-today-list li{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.press-today-foot{color:var(--muted);font-size:var(--or-meta-size);border-top:1px solid var(--line);padding-top:10px}
+.press-today-foot p{margin:0 0 4px}
+@media (max-width:640px){.press-ask{flex-direction:column;align-items:stretch}}
+/* A Press piece that did not reach its writer (missedTpl): one plain line, never silent. */
+.press-missed{margin:0 0 12px;padding:8px 12px;border-left:3px solid var(--or-wait);background:var(--or-panel);border-radius:var(--or-radius-control);color:var(--or-text);font-size:var(--or-label-size);line-height:var(--or-label-lh)}
+
+/* Workstreams (streams.mjs): the list, one workstream, and its New / Edit form, on the kit's tokens. */
+.ws-page{max-width:760px}
+.ws-h{font-size:var(--or-title-size);margin:var(--or-space-3) 0 var(--or-space-2)}
+.ws-h2{font-size:var(--or-subhead-size);margin:var(--or-space-5) 0 var(--or-space-2)}
+.ws-what{color:var(--or-muted);margin:0 0 var(--or-space-3)}
+.ws-actions{display:flex;flex-wrap:wrap;gap:var(--or-space-3);align-items:center;margin:0 0 var(--or-space-4)}
+.ws-list,.ws-pieces{list-style:none;margin:0;padding:0}
+.ws-row{display:grid;gap:2px;padding:var(--or-space-3) 0;border-top:1px solid var(--or-line)}
+.ws-name{font-weight:600}
+.ws-sub,.ws-hint{color:var(--or-muted);font-size:var(--or-label-size)}
+.ws-pieces li{padding:6px 0}
+.ws-facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0 0 var(--or-space-4)}
+.ws-facts dt{color:var(--or-muted)}
+.ws-facts dd{margin:0;overflow-wrap:anywhere}
+.ws-covers{border:0;padding:0;margin:var(--or-space-4) 0}
+.ws-covers legend{font-weight:600;padding:0}
+.ws-why{color:var(--or-danger)}
+.ws-retire{margin-top:var(--or-space-5)}

@@ -50,5 +50,7 @@ kernelStatusRoutes.get("/status", (c) => {
     // The boot is the restore of an existing kernel, not a first boot ("in_progress" | "finished"):
     // `rig start` goes on to the other rigs whatever it reports.
     ...(status.existingRestore ? { existing_restore: status.existingRestore } : {}),
+    // Why a runtime the kernel started has an unconfirmed sign-in (its check couldn't decide).
+    ...(status.signInUnconfirmed ? { sign_in_unconfirmed: status.signInUnconfirmed } : {}),
   });
 });

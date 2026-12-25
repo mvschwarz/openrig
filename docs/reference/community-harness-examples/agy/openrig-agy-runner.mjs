@@ -2,21 +2,24 @@
 // Example OpenRig runner for the Antigravity CLI (agy) over `agy acp`, not installed by OpenRig. Adapted from an earlier
 // version of the dsh example runner (community-harness-examples/dsh/) and checked once with agy 1.5.13 on a Gemini API key.
 // ACP protocol 1, Node 22 or later, no dependencies. Setup arrives as arguments, because the pane has a minimal environment:
-//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR]
+//   openrig-agy-runner.mjs [--agy-home DIR] [--agy PATH] [--key-file PATH] [--model ID] [--rig-path DIR] [--mcp-config PATH]
 //
 // It follows docs/reference/harness-runner-contract.md: it hosts `agy acp` over ACP on stdio, writes the
 // launch record once the conversation is open, turns each submitted block into one prompt, reports turn boundaries as
 // activity hooks with a working beat through a long, quiet turn, cancels on /abort or Ctrl-C, and sends permission
 // requests to OpenRig: a person answers, or OpenRig permits when no one can be asked, and so does the runner when OpenRig
-// can't answer (refusing and holding needs input only when the seat opted in to refusal). Copy it and maintain it as your
+// can't answer, unless RUNNER_PERMISSION_POLICY selects the fail-closed path documented in contract section 7.
+// Refusals hold needs input. Copy it and maintain it as your
 // own.
 
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 const RUNNER = "openrig-agy-runner 1";
 const NAME = process.env.OPENRIG_RUNTIME || "agy"; // the preset's name: OpenRig passes it, and checks the record against it
@@ -122,9 +125,13 @@ class AgentPeer {
       if (message.id === undefined) { this.#notifications.get(message.method)?.(message.params ?? {}); return; }
       const handler = this.#requests.get(message.method);
       if (!handler) { this.#write({ id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } }); return; }
-      Promise.resolve().then(() => handler(message.params ?? {}, message.id)).then(
-        (result) => this.#write({ id: message.id, result }),
-        (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } }));
+      const failed = (error) => this.#write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } });
+      // Apply the request's input patch before reading the next line. Its returned snapshot stays separate from later
+      // notifications, which must be able to invalidate a pending permission decision.
+      try {
+        Promise.resolve(handler(message.params ?? {}, message.id)).then(
+          (result) => this.#write({ id: message.id, result }), failed);
+      } catch (error) { failed(error); }
     });
   }
 
@@ -201,6 +208,143 @@ const argValue = (flag) => { const at = args.indexOf(flag); return at >= 0 ? arg
 /** The seat's agy login and state live in a HOME-style folder: --agy-home, else AGY_HOME, else the daemon user's HOME. */
 const seatHome = () => argValue("--agy-home") || process.env.AGY_HOME || homedir();
 
+/** Only an explicitly selected, operator-approved Claude-style MCP config is read. No config discovery or login reads.
+ * Plan the entire import before helpers run; omit declarations ACP cannot faithfully represent, naming each reason. */
+async function selectedMcpServers(file, capabilities, helperDeadline) {
+  const invalid = (reason) => { throw new Error(`MCP config: ${reason}`); };
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const only = (value, fields) => Object.keys(value).every((key) => fields.includes(key));
+  const expand = (value) => {
+    if (typeof value !== "string") return invalid("expected string values");
+    return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_match, key, fallback) => {
+      const raw = key.toUpperCase() !== "OPENRIG_ACTIVITY_HOOK_TOKEN" && Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+      const found = raw !== undefined && (raw !== "" || fallback === undefined) ? raw : fallback;
+      return found === undefined ? invalid("an environment variable is unset") : found;
+    });
+  };
+  const pairs = (value, expandValues = true) => {
+    if (!object(value)) return invalid("expected a string map");
+    return Object.entries(value).map(([name, value]) => {
+      if (!name || typeof value !== "string") return invalid("expected named string values");
+      return { name, value: expandValues ? expand(value) : value };
+    });
+  };
+  let config;
+  try { config = JSON.parse(readFileSync(file, "utf8")); } catch { return invalid("selected file could not be read as JSON"); }
+  if (!object(config) || !only(config, ["mcpServers"]) || !object(config.mcpServers)) return invalid("expected only a mcpServers object");
+  const selected = [];
+  const omitted = [];
+  const omit = (name, reason) => { omitted.push({ name, reason }); return []; };
+  const servers = Object.entries(config.mcpServers).flatMap(([name, server]) => {
+    if (object(server) && server.disabled === true) return omit(name, "disabled in selected config");
+    selected.push(name);
+    try {
+      if (!name || !object(server)) return invalid("invalid server definition");
+      if (server.disabled !== undefined && typeof server.disabled !== "boolean") return invalid("invalid disabled flag");
+      const type = server.type === undefined ? "stdio" : server.type;
+      if (type === "stdio") {
+        if (!only(server, ["type", "command", "args", "env", "disabled"])) return omit(name, "unsupported stdio field or restriction");
+        const command = expand(server.command);
+        if (!command || (server.args !== undefined && !Array.isArray(server.args))) return invalid("invalid stdio command or args");
+        // ACP v1 describes command as absolute; Claude configs also permit PATH executables.
+        const candidates = isAbsolute(command) ? [command] : command.includes("/") || command.includes("\\")
+          ? [resolve(dirname(file), command)] : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => resolve(dir, command));
+        const executable = candidates.find((path) => { try { if (!statSync(path).isFile()) return false; accessSync(path, constants.X_OK); return true; } catch { return false; } });
+        if (!executable) return omit(name, "stdio executable is unavailable");
+        return [{ name, command: executable, args: (server.args ?? []).map(expand), env: pairs(server.env === undefined ? {} : server.env) }];
+      }
+      if (type !== "http" && type !== "sse") return omit(name, "unsupported transport");
+      if (!only(server, ["type", "url", "headers", "headersHelper", "disabled"])) return omit(name, "unsupported remote field or restriction");
+      if (capabilities.mcpCapabilities?.[type] !== true) return omit(name, `agent does not advertise ${type.toUpperCase()} transport`);
+      const url = expand(server.url);
+      try { if (!["http:", "https:"].includes(new URL(url).protocol)) return invalid("expected an HTTP(S) server URL"); } catch { return invalid("invalid server URL"); }
+      if (server.headersHelper !== undefined && (typeof server.headersHelper !== "string" || !server.headersHelper.trim())) return invalid("invalid headersHelper command");
+      return [{ name, type, url, headers: pairs(server.headers === undefined ? {} : server.headers), helper: server.headersHelper }];
+    } catch (error) {
+      return omit(name, error.message);
+    }
+  });
+  const declarations = [];
+  for (const server of servers) {
+    if (!server.type) { declarations.push(server); continue; }
+    const { helper, ...declaration } = server;
+    if (helper === undefined) { declarations.push(declaration); continue; }
+    // This dependency-free example uses POSIX process groups to bound helper descendants. Do not run a helper on a
+    // platform where that cleanup cannot be honored; static remote and stdio declarations remain usable there.
+    if (process.platform === "win32") { omit(server.name, "headersHelper requires POSIX process-group cleanup"); continue; }
+    const remaining = Math.ceil(helperDeadline - performance.now());
+    const exhausted = "headersHelper preparation budget exhausted (output withheld)";
+    if (remaining <= 0) { omit(server.name, exhausted); continue; }
+    let generated;
+    try {
+      generated = pairs(JSON.parse(await helperHeaders(helper, dirname(file), server, remaining)), false);
+    } catch {
+      omit(server.name, performance.now() >= helperDeadline ? exhausted : "headersHelper failed or returned invalid headers (output withheld)");
+      continue;
+    }
+    // Header names are case-insensitive. Dynamic values replace static ones.
+    const headers = new Map(server.headers.map((header) => [header.name.toLowerCase(), header]));
+    for (const header of generated) headers.set(header.name.toLowerCase(), header);
+    declarations.push({ ...declaration, headers: [...headers.values()] });
+  }
+  return { servers: declarations, selected, omitted };
+}
+
+// Header helpers are explicit executable input, not a credential sandbox. Keep execution hints, never the parent's
+// arbitrary environment (activity grants, provider keys, NODE_OPTIONS, shell startup variables, etc.). A helper that
+// needs credentials should read them through its operator-chosen mechanism instead of inheriting the runner's grants.
+const HELPER_ENV = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
+// One preparation budget from runner startup, leaving the rest of OpenRig's 20-second launch wait for the session/record.
+const HELPER_BUDGET_MS = 10_000;
+const HELPER_MAX_BYTES = 1024 * 1024;
+const MCP_DIAGNOSTICS = "MCP session diagnostics withheld; rerun without --mcp-config to see agy's output";
+
+function helperHeaders(command, cwd, server, timeoutMs) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => HELPER_ENV.includes(name) || /^LC_[A-Z_]+$/.test(name)));
+  env.CLAUDE_CODE_MCP_SERVER_NAME = server.name;
+  env.CLAUDE_CODE_MCP_SERVER_URL = server.url;
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, { shell: true, cwd, env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    let killed = false;
+    let failed = false;
+    const cleanup = () => {
+      if (killed || child.pid === undefined) return;
+      killed = true;
+      try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
+        if (error.code !== "ESRCH") failed = true; // a cleanup failure must not become a successful helper result
+      }
+    };
+    // Bound the pipe lifetime too: a shell may exit while its background children still hold stdout. Terminate only
+    // this newly created group on exit, success, timeout or overflow. Deliberately detached descendants are outside it.
+    child.once("exit", cleanup);
+    process.once("exit", cleanup);
+    const onSignal = (signal) => { cleanup(); process.exit(128 + ({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15 })[signal]); };
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"].map((signal) => {
+      const handler = () => onSignal(signal);
+      process.once(signal, handler);
+      return [signal, handler];
+    });
+    let bytes = 0;
+    const chunks = [];
+    const fail = () => { failed = true; cleanup(); child.stdout.destroy(); };
+    const timer = setTimeout(fail, timeoutMs);
+    child.stdout.on("data", (chunk) => {
+      bytes += chunk.length;
+      if (bytes > HELPER_MAX_BYTES) fail();
+      else chunks.push(chunk);
+    });
+    child.once("error", () => { failed = true; });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      process.off("exit", cleanup);
+      for (const [signal, handler] of signals) process.off(signal, handler);
+      cleanup();
+      if (failed || code !== 0) reject(new Error("helper failed"));
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+  });
+}
+
 /** agy's version as its CLI reports it, or null when it can't say.
  *  SIGKILL at the timeout, because a synchronous call waits for the child to exit, and a child can ignore SIGTERM. */
 function cliVersion(bin, env) {
@@ -229,7 +373,11 @@ const firstLine = (text) => {
 };
 
 async function main() {
+  const helperDeadline = performance.now() + HELPER_BUDGET_MS;
   const env = process.env;
+  // Selected before any network access. Older daemons cannot acknowledge this digest, so cannot grant in this mode.
+  const policyActive = env.RUNNER_PERMISSION_POLICY !== undefined;
+  const policyDigest = policyActive ? createHash("sha256").update(env.RUNNER_PERMISSION_POLICY).digest("hex") : undefined;
   const cwd = process.cwd();
   let firstInput = null;
   if (env.OPENRIG_FIRST_INPUT) {
@@ -244,6 +392,7 @@ async function main() {
     runtime: NAME, generation: env.OPENRIG_OCCUPANT_GENERATION });
   const agentEnv = { ...env, HOME: home };
   delete agentEnv.OPENRIG_ACTIVITY_HOOK_TOKEN; // agy's shell tool inherits this environment
+  delete agentEnv.RUNNER_PERMISSION_POLICY;
   // API-key auth (docs: modelProvider "gemini" in agy's settings.json plus GEMINI_API_KEY in the environment): the key file
   // named by --key-file is read here and handed to agy's environment only; it is never printed, logged or put in argv.
   const keyFile = argValue("--key-file");
@@ -256,14 +405,44 @@ async function main() {
 
   // --agy, or OPENRIG_AGY, names the agy executable; otherwise `agy` on the pane's PATH.
   const bin = argValue("--agy") || env.OPENRIG_AGY || "agy";
+  const mcpSelected = args.includes("--mcp-config");
+  const mcpFile = argValue("--mcp-config");
+  if (mcpSelected && (!mcpFile || mcpFile.startsWith("--"))) {
+    console.error("openrig-agy-runner: MCP config: --mcp-config needs a path");
+    process.exit(2);
+  }
   const version = cliVersion(bin, agentEnv);
-  const child = spawn(bin, ["acp"], { cwd, env: agentEnv, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(bin, ["acp"], { cwd, env: agentEnv, stdio: ["pipe", "pipe", mcpSelected ? "pipe" : "inherit"] });
+  // An agent can reflect a session input in diagnostics. With selected MCP credentials, keep raw native diagnostics
+  // off the pane/transcript; normal protocol messages remain the agent's responsibility under ACP's credential rules.
+  if (child.stderr) child.stderr.on("data", () => {});
   child.stdin.on("error", () => {});
-  const peer = new AgentPeer(child, (line) => say(`[agy] ${line}`));
+  const peer = new AgentPeer(child, (line) => { if (!mcpSelected) say(`[agy] ${line}`); });
   const state = { implicit: false, sessionId: null, turn: 0, running: false, cancelRequestedAt: null, holding: false, refused: false, queue: [], asks: new Set(), lastActive: 0, asking: 0, waiting: 0, resolvedAsk: null };
+  const toolCalls = new Map();
+  // ACP v1 patches replace each provided field; omitted/null rawInput leaves the previous value unchanged.
+  // Never join calls by title, session, or a guessed id, and never borrow input from a previous turn.
+  const rememberCall = (patch, initial = false) => {
+    if (!patch || typeof patch.toolCallId !== "string" || !patch.toolCallId) return {};
+    const old = toolCalls.get(patch.toolCallId);
+    const next = { ...old, toolCallId: patch.toolCallId };
+    if (initial) {
+      if (old?.initialSeen) next.ambiguous = true;
+      next.initialSeen = true;
+    }
+    for (const field of ["title", "kind", "rawInput"]) if (patch[field] !== undefined && patch[field] !== null) next[field] = patch[field];
+    // A pending grant stays invalid after any content change, even when a later patch restores its snapshot.
+    next.contentRevision = (old?.contentRevision ?? 0)
+      + (next.kind !== old?.kind || !isDeepStrictEqual(next.rawInput, old?.rawInput) ? 1 : 0);
+    toolCalls.set(patch.toolCallId, next);
+    return next;
+  };
   const inflight = new Set();
   const track = (promise) => { inflight.add(promise); promise.finally(() => inflight.delete(promise)); return promise; };
   let agentExited = false;
+  // A helper can be interrupted before the normal ready-state signal handlers exist. Its exit cleanup also closes
+  // this runner-owned ACP child; it must not leave the native agent behind when the runner stops during selection.
+  if (mcpSelected) process.once("exit", () => { if (!agentExited) child.kill("SIGKILL"); });
   let stopping = false;
   let heartbeat;
   let workBeat;
@@ -330,6 +509,7 @@ async function main() {
   const beginImplicit = () => {
     if (state.running || agentExited) return;
     state.running = true; state.implicit = true; state.turn += 1;
+    toolCalls.clear();
     state.waiting = 0; state.resolvedAsk = null; state.lastActive = 0;
     say("\n[openrig-agy] agy continued on its own (a background task finished?); treating it as a turn");
     if (!state.holding) activity.post("UserPromptSubmit", "agent_initiated", { turnId: String(state.turn) });
@@ -340,6 +520,8 @@ async function main() {
     if (params.sessionId !== state.sessionId || !params.update) return;
     if (!state.running) beginImplicit(); else if (state.implicit) armImplicitEnd();
     const update = params.update;
+    if (policyActive && ["tool_call", "tool_call_update"].includes(update.sessionUpdate))
+      rememberCall(update, update.sessionUpdate === "tool_call");
     const reporting = working();
     if (update.sessionUpdate === "agent_message_chunk") {
       if (update.content?.type === "text") process.stdout.write(update.content.text);
@@ -360,14 +542,24 @@ async function main() {
 
   // The answered path: OpenRig opens one ask to the default person (or the seat's override, `rig seat
   // set-permissions-to`), and the runner reads the answer back for this same live request. With no one to ask, OpenRig
-  // permits at once, and so does the runner when OpenRig can't answer. Only the seat's opt-in (`--deny`) refuses; a
+  // permits at once, and so does the unselected runner when OpenRig can't answer. A saved policy or `--deny` refuses; a
   // request OpenRig says isn't the current occupant's, or that a person said no to with no reject option, is cancelled.
   const askOwner = async (requestId, toolCall, options) => {
     const turn = state.turn;
+    const { contentRevision, ...permissionCall } = toolCall; // local history is not part of the daemon request
     const live = () => state.running && state.turn === turn && !state.cancelRequestedAt && !agentExited;
+    const policyRefusal = (why) => {
+      refuse(why);
+      const rejects = options.filter((option) => option?.kind === "reject_once" && typeof option.optionId === "string");
+      return rejects.length === 1 && options.filter((option) => option?.optionId === rejects[0].optionId).length === 1
+        ? { outcome: { outcome: "selected", optionId: rejects[0].optionId } } : CANCELLED;
+    };
+    if (policyActive && (!toolCall.toolCallId || toolCall.ambiguous || options.some((option) => !option || typeof option.optionId !== "string" || typeof option.kind !== "string")))
+      return policyRefusal("the permission request is missing or has ambiguous structured details");
     const submitted = await callOpenRig("POST", "/api/activity/permission-requests", {
       sessionName: env.OPENRIG_SESSION_NAME, nodeId: env.OPENRIG_NODE_ID, generation: env.OPENRIG_OCCUPANT_GENERATION,
-      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall,
+      nativeRef: state.sessionId, turnId: String(turn), requestId: String(requestId), toolCall: permissionCall,
+      ...(policyActive ? { policyDigest } : {}),
       options: options.map((option) => ({ optionId: option.optionId, name: option.name ?? option.optionId, kind: option.kind })),
       occurredAt: new Date().toISOString(),
     }, 10_000);
@@ -375,6 +567,34 @@ async function main() {
     if (!live()) {
       if (askId) withdraw(askId, state.cancelRequestedAt ? "turn_cancelled" : agentExited ? "exited" : "turn_ended");
       return CANCELLED;
+    }
+    if (policyActive) {
+      if (askId) {
+        const withdrawn = await withdraw(askId, "turn_ended");
+        if (!live()) return CANCELLED;
+        return policyRefusal(withdrawn.body?.ok && withdrawn.body.state === "withdrawn"
+          ? withdrawn.body.approvalWorkClosed === true
+            ? "OpenRig opened a human ask instead of returning a policy grant; the routed approval work was closed"
+            : "OpenRig opened a human ask instead of returning a policy grant; withdrawal acknowledged, but closure of routed approval work is unconfirmed"
+          : "OpenRig opened a human ask instead of returning a policy grant; its withdrawal couldn't be confirmed");
+      }
+      if (submitted.body?.code === "denied_by_seat") {
+        if (submitted.body.refusalSource === "policy") return policyRefusal(
+          typeof submitted.body.error === "string" ? submitted.body.error : "the saved runner permission policy refused the request");
+        return refuse("the seat's operator chose to refuse its permission requests");
+      }
+      if (NOT_LIVE.includes(submitted.body?.code)) return CANCELLED;
+      const current = toolCalls.get(toolCall.toolCallId);
+      if (!current || current.ambiguous || current.contentRevision !== contentRevision
+        || current.kind !== toolCall.kind || !isDeepStrictEqual(current.rawInput, toolCall.rawInput))
+        return policyRefusal("the tool input changed while its permission decision was pending");
+      const offered = options.filter((option) => option.optionId === submitted.body?.optionId);
+      if (submitted.status === 200 && submitted.body?.ok === true && submitted.body.state === "permitted"
+        && submitted.body.policyDigest === policyDigest && offered.length === 1 && offered[0].kind === "allow_once") {
+        say(`[permission] permitted by selected policy (${offered[0].optionId})`);
+        return { outcome: { outcome: "selected", optionId: offered[0].optionId } };
+      }
+      return policyRefusal(submitted.status === 0 ? "OpenRig couldn't be reached" : "OpenRig did not return a recognized policy grant");
     }
     const offered = (optionId) => options.some((option) => option.optionId === optionId);
     // No one can be asked: OpenRig's default is permit, with the agent's own allow option.
@@ -399,7 +619,8 @@ async function main() {
       submit(`The person who answered your permission request (${toolCall.title}) also wrote:\n\n${said}`);
     };
     if (!askId) {
-      if (submitted.body?.code === "denied_by_seat") return refuse("the seat's operator chose to refuse its permission requests");
+      if (submitted.body?.code === "denied_by_seat") return refuse(submitted.body.refusalSource === "policy"
+        ? "the saved runner permission policy refused the request" : "the seat's operator chose to refuse its permission requests");
       if (NOT_LIVE.includes(submitted.body?.code)) {
         say(`[permission] cancelled: OpenRig says this isn't the seat's current request (${submitted.body.code})`);
         return CANCELLED;
@@ -465,10 +686,11 @@ async function main() {
 
   peer.onRequest("session/request_permission", (params, requestId) => {
     if (params.sessionId !== state.sessionId) throw Object.assign(new Error(`no turn of conversation ${params.sessionId} runs here`), { code: -32602 });
-    const toolCall = { title: String(params.toolCall?.title ?? "a tool call"), kind: String(params.toolCall?.kind ?? "other") };
-    const options = Array.isArray(params.options) ? params.options : [];
-    say(`\n[permission] agy asks: ${toolCall.title} (${toolCall.kind}); options ${options.map((option) => option.optionId).join(", ")}`);
     if (!state.running && !state.cancelRequestedAt) beginImplicit();
+    const toolCall = policyActive ? rememberCall(params.toolCall)
+      : { title: String(params.toolCall?.title ?? "a tool call"), kind: String(params.toolCall?.kind ?? "other") };
+    const options = Array.isArray(params.options) ? params.options : [];
+    say(`\n[permission] agy asks: ${toolCall.title} (${toolCall.kind}); options ${options.map((option) => option?.optionId).join(", ")}`);
     if (!state.running || state.cancelRequestedAt) return CANCELLED;
     state.asking += 1; // no beat while a permission request is open: it may be waiting on a person
     return askOwner(requestId, toolCall, options).finally(() => { state.asking -= 1; if (state.implicit) armImplicitEnd(); setImmediate(settle); });
@@ -496,6 +718,7 @@ async function main() {
   const runTurn = async (text) => {
     state.running = true;
     state.turn += 1;
+    toolCalls.clear();
     state.holding = false;
     state.refused = false;
     state.waiting = 0;
@@ -548,6 +771,20 @@ async function main() {
     return fatal(`agy didn't complete the ACP handshake (${error.message})`, 1);
   }
   const capabilities = init?.agentCapabilities ?? {};
+  let mcpServers = [];
+  if (mcpSelected) {
+    try {
+      if (init?.protocolVersion !== 1) throw new Error("MCP config: agent did not negotiate ACP v1");
+      const selection = await selectedMcpServers(resolve(mcpFile), capabilities, helperDeadline);
+      mcpServers = selection.servers;
+      say(`[openrig-agy] MCP selected: ${JSON.stringify(selection.selected)}`);
+      for (const { name, reason } of selection.omitted) say(`[openrig-agy] MCP left out ${JSON.stringify(name)}: ${reason}`);
+    } catch (error) {
+      // Uninterpretable files or an incompatible protocol use the existing no-import path. Individual entries are
+      // omitted by the planner above; no restriction is stripped to make a declaration fit.
+      say(`[openrig-agy] MCP no import applied: ${error.message}; using the existing empty MCP list`);
+    }
+  }
   const reported = init?.agentInfo?.version ? `${init.agentInfo.version} (as its ACP handshake reports it)` : "(version not reported)";
   const producer = `${RUNNER}; agy ${version ?? reported}; ACP ${init?.protocolVersion ?? "?"}`;
   const resumeRef = env.OPENRIG_RESUME_REF;
@@ -574,26 +811,27 @@ async function main() {
     const method = capabilities.sessionCapabilities?.resume ? "session/resume" : null;
     if (!method) return fatal(`agy doesn't advertise session/resume; refusing to resume conversation ${resumeRef}`, 4);
     try {
-      await peer.request(method, { sessionId: resumeRef, cwd, mcpServers: [] });
+      await peer.request(method, { sessionId: resumeRef, cwd, mcpServers });
     } catch (error) {
       const listed = capabilities.sessionCapabilities?.list ? await listsConversation(resumeRef) : undefined;
       if (listed === false) {
         writeLaunchRecord({ error: "missing", producer });
-        return fatal(`agy holds no conversation ${resumeRef} (${error.message}); no new one was started`, 3);
+        return fatal(`agy holds no conversation ${resumeRef} (${mcpSelected ? MCP_DIAGNOSTICS : error.message}); no new one was started`, 3);
       }
-      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${error.message}); the resume is unconfirmed and no new conversation was started`, 4);
+      return fatal(`agy couldn't reopen conversation ${resumeRef} (${method}: ${mcpSelected ? MCP_DIAGNOSTICS : error.message}); the resume is unconfirmed and no new conversation was started`, 4);
     }
     state.sessionId = resumeRef;
   } else {
     try {
-      const created = await peer.request("session/new", { cwd, mcpServers: [] });
+      const created = await peer.request("session/new", { cwd, mcpServers });
       state.sessionId = created?.sessionId ?? null;
       state.model = created?.models?.currentModelId ?? null;
     } catch (error) {
-      return fatal(`agy couldn't open a conversation (${error.message})`, 1);
+      return fatal(`agy couldn't open a conversation (${mcpSelected ? MCP_DIAGNOSTICS : error.message})`, 1);
     }
     if (!state.sessionId) return fatal("agy opened a conversation without naming it", 1);
   }
+  if (mcpSelected) say(`[openrig-agy] MCP sent: ${JSON.stringify(mcpServers.map((server) => server.name))}`);
   // agy's default model on API-key auth is Gemini 3.1 Pro (Low), not Neon: pin it with session/set_model, then report what we set.
   if (pinnedModel) {
     try { await peer.request("session/set_model", { sessionId: state.sessionId, modelId: pinnedModel }); state.model = pinnedModel; }

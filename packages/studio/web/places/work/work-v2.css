@@ -1,0 +1,166 @@
+/* Work (web/places/work/list.mjs and index.mjs). The parts are the kit's (.or-tree, .or-search,
+   .or-chip-row, .or-select, .or-notice.band, .or-table.stack, .or-crumbs, .or-ref, .or-avatar, .or-chip, .or-steps, .or-tree-fold); this is
+   only the page's own layout on the kit's tokens. */
+.wk-side .wk-find{margin:0}
+.wk-side .or-tree-label .v2-mark,.wk-table .v2-mark{margin-right:6px;vertical-align:-2px}
+.wk-sechead{display:flex;align-items:center;justify-content:space-between;padding-right:6px}
+.wk-warn{color:var(--or-wait)}
+.wk-bad{color:var(--or-danger)}
+.wk-newview{display:block;padding:6px 5px 0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);text-decoration:none}
+.wk-newview:hover{color:var(--or-text)}
+.wk-more > summary{list-style:none;cursor:pointer;color:var(--or-muted)}
+.wk-more > summary::-webkit-details-marker{display:none}
+.wk-more > summary:hover{color:var(--or-text)}
+.wk-bookkeeping{margin-top:4px}
+.wk-bookkeeping[open] .wk-showfold{display:none}
+.wk-bookkeeping[open] > summary{margin-bottom:8px}
+.wk-treesum .or-tree-count{margin-left:auto}
+.wk-quiet{margin:4px 5px}
+/* Work's tree, tight (less indent, less width spent on icons). 12px a level; one 16px lead column per row holding its kind's
+   glyph (⚑ mission, ◔ slice, ↻ service) or a project's arrow. A row that opens shows its glyph, and the arrow in its place on hover or
+   keyboard focus, so a level costs 12px, not an arrow plus an icon. A child's glyph sits under its parent's name. */
+.wk-side .or-tree-row{padding-left:calc(4px + 12px * var(--or-tree-level))}
+.wk-side .wk-lead{display:grid;flex:none;place-items:center;width:16px;height:16px;margin:0 6px 0 0;color:var(--or-muted)}
+.wk-side .wk-ic{font:400 var(--or-tag-size)/1 var(--or-sans)}
+.wk-side .wk-ic[data-ic="slice"]{font-size:.95em}
+.wk-side .wk-ic[data-ic="service"]{font-size:var(--or-meta-size);font-weight:600}
+.wk-side .wk-ic[data-ic="warn"]{display:grid;place-items:center;width:12px;height:12px;border-radius:50%;background:var(--or-wait);color:var(--or-on-signal);font:700 .8em/1 var(--or-sans)}
+.wk-side .or-tree-toggle.wk-ict::before{display:none}
+.wk-side .or-tree-row:is(:hover,:focus-within) > .or-tree-toggle.wk-ict::before{display:block}
+.wk-side .or-tree-row:is(:hover,:focus-within) > .or-tree-toggle.wk-ict > .wk-ic{display:none}
+.wk-side .or-tree-row > .or-tree-toggle.wk-lead:hover{color:var(--or-text)}
+/* A slice's number, quiet before its name ("02 The first iPad try"). */
+.wk-side .wk-num{margin-right:5px;color:var(--or-placeholder);font-variant-numeric:tabular-nums}
+/* Rows that say something isn't right, in place: a project or missions that couldn't be read, a machine that didn't answer, an older copy. */
+.wk-side .wk-note{color:var(--or-muted);cursor:default}
+.wk-side .wk-quietw{color:var(--or-muted)}
+.wk-side .wk-stale{color:var(--or-placeholder)}
+.wk-side .or-tree-label .nm + .dot{margin-left:6px}
+/* Still reading: a small ring in the lead column (a project) and in the MISSIONS head; "still reading" appears after the kit's long wait. */
+.wk-side .wk-ic[data-ic="spin"],.wk-side .wk-spin{box-sizing:border-box;width:10px;height:10px;border:1.5px solid var(--or-line);border-top-color:var(--or-muted);border-radius:50%;animation:wk-spin .8s linear infinite}
+.wk-side .wk-spin{display:inline-block;flex:none;margin:0 6px 0 auto}
+.wk-side .wk-sechead .wk-spin + .or-tree-count{margin-left:0}
+.wk-side .wk-late{opacity:0;animation:or-wait-show .4s ease 15s forwards}
+@keyframes wk-spin{to{transform:rotate(360deg)}}
+/* The first look: the tree's shape, shimmering, until the first read answers. */
+.wk-skel{display:flex;flex-direction:column;gap:10px;padding:8px 6px 4px}
+.wk-skel > i{display:block;height:8px;width:var(--w,60%);margin-left:calc(22px * var(--l,0));border-radius:4px;background:linear-gradient(90deg,var(--or-line) 0%,color-mix(in srgb,var(--or-line) 55%,var(--or-muted)) 50%,var(--or-line) 100%) 0 0/200% 100%;animation:wk-shimmer 1.4s ease-in-out infinite}
+.wk-skel > i[data-level="1"]{--l:1}
+.wk-skel .or-wait-long{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+@keyframes wk-shimmer{from{background-position:100% 0}to{background-position:-100% 0}}
+@media (prefers-reduced-motion:reduce){.wk-side .wk-ic[data-ic="spin"],.wk-side .wk-spin,.wk-skel > i{animation:none}.wk-side .wk-late{animation-duration:0s}}
+/* MISSIONS' own "What's a mission?": a small ? beside the heading; the line opens under it. */
+.wk-side .wk-sechead .v2-headlink + .wk-help{margin-left:6px}
+.wk-side .wk-help{display:inline-grid;flex:none;place-items:center;width:14px;height:14px;margin-right:auto;padding:0;border:1px solid var(--or-line);border-radius:50%;background:none;color:var(--or-placeholder);font:600 .85em/1 var(--or-sans);letter-spacing:0;cursor:pointer}
+.wk-side .wk-help:hover,.wk-side .wk-help[aria-expanded="true"]{border-color:var(--or-muted);color:var(--or-text)}
+.wk-side .wk-help:focus-visible{outline:var(--or-focus);outline-offset:1px}
+.wk-side .wk-teachline{margin:0 6px 6px 5px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);text-transform:none;letter-spacing:0}
+/* The filters (By agent, Workstreams) fold under the views. */
+.wk-side .wk-fold > summary .or-tree-label{flex:1}
+.wk-side .wk-fold > summary .dot{margin-left:6px}
+/* A view with nothing in it keeps its row, greyed as Agents greys a quiet row. */
+.wk-side .or-tree-row.wk-zero{color:var(--or-placeholder)}
+/* The page: the title and its summary, the Order select on the right; the chips; the notice; the table. */
+.wk-page{gap:14px}
+openrig-shell[narrow] .wk-desk{display:none}
+.wk-findp > .or-search{flex:1 1 160px}
+.wk-phoneorder{flex:none;margin-left:auto}
+.wk-sum{margin:0;color:var(--or-muted);font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans)}
+.wk-notice{margin:0}
+.wk-notice p{display:flex;align-items:center;gap:8px}
+.wk-notice p b{color:var(--or-text);font-weight:500}
+.wk-empty{margin:8px 0}
+.wk-note{margin:0}
+.wk-table td{height:auto;padding-top:10px;padding-bottom:10px}
+.wk-title{color:var(--or-text);font-weight:500}
+.wk-meta{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 8px;margin-top:2px;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.wk-ref{color:var(--or-text-2);font:400 var(--or-tag-size)/var(--or-meta-lh) var(--or-mono);letter-spacing:.04em}
+.wk-in{display:inline-flex;align-items:center;gap:4px}
+.wk-table td:first-child{width:42%}
+.wk-prog{width:28%;min-width:200px}
+.wk-prog .or-steps{flex:none;max-width:250px;margin:2px 0 6px}   /* the kit bar fills its cell; this caps it */
+.wk-progw{color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.wk-prog.warn .wk-progw{color:var(--or-wait)}
+.wk-prog.bad .wk-progw{color:var(--or-danger)}
+.wk-prog.done .wk-progw{color:var(--or-muted)}
+.wk-who{white-space:nowrap}
+.wk-av{width:18px;height:18px;margin-right:6px;font-size:var(--or-tag-size);font-weight:600}
+.wk-you{font-weight:400}
+.wk-table th:last-child,.wk-upd{text-align:right}
+/* The item's page: the crumbs, the title with its state and ref, the line under it, the step, the notice, the body and its history. */
+.wk-item{max-width:900px}
+.wk-ititle{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.wk-ititle h1{margin:0}
+.wk-iline{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+.wk-iline a{color:var(--or-text);text-decoration:none}
+.wk-iline .v2-mark{margin-right:5px;vertical-align:-2px}
+.wk-iline a:hover{text-decoration:underline;text-underline-offset:3px}
+.wk-iprog{display:flex;flex-direction:column;gap:2px}
+.wk-iprog .or-steps{max-width:320px}
+.wk-isec{display:flex;flex-direction:column;gap:6px}
+.wk-isec > h2{margin:0;color:var(--or-muted);font:400 var(--or-tag-size)/var(--or-tag-lh) var(--or-mono);letter-spacing:.12em;text-transform:uppercase}
+.wk-hist{display:flex;flex-direction:column;gap:2px;color:var(--or-text-2);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* A phone: the find sits in the page (the sidebar is behind the menu); the table stacks (the kit's .stack; its 38px row height freed). */
+@media (max-width:767px){
+  /* A phone row: the title, then where it is (the whole width), then who has it and when it changed on one line; no column labels. */
+  .wk-table.stack tr{padding:12px 14px;gap:6px 12px}
+  .wk-table.stack td{height:auto;padding:0;width:auto;min-width:0}
+  .wk-table.stack td[data-label]::before{display:none}
+  .wk-table.stack td.wk-prog{grid-column:1 / -1}
+  .wk-table.stack td.wk-upd{align-self:center;text-align:right}
+  .wk-prog{width:auto;min-width:0}
+  .wk-chips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+  .wk-chips > .or-chip{flex:none}
+  .wk-findp .or-search{width:100%;max-width:none}
+}
+
+/* 1.18.0 layout grammar: the table fits its page and the column that holds language is the widest. Fixed layout above a
+   phone: ITEM takes what's left, PROGRESS 26%, WHO 18% (a long name ends on an ellipsis), UPDATED 96px. A title holds at most two lines
+   (the full title is on the item's page and in the hover title); rows on the 4/8/12 rhythm. */
+@media (min-width:768px){
+  .wk-table{table-layout:fixed}
+  .wk-table th:nth-child(2){width:26%} .wk-table th:nth-child(3){width:18%} .wk-table th:nth-child(4){width:148px}   /* "Yesterday, 12:47 PM" fits (96px clipped it) */
+  .wk-table td:first-child{width:auto}
+  .wk-prog{width:auto;min-width:0}
+  .wk-who{overflow:hidden;text-overflow:ellipsis}
+  .wk-who > .v2-who{max-width:100%;overflow:hidden}
+  .wk-table td{padding-top:var(--or-space-3);padding-bottom:var(--or-space-3)}
+  .wk-title{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;text-wrap:pretty}
+  .wk-meta{margin-top:var(--or-space-1)}
+  .wk-upd{font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}   /* a time is meta (the grammar: who · where · when) */
+  .wk-table td{vertical-align:baseline}   /* one baseline per row: the item, its progress, who and when share their first line */
+  .wk-progw{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2}   /* the full words are on the item's page */
+}
+/* The work journey on Studio (the same rule as openrig.ai's Work): a row that waits on the person (its progress in the
+   needs-you tone) carries the needs-you amber edge; a row they can only watch has none. */
+.wk-table tr:has(> td.wk-prog.warn) > td:first-child{box-shadow:inset 2px 0 0 var(--or-wait),var(--or-edge-bottom)}
+.wk-table tbody tr:last-child:has(> td.wk-prog.warn) > td:first-child{box-shadow:inset 2px 0 0 var(--or-wait)}
+@media (max-width:767px){
+  .wk-table.stack tr:has(> td.wk-prog.warn){box-shadow:inset 2px 0 0 var(--or-wait),var(--or-edge-bottom)}
+  .wk-table.stack tr:has(> td.wk-prog.warn) > td:first-child{box-shadow:none}
+}
+
+/* A row's one action: a small secondary button under the progress words, above the row's stretched link. On a
+   phone card it sits under the state. */
+.wk-table .wk-act{position:relative;z-index:1;display:flex;width:fit-content;margin-top:var(--or-space-1)}
+/* On a phone it is a 40px touch target, as the other row actions there. */
+openrig-shell[narrow] .wk-table .wk-act{min-height:40px;align-items:center}
+/* The fleet's work on a fleet primary (fleet.mjs): one card per machine, its missions as small headings, the kit's table. */
+.wk-fleet{display:flex;flex-direction:column;gap:12px;margin:0 0 16px}
+.wk-fleet .wk-h2{font-weight:600;margin:0}
+/* One table across the machines: the item has the room; mission, state, who and machine are quiet columns. */
+.wk-fleet-all{padding:4px 16px}
+.wk-fleet-table td:first-child{width:40%}
+.wk-fleet-table td.muted{color:var(--or-muted)}
+.wk-fleet-table td{vertical-align:baseline}
+.wk-fleet-table td.wk-nw{white-space:nowrap}
+
+/* Views fold under the spine: a quiet heading that opens, its chevron turning. */
+.wk-views > summary.wk-viewssum{display:flex;align-items:center;gap:6px;cursor:pointer;list-style:none}
+.wk-views > summary.wk-viewssum::-webkit-details-marker{display:none}
+.wk-views > summary.wk-viewssum::before{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);transition:transform .15s ease;margin-right:2px}
+.wk-views[open] > summary.wk-viewssum::before{transform:rotate(45deg)}
+.wk-views > summary .or-tree-count{margin-left:auto}
+@media (prefers-reduced-motion: reduce){ .wk-views > summary.wk-viewssum::before{transition:none} }
+/* A project that couldn't be read: the host's reason under its row, two lines at most, the rest on hover. */
+.wk-rowwhy{margin:0 8px 4px 32px;color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}

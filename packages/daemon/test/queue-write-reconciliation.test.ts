@@ -31,6 +31,7 @@ function deferred<T = void>() {
 // wake is substituted throughout; no native seats or disk DB.
 function harness() {
   let endpoint: string | undefined;
+  let networkFetch: typeof fetch | undefined;
   const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true });
@@ -84,7 +85,7 @@ function harness() {
     program.addCommand(queueCommand({
       lifecycleDeps: {} as never,
       deliveryVerify: { timeoutMs: 0 },
-      clientFactory: () => new DaemonClient(endpoint ?? "http://queue.invalid", endpoint ? { timeoutMs: 1500 } : { fetchImpl, timeoutMs: 40 }),
+      clientFactory: () => new DaemonClient(endpoint ?? "http://queue.invalid", endpoint ? { fetchImpl: networkFetch, timeoutMs: 1500 } : { fetchImpl, timeoutMs: 40 }),
     }));
     const code = await runProgram(program, ["node", "rig", "queue", ...args, ...(json ? ["--json"] : [])], {
       out: (line) => stdout.push(line), err: (line) => stderr.push(line), exit: () => {},
@@ -94,7 +95,7 @@ function harness() {
   }
   return {
     db, repo, requests, pending, run, app,
-    networkEndpoint: (url: string) => { endpoint = url; },
+    networkEndpoint: (url: string, fetchImpl?: typeof fetch) => { endpoint = url; networkFetch = fetchImpl; },
     delayNext: (gate: Promise<void>) => { beforeNextRequest = gate; },
     corruptNext: () => { corruptNextResponse = true; },
     rows: () => db.prepare("SELECT qitem_id, state, body, handed_off_from FROM queue_items ORDER BY rowid").all() as Array<{ qitem_id: string; state: string; body: string; handed_off_from: string | null }>,
@@ -362,13 +363,10 @@ describe("queue unknown-write reconciliation", () => {
   });
 
   it.each([true, false])("keeps daemon-down create actionable and reconcilable (json=%s)", async (json) => {
-    const server = createServer();
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("missing fixture address");
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    h.networkEndpoint(`http://127.0.0.1:${address.port}`);
+    // Exercise the client's connection-refused mapping, independently of CI's network/event-loop latency.
+    // The native closed-port attempt could reach the request deadline first and correctly report a slow daemon.
+    const refused = new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+    h.networkEndpoint("http://127.0.0.1:12345", async () => { throw refused; });
     const first = await h.run([...createArgs, "--no-nudge"], json);
     expect(first.code).toBe(1);
     expect(h.rows()).toEqual([]);

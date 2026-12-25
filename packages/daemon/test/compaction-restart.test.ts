@@ -585,13 +585,17 @@ it('#2682 n2: a momentarily unknown occupant generation does not erase the ended
  expect(prepPrompts(f)).toHaveLength(1);
 });
 
-it('#2682 n3: a cancel after a submitted /compact leaves an ended record, and a restart does not hold a busy seat off for it',async()=>{
+it('#2682 n3: a cancel after a submitted /compact leaves an ended record; after a restart its stop holds, not the busy-seat gate',async()=>{
  const f=fixture();const e=await compactedBy(f);e.cancelPreparation(seat);
  expect(JSON.parse(readFileSync(recordFile(e),'utf8'))).toMatchObject({phase:'ended',delivery:'delivered'});
  f.advance(AUTO_RETRY_AFTER_STOP_MS_DEFAULT+1);
  const restarted=f.daemon();f.hooks.busy=true;
- expect(await restarted.maybeAutoCompact(hs)).toEqual({triggered:true});
- expect(prepPrompts(f)).toHaveLength(2);
+ // The operator's cancel stays a stop on automatic preparation after the restart, as in memory. Until #5073's cancel fix this
+ // asserted a new automatic preparation here ({triggered:true}). The busy-seat gate of an ended request (#2682) still isn't
+ // what holds the seat: the reason is the cancel's stop, and an explicit request goes.
+ expect(await restarted.maybeAutoCompact(hs)).toEqual({triggered:false,reason:'preparation_stopped'});
+ expect(prepPrompts(f)).toHaveLength(1);
+ expect(restarted.startManualCompact(hs,{operatorInitiated:true})).toHaveProperty('attemptId');
 });
 
 it('#2682 P1: a fresh high sample from another conversation, in process or after a restart, or after a dip and a climb back, sends no /compact with the old map',async()=>{

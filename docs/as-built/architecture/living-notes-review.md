@@ -7,13 +7,13 @@ domains: [engineering-advisor, operating-advisor]
 applies-when: |
   Tracing slice, mission, rig, or fleet review data back to scope documents,
   proof artifacts, judgments, queue state, or frozen exports.
-last-verified-against-source: e8f0ab340db773392ec8be75b072d1c0f3068a50
-last-updated: 2026-10-08
+last-verified-against-source: e3172a4d1bce3599dba6d0d054204818b94a617a
+last-updated: 2026-12-24
 ---
 
 # Living Notes — Composed Review and Frozen Exports
 
-Source snapshot: `e8f0ab340db773392ec8be75b072d1c0f3068a50`. This describes the source at that commit;
+Source snapshot: `e3172a4d1bce3599dba6d0d054204818b94a617a`. This describes the source at that commit;
 it does not establish the version or behavior of a running daemon.
 
 Living Notes builds review payloads from existing documents and recorded
@@ -49,8 +49,10 @@ and brief spine. `composeRig` reads queue/activity state and reports current
 holders, recent holders, overdue work, settled work, and workflow exceptions.
 "Recent" is the current UTC day; overdue is in-progress slice-tagged work past
 `closure_required_at`; settled is today's `handed_off_to` transitions; and
-attention is any active item that is `human-gate`, addressed to a `human…`
-session, or blocked on one (`gather.ts`). Of the three review reads, the TUI
+attention is any active item that is `human-gate`, addressed to a person (a
+legacy `human…` seat or a registered person's address or alias), or blocked on
+one, unless it is addressed to or blocked on a registered shared channel
+(`gather.ts`). Of the three review reads, the TUI
 calls only `/fleet`, from its broad hydration (`packages/tui/src/hydrate.ts`);
 its client also defines methods for `/agents` and `/rig`, which nothing in the
 TUI calls.
@@ -159,7 +161,7 @@ of the agents-scope parameter.
 
 Nothing invokes the freeze automatically: `POST /api/scope/approve` writes
 the stamp and audit row and always returns `freezeFired: false`
-(`domain/scope/scope-approve.ts:326`), and the route comment that says the
+(`domain/scope/scope-approve.ts:392`), and the route comment that says the
 approve flow invokes the freeze describes wiring that does not exist. A
 frozen export exists only after something calls `POST /api/review/freeze`.
 

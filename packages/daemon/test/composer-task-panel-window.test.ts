@@ -86,3 +86,34 @@ describe("Claude composer with a known status row between its footer and the tas
     expect(read(unframed)).toBe(read(withoutPanel));
   });
 });
+
+describe("Claude task panel title drawn with the record glyph", () => {
+  // Edited from F2: a title row above the two captured task rows, as Claude draws it: "  ● main" or "  ⏺ main". The
+  // title text is a placeholder; the observed screen's own rows are not copied here.
+  const titled = (glyph: string) => edit(F2, rows => { rows.splice(7, 0, `  ${glyph} main`); });
+
+  it.each(["●", "⏺"])("reads the seat as idle under a \"%s\" title", glyph => {
+    const snapshot = titled(glyph);
+    expect(classifyPaneActivity(plain(snapshot.screen), { composerSnapshot: snapshot, runtime: "claude-code" }))
+      .toMatchObject({ state: "agent_idle" });
+  });
+
+  it.each([null, "claude-code"] as const)("reads the composer as empty under a \"⏺\" title (runtime %s)", runtime => {
+    expect(inspectComposerInput(titled("⏺"), runtime)).toMatchObject({ state: "empty", rows: [""] });
+  });
+
+  it("still reads a running turn as active under a \"⏺\" title", () => {
+    const snapshot = edit(titled("⏺"), rows => { rows[0] = "\x1b[38;5;246m✻\x1b[39m Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)"; });
+    expect(classifyPaneActivity(plain(snapshot.screen), { composerSnapshot: snapshot, runtime: "claude-code" }))
+      .toMatchObject({ state: "agent_active" });
+  });
+
+  it("does not take a \"⏺\" row without task rows under it as a panel", () => {
+    // Edited from F2: the task rows removed, leaving only a "⏺" row under the footer. As with "●", it isn't a panel.
+    const bare = edit(F2, rows => { rows.splice(7, 2, "  ⏺ main"); });
+    const dotted = edit(F2, rows => { rows.splice(7, 2, "  ● main"); });
+    const read = (s: ComposerSnapshot) => classifyPaneActivity(plain(s.screen), { composerSnapshot: s, runtime: "claude-code" }).state;
+    expect(read(bare)).toBe(read(dotted));
+    expect(read(bare)).not.toBe("agent_idle");
+  });
+});

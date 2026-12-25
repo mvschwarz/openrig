@@ -27,6 +27,13 @@
 //
 // v1.3: CLASSIFICATION ≠ ROUTING. The maturity dial (workflow-exception-
 // router.ts) maps class → target; nothing here knows about destinations.
+//
+// Not a fourth class: a refused operation on a known instance (an abort,
+// route, resume, project or revision the daemon refused) is reported by
+// workflow-refusal-notice.ts on the
+// unmapped_failed route, tagged `exception:operation_refused`. It records a
+// refused request, not a detected state, so this set and the spec's routing
+// keys are unchanged.
 
 import type { WorkflowDeadlineVerdict, WorkflowStepDeadlineEvidence } from "./workflow-deadline.js";
 import type { WorkflowInstance } from "./workflow-types.js";
