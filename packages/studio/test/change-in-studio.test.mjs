@@ -1,0 +1,158 @@
+// A change opens in Studio: the files and lines a code result's commits changed, read from a checkout on this
+// machine, only in known folders, bounded, and said plainly when it can't be shown.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { readChange, candidates, parseNumstat, splitDiff, findCheckout, _resetChanges, CAPS } from "../server/places/lib/change.mjs";
+import handle from "../server/places/change.mjs";
+
+const g = (dir, ...a) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" }).trim();
+
+/** A repo in a fresh root: base commit, then a change that edits one file, adds one, renames one and adds a binary. */
+function repo(name = "pantry") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "change-root-"));
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir);
+  g(dir, "init", "-q");
+  fs.writeFileSync(path.join(dir, "pantry.mjs"), "export const add = (a, b) => a + b;\n");
+  fs.writeFileSync(path.join(dir, "old-name.md"), "notes\n".repeat(20));
+  g(dir, "add", "-A"); g(dir, "commit", "-qm", "base");
+  const base = g(dir, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(dir, "pantry.mjs"), "export const add = (a, b) => a + b;\nexport const list = () => [];\n");
+  fs.writeFileSync(path.join(dir, "pantry.test.mjs"), "import test from 'node:test';\n");
+  fs.renameSync(path.join(dir, "old-name.md"), path.join(dir, "new-name.md"));
+  fs.writeFileSync(path.join(dir, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3, 0, 0]));
+  g(dir, "add", "-A"); g(dir, "commit", "-qm", "add and list");
+  return { root, dir, base, revision: g(dir, "rev-parse", "HEAD") };
+}
+
+test("a change opens from a Files root's checkout: each file with its lines added and removed and its own diff", async () => {
+  _resetChanges();
+  const r = repo();
+  const a = await readChange(`pantry@${r.base}..${r.revision}`, { roots: { work: r.root } });
+  assert.equal(a.ok, true, a.why);
+  const c = a.change;
+  assert.equal(c.revision, r.revision);
+  assert.equal(c.base, r.base);
+  const by = Object.fromEntries(c.files.map((f) => [f.path, f]));
+  assert.deepEqual([by["pantry.mjs"].added, by["pantry.mjs"].removed], [1, 0]);
+  assert.match(by["pantry.mjs"].diff, /^@@ .*\n(?:.*\n)*\+export const list = \(\) => \[\];/m);
+  assert.equal(by["new-name.md"].from, "old-name.md", "a rename names where it came from");
+  assert.equal(by["logo.png"].binary, true);
+  assert.equal(by["logo.png"].diff, undefined, "a binary file has no text diff");
+  assert.equal(c.added, 2);
+  assert.equal(c.cut, false);
+});
+
+test("a short id and a single commit (no base) open too, with the exact commits named", async () => {
+  _resetChanges();
+  const r = repo();
+  const a = await readChange(`pantry@${r.revision.slice(0, 9)}`, { roots: { work: r.root } });
+  assert.equal(a.ok, true, a.why);
+  assert.equal(a.change.revision, r.revision);
+  assert.equal(a.change.base, r.base, "a single commit is its change from its parent");
+});
+
+test("only known folders are read: a checkout outside every root and seat folder isn't found, and says so in words", async () => {
+  _resetChanges();
+  const r = repo();
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "change-empty-"));
+  const a = await readChange(`github.com/demo/pantry@${r.base}..${r.revision}`, { roots: { work: elsewhere }, seatDirs: [] });
+  assert.equal(a.ok, false);
+  assert.equal(a.why, "This change isn't in any folder this Studio reads.");
+  assert.equal(a.forge, `https://github.com/demo/pantry/compare/${r.base}...${r.revision}`, "the forge link is kept for the page to offer");
+  // A seat's launch folder is a known folder.
+  _resetChanges();
+  const b = await readChange(`github.com/demo/pantry@${r.base}..${r.revision}`, { roots: { work: elsewhere }, seatDirs: [r.dir] });
+  assert.equal(b.ok, true, b.why);
+});
+
+test("a target that isn't a change is refused before git runs", async () => {
+  let ran = 0;
+  const run = async () => { ran++; return { ok: true, out: "" }; };
+  for (const bad of ["", "pantry", "pantry@notahex", "../x@abcdef1", "pantry@abcdef1..;rm", "a b@abcdef1"]) {
+    const a = await readChange(bad, { roots: {} }, { run });
+    assert.equal(a.ok, false, bad);
+  }
+  assert.equal(ran, 0);
+});
+
+test("the diff is bounded: a file past its cap and a change past the total are cut and say so", () => {
+  const big = `diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n${"+line\n".repeat(50_000)}`;
+  const one = splitDiff(big, 1000).x;
+  assert.equal(one.cut, true);
+  assert.ok(one.text.length <= 1000);
+  assert.ok(one.text.endsWith("\n"), "cut at a line end");
+  assert.ok(CAPS.totalBytes >= CAPS.fileBytes && CAPS.files > 0 && CAPS.folders > 0);
+});
+
+test("numstat: renames, binaries and plain files, NUL-separated", () => {
+  const out = "1\t0\tpantry.mjs\0-\t-\tlogo.png\0" + "0\t0\t\0old-name.md\0new-name.md\0";
+  assert.deepEqual(parseNumstat(out), [
+    { added: 1, removed: 0, binary: false, path: "pantry.mjs" },
+    { added: 0, removed: 0, binary: true, path: "logo.png" },
+    { added: 0, removed: 0, binary: false, from: "old-name.md", path: "new-name.md" },
+  ]);
+});
+
+test("folders matching the repo's name are tried first; hidden and non-git folders aren't candidates", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "change-cands-"));
+  for (const d of ["alpha", "pantry", ".hidden", "plain"]) fs.mkdirSync(path.join(root, d));
+  for (const d of ["alpha", "pantry", ".hidden"]) fs.mkdirSync(path.join(root, d, ".git"));
+  const list = candidates({ roots: { work: root }, seatDirs: ["/srv/seat", "relative/not-used"] }, "github.com/demo/pantry");
+  assert.equal(list[0], path.join(root, "pantry"));
+  assert.ok(list.includes(root) && list.includes(path.join(root, "alpha")) && list.includes("/srv/seat"));
+  assert.ok(!list.some((d) => d.includes(".hidden") || d.endsWith("/plain") || d.startsWith("relative")));
+});
+
+test("a folder with only the revision but not the base isn't used", async () => {
+  const has = new Set(["/a:rev", "/b:rev", "/b:base"]);
+  const run = async (dir, args) => {
+    if (args[0] === "cat-file") return { ok: has.has(`${dir}:${args[2].replace("^{commit}", "")}`) };
+    if (args[0] === "rev-parse") return { ok: true, out: `${dir}\n` };
+    return { ok: false };
+  };
+  assert.equal(await findCheckout(["/a", "/b"], { base: "base", revision: "rev" }, { run }), "/b");
+});
+
+test("the route answers GET /api/places/change/?target=…, refuses a missing target, and is no other route's", async () => {
+  _resetChanges();
+  const r = repo();
+  const call = async (url, method = "GET") => {
+    let sent = null;
+    const done = await handle({ method, url }, null, { path: "/", daemon: async () => ({ status: 503 }), cfg: { roots: { work: r.root } }, json: (code, obj) => { sent = { code, obj }; } });
+    return { done, sent };
+  };
+  const ok = await call(`/api/places/change/?target=${encodeURIComponent(`pantry@${r.base}..${r.revision}`)}`);
+  assert.equal(ok.sent.code, 200);
+  assert.equal(ok.sent.obj.ok, true);
+  assert.equal((await call("/api/places/change/")).sent.code, 400);
+  assert.equal((await call("/api/places/change/?target=x", "POST")).done, false);
+});
+
+test("chipOf: the change, its tests and a preview are chips; another machine's link names it; anything else stays a plain link", async () => {
+  const { chipOf } = await import("../web/places/work/change.mjs");
+  const t = `github.com/demo/pantry@abcdef1..1234567`;
+  const c = chipOf(`/work/change/${encodeURIComponent(t)}`);
+  assert.deepEqual([c.kind, c.label, c.target, c.peek], ["change", "The change", t, { kind: "change", ref: t }]);
+  assert.equal(chipOf("/work/change/pantry@abcdef1#tests").kind, "tests");
+  assert.deepEqual(chipOf("/apps/observatory"), { kind: "preview", label: "Preview", href: "/apps/observatory" });
+  // Read from another machine's text: never this Studio's repo or app.
+  const far = chipOf("/work/change/pantry@abcdef1#tests", { machine: "host-0b1c2d3e" });
+  assert.equal(far.href, "/work/change/pantry@abcdef1?machine=host-0b1c2d3e#tests");
+  assert.equal(far.peek, undefined);
+  assert.equal(chipOf("/apps/observatory?machine=host-0b1c2d3e").label, "Preview on host-0b1c2d3e");
+  for (const plain of ["https://github.com/demo/pantry/pull/1", "/work/item/qitem-1", "/work/change/pantry", "/work/change/a b@abcdef1",
+    "/apps/x?machine=bad host", "//evil.example/apps/x", "javascript:alert(1)", "", null]) assert.equal(chipOf(plain), null, String(plain));
+});
+
+test("forgeOf and diffLines: the forge link for a change this Studio can't read; each diff line marked by what it is", async () => {
+  const { forgeOf, diffLines } = await import("../web/places/work/change.mjs");
+  assert.equal(forgeOf("github.com/demo/pantry@abcdef1..1234567"), "https://github.com/demo/pantry/compare/abcdef1...1234567");
+  assert.equal(forgeOf("gitlab.com/demo/pantry@1234567"), "https://gitlab.com/demo/pantry/-/commit/1234567");
+  assert.equal(forgeOf("pantry@1234567"), null);
+  assert.deepEqual(diffLines("@@ -1 +1,2 @@\n a\n-b\n+c\n\\ No newline at end of file\n").map((l) => l.kind), ["hunk", "ctx", "del", "add", "note"]);
+});
