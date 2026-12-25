@@ -23,6 +23,7 @@ export const TALK_WORDS = Object.freeze({
   leave: (key: string) => `Talk doesn't send ${key}, which would leave a command line behind. Switch to Full terminal if you mean it.`,
   quit: "The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.",
   plain: "A plain terminal is view-only in Talk. Full terminal lets you type.",
+  unread: "Talk couldn't read yet what's running in this terminal, so it didn't send that. Try again in a moment, or switch to Full terminal.",
 });
 /** The line a refusal shows in the viewer's terminal. */
 export const talkLine = (d: { why: TalkWhy; key?: string }, machine: string): string =>
@@ -38,12 +39,20 @@ export interface TalkProbe {
   composer?(): Promise<string | null>;
 }
 
-export type TalkWhy = "bang" | "leave" | "quit" | "plain";
+export type TalkWhy = "bang" | "leave" | "quit" | "plain" | "unread";
 /** quiet: the rest of a line already refused (its line is still showing), so the viewer isn't told again in the terminal itself. */
 export type TalkDecision = { ok: true } | { ok: false; why: TalkWhy; key?: string; quiet?: boolean };
 
 const ENTER = new Set(["Enter", "C-m", "KPEnter"]);
 const LEAVE_KEYS = new Map([["C-d", "Ctrl-D"], ["C-z", "Ctrl-Z"], ["C-\\", "Ctrl-\\"]]);
+/** tmux's key names that Talk reads as keys. Any other key string, tmux's send-keys (without -l) types literally, so Talk judges it as text. */
+const KEY_NAME = /^(Enter|KPEnter|BSpace|Tab|BTab|Escape|Up|Down|Left|Right|Home|End|PageUp|PageDown|PPage|NPage|PgUp|PgDn|IC|DC|Insert|Delete|F([1-9]|1[0-9]|20)|KP[A-Za-z0-9*+./-]+|[CMS]-.+)$/;
+/** One spelling per key: tmux also takes "^D" for C-d, and C-D for C-d. */
+function keyName(k: string): string {
+  const caret = /^\^(.)$/.exec(k);
+  const name = caret ? `C-${caret[1]!}` : k;
+  return /^C-[A-Z]$/.test(name) ? name.toLowerCase().replace(/^c-/, "C-") : name;
+}
 const LEAVE_CHARS = new Map([["\x04", "Ctrl-D"], ["\x1a", "Ctrl-Z"], ["\x1c", "Ctrl-\\"]]);
 const LEAVE_LINES = ["/exit", "/quit"];
 /**
@@ -51,7 +60,8 @@ const LEAVE_LINES = ["/exit", "/quit"];
  * slash menu completes a prefix: "/exi" + Enter runs /exit in Claude Code (its menu highlights it). So "/e", "/ex", "/q"... count too.
  */
 export function leaveCommand(text: string): string | null {
-  const cmd = text.trim().split(/\s+/)[0] ?? "";
+  // Spelled any case, or with a full-width slash, it's the same command to a person (and maybe to a harness).
+  const cmd = (text.trim().split(/\s+/)[0] ?? "").replace(/^\uff0f/, "/").toLowerCase();
   if (!cmd.startsWith("/") || cmd.length < 2) return null;
   return LEAVE_LINES.find((l) => l === cmd || l.startsWith(cmd)) ?? null;
 }
@@ -72,11 +82,17 @@ function promptRowText(screen: string | null): string | null {
   const row = i < 0 ? null : readComposerPromptLine(lines[i]!);
   return row ? row.text : null;
 }
-/** Keys (and the same as text) that empty the composer's line: Ctrl-C, Ctrl-U, Esc. They pass, and end a held line. */
-const CLEAR_KEYS = new Set(["C-c", "C-u", "Escape"]);
+/** Keys (and the same as text) that empty the composer's line: Ctrl-C, Ctrl-U. They pass, and end a held line. (A single Esc doesn't
+ *  empty Claude Code's draft: it ends a held line, and the line after it is unknown.) */
+const CLEAR_KEYS = new Set(["C-c", "C-u"]);
 const CLEAR_CHARS = new Set(["\x03", "\x15"]);
-/** xterm wraps a paste in these (bracketed paste), so the paste's own first character is what starts the line. */
-const PASTE_MARKS = /\x1b\[20[01]~/g;
+/** xterm wraps a paste in these (bracketed paste). Inside one, a newline is part of the paste, never Enter, so only the paste's first
+ *  character can start shell mode. */
+const PASTE = /\x1b\[200~([\s\S]*?)(?:\x1b\[201~|$)/g;
+const PASTE_END = /\x1b\[201~/g;
+/** What one frame holds, in order: a key by tmux name, one typed character, or one bracketed paste. */
+type Token = { k: string } | { c: string } | { paste: string };
+const isEnter = (t: Token) => ("k" in t && ENTER.has(t.k)) || ("c" in t && (t.c === "\r" || t.c === "\n"));
 
 /**
  * One viewer's Talk gate. It keeps the line typed since the last Enter (what this viewer typed, not the agent's whole composer), so a
@@ -101,18 +117,18 @@ export class TalkGate {
   constructor(private readonly probe: TalkProbe, private readonly now: () => number = Date.now) {}
 
   /** What's in front of the pane now: "shell" (view-only in Talk; why says quit or plain), "agent", or null when unreadable. */
-  async front(): Promise<{ shell: true; why: "quit" | "plain" } | { shell: false } | null> {
+  async front(): Promise<{ shell: true; why: "quit" | "plain" | "unread" } | { shell: false }> {
     const fg = await this.probe.foreground().catch(() => null);
-    if (!fg) return this.lastFront;
+    // Unreadable: keep the last reading. With none yet, Talk can't know a shell isn't in front, so it sends nothing until one read works.
+    if (!fg) return this.lastFront ?? { shell: true, why: "unread" };
     if (SHELL.test(fg.trim())) return (this.lastFront = { shell: true, why: this.sawAgent ? "quit" : "plain" });
     this.sawAgent = true;
     return (this.lastFront = { shell: false });
   }
 
   async admit(msg: TerminalInputMessage): Promise<TalkDecision> {
-    // Fail open on an unreadable pane: the screen check at Enter still refuses a shell-mode line.
     const f = await this.front();
-    if (f?.shell) return { ok: false, why: f.why };
+    if (f.shell) return { ok: false, why: f.why };
     return msg.type === "keys" ? this.keys(msg.keys) : this.text(msg.text);
   }
 
@@ -131,6 +147,9 @@ export class TalkGate {
     if (screen && composerShellMode(screen)) return { ok: false, why: "bang" };
     // The composer as Core's reader sees it, else its prompt row as the screen shows it (history, the slash menu open).
     const shown = (await this.composer()) ?? promptRowText(screen);
+    // What the agent will run, whichever harness: Codex runs any submitted line starting with "!" and draws it plainly ("› !cmd"), and a
+    // "!" can reach the line's start without starting what this viewer typed (history, Home then "!", another viewer's edits).
+    if (shown !== null && shown.trimStart().startsWith("!")) return { ok: false, why: "bang" };
     const leaving = shown === null ? null : leaveCommand(shown);
     if (leaving) return { ok: false, why: "leave", key: leaving };
     return { ok: true };
@@ -148,7 +167,8 @@ export class TalkGate {
    *  work running). Otherwise this Ctrl-C passes, and its time is kept. */
   private async ctrlCQuits(): Promise<boolean> {
     const screen = await this.screen();
-    const tail = screen ? screen.split("\n").slice(-8).join("\n") : "";
+    // Trimmed first: a fresh session (or one after /clear) draws its box high, with blank rows under it.
+    const tail = screen ? screen.replace(/\s+$/, "").split("\n").slice(-8).join("\n") : "";
     if (tail && EXIT_ARMED.test(tail)) return true;
     const soon = this.now() - this.ctrlCAt < SECOND_CTRL_C_MS;
     // Idle: nothing typed, or the composer can't be read (after a first Ctrl-C Claude Code's footer changes, and the reader says unknown).
@@ -158,54 +178,72 @@ export class TalkGate {
   }
 
   private async keys(keys: string[]): Promise<TalkDecision> {
-    let line = this.line, held = this.held;
-    for (const k of keys) {
+    const tokens: Token[] = [];
+    for (const raw of keys) {
+      const k = keyName(raw);
       if (LEAVE_KEYS.has(k)) return { ok: false, why: "leave", key: LEAVE_KEYS.get(k) };
-      if (k === "C-c" && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
-      if (CLEAR_KEYS.has(k)) { line = ""; held = false; continue; }
-      if (held) {
-        // Backspace releases it: the "!" never reached the composer, so there's nothing to delete, and the next character starts the line.
-        if (k === "BSpace") { held = false; line = ""; continue; }
-        // Enter ends the held line and is swallowed (the agent's composer is empty: the "!" never reached it).
-        if (ENTER.has(k)) { this.line = ""; this.held = false; }
-        return { ok: false, why: "bang", quiet: true };
-      }
-      if (ENTER.has(k)) { const d = await this.enter(line); if (!d.ok) return d; line = ""; continue; }
-      if (k === "BSpace") { line = line === null ? null : line.slice(0, -1); continue; }
-      if (k === "Tab" || k === "C-l") continue;
-      line = null;   // Up, Down, Home and the rest: the composer's line isn't what this viewer typed any more
+      if (k === "Space") { tokens.push({ c: " " }); continue; }
+      if (KEY_NAME.test(k)) { tokens.push({ k }); continue; }
+      // Not a key name: tmux types it as it is, so it's text.
+      for (const [ch, key] of LEAVE_CHARS) if (k.includes(ch)) return { ok: false, why: "leave", key };
+      for (const c of k) tokens.push({ c });
     }
-    this.line = line; this.held = held;
-    return { ok: true };
+    return this.run(tokens);
   }
 
   private async text(raw: string): Promise<TalkDecision> {
     for (const [ch, key] of LEAVE_CHARS) if (raw.includes(ch)) return { ok: false, why: "leave", key };
-    const text = raw.replace(PASTE_MARKS, "");
+    const tokens: Token[] = [];
+    let at = 0;
+    const typed = (part: string) => { for (const c of part.replace(PASTE_END, "")) tokens.push({ c }); };
+    for (const m of raw.matchAll(PASTE)) { typed(raw.slice(at, m.index)); tokens.push({ paste: m[1]! }); at = m.index! + m[0].length; }
+    typed(raw.slice(at));
+    return this.run(tokens);
+  }
+
+  /** One frame, in order. Nothing of a refused frame is sent. */
+  private async run(tokens: Token[]): Promise<TalkDecision> {
     let line = this.line, held = this.held;
-    // A paste is judged as a whole: any of its lines starting with "!" refuses all of it.
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i]!;
-      if (ch === "\x03" && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
-      if (CLEAR_CHARS.has(ch)) { line = ""; held = false; continue; }
-      if (ch === "\x1b") {
-        // A lone Esc clears like the Esc key; an escape sequence (an arrow, Home) moves through the line, so the line is unknown.
-        if (i === text.length - 1) { line = ""; held = false; continue; }
+    // The composer read describes the screen before this frame: once this frame has made its line unknown, a "!" after that can't be
+    // checked against it, so it's refused.
+    let unknownHere = false;
+    const unknown = () => { line = null; unknownHere = true; };
+    const startsLine = async () => (line === null && unknownHere) || this.startsLine(line);
+    // A refused "!" holds the rest of its line, unless this same frame ends it.
+    const bang = (i: number): TalkDecision => { this.held = !tokens.slice(i + 1).some(isEnter); return { ok: false, why: "bang" }; };
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i]!;
+      if ("paste" in t) {
         if (held) return { ok: false, why: "bang", quiet: true };
-        line = null; continue;
+        if (t.paste.startsWith("!") && await startsLine()) return bang(i);
+        if (/[\r\n]/.test(t.paste) || line === null) unknown(); else line += t.paste;
+        continue;
       }
+      const k = "k" in t ? t.k : null;
+      const ch = "c" in t ? t.c : null;
+      if ((k === "C-c" || ch === "\x03") && await this.ctrlCQuits()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
+      if ((k !== null && CLEAR_KEYS.has(k)) || (ch !== null && CLEAR_CHARS.has(ch))) { line = ""; held = false; continue; }
+      // Esc: the Escape key, or a lone ESC as text. An escape sequence (an arrow, Home) moves through the line.
+      if (k === "Escape" || (ch === "\x1b" && i === tokens.length - 1)) { held = false; unknown(); continue; }
       if (held) {
-        if (ch === "\x7f" || ch === "\b") { held = false; line = ""; continue; }
-        if (ch === "\r" || ch === "\n") { this.line = ""; this.held = false; }
+        // Backspace releases it: the "!" never reached the composer, so there's nothing to delete, and the next character starts the line.
+        if (k === "BSpace" || ch === "\x7f" || ch === "\b") { held = false; line = ""; continue; }
+        // Enter ends the held line and is swallowed (the agent's composer is empty: the "!" never reached it).
+        if (isEnter(t)) { this.line = ""; this.held = false; }
         return { ok: false, why: "bang", quiet: true };
       }
-      if (ch === "\r" || ch === "\n") { const d = await this.enter(line); if (!d.ok) return d; line = ""; continue; }
-      if (ch === "\x7f" || ch === "\b") { line = line === null ? null : line.slice(0, -1); continue; }
-      if (ch === "!" && (await this.startsLine(line))) {
-        // Nothing of this frame is sent. If the "!" line isn't ended in this same frame, the rest of it, typed next, is held back too.
-        this.held = !/[\r\n]/.test(text.slice(i + 1));
-        return { ok: false, why: "bang" };
+      if (isEnter(t)) {
+        const d = await this.enter(line);
+        if (!d.ok) return d;
+        // Claude Code's line continuation: a "\" before Enter adds a line to the same message instead of sending it.
+        line = line !== null && line.endsWith("\\") ? `${line.slice(0, -1)}\n` : "";
+        continue;
       }
+      if (k === "BSpace" || ch === "\x7f" || ch === "\b") { line = line === null ? null : line.slice(0, -1); continue; }
+      if (k === "Tab" || k === "C-l" || ch === "\t") continue;
+      if (k !== null) { unknown(); continue; }   // Up, Down, Home, Ctrl-W and the rest: the line isn't what this viewer typed any more
+      if (ch! < " " || ch === "\x1b") { unknown(); continue; }   // the same as text (Ctrl-W, Ctrl-A, an escape sequence)
+      if (ch === "!" && await startsLine()) return bang(i);
       line = line === null ? null : line + ch;
     }
     this.line = line; this.held = held;

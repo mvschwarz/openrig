@@ -72,7 +72,7 @@ describe("TalkGate", () => {
       expect(await new TalkGate(probe({ fg })).admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "plain" });
     }
     expect(await new TalkGate(probe({ fg: "codex" })).admit({ type: "text", text: "ls" })).toEqual({ ok: true });
-    expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "ls" })).toEqual({ ok: true });   // unreadable: fails open
+    expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "unread" });   // never read: held back
   });
 
   it("an agent that quits leaves a plain command line: said as that, not as a plain terminal", async () => {
@@ -207,8 +207,8 @@ describe("TalkGate", () => {
     expect(await g.admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "quit" });
     fg = null;   // unreadable now
     expect(await g.admit({ type: "text", text: "ls" })).toEqual({ ok: false, why: "quit" });
-    // Never read at all: fails open, as before.
-    expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "ls" })).toEqual({ ok: true });
+    // Never read at all: nothing is known to be in front, so nothing is sent until a read works (the quit agent's shell isn't typed into).
+    expect(await new TalkGate(probe({ fg: null })).admit({ type: "text", text: "rm -rf ~/x\r" })).toEqual({ ok: false, why: "unread" });
   });
 
   it("Backspace releases a held ! line (nothing reached the composer), so the next line starts clean", async () => {
@@ -243,7 +243,7 @@ describe("TalkGate", () => {
     fg = "-zsh";
     expect(await g.front()).toEqual({ shell: true, why: "quit" });
     expect(await new TalkGate(probe({ fg: "bash" })).front()).toEqual({ shell: true, why: "plain" });
-    expect(await new TalkGate(probe({ fg: null })).front()).toBe(null);
+    expect(await new TalkGate(probe({ fg: null })).front()).toEqual({ shell: true, why: "unread" });
   });
 
   it("says why in one line each, naming this machine and the key", () => {
@@ -251,6 +251,74 @@ describe("TalkGate", () => {
     expect(talkLine({ why: "bang" }, "Mac mini")).toBe("Talk doesn't send lines that start with ! (they'd run on Mac mini directly). Switch to Full terminal to run it.");
     expect(talkLine({ why: "leave", key: "Ctrl-D" }, "Mac mini")).toBe("Talk doesn't send Ctrl-D, which would leave a command line behind. Switch to Full terminal if you mean it.");
     expect(talkLine({ why: "quit" }, "Mac mini")).toBe("The agent has quit, so this is now a plain command line. Restart it to talk to it again, or switch to Full terminal to type.");
+  });
+});
+
+describe("TalkGate: review round (Codex lines, literal keys, blank rows, ordinary typing)", () => {
+  // Codex draws a submitted line plainly: "› !cmd", no shell-mode glyph, and runs any line starting with "!".
+  const codex = (input: string) => ["• Ran tests", "", `› ${input}`, "", "  ? for shortcuts"].join("\n");
+  it("C1: Enter is refused when the line the agent would run starts with !, whichever harness drew it", async () => {
+    // P1: history brings back a ! line, then Enter.
+    let shown: string | null = "";
+    const g = new TalkGate({ ...probe({ fg: "codex", screen: codex("") }), composer: async () => shown });
+    expect(await g.admit({ type: "keys", keys: ["Up"] })).toEqual({ ok: true });
+    shown = "!touch /tmp/x";
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang" });
+    // P2: "touch …", Home, "!", Enter: the ! isn't the start of what was typed, but it's the start of the line.
+    shown = "";
+    const h = new TalkGate({ ...probe({ fg: "codex", screen: codex("") }), composer: async () => shown });
+    for (const ch of "touch /tmp/x") expect(await h.admit({ type: "text", text: ch })).toEqual({ ok: true });
+    shown = "touch /tmp/x";
+    expect(await h.admit({ type: "keys", keys: ["Home"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "text", text: "!" })).toEqual({ ok: true });
+    shown = "!touch /tmp/x";
+    expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang" });
+    // With no composer reader, the prompt row on the screen says the same.
+    expect(await new TalkGate(probe({ fg: "codex", screen: composer("❯ !touch /tmp/x") })).admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "bang" });
+  });
+
+  it("S1: a key string that isn't a tmux key name is typed literally, so it's judged as text; ^D is Ctrl-D", async () => {
+    // P3
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["!", "t", "o", "u", "c", "h", "Space", "/", "t", "m", "p", "/", "x", "Enter"] }))
+      .toEqual({ ok: false, why: "bang" });
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["!touch /tmp/x", "Enter"] })).toEqual({ ok: false, why: "bang" });
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["/exit", "Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["^D"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-D" });
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["C-D"] })).toEqual({ ok: false, why: "leave", key: "Ctrl-D" });
+    // P4: Ctrl-W empties the line inside this same frame, so the ! after it can't be checked against the screen read before the frame.
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "x\x17!ls\r" })).toEqual({ ok: false, why: "bang" });
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["x", "C-w", "!", "Enter"] })).toEqual({ ok: false, why: "bang" });
+    // Ordinary keys still pass.
+    expect(await new TalkGate(probe()).admit({ type: "keys", keys: ["h", "i", "Space", "!", "Enter"] })).toEqual({ ok: true });
+  });
+
+  it("S2: the second-Ctrl-C prompt is seen with blank rows under the agent's box", async () => {
+    const armed = composer("❯ ", "  Press Ctrl-C again to exit") + "\n".repeat(15);
+    let t = 0;
+    const g = new TalkGate({ ...probe({ screen: armed }), composer: async () => "" }, () => t);
+    t = 1200;
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+  });
+
+  it("S3: ordinary typing isn't swallowed: a pasted later line starting !, a continued line, a draft after one Esc", async () => {
+    // P5: inside a bracketed paste a newline isn't Enter, so only the paste's first character could open shell mode.
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "\x1b[200~see this:\n![diagram](a.png)\x1b[201~" })).toEqual({ ok: true });
+    // P6: Claude Code's "\" + Enter continues the same message.
+    const g = new TalkGate({ ...probe(), composer: async () => "first" });
+    for (const ch of "first\\") await g.admit({ type: "text", text: ch });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+    expect(await g.admit({ type: "text", text: "!important" })).toEqual({ ok: true });
+    // P7: a single Esc keeps the draft, so a ! after it isn't a line start (the composer says so).
+    const h = new TalkGate({ ...probe(), composer: async () => "hello" });
+    for (const ch of "hello") await h.admit({ type: "text", text: ch });
+    expect(await h.admit({ type: "keys", keys: ["Escape"] })).toEqual({ ok: true });
+    expect(await h.admit({ type: "text", text: "!" })).toEqual({ ok: true });
+    expect(await h.admit({ type: "text", text: " world" })).toEqual({ ok: true });
+  });
+
+  it("leave commands in any case, or with a full-width slash", async () => {
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "/EXIT\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "\uff0fquit\r" })).toEqual({ ok: false, why: "leave", key: "/quit" });
   });
 });
 

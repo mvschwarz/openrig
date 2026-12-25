@@ -39,7 +39,7 @@ const relayedClose = (code: number, reason: string): [number, string] =>
  *  upstream that errors without closing, which undici does for a failed upgrade, an upgrade that isn't answered within its
  *  bound, its own close, or this side closing) goes through one settle: the client's socket closes once and no upstream,
  *  timer or queued input is kept. */
-function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, deps: RemoteTerminalDeps) {
+function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boolean, wantsTalk: boolean, deps: RemoteTerminalDeps) {
   let upstream: ClientSocket | null = null;
   let client: RelaySocket | null = null;
   let settled = false;
@@ -96,7 +96,9 @@ function remoteTerminalRelay(hostId: string, session: string, wantsGeometry: boo
         const target = reach.ok ? reach : reach.open!;
         let socket: ClientSocket;
         try {
-          socket = (deps.openSocket ?? openClientSocket)(wantsGeometry ? `${target.socketUrl}?geometry=1` : target.socketUrl,
+          // The seat's own machine runs Talk for it, under that machine's own Talk | Full terminal switch; its lines come back as frames.
+          const query = [wantsGeometry ? "geometry=1" : "", wantsTalk ? "talk=1" : ""].filter(Boolean).join("&");
+          socket = (deps.openSocket ?? openClientSocket)(query ? `${target.socketUrl}?${query}` : target.socketUrl,
             { ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}), ...(target.headers ?? {}) });
         } catch {
           console.warn(`[terminal] ${session} on ${hostId}: invalid-entry. The terminal socket for that machine couldn't be opened from its registry entry.`);
@@ -209,7 +211,7 @@ export function registerTerminalWs(
       // `?host=<id>`: that seat is on a registered machine, so its own daemon serves this terminal through the relay.
       const hostParam = typeof c.req.query("host") === "string" ? c.req.query("host").trim() : "";
       if (hostParam && !resolvesToLocalHost(hostParam)) {
-        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, {
+        return remoteTerminalRelay(hostParam, sessionName, wantsGeometry, wantsTalk, {
           loadRegistry: c.get("hostRegistryLoader") as RemoteTerminalDeps["loadRegistry"],
           fetchImpl: c.get("remoteFetchImpl") as typeof fetch | undefined,
           openTimeoutMs: opts.remoteOpenTimeoutMs,
@@ -348,7 +350,8 @@ export function registerTerminalWs(
               if (closed || !talk || !sendTalk) return;
               const f = modeNow() === "talk" ? await talk.front() : { shell: false as const };
               if (closed) return;
-              if (f) {
+              // Not read yet isn't a state to say: only the input it holds back says so.
+              if (!(f.shell && f.why === "unread")) {
                 const now = f.shell ? `shell:${f.why}` : "agent";
                 if (now !== said) { said = now; sendTalk(f.shell ? { type: "talk-front", shell: true, why: f.why, line: talkLine(f, machineLabel) } : { type: "talk-front", shell: false }); }
               }

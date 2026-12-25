@@ -21,6 +21,8 @@ beforeAll(async () => {
       startPipePane: async () => ({ ok: true }),
       stopPipePane: async () => ({ ok: true }),
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async () => ({ ok: true }),
       resizeWindow: async () => ({ ok: true }),
     });
@@ -114,6 +116,8 @@ describe("terminal WebSocket DNS rebinding and origin protection", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -244,6 +248,8 @@ describe("terminal WebSocket input ordering", () => {
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async (name: string) => name === "failed-target"
           ? { ok: false, code: "guard_target_changed", message: "target changed" } : { ok: true },
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => {
           await new Promise((resolve) => setTimeout(resolve, text === "e" ? 30 : 0));
           textCompletions.push(text);
@@ -317,6 +323,8 @@ describe("terminal WebSocket lifecycle (session death)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         resizeWindow: async () => ({ ok: true }),
       });
@@ -390,6 +398,8 @@ describe("terminal WebSocket broker (multi-subscriber route)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -485,6 +495,8 @@ describe("terminal WebSocket detach-during-attach race", () => {
         },
         stopPipePane: async (name: string) => { stopPipePaneCalls.push(name); return { ok: true }; },
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -549,6 +561,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async (_name: string, text: string) => { sentTexts.push(text); return { ok: true }; },
         capturePaneScreen: async () => null,
         getPaneCursorPosition: async () => null,
@@ -643,6 +657,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       },
       stopPipePane: async () => ({ ok: true }),
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async (_name: string, text: string) => {
         order.push(text);
         if (text === "E1") await firstHeld;
@@ -696,6 +712,8 @@ describe("terminal WebSocket send-at-open buffering (initialText race)", () => {
       },
       stopPipePane: async (name: string) => { stopped.push(name); return { ok: true }; },
       sendKeys: async () => ({ ok: true }),
+      getPaneCommand: async () => "claude",
+
       sendText: async (_name: string, text: string) => {
         order.push(text);
         if (text === "A1") await firstHeld;
@@ -761,6 +779,8 @@ describe("terminal WebSocket attach rejection", () => {
         },
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText,
         capturePaneScreen: async () => "ready",
         getPaneCursorPosition: async () => null,
@@ -817,6 +837,8 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
         startPipePane: async () => ({ ok: true }),
         stopPipePane: async () => ({ ok: true }),
         sendKeys: async () => ({ ok: true }),
+        getPaneCommand: async () => "claude",
+
         sendText: async () => ({ ok: true }),
         capturePaneScreen: async () => "screen",
         getPaneCursorPosition: async () => ({ x: 0, y: 0, width: 132, height: 41 }),

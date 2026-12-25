@@ -84,7 +84,7 @@ export function geometryFrame(data) {
   } catch { return null; }
 }
 
-const TALK_WHY = new Set(["bang", "leave", "quit", "plain"]);
+const TALK_WHY = new Set(["bang", "leave", "quit", "plain", "unread"]);
 /** Core's Talk frames (routes/terminal-ws.ts, ?talk=1), from a binary frame's UTF-8 JSON:
  *  { kind: "refused", why, line } for input Talk didn't send; { kind: "front", shell: true, why, line } when a shell is in front of the pane
  *  (an agent that quit, or a plain terminal: view-only in Talk), { kind: "front", shell: false } when the agent is back. null for anything
