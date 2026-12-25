@@ -890,6 +890,21 @@ describe("SeatLifecycleService", () => {
       expect(await service.stopSeat({ seatRef: "dev.impl@team-b", reason: "pause" })).toMatchObject({ ok: true, sessionName: "work" });
     });
 
+    it.each(["node id", "pane id", "logical id"])("refuses when the old name is another seat's %s", async (kind) => {
+      const first = runUnderWork("team-a");
+      expect(await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause" })).toMatchObject({ ok: true });
+      const other = seatFixture("team-b", kind === "logical id" ? "work" : "dev.impl");
+      const name = kind === "node id" ? other.node.id : kind === "pane id" ? "%7" : "work";
+      sessionRegistry.updateBinding(other.node.id, { tmuxPane: "%7" });
+      db.prepare("UPDATE sessions SET session_name = ? WHERE id = ?").run(name, first.session.id);
+      tmux.setAlive(name, true);
+
+      const again = await service.stopSeat({ seatRef: "dev.impl@team-a", reason: "pause again" });
+
+      expect(again).toMatchObject({ ok: false, code: "session_not_live", message: expect.stringContaining("team-b") });
+      expect(tmux.killed).toEqual(["work"]);
+    });
+
     it("records a fallen keep_alive seat's stop without ending the terminal that took its name", async () => {
       const first = runUnderWork("team-a", { keepAlive: true });
       sessionRegistry.markDetached(first.session.id);

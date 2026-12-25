@@ -1675,9 +1675,12 @@ export class SeatLifecycleService {
   ): StopSeatResult | null {
     const owner = resolveGuardTarget(this.db, session.session_name);
     if (!owner || owner.nodeId === resolved.nodeId) return null;
+    // A node or pane id that reads as the name counts too, the kill reaching that seat all the same. An owner matched
+    // by its derived address alone doesn't: that is the seat's own spelling, as a replacement generation shares it.
     const holder = this.db.prepare(`SELECT replace(n.logical_id, '.', '-') || '@' || r.name AS address
-      FROM nodes n JOIN rigs r ON r.id = n.rig_id JOIN bindings b ON b.node_id = n.id
-      WHERE n.id = ? AND b.tmux_session = ?`).get(owner.nodeId, session.session_name) as { address: string } | undefined;
+      FROM nodes n JOIN rigs r ON r.id = n.rig_id LEFT JOIN bindings b ON b.node_id = n.id
+      WHERE n.id = ? AND ? IN (n.id, n.logical_id, b.tmux_session, b.tmux_pane)`)
+      .get(owner.nodeId, session.session_name) as { address: string } | undefined;
     if (!holder) return null;
     const taken = `"${session.session_name}", the name this seat last ran under, is now held by ${holder.address}, so that terminal isn't this seat's.`;
     if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
