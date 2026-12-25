@@ -307,7 +307,7 @@ export function createLink({ log = (/** @type {string} */ line) => console.error
     const author = viewer?.actorEntityId ? `${viewer.actorEntityId}@external` : viewer?.actorSession || null;
     // Behind a door, a decision that lets another machine reach this one is taken only from someone this machine knows as a person: Core
     // would record anyone else's as this computer's person. Refused in the words a local chat send uses for the same case.
-    if (viewer?.actorLocal === false && !author) return { status: 409, body: { ok: false, why: WORDS.notLinkedYou, reason: "no_person" } };
+    if (viewer?.actorLocal === false && !author) return { status: 403, body: { ok: false, why: WORDS.notLinkedYou, reason: "no_person" } };   // not 409: the card keeps its buttons, so "Try again" can be done
     const r = await daemon.post("/api/hosts/pair-decision", { request, decision, ...(author ? { author } : {}) });
     if (r.status === 200 && r.body?.ok === true) { noteWho(`${decision === "approve" ? "approved" : "declined"} link request ${request}`, viewer); return { status: 200, body: { ok: true, decision } }; }
     const e = String(r.body?.error ?? "");
