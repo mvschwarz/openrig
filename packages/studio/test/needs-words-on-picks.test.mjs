@@ -88,3 +88,33 @@ test("a one-press card doesn't take an older draft's picks back: Decide sends th
   assert.equal(s.posts[0].text, "Say thanks, nothing more.");
   assert.doesNotMatch(JSON.stringify(s.posts[0]), /heart/);
 });
+
+// A to-do's Done is a pick too: it never leaves the person's words behind.
+const todo = (id) => card(id, { title: "Tidy the release notes", ask: { intent: null, questions: null, answers: null } });
+
+test("a to-do that isn't open, holding the person's words: Done opens the card, and nothing is sent", async () => {
+  const id = "qitem-todo-closed-words", it = todo(id);
+  writeDraft(it, "Done, but the changelog still needs a date.");
+  const s = page([it]);
+  const e = await s.show("");
+  await click(e, { done: id }); await settle();
+  assert.equal(s.posts.length, 0, "Done alone never goes while the card holds words");
+  assert.deepEqual(s.gone, [`/needs?open=${id}`], "the card opens instead, where the words show and Decide sends them");
+});
+
+test("an open to-do with words in its box: Done says so and sends nothing; the words stay", async () => {
+  const id = "qitem-todo-open-words", box = { value: "Done, but the changelog still needs a date." }, s = page([todo(id)], box);
+  const e = await s.show(id);
+  await click(e, { done: id }); await settle();
+  assert.equal(s.posts.length, 0);
+  assert.ok(e.innerHTML.includes(PICK_WORDS.done), "the card says why");
+  assert.equal(box.value, "Done, but the changelog still needs a date.");
+});
+
+test("a to-do with no words: Done answers \"Done.\", as before", async () => {
+  const id = "qitem-todo-plain", s = page([todo(id)]);
+  const e = await s.show("");
+  await click(e, { done: id }); await settle();
+  assert.equal(s.posts.length, 1);
+  assert.equal(s.posts[0].text, "Done.");
+});

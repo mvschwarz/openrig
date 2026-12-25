@@ -713,7 +713,8 @@ export const answerableHere = (i, data, layer = "") => {
 export const onePressOf = (i, data, layer = "") => { const qs = i?.ask?.questions;
   return answerableHere(i, data, layer) && !isPromptPick(i) && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
 /** A permission prompt answers on its pick and can't carry words beside it. */
-export const PICK_WORDS = Object.freeze({ prompt: "Your words can't go with this choice. Press Decide to send them on their own, or clear them to choose." });
+export const PICK_WORDS = Object.freeze({ prompt: "Your words can't go with this choice. Press Decide to send them on their own, or clear them to choose.",
+  done: "Your words can't go with Done. Press Decide to send them, or clear them first." });
 export const MORE_WORDS = Object.freeze({ fold: "More ways to answer", words: "Goes with your words", standing: "Agents follow this from now on" });
 /** The line for what a press carries, or "". @param {{ words: boolean, standing: boolean } | undefined} w */
 const carriesLine = (w) => [w?.words ? MORE_WORDS.words : "", w?.standing ? MORE_WORDS.standing : ""].filter(Boolean).join(" · ");
@@ -1836,6 +1837,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       if (ds.done) {
         const it = find(ds.done); if (!it) return;
+        // Done never leaves the person's words behind: a card that isn't open opens (the words show, and Decide sends them); on the
+        // open card, Done with words in the box says so and sends nothing.
+        if (wordsOn(it)) {
+          if (r.open === keyOf(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.done }); draw(); return; }
+          refocus = keyOf(it); ctx.go(ctx.href({ needs: { ...r, open: keyOf(it) } }), { replace: true }); return;
+        }
         pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
       }
       if (ds.decide) {
