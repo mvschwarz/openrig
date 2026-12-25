@@ -435,6 +435,23 @@ describe("an option's then: one line on what happens next, beside its label", ()
     options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o} `.padEnd(75, "l"), ...(then ? { then: `${id}${o} `.padEnd(160, "t") } : {}) })),
   })) });
 
+  it("keeps OpenRig's own notes over the thens: when both can't fit, the note stays and the thens go", () => {
+    const ask = (then: boolean, body: string) => ({ qitemId: "q-then-note", summary: "Pick", body, humanQuestions: ["q1", "q2"].map((id) => ({
+      id, question: `${id} `.padEnd(500, "x"), options: [{ id: "a", label: "A", ...(then ? { then: "Soon." } : {}) }, { id: "b", label: "B" }],
+    })) });
+    const opts = { sourceLabel: "test", possibleRepeat: true };
+    // Labels only, with the note, ends 3 under the limit; the two thens add 14, which would fit only without the note.
+    const body = "x".repeat(1 + SLACK_TEXT_CAP - buildOutboundMessage(ask(false, "x"), opts).text.length - 3);
+    const plain = buildOutboundMessage(ask(false, body), opts);
+    expect(plain.text.length).toBe(SLACK_TEXT_CAP - 3);
+    expect(plain.text).toContain("Delivery may repeat after an earlier unconfirmed attempt.");
+    expect(buildOutboundMessage(ask(true, body), opts)).toEqual(plain);
+    // With room for both, both are shown.
+    const roomy = buildOutboundMessage(ask(true, "x"), opts);
+    expect(roomy.text).toContain("Delivery may repeat after an earlier unconfirmed attempt.");
+    expect(roomy.text).toContain("• A: Soon.");
+  });
+
   it("when the thens would push the message over its complete budget, it is sent as it would be without them", () => {
     const plain = buildOutboundMessage(full(false), { sourceLabel: "test" });
     const message = buildOutboundMessage(full(true), { sourceLabel: "test" });

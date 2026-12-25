@@ -656,7 +656,8 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
   if (opts.extraBlocks?.length) {
     throw new HumanMessageShapeError("Extra blocks have no complete accessible fallback. Use mediaRefs for images or author supplemental human detail.");
   }
-  const compose = (questionParts: { blocks: unknown[]; text: string } | null): SlackMessagePayload => {
+  // compose also says what it left out or shortened to fit, so a render with thens can be checked against one without.
+  const compose = (questionParts: { blocks: unknown[]; text: string } | null): { message: SlackMessagePayload; fitted: string } => {
     const replyHint = q.ownerNotificationKind === "human-required" && !closed
       ? HUMAN_REQUIRED_REPLY_HINT : null;
     // The tail is computed per machine label: the sender line, the supplementary
@@ -669,12 +670,12 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
       let machine = machineSeg(machineValue);
       if (sender.length + machine.length > 2000 && machine && opts.machineFallback) machine = machineSeg(opts.machineFallback);
       const attrFor = bounded(`${sender}${machine}`, 2000, "sender");
+      const render = (context: string | null, repeat: string | null, evidenceText?: string) =>
+        [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
+          .filter(Boolean).join("\n");
       const fallback = (context: string | null, repeat: string | null = null) => {
-        const render = (evidenceText?: string) =>
-          [attrFor, headline, statusNote, repeat, context, body, questionParts?.text, replyHint, evidenceText, attachmentText, opts.reconcileMarker]
-            .filter(Boolean).join("\n");
-        const text = render(evidence?.text);
-        return evidence && text.length > SLACK_TEXT_CAP ? render(evidence.compactText) : text;
+        const text = render(context, repeat, evidence?.text);
+        return evidence && text.length > SLACK_TEXT_CAP ? render(context, repeat, evidence.compactText) : text;
       };
       // The gate context line is supplementary: when it alone would push the complete fallback over
       // budget, the instance part alone is tried, and the line is left out only when even that
@@ -689,14 +690,15 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
       const notes = [opts.possibleRepeat ? POSSIBLE_REPEAT_NOTE : null, opts.stateUnconfirmed ? STATE_UNCONFIRMED_NOTE : null,
         opts.quietUnreadable ? QUIET_UNREADABLE_NOTE : null, opts.evidenceNotAttached ? EVIDENCE_NOT_ATTACHED_NOTE : null].filter(Boolean).join(" ");
       const shownRepeat = notes && fallback(shownContext, notes).length <= SLACK_TEXT_CAP ? notes : null;
-      return { attr: attrFor, shownContext, shownRepeat, text: fallback(shownContext, shownRepeat) };
+      const compactEvidence = !!evidence && render(shownContext, shownRepeat, evidence.text).length > SLACK_TEXT_CAP;
+      return { attr: attrFor, shownContext, shownRepeat, compactEvidence, text: fallback(shownContext, shownRepeat) };
     };
     // A configured display name that fits the sender line can still push the
     // COMPLETE fallback over the text cap: the durable host ID is tried before
     // anything refuses, and the chosen label stays whenever it fits.
     let tail = computeTail(opts.machine);
     if (tail.text.length > SLACK_TEXT_CAP && opts.machineFallback) tail = computeTail(opts.machineFallback);
-    const { attr, shownContext, shownRepeat } = tail;
+    const { attr, shownContext, shownRepeat, compactEvidence } = tail;
     const text = bounded(tail.text, SLACK_TEXT_CAP, "complete fallback");
     const blocks: unknown[] = [{ type: "context", elements: [{ type: "mrkdwn", text: attr }] }, { type: "section", text: { type: "mrkdwn", text: headline } }];
     if (statusNote) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: statusNote }] });
@@ -712,20 +714,26 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
     blocks.push(...imageBlocks);
     if (evidence) blocks.push(evidence.block);
     // A body split into many list and text runs falls back to one mrkdwn section rather than refusing the message.
-    if (blocks.length > 50 && bodyBlocks.length > 1) blocks.splice(bodyAt, bodyBlocks.length, bodySection);
-    if (repeatBlock && blocks.length > 50) blocks.splice(blocks.indexOf(repeatBlock), 1);
+    const bodyFolded = blocks.length > 50 && bodyBlocks.length > 1;
+    if (bodyFolded) blocks.splice(bodyAt, bodyBlocks.length, bodySection);
+    const repeatDropped = !!repeatBlock && blocks.length > 50;
+    if (repeatDropped) blocks.splice(blocks.indexOf(repeatBlock), 1);
     if (blocks.length > 50) throw new HumanMessageShapeError("Message exceeds 50 Slack blocks. Reduce attachments before sending.");
-    return { text, blocks };
+    return { message: { text, blocks }, fitted: JSON.stringify([attr, shownContext, shownRepeat, compactEvidence, bodyFolded, repeatDropped]) };
   };
   const questions = (withThen: boolean) => q.humanQuestions?.length
     ? buildQuestionBlocks(q.humanQuestions, !q.sharedChannel, resolvedDecision || !!closed, withThen) : null;
-  // An option's then is supplementary: when it's what makes the message too long for Slack, the message is sent as it
-  // would be without the thens (labels only), rather than refused.
-  if (!q.humanQuestions?.some((question) => question.options.some((o) => o.then))) return compose(questions(true));
+  // An option's then is supplementary, and it gives way to everything else: the message is sent with its thens only when
+  // it then fits Slack's limits with nothing left out or shortened that the labels-only message keeps (OpenRig's notes,
+  // the gate context, the display name, the full evidence link, the brief's own blocks). Otherwise it is sent as it would
+  // be without them, rather than refused.
+  if (!q.humanQuestions?.some((question) => question.options.some((o) => o.then))) return compose(questions(true)).message;
+  const labelsOnly = compose(questions(false));
   try {
-    return compose(questions(true));
+    const withThens = compose(questions(true));
+    if (withThens.fitted === labelsOnly.fitted) return withThens.message;
   } catch (e) {
     if (!(e instanceof HumanMessageShapeError)) throw e;
-    return compose(questions(false));
   }
+  return labelsOnly.message;
 }
