@@ -3,8 +3,13 @@
 // gate the maintainer's terms added is exercised: dormancy vs intentional operator
 // stop vs daemon reclaim vs deleted seat vs failed start, simultaneous-arrival
 // coalescing (including across a daemon restart), and the running-rig-only rule.
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { getNodeInventoryEntry } from "../src/domain/node-inventory.js";
+import { restoreProc, serveFakeProc, serveProcRoot, writeFakeProc, type FakeProcess } from "./helpers/fake-proc.js";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { SeatColdStarter, COLD_START_MIN_INTERVAL_MS, classifyColdStartLaunch, classifyColdStartStop, type SeatColdStartDeps } from "../src/domain/seat-cold-start.js";
@@ -107,45 +112,105 @@ function fixture(opts?: FixtureOptions): Fixture {
 const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
 
 // A seat whose row still reads running (its tmux session gone from this daemon's server, say after a crash): it may still
-// run on another tmux server, so it cold-starts only when the process table shows its recorded process gone. Still running,
-// or a table that can't be read, leaves it alone with a log line: a second copy of a live agent is the harm.
+// run on another tmux server, so it cold-starts only on proof that its recorded process ended. Anything less (it still
+// runs, the table can't be read, nothing recorded for this session, a record from before the session began, a recorded
+// process hidden from the daemon, a record that changed during the check) leaves it alone, and the seat's state says why:
+// a second copy of a live agent is the harm. Processes come from a /proc of the test's own, which the process table reads.
 describe("SeatColdStarter: a seat whose session still reads running", () => {
+  afterEach(() => restoreProc());
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const lstart = (d: Date) => `${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2, " ")} `
     + `${[d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => String(v).padStart(2, "0")).join(":")} ${d.getFullYear()}`;
-  const OBSERVED = new Date(Date.now() - 60_000);
-  const BEFORE = new Date(OBSERVED.getTime() - 10 * 60_000);
-  const running = (readProcesses: SeatColdStartDeps["readProcesses"]) => {
+  const sqliteTime = (d: Date) => d.toISOString().slice(0, 19).replace("T", " ");
+  const OBSERVED = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+  const CREATED = new Date(OBSERVED.getTime() - 5 * 60_000);
+  const BEFORE = new Date(CREATED.getTime() - 60_000);
+  const proc = (pid: number, ppid: number): FakeProcess => ({ pid, ppid, pgid: pid, tpgid: -1, name: "pi", startedAt: lstart(BEFORE), command: "pi" });
+  const LIVE = [proc(4241, 1), proc(4242, 4241)];
+  const GONE = [proc(77, 1)];
+  // Its session began at CREATED. The identity check recorded its agent (pane 4241, agent 4242) at OBSERVED, then found its
+  // tmux session gone: that verdict has no pid, and the record is kept for the same session name.
+  const running = (opts: { created?: Date; recorded?: boolean; readProcessCensus?: SeatColdStartDeps["readProcessCensus"] } = {}) => {
     const f = fixture({ status: "running" });
-    new SeatIdentityStore(f.db).upsert({ nodeId: "n1", verdict: "verified", evidenceSource: null, reason: null,
+    f.db.prepare("UPDATE sessions SET created_at = ? WHERE id = 's1'").run(sqliteTime(opts.created ?? CREATED));
+    const store = new SeatIdentityStore(f.db);
+    if (opts.recorded !== false) store.upsert({ nodeId: "n1", verdict: "verified", evidenceSource: null, reason: null,
       evidence: { registeredPane: "%1", observedPid: 4242, observedPanePid: 4241, observedCommand: "pi", matchedLayer: 1 },
       sessionName: "dev-impl@fleet", observedAt: OBSERVED.toISOString() } as never);
-    const starter = new SeatColdStarter({ ...f.deps, readProcesses });
-    return { f, starter };
+    store.upsert({ nodeId: "n1", verdict: "pane_missing", evidenceSource: "tmux_session", reason: "session_missing",
+      evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+      sessionName: "dev-impl@fleet", observedAt: new Date().toISOString() } as never);
+    const deps: SeatColdStartDeps = { ...f.deps, eventBus: new EventBus(f.db), ...(opts.readProcessCensus ? { readProcessCensus: opts.readProcessCensus } : {}) };
+    return { f, deps, starter: new SeatColdStarter(deps) };
   };
-  const proc = (pid: number, ppid: number) => ({ pid, ppid, pgid: pid, tpgid: -1, executableName: "pi", startedAt: lstart(BEFORE), command: "pi" });
+  /** Until the attempt has launched or been refused. */
+  const decided = (f: Fixture) => vi.waitFor(() => expect(f.launches.length > 0 || f.logs.some((line) => line.includes("not cold-starting"))).toBe(true));
+  /** What the seat's state says (rig ps --nodes): its held reason. */
+  const held = (f: Fixture) => getNodeInventoryEntry(f.db, "r1", "n1")?.heldReason ?? null;
 
-  it("is left alone while its recorded process still runs", async () => {
-    const { f, starter } = running(async () => [proc(4241, 1), proc(4242, 4241)] as never);
+  it("is held while its recorded process still runs, and its state says so once", async () => {
+    serveFakeProc(LIVE);
+    const { f, deps, starter } = running();
     starter.notify("dev.impl@fleet");
-    await flush();
+    await decided(f);
     expect(f.launches).toEqual([]);
-    expect(f.logs.join("\n")).toMatch(/still reads running.*still runs/);
+    expect(f.logs.join("\n")).toMatch(/still reads running.*4241 still runs/);
+    expect(held(f)).toEqual(expect.stringMatching(/^cold start not taken: .*process 4241 still runs.*: rig launch fleet dev\.impl$/));
+    // Looked at again while the same reason stands, it isn't written again.
+    new SeatColdStarter(deps).notify("dev.impl@fleet");
+    await vi.waitFor(() => expect(f.logs.filter((line) => line.includes("not cold-starting"))).toHaveLength(2));
+    expect(f.db.prepare("SELECT count(*) AS n FROM events WHERE node_id = 'n1' AND type = 'node.held'").get()).toEqual({ n: 1 });
     f.db.close();
   });
-  it("is left alone when the process table can't be read", async () => {
-    const { f, starter } = running(async () => { throw new Error("ps failed"); });
+  it("is held when the process table can't be read", async () => {
+    const root = writeFakeProc([]);
+    fs.rmSync(path.join(root, "stat"));
+    serveProcRoot(root);
+    const { f, starter } = running();
     starter.notify("dev.impl@fleet");
-    await flush();
+    await decided(f);
     expect(f.launches).toEqual([]);
     expect(f.logs.join("\n")).toMatch(/still reads running.*couldn't be read/);
+    expect(held(f)).toEqual(expect.stringMatching(/couldn't be read/));
     f.db.close();
   });
-  it("cold-starts once the table shows its recorded process gone", async () => {
-    const { f, starter } = running(async () => [proc(77, 1)] as never);
+  it("cold-starts once a census shows its recorded process ended", async () => {
+    serveFakeProc(GONE);
+    const { f, starter } = running();
     starter.notify("dev.impl@fleet");
     await vi.waitFor(() => expect(f.launches).toHaveLength(1));
+    expect(held(f)).toBeNull();
+    f.db.close();
+  });
+  it.each([
+    ["no process was recorded for its session", { recorded: false }],
+    ["its record is from before this session began (a restart under the same name)", { created: new Date(OBSERVED.getTime() + 30_000) }],
+    ["its recorded process is hidden from this daemon", { readProcessCensus: async () => ({ rows: [], permissionHiddenPids: [4241, 4242] }) }],
+  ] as const)("is held, not started, when %s", async (_name, opts) => {
+    serveFakeProc(GONE);
+    const { f, starter } = running(opts);
+    starter.notify("dev.impl@fleet");
+    await decided(f);
+    expect(f.launches).toEqual([]);
+    expect(held(f)).toEqual(expect.stringMatching(/no proof its last recorded process ended/));
+    f.db.close();
+  });
+  it("is held when a process is recorded for it while the census runs", async () => {
+    serveFakeProc(GONE);
+    const at: { db?: Database.Database } = {};
+    const { f, starter } = running({ readProcessCensus: async () => {
+      // A poll records a process (5252) that started after the census began, so the census can't list it.
+      new SeatIdentityStore(at.db!).upsert({ nodeId: "n1", verdict: "verified", evidenceSource: null, reason: null,
+        evidence: { registeredPane: "%1", observedPid: 5252, observedPanePid: 5251, observedCommand: "pi", matchedLayer: 1 },
+        sessionName: "dev-impl@fleet", observedAt: new Date().toISOString() } as never);
+      return { rows: [], permissionHiddenPids: [] };
+    } });
+    at.db = f.db;
+    starter.notify("dev.impl@fleet");
+    await decided(f);
+    expect(f.launches).toEqual([]);
+    expect(f.logs.join("\n")).toMatch(/no proof its last recorded process ended/);
     f.db.close();
   });
 });

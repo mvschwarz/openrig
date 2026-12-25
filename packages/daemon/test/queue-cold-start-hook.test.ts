@@ -52,9 +52,9 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
   // verdict for its current session and pane is positive no-receiver evidence, so queued work cold-starts it. A verdict
   // that doesn't prove the session gone (an agent that exited into its shell reads as a mismatch), or one for another pane,
   // changes nothing.
-  const verdict = (db: Database.Database, v: { verdict: string; reason: string; pane?: string }) => new SeatIdentityStore(db).upsert({
+  const verdict = (db: Database.Database, v: { verdict: string; reason: string; pane?: string; observedAt?: string }) => new SeatIdentityStore(db).upsert({
     nodeId: "n0", verdict: v.verdict as never, evidenceSource: "tmux_session" as never, reason: v.reason as never,
-    evidence: { registeredPane: v.pane ?? "%0" } as never, sessionName: "dev-peer@home", observedAt: new Date(Date.now() + 1000).toISOString(),
+    evidence: { registeredPane: v.pane ?? "%0" } as never, sessionName: "dev-peer@home", observedAt: v.observedAt ?? new Date(Date.now() + 1000).toISOString(),
   });
   it("a running seat whose tmux session is confirmed gone requests the cold start", async () => {
     const f = repo(() => {});
@@ -70,6 +70,15 @@ describe("queue → cold-start notifier wiring (#2829 slice 1)", () => {
     const f = repo(() => {});
     verdict(f.db, v);
     await f.repo.maybeNudge("q-other", "dev-peer@home");
+    expect(f.notified).toEqual([]);
+    f.db.close();
+  });
+  // A session_missing verdict observed before the seat's current session began (as after a restart under the same name)
+  // describes an earlier session, so it isn't evidence about this one.
+  it("a session_missing verdict from before the current session began requests no cold start", async () => {
+    const f = repo(() => {});
+    verdict(f.db, { verdict: "pane_missing", reason: "session_missing", observedAt: new Date(Date.now() - 3_600_000).toISOString() });
+    await f.repo.maybeNudge("q-stale", "dev-peer@home");
     expect(f.notified).toEqual([]);
     f.db.close();
   });

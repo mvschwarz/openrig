@@ -38,8 +38,9 @@ import type { RigSpec } from "./types.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { isPoolAgent, readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
-import { recordedProcessStillRunning } from "./reconciler.js";
-import { readProcessTable, type ProcessTableRow } from "./process-table.js";
+import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
+import { readProcessTableCensusNow, type ProcessTableCensus } from "./process-table.js";
+import type { EventBus } from "./event-bus.js";
 
 /** Minimum time between cold-start attempts for one seat. */
 export const COLD_START_MIN_INTERVAL_MS = 60_000;
@@ -182,9 +183,11 @@ export interface SeatColdStartDeps {
   probeSession: (sessionName: string) => Promise<import("../adapters/tmux.js").SessionProbe>;
   /** Reads the seat's persisted rig spec (opt-in source of truth). */
   getNodeLaunchRecipe: (nodeId: string) => { rigSpec: RigSpec } | null;
-  /** The process table (default: readProcessTable), for a seat whose session still reads running: it may run on another
-   *  tmux server, so it's cold-started only once its recorded process is gone. */
-  readProcesses?: () => Promise<ProcessTableRow[]>;
+  /** A process census begun when called (default: readProcessTableCensusNow), for a seat whose session still reads
+   *  running: it may run on another tmux server, so it's cold-started only on proof its recorded process ended. */
+  readProcessCensus?: () => Promise<ProcessTableCensus>;
+  /** Records a cold start held back for want of that proof as the seat's held reason (`node.held`), where its state is read. */
+  eventBus?: Pick<EventBus, "emit">;
   log?: (line: string) => void;
   now?: () => Date;
 }
@@ -401,14 +404,21 @@ export class SeatColdStarter {
       return refuse("seat's tmux probe could not establish absence; leaving the seat alone");
     }
     // A session that still reads running, absent from this daemon's tmux server, may be on another server (the daemon
-    // restarted elsewhere): a second copy of a live agent is the harm, so it goes only once its recorded process is gone.
-    const newest = this.deps.db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(seat.nodeId) as { status: string } | undefined;
+    // restarted elsewhere): a second copy of a live agent is the harm, so it goes only on proof that its recorded process
+    // ended (recordedProcessEnded: evidence for this session since it began, a census begun after that evidence was read,
+    // no recorded pid hidden from it, the evidence unchanged by then). Unknown isn't gone: the cold start is held instead.
+    const newest = this.deps.db.prepare("SELECT status, created_at FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(seat.nodeId) as { status: string; created_at: string | null } | undefined;
     if (newest?.status === "running") {
-      let table: ProcessTableRow[] | null = null;
-      try { table = await (this.deps.readProcesses ?? readProcessTable)(); } catch { table = null; }
-      if (!table) return refuse("its session still reads running and the process table couldn't be read, so another tmux server may still run it");
-      const still = await recordedProcessStillRunning(this.deps.db, { nodeId: seat.nodeId, sessionName: physical }, async () => table);
-      if (still) return refuse(`its session still reads running and its recorded process ${still.pid} still runs, likely on another tmux server`);
+      // Begun when first asked, so after recordedProcessEnded has read the evidence it tests; never begun without evidence.
+      const begun: { census?: Promise<ProcessTableCensus | null> } = {};
+      const readCensus = () => begun.census ??= (this.deps.readProcessCensus ?? readProcessTableCensusNow)().catch(() => null);
+      const session = { nodeId: seat.nodeId, sessionName: physical };
+      if (!await recordedProcessEnded(this.deps.db, { ...session, createdAt: newest.created_at }, readCensus)) {
+        const read = begun.census ? await begun.census : undefined;
+        const still = read ? await recordedProcessStillRunning(this.deps.db, session, async () => read.rows) : null;
+        return this.hold(seat, still ? `its recorded process ${still.pid} still runs`
+          : read === null ? "the process table couldn't be read" : "there's no proof its last recorded process ended");
+      }
     }
 
     const ledger = this.ledgerRefuses(seat.nodeId, now);
@@ -419,6 +429,26 @@ export class SeatColdStarter {
     // rig keeps whole-rig restore semantics (the operator's/autoscaler's job).
     if (await this.livePeerExists(seat.rigId, seat.nodeId)) return true;
     return refuse("no other seat of this rig is live (rig down)");
+  }
+
+  /** Leaves a seat whose session still reads running alone, and says so where its state is read: the seat's held reason
+   *  (the inventory's heldReason, from the latest `node.held`), written again only when that wouldn't already show it.
+   *  A later launch of the seat supersedes it, as it does a restore's hold. The queued work stays owed. */
+  private hold(seat: SeatRow, why: string): false {
+    const detail = `its session still reads running and isn't on this daemon's tmux server, and ${why}, so it may still be running on another tmux server`;
+    this.log(`${seat.logicalId}: not cold-starting: ${detail}`);
+    const reason = `cold start not taken: ${detail}. Check that it has stopped, then start it with: rig launch ${seat.rigName} ${seat.logicalId}`;
+    try {
+      const latest = this.deps.db.prepare("SELECT seq, payload FROM events WHERE node_id = ? AND type = 'node.held' ORDER BY seq DESC LIMIT 1")
+        .get(seat.nodeId) as { seq: number; payload: string } | undefined;
+      const shown = latest && (JSON.parse(latest.payload) as { reason?: unknown }).reason === reason
+        && !this.deps.db.prepare(`SELECT 1 FROM events WHERE rig_id = ? AND type IN ('restore.completed', 'restore.subset_completed', 'restore.outcome_reconciled')
+          AND type IN ('restore.completed', 'restore.subset_completed') AND seq > ? LIMIT 1`).get(seat.rigId, latest.seq);
+      if (!shown) this.deps.eventBus?.emit({ type: "node.held", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, reason });
+    } catch (err) {
+      this.log(`${seat.logicalId}: couldn't record the held cold start: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return false;
   }
 
   /** Positive presence of another running seat of the rig, by awaited tmux probes. */

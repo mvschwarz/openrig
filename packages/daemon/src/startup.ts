@@ -1236,6 +1236,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       : Promise.resolve({ ok: false, code: "launcher_not_ready", message: "cold-start launcher is not ready" }),
     probeSession: (sessionName) => tmuxAdapter.probeSession(sessionName),
     getNodeLaunchRecipe: (nodeId) => rigRepo.getNodeLaunchRecipe(nodeId),
+    eventBus,
   });
   queueRepoInstance.attachWakeWithoutReceiverNotifier((destination, pass) => seatColdStarter.notify(destination, pass));
   queueRepoInstance.attachStandbyWake((destination, owed) => seatColdStarter.wakeStandby(destination, owed));
