@@ -30,7 +30,25 @@ import { PRESS_TIMES, studioPost, studioGet, loadPress, pressFolderOf, slugOf, r
 const RIG = process.env.RIG_BIN || "rig";
 export const SCHEMA = "openrig.studio-briefing.v1";
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const rigRun = (args, env = process.env) => JSON.parse(execFileSync(RIG, args, { env, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
+/** A `rig` read that failed, with its cause in one line: the command, its exit and the first line of what it wrote to stderr, or that
+ *  its output wasn't JSON. Nothing else is kept: no environment, and one stderr line at most, so no token travels with it. */
+export class RigReadError extends Error {
+  constructor(/** @type {string[]} */ args, /** @type {string} */ why) { super(`rig ${args.join(" ")} ${why}`); this.name = "RigReadError"; }
+}
+const oneLine = (/** @type {unknown} */ t) => String(t ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? "";
+/** Runs `bin` with args and parses its JSON, or throws a RigReadError that says why. */
+export const rigRunWith = (/** @type {string} */ bin) => (/** @type {string[]} */ args, env = process.env) => {
+  let out;
+  try { out = execFileSync(bin, args, { env, encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }); }
+  catch (e) {
+    const err = /** @type {any} */ (e), said = oneLine(err?.stderr);
+    throw new RigReadError(args, `${err?.status != null ? `exited ${err.status}` : err?.signal ? `stopped by ${err.signal}` : `couldn't run (${err?.code ?? "unknown"})`}${said ? `: ${said}` : ""}`);
+  }
+  try { return JSON.parse(out); } catch { throw new RigReadError(args, `printed output that wasn't JSON: ${JSON.stringify(String(out).slice(0, 80))}`); }
+};
+const rigRun = rigRunWith(RIG);
+/** A failed read's cause in one short line: a RigReadError's own words, else the error's first line. */
+export const causeOf = (/** @type {unknown} */ e) => (e instanceof RigReadError ? e.message : oneLine(/** @type {any} */ (e)?.message) || "no reason given");
 const list = (v, ...keys) => (Array.isArray(v) ? v : keys.map((k) => v?.[k]).find(Array.isArray) ?? []);
 const LIST_LIMIT = 200;   // rows read per seat per draft: closed history included, newest first
 /** The most rows one read of a window across every rig takes (a full page falls back to the reads per seat). */
@@ -638,8 +656,11 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   const rigOf = (t) => t.rig ?? t.readRig ?? myRig ?? null;
   // A rig's seats are read again once when the first read gets no answer (a busy machine's daemon can miss one call), so a passing
   // timeout never costs the page a whole rig.
+  // Why a rig's seats couldn't be read, kept with it, so the page's "couldn't read" line says why.
+  const causes = new Map();
   const podsFor = (t) => { const r = rigOf(t), k = `${t.host ?? ""}\0${r ?? ""}`; if (!rigs.has(k)) { let v = null;
-    for (let i = 0; i < 2 && !v; i++) { try { v = podsOf(runOn(run, t.host), r); } catch { v = null; } } rigs.set(k, v); } return rigs.get(k); };
+    for (let i = 0; i < 2 && !v; i++) { try { v = podsOf(runOn(run, t.host), r); } catch (e) { v = null; causes.set(k, causeOf(e)); } } rigs.set(k, v); } return rigs.get(k); };
+  const causeFor = (t) => { const c = causes.get(`${t.host ?? ""}\0${rigOf(t) ?? ""}`); return c ? ` (${c})` : ""; };
   // This machine's work since the band's start, read once for every team here (each team's own window is within it): one read for the
   // page, never one per team. A full page or no answer leaves each team to its own reads.
   let shared;
@@ -651,11 +672,11 @@ export async function unpostedWork(run, { pressDir, press, from, until, timeZone
   const nameOf = (t) => (t.rig ? teamWords(t) : myRig && rigOf(t) && rigOf(t) !== myRig ? `${t.pod} (${rigOf(t)})` : t.pod);
   // The writer's own rig unread: its teams are named once together; another rig's teams are still read where they are.
   const own = teams.filter((t) => !t.rig && rigOf(t) === (myRig ?? null)), ownUnread = own.length > 0 && !podsFor({});
-  if (ownUnread) couldnt.push(`the work of ${own.map(nameOf).join(", ")} since their last post`);
+  if (ownUnread) couldnt.push(`the work of ${own.map(nameOf).join(", ")} since their last post${causeFor({})}`);
   for (const t of teams) {
     if (ownUnread && own.includes(t)) continue;
     const all = podsFor(t);
-    if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post`); continue; }
+    if (!all) { couldnt.push(`the work of ${nameOf(t)} since its last post${causeFor(t)}`); continue; }
     const seats = t.pod === WHOLE_RIG ? [...all.values()].flatMap((x) => x.seats) : all.get(t.pod)?.seats ?? [];
     if (!seats.length) { couldnt.push(`the work of ${nameOf(t)} (no seats found)`); continue; }
     const id = teamIdOf(t);
@@ -974,7 +995,11 @@ async function main(argv) {
       // The team's seats out of reach (its machine, or Core, slow to answer): said plainly, and a temporary failure, so its reminder's
       // writer runs it again shortly, never a stack trace.
       let p; try { p = podSeats(run, flags.pod, rig); }
-      catch { console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`); process.exit(75); }
+      catch (e) {
+        console.error(`digests: couldn't read the seats of ${flags.pod ?? "this team"}${rig ? ` in ${rig}` : ""}${host ? ` on ${host}` : ""} just now. Run it again in a minute.`);
+        console.error(`digests: why: ${causeOf(e)}`);
+        process.exit(75);
+      }
       if (!p.seats.length) { console.error(`digests: no seats found in pod ${p.pod}${rig ? ` of rig ${rig}` : ""}${host ? ` on ${host}` : ""}`); process.exit(1); }
       // Another rig's team; --rig naming the writer's own rig on this machine is its own team, with its one id and window.
       // A whole rig is always named as one (its own id and label), even the writer's own rig.

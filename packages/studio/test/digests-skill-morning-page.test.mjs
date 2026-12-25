@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { loadPress, fileNext, renderPost, draftFrontPage, recordDaily, unpostedSince, FRONT_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
-import { draftTeam, postingPods, postingTeams, unpostedWork, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { draftTeam, postingPods, postingTeams, unpostedWork, rigRunWith, RigReadError, causeOf, teamOfSpec, sameTeam, teamIdOf, teamFlags, reminder, podReminders, teamWords, WHOLE_RIG, WHOLE_RIG_LINES } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const press = await loadPress(STUDIO_DIR);
@@ -361,6 +361,24 @@ test("quiet only when truly quiet: a night with no pieces but a team's unposted 
   assert.match(stopped.couldntRead, /^Couldn't read shop's next daily post \(its reminder isn't running\)\./);
 });
 
+// A failed rig read keeps its cause: the command, its exit and stderr's first line, or that stdout wasn't JSON. Nothing else.
+test("a failed rig read says why in one line, and echoes no environment or later stderr lines", { skip }, (t) => {
+  const dir = tmp(t), bin = path.join(dir, "fake-rig");
+  fs.writeFileSync(bin, `#!/bin/sh\nif [ "$1" = ps ]; then echo "daemon not reachable at 127.0.0.1:7433" >&2; echo "SECRET_LINE $OPENRIG_TOKEN" >&2; exit 3; fi\necho "<html>not json at all</html>"\n`, { mode: 0o700 });
+  const run = rigRunWith(bin), env = { ...process.env, OPENRIG_TOKEN: "tok-123" };
+  assert.throws(() => run(["ps", "--nodes", "--json"], env), (e) => e instanceof RigReadError
+    && e.message === "rig ps --nodes --json exited 3: daemon not reachable at 127.0.0.1:7433" && !/tok-123|SECRET/.test(e.message));
+  assert.throws(() => run(["whoami", "--json"], env), (e) => e.message === `rig whoami --json printed output that wasn't JSON: "<html>not json at all</html>\\n"`);
+  assert.equal(causeOf(new Error("down\nsecond")), "down");
+});
+
+test("unpostedWork: a team whose seats can't be read is named with why", { skip }, async (t) => {
+  const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
+  const failing = (args) => { if (args[0] === "ps") throw new RigReadError(args, "exited 1: timed out"); return fakeRun({ nodes: NODES, jobs: [postJob("shop")] })(args); };
+  const got = await unpostedWork(failing, { pressDir: dir, press, from: until - 24 * H, until, timeZone: "UTC" });
+  assert.deepEqual(got.couldnt, ["the work of shop since its last post (rig ps --nodes --json --rig demo exited 1: timed out)"]);
+});
+
 test("unpostedWork: a team whose records can't be read is named, never quiet; the others are still gathered", { skip }, async (t) => {
   const dir = tmp(t), until = Date.parse("2026-12-08T06:30:00Z");
   const fx = { nodes: [...NODES, { logicalId: "garden.lead", canonicalSessionName: "garden-lead@demo" }], jobs: [postJob("shop"), postJob("garden"), postJob("gone")],
@@ -491,7 +509,9 @@ test("a team whose seats can't be read just now is said plainly, as a try-again 
   const env = { ...rig.env, TEST_RIG_FAIL_PS: "1" };
   fs.writeFileSync(rig.env.RIG_BIN, fs.readFileSync(rig.env.RIG_BIN, "utf8").replace('else if (a[0] === "ps") out', 'else if (a[0] === "ps" && process.env.TEST_RIG_FAIL_PS) { process.stderr.write("timed out"); process.exit(1); }\nelse if (a[0] === "ps") out'));
   await assert.rejects(run$(process.execPath, [script, "draft", "post", "--host", "vm1", "--rig", "far", "--pod", "crew", "--studio", STUDIO_DIR, "--config", cfg, "--press-folder", path.join(dir, "press"), "--out", path.join(dir, "d.json")], { env }),
-    (e) => e.code === 75 && /couldn't read the seats of crew in far on vm1 just now\. Run it again in a minute\./.test(String(e.stderr)) && !/\n\s+at /.test(String(e.stderr)));
+    (e) => e.code === 75 && /couldn't read the seats of crew in far on vm1 just now\. Run it again in a minute\./.test(String(e.stderr)) && !/\n\s+at /.test(String(e.stderr))
+      // The second line says why: which command, its exit and the first line of its stderr.
+      && /\ndigests: why: rig ps --nodes --json --rig far --host vm1 exited 1: timed out\n/.test(String(e.stderr)));
 });
 
 // The front page runs as the kernel's Advisor; a team in another rig (starter's dev), set up by its own lead with a plain
