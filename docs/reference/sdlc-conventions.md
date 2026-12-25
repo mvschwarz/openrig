@@ -260,6 +260,8 @@ binding, including ordinary workflows. The subject must resolve within that
 slice's owning project. A non-slice directory, missing readable proof contract,
 unresolved ref, missing scope binding, unreadable ledger or invalid slice read
 reports `unknown`, never a positive result or an assertion that no judgments exist.
+A bound member's real directory must still match its recorded member path;
+a changed location reports unknown even when it remains within the mission.
 
 The existing workflow projection response and frontier inspection add
 `proofSubject` only for an opted-in step. The read reuses that slice's readiness:

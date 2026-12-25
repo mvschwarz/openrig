@@ -2255,7 +2255,8 @@ export function readWorkflowProofSubject(step: WorkflowStepSpec, instance: Workf
       if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep))
         return unknown("The mapped slice is outside its recorded mission");
       // Reuse the proof resolver's real-path containment check before reading the bound slice's ledger.
-      resolveProofScope(missionDir, scope);
+      if (resolveProofScope(missionDir, scope) !== scope)
+        return unknown("The mapped slice no longer has its recorded path");
     } else if (subject.scope) scope = path.resolve(path.dirname(sourcePath), subject.scope);
     else return unknown("No slice binding or explicit proof subject scope is recorded");
     return readProofSubject(scope, ref);

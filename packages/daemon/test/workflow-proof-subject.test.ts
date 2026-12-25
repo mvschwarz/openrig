@@ -130,7 +130,7 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect(await f.project(run)).toMatchObject({ instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } });
   });
 
-  it.each(["directory-link", "recorded-path"])("keeps a bound %s inside the recorded mission before reading its ledger", async mode => {
+  it.each(["directory-link", "recorded-path", "sibling-link"])("preserves the recorded member for a bound %s before reading its ledger", async mode => {
     const f = fixture(), member = join(f.mission, "work/01-build"), missionPath = join(f.mission, "mission.yaml");
     fs.mkdirSync(dirname(member), { recursive: true }); fs.renameSync(f.slice, member);
     f.write(missionPath, { kind: "mission", metadata: { name: "trial", status: "active" },
@@ -139,11 +139,12 @@ describe("workflow acceptance proof subject (advisory)", () => {
       execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"],
         acceptance: { ...f.acceptance, proof_subject: { ref: f.page, scope: "missing-fallback" } } } });
     const run = await f.runtime.instantiateLifecycle({ missionPath, operationKey: "mission-boundary", rootObjective: "Review", createdBySession: "owner@rig" });
-    const other = join(f.root, "missions/trial-neighbor/slices/01-build"), ledger = join(other, "proof/judgments");
+    const other = mode === "sibling-link" ? join(f.mission, "slices/02-neighbor") : join(f.root, "missions/trial-neighbor/slices/01-build");
+    const ledger = join(other, "proof/judgments");
     f.write(join(other, "slice.yaml"), { kind: "slice", metadata: { id: "neighbor" } });
     f.write(join(other, "SPEC.md"), "## Proof contract\n- [ ] An unrelated promise.\n");
     fs.mkdirSync(ledger, { recursive: true });
-    if (mode === "directory-link") {
+    if (mode !== "recorded-path") {
       fs.renameSync(member, join(f.mission, "work/saved-member")); fs.symlinkSync(other, member, "junction");
     } else {
       const binding = { ...run.instance.lifecycleBinding, sources: run.compilation.sources.map(source =>
@@ -193,6 +194,47 @@ describe("workflow acceptance proof subject (advisory)", () => {
     const { id: _id, subjectHash: _hash, ...payload } = YAML.parse(/^---\n([\s\S]*?)\n---/.exec(fs.readFileSync(receipt, "utf8"))![1]!);
     f.write(receipt, `---\n${YAML.stringify({ ...payload, id: createHash("sha256").update(JSON.stringify(payload)).digest("hex") })}---\n`);
     expect((await f.project(await f.start())).proofSubject).toMatchObject({ state: "not-recorded", judgment: { verdict: "accept" }, readiness: "accepted" });
+  });
+
+  it.each(["judgments", "proof", "slice"])("reports a receipt relocated with its %s as unknown without holding advancement", async moved => {
+    const f = fixture(), original = f.judge().judgment, selected = join(f.mission, "slices/02-relocated");
+    if (moved === "slice") fs.renameSync(f.slice, selected);
+    else {
+      f.write(join(selected, "slice.yaml"), { kind: "slice", metadata: { id: "relocated" } });
+      f.write(join(selected, "SPEC.md"), fs.readFileSync(join(f.slice, "SPEC.md"), "utf8"));
+      const part = moved === "proof" ? "proof" : "proof/judgments";
+      fs.mkdirSync(dirname(join(selected, part)), { recursive: true });
+      fs.renameSync(join(f.slice, part), join(selected, part));
+    }
+    const run = await f.start({ ...f.subject, scope: selected });
+    const inspected = f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject, projected = await f.project(run);
+    const expected = { state: "unknown", judgment: original, readiness: "unknown", coverage: { state: "unknown" } };
+    expect({ inspected, projected }).toMatchObject({ inspected: expected,
+      projected: { instance: { status: "completed" }, proofSubject: expected } });
+    expect(original.scope).not.toBe(relative(f.root, selected).split("\\").join("/"));
+  });
+
+  it.each(["item", "policy"])("retains same-scope coverage when the %s changes", async changed => {
+    const f = fixture(), spec = join(f.slice, "SPEC.md");
+    f.write(spec, "## Proof contract\n- [ ] The page is usable. <!-- proof-item: page -->\n");
+    const original = f.judge().judgment;
+    if (changed === "item") f.write(spec, "## Proof contract\n- [ ] The page is accessible. <!-- proof-item: page -->\n");
+    else {
+      const file = join(f.root, "project.yaml"), project = YAML.parse(fs.readFileSync(file, "utf8"));
+      project.proofPolicy = { judges: ["another@rig"] }; f.write(file, project);
+    }
+    const run = await f.start(), expected = { state: "covered", judgment: original, readiness: "unknown" };
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject(expected);
+    expect((await f.project(run)).proofSubject).toMatchObject(expected);
+  });
+
+  it("recognizes the same slice scope through a project-root alias", async () => {
+    const f = fixture(), original = f.judge().judgment, alias = join(f.root, "alias");
+    fs.symlinkSync(f.root, alias, "junction");
+    const run = await f.start({ ...f.subject, scope: join(alias, "missions/trial/slices/01-build") });
+    const expected = { state: "covered", judgment: original, readiness: "accepted" };
+    expect(f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject).toMatchObject(expected);
+    expect((await f.project(run)).proofSubject).toMatchObject(expected);
   });
 
   it("does not read another ledger to satisfy an empty selected slice", async () => {
