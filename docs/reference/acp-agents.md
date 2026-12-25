@@ -245,13 +245,14 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
   removes the run meanwhile, its stream ends there.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
-- **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
-  leaves the claim the run started under: released (by a seat's handover or fresh launch too), closed, parked, handed
-  off, moved to another seat or claimed again. It appends a `not-received` gap from the next number, for anything the connector may have sent that didn't arrive,
-  then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later
-  batches are refused (`run_ended`). It means the same for a connector that's still there: park a row while its agent
-  works, and the run's stream ends, though the agent may work on. A run whose row stays claimed stays open until someone
-  acts on the row, since its connector may still be running: `rig exec status` says when a connector is gone.
+- **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row leaves
+  the claim the run started under: released (by a seat's handover or fresh launch too), closed, parked, handed off,
+  moved to another seat or claimed again. It appends a `not-received` gap from the next number, for anything the
+  connector may have sent that didn't arrive, then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and
+  the stream ends. The old connector's later batches are refused (`run_ended`). It means the same for a connector that's
+  still there: park a row while its agent works, and the run's stream ends, though the agent may work on. A run whose
+  row stays claimed stays open until someone acts on the row, since its connector may still be running: `rig exec
+  status` says when a connector is gone.
 
 **What's kept:**
 
