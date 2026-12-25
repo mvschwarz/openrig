@@ -329,6 +329,7 @@ export class SeatActivityService {
    *  mid-write, keeps it. */
   private consultSelfReport(paneId: string, seatNodeId: string, seat: SeatLadderState): void {
     if (!this.selfReportReader || !seat.inventory?.rungs.some((r) => r.rung === "self-report")) return;
+    if (seat.selfReportReadThisSweep) { seat.selfReportReadThisSweep = false; return; }
     const evd = this.selfReportReader(paneId, seatNodeId);
     seat.selfReportUnread = evd ? 0 : (seat.selfReportUnread ?? 0) + 1;
     // A report read from another file (the verified PID's own file after a name match, say) replaces the earlier file's:
@@ -349,10 +350,22 @@ export class SeatActivityService {
   /** Records the held prompt's change for the activity record (permissionPromptChanged), and the verification it was recorded with. */
   private recordPermissionPrompt(seat: SeatLadderState, confirmed: boolean, runtime: string): void {
     const verified = this.permissionVerified(seat, runtime);
+    // An expiry whose record didn't land is owed: it's recorded before the next confirmation, so a new wait never joins
+    // the one that expired.
+    if (confirmed && seat.expiryOwed) {
+      this.permissionPromptChanged?.(seat.sessionName, false, runtime, verified, "expired");
+      seat.expiryOwed = false;
+    }
     // A clear that only an expiry made (no dialog seen gone, no hook) says so: it isn't the person's answer.
-    if (!confirmed && seat.permissionExpired) this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified, "expired");
-    else this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    const expired = !confirmed && seat.permissionExpired === true;
     seat.permissionExpired = false;
+    try {
+      if (expired) this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified, "expired");
+      else this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    } catch (error) {
+      if (expired) seat.expiryOwed = true;
+      throw error;
+    }
     seat.permissionVerifiedRecorded = confirmed ? verified : undefined;
   }
 
@@ -380,7 +393,7 @@ export class SeatActivityService {
       // Claude's own report, read again before anything expires on it: the sweep reads it after this poll.
       let reportRead = false;
       const claudeReportsWaiting = (): boolean => {
-        if (!reportRead) { reportRead = true; this.consultSelfReport(sessionName, seatNodeId!, seat); }
+        if (!reportRead) { reportRead = true; this.consultSelfReport(sessionName, seatNodeId!, seat); seat.selfReportReadThisSweep = true; }
         return seat.selfReportWaiting === true;
       };
       let expired = false, settled = false;
@@ -485,6 +498,11 @@ export class SeatActivityService {
     seat.sources.clear();
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
+    // The occupant's own report and expiry state don't pass to the next one.
+    seat.selfReportWaiting = undefined;
+    seat.permissionExpired = false;
+    seat.expiryOwed = false;
+    seat.selfReportReadThisSweep = false;
     seat.permissionEvidence = null;
     seat.usageLimit = null;
     seat.lastWorkAt = null;
@@ -771,6 +789,11 @@ export class SeatActivityService {
     seat.sources.clear();
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
+    // The occupant's own report and expiry state don't pass to the next one.
+    seat.selfReportWaiting = undefined;
+    seat.permissionExpired = false;
+    seat.expiryOwed = false;
+    seat.selfReportReadThisSweep = false;
     seat.permissionEvidence = null;
     seat.usageLimit = null;
     seat.lastWorkAt = null;
@@ -1405,6 +1428,11 @@ interface SeatLadderState {
   selfReportWaiting?: boolean;
   /** The held permission requests were last settled by their expiry alone (PERMISSION_UNCONFIRMED_LIFETIME_MS). */
   permissionExpired?: boolean;
+  /** That expiry's record didn't land: it's recorded before the next confirmation. */
+  expiryOwed?: boolean;
+  /** The permission poll read the self-report already in this sweep (before an expiry): the sweep's own read is skipped,
+   *  so an unreadable report counts once per sweep. */
+  selfReportReadThisSweep?: boolean;
   sources: Map<string, { latest: ActivityEvidence; latestActivity: ActivityEvidence | null }>;
   trust: Map<EvidenceRungId, RungTrust>;
   promotion: Map<EvidenceRungId, Map<EvidenceRoute | "untagged", PromotionRun>>;

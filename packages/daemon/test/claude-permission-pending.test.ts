@@ -220,6 +220,53 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true, "expired");
   });
 
+  // One unreadable report per sweep: the expiry's own read and the sweep's read are one, so the report isn't retired early.
+  it("counts one unreadable report per sweep when the expiry reads it first", async () => {
+    const report = { status: "waiting" as "waiting" | "idle" | null };
+    const subject = fixture(report);
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    report.status = null;
+    await subject.tick(5 * 60_000 + 1_000);
+    const seat = (subject.service as unknown as { ladder: Map<string, { sources: Map<string, unknown> }> }).ladder.get("seat")!;
+    expect(seat.sources.has("claude:pid-json")).toBe(true);
+  });
+
+  // A new occupant doesn't inherit its predecessor's waiting report: its own unattributed request expires as any other.
+  it("a new occupant's request expires whatever its predecessor's report said", async () => {
+    const report = { status: "waiting" as "waiting" | "idle" | null };
+    const subject = fixture(report);
+    await subject.tick(0);
+    subject.service.declareOccupantSwap("seat", "successor");
+    subject.declare();
+    report.status = null;
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    await subject.tick(5 * 60_000 + 1_000);
+    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true, "expired");
+  });
+
+  // An expiry whose record fails is owed: it's recorded before the next confirmation, so a new wait never joins the old one.
+  it("records an owed expiry before the next confirmation when its first record failed", async () => {
+    const subject = fixture();
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    // The records that landed: the first clear's insert fails (a locked database, say).
+    const recorded: Array<[boolean, string | undefined]> = [];
+    let failNext = true;
+    subject.changed.mockImplementation((_s: string, confirmed: boolean, _r: string, _v: boolean, ended?: string) => {
+      if (!confirmed && failNext) { failNext = false; throw new Error("database is locked"); }
+      recorded.push([confirmed, ended]);
+    });
+    await subject.tick(5 * 60_000 + 1_000).catch(() => {});
+    subject.hook();
+    await subject.tick(1_000);
+    expect(recorded).toEqual([[false, "expired"], [true, undefined]]);
+  });
+
   // A dialog recognized on the pane is positive evidence: it holds however long it stays up.
   it("holds a request whose dialog the pane keeps showing, however long", async () => {
     const subject = fixture();
