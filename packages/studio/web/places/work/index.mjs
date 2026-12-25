@@ -97,6 +97,23 @@ export const clipAtWord = (t) => { const s = String(t ?? "").trimEnd(), i = s.se
 const viewName = (v) => VIEWS.find((x) => x[0] === v)?.[1] ?? v;
 const treeMemo = new WeakMap();
 const tree = (ctx) => { if (!treeMemo.has(ctx)) treeMemo.set(ctx, ctx.api("/api/places/work/tree")); return treeMemo.get(ctx); };
+// The recorded projects (a scan of every machine's folders, most of a minute cold): one read at a time, shared by whoever asks while it's
+// out (the opening check, the sidebar and the overview each asked it, so two cold scans could run at once). Not kept once it lands.
+// A Studio that just started answers its last good list at once (servedAt) while its scan runs; join: the current list, waiting for that
+// scan (never a second one). Each is one read at a time.
+const projectsOut = new WeakMap(), projectsJoin = new WeakMap();
+export const projectsRead = (/** @type {any} */ ctx, { join = false } = {}) => {
+  const out = join ? projectsJoin : projectsOut;
+  if (!out.has(ctx)) out.set(ctx, Promise.resolve(ctx.api(`/api/places/work/projects${join ? "?join=1" : ""}`)).catch(() => null).finally(() => out.delete(ctx)));
+  return out.get(ctx);
+};
+/** The list, then (when it was the last good one, served while the host's scan runs) the current one: each handed to take as it lands.
+ *  @param {any} ctx @param {(r: any) => any} take @param {Promise<any>} [first] a read already asked (the overview asks before its tree) */
+export const projectsThen = async (ctx, take, first = projectsRead(ctx)) => {
+  const r = await first, was = take(r);   // its reads go on while the current list is asked (they take most of a minute cold)
+  if (r?.servedAt) { const cur = await projectsRead(ctx, { join: true }); if (cur?.ok) await take(cur); }
+  await was;
+};
 const showAll = new Set(), showId = new Set();
 // plan.mjs's pages return templates (or ""), drawn as they are. Nothing here trusts a string: a builder that one
 // day returned a string with data in it would have gone in as HTML. The one shell string, windowLine (its own escaping), is trusted where it's used.
@@ -548,8 +565,8 @@ function relatedWork(plan, ctx) {
 // 'Closed (n)' (as on the project page); counts are the open items tagged with the mission's recorded id or folder.
 // Slices are listed where they have open items, by title, never a proposed one. Work outside a project's records stays in the views.
 const projectMemo = new WeakMap();
-// served (the sidebar only): the host answers from its last good read at once and refreshes behind (a project's missions are many Core
-// reads). A page's own read (the overviews, the library's opening) is never served: what it shows is read now.
+// served: the host answers from its last good read at once and refreshes behind (a project's missions are many Core reads). The sidebar
+// and the overviews draw that answer at once and then the current one (projectRefreshed); the library's opening reads current only.
 const missionsUrl = (/** @type {string} */ id, /** @type {Record<string, string>} */ more = {}) => `/api/places/work/plan?${new URLSearchParams({ project: id, missions: "1", ...more })}`;
 // A project on more than one paired machine is listed once per machine, by its key "<id>@<machine>", and
 // named with its machine; the host reads that machine's copy for the key. recordedKeys: the projects answer's ids, a split one as its keys.
@@ -585,22 +602,29 @@ async function askMissions(ctx, id, more = {}, init) {
   }
   return { ok: false, why: "This project's missions are taking too long to read." };
 }
-const projectRead = (ctx, id, served = false) => { let m = projectMemo.get(ctx); if (!m) projectMemo.set(ctx, (m = new Map()));
+// One page's reads of a project, two at most: its served answer (s:, the last good one at once) and its current one (n:). The overview,
+// the sidebar and the sidebar's refresh all share them, so a project is asked by one loop of bounded asks, not three side by side
+// (one project could be asked dozens of times, each ask holding its request up to MISSIONS_WAIT_MS).
+const projectMemoOf = (ctx) => { let m = projectMemo.get(ctx); if (!m) projectMemo.set(ctx, (m = new Map())); return m; };
+const projectRead = (ctx, id, served = false) => { const m = projectMemoOf(ctx);
   const k = `${served ? "s" : "n"}:${id}`;
-  if (!m.has(k)) m.set(k, askMissions(ctx, id, served ? { served: "1" } : {}).catch(() => null)); return m.get(k); };
+  // The current read is never a body the shell kept (fresh): the sidebar's refresh may settle on it as current.
+  if (!m.has(k)) m.set(k, askMissions(ctx, id, served ? { served: "1" } : {}, served ? undefined : { fresh: true }).catch(() => null)); return m.get(k); };
 // ctx.api never throws: a failed refresh comes back as { ok: false, status, why }, so anything but a project read well (or one now
 // gone) counts as failed and keeps the served answer, never replacing it.
-/** After a served answer (it carries servedAt): the host's refresh, joined rather than started again; null when it fails. */
-const projectRefreshed = (ctx, id) => { const p = askMissions(ctx, id, { served: "1", join: "1" }, { fresh: true }).catch(() => null)
-  .then((y) => (projectState(y) === "failed" ? null : y));
-  const m = projectMemo.get(ctx); p.then((y) => { if (y && m) m.set(`s:${id}`, Promise.resolve(y)); }); return p; };
+/** After a served answer (it carries servedAt): the current answer, the same read the overview waits on (the host joins its refresh);
+ *  null when it fails. */
+const projectRefreshed = (ctx, id) => { const m = projectMemoOf(ctx);
+  if (!m.has(`n:${id}`)) m.set(`n:${id}`, askMissions(ctx, id, { served: "1", join: "1" }, { fresh: true }).catch(() => null));
+  const p = m.get(`n:${id}`).then((y) => (projectState(y) === "failed" ? null : y));
+  p.then((y) => { if (y) m.set(`s:${id}`, Promise.resolve(y)); }); return p; };
 const projectState = (x) => (x?.ok === true && Array.isArray(x.missions)
   && x.missions.every((m) => typeof m?.id === "string" && m.id && (m.slices == null || (Array.isArray(m.slices) && m.slices.every((s) => typeof s?.key === "string" && s.key))))
   ? "ok" : x?.ok === false && (x.notFound || x.noRoots) ? "none" : "failed");
 /** Plain Work opens the one recorded library, including while its first pass is empty. An unread or ambiguous inventory keeps the
  * usual view. Explicit views and paired machines never use this choice. @param {any} ctx @param {AbortSignal} signal */
 async function openingLibrary(ctx, signal) {
-  const rec = await ctx.api("/api/places/work/projects").catch(() => null);
+  const rec = await projectsRead(ctx);
   if (signal.aborted || rec?.ok !== true || !Array.isArray(rec.projects) || rec.projects.length !== 1) return null;
   const id = rec.projects[0];
   if (typeof id !== "string" || !id) return null;
@@ -790,6 +814,9 @@ function projectTreeHtml(p, listed, a, r = {}, { solo = false, open = {}, gid = 
   return { missions: live.length || ended.length || unreadable || !svcs.length ? branch("tn", p.count || "", html`${body}${closed}`, !!(live.length || ended.length || unreadable)) : "", services, nMissions: live.length, nServices: liveSvc.length };
 }
 
+/** What the overview is still reading: one or two projects by name, more as a count (many names would run lines above the page).
+ *  @param {string[]} names */
+export const stillReading = (names) => (names.length > 2 ? `${names.length} projects` : names.join(" and "));
 // Every project's own read (the sidebar's, memoised per page), grouped into Services or Missions.
 /** How long the overview waits for every project before drawing the ones read so far. */
 export let OVERVIEW_FIRST_MS = 6_000;
@@ -797,15 +824,20 @@ export let OVERVIEW_FIRST_MS = 6_000;
 export const setOverviewFirst = (ms) => { OVERVIEW_FIRST_MS = ms; };
 async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   styles("/places/work/work.css"); styles("/places/work/services.css");
-  // The tree and the recorded projects are independent reads; ask both at once.
-  const [d, rec] = await Promise.all([tree(ctx).catch(() => null), ctx.api("/api/places/work/projects").catch(() => null)]); if (signal.aborted) return;
+  // The tree and the recorded projects are independent reads; ask both at once. The tree's projects start reading as soon as it's in; the
+  // recorded projects join when their scan lands, which reads every machine's folders and takes most of a minute cold, with nothing
+  // drawn until then.
+  const recP = projectsRead(ctx);
+  const d = await tree(ctx).catch(() => null); if (signal.aborted) return;
   const ids = new Set((d?.tree?.projects ?? []).map((p) => p.id).filter(Boolean));
-  for (const id of recordedKeys(rec)) ids.add(id);
-  for (const [id, copies] of Object.entries(rec?.ok ? rec.perMachine ?? {} : {})) if (Array.isArray(copies) && copies.length > 1) ids.delete(id);   // listed per machine instead
+  let listing = true;
   // Each project's read lands on its own; the page draws once the first ones are in (or after OVERVIEW_FIRST_MS) and again as each of the
   // rest lands, saying which are still being read. Waiting for every project would let one slow cold read on another machine keep the
   // whole overview blank.
-  const ordered = [...ids].sort(), got = new Map();
+  // A project with a served answer (its last good one, kept by the host) is drawn from it at once and counts as updating until its
+  // current read lands, so a project whose read takes minutes through a paired machine shows meanwhile.
+  let ordered = [...ids].sort();
+  const got = new Map(), updating = new Set(), kept = /** @type {Map<string, string>} */ (new Map());
   const card = (m, project) => { const sh = m.shape ?? {}, kk = sh.statusWords === "Shipped" ? "ok" : sh.statusWords === "In progress" ? "hot" : "";
     return html`<a class="rel" href="${ctx.href({ work: { mission: m.id, project } })}"><b>${m.title ?? m.id}</b>${tourChip(m)}${sh.shape === "release" && sh.statusWords ? html`<span class="chip ${kk}">${sh.statusWords}</span>` : ""}<span class="sub">${m.ok ? missionLine(m) : `Can't be read (${m.why})`}</span></a>`; };
   const paint = () => {
@@ -822,9 +854,15 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
     }
     groups.sort((a, b) => String(a.title).localeCompare(String(b.title)));
     const pending = ordered.filter((id) => !got.has(id)).map((id) => projectLabel(id));
+    const behind = ordered.filter((id) => got.has(id) && updating.has(id)).map((id) => projectLabel(id));
     // Plain words, never the kit's waiting mark: the page redraws as each project lands, and the mark's words appear only after a CSS delay
     // that each redraw restarts, so with several machines only its dots were ever seen.
-    const still = pending.length ? html`<p class="sub wk-still" role="status" data-overview-reading>Still reading ${pending.join(", ")}…</p>` : "";
+    const still = pending.length ? html`<p class="sub wk-still" role="status" data-overview-reading title=${pending.join(", ")}>Still reading ${stillReading(pending)}…</p>`
+      : listing ? html`<p class="sub wk-still" role="status" data-overview-listing>Finding this Studio's other projects…</p>`
+      : behind.length ? html`<p class="sub wk-still" role="status" data-overview-updating title=${behind.join(", ")}>Updating ${stillReading(behind)}…</p>`
+      : kept.size ? html`<p class="sub wk-still" role="status" data-overview-kept>${stillReading(ordered.filter((id) => kept.has(id)).map((id) => projectLabel(id)))}: shown as read at ${hhmm(String([...kept.values()].sort()[0]))}; this update couldn't be read.</p>` : "";
+    // Nothing read yet and the project list still being found: only the line, never an empty overview that reads as "no projects".
+    if (listing && !groups.length && !unread.length) { draw(lw?.body ?? el, html`${still}`); return; }
     // All work, Calm or Live (live-work.mjs): the Missions table, each mission's open requests as pieces.
     const moving = lw ? (/** @type {any} */ m) => piecesTpl(piecesOf(lw.requests, { mission: [m.id, m.recordedId].filter(Boolean), project: m.project }).concat(
       (m.slices ?? []).flatMap((/** @type {any} */ s) => piecesOf(lw.requests, { mission: [m.id, m.recordedId].filter(Boolean), slice: [s.key, s.id].filter(Boolean), project: m.project }))).filter((q) => q.st !== "done" && !onHold(q, lw.now)), { now: lw.now }) : null;
@@ -844,11 +882,34 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   /** @type {any} */ let lw = null, shown = false, wsMore = false, allMissions = /** @type {any[]} */ ([]);
   if (k === "missions" || k === "workspace") void runLevel(el, { r, ctx, signal, head: { at: 0 }, missions: () => allMissions, paint: (body, o) => { lw = { body, ...o }; if (shown) paint(); },
     reread: async () => { await Promise.all(ordered.map((id) => projectRefreshed(ctx, id).then((x) => { if (x) got.set(id, x); }))); paint(); } });
-  const all = Promise.all(ordered.map((id) => projectRead(ctx, id).then((x) => { got.set(id, x); if (shown) paint(); })));
-  let timer; await Promise.race([all, new Promise((r) => { timer = setTimeout(r, OVERVIEW_FIRST_MS); })]); clearTimeout(timer); if (signal.aborted) return;
+  // Its served answer first (the sidebar's same read): with a servedAt it's the last good answer, drawn while the current read (the
+  // sidebar's same refresh) goes on and then replaced by it; a current read that fails keeps it. Without one it's already current. One
+  // read of each project at a time, never two loops beside each other.
+  const live = (/** @type {string} */ id) => ordered.includes(id);   // a project dropped from the list (split per machine) is never drawn
+  const readOne = (/** @type {string} */ id) => projectRead(ctx, id, true).then((x) => {
+    if (!live(id)) return;
+    got.set(id, x);
+    if (!x?.servedAt || projectState(x) !== "ok") { if (shown) paint(); return; }
+    updating.add(id); if (shown) paint();
+    return projectRefreshed(ctx, id).then((y) => { if (!live(id)) return; if (y) got.set(id, y); else kept.set(id, x.servedAt); updating.delete(id); if (shown) paint(); });
+  });
+  const reads = ordered.map(readOne);
+  // The recorded projects, when their scan lands: each new one starts reading; one listed per machine replaces its single id.
+  const listed = projectsThen(ctx, (rec) => {
+    listing = false; if (signal.aborted) return;
+    const next = new Set(ordered);
+    for (const id of recordedKeys(rec)) next.add(id);
+    for (const [id, copies] of Object.entries(rec?.ok ? rec.perMachine ?? {} : {})) if (Array.isArray(copies) && copies.length > 1) next.delete(id);   // listed per machine instead
+    const added = [...next].filter((id) => !ordered.includes(id));
+    ordered = [...next].sort();
+    for (const id of [...got.keys()]) if (!next.has(id)) { got.delete(id); updating.delete(id); kept.delete(id); }
+    if (shown) paint();
+    return Promise.all(added.map(readOne));
+  }, recP);
+  let timer; await Promise.race([Promise.all(reads), new Promise((r) => { timer = setTimeout(r, OVERVIEW_FIRST_MS); })]); clearTimeout(timer); if (signal.aborted) return;
   shown = true; paint();
   rowLinks(el, ctx, signal);
-  await all; paint();
+  await Promise.all([...reads, listed]); paint();
 }
 
 export default /** @satisfies {import("../../types").Place} */ ({
@@ -919,6 +980,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Every recorded project (its own project.yaml), not only those with open items, so a project stays reachable from
     // Work when everything is done. That list is its own read, after Views are drawn. Counts come from the tags.
     const projects = t.projects.filter((p) => p.id);
+    const servedOnly = new Set();   // projects only a served (last good) list named, until the current list says
     const addRecorded = (ids) => { for (const id of Array.isArray(ids) ? ids : []) if (typeof id === "string" && id && !projects.some((p) => p.id === id)) projects.push({ id, count: 0, missions: [] }); };
     // Views draw immediately; Projects only from each project's own read; 'Projects can't be read right now.' when one fails.
     // Two sections, Missions and Services, each grouped by project; each heading opens its overview.
@@ -1011,10 +1073,16 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ctx.api("/api/places/decisions/?light=1").catch(() => null).then((x) => { decs = x; drawTree(); }),   // the count only: no actions reads
       Promise.resolve(ctx.api("/api/places/needs/badge")).catch(() => null).then((x) => { needsBadge = x; drawTree(); }),   // Needs you's own count
       ...projects.map(sideRead),
-      ctx.api("/api/places/work/projects").catch(() => null).then((r) => { const before = projects.length; addRecorded(recordedKeys(r));
+      // A served list (the last good one) then the current one: a project only the served list named, and the current one doesn't,
+      // is gone, so its row goes too.
+      projectsThen(ctx, (r) => { const ids = recordedKeys(r), had = new Set(projects.map((p) => p.id));
+        let gone = false;
+        if (r?.servedAt) { for (const id of ids) if (!had.has(id)) servedOnly.add(id); }
+        else if (servedOnly.size) { const now = new Set(ids); for (let i = projects.length - 1; i >= 0; i--) if (servedOnly.has(projects[i].id) && !now.has(projects[i].id)) { projects.splice(i, 1); gone = true; } servedOnly.clear(); }
+        addRecorded(ids);
         unread = Array.isArray(r?.machinesUnread) ? r.machinesUnread.filter((/** @type {any} */ u) => typeof u?.name === "string") : [];
-        homes = r?.ok && Array.isArray(r.machines) ? r.machines : []; if (unread.length || homes.length) drawTree();
-        return Promise.all(projects.slice(before).map(sideRead)); }),
+        homes = r?.ok && Array.isArray(r.machines) ? r.machines : []; if (gone || unread.length || homes.length) drawTree();
+        return Promise.all(projects.filter((p) => !had.has(p.id)).map(sideRead)); }),
     ]);
   },
 
@@ -1036,8 +1104,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (r.opening && machines !== null) {
       // A project counts when the work names one OR its folder is recorded: on a primary machine the projects live on its machines, so its
       // own queue names none and the tree alone kept Work on the machines' table.
-      const [t, pj] = await Promise.all([tree(ctx).catch(() => null), Promise.resolve(ctx.api("/api/places/work/projects")).catch(() => null)]); if (signal.aborted) return;
-      if ((t?.tree?.projects ?? []).some((p) => p?.id) || (pj?.ok && (pj.projects ?? []).length)) return ctx.go(ctx.href({ work: { missions: "all" } }), { replace: true });
+      // The tree (a few seconds) decides when it names a project; the recorded projects' scan is waited for only when it names none, so the
+      // overview never waits on a scan the tree didn't need.
+      const t = await tree(ctx).catch(() => null); if (signal.aborted) return;
+      if ((t?.tree?.projects ?? []).some((p) => p?.id)) return ctx.go(ctx.href({ work: { missions: "all" } }), { replace: true });
+      const pj = await projectsRead(ctx); if (signal.aborted) return;
+      if (pj?.ok && (pj.projects ?? []).length) return ctx.go(ctx.href({ work: { missions: "all" } }), { replace: true });
     }
     // A mission's or slice's own page is that mission's, read from its own machine's folder and queue: the machines' work isn't drawn above
     // it (on a primary machine it filled the top of the page, so the mission sat below it, or seemed not to be there while it was read).

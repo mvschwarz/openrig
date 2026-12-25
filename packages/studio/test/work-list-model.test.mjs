@@ -321,19 +321,6 @@ test("Work teaches its own term: under MISSIONS, open the first time in this bro
   assert.equal(teachMissionsOpen({ getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } }), true);
 });
 
-test("the Missions and Services overviews read each project now, never the sidebar's served answer", async () => {
-  for (const r of [{ missions: "all" }, { services: "all" }]) {
-    const calls = [];
-    const el = fakeEl({ innerHTML: "", addEventListener() {} });
-    const t = tree({ projects: [{ id: "dock", count: 0, missions: [] }] });
-    const base = api({ "/api/places/work/tree": t });
-    await workPlace.main(el, r, { ...ctx, api: async (p, o) => { calls.push(p); return base(p, o); } }, new AbortController().signal);
-    const reads = calls.filter((p) => p.includes("missions=1"));
-    assert.ok(reads.length >= 1, JSON.stringify(calls));
-    assert.ok(reads.every((p) => !p.includes("served=")), JSON.stringify(reads));
-  }
-});
-
 test("the Missions overview draws the projects read so far, says which are still being read, and adds the rest as each lands", async () => {
   const { setOverviewFirst } = await import("../web/places/work/index.mjs");
   setOverviewFirst(20);
@@ -351,7 +338,7 @@ test("the Missions overview draws the projects read so far, says which are still
     const done = workPlace.main(el, { missions: "all" }, { ...ctx, api: read }, new AbortController().signal);
     await new Promise((r) => setTimeout(r, 80));
     assert.match(el.innerHTML, /Fast Co launch/, "the project read first is drawn without waiting for the slow one");
-    assert.match(el.innerHTML, /<p class="sub wk-still" role="status" data-overview-reading>Still reading Slow Co…<\/p>/, "and the one still out is said by its recorded name, in plain words");
+    assert.match(el.innerHTML, /<p class="sub wk-still" role="status" data-overview-reading title="Slow Co">Still reading Slow Co…<\/p>/, "and the one still out is said by its recorded name, in plain words");
     assert.doesNotMatch(el.innerHTML, /Slow Co launch/);
     release(); await done;
     assert.match(el.innerHTML, /Slow Co launch/); assert.match(el.innerHTML, /Fast Co launch/);

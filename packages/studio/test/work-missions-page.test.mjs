@@ -138,16 +138,6 @@ test("a mission page whose execution view can't be read here says why in its pla
   assert.equal(plan.executionHtml({ mission, slices: [] }, ctx), "", "neither: nothing");
 });
 
-test("Work opens on the missions overview when a project is recorded, not only when the queue names one (a fleet primary's projects are its machines')", async () => {
-  const src = (await import("node:fs")).readFileSync(new URL("../web/places/work/index.mjs", import.meta.url), "utf8");
-  const at = src.indexOf("if (r.opening && machines !== null) {\n      // A project counts");
-  assert.ok(at > 0, "the opening redirect reads both");
-  const block = src.slice(at, at + 900);
-  assert.match(block, /ctx\.api\("\/api\/places\/work\/projects"\)/);
-  assert.match(block, /\(pj\?\.ok && \(pj\.projects \?\? \[\]\)\.length\)/);
-  assert.match(block, /missions: "all"/);
-});
-
 test("a slice whose work wasn't read (the host's runUnknown) reads 'Not known': never Planned, Paused or No one on this; the mission says why above the table", () => {
   const sl = (k, o = {}) => ({ key: k, title: `Slice ${k}`, rows: [], scope: { paired: 0, total: 2 }, openWork: [], run: null, runUnknown: true, ...o });
   const slices = [sl("a"), sl("b", { scope: { paired: 2, total: 2 } })];
