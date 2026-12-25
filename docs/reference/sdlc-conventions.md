@@ -217,7 +217,12 @@ For an artifact subject, `rig proof judge --subject artifact:artifacts/page.html
 captures a SHA-256 of that whole file under the selected project root. Absolute
 paths inside that root also work. The receipt's optional `subjectHash` records
 the project-relative file and digest; callers do not supply it. Every
-proof read recomputes `subjectCoverage` for the item's and each judge's latest
+new capture leaves an explicit or inherited subject pathname with a literal `..`
+segment unhashed. Evidence keeps its normal relative-path resolution; a stored
+subject ref inferred from evidence uses that evidence's canonical pathname.
+When a correction supplies no subject and the preceding receipt has no subject
+hash, it also records no hash; an explicit subject can establish a new baseline.
+Every proof read recomputes `subjectCoverage` for the item's and each judge's latest
 receipt: `covered`, `changed`, `missing`, `unknown` (unreadable or recorded for a different scope), or `not-recorded`
 (no baseline, including older receipts and non-file subjects). A subject outside
 the project is not read. Failure to hash a subject never prevents recording a
