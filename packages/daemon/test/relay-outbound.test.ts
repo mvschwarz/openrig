@@ -1151,6 +1151,38 @@ describe("Capability 3 — relay-outbound protocol v1, replyRef, and pure transp
       ],
     };
 
+    it("prints an option's then (what happens next if it's picked) after its label, as it does a description", () => {
+      const prepared = prepareRelayDecision(
+        {
+          kind: "outbound_decision",
+          decisionId: "dec-then-1",
+          op: OUTBOUND_OP,
+          entityBindingRef: "sam@external",
+          payload: {
+            qitemId: "q-then-1",
+            notificationKey: "q-then-1:1",
+            ownerNotificationKind: "human-required",
+            ownerNotificationLevel: "ALERT",
+            summary: "Refund window",
+            body: "Pick one.",
+            humanIntent: "decision",
+            humanQuestions: [{ id: "window", question: "Which refund window?", options: [
+              { id: "keep", label: "Keep 30 days", recommended: true, then: "Support keeps answering refunds the way it does now." },
+              { id: "short", label: "Move to 14 days" },
+            ] }],
+            prefs: { deliveryClass: "A" as const, availability: "available" as const },
+          } satisfies OutboundPostPayload,
+        },
+        {
+          loadHumanRegistry: () => reg,
+          lookupQuestionState: () => ({ qitemId: "q-then-1", mode: "park", episodeKey: "q-then-1:1", decisionRevision: "dr1-then-1", humanIntent: "decision" }),
+        },
+      );
+      const body = (prepared.payload as RelayPayloadCarry & Record<string, unknown>).relayEnvelope!.body;
+      expect(body).toContain("- Keep 30 days (recommended) — Support keeps answering refunds the way it does now.");
+      expect(body).toMatch(/^- Move to 14 days$/m);   // no then: the label alone
+    });
+
     it("freezes and POSTs a single complete > 64 KiB JSON envelope with full ASCII, multibyte CJK, emoji, summary overflow, humanDetail, and humanQuestions/options without multipart splitting or clipping", async () => {
       const asciiBlock = "ASCII-LINE-0123456789-abcdefghijklmnopqrstuvwxyz\n".repeat(900) + "ASCII-TAIL-MARKER";
       const cjkBlock = "日本語と中国語と한국어の長文テスト検証データ".repeat(1400) + "CJK-TAIL-終端";

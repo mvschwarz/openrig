@@ -374,7 +374,8 @@ function renderPlainTextBody(p: OutboundPostPayload): string {
       if (header) qLines.push(`[${header}]`);
       qLines.push(redactSecrets(String(q.question ?? "")).trim());
       for (const opt of q.options ?? []) {
-        const desc = redactSecrets(String((opt as { description?: string }).description ?? "")).trim();
+        // An option's then (what happens next if it's picked); description is the older name some senders use.
+        const desc = redactSecrets(String(opt.then ?? (opt as { description?: string }).description ?? "")).trim();
         const descSuffix = desc ? ` — ${desc}` : "";
         qLines.push(`- ${redactSecrets(String(opt.label ?? "")).trim()}${opt.recommended ? " (recommended)" : ""}${descSuffix}`);
       }

@@ -173,7 +173,8 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
   const lines: string[] = [];
   for (const q of questions) {
     const question = bounded(`*${inert(q.question)}*`, SLACK_SECTION_CAP, "question");
-    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}`);
+    // An option's then (what happens next if it's picked) follows its label: "• <label> (recommended): <then>".
+    const options = q.options.map((o) => `• ${recommendationLabel(inert(o.label), o.recommended)}${o.then ? `: ${inert(o.then)}` : ""}`);
     blocks.push({ type: "section", text: { type: "mrkdwn", text: question } });
     lines.push(question, ...options);
     // A resolved decision keeps its questions as history: options as text, no live buttons, no reply hint.
@@ -181,6 +182,8 @@ function buildQuestionBlocks(questions: readonly HumanQuestion[], buttons = true
       blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });
       continue;
     }
+    // A button carries only its label, so options with a then are also listed above the buttons, where the person reads them.
+    if (q.options.some((o) => o.then)) blocks.push({ type: "section", text: { type: "mrkdwn", text: bounded(options.join("\n"), SLACK_SECTION_CAP, "options") } });
     blocks.push({
       type: "actions",
       block_id: `${QUESTION_BLOCK_PREFIX}${q.id}`,

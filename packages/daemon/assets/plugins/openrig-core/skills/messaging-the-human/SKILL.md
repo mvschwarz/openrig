@@ -194,8 +194,12 @@ That resumes a row blocked on the ask. For a row parked on the person itself,
 
 A **decision** with a few clear choices can carry `--human-questions-file <path>`:
 a JSON array of 1–4 questions, each
-`{"id", "question", "options": [{"id", "label", "recommended"?}]}` with 2–4
-options (labels up to 75 characters, at most one recommended). The TUI lists
+`{"id", "question", "options": [{"id", "label", "recommended"?, "then"?}]}` with 2–4
+options (labels up to 75 characters, at most one recommended). Under each option,
+write one line on what happens next if the person picks it, in their terms (who
+does what, and when). Don't repeat the label. That line is the option's `then`
+(up to 160 characters): Studio shows it under the option and Slack beside it, and
+an option without one shows only its label. The TUI lists
 each question with its options, and Slack (when alerted) shows each as a row of buttons. Each click records that answer on the item, and
 the decision resolves once every question has one. You then receive one reply
 row listing the answers. In `humanAnswers`, clicked answers are option-id strings.

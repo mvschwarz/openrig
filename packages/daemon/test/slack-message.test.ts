@@ -384,3 +384,31 @@ describe("question and conversation cues", () => {
     expect(JSON.stringify(update.blocks)).not.toContain("to answer it");
   });
 });
+
+describe("an option's then: one line on what happens next, beside its label", () => {
+  const refund = (then: boolean) => [{ id: "window", question: "Which refund window?", options: [
+    { id: "keep", label: "Keep 30 days", recommended: true, ...(then ? { then: "Support keeps answering refunds the way it does now." } : {}) },
+    { id: "short", label: "Move to 14 days", ...(then ? { then: "Support updates the help page and answers new requests with 14 days, from today." } : {}) },
+  ] }];
+  const sections = (blocks: unknown[]) => (blocks as Array<{ type: string; text?: { text: string } }>).filter((b) => b.type === "section").map((b) => b.text?.text ?? "");
+
+  it("lists each option with its then above the buttons, and in the accessible text; the buttons keep their labels", () => {
+    const message = buildOutboundMessage({ qitemId: "q-then", summary: "Refunds", body: "Pick one.", humanQuestions: refund(true) }, { sourceLabel: "test" });
+    const list = "• Keep 30 days (recommended): Support keeps answering refunds the way it does now.\n• Move to 14 days: Support updates the help page and answers new requests with 14 days, from today.";
+    expect(sections(message.blocks)).toContain(list);
+    expect(message.text).toContain(list);
+    const buttons = (message.blocks as Array<{ type: string; elements?: Array<{ text: { text: string } }> }>).find((b) => b.type === "actions")?.elements?.map((e) => e.text.text);
+    expect(buttons).toEqual(["Keep 30 days", "Move to 14 days"]);
+  });
+
+  it("without a then, the message is as it was: no list above the buttons", () => {
+    const message = buildOutboundMessage({ qitemId: "q-plain", summary: "Refunds", body: "Pick one.", humanQuestions: refund(false) }, { sourceLabel: "test" });
+    expect(sections(message.blocks).some((t) => t.startsWith("• "))).toBe(false);
+    expect(message.text).toContain("• Keep 30 days (recommended)\n• Move to 14 days");
+  });
+
+  it("in a shared channel (no buttons), the options list carries each then", () => {
+    const message = buildOutboundMessage({ qitemId: "q-then-shared", summary: "Refunds", body: "Pick one.", sharedChannel: true, humanQuestions: refund(true) }, { sourceLabel: "test" });
+    expect(sections(message.blocks).join("\n")).toContain("• Move to 14 days: Support updates the help page");
+  });
+});

@@ -7,6 +7,9 @@ export interface HumanQuestionOption {
   id: string;
   label: string;
   recommended?: boolean;
+  /** One line on what happens next if the person picks this option, in their terms (who does what, and when). Shown under the
+   *  label; an option without one shows nothing more. */
+  then?: string;
 }
 
 export interface HumanQuestion {
@@ -42,6 +45,8 @@ export const MIN_OPTIONS = 2;
 export const MAX_OPTIONS = 4;
 export const MAX_OPTION_LABEL = 75; // Slack button text limit
 export const MAX_QUESTION_TEXT = 500;
+/** One line: four options with their labels and this, plus the question, stay well inside one Slack section (3,000 characters). */
+export const MAX_OPTION_THEN = 160;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 const ID_RULE = 'id must be 1–40 letters, digits, "-" or "_".';
 
@@ -77,8 +82,13 @@ export function parseHumanQuestions(value: unknown): HumanQuestionsParse {
       if (typeof o.label !== "string" || !o.label.trim()) return fail(`${optionWhere}: label is required.`);
       if (o.label.length > MAX_OPTION_LABEL) return fail(`${optionWhere}: label is over Slack's ${MAX_OPTION_LABEL}-character button limit.`);
       if (o.recommended != null && typeof o.recommended !== "boolean") return fail(`${optionWhere}: recommended must be true or false.`);
+      if (o.then != null && typeof o.then !== "string") return fail(`${optionWhere}: then must be text.`);
+      const then = typeof o.then === "string" ? o.then.trim() : "";
+      if (then.length > MAX_OPTION_THEN) return fail(`${optionWhere}: then is over ${MAX_OPTION_THEN} characters; keep it to one line.`);
       if (o.recommended) recommended++;
-      options.push(o.recommended ? { id: o.id, label: o.label, recommended: true } : { id: o.id, label: o.label });
+      // Key order is fixed (id, label, recommended, then): stored JSON, and every revision hashed from it, stays as before for
+      // options without a then.
+      options.push({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true as const } : {}), ...(then ? { then } : {}) });
     }
     if (recommended > 1) return fail(`${where}: mark at most one option as recommended.`);
     questions.push({ id: q.id, question: q.question, options });
