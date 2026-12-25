@@ -216,7 +216,8 @@ Every event's data carries the run's `runId` and its time `at`; the table lists 
 
 A re-ask after an answer that isn't one of the offered options is a new `permission.requested`, with its new row id.
 An event is capped at 64 KiB and 200 levels of nesting: a larger one has its longest strings shortened, a deeper one has
-`…` for what's nested below, and either carries `truncated: true`.
+`…` for what's nested below, and either carries `truncated: true`. That's the connector's cut; the daemon keeps one over
+either cap from any other client as an empty event, marked the same.
 
 **Reading it:** `GET /api/exec/runs/<runId>/events` on the daemon, as server-sent events. It takes a client on this
 machine, any seat's or yours, with no token. A request from another machine, or one a proxy or another host's daemon

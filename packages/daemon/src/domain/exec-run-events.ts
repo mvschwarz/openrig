@@ -142,8 +142,7 @@ export class ExecRunEvents {
     });
     if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) {
       for (const { qitem_id } of this.db.prepare("SELECT DISTINCT qitem_id FROM exec_runs WHERE erased_at IS NULL").all() as Array<{ qitem_id: string }>) {
-        // One run that can't be ended doesn't keep the daemon from starting.
-        try { this.endAbandoned(qitem_id); } catch (error) { console.error(`exec runs on ${qitem_id} couldn't be checked at start:`, error); }
+        this.endAbandoned(qitem_id);
       }
     }
   }
@@ -151,8 +150,13 @@ export class ExecRunEvents {
   /** Ends each run on the row that reported no outcome and whose row is no longer claimed by it: a `not-received` gap
    *  for the next number (what the connector may have sent and didn't deliver) and any below it that never arrived, then
    *  `run.outcome` `unknown`, which ends its streams. A run whose row stays claimed stays open: the connector may still
-   *  be running. */
+   *  be running. Never throws: ending a run writes, and one that can't be ended (a full disk, say) must not keep what's
+   *  stored from being read, or the daemon from starting. */
   endAbandoned(qitemId: string): void {
+    try { this.endUnclaimed(qitemId); } catch (error) { console.error(`exec runs on ${qitemId} couldn't be ended:`, error); }
+  }
+
+  private endUnclaimed(qitemId: string): void {
     const runs = this.db.prepare("SELECT * FROM exec_runs WHERE qitem_id = ? AND erased_at IS NULL").all(qitemId) as RunRow[];
     if (runs.length === 0) return;
     const row = this.repo.getById(qitemId);

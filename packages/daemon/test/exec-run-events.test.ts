@@ -487,6 +487,24 @@ describe("exec run events: a run whose connector is gone", () => {
     });
   }
 
+  it("a run that can't be ended can still be read, from the start and live", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
+    f.db.exec("CREATE TRIGGER no_ending BEFORE INSERT ON exec_run_events WHEN NEW.type = 'run.outcome' BEGIN SELECT RAISE(ABORT, 'synthetic: cannot store'); END");
+    f.db.prepare("UPDATE queue_items SET state = 'pending', claimed_at = NULL WHERE qitem_id = 'qitem-a'").run();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const app = new Hono(); app.get("/", (c) => streamRunEvents(c, f.events, "run-a", { tickMs: 10 }));
+      const open = frames(await app.request("/"), 10, 1500);
+      // Past some ticks the stream is still open: once the run can be ended, it is.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(logged.mock.calls.length).toBeGreaterThan(1);
+      expect(f.events.outcomeSeq("run-a")).toBeNull();
+      f.db.exec("DROP TRIGGER no_ending");
+      expect((await open).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"], ...ending(3)]);
+    } finally { logged.mockRestore(); }
+  });
+
   it("a run that can't be ended when the daemon starts stops neither the daemon nor the ending of the others", async () => {
     const f = fixture({}, { hearsRows: false });
     for (const name of ["a", "b"]) {
