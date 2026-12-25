@@ -161,65 +161,72 @@ comments:
 
 The daemon's event surface is the single `RigEvent` discriminated union.
 
-`RigEvent` is declared at `packages/daemon/src/domain/types.ts:108`
-(`export type RigEvent =`) and runs through `types.ts:313`. It has **98 union
-members** declaring **99** `type` literals: one member (`types.ts:109`) carries
-both `proof.judged` and `proof.sources_changed`.
+`RigEvent` is declared at `packages/daemon/src/domain/types.ts:172`
+(`export type RigEvent =`) and runs through `types.ts:501`. It has **149 union
+members** declaring **148** distinct `type` literals: one member (`types.ts:174`) carries
+both `proof.judged` and `proof.sources_changed`; `seat.restart_in_place_started` (`:235`, `:238`) and
+`seat.restart_in_place_finished` (`:236`, `:239`) are each declared by two members; and one member (`:224`)
+imports `SeatReapedEvent` (`seat.reaped`) from `domain/seat-reaper-events.ts:5`.
 
 - Members:
-  `sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts | grep -c 'type: "'`
+  `sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts | grep -c '^  |'`
 - Type literals:
-  `sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | sort -u | wc -l`
+  `{ sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts; cat packages/daemon/src/domain/seat-reaper-events.ts; } | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | sort -u | wc -l`
 
-**96** of the 99 literals appear as a `type: "<x>"` literal somewhere in
+**144** of the 148 literals appear as a `type: "<x>"` literal somewhere in
 `packages/daemon/src` outside `types.ts` (mostly in `domain/` and `routes/`;
-`seat.model_divergence` is built in `startup.ts`). **3** are declared but never
-constructed: `session.status_changed`, `continuity.sync`, and `continuity.degraded`
+`seat.model_divergence` is built in `startup.ts`), and `seat.restart_in_place_started` is built through the
+`RESTART_STARTED` constant (`seat-restart-in-place.ts:218`), so the command below prints it too. **3** are
+declared but never constructed: `session.status_changed`, `continuity.sync`, and `continuity.degraded`
 (per #490, `qitem.closure_overdue` is produced by `QueueRepository.recordClosureOverdue`
 when swept by `queue-stuck-sweep`, and `mission_control.view_refreshed` was retired).
 List them with:
 
-`for t in $(sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | tr -d '"'); do git grep -q -F "type: \"$t\"" -- packages/daemon/src ':!packages/daemon/src/domain/types.ts' || echo "$t"; done`
+`for t in $({ sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts; cat packages/daemon/src/domain/seat-reaper-events.ts; } | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | tr -d '"' | sort -u); do git grep -q -F "type: \"$t\"" -- packages/daemon/src ':!packages/daemon/src/domain/types.ts' || echo "$t"; done`
 
 ### Per-prefix event families
 
-Each count below is the number of `type` literals per prefix in the union body
-(`types.ts:108`–`313`):
-`sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | tr -d '"' | cut -d. -f1 | sort | uniq -c | sort -rn`.
+Each count below is the number of distinct `type` literals per prefix in the union body
+(`types.ts:172`–`501`, plus `seat.reaped` from `seat-reaper-events.ts`):
+`{ sed -n '/^export type RigEvent =/,/^export type PersistedEvent/p' packages/daemon/src/domain/types.ts; cat packages/daemon/src/domain/seat-reaper-events.ts; } | grep -oE '"[a-z_]+(\.[a-z_]+)+"' | sort -u | tr -d '"' | cut -d. -f1 | sort | uniq -c | sort -rn`.
 
 | Prefix | Types | Sample / role |
 |---|---|---|
-| `node.*` | 15 | `node.added` (`types.ts:126`) … `node.startup_proof_rejected` (`:229`) — lifecycle/startup |
+| `node.*` | 31 | `node.input_route_changed` (`types.ts:193`) … `node.startup_proof_rejected` (`:400`) — lifecycle/startup and per-node setting changes |
+| `seat.*` | 16 | `seat.model_divergence` (`:180`) … `seat.handover_completed` (`:357`) — model divergence, runtime home, reap (`seat.reaped`, `:224`), keep-alive, restart in place, fresh launch, token, attention clear, runtime change, handover |
+| `transport.*` | 9 | delivery evidence, hook bridge, prompt observation/override, send refusal (`:261`–`:294`, `:426`) |
 | `workflow.*` | 8 | workflow runtime (detail in `workflow-runtime.md`) |
 | `session.*` | 8 | session discovery / status / detach / vanish / stop / clean / resume-token audit |
-| `rig.*` | 7 | `rig.created` / `rig.deleted` / `rig.imported` / `rig.stopped` / `rig.archived` / `rig.unarchived` / `rig.expanded` (`:241`) |
-| `watchdog.*` | 5 | `watchdog.evaluation_fired` (`:280`) … `watchdog.job_stopped` (`:284`) |
-| `seat.*` | 5 | `seat.model_divergence` (`:115`) … `seat.handover_completed` (`:200`) — model divergence, fresh launch, attention clear, handover |
-| `queue.*` | 5 | queue lifecycle (`:249`–`:252`, `:262`; detail in `coordination-primitive.md`) |
+| `queue.*` | 8 | queue lifecycle (`:420`, `:424`–`:425`, `:427`–`:429`, `:439`, `:443`; detail in `coordination-primitive.md`) |
+| `rig.*` | 7 | `rig.created` / `rig.deleted` / `rig.imported` / `rig.stopped` / `rig.archived` / `rig.unarchived` / `rig.expanded` (`:412`) |
+| `watchdog.*` | 6 | `watchdog.evaluation_fired` (`:464`) … `watchdog.job_updated` (`:471`) |
+| `restore.*` | 6 | restore start/complete/subset-complete/reconcile and kernel-seat cleared/compensated (`:243`–`:247`, `:253`; detail in `lifecycle-snapshot-restore.md`) |
+| `agent.*` | 6 | `agent.runner_observation` (`:254`), `agent.activity` (`:255`), `agent.runner_turn` (`:297`), `agent.runner_turn_fenced` (`:299`), `agent.runner_map_lost` (`:300`), `agent.session_identity` (`:301`) |
 | `package.*` | 5 | legacy package/install engine events |
-| `mission_control.*` | 4 | audit/notification (`:308`–`:313`; detail in `mission-control.md`) |
 | `bootstrap.*` | 5 | legacy bootstrap-run events |
-| `restore.*` | 4 | restore start/complete/subset-complete/reconcile (detail in `lifecycle-snapshot-restore.md`) |
+| `mission_control.*` | 4 | audit/notification (`:495`–`:500`; detail in `mission-control.md`) |
 | `classifier.*` | 4 | classifier-lease lifecycle |
-| `qitem.*` | 2 | `qitem.fallback_routed` (`:253`), `qitem.closure_overdue` (`:254`) |
-| `proof.*` | 2 | `proof.judged`, `proof.sources_changed` — one union member (`:109`) |
-| `pod.*` | 2 | `pod.created` (`:215`), `pod.deleted` (`:216`) |
-| `inbox.*` | 2 | `inbox.absorbed` (`:255`), `inbox.denied` (`:256`) |
-| `continuity.*` | 2 | `continuity.sync` (`:230`), `continuity.degraded` (`:231`) |
-| `agent.*` | 2 | `agent.activity` (`:151`), `agent.session_identity` (`:158`) |
-| singletons | 12 | one type each: `workflow_spec.*`, `view.*`, `transport.*` (`:155`), `topology.*` (`:138`), `stream.*` (`:245`), `snapshot.*`, `project.*`, `kernel.*`, `event.*` (`:110`), `chat.*` (`:239`), `bundle.*`, `binding.*` |
+| `tmux.*` | 2 | `tmux.server_gone` (`:201`), `tmux.server_back` (`:202`) |
+| `qitem.*` | 2 | `qitem.fallback_routed` (`:430`), `qitem.closure_overdue` (`:431`) |
+| `proof.*` | 2 | `proof.judged`, `proof.sources_changed` — one union member (`:174`) |
+| `pod.*` | 2 | `pod.created` (`:380`), `pod.deleted` (`:381`) |
+| `inbox.*` | 2 | `inbox.absorbed` (`:432`), `inbox.denied` (`:433`) |
+| `continuity.*` | 2 | `continuity.sync` (`:401`), `continuity.degraded` (`:402`) |
+| singletons | 13 | one type each: `workflow_spec.*`, `view.*`, `topology.*` (`:232`), `stream.*` (`:416`), `snapshot.*`, `settings.*` (`:458`), `scope.*` (`:173`), `project.*`, `kernel.*` (`:408`), `event.*` (`:175`), `chat.*` (`:410`), `bundle.*`, `binding.*` |
 
-Family counts sum to 99 type literals (18 multi-type families totalling 87 +
-12 singletons).
+Family counts sum to 148 type literals (20 multi-type families totalling 135 +
+13 singletons).
 
 ### Emission and delivery
 
-Events are emitted via `eventBus.emit({ type: ... })` (`event-bus.ts:57`) or,
+Events are emitted via `eventBus.emit({ type: ... })` (`event-bus.ts:84`) or,
 inside a caller-managed transaction, `eventBus.persistWithinTransaction(...)`
-(`event-bus.ts:70`) with subscribers notified after commit — across domain
+(`event-bus.ts:103`) with subscribers notified after commit — across domain
 services (`stream-store.ts`, `workflow-runtime.ts`, `restore-orchestrator.ts`,
-`node-launcher.ts`, etc.) and route handlers. The event log is append-only and
-SQLite-backed, and it holds stored events only. `view.changed`, which the view
+`node-launcher.ts`, etc.) and route handlers. The event log is SQLite-backed, and it holds stored events only.
+The bus only appends; the opt-in events retention (`retention.events_days`, `queue-retention.ts:622`) deletes
+old rows of its prunable types, and queue erasure rewrites or deletes events naming an erased row
+(`queue-erasure.ts:1143`–`1144`). `view.changed`, which the view
 event bridge (`view-event-bridge.ts`) produces for each queue, inbox, proof or project-classification change,
 is transient: `eventBus.publishTransient(...)` delivers it to the live
 subscribers without a row, without a `seq` of its own and without moving the
@@ -227,21 +234,25 @@ notify watermark. It carries `transient: true` and, as its `seq`, the `seq` of
 the stored event that caused it.
 
 Upgrade note: `view.changed` rows stored by older versions stay in the log, so
-`/api/events` replays and the telemetry export still return them until an events retention
-(a separate change) removes them.
+`/api/events` replays and the telemetry export still return them until the opt-in events retention
+(`retention.events_days`, 0 by default, which keeps every event) removes them; `view.changed` is one of its
+prunable types (`queue-retention.ts:116`).
 
-SSE delivery surfaces include the following. The daemon has **11**
-`streamSSE(` call sites across **10** files in `packages/daemon/src/routes/`
+SSE delivery surfaces include the following. The daemon has **13**
+`streamSSE(` call sites across **11** files in `packages/daemon/src/routes/`
 (`git grep -o 'streamSSE(' -- packages/daemon/src/routes | wc -l`;
 `git grep -l 'streamSSE(' -- packages/daemon/src/routes | wc -l`).
 
-- `GET /api/events` — global stream of the stored events (`server.ts:730`
-  `app.route("/api/events", eventsRoute)`); `?rigId=` keeps one rig's.
+- `GET /api/events` — global stream of the stored events (`server.ts:992`
+  `app.route("/api/events", eventsRoute)`), except `transport.delivery_evidence` and
+  `transport.prompt_observation`, which it never carries (`routes/events.ts:13`); `?rigId=` keeps one rig's,
+  and `?types=` keeps listed types or `prefix.` families.
   Transient events (`view.changed`) are not stored, so they appear here
   neither live nor in a replay. Each event's SSE `id` is its `seq`. Before going live, a connection replays
   stored events, read and written 500 at a time (`routes/events.ts`):
   - with a `Last-Event-ID` header (an `EventSource` sends it when it
-    reconnects), every event after that `seq`, whatever `replay` says;
+    reconnects), every event after that `seq`, whatever `replay` says, unless that `seq` is past the newest
+    stored event (an older database after a restore): then it is treated as a fresh connection;
   - otherwise `?replay=<n>`: the newest `n` events (of the rig, with
     `rigId`); `replay=0` starts from now; `replay=all`, no `replay`, a
     count past the log's size, or any other value, replays the whole log.
@@ -253,19 +264,20 @@ SSE delivery surfaces include the following. The daemon has **11**
   `GET /api/views/:viewName/sse` — `view.changed`, live only (`routes/views.ts`).
   An event's `id` there is the `seq` of the stored event that caused it, so it
   repeats across the views one change touches; it is not a replay cursor.
-- `GET /api/stream/watch` — new stream items (`routes/stream.ts:194`).
+- `GET /api/stream/watch` — new stream items (`routes/stream.ts:231`).
 - `GET /api/queue/watch` — queue/inbox coordination events
-  (`routes/queue.ts:1054`, with a `/sse` alias at `:1055`).
+  (`routes/queue.ts:3570`, with a `/sse` alias at `:3571`).
 - The chat SSE stream `GET /api/rigs/:rigId/chat/watch` delivers
-  `chat.message` for one rig (`routes/chat.ts:82`, mounted at `server.ts:782`;
+  `chat.message` for one rig (`routes/chat.ts:91`, mounted at `server.ts:1056`;
   rig-scoped; see compat note 6).
-- The other SSE routes are activity events and the watch or `sse` routes for
+- The other SSE routes are activity events, the apps events stream (`GET /api/apps/v1/events`,
+  `routes/core-app.ts:67`) and the watch or `sse` routes for
   mission control, projects, views, watchdog and workflow; list them with
   `git grep -n 'streamSSE(' -- packages/daemon/src/routes`.
 
 ### Telemetry read surface
 
-`/api/telemetry` (`server.ts:822`; `routes/telemetry.ts`) is a read-only,
+`/api/telemetry` (`server.ts:1107`; `routes/telemetry.ts`) is a read-only,
 paged view over the event log and queue history, built by
 `readTelemetryPage()` in `packages/daemon/src/domain/finite-telemetry.ts`. It
 serves three streams: `GET /api/telemetry/v1/events`, `/v1/queue-transitions`
@@ -278,7 +290,7 @@ daemon restart boundary or rows before the retained floor) instead of
 presenting a partial history as complete. The page records the source host and
 the daemon's boot epoch. Bad input returns `400 telemetry_invalid_request`; a
 failed read returns `503 telemetry_read_unavailable`. The same route also
-serves the usage series behind `rig usage` (`/usage/series`, `/usage/top`).
+serves the usage series behind `rig usage` (`/usage/series`, `/usage/top`, `/usage/cost`).
 `rig telemetry events|transitions|tenures`
 (`packages/cli/src/commands/telemetry.ts`) prints one bounded page.
 
@@ -295,7 +307,7 @@ Intentional limits that still describe the shipped system:
 4. `rig ask` gathers context only — does not call an external LLM — unless
    `--wake` is passed (rule 22).
 5. `rig ask` transcript search prefers `rg`, falls back to `grep -E`
-   (`history-query.ts:252`, `:267`); quality/perf varies by backend.
+   (`history-query.ts:256`, `:271`); quality/perf varies by backend.
 6. Chat is rig-scoped only — no cross-rig channels or DMs.
 7. `--verify` on `rig send` reports what the pane shows, not agent
    acknowledgement. By default it compares the message (whole for a
