@@ -12,16 +12,36 @@ export const DISPLAY_TEXT_MAX = 400;
 
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const EMOJI = /\p{Extended_Pictographic}/u;
-const UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const SKIN_TONE = /\p{Emoji_Modifier}/u;
+const UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const UNSHOWN_ALL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+// A subdivision flag (Scotland, Wales): the black flag, its tag letters, then the cancel tag.
+const FLAG_TAGS = /^\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}$/u;
+/** An emoji grapheme as only its picture: a joiner between two pictographs (past a skin tone or variation selector) stays, and
+ *  so does a subdivision flag's tag sequence. Every other control or format character in it reads as a space, so nothing invisible
+ *  rides along with an emoji (tag characters spelling words, zero-width non-joiners, a joiner with no picture after it). */
+function pictureOnly(grapheme: string): string {
+  if (FLAG_TAGS.test(grapheme)) return grapheme;
+  const points = [...grapheme];
+  return points.map((point, at) => {
+    if (!UNSHOWN.test(point)) return point;
+    if (point === "\u{200D}") {
+      let before = at - 1;
+      while (before >= 0 && (points[before] === "\u{FE0F}" || SKIN_TONE.test(points[before]!))) before--;
+      if (before >= 0 && EMOJI.test(points[before]!) && EMOJI.test(points[at + 1] ?? "")) return point;
+    }
+    return " ";
+  }).join("");
+}
 /** Text from elsewhere (an account's advice or network name, a runner's diagnostic or pane label) as one line a person can read:
  *  terminal sequences removed, control, format and line-separator characters made spaces, and whitespace folded. An emoji stays
- *  one picture: a grapheme that is an emoji keeps its joiners, skin tone, variation selector and flag tags. Bidi and other control
- *  characters always break a grapheme, so none can hide inside one.
+ *  one picture (its joiners, skin tone, variation selector, a subdivision flag's tags) and carries nothing else invisible
+ *  (pictureOnly). Bidi and other control characters always break a grapheme, so none can hide inside one.
  *  The CLI prints network names by this rule too (packages/cli/src/commands/network.ts plainLine, without the emoji rule); a change to
  *  one belongs in the other. */
 export function displayLine(text: string): string {
   let line = "";
-  for (const { segment } of GRAPHEMES.segment(stripVTControlCharacters(text))) line += EMOJI.test(segment) ? segment : segment.replace(UNSHOWN, " ");
+  for (const { segment } of GRAPHEMES.segment(stripVTControlCharacters(text))) line += EMOJI.test(segment) ? pictureOnly(segment) : segment.replace(UNSHOWN_ALL, " ");
   return line.replace(/\s+/g, " ").trim();
 }
 

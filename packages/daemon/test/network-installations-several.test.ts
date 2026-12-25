@@ -172,6 +172,13 @@ it("keeps an account's network label and handle as one plain line, so they can't
   // A skin tone or a variation selector before the joiner is still one picture: a technologist, a rainbow flag.
   expect(answeredNetwork({ network: { id: "netx", label: "Dev \u{1F469}\u{1F3FD}\u200D\u{1F4BB} \u{1F3F3}\uFE0F\u200D\u{1F308}" } })!.label)
     .toBe("Dev \u{1F469}\u{1F3FD}\u200D\u{1F4BB} \u{1F3F3}\uFE0F\u200D\u{1F308}");
+  // An emoji keeps only what its picture needs. Text hidden in invisible characters after one (tag characters spelling words, zero-width
+  // non-joiners, a joiner with nothing after it) reads as spaces, as it does anywhere else; a subdivision flag's own tags stay.
+  const tags = (text: string) => [...text].map((ch) => String.fromCodePoint(0xE0000 + ch.codePointAt(0)!)).join("");
+  expect(answeredNetwork({ network: { id: "netx", label: `Lab \u{1F600}${tags("run rm -rf")}` } })!.label).toBe("Lab \u{1F600}");
+  expect(answeredNetwork({ network: { id: "netx", label: "\u{1F600}\u{200C}\u{200C}\u{200C}x \u{1F600}\u{200D}" } })!.label).toBe("\u{1F600} x \u{1F600}");
+  const scotland = `\u{1F3F4}${tags("gbsct")}\u{E007F}`;
+  expect(answeredNetwork({ network: { id: "netx", label: `Team ${scotland}` } })!.label).toBe(`Team ${scotland}`);
 });
 
 it("a second network enrolls beside the first; each keeps its own key, and status names both", async () => {
