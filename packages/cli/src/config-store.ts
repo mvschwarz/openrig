@@ -1549,6 +1549,18 @@ function coerceAndValidate(key: ValidKey, raw: string, workspaceRoot: string): s
 // closure expects (raw, coerced) to drive its regex check too; pass the
 // stringified value so a string-typed file value (e.g., "80abc" written
 // directly into config.json) still trips the regex.
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: boolean; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  return { value: Boolean(value), warning: `file value for policies.claude_compaction.enabled is ${JSON.stringify(value)}, not a JSON boolean; `
+    + `it reads as ${value ? "on" : "off"}, as before. Write true or false (rig config set policies.claude_compaction.enabled true|false)` };
+}
+
 function validateTypedFileValue(key: ValidKey, value: string | number | boolean): void {
   const check = KEY_CONSTRAINTS[key];
   if (!check) return;
@@ -1984,6 +1996,11 @@ export class ConfigStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return undefined;
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) process.stderr.write(`[openrig-config] ${read.warning}\n`);
+        return read.value;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back

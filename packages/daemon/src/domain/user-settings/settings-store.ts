@@ -1398,6 +1398,18 @@ function coerceAndValidate(key: SettingsValidKey, raw: string, workspaceRoot: st
   return coerced;
 }
 
+
+/** policies.claude_compaction.enabled as read from config.json (#4364): the exact spellings true, "true", 1 and "1" are on, and
+ *  false, "false", 0 and "0" are off. Any other value keeps its effect from before this rule, on (a JavaScript truthy
+ *  value), with a warning that the setting should be a JSON boolean. Missing, null and "" never reach here (they fall back
+ *  to off). Lockstep with the other reader. */
+export function claudeCompactionEnabledFromFile(value: unknown): { value: boolean; warning?: string } {
+  if (value === true || value === "true" || value === 1 || value === "1") return { value: true };
+  if (value === false || value === "false" || value === 0 || value === "0") return { value: false };
+  return { value: Boolean(value), warning: `file value for policies.claude_compaction.enabled is ${JSON.stringify(value)}, not a JSON boolean; `
+    + `it reads as ${value ? "on" : "off"}, as before. Write true or false (rig config set policies.claude_compaction.enabled true|false)` };
+}
+
 function validateTypedFileValue(key: SettingsValidKey, value: string | number | boolean): void {
   const check = KEY_CONSTRAINTS[key];
   if (!check) return;
@@ -1567,6 +1579,11 @@ export class SettingsStore {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, wr);
       if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
         return { value: defaultValue, source: "default", defaultValue };
+      }
+      if (key === "policies.claude_compaction.enabled") {
+        const read = claudeCompactionEnabledFromFile(fileVal);
+        if (read.warning) process.stderr.write(`[openrig-settings] ${read.warning}\n`);
+        return { value: read.value, source: "file", defaultValue };
       }
       // Validate the file-source value too. Hand-edited config.json
       // with a bad threshold (0, "80abc", 80.5, etc.) falls back to
