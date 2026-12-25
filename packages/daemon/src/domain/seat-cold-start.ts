@@ -38,6 +38,8 @@ import type { RigSpec } from "./types.js";
 import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { isPoolAgent, readStandbyStop, type StandbyStop } from "./seat-standby.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
+import { recordedProcessStillRunning } from "./reconciler.js";
+import { readProcessTable, type ProcessTableRow } from "./process-table.js";
 
 /** Minimum time between cold-start attempts for one seat. */
 export const COLD_START_MIN_INTERVAL_MS = 60_000;
@@ -180,6 +182,9 @@ export interface SeatColdStartDeps {
   probeSession: (sessionName: string) => Promise<import("../adapters/tmux.js").SessionProbe>;
   /** Reads the seat's persisted rig spec (opt-in source of truth). */
   getNodeLaunchRecipe: (nodeId: string) => { rigSpec: RigSpec } | null;
+  /** The process table (default: readProcessTable), for a seat whose session still reads running: it may run on another
+   *  tmux server, so it's cold-started only once its recorded process is gone. */
+  readProcesses?: () => Promise<ProcessTableRow[]>;
   log?: (line: string) => void;
   now?: () => Date;
 }
@@ -394,6 +399,16 @@ export class SeatColdStarter {
     }
     if (probe.state !== "absent") {
       return refuse("seat's tmux probe could not establish absence; leaving the seat alone");
+    }
+    // A session that still reads running, absent from this daemon's tmux server, may be on another server (the daemon
+    // restarted elsewhere): a second copy of a live agent is the harm, so it goes only once its recorded process is gone.
+    const newest = this.deps.db.prepare("SELECT status FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(seat.nodeId) as { status: string } | undefined;
+    if (newest?.status === "running") {
+      let table: ProcessTableRow[] | null = null;
+      try { table = await (this.deps.readProcesses ?? readProcessTable)(); } catch { table = null; }
+      if (!table) return refuse("its session still reads running and the process table couldn't be read, so another tmux server may still run it");
+      const still = await recordedProcessStillRunning(this.deps.db, { nodeId: seat.nodeId, sessionName: physical }, async () => table);
+      if (still) return refuse(`its session still reads running and its recorded process ${still.pid} still runs, likely on another tmux server`);
     }
 
     const ledger = this.ledgerRefuses(seat.nodeId, now);

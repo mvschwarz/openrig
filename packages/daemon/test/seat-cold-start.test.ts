@@ -4,6 +4,7 @@
 // stop vs daemon reclaim vs deleted seat vs failed start, simultaneous-arrival
 // coalescing (including across a daemon restart), and the running-rig-only rule.
 import { describe, it, expect, vi } from "vitest";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { SeatColdStarter, COLD_START_MIN_INTERVAL_MS, classifyColdStartLaunch, classifyColdStartStop, type SeatColdStartDeps } from "../src/domain/seat-cold-start.js";
@@ -104,6 +105,50 @@ function fixture(opts?: FixtureOptions): Fixture {
 }
 
 const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+
+// A seat whose row still reads running (its tmux session gone from this daemon's server, say after a crash): it may still
+// run on another tmux server, so it cold-starts only when the process table shows its recorded process gone. Still running,
+// or a table that can't be read, leaves it alone with a log line: a second copy of a live agent is the harm.
+describe("SeatColdStarter: a seat whose session still reads running", () => {
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const lstart = (d: Date) => `${DAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${String(d.getDate()).padStart(2, " ")} `
+    + `${[d.getHours(), d.getMinutes(), d.getSeconds()].map((v) => String(v).padStart(2, "0")).join(":")} ${d.getFullYear()}`;
+  const OBSERVED = new Date(Date.now() - 60_000);
+  const BEFORE = new Date(OBSERVED.getTime() - 10 * 60_000);
+  const running = (readProcesses: SeatColdStartDeps["readProcesses"]) => {
+    const f = fixture({ status: "running" });
+    new SeatIdentityStore(f.db).upsert({ nodeId: "n1", verdict: "verified", evidenceSource: null, reason: null,
+      evidence: { registeredPane: "%1", observedPid: 4242, observedPanePid: 4241, observedCommand: "pi", matchedLayer: 1 },
+      sessionName: "dev-impl@fleet", observedAt: OBSERVED.toISOString() } as never);
+    const starter = new SeatColdStarter({ ...f.deps, readProcesses });
+    return { f, starter };
+  };
+  const proc = (pid: number, ppid: number) => ({ pid, ppid, pgid: pid, tpgid: -1, executableName: "pi", startedAt: lstart(BEFORE), command: "pi" });
+
+  it("is left alone while its recorded process still runs", async () => {
+    const { f, starter } = running(async () => [proc(4241, 1), proc(4242, 4241)] as never);
+    starter.notify("dev.impl@fleet");
+    await flush();
+    expect(f.launches).toEqual([]);
+    expect(f.logs.join("\n")).toMatch(/still reads running.*still runs/);
+    f.db.close();
+  });
+  it("is left alone when the process table can't be read", async () => {
+    const { f, starter } = running(async () => { throw new Error("ps failed"); });
+    starter.notify("dev.impl@fleet");
+    await flush();
+    expect(f.launches).toEqual([]);
+    expect(f.logs.join("\n")).toMatch(/still reads running.*couldn't be read/);
+    f.db.close();
+  });
+  it("cold-starts once the table shows its recorded process gone", async () => {
+    const { f, starter } = running(async () => [proc(77, 1)] as never);
+    starter.notify("dev.impl@fleet");
+    await vi.waitFor(() => expect(f.launches).toHaveLength(1));
+    f.db.close();
+  });
+});
 
 describe("SeatColdStarter (#2829 slice 1)", () => {
   it("starts a recorded standby in its preserved pane without a live peer", async () => {
