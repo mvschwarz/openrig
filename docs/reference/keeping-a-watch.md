@@ -276,8 +276,9 @@ windows. A reading from before a restart, superseded by a later read, older than
 These facts say nothing about whether a request used credits or whether a seat can run, and nothing acts on them. The
 plain view prints them on one `credits:` line under the row. An older daemon's rows don't carry the field.
 
-**Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read of the
-accounts on every machine. Run it only when the person asks for a fresh reading now.
+**Never put `--refresh` in the timer's check.** `rig provider status --all-hosts --refresh` starts a native read on
+every machine of that daemon's own login: its Codex login's usage windows and its Claude login's identity, not each
+seat's account. Run it only when the person asks for a fresh reading now.
 
 **Choose the allowance with the person once, and write its identity into the body.**
 - **The allowance:** its `items[].key` and `items[].provider`, read from one run of the check. Show them the allowance
