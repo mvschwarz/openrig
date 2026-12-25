@@ -60,6 +60,8 @@ export interface ExecRun {
   runId: string;
   qitemId: string;
   session: string;
+  /** The rig it ran in, its seat's: what a `run-read` grant is scoped to. It stays when the row moves to another rig. */
+  rig: string | null;
   firstKeptSeq: number;
   lastSeq: number;
   erasedAt: string | null;
@@ -96,7 +98,8 @@ interface RunRow {
 }
 
 const runFace = (row: RunRow): ExecRun => ({
-  runId: row.run_id, qitemId: row.qitem_id, session: row.session, firstKeptSeq: row.first_kept_seq, lastSeq: row.last_seq, erasedAt: row.erased_at,
+  runId: row.run_id, qitemId: row.qitem_id, session: row.session, rig: row.session.split("@")[1] || null,
+  firstKeptSeq: row.first_kept_seq, lastSeq: row.last_seq, erasedAt: row.erased_at,
 });
 
 function readBatch(input: unknown): ExecRunBatch {
@@ -133,13 +136,14 @@ export class ExecRunEvents {
     this.maxBytes = bounds.maxBytes ?? EXEC_RUN_DEFAULT_BOUNDS.maxBytes;
     // A run whose connector is gone (killed, crashed) reports nothing more. Its row going out of the run's claim
     // (released, closed, parked, handed off, moved to another seat, claimed again) is what ends it; at start, rows that did so
-    // while the daemon was down. A few releases publish none of these (a seat's handover, a queue transfer's last step): a
-    // stream looks at the claim itself, when it opens and at every tick.
+    // while the daemon was down. A retired occupant's claims (a seat's handover or fresh launch) and a queue transfer's
+    // last step publish none of these, so the queue names those rows itself.
     bus?.subscribe((event) => {
       if (event.transient || !["queue.unclaimed", "queue.claimed", "queue.updated", "queue.handed_off", "qitem.fallback_routed"].includes(event.type)) return;
       const qitemId = (event as { qitemId?: unknown }).qitemId;
       if (typeof qitemId === "string") this.endAbandoned(qitemId);
     });
+    if (bus) repo.onClaimReleased = (qitemId) => this.endAbandoned(qitemId);
     if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'exec_runs'").get()) {
       for (const { qitem_id } of this.db.prepare("SELECT DISTINCT qitem_id FROM exec_runs WHERE erased_at IS NULL").all() as Array<{ qitem_id: string }>) {
         this.endAbandoned(qitem_id);
@@ -150,8 +154,8 @@ export class ExecRunEvents {
   /** Ends each run on the row that reported no outcome and whose row is no longer claimed by it: a `not-received` gap
    *  for the next number (what the connector may have sent and didn't deliver) and any below it that never arrived, then
    *  `run.outcome` `unknown`, which ends its streams. A run whose row stays claimed stays open: the connector may still
-   *  be running. Never throws: ending a run writes, and one that can't be ended (a full disk, say) must not keep what's
-   *  stored from being read, or the daemon from starting. */
+   *  be running. Never throws: ending a run writes, and one that can't be ended (a full disk, say) must not stop the
+   *  daemon, now or at its start. */
   endAbandoned(qitemId: string): void {
     try { this.endUnclaimed(qitemId); } catch (error) { console.error(`exec runs on ${qitemId} couldn't be ended:`, error); }
   }
@@ -178,14 +182,6 @@ export class ExecRunEvents {
       })();
       live.emit(`stored:${run.run_id}`);
     }
-  }
-
-  /** The rig of the run's row (its destination's), while the row exists: what a `run-read` grant is scoped to. */
-  rowRig(runId: string): string | null {
-    const run = this.run(runId);
-    const row = run ? this.repo.getById(run.qitemId) : null;
-    // `member@rig`, or `member@rig@host` for another host's: the rig is the second part either way.
-    return row?.destinationSession.split("@")[1] || null;
   }
 
   run(runId: string): ExecRun | null {

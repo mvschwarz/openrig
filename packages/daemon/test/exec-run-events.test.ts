@@ -4,6 +4,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { EXEC_RUN_MAX_SEQ, ExecRunEvents, type ExecRunItem } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { execRunRoutes, streamRunEvents } from "../src/routes/exec-runs.js";
 import { startQueueRetentionScheduler } from "../src/index.js";
@@ -455,53 +456,71 @@ describe("exec run events: a run whose connector is gone", () => {
     });
   }
 
-  for (const [how, release] of [
-    ["a seat's handover", (f: ReturnType<typeof fixture>) => {
-      f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = 'gen-retired' WHERE qitem_id = 'qitem-a'").run();
-      expect(f.repo.releaseClaimsByGeneration("gen-retired")).toBe(1);
-    }],
-    // As the last step of a queue transfer closes it.
-    ["a queue transfer", (f: ReturnType<typeof fixture>) => { f.db.prepare("UPDATE queue_items SET state = 'canceled', closure_reason = 'superseded' WHERE qitem_id = 'qitem-a'").run(); }],
-  ] as const) {
-    it(`ends a run whose row ${how} released with no event to say so: at an open stream's next tick, and when one opens`, async () => {
-      const f = fixture(); await f.claimed("qitem-a"); await f.claimed("qitem-b");
-      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
-      await f.post("run-b", { qitemId: "qitem-b", events: [state(1, "started")] });
-      const app = new Hono(); app.get("/:run", (c) => streamRunEvents(c, f.events, c.req.param("run"), { tickMs: 10 }));
-      const open = frames(await app.request("/run-a?replay=none"), 10, 1500);
-      const other = frames(await app.request("/run-b?replay=none"), 10, 200);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(f.events.outcomeSeq("run-a")).toBeNull(); // ticks alone end nothing
-      release(f);
-      expect((await open).map(shown)).toEqual(ending(3));
-      expect(await other).toEqual([]); // its row is still claimed
-    });
-
-    it(`ends it for a reader who comes after ${how} released its row, with or without the replay`, async () => {
-      for (const [query, before] of [["", [["run.state", "1"]]], ["?replay=none", []]] as const) {
-        const f = fixture(); await f.claimed("qitem-a");
-        await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
-        release(f);
-        expect((await frames(await f.get("run-a", query), 10, 500)).map(shown), query).toEqual([...before, ...ending(2)]);
+  describe("whose claim is released as its seat's occupant retires", () => {
+    /** qitem-a is claimed by the retiring occupant, with a run nobody reads; qitem-b by another. */
+    async function retiring() {
+      const f = fixture();
+      for (const name of ["a", "b"]) {
+        await f.claimed(`qitem-${name}`);
+        await f.post(`run-${name}`, { qitemId: `qitem-${name}`, events: [state(1, "started"), update(2)] });
+        f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = ? WHERE qitem_id = ?").run(name === "a" ? "gen-retiring" : "gen-other", `qitem-${name}`);
       }
-    });
-  }
+      const invalidator = new DefaultOccupantInvalidator({ enforcer: { invalidateOccupant() {} }, contextUsage: { invalidateOccupantSidecar() {} }, queue: f.repo });
+      const retire = () => invalidator.invalidateRetiringOccupant({ retiringSessionName: SEAT, successorSessionName: SEAT, retiringGeneration: "gen-retiring" });
+      const ended = () => ["run-a", "run-b"].map((run) => f.events.outcomeSeq(run));
+      return { f, retire, ended };
+    }
 
-  it("a run that can't be ended can still be read, from the start and live", async () => {
+    it("a handover ends it once its transaction commits, with no reader and no other event, and leaves other claims' runs alone", async () => {
+      const { f, retire, ended } = await retiring();
+      f.db.transaction(() => { retire(); expect(ended()).toEqual([null, null]); })();
+      await Promise.resolve();
+      expect(ended()).toEqual([4, null]);
+      expect((await frames(await f.get("run-a"), 10, 500)).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"], ...ending(3)]);
+    });
+
+    it("a handover that rolls back ends nothing", async () => {
+      const { f, retire, ended } = await retiring();
+      expect(() => f.db.transaction(() => { retire(); throw new Error("rolled back"); })()).toThrow("rolled back");
+      await Promise.resolve();
+      expect(ended()).toEqual([null, null]);
+      expect(f.repo.getById("qitem-a")!.state).toBe("in-progress");
+    });
+
+    it("a fresh launch, which releases outside a transaction, ends it whatever becomes of the launch; an open stream hears it at once", async () => {
+      const { f, retire, ended } = await retiring();
+      const live = frames(await f.get("run-a", "?replay=none"), 10, 1500);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      retire();
+      expect((await live).map(shown)).toEqual(ending(3));
+      expect(ended()).toEqual([4, null]);
+    });
+
+    it("a runtime switch, which moves the claims first, ends nothing", async () => {
+      const { f, retire, ended } = await retiring();
+      f.db.transaction(() => {
+        expect(f.repo.transferClaimsByGeneration("gen-retiring", "gen-successor", "moved: test", SEAT)).toBe(1);
+        retire();
+      })();
+      await Promise.resolve();
+      expect(ended()).toEqual([null, null]);
+      expect((await f.post("run-a", { qitemId: "qitem-a", events: [update(3)] })).status).toBe(200);
+    });
+  });
+
+  it("a run that can't be ended can still be read, and its release stops nothing", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2)] });
     f.db.exec("CREATE TRIGGER no_ending BEFORE INSERT ON exec_run_events WHEN NEW.type = 'run.outcome' BEGIN SELECT RAISE(ABORT, 'synthetic: cannot store'); END");
-    f.db.prepare("UPDATE queue_items SET state = 'pending', claimed_at = NULL WHERE qitem_id = 'qitem-a'").run();
+    f.db.prepare("UPDATE queue_items SET claimed_by_generation_uuid = 'gen-retiring' WHERE qitem_id = 'qitem-a'").run();
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const app = new Hono(); app.get("/", (c) => streamRunEvents(c, f.events, "run-a", { tickMs: 10 }));
-      const open = frames(await app.request("/"), 10, 1500);
-      // Past some ticks the stream is still open: once the run can be ended, it is.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(logged.mock.calls.length).toBeGreaterThan(1);
+      // Told outside any caller: an error here would be an uncaught one.
+      f.repo.releaseClaimsByGeneration("gen-retiring");
+      await Promise.resolve();
+      expect(logged).toHaveBeenCalledTimes(1);
       expect(f.events.outcomeSeq("run-a")).toBeNull();
-      f.db.exec("DROP TRIGGER no_ending");
-      expect((await open).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"], ...ending(3)]);
+      expect((await frames(await f.get("run-a"), 10, 200)).map(shown)).toEqual([["run.state", "1"], ["session.update", "2"]]);
     } finally { logged.mockRestore(); }
   });
 

@@ -89,8 +89,6 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
     stream.onAbort(stop);
     try {
       let sentUpTo = last ?? (replayAll ? 0 : run.lastSeq);
-      // A row can leave the run's claim with no event to say so, so the stream looks, now and at every tick.
-      events.endAbandoned(run.qitemId);
       while (!erased && allowed()) {
         const item = events.next(runId, sentUpTo);
         if (item) {
@@ -103,7 +101,6 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
         } else if (quiet) {
           // An idle stream sends no bytes, and a client or a proxy may end it for that; a comment keeps it open.
           quiet = false;
-          events.endAbandoned(run.qitemId);
           await stream.write(": keepalive\n\n");
         } else {
           await new Promise<void>((resolve) => { wake = resolve; });

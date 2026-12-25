@@ -8,6 +8,9 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { CoreAppAccess } from "../src/domain/core-app-access.js";
 import { ExecRunEvents } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { SeatMoveWorkService } from "../src/domain/seat-move-work.js";
 import { coreAppRoutes } from "../src/routes/core-app.js";
 import { execRunRoutes } from "../src/routes/exec-runs.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
@@ -26,7 +29,7 @@ function fixture() {
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
   const access = new CoreAppAccess(db, repo);
-  const runEvents = new ExecRunEvents(db, repo);
+  const runEvents = new ExecRunEvents(db, repo, {}, bus);
   // A working human-answer job, so a human-answer read is shown to work, not only to be not refused.
   const log = new MissionControlActionLog(db), writes = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: log });
   const job = new CoreAppJob(access, repo, bus, writes, log);
@@ -163,6 +166,44 @@ describe("reading a run's events with the app credential", () => {
     expect(await notFound("/v1/runs/run-a/events", reader)).toEqual(never);
     expect((await f.send("/v1/runs/run-b/events", undefined, null)).status).toBe(401);
   });
+
+  /** `rig seat move-work` from the run's seat to one in the other rig. */
+  function moveWork(f: ReturnType<typeof fixture>) {
+    const rigs = new RigRepository(f.db), sessions = new SessionRegistry(f.db), nodeOf = new Map<string, string>();
+    for (const session of [SEAT, OTHER_RIG_SEAT]) {
+      const node = rigs.addNode(rigs.createRig(session.split("@")[1]!).id, "builder", { runtime: "codex" });
+      sessions.updateStatus(sessions.registerSession(node.id, session).id, "running");
+      nodeOf.set(session, node.id);
+    }
+    const service = new SeatMoveWorkService({ db: f.db, queueRepo: f.repo, resolveSeat: (ref) => ({ ok: true,
+      seat: { nodeId: nodeOf.get(ref)!, rigName: ref.split("@")[1]!, logicalId: "builder", canonicalSessionName: ref } }) });
+    expect(service.run({ source: SEAT, destination: OTHER_RIG_SEAT, reason: "test", actor: "reviewer@test", moveId: "move-1" }).ok).toBe(true);
+  }
+  for (const [how, move] of [
+    ["a fallback", (f: ReturnType<typeof fixture>) => { f.repo.routeToFallback("qitem-a", OTHER_RIG_SEAT, "the seat is gone"); }],
+    ["rig seat move-work", moveWork],
+  ] as const) {
+    it(`a run stays readable by the rig it ran in, and only by it, once ${how} moves its row to another rig under the same id`, async () => {
+      const f = fixture();
+      await f.run("run-a", "qitem-a");
+      const [own, other] = [(await f.issue({ job: "run-read", runs: { rigs: ["test"] } })).body.token, (await f.issue({ job: "run-read", runs: { rigs: ["elsewhere"] } })).body.token];
+      const open = frames(await f.send("/v1/runs/run-a/events?replay=none", undefined, own), 10);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      move(f);
+      expect(f.repo.getById("qitem-a")).toMatchObject({ destinationSession: OTHER_RIG_SEAT, state: "in-progress" });
+      // Its own rig's reader hears its end, and can read it again; the row's new rig gets what a run that never existed gets.
+      expect((await open).map((e) => e.event)).toEqual(["gap", "run.outcome"]);
+      expect((await frames(await f.send("/v1/runs/run-a/events", undefined, own), 10)).map((e) => e.event)).toEqual(["run.state", "gap", "run.outcome"]);
+      const refused = await f.send("/v1/runs/run-a/events", undefined, other);
+      expect([refused.status, await refused.text()]).toEqual([404, ""]);
+      // A run the new rig then starts on the row is that rig's.
+      f.repo.unclaim("qitem-a", OTHER_RIG_SEAT, "test");
+      f.repo.claim({ qitemId: "qitem-a", destinationSession: OTHER_RIG_SEAT });
+      expect((await f.post("run-b", "qitem-a", 1, OTHER_RIG_SEAT)).status).toBe(200);
+      expect((await frames(await f.send("/v1/runs/run-b/events", undefined, other), 1)).map((e) => e.event)).toEqual(["session.update"]);
+      expect((await f.send("/v1/runs/run-b/events", undefined, own)).status).toBe(404);
+    });
+  }
 
   it("ends an open stream once its credential is revoked, within a second", async () => {
     const f = fixture();

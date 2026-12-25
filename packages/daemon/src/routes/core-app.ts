@@ -83,7 +83,7 @@ export function coreAppRoutes(opts: { access?: CoreAppAccess; operatorToken?: st
     const runId = c.req.param("runId"), auth = c.req.header("Authorization");
     const readable = (granted: ReturnType<typeof credential>) => {
       const run = opts.runEvents?.run(runId);
-      const rig = run && !run.erasedAt ? opts.runEvents!.rowRig(runId) : null;
+      const rig = run && !run.erasedAt ? run.rig : null;
       return Boolean(rig && granted.grant.jobs.includes("run-read") && granted.grant.runs?.rigs.includes(rig));
     };
     // 404 with no content, as for a run that never existed (the issue's own answer), whatever the reason.

@@ -239,12 +239,13 @@ POST /api/apps/v1/credentials
 - The 201 `scope` names the job (or both), the actors, `read` when it has `human-answer`, and `runs`. The grant is
   stored with the credential.
 - **What a rig grant covers.** It names rigs, not runs, so it can be given before any run exists, and a read doesn't
-  depend on a run being linked to a human question. It covers every run whose row is in a named rig:
+  depend on a run being linked to a human question. It covers every run that ran in a named rig:
   - other people's and other apps' runs in that rig, not only the actors';
   - earlier runs still retained, including ones from before the credential was issued;
-  - a rig removed and recreated under the same name, whose runs it reads like the old rig's;
-  - a run whose row was moved into the rig under the same id (a fallback or a seat move). The run ends when its row
-    moves, and what it recorded is read with the new rig's grant, no longer with the old one's.
+  - runs of a rig since removed, while they're retained; and, since the grant is by name, a rig recreated under the same
+    name, whose runs it reads like the old rig's;
+  - a run whose row was moved to another rig since, under the same id (a fallback or `rig seat move-work`). The run ends
+    when its row moves, and stays readable by the rig it ran in, not by the row's new one.
 
   Revoke the credential to end it.
 - A credential issued for `human-answer` alone, or before grants were stored, is exactly as it was. A `run-read`-only
@@ -252,10 +253,9 @@ POST /api/apps/v1/credentials
   each credential's own jobs, with `links.runEvents` for `run-read`.
 
 `GET /api/apps/v1/runs/<runId>/events` is the run's stream, as the local route sends it (ids, `Last-Event-ID`,
-`?replay=all`, gaps, and the end after `run.outcome`). It answers only while the credential has `run-read`, the run's
-row is in one of its rigs (rigs on this daemon: the rig of the row's destination), and neither the row nor the run is
-erased. Anything else,
-including a run that never existed, is the same 404 with no content, so run ids can't be probed. As with
-`/v1/events`, the credential, its actors and the grant are checked again as events go out (at most once a second) and
+`?replay=all`, gaps, and the end after `run.outcome`). It answers only while the credential has `run-read`, the run
+ran in one of its rigs (rigs on this daemon: the rig of the seat that held the run's row), and neither the row nor the
+run is erased. Anything else, including a run that never existed, is the same 404 with no content, so run ids can't be
+probed. As with `/v1/events`, the credential, its actors and the grant are checked again as events go out (at most once a second) and
 every 15 s, and the stream ends once it no longer may read the run: within a second of a revocation while events
 flow. Nothing here writes, and internal reads are unchanged.
