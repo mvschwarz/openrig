@@ -4885,6 +4885,24 @@ describe("RestoreOrchestrator", () => {
     } finally { start.mockRestore(); }
   });
 
+  // The same seat whose Claude fork couldn't be reopened is rolled back too, and has no startup context to start fresh from either.
+  it("a seat with no saved startup context whose Claude fork can't be reopened isn't offered a fresh start", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4a";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const node0 = result.result.nodes[0]!;
+      expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
+      expect(node0.error).toContain("The saved Claude fork can't be reopened.");
+      expect(node0.noStartupContext).toBe(true);
+    } finally { start.mockRestore(); }
+  });
+
   it("a full restore reports a recreated seat's current session to its owner", async () => {
     const { node: savedNode, snap, adapter } = seatWithoutStartupContext("claude-code", "00000000-0000-4000-8000-0000000f7e54");
     db.prepare("DELETE FROM nodes WHERE id = ?").run(savedNode.id);

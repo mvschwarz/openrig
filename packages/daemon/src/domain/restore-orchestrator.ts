@@ -3490,7 +3490,7 @@ export class RestoreOrchestrator {
                 { const kept = await rollbackOwnBlank(); if (kept) return kept; }
                 if (startupResult.claudeForkUnavailable) {
                   return { nodeId: node.id, logicalId: node.logicalId, status: "awaiting-decision",
-                    stage: "resume_rolled_back", error: startupResult.errors.join("; ") };
+                    stage: "resume_rolled_back", ...(resumeWithoutContext ? { noStartupContext: true as const } : {}), error: startupResult.errors.join("; ") };
                 }
                 // The records can't tell a seat that was never used from one whose conversation is elsewhere (a moved
                 // account or folder), so the seat waits for the person who knows, with the steps that start it fresh. A kept
