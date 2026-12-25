@@ -171,6 +171,49 @@ describe("Slack sweep selection", () => {
     expect(repo.transitionLog.hasOwnerNotificationReceipt("retry", key)).toBe(false);
   });
 
+  it("a scheduled sweep whose alert read fails is logged, leaves no unhandled rejection, and the next sweep dispatches the alert", async () => {
+    row("later"); const key = notify("later");
+    const seen = new SeenStore(join(home, "seen"));
+    const dispatch = vi.fn((..._args: unknown[]) => ({ ok: true as const, decisionId: "d" }));
+    const logs: string[] = [];
+    const driver = new SlackOutboundDriver({ home, queue: ports(), seen, filter: {}, dispatch, intervalMs: 1000, log: (m) => logs.push(m) });
+    // The production alert read fails once, before the sweep's dispatch catch, as a locked database would.
+    const prepare = db.prepare.bind(db);
+    let failures = 0;
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (failures === 0 && sql.includes("WITH active_ids")) {
+        failures++;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return prepare(sql);
+    }) as typeof db.prepare);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      driver.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(failures).toBe(1);
+      expect(logs).toEqual(["outbound sweep failed: database is locked"]);
+      expect(unhandled).toEqual([]);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch.mock.calls[0]?.[2]).toMatchObject({ qitemId: "later", notificationKey: key });
+      // Dispatched once: in flight now, so the sweep after it doesn't make a second decision.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(logs).toEqual(["outbound sweep failed: database is locked"]);
+    } finally {
+      driver.stop();
+      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("#1013 — a gate parked on a human sweeps with state + gate tag, and its payload renders the question, not the packet", async () => {
     row("gate", "blocked", "worker@rig");
     db.prepare("UPDATE queue_items SET blocked_on='human-owner@kernel', tags=? WHERE qitem_id='gate'")

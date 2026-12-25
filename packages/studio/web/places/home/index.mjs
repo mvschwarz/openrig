@@ -20,6 +20,7 @@ import { qs } from "../../shell/html.mjs";
 import { markdown } from "../../shell/markdown.mjs";
 import { icon } from "../../kit/icons.mjs";
 import { agentsOf, markTpl } from "../work/list.mjs";
+import { namesOf } from "../../live-log.mjs";   // Live's one naming rule: namesakes read apart by their rig
 import { olderFront, olderJournal, olderPost, olderWelcome } from "./older.mjs";
 import { setConversationDraft } from "../agents/index.mjs";
 import { parseStreams, streamsHref, streamsMain, SWORDS } from "./streams.mjs";
@@ -397,8 +398,18 @@ export function dayOpening(day) {
 // ---- words ----
 const lname = (/** @type {any} */ a) => String(a ?? "").split("@")[0];
 /** An author as people know it: the roster's name for that agent (the kernel's members are "Advisor" and "Operator", their pod's name, never
- *  a title or an address), else the address's short form. @param {Map<string, any> | null | undefined} agents @param {any} a */
-export const authorName = (agents, a) => agents?.get?.(a)?.name || lname(a);
+ *  a title or an address). An author off this machine's roster reads by Live's one naming rule (namesOf) over the roster and the page's
+ *  authors, so it reads apart from a namesake on the roster or on the same page ("builder1 · lab"), and alone by its short name.
+ *  @param {Map<string, any> | null | undefined} agents @param {any} a @param {Iterable<string>} [authors] the page's authors */
+export const authorName = (agents, a, authors = []) => agents?.get?.(a)?.name || (a ? namesOf([...(agents?.keys?.() ?? []), ...authors, String(a)])(a) : lname(a));
+/** Every author on a page's Press (its pieces at any depth): the set authorName reads namesakes apart in. @param {any} x */
+export function authorsOf(x, out = new Set(), depth = 0) {
+  if (depth > 8 || !x || typeof x !== "object") return out;
+  if (Array.isArray(x)) { for (const y of x) authorsOf(y, out, depth + 1); return out; }
+  if (typeof x.author === "string" && x.author) out.add(x.author);
+  for (const v of Object.values(x)) if (v && typeof v === "object") authorsOf(v, out, depth + 1);
+  return out;
+}
 /** When it was written, in this browser's time ("6:30 AM"); with the day first when that isn't the piece's own day ("2 Dec, 11:40 PM"). */
 export function madeAt(/** @type {string | null | undefined} */ iso, /** @type {string} */ date) {
   const t = Date.parse(iso ?? ""); if (!Number.isFinite(t)) return "";
@@ -516,6 +527,7 @@ const fileOf = (/** @type {string} */ rel) => String(rel).split("/").slice(1).jo
  * menus for the press-find slot
  */
 export function spineTpl(p, r, ctx, agents, find = nothing) {
+  const authors = authorsOf(p);
   // The Welcome open (or the Press still empty): no piece of the Press is the current row.
   const cur = r.welcome || r.streams || p.empty ? {} : r.kind ? r : r.broken ? {} : r.date ? routeOf(dayOpening(dayIn(p, r.date)?.day)) ?? {} : routeOf(p.opening) ?? {};
   const isCur = (/** @type {any} */ piece) => !!piece && cur.date === piece.date && cur.kind === piece.kind && (cur.slug ?? null) === (piece.slug ?? null);
@@ -533,7 +545,7 @@ export function spineTpl(p, r, ctx, agents, find = nothing) {
   const marked = new Set();
   const once = (/** @type {any} */ piece) => { if (!isCur(piece) || marked.has(piece.link)) return false; marked.add(piece.link); return true; };
   const postRow = (/** @type {any} */ piece, /** @type {number} */ level, /** @type {any[]} */ alsoIn = [], /** @type {string} */ under = "") => row({ level, key: `p:${piece.date}/${under}/${piece.slug}`, href: piece.link, current: once(piece), icon: mark(piece.author),
-    label: html`${piece.title}<span class="or-tree-sub"> · ${authorName(agents, piece.author)}</span>`, two: alsoIn.length ? PWORDS.alsoInRow(alsoIn.map((/** @type {any} */ j) => j.name).join(" and ")) : null });
+    label: html`${piece.title}<span class="or-tree-sub"> · ${authorName(agents, piece.author, authors)}</span>`, two: alsoIn.length ? PWORDS.alsoInRow(alsoIn.map((/** @type {any} */ j) => j.name).join(" and ")) : null });
   /** A day's pieces under its row. @param {any} day @param {number} lv */
   const dayRows = (day, lv) => {
     const out = [];
@@ -583,14 +595,15 @@ export function spineTpl(p, r, ctx, agents, find = nothing) {
 // ---- the phone: one level of rows, then the piece (as Agents on a phone) ----
 /** @param {any} p @param {PressRoute} r @param {Map<string, any>} agents */
 export function drillTpl(p, r, agents) {
+  const authors = authorsOf(p);
   const mark = (/** @type {any} */ who) => { const a = agents.get(who); return a ? html`<span class="or-tree-icon">${markTpl(a.app)}</span>` : ic("chat"); };
   const chev = trusted(`<span class="v2-chev" aria-hidden="true">${icon("next", { size: 14 })}</span>`);
   const one = (/** @type {number} */ lv, /** @type {string} */ href, /** @type {any} */ i, /** @type {any} */ label, /** @type {any} */ n = null) => html`<div class="or-tree-row" data-level=${lv}><a class="or-tree-item" href=${href}>${i}<span class="or-tree-label">${label}</span>${n !== null ? html`<span class="or-tree-count">${n}</span>` : nothing}${chev}</a></div>`;
   const pieces = (/** @type {any} */ day) => [
     day.front ? one(0, day.front.link, ic("document"), PWORDS.frontPage) : nothing,
-    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), j.piece.name, j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author)}</span>`))]),
+    ...day.journals.flatMap((/** @type {any} */ j) => [one(0, j.piece.link, ic("app-library"), j.piece.name, j.posts.length), ...j.posts.map((/** @type {any} */ x) => one(1, x.piece.link, mark(x.piece.author), html`${x.piece.title}<span class="or-tree-sub"> · ${authorName(agents, x.piece.author, authors)}</span>`))]),
     day.other.length && (day.front || day.journals.length) ? html`<div class="or-tree-row" data-level="0"><span class="or-tree-spacer"></span><span class="or-tree-label">${PWORDS.otherPosts}</span><span class="or-tree-count">${day.other.length}</span></div>` : nothing,
-    ...day.other.map((/** @type {any} */ x) => one(day.front || day.journals.length ? 1 : 0, x.link, mark(x.author), html`${x.title}<span class="or-tree-sub"> · ${authorName(agents, x.author)}</span>`)),
+    ...day.other.map((/** @type {any} */ x) => one(day.front || day.journals.length ? 1 : 0, x.link, mark(x.author), html`${x.title}<span class="or-tree-sub"> · ${authorName(agents, x.author, authors)}</span>`)),
     ...day.broken.map((/** @type {any} */ b) => one(0, homeHref({ date: day.date, broken: b.rel }), ic("failed"), html`${fileOf(b.rel)}<span class="or-tree-sub"> · ${PWORDS.cantRead}</span>`)),
   ];
   const head = (/** @type {any} */ d) => html`<h4 class="or-tree-head">${d.label}${d.date === p.today ? ` · ${PWORDS.today}` : ""}${readFromTpl(d.date)}</h4>`;

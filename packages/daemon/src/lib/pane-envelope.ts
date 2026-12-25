@@ -66,6 +66,27 @@ export interface EnvelopeMeta {
   /** True when the existing issued-return-route lookup records this sender as a person's conversation.
    *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
   senderIssuedConversation?: boolean;
+  /** For a sender with no session, from the caller's read of the person registry: the default person's address, or
+   *  "none-registered" when nobody is. ABSENT ⇒ unknown, and the line only points to the list. It helps a reader find a
+   *  recipient; it never says the sender is that person. */
+  personDiscovery?: PersonDiscovery;
+}
+
+export type PersonDiscovery = { defaultAddress: string } | "none-registered";
+
+/** The no-session reply line. A person-looking sender may be nobody registered, so it first points to the registry,
+ *  names the default person only when there is one, and never suggests inventing a person for this address. */
+export function noSessionReplyLine(senderLabel: string, discovery?: PersonDiscovery): string {
+  const head = `↩ No reply by rig send: ${senderLabel} has no session.`;
+  if (discovery === "none-registered") {
+    return `${head} If a person sent it, rig gateway human list --json shows nobody registered here yet, so there's no reply route. `
+      + `Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" --delivery-class <A|B|C|D> --default), not a way to reach ${senderLabel}.`;
+  }
+  if (discovery) {
+    return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses; `
+      + `the default person is ${discovery.defaultAddress}, which finds a recipient but doesn't prove ${senderLabel} is them).`;
+  }
+  return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability, ruling pin 2). */
@@ -160,7 +181,7 @@ export function wrapPaneEnvelope(
       : isOpenRigSender(senderLabel)
         ? "↩ Sent by OpenRig itself, not by a seat. Act on the row it names."
         : meta?.senderReachable === false
-          ? `↩ No reply by rig send: ${senderLabel} has no session.`
+          ? noSessionReplyLine(senderLabel, meta.personDiscovery)
           : `↩ Reply: rig send ${senderLabel} "..."`;
   return [...header, "---", body, "---", reply].join("\n");
 }

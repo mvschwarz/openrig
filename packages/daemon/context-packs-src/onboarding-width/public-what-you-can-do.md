@@ -665,6 +665,15 @@ your context, your compaction and your replacement — and it is the only thing 
   your context. Stale requests you forgot are invisible to you and expensive to everyone else.
   A receipt reads `indeterminate`, not delivered or failed, when the text may have reached the
   seat: an unconfirmed send, or a write attempted before an error. Inspect before resending.
+  A completed message (delivered, failed or indeterminate) keeps its text for 90 days by default
+  (`retention.send_log_text_days`; `0` keeps it). Nothing is removed in the first 14 days after an
+  install gets this setting, and the daemon log gives that date. After that the record stays, with who
+  sent it, to whom, when and the outcome, and its text reads empty with `textScrubbedAt` set. To keep
+  messages that matter, copy them into your seat's or project's own files before then:
+  `rig queue outbox-list <seat> --limit -1 --json`, or `--rig <rig>` for everything sent from or to a
+  rig's seats. These keep their text: held, pending and in-flight messages (including old records
+  from before OpenRig tracked an outcome, which stay pending), the queue's own notifications, and
+  native-route requests. Upgrade steps and limits: `docs/reference/queue-erasure.md`.
 - **`rig queue fallback`** — reroute a row whose destination cannot receive it, without losing it
   or rewriting its history.
 

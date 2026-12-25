@@ -663,7 +663,7 @@ describe("RigTeardownOrchestrator", () => {
         return nodeId;
       });
       const result = await td.teardown(rigId);
-      expect(pane.effects).toEqual(["refused TERM 200", "kill-session"]);
+      expect(pane.effects).toEqual(["kill-session"]);
       expect(result.runtimeExits).toEqual([{ session: "r01-dev", path: "unverified", detail: "Claude Code's pane is no longer in the tmux session and server "
         + "it was first read in (the server may have been replaced), so nothing more was sent to it." }]);
     });

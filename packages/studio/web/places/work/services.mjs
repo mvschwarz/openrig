@@ -10,7 +10,7 @@ import { html, nothing } from "../../shell/tpl.mjs";
 import { pairedNow } from "../../shell/paired.mjs";   // other machines paired: an empty view here isn't the fleet's, so no empty-success line
 // The service lists' "When": the same words as every Work list (see web/shell/times.mjs), the full time on hover.
 const luCell = (iso) => { const u = lastUpdated(iso); return html`<span title="${u.full || nothing}">${u.text}</span>`; };
-import { age, whoWords, tourChip, tourLine, keyed, titleHtml } from "./view.mjs";
+import { age, tourChip, tourLine, keyed, titleHtml, namedWords, listNames } from "./view.mjs";
 import { whereWords } from "./plan.mjs";
 const UNREAD_NOTE = { missions: "Some projects can't be read right now, so their missions aren't listed.", services: "Some projects can't be read right now, so their services aren't listed." };
 /** The overview's line for projects that couldn't be read: each one named with the host's reason and where its copies are, when the host
@@ -21,7 +21,11 @@ const unreadTpl = (failed, unread, general) => (!failed ? "" : unread.length
   : html`<p class="sub" role="note">${general}</p>`);
 
 const seat = (a) => String(a ?? "").split("@")[0];
-const seatHtml = (a) => (a ? html`<span title="${a}">${seat(a)}</span>` : html`<span class="muted">not recorded</span>`);
+/** A seat's name, read apart from a namesake on the page (named: Live's one rule). @param {unknown} a @param {any} [named] */
+const seatName = (a, named = null) => { const n = a && typeof named === "function" ? named(String(a)) : ""; return n.includes(" · ") ? n : seat(a); };
+const seatHtml = (a, named = null) => (a ? html`<span title="${a}">${seatName(a, named)}</span>` : html`<span class="muted">not recorded</span>`);
+/** A recorded seat as a page party, for the page's one set of names. @param {unknown} a */
+const asParty = (a) => ({ from: typeof a === "string" && a ? { kind: "unknown", address: a } : null });
 const isDays = (t) => !!t && !/^(just now|\d+ (min|h))$/.test(t);
 /** '14 min ago', '3 h ago', '2 d ago', 'Nov 16'. */
 export const ago = (iso) => { const a = age(iso); return !a ? "" : a === "just now" || !/^\d/.test(a) ? a : `${a} ago`; };
@@ -56,9 +60,10 @@ const lastCell = (h) => (h?.known === false ? NK : h?.last ? html`${luCell(h.las
 
 /** The health rows of the Services overview and a project page: one per service. */
 export function serviceRows(services, ctx, { intent = true } = {}) {
+  const named = listNames(services.flatMap(({ m }) => [asParty(m.service?.owner), asParty(m.service?.standby)]));   // the table's owners, one set
   return keyed(services, ({ m, project }) => `${project ?? ""}/${m.id}`, ({ m, project }) => { const s = m.service ?? { known: false }, to = ctx.href({ work: { mission: m.id, project } });
     return html`<tr data-href="${to}"><td data-l="Service"><span class="nmcell"><a href="${to}">${m.title ?? m.id}</a>${flagDot(s)}${statusChip(s)}${tourChip(m)}</span>${intent && m.intent ? html`<span class="what">${m.intent}</span>` : ""}${noProjectLine(s)}</td>${[
-      html`<td data-l="Owner">${seatHtml(s.owner)}${s.standby ? html`<span class="what">standby ${seat(s.standby)}</span>` : ""}</td>`,
+      html`<td data-l="Owner">${seatHtml(s.owner, named)}${s.standby ? html`<span class="what">standby ${seatName(s.standby, named)}</span>` : ""}</td>`,
       html`<td class="num" data-l="Open">${openCell(s)}</td><td class="num" data-l="Oldest open">${oldestCell(s)}</td><td data-l="Last activity">${lastCell(s)}</td>`]}</tr>`; });
 }
 const HEAD = (first) => html`<thead><tr><th>${first}</th><th>Owner</th><th>Open</th><th>Oldest open</th><th>Last activity</th></tr></thead>`;
@@ -107,24 +112,27 @@ const itemLink = (i, ctx) => html`<a href="${ctx.href({ item: i.id })}"><b style
 export function servicePage(plan, ctx) {
   const m = plan.mission, s = m.service ?? { known: false }, project = m.project ?? null;
   const areas = (plan.slices ?? []).filter((x) => !x.proposed && x.area);
-  const facts = [html`<span>Owner <b>${seatHtml(s.owner)}</b></span>`, s.standby ? html`<span>Standby <b>${seatHtml(s.standby)}</b></span>` : "",
+  // One set for the page (Live's one rule): its owner and standby, its areas' owners, its asks and its Lately rows, so an agent reads the same
+  // in each.
+  const attention = s.attention ?? [], lately0 = s.lately ?? [], named = listNames([asParty(s.owner), asParty(s.standby), ...areas.map((/** @type {any} */ x) => asParty(x.area?.owner)),
+    ...attention, ...lately0.map((/** @type {any} */ x) => ({ from: x.who }))]);
+  const facts = [html`<span>Owner <b>${seatHtml(s.owner, named)}</b></span>`, s.standby ? html`<span>Standby <b>${seatHtml(s.standby, named)}</b></span>` : "",
     s.reliedOnBy?.length ? html`<span>Relied on by <b>${s.reliedOnBy.join(", ")}</b></span>` : ""];
-  const attention = s.attention ?? [];
   const asks = keyed(attention, (a) => a.id, (a) => html`<a class="wask ${a.kind === "stuck" ? "stuck" : ""}" href="${ctx.href({ item: a.id })}"><span class="chip ${a.kind === "stuck" ? "bad" : "hot"}" title="${a.kind === "stuck" ? stuckWords(a.stuck) : nothing}">${a.kind === "stuck" ? "Stuck" : "Decide"}</span>${
-    html`<span class="grow"><b style="font-weight:500">${a.title ?? "(no summary)"}</b><span class="sub">${[a.area, a.from ? `from ${whoWords(a.from)}` : null, a.createdAt ? age(a.createdAt) : null].filter(Boolean).join(" · ")}</span>${a.kind === "stuck" ? html`<span class="sub">${stuckWords(a.stuck)}</span>` : ""}</span><span class="lab">Open</span>`}</a>`);
+    html`<span class="grow"><b style="font-weight:500">${a.title ?? "(no summary)"}</b><span class="sub">${[a.area, a.from ? `from ${namedWords(a.from, named)}` : null, a.createdAt ? age(a.createdAt) : null].filter(Boolean).join(" · ")}</span>${a.kind === "stuck" ? html`<span class="sub">${stuckWords(a.stuck)}</span>` : ""}</span><span class="lab">Open</span>`}</a>`);
   const areaTo = (x) => ctx.href({ work: { slice: x.id ?? x.key, mission: m.id, ...(project ? { project } : {}), ...(x.id ? {} : { folder: true }) } });
   const areaRow = (x) => { const a = x.area, to = areaTo(x);
-    return html`<tr data-href="${to}"><td data-l="Area"><span class="nmcell"><a href="${to}">${x.title ?? x.key}</a>${flagDot(a)}</span>${noProjectLine(a)}</td><td data-l="Owner">${seatHtml(a.owner)}</td>${
+    return html`<tr data-href="${to}"><td data-l="Area"><span class="nmcell"><a href="${to}">${x.title ?? x.key}</a>${flagDot(a)}</span>${noProjectLine(a)}</td><td data-l="Owner">${seatHtml(a.owner, named)}</td>${
       html`<td class="num" data-l="Open">${openCell(a)}</td><td class="num" data-l="Oldest open">${oldestCell(a)}</td><td data-l="Last activity">${lastCell(a)}</td>`}</tr>`; };
   // Items filed on the service itself, not in an area, get their own row so nothing goes missing; a service with no areas is all one row.
   const loose = s.loose ?? { count: 0 };
   // The row names its open items (the first three), so 'Not in an area: 1 open' says which one is open.
   const looseItems = (h) => (h.openItems ?? []).length ? html`<span class="sub" data-loose-items>${(h.openItems ?? []).map((i, n) => html`${n ? ", " : ""}<a href="${ctx.href({ item: i.id })}">${i.title ?? "(no summary)"}</a>`)}${(h.open ?? 0) > (h.openItems ?? []).length ? ` and ${(h.open ?? 0) - h.openItems.length} more` : ""}</span>` : "";
-  const looseRow = (h) => html`<tr><td data-l="Area"><span class="nmcell"><span class="muted" style="font-weight:400">Not in an area</span>${flagDot(h)}</span>${looseItems(h)}</td><td data-l="Owner">${seatHtml(s.owner)}</td>${
+  const looseRow = (h) => html`<tr><td data-l="Area"><span class="nmcell"><span class="muted" style="font-weight:400">Not in an area</span>${flagDot(h)}</span>${looseItems(h)}</td><td data-l="Owner">${seatHtml(s.owner, named)}</td>${
     html`<td class="num" data-l="Open">${openCell(h)}</td><td class="num" data-l="Oldest open">${oldestCell(h)}</td><td data-l="Last activity">${lastCell(h)}</td>`}</tr>`;
   const rows = html`${keyed(areas, (x) => x.id ?? x.key, areaRow)}${!areas.length ? looseRow({ ...s, openItems: loose.openItems }) : loose.count ? looseRow({ ...loose, known: s.known }) : ""}`;
   const recent = s.lately ?? [];
-  const lately = keyed(recent, (i) => i.id, (i) => html`<tr data-href="${ctx.href({ item: i.id })}"><td class="num" data-l="When">${luCell(i.at)}</td><td data-l="Where">${i.area ?? "The service"}<span class="what">${i.who ? whoWords(i.who) : ""}</span></td><td data-l="What">${itemLink(i, ctx)}</td><td data-l="State">${stateChipOf(i)}</td></tr>`);
+  const lately = keyed(recent, (i) => i.id, (i) => html`<tr data-href="${ctx.href({ item: i.id })}"><td class="num" data-l="When">${luCell(i.at)}</td><td data-l="Where">${i.area ?? "The service"}<span class="what">${i.who ? namedWords(i.who, named) : ""}</span></td><td data-l="What">${itemLink(i, ctx)}</td><td data-l="State">${stateChipOf(i)}</td></tr>`);
   return html`<div><span class="lab">Service</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id} ${statusChip(s)}</h2>${tourLine(m)}${m.intent ? html`<p class="intent">${m.intent}</p>` : ""}<div class="wfacts">${facts}</div></div>${[
     s.known === false ? html`<p class="sub" role="note">${plan.itemsWhy || "The work couldn't be read, so the numbers aren't shown."}</p>`
       : summary([["Open items", String(s.open ?? 0)], ["Oldest open", s.oldest ? age(s.oldest) : "—", isDays(age(s.oldest)) ? "old" : ""], ["Need you", String(s.needsYou ?? 0), s.needsYou ? "hot" : ""], ["Last activity", s.last ? luCell(s.last.at) : "—", "small"]]),
@@ -142,12 +150,13 @@ export function areaPage(plan, ctx) {
   const items = a.items ?? [], open = items.filter((i) => i.open).sort((p, q) => Date.parse(p.createdAt ?? "") - Date.parse(q.createdAt ?? ""));
   const recent = [...items].filter((i) => i.updatedAt).sort((p, q) => Date.parse(q.updatedAt) - Date.parse(p.updatedAt)).slice(0, 8);
   const svc = ctx.href({ work: { mission: m.id, ...(project ? { project } : {}) } });
+  const named = listNames([...items, asParty(a.owner)]);   // one set for the page (Live's one rule): its owner, open table and Lately read an agent the same
   const ageCell = (i) => { const t = age(i.createdAt); return t ? html`<span class="${isDays(t) ? "old" : ""}">${t}</span>` : html`<span class="muted">—</span>`; };
   const openRows = keyed(open, (i) => i.id, (i) => html`<tr data-href="${ctx.href({ item: i.id })}"><td data-l="Item">${itemLink(i, ctx)}${i.stuck ? html`<span class="what" style="color:var(--bad)">${stuckWords(i.stuck)}</span>` : ""}</td><td data-l="State">${stateChipOf({ ...i, kind: i.assignee?.kind === "you" && !i.fyi ? "you" : "" })}</td>${
-    html`<td data-l="With">${whoWords(i.assignee)}</td><td class="num" data-l="Age">${ageCell(i)}</td>`}</tr>`);
-  const lately = keyed(recent, (i) => i.id, (i) => html`<tr data-href="${ctx.href({ item: i.id })}"><td class="num" data-l="When">${luCell(i.updatedAt)}</td><td data-l="Who">${whoWords(i.assignee)}</td><td data-l="What">${itemLink(i, ctx)}</td><td data-l="State">${stateChipOf(i)}</td></tr>`);
+    html`<td data-l="With">${namedWords(i.assignee, named)}</td><td class="num" data-l="Age">${ageCell(i)}</td>`}</tr>`);
+  const lately = keyed(recent, (i) => i.id, (i) => html`<tr data-href="${ctx.href({ item: i.id })}"><td class="num" data-l="When">${luCell(i.updatedAt)}</td><td data-l="Who">${namedWords(i.assignee, named)}</td><td data-l="What">${itemLink(i, ctx)}</td><td data-l="State">${stateChipOf(i)}</td></tr>`);
   return html`<div><span class="lab">Area</span><h2 class="t" style="margin-top:4px">${x.title ?? x.key}</h2>${tourLine(x)}${x.intent ? html`<p class="intent">${x.intent}</p>` : ""}${
-    html`<div class="wfacts"><span>Part of <b><a class="or-link" href="${svc}">${m.title ?? m.id}</a></b></span><span>Owner <b>${seatHtml(a.owner)}</b>${a.ownerFromService && a.owner ? html` <span class="muted">(the service’s)</span>` : ""}</span></div>`}</div>${[
+    html`<div class="wfacts"><span>Part of <b><a class="or-link" href="${svc}">${m.title ?? m.id}</a></b></span><span>Owner <b>${seatHtml(a.owner, named)}</b>${a.ownerFromService && a.owner ? html` <span class="muted">(the service’s)</span>` : ""}</span></div>`}</div>${[
     a.known === false ? html`<p class="sub" role="note">${x.itemsWhy || plan.itemsWhy || "The work couldn't be read, so the numbers aren't shown."}</p>` : "",
     a.known !== false && a.stuckKnown === false ? html`<p class="sub" role="note">${STUCK_UNKNOWN}</p>` : "", noProjectNote(a, "area"),
     // "Nothing open" only from a read that was complete; an unread area says only that it couldn't be read.
@@ -166,12 +175,17 @@ export function missionRank(/** @type {any} */ m) {
 }
 /** A mission's slices counted by where they are: "2 Building · 1 Planned · 1 Proven". */
 export const sliceTally = (/** @type {any} */ m) => {
-  const t = new Map(); for (const s of (m.slices ?? []).filter((x) => !x.proposed)) { const w = whereWords(s); t.set(w, (t.get(w) ?? 0) + 1); }
-  return [...t].map(([w, n]) => `${n} ${w}`).join(" · ") || "No slices yet";
+  // A slice the replay can't place at a past moment (missionAt's "unknown") is counted apart, as not placed (the note under the table says
+  // why), never as no slices.
+  const all = (m.slices ?? []).filter((/** @type {any} */ x) => !x.proposed), unplaced = all.filter((/** @type {any} */ x) => x.past === "unknown").length;
+  const t = new Map(); for (const s of all.filter((/** @type {any} */ x) => x.past !== "unknown")) { const w = whereWords(s); t.set(w, (t.get(w) ?? 0) + 1); }
+  return [...[...t].map(([w, n]) => `${n} ${w}`), ...(unplaced ? [`${unplaced} not placed`] : [])].join(" · ") || "No slices yet";
 };
 /** Work's opening view: every live mission, one row each, with its intent in one line, its slices by where they are, and what's stuck or
- *  needs you. Stuck and needs-you first, moving next, not started after, done last (folded). The card param is kept for callers. */
-export function missionsOverview(groups, ctx, card, { failed = false, unread = /** @type {{ id: string, why: string, places: string[] }[]} */ ([]) } = {}) {
+ *  needs you. Stuck and needs-you first, moving next, not started after, done last (folded). The card param is kept for callers.
+ *  at: Live's replay on a past moment, the mission as it was then (live-work.mjs missionRowAt): its slices, no flags (nothing records what
+ *  was stuck then) and its last move by the clock; each row keeps today's place, so nothing jumps while the night plays. */
+export function missionsOverview(groups, ctx, card, { failed = false, unread = /** @type {{ id: string, why: string, places: string[] }[]} */ ([]), moving = /** @type {((m: any) => any) | null} */ (null), at = /** @type {((m: any) => any) | null} */ (null) } = {}) {
   const rows = groups.flatMap((g) => g.missions.filter((m) => !m.ended).map((m) => ({ m, project: g.project, projectTitle: g.title })))
     .sort((a, b) => missionRank(a.m) - missionRank(b.m) || String(a.m.title ?? a.m.id).localeCompare(String(b.m.title ?? b.m.id)));
   const live = rows.filter((r) => missionRank(r.m) < 3), done = rows.filter((r) => missionRank(r.m) === 3), many = groups.length > 1;
@@ -182,11 +196,16 @@ export function missionsOverview(groups, ctx, card, { failed = false, unread = /
   };
   const row = (/** @type {any} */ r) => html`<tr data-mission=${r.m.id}><td><a class="lnk" href="${ctx.href({ work: { mission: r.m.id, project: r.project } })}"><b>${r.m.title ?? r.m.id}</b></a>${tourChip(r.m)}${
       many ? html`<span class="sub" style="display:inline"> · ${r.projectTitle}</span>` : ""}${r.m.intent ? html`<span class="sub" style="display:block">${titleHtml(r.m.intent)}</span>` : ""}${
-      r.m.ok === false ? html`<span class="sub" style="display:block">Can't be read (${r.m.why})</span>` : ""}</td><td>${sliceTally(r.m)}</td><td><span class="row" style="gap:6px;flex-wrap:wrap">${flags(r.m)}</span></td><td>${ago(r.m.health?.last) || html`<span class="muted">—</span>`}</td></tr>`;
-  const table = (/** @type {any[]} */ xs) => html`<div class="card tblw"><table class="tbl wk-missions"><thead><tr><th>Mission</th><th>Slices</th><th>Needs attention</th><th>Last moved</th></tr></thead><tbody>${keyed(xs, (r) => `${r.project}/${r.m.id}`, row)}</tbody></table></div>`;
-  return html`<div class="wl" style="max-width:1040px"><div><span class="lab">Work</span><h2 class="t" style="margin-top:4px">Missions</h2><p class="intent">Bounded work: each one plans, builds, proves and finishes.</p></div>${[
+      r.m.ok === false ? html`<span class="sub" style="display:block">Can't be read (${r.m.why})</span>` : ""}</td>${at ? ((/** @type {any} */ p) => html`<td>${sliceTally(p)}</td><td><span class="muted">—</span></td>${moving ? html`<td class="lw-mv">${moving(r.m)}</td>` : ""}<td>${
+      p.lastAt ? new Date(p.lastAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : html`<span class="muted">—</span>`}</td>`)(at({ ...r.m, project: r.m.project ?? r.project }))
+      : html`<td>${sliceTally(r.m)}</td><td><span class="row" style="gap:6px;flex-wrap:wrap">${flags(r.m)}</span></td>${moving ? html`<td class="lw-mv">${moving(r.m)}</td>` : ""}<td>${ago(r.m.health?.last) || html`<span class="muted">—</span>`}</td>`}</tr>`;
+  const table = (/** @type {any[]} */ xs) => html`<div class="card tblw"><table class="tbl wk-missions"><thead><tr><th>Mission</th><th>Slices</th><th>Needs attention</th>${moving ? html`<th>Moving</th>` : ""}<th>Last moved</th></tr></thead><tbody>${keyed(xs, (r) => `${r.project}/${r.m.id}`, row)}</tbody></table></div>`;
+  return html`<div class="wl" style="max-width:1040px"><div>${moving ? "" : html`<span class="lab">Work</span>`}<h2 class="t" style="margin-top:4px">Missions</h2><p class="intent">Bounded work: each one plans, builds, proves and finishes.</p></div>${[
     // Nothing to list: "No missions yet", except while other machines are paired (this machine's empty list isn't the fleet's).
     live.length ? table(live) : done.length ? html`<p class="sub">No live missions.</p>` : pairedNow(ctx) ? "" : html`<p class="sub">No missions yet.</p>`,
+    // The stuck counts couldn't be checked in full (each mission's read carries the same words): said once, under the table. Not in the
+    // replay, which shows no stuck counts.
+    ((/** @type {string | undefined} */ why) => (why && !at ? html`<p class="sub" role="note">${why}</p>` : ""))(rows.find((r) => r.m.stuckWhy)?.m.stuckWhy),
     done.length ? html`<details class="wk-done"><summary class="h3s">Done (${done.length})</summary>${table(done)}</details>` : "",
     unreadTpl(failed, unread, UNREAD_NOTE.missions)]}</div>`;
 }

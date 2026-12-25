@@ -1,3 +1,4 @@
+import { registerAnswerQuestion, checkAnswerQuestionRetry, type AnswerConversation, type AnswerConversationCaller, type AnswerConversationFollowUp } from "./queue-answer-conversation.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
@@ -18,7 +19,7 @@ import { loadRelayProfiles, type LoadRelayProfilesResult } from "./gateway/relay
 import { relayStatePaths, validateRelayOutboundEnvelope, type RelayPayloadCarry } from "./gateway/relay-outbound.js";
 import { SeenStore } from "./gateway/slack/state-store.js";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { readSharedChannelAddresses, sharedChannelAddresses } from "./gateway/participants.js";
+import { readSharedChannelAddresses, resolveDefaultPerson, sharedChannelAddresses } from "./gateway/participants.js";
 import { resolveExternal } from "./gateway/external-admission.js";
 import type { AgentActivity, PersistedEvent } from "./types.js";
 import {
@@ -111,7 +112,7 @@ import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, 
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
-import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope, type PersonDiscovery } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -131,7 +132,7 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import { hostedMembersAt, hostedWakeFor, isHostedMemberAt, type RosterMember, type RosterWake } from "./rosters.js";
 import { memberCheckInStatus, type MemberCheckIn } from "./connection-contract.js";
 import { hostedRingMayHaveArrived, ringHostedWake } from "./hosted-wake.js";
-import { effectiveGateRoles } from "./gate-predicate.js";
+import { effectiveGateRoles, gateRolesOf, isGateTag } from "./gate-predicate.js";
 import {
   computeClosureRequiredAt,
   validateClosure,
@@ -144,6 +145,7 @@ import {
   type ParkWakeStatus,
 } from "./queue-wake-repository.js";
 import { AUTO_REGISTERED_POLICIES, WatchdogJobsRepository, isGeneratedContinuityWatch, type WatchdogJob } from "./watchdog-jobs-repository.js";
+import { DECLARED_RETIRED_REASONS, RIG_DOWN_STOP_REASON } from "./declared-watchdogs.js";
 import { nextDueAt as nextJobDueAt } from "./watchdog-due.js";
 import { isNode, parse as parseYaml, parseDocument, visit, type Document, type Node as YamlNode, type YAMLMap } from "yaml";
 import { retargetReminderSpec, sameValue, withoutAnchors } from "./yaml-spec-edit.js";
@@ -414,6 +416,18 @@ export interface SeatMoveOutcome {
   retiredOccurrences?: string[];
 }
 
+/** #5094: whether an attached watchdog job will never wake its row again, so the row may move without it. Not
+ *  active is too broad: a declared job `rig down` stopped resumes at the next `rig up`, and one retired because its
+ *  rig was archived or deleted, or its member removed, is revived on a later start (declared-watchdogs.ts), and a
+ *  move made while the rig is down would strand that wake at the source. A job that can't be found reads as unknown,
+ *  not final, so its row keeps the skip it had before #5094. */
+function seatMoveJobIsFinal(job: WatchdogJob | null): boolean {
+  if (!job) return false;
+  if (job.state === "stopped") return job.terminalReason !== RIG_DOWN_STOP_REASON;
+  if (job.state === "terminal") return !(DECLARED_RETIRED_REASONS as readonly string[]).includes(job.terminalReason ?? "");
+  return false;
+}
+
 /** What changed in a seat move job: its policy, target, spec, current attachments and eligibility. */
 export function seatMoveJobChange(planned: SeatMoveJobMember, now: SeatMoveJobMember | undefined | null): string | null {
   // A job the plan keeps stays whatever its owner does to it (a repeating wait rewrites its spec after each delivery):
@@ -449,6 +463,13 @@ export function seatMoveMemberChange(planned: SeatMoveMember, now: SeatMoveMembe
   // words: with the row and its wake unchanged (checked above), it is still the same skip (#4420).
   if (planned.action.kind === "skip" && now.action.kind === "skip" && planned.wake?.kind === "watchdog"
     && planned.action.reason === earlierWatchdogSkipReason(planned.wake.ref)) return null;
+  // A row planned to move on its event gate alone, its watchdog wake non-live and the job final, that now skips
+  // or moves with its watchdog following, with the same wake facts: the job was resumed after the plan. A fired
+  // non-repeating wake stays non-live through the resume, so the wake comparison above cannot see it; the wake is
+  // still what changed (#5094).
+  if (planned.action.kind === "move" && planned.action.wake === "none" && planned.wake?.kind === "watchdog"
+    && planned.wake.live === false
+    && (now.action.kind === "skip" || (now.action.kind === "move" && now.action.wake === "watchdog_follows"))) return "wake changed";
   if (canonicalJson(nowAction) !== canonicalJson(planned.action)) return "planned action changed";
   return null;
 }
@@ -728,6 +749,11 @@ export interface QueueItem {
   /** The shared roots evidenceRef's writer may read, recorded with it (migration 196): a list is a scoped grant's roots
    *  and limits what the Slack connector attaches; absent is a writer with no root grant, attached as before. */
   evidenceRefRoots?: string[];
+  /** The evidence the row's own close named (--evidence-ref on that closing update; migration 239), and its writer's roots
+   *  when recorded. Absent when the close named none, or the row is open. Unlike evidenceRef, no other update changes it:
+   *  a network answer sends only this file (network-connector.ts). */
+  closeEvidenceRef?: string;
+  closeEvidenceRefRoots?: string[];
   /** Set only on a row whose content queue erasure removed (queue-erasure.ts): its body and other content are empty
    *  because they were erased, not because the row was written that way. */
   contentErasedAt?: string;
@@ -792,6 +818,8 @@ interface QueueItemRow {
   summary: string | null;
   evidence_ref: string | null;
   evidence_ref_roots?: string | null;
+  close_evidence_ref?: string | null;
+  close_evidence_ref_roots?: string | null;
   content_erased_at?: string | null;
   closure_reason: string | null;
   closure_target: string | null;
@@ -926,6 +954,7 @@ export interface QueueCreateInput {
   writerRuntime?: string;
   /** Explicit opt-in by the local authenticated adapter, bound to its grant's registered person. */
   lateAnswerRecipient?: string;
+  answerConversation?: AnswerConversation;
   /** The conversation a person chose to answer this goal from, already resolved by the create route (return-route.ts),
    *  and how it was established. A cancel-and-replace successor (handedOffFrom) without one keeps the original's. */
   returnRoute?: string | null;
@@ -1451,6 +1480,9 @@ export function createLinkedSuccessorLookup(db: Database.Database, sourceQitemId
   };
 }
 
+/** The final states a close's own evidence is kept for (close_evidence_ref, migration 239): those a network answer reports. */
+const CLOSE_EVIDENCE_STATES: ReadonlySet<string> = new Set(["done", "failed", "canceled", "denied"]);
+
 /** PL-007 — defensive column probe. Older test fixtures bypass the
  *  canonical migration list, so target_repo may be absent. Mirrors
  *  the `hasNodeColumn` pattern in rig-repository.ts. */
@@ -1680,6 +1712,39 @@ export interface QueueDestinationAdvisory {
 
 export { buildQueueTransfer } from "./queue-transfer-export.js";
 
+/** Live: a created request's project, mission and slice, from its place tags, so the board places it without a read per event. A
+ *  service is a mission whose records say so (workshape: service), never a tag. Each is null when untagged. */
+export function workOfTags(tags: string | null | undefined): { project: string | null; mission: string | null; slice: string | null } {
+  // Always present (null when untagged), so an event without them is from an older daemon. The NEWEST place tag of each kind wins: tags
+  // are add-only, so a re-file from mission A to B leaves both tags and the one added last says where the row is now.
+  let list: unknown; try { list = tags ? JSON.parse(tags) : null; } catch { return { project: null, mission: null, slice: null }; }
+  const strings = Array.isArray(list) ? (list as unknown[]).filter((x): x is string => typeof x === "string") : [];
+  return { project: placeTagOf(strings, "project:"), mission: placeTagOf(strings, "mission:"), slice: placeTagOf(strings, "slice:") };
+}
+/** Live: every mission a row is in now, from its mission: tags in the order they were added (de-duplicated). A row a service carries out
+ *  has both homes, its own mission and the service (the workshapes contract: Studio shows it in both, totals count it once), and a re-file
+ *  leaves both tags too, so a reader takes every one, as Work's own mission lists do (tag=mission:<id>). Always present ([] when none). */
+export function missionsOfTags(tags: string | null | undefined): { missions: string[] } {
+  let list: unknown; try { list = tags ? JSON.parse(tags) : null; } catch { return { missions: [] }; }
+  const out: string[] = [];
+  for (const t of Array.isArray(list) ? list : []) if (typeof t === "string" && t.startsWith("mission:") && t.length > 8 && !out.includes(t.slice(8))) out.push(t.slice(8));
+  return { missions: out };
+}
+/** The value of the newest `<prefix><value>` tag (tags are add-only, in the order they were added), or null. The one reading of where a row
+ *  is now, for queue events and Studio's open snapshot alike. */
+export function placeTagOf(tags: readonly string[], prefix: string): string | null {
+  for (let i = tags.length - 1; i >= 0; i--) { const t = tags[i]; if (t !== undefined && t.startsWith(prefix) && t.length > prefix.length) return t.slice(prefix.length); }
+  return null;
+}
+
+/** A request's gate roles from its tags (gate-predicate's gateRolesOf: the one gate parser), for queue.created and for a tag-add that adds
+ *  a gate: a reader that replays the log (Studio's Live) can date a review or QA step instead of reading today's tags into the past.
+ *  Always present (`gates: []` when it has none), so an event without the field is from an older daemon: unknown, not ungated. */
+export function gatesOfTags(tags: string | null | undefined): { gates: string[] } {
+  let list: unknown; try { list = tags ? JSON.parse(tags) : null; } catch { return { gates: [] }; }
+  return { gates: Array.isArray(list) ? gateRolesOf((list as unknown[]).filter((x): x is string => typeof x === "string")) : [] };
+}
+
 export class QueueRepository {
   readonly db: Database.Database;
   readonly deliveryDrains: RigDeliveryDrainStore;
@@ -1689,6 +1754,7 @@ export class QueueRepository {
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
+  private readonly hasAnswerConversations: boolean;
   /** Whether migration 226's owed held-sender notice index exists here; read once, on the first owed-notice page. */
   private owedHeldNoticeIndexed: boolean | undefined;
   private transport: QueueNudgeTransport | undefined;
@@ -1739,6 +1805,7 @@ export class QueueRepository {
   private readonly hasDelegatedDecisionColumn: boolean;
   private readonly hasEvidenceRefColumn: boolean;
   private readonly hasEvidenceRefRootsColumn: boolean;
+  private readonly hasCloseEvidenceColumns: boolean;
   private readonly hasMintingGenColumn: boolean;
   private readonly hasClaimedGenColumn: boolean;
   private readonly hasQueueTransitionsTable: boolean;
@@ -1837,6 +1904,7 @@ export class QueueRepository {
     this.validateRig = opts?.validateRig ?? (() => true);
     this.canRecordDestination = opts?.canRecordDestination ?? this.validateRig;
     this.hasLateAnswers = detectTable(db, "queue_late_answers");
+    this.hasAnswerConversations = detectTable(db, "queue_answer_questions");
     this.destinationAdvisory = opts?.destinationAdvisory ?? (() => null);
     if (opts?.transport) this.attachTransport(opts.transport);
     this.workflowFrontierPredicate = opts?.workflowFrontierPredicate;
@@ -1864,6 +1932,7 @@ export class QueueRepository {
     this.hasDelegatedDecisionColumn = detectQueueColumn(db, "delegated_decision");
     this.hasEvidenceRefColumn = detectQueueColumn(db, "evidence_ref");
     this.hasEvidenceRefRootsColumn = detectQueueColumn(db, "evidence_ref_roots");
+    this.hasCloseEvidenceColumns = detectQueueColumn(db, "close_evidence_ref") && detectQueueColumn(db, "close_evidence_ref_roots");
     this.hasQueueTransitionsTable = detectTable(db, "queue_transitions");
     this.hasErasedIdsTable = detectTable(db, "queue_erased_ids");
     const transitionColumns = this.hasQueueTransitionsTable
@@ -2286,11 +2355,28 @@ export class QueueRepository {
   }
 
   /** #2895 (a): the envelope meta for a sender `rig send` can't reach; empty (today's bytes) otherwise or when unwired. */
-  private senderReach(sender: string | undefined): { senderReachable?: false; senderRegistered?: false; senderIssuedConversation?: true } {
+  private senderReach(sender: string | undefined): { senderReachable?: false; senderRegistered?: false; senderIssuedConversation?: true; personDiscovery?: PersonDiscovery } {
     if (sender && this.isIssuedConversation(sender)) return { senderIssuedConversation: true };
     // #3268: an @external sender's reply is a queue row to it, so name that command only when the queue would accept it.
     if (sender?.endsWith("@external") && this.knownUnregistered(sender)) return { senderRegistered: false };
-    return sender && this.isSenderSendable && !this.isSenderSendable(sender) ? { senderReachable: false } : {};
+    if (!sender || !this.isSenderSendable || this.isSenderSendable(sender)) return {};
+    const personDiscovery = this.personDiscovery();
+    return personDiscovery ? { senderReachable: false, personDiscovery } : { senderReachable: false };
+  }
+
+  /** Who the person registry offers, for teaching text only: the default person's address (resolveDefaultPerson, the
+   *  rule escalations use), "none-registered" when nobody is, undefined when the registry can't be read or several people
+   *  have no default. It never reroutes work or registers anyone. */
+  private personDiscovery(): PersonDiscovery | undefined {
+    try {
+      const loaded = this.readHumanRegistry();
+      if (!loaded.ok) return loaded.noHumans === true ? "none-registered" : undefined;
+      if (loaded.entities.length === 0) return "none-registered";
+      const person = resolveDefaultPerson(loaded.entities).person;
+      return person ? { defaultAddress: person.address } : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** #3268: true only when one read of the person registry and one of the participant file both succeeded, that
@@ -4198,6 +4284,10 @@ export class QueueRepository {
         this.markLateAnswerQueued(late);
         followUpEvents = this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), { ...late, queued: 1 }, true);
       }
+      const stoppedQuestion = input.answerConversation ? this.lateAnswerRecord("question_id", created.qitemId) : undefined;
+      if (stoppedQuestion?.stopped) {
+        followUpEvents.push(...this.reconcileLateAnswer(this.getByIdOrThrow(created.qitemId), stoppedQuestion, true).followUpEvents);
+      }
       if (this.outbox && input.nudge !== false && !startsBlocked) {
         try {
           // A savepoint removes any partial intent when staging fails, while
@@ -4247,6 +4337,7 @@ export class QueueRepository {
             });
           }
           if (repeat.kind === "existing") {
+            checkAnswerQuestionRetry(this.db, existing.qitemId, input);
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
@@ -4452,6 +4543,7 @@ export class QueueRepository {
     this.persistReturnRoute(id, input.returnRoute ?? replaced?.returnRoute ?? null,
       input.returnRoute ? input.returnRouteBasis ?? null : replaced?.returnRouteBasis ?? null);
     if (input.lateAnswerRecipient !== undefined) this.registerLateAnswer(id, input, input.lateAnswerRecipient);
+    registerAnswerQuestion(this.db, id, input);
     this.persistMintingGeneration(id, input.sourceSession);
     const notification = this.classifyOwnerNotification({
       action: "create",
@@ -4480,6 +4572,8 @@ export class QueueRepository {
       priority,
       tier,
       summary: input.summary ?? null,
+      ...workOfTags(tags), ...missionsOfTags(tags),
+      ...gatesOfTags(tags),
     });
     return { qitemId: id, persistedEvent };
   }
@@ -4546,6 +4640,16 @@ export class QueueRepository {
       && this.originalLateAnswerClose(item.qitemId, late.answer_transition_id) ? item.resolution : null;
   }
 
+  /** Read only words supplied by this close, checking lead provenance for late answers. No answer text is copied. */
+  conversationAnswerResolution(item: QueueItem, closing: QueueTransition): string | null {
+    const late = this.lateAnswerRecord("question_id", item.qitemId);
+    if (late && (item.destinationSession !== late.lead || closing.actorSession !== late.lead
+      || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1"))) return null;
+    const answer = this.db.prepare<[string, number], { answer_resolution_start: number; answer_resolution_end: number }>(`SELECT answer_resolution_start, answer_resolution_end
+      FROM queue_answer_questions WHERE question_id = ? AND answer_transition_id = ?`).get(item.qitemId, closing.transitionId);
+    return answer && item.resolution !== null ? item.resolution.slice(answer.answer_resolution_start, answer.answer_resolution_end) : null;
+  }
+
   private lateAnswerDelivery(late: LateAnswerRecord, answer: string | null, recipient: LateAnswerRecipientStatus) {
     const id = late.delivery_id;
     if (!late.queued || answer === null || this.getById(id, { waiting: false })?.body !== answer) {
@@ -4596,6 +4700,53 @@ export class QueueRepository {
     this.notifyCommitted(followUpEvents);
     this.notifyLateAnswer(staged);
     return this.lateAnswerStatus(item);
+  }
+
+  /** Internal wakeup only; callers publish after committing the change readers will observe. */
+  notifyAnswerConversationChanged(key: string): void {
+    this.eventBus.publishTransient({ type: "queue.answer_conversation_changed", conversationKey: key, summary: null });
+  }
+
+  /** One durable stop contains every eligible member's recovery intent before any subscriber or transport sees it. */
+  stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient: string | undefined,
+    confirmWithinTransaction: () => void): AnswerConversationFollowUp[] {
+    const result = this.db.transaction(() => {
+      const conversation = this.db.prepare("SELECT 1 FROM queue_answer_conversations WHERE conversation_key = ? AND principal = ? AND caller = ?")
+        .get(key, owner.principal, owner.caller);
+      if (!conversation) throw new QueueRepositoryError("qitem_not_found", "No answer conversation for this caller.");
+      confirmWithinTransaction();
+      const remaining = this.db.prepare<[string], LateAnswerRecord>(`SELECT l.* FROM queue_answer_questions q
+        JOIN queue_late_answers l ON l.question_id = q.question_id
+        WHERE q.conversation_key = ? AND q.confirmed_answer_id IS NULL AND q.confirmed_attention_id IS NULL ORDER BY q.position`).all(key);
+      const eligible = remaining.filter(late => late.principal === owner.principal
+        && this.getById(late.question_id)?.sourceSession === owner.caller);
+      if (recipient !== undefined && eligible.some(late => late.recipient !== recipient)) {
+        throw new QueueRepositoryError("answer_conversation_refused", "The recipient must match each opted-in question.");
+      }
+      this.db.prepare("UPDATE queue_answer_conversations SET stopped = 1 WHERE conversation_key = ?").run(key);
+      const events: PersistedEvent[] = [];
+      const staged: Array<ReturnType<QueueRepository["stageLateAnswer"]>> = [];
+      const followUps: AnswerConversationFollowUp[] = [];
+      for (const late of eligible) {
+        this.db.prepare("UPDATE queue_late_answers SET stopped = 1 WHERE question_id = ?").run(late.question_id);
+        try {
+          const recovery = this.reconcileLateAnswer(this.getByIdOrThrow(late.question_id), { ...late, stopped: 1 }, true);
+          events.push(...recovery.followUpEvents);
+          staged.push(recovery.staged);
+          followUps.push({ qitemId: late.question_id, followUp: "recorded" });
+        } catch (error) {
+          // Retention may erase this member's earlier follow-up. Preserve that tombstone without losing other members.
+          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_erased"
+            || erasedIdKind(this.db, `${late.delivery_id}-follow-up`) === undefined) throw error;
+          followUps.push({ qitemId: late.question_id, followUp: "unconfirmed" });
+        }
+      }
+      return { followUps, events, staged };
+    })();
+    this.notifyCommitted(result.events);
+    for (const update of result.staged) this.notifyLateAnswer(update);
+    this.notifyAnswerConversationChanged(key);
+    return result.followUps;
   }
 
   private lateAnswerFollowUp(late: LateAnswerRecord): QueueItem | null {
@@ -5066,6 +5217,8 @@ export class QueueRepository {
         priority,
         tier,
         summary: input.summary ?? null,
+        ...workOfTags(tags), ...missionsOfTags(tags),
+        ...gatesOfTags(tags),
       });
       events.push({ name: "queue.created", payload: createdEvent });
 
@@ -5250,6 +5403,8 @@ export class QueueRepository {
         priority,
         tier,
         summary: input.summary ?? null,
+        ...workOfTags(tags), ...missionsOfTags(tags),
+        ...gatesOfTags(tags),
       });
       events.push({ name: "queue.created", payload: createdEvent });
 
@@ -5932,6 +6087,11 @@ export class QueueRepository {
       closureTarget: null,
       actorSession: input.actorSession,
       summary: qitem.summary ?? null,
+      // Filed (Live): when added tags place it in a project, mission or slice, where it is after the add and where it was before
+      // (filedFrom: all three null when it was unfiled), so a board moves it. Who and when are the event's actorSession and time.
+      ...(added.some((t) => t.startsWith("project:") || t.startsWith("mission:") || t.startsWith("slice:")) ? { ...workOfTags(JSON.stringify([...existing, ...added])), ...missionsOfTags(JSON.stringify([...existing, ...added])), filedFrom: workOfTags(JSON.stringify(existing)) } : {}),
+      // A gate added after creation: the row's gate roles after the add, so a log reader dates the review or QA from here.
+      ...(added.some((t) => isGateTag(t)) ? gatesOfTags(JSON.stringify([...existing, ...added])) : {}),
     });
     return { added, persistedEvents: [persistedEvent] };
   }
@@ -6522,7 +6682,20 @@ export class QueueRepository {
     // stored, on a park on a person too: a blank one would erase the row's
     // subject or evidence link, and the route reports it as not stored.
     if (hasValidSummary) this.persistSummary(input.qitemId, input.summary!);
-    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, this.namedEvidenceRoots(qitem, input.evidenceRef, input.evidenceRefRoots));
+    const namedRoots = hasValidEvidenceRef ? this.namedEvidenceRoots(qitem, input.evidenceRef, input.evidenceRefRoots) : null;
+    if (hasValidEvidenceRef) this.persistEvidenceRef(input.qitemId, input.evidenceRef!, namedRoots);
+    // The evidence this state write itself names, apart from evidence_ref (migration 239): a final state keeps the close's
+    // own --evidence-ref, or none when it names none; any other state clears it; nothing else changes it. A network answer
+    // sends only this, so an evidence_ref an earlier update left (a wait on a person, say) never goes on its own.
+    if (this.hasCloseEvidenceColumns) {
+      const selected = CLOSE_EVIDENCE_STATES.has(input.state) && hasValidEvidenceRef;
+      // The file goes out with a network answer only from where the closing writer itself may read: for an absolute path, its own
+      // roots, never the union a repeated reference keeps for the item's evidence (namedEvidenceRoots). A relative name stays with
+      // the root it was read from.
+      const closeRoots = selected && isAbsolute(input.evidenceRef!) ? input.evidenceRefRoots ?? null : namedRoots;
+      this.db.prepare("UPDATE queue_items SET close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
+        .run(selected ? input.evidenceRef! : null, selected && closeRoots ? JSON.stringify([...closeRoots]) : null, input.qitemId);
+    }
 
     const transition = this.transitionLog.append({
       qitemId: input.qitemId,
@@ -6539,13 +6712,20 @@ export class QueueRepository {
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
-    if (this.hasLateAnswers && nextResolution !== null && qitem.resolution === null && input.state === "done"
+    if (this.hasAnswerConversations && input.state === "done" && input.closureReason === "no-follow-on"
+      && isBlockerLive(qitem.state) && input.resolution?.trim() && nextResolution !== null) {
+      this.db.prepare(`UPDATE queue_answer_questions SET answer_transition_id = ?, answer_resolution_start = ?, answer_resolution_end = ? WHERE question_id = ?`)
+        .run(transition.transitionId, nextResolution.length - input.resolution.length, nextResolution.length, qitem.qitemId);
+    }
+    if (this.hasLateAnswers && input.state === "done"
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
       const late = this.lateAnswerRecord("question_id", qitem.qitemId);
-      if (late?.lead === input.actorSession && late.answer_transition_id === null
-        && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
-        this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+      if (late?.lead === input.actorSession) {
+        if (nextResolution !== null && qitem.resolution === null && late.answer_transition_id === null
+          && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
+          this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+        }
       }
     }
     if (parkWake) {
@@ -8750,6 +8930,7 @@ export class QueueRepository {
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
       isSelfRoutedConversation: selfRoutedConversation,
+      personDiscovery: () => this.personDiscovery(),
     });
   }
 
@@ -9515,9 +9696,13 @@ export class QueueRepository {
    * notice, and an unheld escalation about the seat's own prompt. The planned action for a blocked row follows its
    * current wake (QueueWakeRepository.getStatus): a blocker wake and a repeating wait follow the row; an owed one-shot
    * timer is re-armed for the destination with the same deadline; a delivered one stays used; a held one (fired, retained)
-   * makes the move skip the row, with the reason. An attached watchdog job follows the row when the job moves too, and
-   * otherwise the row is skipped. `jobs`: the active watchdog jobs whose recipient is the source, or that wake one of its
-   * selected rows, each with whether it moves and, when it doesn't, why.
+   * makes the move skip the row, with the reason. A live attached watchdog job follows the row when the job moves too,
+   * and otherwise the row is skipped. A non-live wake whose attached job will never wake the row again
+   * (seatMoveJobIsFinal) leaves the row free to move with no wake: the job stays, without being restarted, detached
+   * or re-armed. A job stopped by `rig down` or retired with its rig or member comes back on a later start, so its
+   * row is skipped like a live job's; a job that can't be found reads as unknown and also keeps the row. `jobs`: the
+   * active watchdog jobs whose recipient is the source, or that are attached to one of its selected rows (including
+   * stopped and terminal jobs), each with whether it moves and, when it doesn't, why.
    */
   planSeatMove(sourceSession: string, sourceAddresses?: readonly string[], shared?: SeatMoveSharedAddresses):
     { members: SeatMoveMember[]; jobs: SeatMoveJobMember[]; omitted: Array<{ qitemId: string; state: string; reason: string }> } {
@@ -9598,7 +9783,16 @@ export class QueueRepository {
 
   private seatMoveJobSkipReason(job: WatchdogJob, recipientSession: string | null, sourceAddresses: Set<string>,
     attachments: string[], selectedIds: Set<string>, shared?: SeatMoveSharedAddresses): string | null {
-    if (job.state !== "active") return `job is ${job.state}`;
+    if (job.state !== "active") {
+      // #5094: a job that comes back on a later start holds its rows here; say so, not just that it is stopped.
+      if (job.state === "stopped" && job.terminalReason === RIG_DOWN_STOP_REASON) {
+        return "job is stopped by rig down and resumes when its rig starts again";
+      }
+      if (job.state === "terminal" && (DECLARED_RETIRED_REASONS as readonly string[]).includes(job.terminalReason ?? "")) {
+        return `job is retired (${job.terminalReason}) and revives when its rig starts again`;
+      }
+      return `job is ${job.state}`;
+    }
     // A continuity watch the daemon generated, by its registration and mode as well as its marker: a reminder whose text
     // only quotes the marker is an ordinary reminder.
     if (job.policy === "seat-pool" || isGeneratedContinuityWatch(job)) return "rig-derived job";
@@ -9710,7 +9904,14 @@ export class QueueRepository {
     const wake = status ? { kind: status.kind, ref: wakeRef!, phase: status.phase, live: status.live, deliveryStatus: status.deliveryStatus } : null;
     if (!status) return { ...base, wake, action: { kind: "move", wake: "none" } };
     if (status.kind === "blocker") return { ...base, wake, action: { kind: "move", wake: "blocker_follows" } };
+    const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(status.ref);
     if (status.kind === "watchdog") {
+      // A stale arm can still name a job that will never wake the row again, also after a re-park without a wake
+      // request. With no live wake to carry, the row moves on its event gate alone; the job stays as it is, without
+      // a detach or a new arm. A job that only looks stopped — stopped by `rig down`, or retired with its rig or
+      // member — comes back on a later start, so its row stays with it (seatMoveJobIsFinal). A fired occurrence
+      // also reads non-live, but an active recurring job still owns its attachments and must follow them.
+      if (status.live === false && seatMoveJobIsFinal(job)) return { ...base, wake, action: { kind: "move", wake: "none" } };
       const jobAction = jobActions?.get(status.ref);
       if (!jobAction || jobAction.kind === "skip") {
         const why = jobAction?.reason ?? "job is not in the accepted move set";
@@ -9718,7 +9919,6 @@ export class QueueRepository {
       }
       return { ...base, wake, action: { kind: "move", wake: "watchdog_follows" } };
     }
-    const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(status.ref);
     if (job && isQueueWait(job.specYaml)) return { ...base, wake, action: { kind: "move", wake: status.live ? "repeating_wait_follows" : "none" } };
     if (status.phase === "fired" && status.deliveryStatus === "retained" && status.live) {
       return { ...base, wake, action: { kind: "skip", reason: `its wake ${status.ref} was held back for ${row.destination_session} and is still outstanding; deliver or release it, then move again` } };
@@ -9845,7 +10045,9 @@ export class QueueRepository {
         }
         for (const member of input.members) {
           if (member.wake?.kind === "watchdog" && !jobActions.has(member.wake.ref)) {
-            jobActions.set(member.wake.ref, { kind: "skip", reason: "job was not in the accepted move set" });
+            // The planner's words for the same fact (seatMoveMemberFacts), so a job missing at the preview and still
+            // missing now — unknown, not final (#5094) — reads as the same skip, not a changed plan.
+            jobActions.set(member.wake.ref, { kind: "skip", reason: "job is not in the accepted move set" });
           }
         }
 
@@ -10070,7 +10272,9 @@ export class QueueRepository {
   ): SeatMoveOutcome {
     const skipped = (reason: string): SeatMoveOutcome => ({ qitemId: member.qitemId, outcome: "skipped", reason });
     if (member.action.kind === "skip") return skipped(member.action.reason);
-    if (member.wake?.kind === "watchdog") {
+    // Only an attachment planned to follow needs its job to move. The facts check below re-reads the wake and action,
+    // so a final job that became active since the move was accepted still keeps the row here.
+    if (member.wake?.kind === "watchdog" && member.action.wake === "watchdog_follows") {
       const jobAction = jobActions.get(member.wake.ref);
       if (jobAction?.kind === "skip") return skipped(`attached watchdog job ${member.wake.ref} stays (${jobAction.reason}); move its other rows too or detach it from this row, then move again`);
     }
@@ -10611,6 +10815,8 @@ export class QueueRepository {
       // applied; legacy fixtures degrade to null.
       evidenceRef: row.evidence_ref ?? null,
       ...(row.evidence_ref_roots ? { evidenceRefRoots: evidenceRefRootsOf(row.evidence_ref_roots) } : {}),
+      ...(row.close_evidence_ref ? { closeEvidenceRef: row.close_evidence_ref } : {}),
+      ...(row.close_evidence_ref && row.close_evidence_ref_roots ? { closeEvidenceRefRoots: evidenceRefRootsOf(row.close_evidence_ref_roots) } : {}),
       humanIntent: row.human_intent ?? null,
       humanDetail: row.human_detail ?? null,
       replyTo: row.reply_to ?? null,

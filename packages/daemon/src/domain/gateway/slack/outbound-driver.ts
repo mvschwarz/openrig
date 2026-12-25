@@ -103,7 +103,13 @@ export class SlackOutboundDriver {
       }
     } catch { /* unreadable buffer: replay still dedups by decisionId at delivery */ }
     const interval = this.deps.intervalMs ?? 30000;
-    this.timer = setInterval(() => void this.sweepOnce(), interval);
+    // A sweep that fails outside its dispatch catch (the alert read) is reported, and the next sweep reads again. Like a
+    // failed dispatch, it logs the error's message only.
+    this.timer = setInterval(() => {
+      void this.sweepOnce().catch((error) => {
+        this.deps.log?.(`outbound sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }, interval);
     if (typeof (this.timer as unknown as { unref?: () => void }).unref === "function") {
       (this.timer as unknown as { unref: () => void }).unref();
     }

@@ -51,6 +51,18 @@ with no incoming `delegates_to` edge has no default orchestrator. A seat with se
 no single orchestrator either: its recovery goes to its declared `escalates_to` destination, or keeps the existing
 fallback, and the recovery says the parents were ambiguous. `spawned_by` plays no part here.
 
+`rig doctor` (check `routing_dependencies`) and `rig down` show what still depends on stopped seats, or on the seats
+being stopped, using the same resolution:
+- seats whose escalation has no single owner (ambiguous, unavailable, self, cycle or unknown), each with a possible
+  action;
+- top-level seats (no parent, no `escalates_to`);
+- escalations, open rows and the receiving agent that lead to a stopped seat.
+
+They report only: nothing is rerouted or repaired. The daemon reads the report in a short-lived child process, over
+one read-only snapshot, without waiting on database locks, and stops it after 850 ms. A part that can't be read is
+named as not checked rather than read as empty. `rig doctor` shows a partial report with what wasn't checked; `rig down`
+shows the report only when it is complete, and otherwise prints nothing extra and stops the rig as usual.
+
 ### Fallback escalation across rigs
 
 A seat with **no declared `delegates_to` parent, or several**, may declare one `escalates_to` destination. The wake ladder and

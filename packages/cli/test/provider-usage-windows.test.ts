@@ -126,6 +126,21 @@ describe("rig provider status — usage windows", () => {
     ].join("\n"));
   });
 
+  it("#5203 credits: availability as served, unlimited and spend control on their own, the balance verbatim, the facts' own time; JSON verbatim", async () => {
+    const fresh = { credits: { hasCredits: true, unlimited: false, balance: "0012.3400" }, spendControlReached: false,
+      observedAt: "2026-10-12T20:00:00.000Z", freshness: "fresh", creditAvailability: "available", availabilityReason: "reported hasCredits: true" };
+    const none = { credits: null, spendControlReached: null, observedAt: "2026-10-12T20:00:00.000Z", freshness: "stale",
+      freshnessReason: "a later read exists", creditAvailability: "unknown", availabilityReason: "not a current reading (a later read exists)" };
+    model = { ...MODEL, usage: [{ ...READING, codexCredits: fresh }, { ...READING, codexCredits: none }, READING] };
+    const { out } = await run(["status"], port);
+    expect(out).toContain("    limit evidence: rate_limit_reached\n    credits: available (reported hasCredits: true) · unlimited no · balance \"0012.3400\" (as reported) · spend control reached no · observed 2026-10-12T20:00:00.000Z (fresh)\n");
+    expect(out).toContain("    credits: unknown (not a current reading (a later read exists)) · unlimited not reported · balance not reported · spend control reached not reported · observed 2026-10-12T20:00:00.000Z (stale: a later read exists)");
+    // A row without the field (an older daemon) prints no credits line: three rows, two lines.
+    expect(out.match(/ credits: /g)).toHaveLength(2);
+    expect(out).not.toMatch(/charged|can run|cannot run/);
+    expect(JSON.parse((await run(["status", "--json"], port)).out)).toEqual(model);
+  });
+
   it("reading history: a retained row's label, a window's expectation, the last exhaustion, the account link and the profile", async () => {
     const win = { ...READING.windows[0], level: "unknown", levelReason: "reset passed at R; a new reading is needed",
       expectation: { expectedFullSince: "R", note: "planning, not a reading: expected to have been replenished at its reset; current remaining isn't observed, and use since the reset is unknown" } };

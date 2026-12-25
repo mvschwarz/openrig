@@ -2254,6 +2254,8 @@ export interface KernelReadyResult {
   /** The daemon is restoring an existing kernel a reboot left down, not booting a first one:
    *  whether that restore is still running or has returned. */
   existingRestore?: "in_progress" | "finished";
+  /** The kernel started a runtime whose sign-in check couldn't decide: why it wasn't confirmed. */
+  signInUnconfirmed?: string;
   /** OPENRIG_URL's entrance stopped the wait before the deadline: its headers file couldn't be read, or it redirected (an expired
    *  pass, say). The wait says nothing about the kernel behind it; the same words are in `detail`. */
   entrance?: string;
@@ -2354,6 +2356,7 @@ export async function waitForKernelReady(
           variant?: string | null;
           detail?: string | null;
           existing_restore?: string;
+          sign_in_unconfirmed?: string;
         };
         last = {
           ok: body.kernel_state === "ready" || body.kernel_state === "partial_ready",
@@ -2362,6 +2365,7 @@ export async function waitForKernelReady(
           detail: body.detail ?? null,
           ...(body.existing_restore === "in_progress" || body.existing_restore === "finished"
             ? { existingRestore: body.existing_restore } : {}),
+          ...(typeof body.sign_in_unconfirmed === "string" && body.sign_in_unconfirmed ? { signInUnconfirmed: body.sign_in_unconfirmed } : {}),
         };
         if (last.ok) return last;
         // A restore of an existing kernel that has returned without a ready kernel won't change.

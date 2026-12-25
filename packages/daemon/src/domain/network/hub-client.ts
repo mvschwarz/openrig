@@ -27,6 +27,28 @@ export interface HubItem {
   requesterOf?: string | null;
   /** For an item handed on there: the next item, when the hub names one this participant can read on the hub itself. */
   successor?: string | null;
+  /** The files the hub keeps with this item's answer, as rig_queue_show lists them (no bytes). Empty when it names none. */
+  attachments?: HubAttachment[];
+}
+
+/** A file a hub keeps with an item's answer: its id (the same bytes on the same item are the same file), name, type as
+ *  the hub read it from the bytes, size and sha256. */
+export interface HubAttachment { id: string; name: string; mimeType: string; size: number; sha256: string }
+
+/** One file a closing update sends with the answer, as base64. The hub types it by its first bytes. */
+export interface HubAttachmentInput { name: string; data: string }
+
+/** What a closing update with a file says about it: the files the hub kept, and each it refused, with its code and words.
+ *  The close itself lands either way. */
+export interface HubCloseResult { attachments: HubAttachment[]; attachmentsRefused: Array<{ name: string; code: string; message: string }> }
+
+/** The attachment records in a hub answer: each with its id and sha256, others left out. */
+export function hubAttachments(value: unknown): HubAttachment[] {
+  return (Array.isArray(value) ? value : []).flatMap((entry) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    return typeof a.id === "string" && typeof a.sha256 === "string"
+      ? [{ id: a.id, name: String(a.name ?? ""), mimeType: String(a.mimeType ?? ""), size: Number(a.size) || 0, sha256: a.sha256 }] : [];
+  });
 }
 
 /** The hub's own answer to rig_team, passed through: the seats and members this participant may address, and `you`, the
@@ -73,8 +95,10 @@ export interface HubSession {
   show(qitemId: string): Promise<HubItem>;
   note(qitemId: string, note: string): Promise<void>;
   /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
-   *  `note` is the close's own transition note, when it has one. */
-  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string }): Promise<void>;
+   *  `note` is the close's own transition note, when it has one. `attachments` goes only to a hub whose rig_queue_update
+   *  declares it; the answer says what became of each file. */
+  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string;
+    attachments?: HubAttachmentInput[] }): Promise<HubCloseResult | void>;
   /** The team this participant may address, and the participant itself (`you`, see teamYou). Asked without a rig, the
    *  hub answers its sole granted one. */
   team(rigId?: string): Promise<HubTeam>;
@@ -236,13 +260,17 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     claim: async (qitemId) => { await call("rig_queue_claim", { qitemId }); },
     show: async (qitemId) => {
       const shown = await call("rig_queue_show", { qitemId }) as Record<string, unknown>;
-      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor) };
+      const files = hubAttachments(shown?.attachments);
+      return { ...item(shown?.item ?? shown), successor: successorId(shown?.successor), ...(files.length ? { attachments: files } : {}) };
     },
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     close: async (qitemId, input) => {
-      await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
-        ...(input.note ? { note: input.note } : {}) });
+      const closed = await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
+        ...(input.note ? { note: input.note } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) }) as Record<string, unknown> | null;
+      const refused = (Array.isArray(closed?.attachmentsRefused) ? closed.attachmentsRefused : []) as Array<Record<string, unknown> | null>;
+      return { attachments: hubAttachments(closed?.attachments),
+        attachmentsRefused: refused.map((r) => ({ name: String(r?.name ?? ""), code: String(r?.code ?? ""), message: String(r?.message ?? "") })) };
     },
     team: async (rigId) => {
       const team = await call("rig_team", rigId ? { rigId } : {});

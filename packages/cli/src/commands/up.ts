@@ -968,6 +968,7 @@ interface RestoreNotAttemptedData {
   error?: string;
   rigResult?: string;
   blockers?: RestoreBlocker[];
+  keptDown?: Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>;
 }
 
 function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
@@ -980,5 +981,11 @@ function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
     console.error(`  ${scope}: ${blocker.message}`);
     if (blocker.path) console.error(`    path: ${blocker.path}`);
     console.error(`    remediation: ${blocker.remediation}`);
+  }
+  for (const seat of data.keptDown ?? []) {
+    if (!seat?.logicalId) continue;
+    const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+    const cmd = seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+    console.error(`  ${seat.logicalId}${reason}${cmd}`);
   }
 }

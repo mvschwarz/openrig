@@ -4,6 +4,7 @@
 // whose stories open the team posts they came from; a team file as a post, line by line with each line's links. Every mention opens where
 // it lives, resolved live by the server (server/places/home.mjs); one that's gone says so.
 import { html, nothing } from "../../shell/tpl.mjs";
+import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's): two with one short name read apart
 
 const shortDay = (/** @type {string} */ d) => { const t = Date.parse(`${d}T12:00:00Z`); return Number.isFinite(t) ? new Date(t).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }) : d; };
 const plural = (/** @type {number} */ n, /** @type {string} */ one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -99,10 +100,11 @@ function unmarked(l, ctx) {
 }
 /** A team file as a post: who did what, when, each line with its links. @param {any} dg @param {any} ctx */
 export function olderPost(dg, ctx) {
+  const nm = namesOf([dg.by, ...(dg.lines ?? []).map((/** @type {any} */ l) => l.who)].filter((a) => typeof a === "string" && a));   // one post's names
   const agents = new Set((dg.lines ?? []).map((/** @type {any} */ l) => l.who).filter(Boolean)).size;
   return html`<div class="front"><div class="fmast"><h2 class="fhead">${dg.title || dg.label || String(dg.team ?? "").replace(/-/g, " ")}</h2>
-    <span class="sub">By ${lname(dg.by)}${agents ? ` · ${plural(agents, "agent")}` : ""}${clockOf(dg.at, dg.date) ? ` · ${clockOf(dg.at, dg.date)}` : ""}</span></div>
-    <ul class="fdlines">${(dg.lines ?? []).map((/** @type {any} */ l) => html`<li><span class="sub">${lname(l.who)}${clockOf(l.at, dg.date) ? ` · ${clockOf(l.at, dg.date)}` : ""}</span><p>${withMentions(l.what, l.links, ctx)}</p>${unmarked(l, ctx)}</li>`)}</ul>
+    <span class="sub">By ${nm(dg.by)}${agents ? ` · ${plural(agents, "agent")}` : ""}${clockOf(dg.at, dg.date) ? ` · ${clockOf(dg.at, dg.date)}` : ""}</span></div>
+    <ul class="fdlines">${(dg.lines ?? []).map((/** @type {any} */ l) => html`<li><span class="sub">${nm(l.who)}${clockOf(l.at, dg.date) ? ` · ${clockOf(l.at, dg.date)}` : ""}</span><p>${withMentions(l.what, l.links, ctx)}</p>${unmarked(l, ctx)}</li>`)}</ul>
     ${dg.newerInvalid ? html`<p class="warn">The newest version of this couldn't be read, so you're seeing the one before it.</p>` : nothing}</div>`;
 }
 export { shortDay };
