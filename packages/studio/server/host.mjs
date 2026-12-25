@@ -1053,9 +1053,10 @@ export function indexHtml() {
 function serveStatic(req, res, p, pageHeaders = () => SEC) {
   const rel = p === "/" ? "/index.html" : p;
   const f = path.resolve(WEB, "." + rel);
-  // Static files come only from the app's own folders (the shell, the places and the UI kit); every other path is a place (a file path in
-  // Files can end in .md).
-  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || rel === "/live.mjs" || rel === "/live-log.mjs";
+  // Static files come only from the app's own folders (the shell, the places and the UI kit) and the modules at the app's root that they
+  // share (live.mjs, live-log.mjs, who.mjs, …: any .mjs file there, so a new shared module is served without being listed here); every
+  // other path is a place (a file path in Files can end in .md).
+  const isAsset = /^\/(shell|places|kit)\//.test(rel) || rel === "/index.html" || /^\/[A-Za-z0-9_-]+\.mjs$/.test(rel);
   const page = () => { res.writeHead(200, { "content-type": TYPES[".html"], "cache-control": "no-cache", ...pageHeaders() }); res.end(indexHtml()); };
   if (rel === "/index.html") return page();
   // The O mark (kit mark.mjs): the tab's icon, the phone's home-screen icon and the manifest, the same on every OpenRig surface.
