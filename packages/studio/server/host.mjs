@@ -2636,7 +2636,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const read = new URL(AGENT_VERB_PATH.annotations, cfg.sdkRuntime);
         if (typeof b.scope === "string" && b.scope) read.searchParams.set("scope", b.scope);
         let held = null;
-        try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const j = g.ok ? await g.json() : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
+        try { const g = await fetch(read, { redirect: "manual", signal: AbortSignal.timeout(15000) }); const text = g.ok ? await readCapped(g.body, AGENT_BOARD_MAX) : null; const j = text ? JSON.parse(text) : null; held = Array.isArray(j?.records) ? j.records : null; } catch { held = null; }
         if (!held) return json(res, 502, { ok: false, why: "The apps runtime couldn't say which marks it holds." });
         const idOf = (/** @type {any} */ x) => (x && typeof x === "object" && typeof x.id === "string" ? x.id : null);
         const mine = (/** @type {any} */ x) => Boolean(x && typeof x === "object" && x.by === seat);
@@ -3993,6 +3993,8 @@ async function sendBytes(res, r, rel, { foreign = false } = {}) {
 }
 
 const AGENT_ANSWER_MAX = 1024 * 1024;
+/** The stored board an agent's write reads first: the size Studio takes for a write. */
+const AGENT_BOARD_MAX = 4 * 1024 * 1024;
 
 /** A fetched body as text, read up to `max` bytes. Past that the read stops, the fetch is cancelled and the answer is null; a body that
  *  stops partway throws. @param {ReadableStream<Uint8Array> | null} body @param {number} max @returns {Promise<string | null>} */

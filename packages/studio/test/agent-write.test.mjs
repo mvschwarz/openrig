@@ -126,6 +126,14 @@ test("annotations: a mark the stored board holds keeps its stored by, or its abs
   assert.deepEqual(h.seen.at(-1).body.records.map((r) => [r.id, "by" in r ? r.by : "(none)"]), [["old", "(none)"], ["theirs", "reviewer@team"], ["fresh", SEAT]]);
 });
 
+// The board read before an agent's write is bounded like the write's own answer: a board past 4 MB is a failure, never read whole.
+test("annotations: a stored board over 4 MB is refused while it's read, and nothing is written", async (t) => {
+  const h = await host(t, { board: [{ id: "big", source: "human", note: "x".repeat(4 * 1024 * 1024 + 1) }] });
+  const r = await h.send("/api/studio/agent-write/quickstart/annotations", { body: { scope: "quickstart", records: [{ id: "fresh", source: "agent" }] } });
+  assert.deepEqual([r.status, r.body], [502, { ok: false, why: "The apps runtime couldn't say which marks it holds." }]);
+  assert.equal(h.seen.filter((x) => x.method === "POST").length, 0, "nothing written");
+});
+
 // The runtime replaces a scope's whole board, and an agent's list is only its own marks: written as it came, it would erase the person's.
 // So a seat replaces only the marks stored as its own; everything else stays as stored, where it was.
 test("annotations: a seat replaces only its own marks; a person's, another agent's and an older unnamed mark stay as stored", async (t) => {
