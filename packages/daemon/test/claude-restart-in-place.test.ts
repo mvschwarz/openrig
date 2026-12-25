@@ -730,6 +730,28 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     }
   });
 
+  // rig doctor's live read adds a rig to a launch record that names none. When that lands while the restart is still reading
+  // a custom launcher's replacement's version, the restart's next write of that same process's record keeps it.
+  it("a rig added to the replacement's record between the restart's writes is kept by its next write", async () => {
+    const WRAPPER = "/home/u/bin/claude", SELECTED = "/opt/claude/current/claude", RIG = "/opt/openrig/cli/dist/index.js";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [SELECTED]: "2.1.301" }, replacementExecutable: SELECTED });
+    // The replacement's own environment (the default, empty) names no rig, so the restart's first record of it has none;
+    // right after that write, rig doctor adds the rig it read, as it does to a record naming that process and no rig.
+    const record = w.sessionRegistry.recordClaudeLaunch.bind(w.sessionRegistry);
+    let added: boolean | null = null;
+    w.sessionRegistry.recordClaudeLaunch = ((...args: Parameters<typeof record>) => {
+      record(...args);
+      if (args[1].by === "restart_in_place" && added === null) {
+        added = w.sessionRegistry.recordClaudeLaunchRigCli(w.node.id, { pid: args[1].pid, startedAt: args[1].startedAt }, { rigCli: RIG, rigVia: "seat-link" });
+      }
+    }) as typeof record;
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 }, versions: { observedAfter: { value: "2.1.301" } } });
+    expect(added).toBe(true);
+    // The version write came after the rig was added, and kept it.
+    expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, by: "restart_in_place", version: "2.1.301", rigCli: RIG, rigVia: "seat-link" });
+  });
+
   it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {
     const w = world({ launchRecord: { launcher: STABLE, executable: V300 }, launcherNow: { [STABLE]: { target: V301, customScript: false } },
       versions: { [V300]: "2.1.300", [V301]: "2.1.301" }, replacementExecutable: V301 });

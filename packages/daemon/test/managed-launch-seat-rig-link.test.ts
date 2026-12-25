@@ -91,6 +91,24 @@ describe.skipIf(process.platform === "win32")("a managed Claude launch gets the 
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]?.[0])).toBe("[claude managed launch] Seat rig link unavailable; the launch keeps its PATH.");
   });
+
+  it("when the link's folder holds the PATH separator, the launch keeps today's PATH and starts, with the same warning", async () => {
+    const f = fixture();
+    const plain = await f.run(f.managed());
+    // An OpenRig home whose path holds the separator: the link is made, but put first on PATH its folder reads as two entries.
+    const home = path.join(f.root, `openrig${path.delimiter}home`);
+    const seatEnv = new SeatLaunchEnvironment(new TmuxAdapter(async () => ""), { PATH: f.daemonPath, OPENRIG_HOME: home }, f.root, f.cli);
+    expect(seatEnv.seatRigBin()).toContain(path.delimiter);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const launch = f.managed();
+    launch.seatRigBin = () => seatEnv.seatRigBin();
+    const kept = await f.run(launch);
+    expect(kept.command).toBe(plain.command);
+    expect(kept.PATH).toBe(f.daemonPath);
+    expect(kept.rigSays).toBe("other-rig");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toBe("[claude managed launch] Seat rig link unavailable; the launch keeps its PATH.");
+  });
 });
 
 describe.skipIf(process.platform === "win32")("SeatLaunchEnvironment.seatRigBin", () => {

@@ -259,12 +259,13 @@ export class ClaudeManagedLaunch {
    *  SeatLaunchEnvironment.seatRigBin), made if it's missing; null when it can't be made. */
   seatRigBin?: () => string | null;
   /** The PATH Claude is given: the seat rig link's folder first, so the seat's `rig` is the daemon's own CLI, then the
-   *  launch's PATH. Without a link the launch keeps its PATH, as a classic launch keeps its previous command. */
+   *  launch's PATH. Without a link the launch keeps its PATH, as a classic launch keeps its previous command. A folder
+   *  whose path holds the PATH separator counts as no link: put first, it would read as two entries, neither the link's. */
   private launchPath(searchPath: string): string {
     if (!this.seatRigBin) return searchPath;
     let bin: string | null = null;
     try { bin = this.seatRigBin(); } catch { bin = null; }
-    if (!bin) {
+    if (!bin || bin.includes(path.delimiter)) {
       console.warn("[claude managed launch] Seat rig link unavailable; the launch keeps its PATH.");
       return searchPath;
     }

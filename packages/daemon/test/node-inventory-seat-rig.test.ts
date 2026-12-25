@@ -102,14 +102,16 @@ const proc = (pid: number, ppid: number, executableName: string, command: string
 
 /** Doctor's report over a fixture: each pane's process by tmux target (a pane id or a session name), the process table
  *  (and, when given, what a later read of it returns), each process's environment, and which seats are placed in an
- *  environment guest. Returns each seat's line and every pid whose environment was read. */
+ *  environment guest (default: none; null: the check isn't there). Returns each seat's line and every pid whose
+ *  environment was read. */
 async function liveReport(sessions: SessionRegistry, fixture: { panes: Record<string, number>; rows: ProcessTableRow[];
-  rowsAfter?: ProcessTableRow[]; environments: Record<number, Record<string, string>>; guest?: (nodeId: string) => boolean }) {
+  rowsAfter?: ProcessTableRow[]; environments: Record<number, Record<string, string>>; guest?: ((nodeId: string) => boolean) | null }) {
   const read: number[] = [];
   let tableReads = 0;
+  const guest = fixture.guest === undefined ? () => false : fixture.guest;
   const report = await readSeatRigCliReport({
     db: db!, sessionRegistry: sessions,
-    tmux: { getPanePid: async (target: string) => fixture.panes[target] ?? null, ...(fixture.guest ? { seatInEnvironmentGuest: fixture.guest } : {}) },
+    tmux: { getPanePid: async (target: string) => fixture.panes[target] ?? null, ...(guest ? { seatInEnvironmentGuest: guest } : {}) },
     readProcesses: async () => (tableReads++ > 0 && fixture.rowsAfter ? fixture.rowsAfter : fixture.rows),
     readLaunches: async (pids) => {
       read.push(...pids);
@@ -165,7 +167,7 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     const read: number[][] = [];
     const report = await readSeatRigCliReport({
       db: db!, sessionRegistry: sessions,
-      tmux: { getPanePid: async (name: string) => panes[name] ?? null },
+      tmux: { getPanePid: async (name: string) => panes[name] ?? null, seatInEnvironmentGuest: () => false },
       readProcesses: async () => rows,
       readLaunches: async (pids) => {
         read.push(pids);
@@ -242,6 +244,24 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     expect(read).not.toContain(600);
   });
 
+  it("leaves a seat it would read live unknown, reading no process, when the environment-guest check isn't there", async () => {
+    const { OLD, link, oldBinRig } = installs();
+    const oldLink = link(OLD);
+    const { sessions, live } = rigWithSeats({ OLD, oldBinRig });
+    // Without the check, the seat's pane could be a guest's viewer, so its processes aren't taken for its agent.
+    const { bySeat, read } = await liveReport(sessions, {
+      panes: { "dev-live@team": 100 },
+      rows: [proc(100, 1, "zsh", "-zsh"), proc(4242, 100, "claude", "claude")],
+      environments: { 4242: { PATH: path.dirname(oldLink) } },
+      guest: null,
+    });
+    expect(bySeat.get("dev-live@team")).toMatchObject({ read: "none", state: "unknown", cause: "unreadable", why: expect.stringContaining("environment guest couldn't be read") });
+    expect(read).toEqual([]);
+    expect(sessions.claudeLaunch(live.session.id)).not.toHaveProperty("rigCli");
+    // A seat whose launch recorded its seat link is still reported from that record.
+    expect(bySeat.get("dev-old@team")).toMatchObject({ read: "launch_record", state: "stale", seatCli: OLD });
+  });
+
   it("reads only a process it can identify as the seat's agent: a helper beside it is passed over, and a pane with none is unknown", async () => {
     const { OLD, NEW, link, oldBinRig } = installs();
     const oldLink = link(OLD);
@@ -275,6 +295,35 @@ describe.skipIf(process.platform === "win32")("rig doctor's report of each runni
     expect(bySeat.get("dev-runner@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
     expect(read).not.toContain(150);
     expect(read).not.toContain(250);
+    expect(read).not.toContain(350);
+    expect(sessions.claudeLaunch(live.session.id)).toMatchObject({ pid: 4242, rigCli: OLD });
+  });
+
+  it("passes over a helper that only names the agent: node running another script with claude among its arguments, or a process whose name starts with codex", async () => {
+    const { OLD, NEW, link, oldBinRig } = installs();
+    const oldLink = link(OLD);
+    const newLink = link(NEW);
+    const { sessions, live, addSeat } = rigWithSeats({ OLD, oldBinRig });
+    addSeat("dev.codex", "dev-codex@team", "running", undefined, "codex");
+    const { bySeat, read } = await liveReport(sessions, {
+      panes: { "dev-live@team": 100, "dev-codex@team": 300 },
+      rows: [
+        // A watcher the pane's shell started first, naming Claude's executable and entry script among its own arguments,
+        // then the seat's Claude, run by node from its npm package.
+        proc(100, 1, "zsh", "-zsh"),
+        proc(150, 100, "node", "node /opt/tools/watch.js /usr/local/bin/claude /opt/tools/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+        proc(4242, 100, "node", "node /opt/tools/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume t"),
+        // A Codex seat's helper whose name starts with codex, then its Codex.
+        proc(300, 1, "zsh", "-zsh"), proc(350, 300, "codex-helper", "codex-helper --watch"), proc(360, 300, "codex", "codex resume t"),
+      ],
+      environments: {
+        150: { PATH: path.dirname(newLink) }, 4242: { PATH: path.dirname(oldLink) },
+        350: { PATH: path.dirname(newLink) }, 360: { PATH: path.dirname(oldLink) },
+      },
+    });
+    expect(bySeat.get("dev-live@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
+    expect(bySeat.get("dev-codex@team")).toMatchObject({ read: "live", state: "stale", seatCli: OLD });
+    expect(read).not.toContain(150);
     expect(read).not.toContain(350);
     expect(sessions.claudeLaunch(live.session.id)).toMatchObject({ pid: 4242, rigCli: OLD });
   });

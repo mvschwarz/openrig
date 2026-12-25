@@ -8,7 +8,8 @@
 // itself, else the nearest of the pane's descendants that is its runtime's agent, from the shared process table. Its
 // environment is read in a batched read, transiently, and reduced at once to the `rig` its PATH leads to (seat-rig-cli.ts);
 // nothing else from it is kept, returned or logged. The read counts only while that pid is still the process the table
-// listed, read again after. A seat placed in an environment guest isn't read: its pane here runs only a viewer. When the
+// listed, read again after. A seat placed in an environment guest isn't read: its pane here runs only a viewer. Nor is a
+// seat whose placement can't be checked (no environment-guest check, or one that fails): it reads unknown. When the
 // process read is the one the seat's Claude launch record names (pid and start time) and that record names no rig yet,
 // the record gains it, once, so `rig ps --nodes` can report the seat from then on. Report only: nothing is refused and no
 // link is repointed.
@@ -16,7 +17,7 @@ import type Database from "better-sqlite3";
 import { readNamedSessionPid } from "../adapters/session-pane-lookup.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { readNativeProcessLaunches, type NativeProcessLaunch } from "./native-process-arguments.js";
-import { mayBeClaudeRuntime } from "./native-process-lineage.js";
+import { runsClaude } from "./claude-restart-in-place.js";
 import { getNodeInventoryForAllRigs } from "./node-inventory.js";
 import { readProcessTable, type ProcessTableRow } from "./process-table.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -36,6 +37,7 @@ export interface SeatRigCliReport {
 export interface SeatRigCliReportDeps {
   db: Database.Database;
   sessionRegistry: Pick<SessionRegistry, "recordClaudeLaunchRigCli" | "getBindingForNode" | "latestClaudeLaunch">;
+  /** Without seatInEnvironmentGuest (daemon startup wires it on the tmux adapter), every seat read live reads unknown. */
   tmux?: Pick<TmuxAdapter, "getPanePid"> & Partial<Pick<TmuxAdapter, "getSessionPanePid" | "seatInEnvironmentGuest">>;
   /** Default: the shared process table. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
@@ -51,13 +53,15 @@ const LAUNCH_READ_BATCH = 32;
 /** The runtimes whose agent OpenRig can tell from a helper by its process: see isRuntimeAgent. */
 const AGENT_NAMED_RUNTIMES = new Set(["claude-code", "codex"]);
 
-/** Whether a process is the seat's agent, for a runtime OpenRig can tell by its process: a Claude Code seat's is a Claude
- *  runtime as the native lineage reads one (`claude`, the native installer's versioned file, or node running `claude` or
- *  the npm package's cli.js), and a Codex seat's is the `codex` executable, as the Codex restart reads its launcher chain. */
+/** Whether a process is the seat's agent, for a runtime OpenRig can tell by its process. A Claude Code seat's is a process
+ *  whose own executable is Claude, as the in-place Claude restart tells a Claude from its children (runsClaude): argv[0]
+ *  names `claude` or the native installer's versioned file, or node's script is the npm package's cli.js; a process whose
+ *  arguments merely mention claude isn't it. A Codex seat's is the process the OS names exactly `codex`, as the native
+ *  lineage takes Codex's own process; a `codex-helper`, or node running Codex's launcher script, isn't it. */
 function isRuntimeAgent(row: ProcessTableRow | undefined, runtime: string | null): boolean {
   if (!row) return false;
-  if (runtime === "claude-code") return mayBeClaudeRuntime(row);
-  if (runtime === "codex") return /^codex/i.test(row.executableName);
+  if (runtime === "claude-code") return runsClaude(row);
+  if (runtime === "codex") return row.executableName === "codex";
   return false;
 }
 
@@ -123,8 +127,11 @@ export async function readSeatRigCliReport(deps: SeatRigCliReportDeps): Promise<
     const candidates = new Map<number, number[]>();
     for (const index of liveIndexes) {
       const entry = running[index]!;
+      // Without the environment-guest check (or when it throws), whether the seat runs in a guest can't be told: unknown.
       let guest: boolean | null;
-      try { guest = deps.tmux?.seatInEnvironmentGuest?.(entry.nodeId, entry.canonicalSessionName!) === true; } catch { guest = null; }
+      try {
+        guest = deps.tmux?.seatInEnvironmentGuest ? deps.tmux.seatInEnvironmentGuest(entry.nodeId, entry.canonicalSessionName!) === true : null;
+      } catch { guest = null; }
       if (guest !== false) {
         unknown(index, "unreadable", guest
           ? "it runs in an environment guest and its pane on this host runs only a viewer, so its agent's rig can't be read here"
