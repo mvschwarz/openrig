@@ -382,7 +382,7 @@ test("'On' and 'Last seen' count only under All; a machine Studio can't reach is
   const far = m.locations.find((l) => l.key === "m:far");
   assert.equal(far.sub, "not reachable");
   assert.match(toHtml(treeTpl(m, { scope: "", agent: "" }, ctxOf(), {})), /title="far-box · [^"]*not reachable[^"]*"[^>]*>[\s\S]*?<b>far-box<\/b><\/span>[\s\S]*?<span class="or-dot offline"/, "a dot, and the words on hover");
-  assert.match(toHtml(locationTpl(m, far, ctxOf())), /<div class="or-notice stale band" role="status"><p>Couldn(&#39;|')t read far-box at the last check\. Showing what it had at [^<]+\.<\/p><\/div>/);
+  assert.match(toHtml(locationTpl(m, far, ctxOf())), /<div class="or-notice stale band" role="status"><p>Can(&#39;|')t reach far-box right now\. Showing what it had at [^<]+\.<\/p><\/div>/);
   const chips = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
   assert.doesNotMatch(chips, /or-agent-card-state working[^"]*"><span class="or-dot working"><\/span>Last seen/, "a stale agent is never green");
 });

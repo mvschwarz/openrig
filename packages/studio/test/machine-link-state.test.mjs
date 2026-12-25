@@ -24,7 +24,7 @@ for (const [link, words] of [["refused", MWORDS.dialRefused("dana-laptop")], ["n
     assert.equal(others[0].machine.link, link, "the link state rides along");
     const loc = buildModel({ hereName: "General team", others }).locations.find((l) => l.key === "m:dana-laptop");
     assert.equal(loc.why, words);
-    assert.equal(loc.readAt, null, "no 'Couldn't read … at the last check' over a reason that says what to do");
+    assert.equal(loc.readAt, null, "no 'Can't reach … right now. Showing what it had' over a reason that says what to do");
     assert.equal(loc.rows.length, 1, "its agents still show, as last seen");
   });
 }

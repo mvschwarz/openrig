@@ -415,7 +415,10 @@ export async function otherMachinesAgents(ctx, signal, /** @type {((o: any) => v
     // The link's own state rides along: without it the location page never said a refused machine's reason, only "couldn't
     // read it" over its last-seen agents for the ten minutes they're kept.
     const link = typeof m.link === "string" && /^[a-z-]{1,24}$/.test(m.link) ? { link: m.link } : {};
-    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
+    // Its own host id (Core's machineId) rides along too: the network names its seats by it (<seat>@<host id>), so the same seat isn't
+    // listed twice, once from this read and once from the network's.
+    const own = typeof m.machineId === "string" && /^[\w.-]{1,80}$/.test(m.machineId) ? { machineId: m.machineId } : {};
+    const o = { machine: { id: m.id, name: m.name, ...(typeof m.page === "string" && /^https:\/\/[^\s"'<>]+$/.test(m.page) ? { page: m.page } : {}), ...link, ...own }, agents, ...(r?.why || r?.ok === false ? { why: r?.why || MWORDS.cant(m.name) } : {}),
       ...(agents.length && typeof r?.readAt === "string" ? { lastSeen: r.readAt } : {}), ...(rigs.length ? { unreadRigs: rigs } : {}), ...(services.length ? { services } : {}) };
     if (!signal?.aborted) onMachine?.(o);
     return o;

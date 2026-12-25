@@ -25,7 +25,8 @@ export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
   hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", notReachable: "not reachable", stillReading: "still reading",
   // A machine read last time but not now.
-  staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Couldn't read ${name} at the last check. Showing what it had at ${t}.`,
+  // The one can't-reach rule (MWORDS.cant), with the last good read it still shows and when that was.
+  staleNote: (/** @type {string} */ name, /** @type {string} */ t) => `Can't reach ${name} right now. Showing what it had at ${t}.`,
   // A machine its primary reaches, "<name> · through <primary>", and "as of <time>" when it's stale.
   through: (/** @type {string} */ primary) => `through ${primary}`, asOf: (/** @type {string} */ t) => `as of ${t}`,
   location: "Location", rig: "rig", pod: "pod", noMatch: "No agent, rig or location matches.",
@@ -403,7 +404,15 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   const stale = net && net.stale === true && typeof net.asOf === "string" && Number.isFinite(Date.parse(net.asOf)) ? net.asOf : null;
   // Same-named network agents stay apart by when a disconnected one went, else the module's short id.
   const nameCount = new Map(); for (const a of netAgents) { const k = splitRosterName(a?.name ?? "").name || String(a?.name ?? ""); nameCount.set(k, (nameCount.get(k) ?? 0) + 1); }
+  // A network agent on a machine this Studio reads (its address is <seat>@<that machine's host id>) whose seat that read shows, as an
+  // agent or a service, is the same seat twice: the machine's own read stands, and the network's entry isn't also in Other computers.
+  const readByHost = new Map(locations.filter((l) => l.kind === "machine" && !l.unrouted && l.machineId).map((l) => [String(l.machineId), l]));
+  const shownByItsMachine = (/** @type {unknown} */ address) => {
+    const s = String(address ?? ""), i = s.lastIndexOf("@"), l = i > 0 ? readByHost.get(s.slice(i + 1)) : undefined, seat = s.slice(0, i);
+    return !!l && (l.rows.some((r) => String(r.id).endsWith(`:${seat}`)) || (l.services ?? []).some((v) => v.key.endsWith(`|${seat}`)));
+  };
   for (const a of netAgents) {
+    if (shownByItsMachine(a?.address)) continue;
     const split = splitRosterName(a?.name ?? "");
     const app = (a.app && String(a.app)) || split.app?.id || splitRosterName(a?.label ?? "").app?.id || "";
     const where = networkLocationOf(app), last = a.lastCallAt || a.checkedInAt || null;

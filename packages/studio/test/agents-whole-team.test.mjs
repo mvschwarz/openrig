@@ -100,3 +100,43 @@ test("the read: the server's unrouted machines come through as machines with not
   assert.equal(down.length, 0);
   forgetMachines();
 });
+
+test("a network agent on a machine this Studio reads, whose seat that read shows, is listed once: under its machine, not also in Other computers", () => {
+  // The home's Studio reads lane-comp over its link (host id host-8f6866f4): dev-late as an agent, dev-build as a service (a terminal seat).
+  // The network also lists dev-build and dev-late at their addresses there, and one seat that machine's read doesn't show.
+  const comp = { machine: { id: "lane-comp", name: "lane-comp", machineId: "host-8f6866f4", link: "connected" },
+    agents: [{ ...seat("dev-late", "late"), id: "m:lane-comp:dev-late@late", seat: "dev-late@late" }],
+    services: [{ seat: "dev-build@shop", name: "dev-build", rig: "shop", pod: "dev", state: "running" }] };
+  const net = { network: { id: "net1", name: "Maya's network" }, agents: [
+    { id: "n1", name: "dev-build", app: "openrig", place: "lane-comp", address: "dev-build@shop@host-8f6866f4", lastCallAt: ago(1) },
+    { id: "n2", name: "dev-late", app: "openrig", place: "lane-comp", address: "dev-late@late@host-8f6866f4", lastCallAt: ago(1) },
+    { id: "n3", name: "dev-gone", app: "openrig", place: "lane-comp", address: "dev-gone@late@host-8f6866f4", lastCallAt: ago(9) },
+    { id: "n4", name: "dev-build", app: "openrig", place: "Rosa's VPS", address: "dev-build@shop@host-0000aaaa", lastCallAt: ago(2) }] };
+  const m = buildModel({ hereName: "lane-home", agents: HERE, net, others: [comp] });
+  const box = m.locations.find((l) => l.key === "m:lane-comp");
+  assert.deepEqual(box?.rows.map((r) => r.name), ["dev-late"], "its live read stands");
+  assert.deepEqual(box?.services?.map((s) => s.name), ["dev-build"]);
+  const other = m.locations.find((l) => l.key === "elsewhere")?.rows.map((r) => r.address).sort();
+  assert.deepEqual(other, ["dev-build@shop@host-0000aaaa", "dev-gone@late@host-8f6866f4"],
+    "only what no read here shows stays in Other computers: a seat that machine doesn't list, and a same-named seat on another machine");
+  // The same holds while its read is failing and its last good agents are kept: dev-late isn't listed twice.
+  const kept = buildModel({ hereName: "lane-home", agents: HERE, net, others: [{ ...comp, services: undefined, why: MWORDS.cant("lane-comp"), lastSeen: ago(3) }] });
+  assert.ok(!kept.locations.find((l) => l.key === "elsewhere")?.rows.some((r) => r.address === "dev-late@late@host-8f6866f4"));
+});
+
+test("the machine's host id comes through the read itself, so the join holds end to end from the machines list", async () => {
+  forgetMachines();
+  const api = async (/** @type {string} */ p) => {
+    if (p === "/api/places/machines/") return { machines: [{ id: "lane-comp", name: "lane-comp", reach: "reachable", link: "connected", machineId: "host-8f6866f4" },
+      { id: "odd", name: "odd", machineId: "not a host id!" }], unrouted: [] };
+    if (p === "/api/places/machines/lane-comp/agents") return { agents: [], services: [{ id: "m:lane-comp:dev-build@shop", seat: "dev-build@shop", name: "dev-build", rig: "shop", pod: "dev", state: "running" }] };
+    return { agents: [] };
+  };
+  const out = await otherMachinesAgents({ api }, undefined);
+  assert.equal(out.find((o) => o.machine.id === "lane-comp")?.machine.machineId, "host-8f6866f4");
+  assert.equal(out.find((o) => o.machine.id === "odd")?.machine.machineId, undefined, "only a host id's shape is carried");
+  const m = buildModel({ hereName: "lane-home", agents: HERE, others: out, net: { network: { id: "n", name: "N" },
+    agents: [{ id: "n1", name: "dev-build", app: "openrig", place: "lane-comp", address: "dev-build@shop@host-8f6866f4", lastCallAt: ago(1) }] } });
+  assert.equal(m.locations.find((l) => l.key === "elsewhere"), undefined, "dev-build only under lane-comp, as its service");
+  forgetMachines();
+});
