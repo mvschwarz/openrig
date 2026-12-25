@@ -418,7 +418,10 @@ export function gatewayRoutes(opts: {
         : "Slack isn't enabled on this machine, so no ask was shown. Run rig slack enable first, then this." }, 409);
     }
     const registry = loadHumanRegistry(home);
-    if (!registry.ok) return c.json({ error: "human_registry_unavailable", message: `Can't tell whose asks are open: ${registry.error}` }, 503);
+    // Nobody registered yet isn't a broken registry: a shared channel's asks, which enable seeds then too, are still shown.
+    if (!registry.ok && registry.noHumans !== true) {
+      return c.json({ error: "human_registry_unavailable", message: `Can't tell whose asks are open: ${registry.error}` }, 503);
+    }
     const waitSeconds = typeof body.waitSeconds === "number" && body.waitSeconds >= 0 ? Math.min(body.waitSeconds, 60) : 10;
     const pending = adminTail.then(() => runChannelOperation({
       action: "post-open-asks", subject: "slack", actor: actor.session, provenance: actor.provenance,
@@ -466,14 +469,13 @@ export function gatewayRoutes(opts: {
           if (enabled) {
             const loaded = loadHumanRegistry(home);
             // Nobody registered yet (a fresh daemon) isn't a broken registry: there's no person's backlog to seed, so enable
-            // goes ahead as with a valid empty registry, and says so. A broken registry still refuses: it can't tell whose
-            // asks are owed.
+            // goes ahead as with a valid empty registry, and says so. A broken registry, or one that can't be read, still
+            // refuses: it can't tell whose asks are owed.
             const nobodyRegistered = !loaded.ok && loaded.noHumans === true;
             const registry = nobodyRegistered ? { ok: true as const, entities: [] } : loaded;
             if (!registry.ok) throw new HTTPException(503, { res: c.json({
               error: "human_registry_unavailable",
-              message: `Cannot seed the existing delivery backlog: ${registry.error}. ` +
-                "Register a human with rig gateway human add, or repair and re-project the existing human registry before enabling delivery.",
+              message: `Cannot seed the existing delivery backlog: ${registry.error}. Repair the person registry as that says before enabling delivery.`,
             }, 503) });
             const seen = new SeenStore(path.join(home, "state", "slack-outbound-seen.jsonl"));
             const slackOnlyRegistry = {
@@ -498,9 +500,10 @@ export function gatewayRoutes(opts: {
                     return resolvePrimaryRelayBinding(p.destinationSession ?? d.entityBindingRef, registry) === null;
                   }),
               },
+              // An ask already waiting for someone registered later isn't seeded, so a later sweep can post it to them.
+              ...(nobodyRegistered ? { delivers: "no person is registered yet, so no person's asks were seeded. Register one with rig gateway human add "
+                + "so Slack has someone to deliver to: their new alerts deliver, and so can an ask already waiting for them." } : {}),
             });
-            if (nobodyRegistered) value = { ...value, onlineStatus: `${value.onlineStatus}. No person is registered yet, so there was no person's backlog to seed; `
-              + "register one with rig gateway human add so Slack has someone to deliver to." };
           } else value.onlineStatus = "slack connector disabled";
           saveConfig({ ...cfg, enabled }, home);
           subsystem.restart();

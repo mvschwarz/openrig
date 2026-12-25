@@ -2,7 +2,7 @@
 // ordinary delivery, and reports what became of each. Real SQLite (all migrations), the real queue, the real gateway wire
 // over a recording fetch, the real dispatch buffer, seen store and quiet-hours release job. No Slack.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { Hono } from "hono";
@@ -637,21 +637,25 @@ describe("POST /slack/post-open-asks", () => {
     homes.splice(0).forEach((home) => rmSync(home, { recursive: true, force: true }));
   });
 
-  function fixture(enabled: boolean) {
+  /** `person: false` is a channel-only setup: nobody registered, one shared Slack channel. */
+  function fixture(enabled: boolean, opts: { person?: boolean } = {}) {
     const home = mkdtempSync(join(tmpdir(), "post-open-asks-route-"));
     homes.push(home);
-    addHumanFragment({ entityId: "alex", class: "human", displayName: "Alex", address: "alex@external",
+    if (opts.person !== false) addHumanFragment({ entityId: "alex", class: "human", displayName: "Alex", address: "alex@external",
       connectorBindings: [{ kind: "slack", connectorRef: "main", secretsRef: "env:private-pointer", role: "primary" }],
       prefs: { deliveryClass: "B" } }, home);
+    else expect(setSharedChannel("ops-room", { displayName: "Ops Room",
+      channel: { connector: "slack", connectorRef: "main", secretsRef: "env:private-pointer", channelId: "COPSROOM" } }, {}, home).ok).toBe(true);
     saveConfig({ ...DEFAULT_CONFIG, enabled, secretsEnvFile: "private-pointer", channel: "C-private" }, home);
     const db = createDb();
     databases.push(db);
     migrate(db, ALL_MIGRATIONS);
     const queueRepo = new QueueRepository(db, new EventBus(db));
-    /** An open ask to Alex, as the queue records one: the row and its ALERT notification. Returns its episode key. */
-    const ask = (id: string) => {
+    /** An open ask to Alex (or another address), as the queue records one: the row and its ALERT notification. Returns its
+     *  episode key. */
+    const ask = (id: string, destination = "alex@external") => {
       db.prepare(`INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body,summary)
-        VALUES (?, '2026-01-01', '2026-01-01', 'author@rig', 'alex@external', 'pending', 'an ask', 'Pick one')`).run(id);
+        VALUES (?, '2026-01-01', '2026-01-01', 'author@rig', ?, 'pending', 'an ask', 'Pick one')`).run(id, destination);
       const result = db.prepare(`INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,owner_notification_level,owner_notification_kind)
         VALUES (?, '2026-01-01', 'pending', 'author@rig', 'ALERT', 'human-required')`).run(id);
       return `${id}:${result.lastInsertRowid}`;
@@ -701,5 +705,34 @@ describe("POST /slack/post-open-asks", () => {
     expect(body.counts).toEqual({ queued: 1 });
     expect(body.asks[0]).toMatchObject({ qitemId: "q-open-1", outcome: "queued", reshown: true, recipient: "alex@external" });
     expect(body.receipt).toMatchObject({ action: "post-open-asks", actor: "operator@rig", reason: "catching up after enable", effect: "applied" });
+  });
+
+  // Enable goes ahead with nobody registered and seeds a shared channel's open asks, so this shows them there too.
+  it("shows a shared channel's seeded ask when nobody is registered yet", async () => {
+    const { home, ask, dispatched, post } = fixture(true, { person: false });
+    const key = ask("q-channel-1", "ops-room@external");
+    new SeenStore(join(home, "state", "slack-outbound-seen.jsonl")).seed([key], "seeded-at-enable");
+
+    const res = await post({ waitSeconds: 0 });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { asks: Array<Record<string, unknown>>; counts: Record<string, number> };
+    expect(dispatched).toEqual([{ decisionId: `re-present:${key}` }]);
+    expect(body.counts).toEqual({ queued: 1 });
+    expect(body.asks[0]).toMatchObject({ qitemId: "q-channel-1", outcome: "queued", reshown: true, recipient: "ops-room@external" });
+  });
+
+  // A registry that can't be read isn't nobody registered: it still refuses, and says why. Skipped for uid 0, which
+  // ignores file modes.
+  it.skipIf(process.getuid?.() === 0)("still refuses when the person registry can't be read, saying so", async () => {
+    const { home, ask, dispatched, post } = fixture(true, { person: false });
+    new SeenStore(join(home, "state", "slack-outbound-seen.jsonl")).seed([ask("q-channel-2", "ops-room@external")], "seeded-at-enable");
+    chmodSync(join(home, "gateway"), 0o600);
+    const res = await (async () => {
+      try { return await post({ waitSeconds: 0 }); } finally { chmodSync(join(home, "gateway"), 0o755); }
+    })();
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: "human_registry_unavailable",
+      message: expect.stringContaining(`Can't tell whose asks are open: can't read the person registry at ${join(home, "gateway", "humans")} (EACCES)`) });
+    expect(dispatched).toHaveLength(0);
   });
 });

@@ -15,7 +15,7 @@
 // is a loud error, never silently projected.
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -1089,6 +1089,15 @@ export function loadHumanRegistry(home: string = getOpenRigHome(), opts: { readO
     // Nobody registered yet (no fragments, so nothing was ever projected) is not a broken registry: still refused,
     // but the message says so and names the registration verb, not a projection repair.
     if (proj.entities.length === 0) {
+      // existsSync also says false for a path it can't reach (no search permission on a folder above it), so only a
+      // confirmed absence is nobody registered: a registry that can't be read is unknown, and says why.
+      for (const p of [humansDir(home), path]) {
+        try { statSync(p); } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT") return { ok: false, error: `can't read the person registry at ${p} (${code}), so whether anyone is `
+            + "registered isn't known: give the daemon's user access to it and the folders above it" };
+        }
+      }
       return { ok: false, error: NO_HUMAN_CONFIGURED, noHumans: true };
     }
     return { ok: false, error: `registry projection missing at ${path} — re-project from the fragments` };

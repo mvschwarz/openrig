@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { stringify as stringifyYaml } from "yaml";
@@ -162,6 +162,19 @@ describe("A3 proof-5 — fragments -> generated projection; re-project; hand-edi
       noHumans: true,
     });
     expect(existsSync(projectionPath(home))).toBe(false); // a load never creates the projection
+  });
+
+  // existsSync says false for a path it can't reach (its folder has no search permission), as for one that isn't there,
+  // so a registry that can't be read must not read as nobody registered. Skipped for uid 0, which ignores file modes.
+  it.skipIf(process.getuid?.() === 0)("a registry that can't be read isn't nobody registered: the error names the path, its code and the fix", () => {
+    expect(addHumanFragment(fragment({ entityId: "mike" }), home).ok).toBe(true);
+    chmodSync(join(home, "gateway"), 0o600);
+    const loaded = (() => {
+      try { return loadHumanRegistry(home); } finally { chmodSync(join(home, "gateway"), 0o755); }
+    })();
+    expect(loaded).toEqual({ ok: false, error: `can't read the person registry at ${humansDir(home)} (EACCES), so whether anyone is registered `
+      + "isn't known: give the daemon's user access to it and the folders above it" });
+    expect(loadHumanRegistry(home)).toMatchObject({ ok: true, entities: [{ entityId: "mike" }] });
   });
 
   it("fragments present but the projection missing keeps the projection repair message", () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gatewayRoutes } from "../src/routes/gateway.js";
@@ -9,7 +9,8 @@ import { createDb } from "../src/db/connection.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
-import { addHumanFragment, writeProjection } from "../src/domain/gateway/human-registry.js";
+import { addHumanFragment, loadHumanRegistry, writeProjection } from "../src/domain/gateway/human-registry.js";
+import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { setSharedChannel } from "../src/domain/gateway/participants.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
 import { OUTBOUND_OP } from "../src/domain/gateway/slack/outbound-driver.js";
@@ -26,9 +27,10 @@ afterEach(() => {
 function fixture(opts: { registerHuman?: boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), "channel-lifecycle-"));
   homes.push(home);
-  if (opts.registerHuman !== false) addHumanFragment({ entityId: "alex", class: "human", displayName: "Alex", address: "alex@external",
+  const registerAlex = () => addHumanFragment({ entityId: "alex", class: "human", displayName: "Alex", address: "alex@external",
     connectorBindings: [{ kind: "slack", connectorRef: "main", secretsRef: "env:private-pointer", role: "primary" }],
     prefs: { deliveryClass: "B" } }, home);
+  if (opts.registerHuman !== false) registerAlex();
   saveConfig({ ...DEFAULT_CONFIG, secretsEnvFile: "private-pointer", channel: "C-private" }, home);
   const restart = vi.fn();
   const db = createAllMigrationsTestDb();
@@ -55,7 +57,7 @@ function fixture(opts: { registerHuman?: boolean } = {}) {
     method: "POST", headers: { "content-type": "application/json", "x-openrig-session": "operator@rig" }, body: JSON.stringify(body),
   });
   const receipts = () => readFileSync(join(home, "state", "human-channel-operations.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  return { home, app, restart, selectionCount, alert, seen, post, receipts };
+  return { home, app, restart, selectionCount, alert, seen, post, receipts, queueRepo, registerAlex };
 }
 
 describe("human channel lifecycle at the daemon door", () => {
@@ -74,15 +76,46 @@ describe("human channel lifecycle at the daemon door", () => {
   // broken registry still refuses (above): it can't tell whose asks are owed.
   it("enables when nobody is registered yet, seeding nothing, and says to register a person", async () => {
     const f = fixture({ registerHuman: false });
-    f.alert("unregistered-backlog");
+    const key = f.alert("unregistered-backlog");
     const response = await f.post("enable");
     expect(response.status).toBe(200);
     const body = await response.json() as { ok: boolean; seeded: number; onlineStatus: string };
     expect(body).toMatchObject({ ok: true, seeded: 0 });
-    expect(body.onlineStatus).toContain("rig gateway human add");
+    expect(body.onlineStatus).toBe("slack outbound ENABLED at enable-time: 0 pre-existing alert(s) seeded as history (not reposted); no person is "
+      + "registered yet, so no person's asks were seeded. Register one with rig gateway human add so Slack has someone to deliver to: their new "
+      + "alerts deliver, and so can an ask already waiting for them.");
     expect(f.seen()).toEqual([]);
     expect(loadConfig(f.home).enabled).toBe(true);
     expect(f.restart).toHaveBeenCalledTimes(1);
+    // What the status says: registered later, the person's ask already waiting is a current alert that isn't seen, so the
+    // next sweep offers it.
+    f.registerAlex();
+    const alerts = await makeQueuePorts(f.queueRepo, { loadHumanRegistry: () => loadHumanRegistry(f.home), sharedChannels: () => [] })
+      .listHumanAlerts({ minimumLevel: loadConfig(f.home).minimumLevelThatPosts });
+    expect(alerts.map((alert) => alert.notificationKey)).toEqual([key]);
+    expect(f.seen()).not.toContain(key);
+  });
+
+  // existsSync says false for a registry it can't reach (its folder has no search permission), as for one that isn't there.
+  // That's unknown, not nobody registered: enable refuses as the base did, naming the fix, and the people's backlog isn't
+  // left unseeded to post as new once the registry reads again. Skipped for uid 0, which ignores file modes.
+  it.skipIf(process.getuid?.() === 0)("refuses, naming the fix, when the person registry can't be read", async () => {
+    const f = fixture();
+    f.alert("unreadable-backlog");
+    chmodSync(join(f.home, "gateway"), 0o600);
+    const response = await (async () => {
+      try { return await f.post("enable"); } finally { chmodSync(join(f.home, "gateway"), 0o755); }
+    })();
+    expect(response.status).toBe(503);
+    const body = await response.json() as { error: string; message: string };
+    expect(body.error).toBe("human_registry_unavailable");
+    expect(body.message).toContain(`can't read the person registry at ${join(f.home, "gateway", "humans")} (EACCES)`);
+    expect(body.message).toContain("give the daemon's user access to it");
+    expect(body.message).not.toContain("rig gateway human add");
+    expect(loadConfig(f.home).enabled).toBe(false);
+    expect(f.restart).not.toHaveBeenCalled();
+    expect(f.seen()).toEqual([]);
+    expect(f.receipts().at(-1)).toMatchObject({ effect: "failed", after: null });
   });
 
   it("allows a valid empty registry to seed the backlog", async () => {
