@@ -15,6 +15,7 @@ import { coversOf, fieldsOf, LIMITS as WS_LIMITS, SEAT as WS_SEAT } from "./lib/
 import { keptOn, readStreams, publishStreams } from "./lib/press-streams.mjs";
 import { pressDir } from "./lib/press.mjs";
 import { refreshPressFrom, machineNameOf } from "./lib/press-from.mjs";
+import { kindOf } from "../../web/places/needs/filters.mjs";
 
 const ID = /^[A-Za-z0-9][\w.:-]{2,160}$/;
 const OP = /^[A-Za-z0-9_-]{8,80}$/;
@@ -1321,9 +1322,9 @@ export const ALREADY_DONE_WORDS = "Already done.";
 const isStepQuestion = (/** @type {any} */ q) => Array.isArray(q?.options) && q.options.some((/** @type {any} */ o) => o?.id === "done");
 /** An ask of steps only isn't a decision, so its answers write no Decisions record. @param {any} it */
 const stepsOnly = (it) => { const qs = it?.ask?.questions ?? []; return qs.length > 0 && qs.every(isStepQuestion); };
-/** A To-do (the page's kindOf "To do": not a Fleet issue or an update, no decision intent, no questions). Its Done marks the work done,
- *  which isn't a decision, so like Already done it writes no Decisions record. @param {any} it */
-const isTodo = (it) => !it?.fleet && it?.ask?.intent !== "update" && it?.ask?.intent !== "decision" && !(it?.ask?.questions?.length);
+/** A To-do, by the page's own rule (kindOf). Its Done marks the work done, which isn't a decision, so like Already done it writes no
+ *  Decisions record. @param {any} it */
+const isTodo = (it) => !!it && kindOf(it) === "To do";
 async function answer(c, body, { daemon, json, res }) {
   const { id, revision, operationId } = body;
   // Already done answers the whole ask with these words, whatever else the page sent: never a pick, never other words. It isn't a
