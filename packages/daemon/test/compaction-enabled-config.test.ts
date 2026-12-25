@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { ConfigStore } from "../../cli/src/config-store.js";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
+import { managedCompactionActive } from "../src/adapters/kernel-authority.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 
 const homes: string[] = [];
@@ -43,9 +44,11 @@ describe.each(["cli", "daemon"])("%s compaction opt-in from config.json", (reade
     expect(warned()).toBe("");
   });
 
-  // Not formats we recommend, but they were on before this change and stay on; the warning says to use a JSON boolean.
-  it.each([["yes"], ["FALSE"], [2], [{}], [[]]])("keeps %j on, as before, and warns it should be a JSON boolean", (enabled) => {
-    expect(read(reader, configFile(enabled))).toMatchObject({ value: true, source: "file" });
+  // Not formats we recommend, but they keep the effect they had before this change: the value itself, as it was read, which
+  // OpenRig's own check reads as on and the launcher's strict check as not on (so Claude's own idle compaction stays).
+  // The warning says to use a JSON boolean.
+  it.each([["yes"], ["FALSE"], [2], [{}], [[]]])("keeps %j as it was, and warns it should be a JSON boolean", (enabled) => {
+    expect(read(reader, configFile(enabled))).toMatchObject({ value: enabled, source: "file" });
     expect(warned()).toContain("policies.claude_compaction.enabled");
     expect(warned()).toContain("JSON boolean");
   });
@@ -67,6 +70,28 @@ describe.each(["cli", "daemon"])("%s compaction opt-in from config.json", (reade
     expect(read(reader, file)).toMatchObject({ value: true, source: "env" });
     expect(warned()).toBe("");
   });
+});
+
+// The launcher turns Claude's own idle compaction off only for a real opt-in: a legacy value isn't one, as before.
+it.each([["FALSE", false], ["yes", false], [true, true], ["true", true]] as const)("the launcher reads %j as a managed-compaction opt-in: %s", (enabled, active) => {
+  expect(managedCompactionActive(new SettingsStore(configFile(enabled)))).toBe(active);
+});
+
+// A value too deeply nested to serialize still reads as it was, with a short warning, never a thrown error.
+it("a value too deep to serialize still reads, with a warning naming its type", () => {
+  const file = configFile(false);
+  // Written by hand: the test can't serialize it either.
+  writeFileSync(file, `{"policies":{"claudeCompaction":{"enabled":${"[".repeat(10000)}0${"]".repeat(10000)}}}}`);
+  expect(new SettingsStore(file).resolveOne("policies.claude_compaction.enabled").source).toBe("file");
+  expect(warned()).toContain("an array");
+});
+
+// The warning is printed once per value, not on every policy read.
+it("warns once for the same value, not on every read", () => {
+  const file = configFile("only-once");
+  const store = new SettingsStore(file);
+  store.resolveOne("policies.claude_compaction.enabled"); store.resolveOne("policies.claude_compaction.enabled");
+  expect(warned().split("only-once").length - 1).toBe(1);
 });
 
 it.each([["false"], ["0"]])("does not start automatic compaction for a file containing the string %s", async (enabled) => {
