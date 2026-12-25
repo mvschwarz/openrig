@@ -261,11 +261,19 @@ function captureSubject(root: string, subject: Judgment["subject"]): Evidence | 
 
 function subjectFile(root: string, ref: string): { ref: string; target: string } {
   const resolvedRoot = path.resolve(root), realRoot = fs.realpathSync(root), file = path.resolve(root, parseAddress(ref).ref);
-  // Preserve names inside the workspace, including internal directory/leaf links. For another project-root alias
-  // (including macOS /var), resolve the parent only; an outside leaf link pointing in still has an outside parent.
-  const prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
-  const named = prefix ? path.join(realRoot, path.relative(prefix, file))
-    : path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+  // Resolve only the project-root alias; keep internal directory/leaf names for later retargeting checks.
+  let prefix = [resolvedRoot, realRoot].find(base => file === base || file.startsWith(base + path.sep));
+  if (!prefix) {
+    const ancestors: string[] = [];
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      ancestors.push(dir);
+      if (dir === path.dirname(dir)) break;
+    }
+    // The outermost match is the root alias even if an internal link also points back to the root.
+    prefix = ancestors.reverse().find(base => fs.realpathSync(base) === realRoot);
+  }
+  if (!prefix) throw new JudgmentError("path_escape", "Subject is outside the project");
+  const named = path.join(realRoot, path.relative(prefix, file));
   if (named !== realRoot && !named.startsWith(realRoot + path.sep)) throw new JudgmentError("path_escape", "Subject is outside the project");
   return { ref: path.relative(realRoot, named).split(path.sep).join("/"), target: contained(realRoot, named) };
 }
