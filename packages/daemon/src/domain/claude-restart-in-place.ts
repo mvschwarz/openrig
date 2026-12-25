@@ -1231,7 +1231,8 @@ function customScriptAfterDetail(version: string | null, exe: string | null, lau
 /** A Claude a launcher shim started under the verified one, by its executable only: a Claude executable, or node
  *  running Claude Code's own entry script. A hook (the bridge's waiter), an MCP or plugin server under ~/.claude, or any
  *  other child whose arguments merely mention claude is Claude's child, not another Claude, and isn't waited on. rig
- *  doctor's live read of a seat's rig takes a Claude Code seat's agent by this same rule (seat-rig-cli-report.ts). */
+ *  doctor's live read of a seat's rig takes a Claude Code seat's agent by this rule, and also by two node forms it doesn't
+ *  take yet (nodeRunsClaude, seat-rig-cli-report.ts). */
 export function runsClaude(row: NativeProcessRow): boolean {
   const argv = processArgv(row.command);
   if (argv[0] && commandNamesClaude(argv[0])) return true;
