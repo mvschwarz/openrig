@@ -109,6 +109,9 @@ test("covers: a node and what's under it; a rig-only decision covers its rig", (
   assert.equal(covers({ project: "p", mission: "m" }, { project: "p", mission: "m", slice: "s" }), true);
   assert.equal(covers({ project: "p", mission: "m" }, { project: "p" }), false);
   assert.equal(covers({ rig: "r" }, { rig: "r", project: "x" }), true);
+  // A mission with no project (a kernel's) covers that mission in any rig, never a project's mission of the same id.
+  assert.equal(covers({ mission: "m", rig: "kernel" }, { mission: "m", slice: "s2", rig: "starter" }), true);
+  assert.equal(covers({ mission: "m", rig: "kernel" }, { project: "p", mission: "m", slice: "s2" }), false);
   assert.equal(covers({}, { rig: "r" }), false);
 });
 

@@ -37,10 +37,12 @@ export function readAll(run = rig, incomplete = null) {
   return items.map((d) => ({ ...d, status: replacedBy.has(d.id) ? "changed" : d.archivedAt ? "retired" : "active", ...(replacedBy.has(d.id) ? { replacedBy: replacedBy.get(d.id) } : {}) }));
 }
 
-/** A decision covers its work node and everything under it; a rig-only one covers that rig's work. */
+/** A decision covers its work node and everything under it; a rig-only one covers that rig's work. A mission with no project (a
+ *  kernel's) covers that mission in any rig, never a project's mission of the same id: unknown never reads wider. Studio's covers
+ *  keeps the same rule. */
 export function covers(scope = {}, work = {}) {
   const node = ["project", "mission", "slice"];
-  if (node.some((k) => scope[k])) return node.every((k) => !scope[k] || scope[k] === work[k]);
+  if (node.some((k) => scope[k])) return node.every((k) => !scope[k] || scope[k] === work[k]) && !(!scope.project && work.project);
   return !!scope.rig && scope.rig === work.rig;
 }
 
