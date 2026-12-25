@@ -533,6 +533,14 @@ export const WORK_ASK = {
   /** @param {number} n @param {string} mission */
   file: (n, mission) => `Please file the ${n} recent ${n === 1 ? "piece" : "pieces"} of work that may belong to the mission "${mission}" under it, so Work shows its progress.`,
 };
+/** The Ask's filing request, sent as Home's Ask sends one: to the Advisor when the roster lists one available (askTargetOf), whether or
+ *  not a lead is recorded, else the lead; the words go in that conversation's box (setConversationDraft keeps the person's own words
+ *  there), then the conversation opens. With no Advisor and no lead, the agents page opens, as any Ask does. */
+export function askFiling(ctx, plan, ro, { askTargetOf, setConversationDraft }) {
+  const agent = askTargetOf(ro, ctx.lead ?? null) || null, title = WORK_ASK.file(plan.unfiled, plan.mission?.title ?? plan.mission?.id ?? "");
+  if (agent) setConversationDraft(ctx, agent, title);
+  ctx.askAbout({ agent, title });
+}
 function relatedWork(plan, ctx) {
   const rows = plan.mayBeRelated ?? [];
   if (!rows.length) return "";
@@ -543,8 +551,8 @@ function relatedWork(plan, ctx) {
   // the mission named; the page's note already says what it's for.
   const askIt = async () => {
     const ro = await Promise.resolve(ctx.api?.("/api/studio/agents")).catch(() => null);
-    const { askTargetOf } = await import("../home/index.mjs");
-    ctx.askAbout({ agent: ctx.lead ? askTargetOf(ro, ctx.lead) : null, title: WORK_ASK.file(plan.unfiled, plan.mission?.title ?? plan.mission?.id ?? "") });
+    const [{ askTargetOf }, { setConversationDraft }] = await Promise.all([import("../home/index.mjs"), import("../agents/index.mjs")]);
+    askFiling(ctx, plan, ro, { askTargetOf, setConversationDraft });
   };
   const ask = plan.unfiled && ctx.askAbout ? html`<p class="sub"><button class="or-btn small secondary" type="button" data-ask-file @click=${askIt}>${WORK_ASK.button}</button></p>`
     : rows.some((i) => i.noProject) ? html`<p class="sub">Adding a project label lets Studio count these; earlier work can stay as it is.</p>` : "";
@@ -1119,7 +1127,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // A workstream's page is titled by its recorded name (its items carry it), else its id as before.
     const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${namesFor([r.agent, ...(d.items ?? []).flatMap((/** @type {any} */ i) => [i.assignee, i.from])])(r.agent)}`
       : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k]
-      : k === "project" ? projectBase(String(r.project)) : r[k];   // a project by its name, as the sidebar names it (else its id)
+      : k === "project" ? projectBase(String(r.project), plan?.title) : r[k];   // a project by its name: the plan's, else the sidebar's, else its id
     // Core's project level shows by its own name only (no kind label); missions, slices and the rest by their product term.
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
     if (d.ok === false) { draw(el, html`<div class="v2-page wk-page"><div class="v2-headtext">${k !== "view" && kind ? html`<p class="v2-kicker">${kind}</p>` : ""}<h1 class="v2-title">${title}</h1></div><p class="v2-none">${d.why}</p></div>`); return; }

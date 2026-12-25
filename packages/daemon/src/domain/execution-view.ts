@@ -929,13 +929,15 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   // yields to an in-progress lane on the same slice. Rows parked on a qitem, a
   // human seat, or a fold:/auth: gate are not lanes.
   const sliceKey = (slice: string): string => slices.find((s) => s.id === slice || s.dir === slice)?.dir ?? slice;
+  // A stuck-sweep finding carries the stuck row's work tags but is OpenRig's own check, never a lane on the slice (as in work_rows below).
+  const laneRows = rows.filter((r) => !parseTags(r.tags).includes(STUCK_SWEEP_FINDING_TAG));
   const activeSlices = new Set(
-    rows.filter((r) => r.state === "in-progress").flatMap((r) => sliceOfRow(r) ?? []).map(sliceKey),
+    laneRows.filter((r) => r.state === "in-progress").flatMap((r) => sliceOfRow(r) ?? []).map(sliceKey),
   );
   const isExternalPark = (r: QueueRowLite): boolean =>
     r.state === "blocked" && isTypedGateBlocker(r.blocked_on) && r.blocked_on!.startsWith("external:");
   let rowSliceStart = performance.now();
-  for (const r of rows.filter((r) => r.state === "in-progress" || (isExternalPark(r) && !activeSlices.has(sliceKey(sliceOfRow(r) ?? ""))))) {
+  for (const r of laneRows.filter((r) => r.state === "in-progress" || (isExternalPark(r) && !activeSlices.has(sliceKey(sliceOfRow(r) ?? ""))))) {
     if (performance.now() - rowSliceStart >= PROJECTION_SLICE_MS) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       rowSliceStart = performance.now();

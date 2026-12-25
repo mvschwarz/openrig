@@ -3963,6 +3963,44 @@ describe("queue routes", () => {
       expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
     });
 
+    // A project.yaml that can't be read (or names another id) leaves only the default missions folder, which can't show a mission
+    // kept under a custom root: that project may hold it, so nothing is added, never the one project found elsewhere. And a same-id
+    // retry of a row created unfiled returns it unchanged: no advisory says a project was added.
+    it("a project whose missions root can't be read stops the inference; a retry that changed nothing says nothing was added", async () => {
+      temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-project-from-mission-unknown-")));
+      fs.writeFileSync(path.join(temporaryWorkspace, "workspace.yaml"), "projects:\n  - id: alpha\n    root: alpha\n  - id: beta\n    root: beta\n");
+      for (const [project, folder] of [["alpha", "missions"], ["beta", "work-items"]] as const) {
+        fs.mkdirSync(path.join(temporaryWorkspace, project, folder, "pottery-website", "slices", "01-site"), { recursive: true });
+        fs.writeFileSync(path.join(temporaryWorkspace, project, folder, "pottery-website", "SPEC.md"), "# Pottery website\n");
+        fs.writeFileSync(path.join(temporaryWorkspace, project, "SPEC.md"), `---\nid: ${project}\n---\n# ${project}\n`);
+      }
+      fs.writeFileSync(path.join(temporaryWorkspace, "alpha", "project.yaml"), "id: alpha\n");
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "project.yaml"), "id: beta\nmissions: [unclosed\n");   // unreadable: its work-items root is unknown
+      app = buildApp({ eventBus: bus, queueRepo, inboxHandler: inbox, outboxHandler: outbox,
+        settingsStore: { resolveOne: (key) => ({ value: key === "workspace.root" ? temporaryWorkspace
+          : key === "workspace.catalog_path" ? path.join(temporaryWorkspace!, "workspace.yaml") : null }) } });
+      const create = async (tags: string[], qitemId?: string) => {
+        const res = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "lead@starter" },
+          body: JSON.stringify({ sourceSession: "lead@starter", destinationSession: "build@starter", body: "build v1", tags, nudge: false, ...(qitemId ? { qitemId } : {}) }) });
+        expect([200, 201]).toContain(res.status);
+        return await res.json() as { qitemId: string; advisories?: Array<{ code: string }> };
+      };
+      const r = await create(["mission:pottery-website"]);
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((r.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+
+      // beta repaired: the mission is now in two projects, still nothing added. Then beta's folder gone: alpha alone holds it, but a
+      // retry with the first row's id returns that row unfiled and says so by saying nothing.
+      fs.writeFileSync(path.join(temporaryWorkspace, "beta", "project.yaml"), "id: beta\nmissions:\n  root: work-items\n");
+      expect(queueRepo.getById((await create(["mission:pottery-website"])).qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      fs.rmSync(path.join(temporaryWorkspace, "beta", "work-items"), { recursive: true });
+      const again = await create(["mission:pottery-website"], r.qitemId);
+      expect(again.qitemId).toBe(r.qitemId);
+      expect(queueRepo.getById(r.qitemId)!.tags).toEqual(["mission:pottery-website"]);
+      expect((again.advisories ?? []).some((a) => a.code === "project_from_mission")).toBe(false);
+      expect(queueRepo.getById((await create(["mission:pottery-website"])).qitemId)!.tags).toEqual(["mission:pottery-website", "project:alpha"]);
+    });
+
     it("selects the seat's project as work-install does, or says why none was selected (#3320)", async () => {
       temporaryWorkspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "openrig-whoami-work-project-")));
       const catalog = path.join(temporaryWorkspace, "workspace.yaml");

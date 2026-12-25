@@ -718,8 +718,10 @@ configurations, as below; do not take the pin from a cached page summary.
     handoffs to the newest item, and read what the team produced and what its
     latest review found. When you handed on the Advisor's task, the lead hands
     it back to you with the result: hand it on to the Advisor (`rig queue
-    handoff <id> --to advisor-lead@kernel --summary "<the result in a line>"`),
-    which tells the person and closes it. A close by itself reaches no one.
+    handoff <id> --to advisor-lead@kernel --summary "<the lead's summary, word
+    for word>"`), which tells the person and closes it. Keep the lead's summary
+    as it is: when it ends "; sent to their conversation", that is how the
+    Advisor knows not to tell them again. A close by itself reaches no one.
     That hand-on is your whole report: the person hears it once, from the
     Advisor, so don't also tell them here, and the link below goes in the
     result you hand on. Otherwise tell them here. Work a review sent

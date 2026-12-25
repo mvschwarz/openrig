@@ -38,10 +38,11 @@ wakes you, and the goal reads as waiting on that seat, not stalled.
 **When the goal is a question, an explanation or exploration,** just answer it. No mission or slice.
 
 **When you delegate part of this goal,** read its recorded `returnRoute` with `rig queue show <goal id> --json`.
-If it has one, copy that exact address into the new task, with the goal's own `project:`, `mission:` and `slice:`
-tags (`rig queue show <goal id> --json` lists them):
-`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`.
-Studio's Work shows the slice building and done by those tags; a task without them leaves Work saying nothing has started.
+Give every task the goal's own `project:`, `mission:` and `slice:` tags (`rig queue show <goal id> --json` lists them),
+and, if the goal has a `returnRoute`, that exact address too:
+`rig queue create --destination <receiver> --return-route <goal's returnRoute> --summary "<the part>" --body-file <file> --tags project:<id>,mission:<id>,slice:<id>`
+(leave out `--return-route` when the goal has none). Studio's Work shows the slice building and done by those tags; a task
+without them leaves Work saying nothing has started.
 Do this even if you blocked the goal before creating the task. Ask the receiver to claim its task, and say in the body
 where its result belongs: to return it to you, use `rig queue handoff <child id> --to <your address> --body-file <result file>`.
 Keep the person's route for questions; `--return-route self` would send those questions to you instead.
@@ -50,9 +51,9 @@ Pending or blocked work alone supplies none; an active task without a route or w
 This does not establish that a new task belongs to the active goal: an unrelated create during routed active work can
 still inherit. For goal work, naming its route avoids relying on that inference.
 
-When the person says to keep what's there (sample text or photos, say), the goal is done as it is: don't hold it open
-for their own content. In PROOF.md, record each R it changes as a change they agreed to, all six fields, or Work can't
-count it:
+When the person says to keep what's there (sample text or photos, say), their own content is no longer owed: don't hold
+the goal open for it. That settles only the Rs the kept content touches; finish any other R as usual before you close.
+In PROOF.md, record each R it changes as a change they agreed to, all six fields, or Work can't count it:
 
 ```
 ## R1
@@ -68,10 +69,11 @@ Evidence: <the file or screenshot>
 How: <what you checked>
 ```
 
-Then finish as below. Their own content later is a new goal, not this one.
+Then, once the rest is done, finish as below. Their own content later is a new goal, not this one.
 
-When the goal is done, record its slice as delivered first: `rig scope slice close <slice> --mission <mission> --in-place
---reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its proof.
+When the goal is done and has a slice, record it as delivered first: `rig scope slice close <slice> --mission <mission>
+--in-place --reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its
+proof. A question or an exploration has no slice: skip this and hand the answer back.
 Then hand the operator's row back to the seat that sent it, with the result and what was and wasn't checked:
 `rig queue handoff <id> --to <the row's source, from rig queue show> --summary "<the result in a line>"`. A close
 reaches no one, so the person would never hear the work is done. If the row has a `returnRoute` (the goal, or a

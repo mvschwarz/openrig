@@ -422,8 +422,10 @@ export function queueRoutes(opts: {
       if (missions.length !== 1) return null;
       const mission = missions[0]!, found = new Set<string>();
       for (const project of listProjects(c as never).projects) {
-        // A project that reads with an error (no work source, say) still has a missions folder: one that holds this mission too
-        // makes it ambiguous, never a reason to pick the other project.
+        // A project whose identity or missions root couldn't be read (an unreadable or conflicting project.yaml) might hold this
+        // mission where its default folder can't show it: nothing is added. One that read with a later error (no work source, say)
+        // still has its missions folder: one that holds this mission too makes it ambiguous, never a reason to pick the other project.
+        if (project.missionsRootUnknown) return null;
         if (!project.missionsRoot) continue;
         const check = inspectWorkNodeDirs(project.missionsRoot, mission);
         if (!check.ok) { if (check.code === "ENOENT" || check.code === "ENOTDIR") continue; return null; }
@@ -2194,7 +2196,8 @@ export function queueRoutes(opts: {
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
       const possibleMatchOf = possibleMatchesBeside(responseItem.qitemId).filter((id) => !possibleDuplicateOf.includes(id));
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), reachabilityAdvisory(c, responseItem),
-        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), projectAdvisory, scopeAdvisory,
+        // A same-id retry returns the stored row unchanged, so the project was added only when this call created it.
+        sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), created === false ? null : projectAdvisory, scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem, remoteBlocker) : null,
         parkRequested ? remoteBlockerUnknownAdvisory(getRepo(c), responseItem, remoteBlocker) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.

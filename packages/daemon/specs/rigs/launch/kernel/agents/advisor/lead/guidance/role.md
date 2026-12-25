@@ -26,8 +26,9 @@ hand off.
   `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
   `## Proof contract` in plain words. Give the operator the mission and slice with the goal, on a row whose `--summary` names the
   work as Work will show it to the person ("Pottery site: first version", never "the user's …"), tagged with them:
-  `--tags project:<id>,mission:<name>,slice:<name>` (the project is the one `rig scope mission create` names when it
-  writes the mission; the mission and slice are the folder names `rig scope` prints, such as `pottery-site` and
+  `--tags project:<id>,mission:<name>,slice:<name>` (the project's `<id>` is the `id` (or `metadata.id`) in its `project.yaml`, in the folder
+  that holds the missions folder; `rig scope mission create` doesn't print it. If you can't tell, leave `project:` out:
+  OpenRig adds it when the mission is in exactly one project. The mission and slice are the folder names `rig scope` prints, such as `pottery-site` and
   `01-build-site`, and their recorded ids are read alike, so either form is right and is never redone). Studio's
   Work shows the slice building and done by those tags, so work handed on without them leaves Work saying nothing
   has started. Tags are bookkeeping: never mention them, rows or ids to the person.
