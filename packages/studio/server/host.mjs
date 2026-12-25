@@ -23,6 +23,7 @@ import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
+import { inlinePage, INLINE_FILE_MAX } from "./places/lib/inline-page.mjs";
 import { workBookkeeping } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
@@ -3891,7 +3892,8 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     // raw?root=…&path=…, since its relative links resolved to /api/studio/files/style.css). page/<root>/<path> serves the same bytes, the same
     // way as raw, at an address where the page's relative links (style.css, img/a.png, a form posting to itself) land beside it. Any query
     // (a form's own GET) is ignored: the file is the file.
-    if (v.startsWith("page/")) {
+    const asPage = v.startsWith("page/");
+    if (asPage) {
       if (req.method !== "GET" && req.method !== "HEAD") return json(res, 405, { ok: false });
       try { const segs = v.slice("page/".length).split("/").map(decodeURIComponent); root = segs[0] ?? ""; rel = segs.slice(1).join("/"); }
       catch { return json(res, 404, { ok: false, code: "outside_files", why: "That isn't in this machine's files." }); }
@@ -4014,6 +4016,26 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
       const r = await ask(up("/api/files/raw", { path: abs }), { headers: req.headers.range ? { range: req.headers.range } : {} });
       if (!r) { res.writeHead(503, SEC); return res.end(); }
       if (!r.ok && r.status !== 206) { res.writeHead(404, SEC); return res.end(); }
+      // A page opened at its own address: its own files go into the document (lib/inline-page.mjs), since the sandboxed page's own requests
+      // carry no sign-in cookie. Each one read from inside the page's folder, by its real path (no symlink out). A part read (Range) is as it was.
+      if (asPage && r.status === 200 && /\.html?$/i.test(rel) && !req.headers.range) {
+        const folder = path.dirname(abs);
+        let realFolder = null; try { realFolder = realpath(folder); } catch { realFolder = null; }
+        const read = async (/** @type {string} */ p) => {
+          const f = path.resolve(folder, p);
+          let real = null; try { real = realpath(f); } catch { return null; }
+          if (!realFolder || !real.startsWith(realFolder + path.sep)) return null;
+          const a = await ask(up("/api/files/raw", { path: f }));
+          if (!a?.ok || Number(a.headers.get("content-length") ?? 0) > INLINE_FILE_MAX) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
+          return new Uint8Array(await a.arrayBuffer());
+        };
+        const text = await r.text().catch(() => null);
+        if (text !== null) {
+          const { html } = await inlinePage(text, read);
+          const headers = new Headers(r.headers); headers.delete("content-length"); headers.delete("content-encoding");
+          return sendBytes(res, new Response(html, { status: 200, headers }), rel);
+        }
+      }
       return sendBytes(res, r, rel);
     }
     return json(res, 404, { ok: false, why: "Not a Files route." });
