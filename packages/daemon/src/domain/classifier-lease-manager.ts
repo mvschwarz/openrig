@@ -136,7 +136,7 @@ export class ClassifierLeaseManager {
       }
       throw new ClassifierLeaseError(
         "lease_held",
-        `classifier lease is held by ${active.classifierSession} until ${active.expiresAt}; reclaim via 'rig project --reclaim-classifier' if needed`,
+        `classifier lease is held by ${active.classifierSession} until ${active.expiresAt}; reclaim via 'rig project reclaim-classifier --session <session>' if needed`,
         { holder: active.classifierSession, expiresAt: active.expiresAt },
       );
     }
