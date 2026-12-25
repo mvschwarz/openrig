@@ -157,9 +157,24 @@ test("refused without a row: a line that changed, no signed-in actor, no Operato
   assert.deepEqual(ok, { ok: true, outcome: "sent", id: "qitem-20261213120000-aaaaaaaa" }, "sent names the row the Operator's queue took");
 });
 
+test("a correction passes over an associated rig whose nodes can't be read and goes to the one Operator found, as before", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  // The project names two rigs; the first one's node list can't be read just now, the second has the Operator.
+  c.daemon.get = async (p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [{ id: "mine", rigs: ["kernel", "second"] }] } }
+    : p === "/api/ps" ? { status: 200, body: [{ rigId: "r-kernel", rigName: "kernel" }, { rigId: "r-second", rigName: "second" }] }
+    : p === "/api/rigs/r-kernel/nodes" ? { status: 503, body: null }
+    : p === "/api/rigs/r-second/nodes" ? { status: 200, body: [{ logicalId: "operator.agent", canonicalSessionName: "operator-agent@second", nodeKind: "agent" }] }
+    : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.deepEqual(r.body, { ok: true, outcome: "sent", id: "qitem-20261213120000-aaaaaaaa" });
+  assert.equal(c.posts.length, 1);
+  assert.equal(c.posts[0].b.destinationSession, "operator-agent@second");
+});
+
 test("an Operator Studio couldn't check isn't sent to, and the answer says so, never that there's no Operator", async () => {
   const cfg = library(), c = core(), get = c.daemon.get;
-  // The kernel's node list can't be read just now.
+  // The project's one rig, the kernel, has a node list that can't be read just now: no rig of the project was read.
   c.daemon.get = async (p) => (p === "/api/rigs/r-kernel/nodes" ? { status: 503, body: null } : get(p));
   forgetCatalog();
   const r = await send(cfg, c, { ...LINE, choice: "done" });

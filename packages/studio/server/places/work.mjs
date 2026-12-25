@@ -215,8 +215,11 @@ const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
  *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
  *  Core's catalog (with no earlier good copy), the project's rig association, its rig list or one of those rigs' node lists couldn't be
  *  read, or the project has more rigs than one read checks, so whether there is one isn't known.
- *  @param {(p: string) => Promise<any>} get @param {string} project */
-export async function operatorNodeOf(get, project) {
+ *  `skipUnread` is a correction's lookup, as corrections found the Operator before Work's status did: a rig whose node list can't
+ *  be read is passed over, and the one Operator among the rigs that were read is the answer; it's unchecked only when none could
+ *  be read. Work's own status never skips one, so it doesn't say down or reading from a partial read.
+ *  @param {(p: string) => Promise<any>} get @param {string} project @param {{ skipUnread?: boolean }} [opts] */
+export async function operatorNodeOf(get, project, { skipUnread = false } = {}) {
   // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
   await readCatalog(get);
   if (!catalog.read) return { unread: true };
@@ -229,17 +232,20 @@ export async function operatorNodeOf(get, project) {
   if (ps?.status !== 200 || !Array.isArray(ps.body)) return { unread: true };
   // The project's own rigs from Core's whole list (it isn't capped, and a rig can sit anywhere in it), at most 50 node lists a read.
   const own = ps.body.filter((r) => r && !r.isArchived && typeof r.rigId === "string" && rigs.includes(r.rigName ?? r.name));
-  if (own.length > 50) return { unread: true };
+  if (own.length > 50 && !skipUnread) return { unread: true };
   const seats = new Map();
-  for (const r of own) {
+  let read = 0;
+  for (const r of own.slice(0, 50)) {
     const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
     const nodes = n?.status === 200 && Array.isArray(n.body) ? n.body : n?.status === 200 && Array.isArray(n.body?.nodes) ? n.body.nodes : null;
-    if (!nodes) return { unread: true };
+    if (!nodes) { if (skipUnread) continue; return { unread: true }; }
+    read += 1;
     for (const x of nodes) {
       const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
       if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && OPERATOR_SEAT.test(seat) && !seats.has(seat)) seats.set(seat, x);
     }
   }
+  if (own.length > 0 && read === 0) return { unread: true };
   return seats.size === 1 ? [...seats.values()][0] : null;
 }
 

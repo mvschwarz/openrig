@@ -265,10 +265,11 @@ const TAG_NAME = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const SECTION = { done: "Done", open: "Open", next: "Next" };
 
 /** The library's Operator's seat: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project
- *  (the kernel), found as Work finds it (work.mjs operatorNodeOf). null when Core names no rig for it, not exactly one such seat, or
- *  Core couldn't be read to tell. @param {(p: string) => Promise<any>} get @param {string} project */
+ *  (the kernel), found as a correction finds it (work.mjs operatorNodeOf, passing over a rig whose nodes can't be read). null when Core
+ *  names no rig for it, not exactly one such seat, or Core couldn't be read to tell. @param {(p: string) => Promise<any>} get
+ *  @param {string} project */
 export async function operatorOf(get, project) {
-  return (await operatorNodeOf(get, project))?.canonicalSessionName ?? null;
+  return (await operatorNodeOf(get, project, { skipUnread: true }))?.canonicalSessionName ?? null;
 }
 
 /** The queue row a correction sends: exactly these fields (host.mjs's studioCorrection lets nothing else through). */
@@ -353,8 +354,9 @@ export function createLibrary({ claudeRoot = claudeProjects, codexRoot = codexSe
     const c = await checkCorrection(cfg?.roots ?? {}, b);
     if (!c.parts) return say(c.status, { ok: false, outcome: "notSent", why: c.why });
     const get = (x) => daemon.get(x);
-    // Found only once every rig Core names for the project was read: one that couldn't be read is said as that, never as no Operator.
-    const node = await operatorNodeOf(get, c.parts.project).catch(() => ({ unread: true }));
+    // A rig whose nodes can't be read is passed over, and the correction goes to the one Operator found among the rest. Only when
+    // Core's catalog, its rig list or every one of the project's rigs couldn't be read is it not sent, and it says so.
+    const node = await operatorNodeOf(get, c.parts.project, { skipUnread: true }).catch(() => ({ unread: true }));
     if (node?.unread === true) return say(503, { ok: false, outcome: "notSent", why: NWORDS.unread });
     const operator = node?.canonicalSessionName ?? null;
     if (!operator) return say(409, { ok: false, outcome: "noOperator", why: NWORDS.noOperator });
