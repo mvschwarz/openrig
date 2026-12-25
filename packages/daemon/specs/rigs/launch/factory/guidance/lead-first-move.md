@@ -59,8 +59,8 @@ Change:
 - kind: what
 - was: <the R's promise, as SPEC says it>
 - to: <what was built, sample content kept>
-- why: sample content kept
-- agreed: <their words>
+- why: sample content kept: "<their words>"
+- agreed: <the person's name, from the row; their words if it gives none>
 Now: Proven
 Evidence: <the file or screenshot>
 How: <what you checked>
