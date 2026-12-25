@@ -1,15 +1,19 @@
 // A team's web page opened in Studio (Files' page view, its "Open the page") runs in a sandbox: an opaque origin. Its own requests for
-// style.css, app.js and images go without Studio's sign-in cookie (SameSite), so behind a sign-in they were refused and the page drew bare
-// (a Hosted first run's preview). The page's own document request does carry the cookie (Studio's page opens it), so the page's own files
+// style.css, app.js and images go without Studio's sign-in cookie (SameSite), so behind a sign-in they were refused and the page drew bare.
+// The page's own document request does carry the cookie (Studio's page opens it), so the page's own files
 // are put into that document: its stylesheets as <style>, its scripts inline, its images (and CSS url()s) as data: URIs.
 //
 // Only what the page names relatively, inside its own folder (and below), by the types a page loads, within the bounds below. Anything else
 // (an outside address, a path out of the folder, a dot file, an unknown type, a file past a bound) is left as the page wrote it. Nothing is
-// granted that the page didn't already have: its scripts could read these same files. Fonts a stylesheet names are inlined like images;
-// fetch(), dynamic import() and module imports are not (said in Files' words as a limit, not here).
+// granted that the page didn't already have: its scripts could read these same files.
+//
+// The page is read by a small single-pass scanner, not a regular expression over the whole text: comments and the bodies of raw-text
+// elements (script, style, textarea, title, noscript, …) are never rewritten, attributes are walked with their quotes, and the scan never
+// goes back over what it has passed.
 
-/** Bounds: one file inlined, everything inlined into one page, and how many references are looked at. */
-export const INLINE_FILE_MAX = 256 * 1024, INLINE_TOTAL_MAX = 2 * 1024 * 1024, INLINE_REFS_MAX = 64, INLINE_PAGE_MAX = 1024 * 1024;
+/** Bounds: one file inlined, everything read for one page, what may be added to the page in all (each copy counted, as written), how many
+ *  references are looked at, and the page itself. */
+export const INLINE_FILE_MAX = 256 * 1024, INLINE_TOTAL_MAX = 2 * 1024 * 1024, INLINE_OUTPUT_MAX = 4 * 1024 * 1024, INLINE_REFS_MAX = 64, INLINE_PAGE_MAX = 1024 * 1024;
 
 const TYPES = /** @type {Record<string, string>} */ (Object.freeze({
   css: "text/css", js: "text/javascript", mjs: "text/javascript",
@@ -37,16 +41,78 @@ export function inlineRef(ref, base = "") {
 
 /** Break a closing tag an inlined body could contain, so it can't end its <script> or <style> early. @param {string} text @param {"script" | "style"} tag */
 export const breakClose = (text, tag) => String(text).replace(new RegExp(`</(${tag})`, "gi"), "<\\/$1");
-const attr = (tag, name) => { const m = new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag); return m ? (m[2] ?? m[3] ?? m[4] ?? "") : null; };
-const dropAttr = (tag, name) => tag.replace(new RegExp(`\\s${name}\\s*=\\s*("[^"]*"|'[^']*'|[^\\s>]+)`, "i"), "");
-/** The first attribute named `name` in a tag, walked in order (a quoted value can hold "style=" text): its value's place in the tag, quotes
- *  included, or null. @param {string} tag @param {string} name */
-export function attrSpan(tag, name) {
-  const re = /\s([^\s=>/"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?/g; re.lastIndex = tag.search(/[\s>]/);
-  for (let m; (m = re.exec(tag));) { if (m[1].toLowerCase() === name && m[2] !== undefined) { const from = m.index + m[0].length - m[2].length; return { from, to: from + m[2].length, value: m[2] }; } }
-  return null;
+const escAttr = (/** @type {string} */ s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+/** An attribute's value as the page means it: its character references decoded once (&amp; &quot; &apos; &lt; &gt; &#NN; &#xHH;).
+ *  @param {string} v */
+export function decodeAttr(v) {
+  return String(v).replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|amp|quot|apos|lt|gt);/gi, (all, e) => {
+    const k = e.toLowerCase();
+    if (k === "amp") return "&"; if (k === "quot") return '"'; if (k === "apos") return "'"; if (k === "lt") return "<"; if (k === "gt") return ">";
+    const n = k.startsWith("#x") ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
+    return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
+  });
 }
-const escAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
+/** A srcset's candidates, read as the HTML spec reads them (a URL runs to whitespace, so a data: URL's comma stays in it, and "a.png 1x,b.png
+ *  2x" is two), or null when one has no URL. @param {string} v @returns {{ url: string, desc: string }[] | null} */
+export function srcsetCandidates(v) {
+  const s = String(v), out = []; let i = 0;
+  while (i < s.length) {
+    while (i < s.length && /[\s,]/.test(s[i])) i++;
+    if (i >= s.length) break;
+    let j = i; while (j < s.length && !/\s/.test(s[j])) j++;
+    let url = s.slice(i, j), desc = "";
+    if (/,+$/.test(url)) url = url.replace(/,+$/, "");
+    else { let k = j; while (k < s.length && s[k] !== ",") k++; desc = s.slice(j, k).trim(); j = k; }
+    if (!url) return null;
+    out.push({ url, desc }); i = j;
+  }
+  return out;
+}
+
+const RAW_TEXT = new Set(["script", "style", "textarea", "title", "noscript", "xmp", "iframe", "noembed", "noframes"]);
+/** One attribute, walked in order with its quotes: its name (lower case), where its name starts, its value (decoded, null when it has none) and
+ *  the value's place (quotes included), all as offsets in the page. @typedef {{ name: string, nameAt: number, value: string | null, from: number, to: number }} Attr */
+/**
+ * The page's start tags, each with its attributes and, for a raw-text element, its body: one pass that never goes back over what it has
+ * passed. Comments, declarations and closing tags pass through untouched. A tag left unclosed at the end stops the scan.
+ * @param {string} html @returns {{ at: number, end: number, name: string, attrs: Attr[], body?: { from: number, to: number }, close?: number }[]}
+ */
+export function scanTags(html) {
+  const s = String(html), tags = []; let i = 0;
+  while (i < s.length) {
+    const lt = s.indexOf("<", i); if (lt < 0) break;
+    if (s.startsWith("<!--", lt)) { const e = s.indexOf("-->", lt + 4); i = e < 0 ? s.length : e + 3; continue; }
+    if (s[lt + 1] === "!" || s[lt + 1] === "?" || s[lt + 1] === "/") { const e = s.indexOf(">", lt + 1); i = e < 0 ? s.length : e + 1; continue; }
+    if (!/[a-z]/i.test(s[lt + 1] ?? "")) { i = lt + 1; continue; }
+    let j = lt + 1; while (j < s.length && /[^\s/>]/.test(s[j])) j++;
+    const name = s.slice(lt + 1, j).toLowerCase(), attrs = [];
+    let end = -1;
+    while (j < s.length) {
+      while (j < s.length && (/\s/.test(s[j]) || (s[j] === "/" && s[j + 1] !== ">"))) j++;
+      if (s[j] === ">") { end = j + 1; break; }
+      if (s[j] === "/" && s[j + 1] === ">") { end = j + 2; break; }
+      const nameAt = j; let k = j; while (k < s.length && /[^\s/>=]/.test(s[k])) k++;
+      const an = s.slice(j, k).toLowerCase(); j = k === j ? j + 1 : k;
+      let w = j; while (w < s.length && /\s/.test(s[w])) w++;
+      if (s[w] !== "=") { if (an) attrs.push({ name: an, nameAt, value: null, from: j, to: j }); continue; }
+      j = w + 1; while (j < s.length && /\s/.test(s[j])) j++;
+      const q = s[j];
+      if (q === '"' || q === "'") { const c = s.indexOf(q, j + 1); if (c < 0) { j = s.length; break; } attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j + 1, c)), from: j, to: c + 1 }); j = c + 1; }
+      else { let c = j; while (c < s.length && /[^\s>]/.test(s[c])) c++; attrs.push({ name: an, nameAt, value: decodeAttr(s.slice(j, c)), from: j, to: c }); j = c; }
+    }
+    if (end < 0) break;
+    const tag = { at: lt, end, name, attrs };
+    if (RAW_TEXT.has(name)) {
+      // Its body runs to its own closing tag, however that tag is spaced (</script >): never scanned for tags itself.
+      const re = new RegExp(`</${name}(?=[\\s/>])`, "gi"); re.lastIndex = end; const m = re.exec(s);
+      const close = m ? m.index : s.length, gt = m ? s.indexOf(">", close) : -1, closeEnd = gt < 0 ? s.length : gt + 1;
+      tags.push({ ...tag, body: { from: end, to: close }, close: closeEnd }); i = closeEnd; continue;
+    }
+    tags.push(tag); i = end;
+  }
+  return tags;
+}
 
 /**
  * The page with its own files inlined. `read(path)` gives a file's bytes by its path inside the page's folder (already checked by the caller:
@@ -57,9 +123,9 @@ const escAttr = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 export async function inlinePage(html, read) {
   const page = String(html ?? "");
   if (page.length > INLINE_PAGE_MAX) return { html: page, inlined: 0 };
-  let total = 0, asked = 0, inlined = 0;
+  let total = 0, added = 0, asked = 0, inlined = 0;
   const cache = new Map();
-  /** A file inside the page's folder, within the bounds, or null. @param {string} p */
+  /** A file inside the page's folder, within the read bounds, or null. @param {string} p */
   const get = async (p) => {
     if (cache.has(p)) return cache.get(p);
     if (asked >= INLINE_REFS_MAX || !inlineType(p)) return null;
@@ -70,51 +136,97 @@ export async function inlinePage(html, read) {
     cache.set(p, ok);
     return ok;
   };
-  const dataUri = async (ref, base) => { const p = inlineRef(ref, base); const t = p && inlineType(p); if (!t || t === "text/css" || t === "text/javascript") return null;
-    const b = await get(p); if (!b) return null; inlined++; return `data:${t};base64,${Buffer.from(b).toString("base64")}`; };
-  /** CSS with its url(...)s inlined, resolved against the stylesheet's own folder. @param {string} css @param {string} base */
+  /** Room for `n` more characters in the page; every copy counts, so a file named a thousand times can't multiply the page. @param {number} n */
+  const spend = (n) => { if (added + n > INLINE_OUTPUT_MAX) return false; added += n; return true; };
+  /** An image or font reference as a data: URI, or null to leave it as written. An SVG reference with a fragment (icons.svg#mask) names one
+   *  part of the file, so it stays as written. @param {string} ref @param {string} base */
+  const dataUri = async (ref, base) => {
+    const r = String(ref);
+    if (r.includes("#") && /\.svg$/i.test(r.split(/[?#]/, 1)[0])) return null;
+    const p = inlineRef(r, base); const t = p && inlineType(p); if (!t || t === "text/css" || t === "text/javascript") return null;
+    const b = await get(p); if (!b) return null;
+    const uri = `data:${t};base64,${Buffer.from(b).toString("base64")}`;
+    if (!spend(uri.length)) return null;
+    inlined++; return uri;
+  };
+  /** CSS with its url(...)s inlined, resolved against the stylesheet's own folder; a relative one left as written is rebased onto that folder,
+   *  so it still names the same file once the CSS sits in the page. @param {string} css @param {string} base */
   const cssUrls = async (css, base) => {
     const parts = []; let at = 0;
     for (const m of css.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]*))\s*\)/gi)) {
       parts.push(css.slice(at, m.index)); at = m.index + m[0].length;
-      const d = await dataUri(m[1] ?? m[2] ?? m[3] ?? "", base);
-      parts.push(d ? `url("${d}")` : m[0]);
+      const ref = m[1] ?? m[2] ?? m[3] ?? "";
+      const d = await dataUri(ref, base);
+      const relative = !!ref && !/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith("/") && !ref.startsWith("#");
+      parts.push(d ? `url("${d}")` : relative && base ? `url("${base}/${ref.replace(/"/g, "%22")}")` : m[0]);
     }
     parts.push(css.slice(at)); return parts.join("");
   };
-  const folderOf = (p) => p.split("/").slice(0, -1).join("/");
-  // Each tag the page names a file with, in document order. Inside <script> and <style> bodies nothing is rewritten but CSS url()s in <style>.
-  const parts = []; let at = 0;
-  const TAGS = /<link\b[^>]*>|<script\b[^>]*>\s*<\/script\s*>|<img\b[^>]*>|<style\b[^>]*>[\s\S]*?<\/style\s*>|<[a-z][^>]*\sstyle\s*=\s*("[^"]*"|'[^']*')[^>]*>/gi;
-  for (const m of page.matchAll(TAGS)) {
-    parts.push(page.slice(at, m.index)); at = m.index + m[0].length;
-    const tag = m[0]; let out = tag;
-    if (/^<link\b/i.test(tag) && /(^|\s)stylesheet(\s|$)/i.test(attr(tag, "rel") ?? "")) {
-      const p = inlineRef(attr(tag, "href") ?? ""); const b = p && inlineType(p) === "text/css" ? await get(p) : null;
-      if (b) { inlined++; const media = attr(tag, "media"); out = `<style${media ? ` media="${escAttr(media)}"` : ""}>${breakClose(await cssUrls(Buffer.from(b).toString("utf8"), folderOf(p)), "style")}</style>`; }
-    } else if (/^<script\b/i.test(tag) && attr(tag, "src") !== null) {
-      const p = inlineRef(attr(tag, "src") ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
-      if (b) { inlined++; const open = dropAttr(tag.slice(0, tag.indexOf(">") + 1), "src"); out = `${open}${breakClose(Buffer.from(b).toString("utf8"), "script")}</script>`; }
-    } else if (/^<img\b/i.test(tag)) {
-      const src = attr(tag, "src"), srcset = attr(tag, "srcset");
-      if (src !== null) { const d = await dataUri(src, ""); if (d) out = out.replace(/\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, ` src="${d}"`); }
-      if (srcset !== null) {
-        const items = await Promise.all(srcset.split(",").map(async (x) => { const [u, ...w] = x.trim().split(/\s+/); const d = u ? await dataUri(u, "") : null; return [d ?? u, ...w].join(" "); }));
-        out = out.replace(/\ssrcset\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, ` srcset="${escAttr(items.join(", "))}"`);
-      }
-    } else if (/^<style\b/i.test(tag)) {
-      const open = tag.slice(0, tag.indexOf(">") + 1), body = tag.slice(open.length, tag.search(/<\/style\s*>$/i));
-      out = `${open}${await cssUrls(body, "")}</style>`;
-    } else {
-      // The tag's own style attribute, found by walking its attributes in order: never "style=" text inside another attribute's value
-      // (title="tip style='x'"), before or after the real one.
-      const sp = attrSpan(tag, "style"), inner = sp && /^["']/.test(sp.value) ? sp.value.slice(1, -1) : null;
-      if (sp && inner !== null && /url\(/i.test(inner)) {
-        const css = escAttr(await cssUrls(inner.replace(/&quot;/g, '"'), ""));
-        out = `${tag.slice(0, sp.from)}"${css}"${tag.slice(sp.to)}`;
-      }
+  const folderOf = (/** @type {string} */ p) => p.split("/").slice(0, -1).join("/");
+  const attrOf = (/** @type {Attr[]} */ attrs, /** @type {string} */ name) => attrs.find((a) => a.name === name) ?? null;
+  /** A start tag with some attributes' values replaced, each at its own place, and some attributes removed whole.
+   *  @param {string} tag @param {number} at @param {Attr[]} attrs @param {Map<string, string>} set @param {Set<string>} [drop] */
+  const rewrite = (tag, at, attrs, set, drop = new Set()) => {
+    let out = "", pos = 0;
+    for (const a of attrs) {
+      if (drop.has(a.name)) { let start = a.nameAt - at; while (start > 0 && /\s/.test(tag[start - 1])) start--; out += tag.slice(pos, start); pos = Math.max(a.to, a.nameAt + a.name.length) - at; continue; }
+      if (set.has(a.name) && a.value !== null) { out += tag.slice(pos, a.from - at) + `"${escAttr(set.get(a.name) ?? "")}"`; pos = a.to - at; }
     }
-    parts.push(out);
+    return out + tag.slice(pos);
+  };
+
+  const parts = []; let at = 0;
+  for (const t of scanTags(page)) {
+    const end = t.close ?? t.end, tagText = page.slice(t.at, t.end);
+    let out = null;
+    if (t.name === "link") {
+      const rel = (attrOf(t.attrs, "rel")?.value ?? "").toLowerCase().split(/\s+/);
+      // An alternate, disabled or integrity-pinned stylesheet stays a link: inlining would apply a theme that isn't selected, or skip the
+      // check its integrity pin asks the browser to make.
+      if (rel.includes("stylesheet") && !rel.includes("alternate") && !attrOf(t.attrs, "disabled") && !attrOf(t.attrs, "integrity")) {
+        const p = inlineRef(attrOf(t.attrs, "href")?.value ?? ""); const b = p && inlineType(p) === "text/css" ? await get(p) : null;
+        if (b) {
+          const media = attrOf(t.attrs, "media")?.value;
+          const css = breakClose(await cssUrls(Buffer.from(b).toString("utf8"), folderOf(p)), "style");
+          const style = `<style${media ? ` media="${escAttr(media)}"` : ""}>${css}</style>`;
+          if (spend(style.length)) { inlined++; out = style; }
+        }
+      }
+    } else if (t.name === "script" && attrOf(t.attrs, "src") && t.body && !page.slice(t.body.from, t.body.to).trim()) {
+      // Only a classic script that runs where it stands: a deferred, async or module script runs at another time once inlined, and an
+      // integrity-pinned one would skip its check, so each stays external.
+      const type = (attrOf(t.attrs, "type")?.value ?? "").trim().toLowerCase();
+      if (!attrOf(t.attrs, "defer") && !attrOf(t.attrs, "async") && !attrOf(t.attrs, "integrity") && type !== "module") {
+        const p = inlineRef(attrOf(t.attrs, "src")?.value ?? ""); const b = p && inlineType(p) === "text/javascript" ? await get(p) : null;
+        if (b) {
+          const body = breakClose(Buffer.from(b).toString("utf8"), "script");
+          if (spend(body.length)) { inlined++; out = `${rewrite(tagText, t.at, t.attrs, new Map(), new Set(["src"]))}${body}</script>`; }
+        }
+      }
+    } else if (t.name === "style" && t.body) {
+      const css = page.slice(t.body.from, t.body.to);
+      if (/url\(/i.test(css)) { const n = await cssUrls(css, ""); if (n !== css) out = `${tagText}${breakClose(n, "style")}${page.slice(t.body.to, end)}`; }
+    }
+    // Any other element: an img's src and srcset, and any element's style attribute (img included). A raw-text element's body is never scanned.
+    if (out === null && !t.body) {
+      const set = new Map();
+      if (t.name === "img") {
+        const src = attrOf(t.attrs, "src"), srcset = attrOf(t.attrs, "srcset");
+        if (src?.value) { const d = await dataUri(src.value, ""); if (d) set.set("src", d); }
+        if (srcset?.value) {
+          const cands = srcsetCandidates(srcset.value);
+          if (cands) {
+            let changed = false; const next = [];
+            for (const c of cands) { const d = await dataUri(c.url, ""); if (d) changed = true; next.push([d ?? c.url, c.desc].filter(Boolean).join(" ")); }
+            if (changed) set.set("srcset", next.join(", "));
+          }
+        }
+      }
+      const style = attrOf(t.attrs, "style");
+      if (style?.value && /url\(/i.test(style.value)) { const n = await cssUrls(style.value, ""); if (n !== style.value) set.set("style", n); }
+      if (set.size) out = rewrite(tagText, t.at, t.attrs, set);
+    }
+    if (out !== null) { parts.push(page.slice(at, t.at), out); at = end; }
   }
   parts.push(page.slice(at));
   return { html: inlined ? parts.join("") : page, inlined };

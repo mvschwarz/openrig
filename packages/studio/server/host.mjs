@@ -3813,6 +3813,21 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
 }
 
 /** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
+/** A response's body as bytes, at most `max` of them (null past that, or on a failed read): from its stream when it has one, so it serves
+ *  socketFetch's answer (text, json and body, no arrayBuffer) and a native Response alike, never more than `max` in memory.
+ *  @param {any} res @param {number} max @returns {Promise<Uint8Array | null>} */
+export async function readBounded(res, max) {
+  try {
+    const reader = res?.body?.getReader?.();
+    if (reader) {
+      const chunks = []; let n = 0;
+      for (;;) { const { done, value } = await reader.read(); if (done) break; n += value.byteLength; if (n > max) { try { await reader.cancel(); } catch { /* drained */ } return null; } chunks.push(value); }
+      const out = new Uint8Array(n); let at = 0; for (const c of chunks) { out.set(c, at); at += c.byteLength; } return out;
+    }
+    const b = typeof res?.arrayBuffer === "function" ? new Uint8Array(await res.arrayBuffer()) : typeof res?.text === "function" ? new TextEncoder().encode(await res.text()) : null;
+    return b && b.byteLength <= max ? b : null;
+  } catch { return null; }
+}
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
     const url = new URL(u);
@@ -4031,10 +4046,12 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
           // A file whose size isn't said, or is past INLINE_FILE_MAX, isn't read: it stays a reference.
           const len = Number(a?.headers.get("content-length") ?? NaN);
           if (!a?.ok || !Number.isFinite(len) || len > INLINE_FILE_MAX) { try { await a?.body?.cancel(); } catch { /* drained */ } return null; }
-          return new Uint8Array(await a.arrayBuffer());
+          return readBounded(a, INLINE_FILE_MAX);
         };
-        const text = await r.text().catch(() => null);
-        if (text !== null) {
+        const bytes = await readBounded(r, INLINE_PAGE_MAX), text = bytes ? new TextDecoder().decode(bytes) : null;
+        // The page's body is read now: a read that failed can't fall back to streaming it, so it says Files didn't answer.
+        if (text === null) { res.writeHead(503, SEC); return res.end(); }
+        {
           const { html } = await inlinePage(text, read);
           const headers = new Headers(r.headers); headers.delete("content-length"); headers.delete("content-encoding");
           return sendBytes(res, new Response(html, { status: 200, headers }), rel);

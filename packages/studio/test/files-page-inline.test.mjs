@@ -1,5 +1,5 @@
 // A team's page opened in Studio runs sandboxed (an opaque origin): its own requests for style.css, app.js and images carry no sign-in
-// cookie, so behind a sign-in they were refused and the page drew bare (a Hosted first run's preview). Its document request does carry the
+// cookie, so behind a sign-in they were refused and the page drew bare. Its document request does carry the
 // cookie, so the page's own files go into that document. Only relative references inside the page's folder, by the types a page loads,
 // within bounds; anything else stays as the page wrote it. Invented data only.
 import test from "node:test";

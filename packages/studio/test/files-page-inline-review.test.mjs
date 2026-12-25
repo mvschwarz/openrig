@@ -1,0 +1,74 @@
+// Inlining a team's page, read by a single-pass scanner (comments and raw-text bodies untouched, attributes walked with their quotes), within a
+// bound on what's added, and through the Files bridge's own socket responses (no arrayBuffer). Invented data only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { inlinePage, srcsetCandidates, scanTags, INLINE_FILE_MAX, INLINE_OUTPUT_MAX } from "../server/places/lib/inline-page.mjs";
+import { filesBridge, readBounded } from "../server/host.mjs";
+
+const enc = (s) => new TextEncoder().encode(s);
+const reader = (files) => async (p) => (Object.hasOwn(files, p) ? (typeof files[p] === "string" ? enc(files[p]) : files[p]) : null);
+const A = "data:image/png;base64,QQ==";   // "A"
+
+test("the Files bridge's own socket answer (text, json and a body stream, no arrayBuffer) is read, bounded", async (t) => {
+  const socketLike = (buf, len = true) => ({ status: 200, ok: true, headers: new Headers({ "content-type": "text/css", ...(len ? { "content-length": String(buf.length) } : {}) }),
+    text: async () => buf.toString("utf8"), json: async () => JSON.parse(buf.toString("utf8")), get body() { return Readable.toWeb(Readable.from([buf])); } });
+  assert.deepEqual(Buffer.from(await readBounded(socketLike(Buffer.from("a{}")), 10)).toString(), "a{}");
+  assert.equal(await readBounded(socketLike(Buffer.alloc(11)), 10), null, "past its bound: none");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-inline-sock-"));
+  fs.writeFileSync(path.join(root, "p.html"), '<link rel="stylesheet" href="s.css">'); fs.writeFileSync(path.join(root, "s.css"), "a{}");
+  const fetchImpl = async (u) => { const p = new URL(u).searchParams.get("path"); const b = fs.readFileSync(p); const r = socketLike(b); if (p.endsWith(".html")) r.headers.set("content-type", "text/html"); return r; };
+  const bridge = filesBridge({ roots: { work: root }, writes: false }, 1, fetchImpl);
+  const http = (await import("node:http")).default;
+  const srv = http.createServer((req, res) => bridge(req, res, new URL(req.url, "http://x")));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r)); t.after(() => srv.close());
+  assert.equal(await (await fetch(`http://127.0.0.1:${srv.address().port}/api/studio/files/page/work/p.html`)).text(), "<style>a{}</style>");
+});
+
+test("attributes are read and rewritten at their own place: a src inside a title is never the img's src", async () => {
+  const { html } = await inlinePage(`<img title="tip src='wrong.png'" src="real.png">`, reader({ "real.png": "A", "wrong.png": "W" }));
+  assert.equal(html, `<img title="tip src='wrong.png'" src="${A}">`);
+});
+
+test("comments and script bodies are never rewritten; a script's closing tag may carry a space", async () => {
+  const page = `<!-- <img src="a.png"> --><script>const t = "<img src='a.png'>";</script ><img src="a.png">`;
+  const { html } = await inlinePage(page, reader({ "a.png": "A" }));
+  assert.equal(html, `<!-- <img src="a.png"> --><script>const t = "<img src='a.png'>";</script ><img src="${A}">`);
+});
+
+test("a long run of unclosed tags is read once, in linear time", () => {
+  const t0 = Date.now(); scanTags("<div ".repeat(200000)); assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms`);
+});
+
+test("every copy counts against what may be added: one file named many times can't multiply the page past INLINE_OUTPUT_MAX", async () => {
+  const big = new Uint8Array(INLINE_FILE_MAX - 1);
+  const { html } = await inlinePage(`<img src="a.png">`.repeat(1000), reader({ "a.png": big }));
+  assert.ok(html.length <= INLINE_OUTPUT_MAX + 1000 * 20, String(html.length));
+  assert.ok(html.includes('<img src="a.png">'), "past the bound, the rest stay references");
+});
+
+test("an alternate, disabled or integrity-pinned stylesheet stays a link; a deferred, async, module or pinned script stays external", async () => {
+  const r = reader({ "s.css": "a{}", "a.js": "x()" });
+  for (const tag of [`<link rel="alternate stylesheet" href="s.css">`, `<link rel="stylesheet" disabled href="s.css">`, `<link rel="stylesheet" href="s.css" integrity="sha384-x">`,
+    `<script defer src="a.js"></script>`, `<script async src="a.js"></script>`, `<script type="module" src="a.js"></script>`, `<script src="a.js" integrity="sha384-x"></script>`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.equal((await inlinePage(`<script src="a.js" data-x="1"></script>`, r)).html, `<script data-x="1">x()</script>`, "a classic script inlines, its other attributes kept");
+});
+
+test("a stylesheet's reference left as written is rebased onto the stylesheet's folder; an SVG reference with a fragment stays", async () => {
+  const { html } = await inlinePage(`<link rel="stylesheet" href="css/site.css">`, reader({ "css/site.css": "a{background:url(missing.png)} b{mask:url(icons.svg#m)}", "css/icons.svg": "<svg/>" }));
+  assert.equal(html, `<style>a{background:url("css/missing.png")} b{mask:url("css/icons.svg#m")}</style>`);
+});
+
+test("an img's style url() inlines; a srcset's data: URL keeps its comma; an entity in a kept URL is escaped once", async () => {
+  const r = reader({ "a.png": "A", "b.png": "A" });
+  assert.equal((await inlinePage(`<img style="background:url(a.png)">`, r)).html, `<img style="background:url(&quot;${A}&quot;)">`);
+  assert.deepEqual(srcsetCandidates("data:image/png;base64,AAAA 1x, b.png 2x"), [{ url: "data:image/png;base64,AAAA", desc: "1x" }, { url: "b.png", desc: "2x" }]);
+  assert.deepEqual(srcsetCandidates("a.png 1x,b.png 2x"), [{ url: "a.png", desc: "1x" }, { url: "b.png", desc: "2x" }]);
+  assert.equal((await inlinePage(`<img srcset="data:image/png;base64,AAAA 1x, b.png 2x">`, r)).html, `<img srcset="data:image/png;base64,AAAA 1x, ${A} 2x">`);
+  const kept = `<div style="background:url(https://cdn.example/a.png?x=1&amp;y=2), url(a.png)">`;
+  assert.equal((await inlinePage(kept, r)).html, `<div style="background:url(https://cdn.example/a.png?x=1&amp;y=2), url(&quot;${A}&quot;)">`);
+});
