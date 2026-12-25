@@ -222,7 +222,9 @@ configurations, as below; do not take the pin from a cached page summary.
 2. **Where it works.** Use a folder the goal or hand-off names (usually a clone of their repository), by its
    absolute path. When none is named and the work is new (nothing exists yet, as for most work the Advisor hands
    you), don't ask: make one for it, `$HOME/openrig-projects/<mission>` (its absolute path) with `mkdir -p` and `git init`,
-   and say where it is in your report ("Your team works in ~/openrig-projects/<mission>"). Ask only when the work changes something
+   and say where it is in your report ("Your team works in ~/openrig-projects/<mission>"). If that folder already exists and
+   isn't empty, don't use it: make `$HOME/openrig-projects/<mission>-2` (or the next free number) instead, so an earlier
+   project's files are never touched. Ask only when the work changes something
    that already exists and no folder is named: "Which folder holds <the project>?", in this pane if they're
    talking to you here, otherwise as a decision row on the work's row (see "A team's question for the person goes
    to Needs you"). Your own working directory is OpenRig's: the workspace's `kernel` folder (on an older install,
