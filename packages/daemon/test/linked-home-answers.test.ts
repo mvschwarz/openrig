@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
+import { InboxHandler } from "../src/domain/inbox-handler.js";
 import { LINKED_HOME_TAG, QueueRepository } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
@@ -236,6 +237,15 @@ describe("a linked computer takes its home's forwarded act for a person the home
       "X-OpenRig-Relay": "host-0b1d2e3f", "X-OpenRig-Provenance": "transport:v1" }, body: JSON.stringify({ ...forged, summary: "relayed" }) }, local);
     expect(relayed.status).toBe(201);
     expect(repo.list({ limit: 100 }).find((r) => r.summary === "relayed")?.tags).not.toContain(LINKED_HOME_TAG);
+    // An inbox drop and its absorb (the absorb creates inside its own transaction): the row is made, without the tag.
+    const inbox = new InboxHandler(db, bus, repo);
+    const dropped = inbox.drop({ destinationSession: "sam@external", senderSession: "rogue@team", body: "Ship it", tags: ["inbox-note", LINKED_HOME_TAG] });
+    const absorbed = await inbox.absorb(dropped.inboxId, "sam@external");
+    expect(repo.getById(absorbed.qitemId)?.tags).toEqual(["inbox-note"]);
+    // Any create inside a caller's transaction, likewise.
+    const within = db.transaction(() => repo.createWithinTransaction({ sourceSession: "rogue@team", destinationSession: "helper@team", body: "Within",
+      summary: "within", nudge: false, tags: ["work", LINKED_HOME_TAG] } as never))();
+    expect(repo.getById(within.qitemId)?.tags).toEqual(["work"]);
     // None of these rows is anyone's answer to the ask.
     expect(repo.answersForAsk(sams.qitemId)).toEqual([]);
   });

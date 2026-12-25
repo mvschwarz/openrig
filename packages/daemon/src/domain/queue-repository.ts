@@ -624,8 +624,8 @@ export const UNATTRIBUTED_ACTOR = "human@host";
 /** The tag on a human-answer row a person this linked computer's home vouched for made: their answer counts as theirs in the ask's
  *  history, with no local person record (admission was checked when it was made). */
 export const LINKED_HOME_TAG = "linked-home";
-/** Tags only OpenRig itself sets: no caller's tag of that name is stored on a row (create, handoff, add-tags; a pull or push creates
- *  through create), because the ask's history trusts them. The rest of the request is kept: the row is made, and the routes say the tag
+/** Tags only OpenRig itself sets: no caller's tag of that name is stored on a row (every create path, handoff, add-tags; a pull or push
+ *  creates through create, an inbox absorb inside its own transaction), because the ask's history trusts them. The rest of the request is kept: the row is made, and the routes say the tag
  *  wasn't stored (a collision is an accident, and refusing could lose a person's answer: a Slack route's own tags go into the answer it
  *  writes). createHumanAnswer adds linked-home itself, from the write contract's in-process `vouched` flag, through ALLOW_RESERVED_TAGS. */
 const RESERVED_TAGS: ReadonlySet<string> = new Set([LINKED_HOME_TAG]);
@@ -634,6 +634,10 @@ const ALLOW_RESERVED_TAGS = Symbol("openrig.allow-reserved-tags");
 /** A request's tags without OpenRig's own: the rest is stored as given. The row itself is always made (an answer isn't lost). */
 export function withoutReservedTags<T extends readonly string[] | null | undefined>(tags: T): T {
   return (Array.isArray(tags) ? tags.filter((t) => !RESERVED_TAGS.has(t)) : tags) as T;
+}
+/** A create's input without OpenRig's own tags, unless createHumanAnswer set them through ALLOW_RESERVED_TAGS (a symbol a spread keeps). */
+function withoutCallersReservedTags<T extends { tags?: readonly string[] | null }>(input: T): T {
+  return (input as { [ALLOW_RESERVED_TAGS]?: boolean })[ALLOW_RESERVED_TAGS] !== true && reservedTagsIn(input.tags).length ? { ...input, tags: withoutReservedTags(input.tags) } : input;
 }
 /** OpenRig's own tags a request named, which weren't stored: for the routes' advisory. */
 export const reservedTagsIn = (tags: unknown): string[] => (Array.isArray(tags) ? [...new Set(tags.filter((t): t is string => typeof t === "string" && RESERVED_TAGS.has(t)))] : []);
@@ -4296,7 +4300,7 @@ export class QueueRepository {
     /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
     parkWarning?: { code: "qitem_park_not_confirmed"; message: string };
   }> {
-    if ((input as { [ALLOW_RESERVED_TAGS]?: boolean })[ALLOW_RESERVED_TAGS] !== true && reservedTagsIn(input.tags).length) input = { ...input, tags: withoutReservedTags(input.tags) };
+    input = withoutCallersReservedTags(input);
     // FOUNDER ROOT INVARIANT (2026-08-27, supersedes 51-09 incr 4 / ruling cb19867f Q2):
     // a LOCAL write stores the bare transport identity — no self-host suffix inside one
     // instance. Host identity is added only at the cross-host forwarding boundary
@@ -4495,6 +4499,8 @@ export class QueueRepository {
     qitemId: string;
     persistedEvent: PersistedEvent;
   } {
+    // Every create path stores no caller's reserved tag: createWithinTransaction's callers (an inbox absorb, a handoff's staged row) too.
+    input = withoutCallersReservedTags(input);
     // OPR.0.4.4.19 FR-4/FR-5 — human-routed items require summary +
     // evidence_ref at the domain write path (the validateClosure pattern).
     // The validator is a no-op for non-human-routed items (BR-1).
