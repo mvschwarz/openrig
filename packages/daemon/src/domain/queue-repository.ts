@@ -511,6 +511,22 @@ function sameReminderApartFromTarget(prior: string, next: string, session: strin
   }
 }
 
+/** #4420: a blocked row's owed one-shot park timer, set to be re-armed for its new owner (QueueRepository.owedOneShot): the
+ *  timer, its spec there, the spec for the rows still waiting on it at the source (none to change: undefined), and the
+ *  failed occurrences to retire. */
+interface OwedOneShot { prior: WatchdogJob; spec: string; sourceSpec: string | undefined; retire: readonly string[] }
+
+/** What a row's park wake became when OpenRig moved the row with its wait (`keepWait`): `kept` (its blocker's wake, or a
+ *  repeating wait that follows the row where it is), `rearmed` (its one-shot, set again for the new owner with the same
+ *  deadline), `replaced` (it couldn't go as it was, for `reason`, so an ordinary one-shot for the new owner takes its place,
+ *  due at `dueAt`, or at once when that has passed), or `none` (it had no live wake, so what it waits on is what releases
+ *  it, as before). */
+export type KeptWake = { kind: "kept" | "rearmed" | "none" } | { kind: "replaced"; reason: string; dueAt: string };
+
+/** How a row's live park wake goes with it to a new owner (QueueRepository.keptWakePlan): what a `KeptWake` records. */
+type KeptWakePlan = { kind: "none" } | { kind: "blocker" } | { kind: "follows" } | { kind: "rearm"; owed: OwedOneShot }
+  | { kind: "replace"; reason: string; intervalSeconds: number; startedAt: string };
+
 /** The spec a park timer is re-armed with for `session`, or null when the rewrite would change anything but the target
  *  (sameReminderApartFromTarget). */
 function rearmedSpec(specYaml: string, session: string): string | null {
@@ -1122,6 +1138,14 @@ export interface QueueHandoffInput {
   writerRuntime?: string;
   /** As on create: a handoff to a person lands on Steering, and true also sends one Slack alert. */
   humanAlert?: boolean;
+  /** Internal: a blocked source's wait goes on at the successor, in this handoff's own transaction. The successor is made
+   *  blocked on the source's blocker, with this note, and the source's live park wake goes with it, never fewer than it had
+   *  (keptWakePlan): its blocker's wake; an owed one-shot re-armed for it at the same deadline, as a seat move re-arms one;
+   *  or, for any other live wake, an ordinary one-shot for the new owner due when that wake was. It gets no handoff wake
+   *  then: its blocker's close or its timer wakes it. A source that isn't blocked, whose blocker row has closed, or that
+   *  waits on a person (whose ask and answer are the source's: a row moved in place keeps them) is handed off as without
+   *  it. Set only by OpenRig's own moves (a network binding's carry), never taken from a request. */
+  keepWait?: { transitionNote: string };
 }
 
 /**
@@ -5087,10 +5111,36 @@ export class QueueRepository {
    *  after commit without being awaited, so a synchronous caller (an answer's close path) can hand a row on. Named in
    *  the slow-operation log, so a stall during a handoff is attributed to it. */
   private handoffNow(input: QueueHandoffInput): { closed: QueueItem; created: QueueItem } {
-    return runSyncSite("queue.handoff", () => this.handoffWithin(input));
+    return runSyncSite("queue.handoff", () => {
+      const done = this.handoffWithin(input);
+      // Inside a caller's notify envelope (an answer's close path), the events join it; otherwise they're notified now.
+      for (const event of done.events) {
+        if (!this.eventBus.registerPersistedWithinActiveEnvelope(event)) this.eventBus.notifySubscribers(event);
+      }
+      // Closure and successor are persisted. Delivery is separate and recoverable
+      // from the committed intent; a slow terminal must not hold the receipt.
+      if (done.wakeId) this.deliverWakeIntentAfterCommit(done.wakeId, input.wakeWindow === true);
+      return { closed: this.getByIdOrThrow(input.qitemId), created: this.getByIdOrThrow(done.createdId) };
+    });
   }
 
-  private handoffWithin(input: QueueHandoffInput): { closed: QueueItem; created: QueueItem } {
+  /** {@link handoff} inside the caller's own `db.transaction`, as updateWithinTransaction is: nothing is published here.
+   *  The caller notifies `persistedEvents` (notifyCommitted) and delivers `wakeIds` (deliverWakeIntentsAfterCommit) once its
+   *  transaction commits, so a handoff that is one write among several (a network binding's carry, which moves the work's
+   *  links with it) shows nothing until all of them have. `keptWake`: what the source's park wake became at the successor,
+   *  when `keepWait` kept its wait there. */
+  handoffWithinTransaction(input: QueueHandoffInput): { closed: QueueItem; created: QueueItem; persistedEvents: PersistedEvent[]; wakeIds: string[];
+    keptWake: KeptWake | null } {
+    return runSyncSite("queue.handoff", () => {
+      const done = this.handoffWithin(input);
+      return { closed: this.getByIdOrThrow(input.qitemId), created: this.getByIdOrThrow(done.createdId),
+        persistedEvents: done.events, wakeIds: done.wakeId ? [done.wakeId] : [], keptWake: done.keptWake };
+    });
+  }
+
+  /** The handoff's checks and its one transaction. What it publishes is its caller's: the events, and the successor's wake
+   *  when one was staged. */
+  private handoffWithin(input: QueueHandoffInput): { createdId: string; events: PersistedEvent[]; wakeId: string | null; keptWake: KeptWake | null } {
     this.assertNotFenced(input.qitemId);
     const source = this.getById(input.qitemId);
     if (!source) {
@@ -5136,8 +5186,23 @@ export class QueueRepository {
     }
 
     const events: Array<{ name: string; payload: import("./types.js").RigEvent }> = [];
+    // A kept wait (keepWait) stages no wake: its own wake goes with it (keptWakePlan).
+    let nudge = input.nudge;
+    let keptWake: KeptWake | null = null;
 
     const txn = this.db.transaction(() => {
+      // keepWait: the source's wait, read before the source leaves its park (which ends its timer below). A wait on a row
+      // that has closed is over, so the successor is pending then, as that row's close would have left it. So is one on a
+      // person: its ask, and the person's answer to it, are the source's (move such a row in place to keep them).
+      // A typed gate is never an item, even one whose id spells it, as update() reads it.
+      const blocker = input.keepWait && source.state === "blocked" && source.blockedOn && !isTypedGateBlocker(source.blockedOn)
+        ? this.getById(source.blockedOn) : undefined;
+      const kept: { blockedOn: string; plan: KeptWakePlan } | null =
+        input.keepWait && source.state === "blocked" && source.blockedOn && (!blocker || isBlockerLive(blocker.state))
+          && !this.isPersonAddress(source.blockedOn)
+          ? { blockedOn: source.blockedOn, plan: this.keptWakePlan(source.qitemId, input.toSession, newId, false) }
+          : null;
+      if (kept) nudge = false;
       this.db
         .prepare(
           `UPDATE queue_items
@@ -5212,11 +5277,29 @@ export class QueueRepository {
         ownerNotificationLevel: successorNotification?.level,
       });
 
+      // The kept wait, on the successor: the same blocker, logged as a park logs the blocker it leaves in force, and the wake
+      // that ends it (applyKeptWake): never fewer than the source's park had.
+      if (kept) {
+        this.db.prepare("UPDATE queue_items SET state = 'blocked', blocked_on = ?, ts_updated = ? WHERE qitem_id = ?").run(kept.blockedOn, ts, newId);
+        const park = this.transitionLog.append({
+          qitemId: newId,
+          state: "blocked",
+          actorSession: input.fromSession,
+          transitionNote: input.keepWait!.transitionNote,
+          closureTarget: kept.blockedOn,
+          identityProvenance: input.identityProvenance ?? null,
+          identityPrincipal: input.identityPrincipal ?? null,
+          writerRuntime: input.writerRuntime,
+        });
+        keptWake = this.applyKeptWake(kept.plan, { qitemId: newId, blockedOn: kept.blockedOn, transitionId: park.transitionId,
+          destination: input.toSession, actor: input.fromSession, retireReason: `handed off to ${newId}: the wake is re-armed for ${input.toSession}`, ts });
+      }
+
       // W1-a: the durable wake intent joins the SAME transaction as the close +
       // successor create. If this (or anything above) throws, the whole act rolls
       // back — one act or none. A recipient's full held-message quota is the one
       // exception: the successor records its wake as not retained (#2430).
-      this.stageHandoffWake(newId, input.fromSession, input.toSession, sideEffectProvenance(input.identityProvenance), input.nudge);
+      this.stageHandoffWake(newId, input.fromSession, input.toSession, sideEffectProvenance(input.identityProvenance), nudge);
 
       const handoffEvent = this.eventBus.persistWithinTransaction({
         type: "queue.handed_off",
@@ -5252,27 +5335,25 @@ export class QueueRepository {
         ...gatesOfTags(tags),
       });
       events.push({ name: "queue.created", payload: createdEvent });
+      // The kept wait's event, stored after the creation as it's published, so a client replaying by sequence sees the
+      // successor made, then waiting.
+      if (kept) {
+        events.push({ name: "queue.updated", payload: this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: newId,
+          fromState: "pending", toState: "blocked", closureReason: null, closureTarget: null, actorSession: input.fromSession, summary: input.summary ?? null }) });
+      }
 
       // W1-c: the seam guard — the LAST statement in the terminal txn. A close
       // that intended a wake cannot commit without its durable intent; a throw
       // here rolls the whole act back at the seam.
-      this.assertTerminalClosureHasIntent(source.qitemId, newId, input.nudge);
+      this.assertTerminalClosureHasIntent(source.qitemId, newId, nudge);
     });
 
     txn();
-    // Inside a caller's notify envelope (an answer's close path), the events join it; otherwise they're notified now.
-    for (const e of events) {
-      const event = e.payload as import("./types.js").PersistedEvent;
-      if (!this.eventBus.registerPersistedWithinActiveEnvelope(event)) this.eventBus.notifySubscribers(event);
-    }
-
-    // Closure and successor are persisted. Delivery is separate and recoverable
-    // from the committed intent; a slow terminal must not hold the receipt.
-    if (input.nudge !== false) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${newId}`, input.wakeWindow === true);
-
     return {
-      closed: this.getByIdOrThrow(source.qitemId),
-      created: this.getByIdOrThrow(newId),
+      createdId: newId,
+      events: events.map((e) => e.payload as PersistedEvent),
+      wakeId: nudge !== false ? `${WAKE_INTENT_PREFIX}${newId}` : null,
+      keptWake,
     };
   }
 
@@ -6626,19 +6707,6 @@ export class QueueRepository {
       });
       parkWake = { kind: "timer", ref: job.jobId };
     } else if (input.wakeAfterSeconds != null) {
-      const job = jobsRepo.register({
-        policy: "periodic-reminder",
-        specYaml: [
-          "policy: periodic-reminder",
-          "target:",
-          `  session: ${JSON.stringify(qitem.destinationSession)}`,
-          `message: ${JSON.stringify(input.wakeMessage ?? defaultParkWakeMessage(qitem.qitemId))}`,
-          "",
-        ].join("\n"),
-        targetSession: qitem.destinationSession,
-        intervalSeconds: input.wakeAfterSeconds,
-        registeredBySession: input.actorSession,
-      });
       // OPR.0.5.8.1 S1 — start the interval at registration for EVERY explicit
       // `--wake-after` timer, not only provider-limit ones.
       //
@@ -6646,9 +6714,11 @@ export class QueueRepository {
       // as due immediately, so an unseeded timer fired on the scheduler's first
       // pass: measured at 0.69s for a requested 20m and 0.77s for a requested 2h.
       // Since #801/#860 a never-evaluated periodic reminder measures its first
-      // interval from registration on its own, so this seed now sets the same
-      // start explicitly; it also gives the row's wake a real "last check" time.
-      jobsRepo.recordEvaluation(job.jobId, job.registeredAt, false);
+      // interval from registration on its own, so this seed (armParkTimer's, with no
+      // start given) now sets the same start explicitly; it also gives the row's
+      // wake a real "last check" time.
+      const job = this.armParkTimer({ qitemId: qitem.qitemId, owner: qitem.destinationSession, intervalSeconds: input.wakeAfterSeconds,
+        actor: input.actorSession, message: input.wakeMessage });
       parkWake = { kind: "timer", ref: job.jobId };
     } else if (input.state === "blocked" && effectiveBlockedOn && effectiveBlockedOn !== input.qitemId && !isHumanPark && !isTypedGateBlocker(effectiveBlockedOn)
       && (effectiveBlockedOn.startsWith("qitem-") || isBlockerLive(this.getById(effectiveBlockedOn)?.state ?? ""))) {
@@ -8282,6 +8352,21 @@ export class QueueRepository {
     };
   }
 
+  /** getById for many rows at once: one select and one listing projection for all of them, so a caller that would read
+   *  rows one by one doesn't pay the projection's reads once per row. Each value is what getById returns for that id;
+   *  an id with no row is left out. */
+  getByIds(qitemIds: readonly string[], opts?: { waiting?: boolean }): Map<string, QueueItem> {
+    const items = new Map<string, QueueItem>();
+    if (qitemIds.length === 0) return items;
+    const rows = this.db
+      .prepare("SELECT * FROM queue_items WHERE qitem_id IN (SELECT value FROM json_each(?))")
+      .all(JSON.stringify([...new Set(qitemIds)])) as QueueItemRow[];
+    for (const item of this.projectRows(rows, opts?.waiting !== false)) {
+      items.set(item.qitemId, { ...item, ...(item.replyTo ? { replyToFallback: this.replyToFallbackFor(item.qitemId) } : {}) });
+    }
+    return items;
+  }
+
   /** #96 — the thread choice the daemon recorded before this replyTo update's first post;
    *  null = not yet chosen. Only an in-process daemon write counts: any HTTP write carries an
    *  identity provenance (and its actor is caller-asserted), so a note from there could forge
@@ -9637,6 +9722,21 @@ export class QueueRepository {
     return this.getByIdOrThrow(qitemId);
   }
 
+  /** routeToFallback for OpenRig's own move of a row with its wait (a network binding's carry): a blocked row's park wake
+   *  goes with it to the new destination, never fewer than it had (keptWakePlan): a blocker's wake and a repeating wait
+   *  follow the row; an owed one-shot is re-armed there with the same deadline, as a seat move re-arms one; any other live
+   *  wake is replaced by an ordinary one-shot there, due when it was. `keptWake` says which. The move's reason is recorded
+   *  on its transition only, never in the row's resolution: that stays its closer's answer. */
+  routeToFallbackKeepingWait(qitemId: string, fallbackDestination: string, reason: string, opts: { expectState?: string } = {}):
+    { item: QueueItem; keptWake: KeptWake | null } {
+    this.fallbackPreconditions(qitemId, opts);
+    const ts = new Date().toISOString();
+    const result = this.db.transaction(() => this.fallbackInTransaction(qitemId, fallbackDestination, reason, { ...opts, keepWait: true }, ts))();
+    this.eventBus.notifySubscribers(result.event);
+    if (result.wakeId) this.deliverWakeIntentAfterCommit(result.wakeId);
+    return { item: this.getByIdOrThrow(qitemId), keptWake: result.keptWake };
+  }
+
   /** The checks routeToFallback makes before its transaction: a fenced row, an invalid expected state, a wake with no store. */
   private fallbackPreconditions(qitemId: string, opts: { expectState?: string; wake?: boolean }): void {
     this.assertNotFenced(qitemId);
@@ -9661,10 +9761,12 @@ export class QueueRepository {
     qitemId: string,
     fallbackDestination: string,
     reason: string,
-    opts: { expectState?: string; expectDestination?: string; expectAddresses?: ReadonlySet<string>; wake?: boolean },
+    opts: { expectState?: string; expectDestination?: string; expectAddresses?: ReadonlySet<string>; wake?: boolean; keepWait?: boolean },
     ts: string,
-  ): { event: PersistedEvent; wakeId: string | null; transitionId: number; wake: "staged" | "not_retained" | "none"; wakeIdTaken: boolean } {
+  ): { event: PersistedEvent; wakeId: string | null; transitionId: number; wake: "staged" | "not_retained" | "none"; wakeIdTaken: boolean;
+    keptWake: KeptWake | null } {
     let wakeId: string | null = null;
+    let keptWake: KeptWake | null = null;
     let wake: "staged" | "not_retained" | "none" = "none";
     let wakeIdTaken = false;
     {
@@ -9709,7 +9811,13 @@ export class QueueRepository {
       const fallbackLine = `fallback: ${reason}`;
       const start = qitem.resolution ? this.fallbackLineStart(qitemId, qitem.resolution) : null;
       const kept = qitem.resolution && start !== null ? qitem.resolution.slice(0, Math.max(0, start - 1)) : qitem.resolution;
-      const nextResolution = kept ? `${kept}\n${fallbackLine}` : fallbackLine;
+      // OpenRig's own move with the row's wait (keepWait, a network binding's carry) writes no line here: its reason is on
+      // the reroute's transition below. The field stays what the row's closer answers, which for work the network sent is
+      // the result its requester gets (closingWords), so no local seat or command reaches them.
+      const nextResolution = opts.keepWait ? (qitem.resolution ?? null) : kept ? `${kept}\n${fallbackLine}` : fallbackLine;
+      // keepWait: how the row's park wake goes with it, read while the row is still parked where it was, before the reroute
+      // ends its timer below.
+      const plan = opts.keepWait && qitem.state === "blocked" ? this.keptWakePlan(qitemId, fallbackDestination, qitemId, true) : null;
 
       this.db
         .prepare(
@@ -9735,6 +9843,10 @@ export class QueueRepository {
         transitionNote: `fallback-routed: ${originalDestination} → ${fallbackDestination} (${reason})`,
         closureTarget: qitem.state === "in-progress" ? this.retainedClaimBlocker(qitemId) : undefined,
       });
+      if (plan) {
+        keptWake = this.applyKeptWake(plan, { qitemId, blockedOn: qitem.blockedOn ?? "", transitionId: transition.transitionId,
+          destination: fallbackDestination, actor: FALLBACK_ACTOR, retireReason: `${reason}: the wake is re-armed for ${fallbackDestination}`, ts });
+      }
 
       // The row keeps its id, so the wake is keyed on this reroute's transition rather than on the row. The wake its
       // create staged for the old destination stays where it is and is not delivered, since the row no longer waits
@@ -9794,7 +9906,7 @@ export class QueueRepository {
         rerouteDestination: fallbackDestination,
         reason,
       });
-      return { event, wakeId, transitionId: transition.transitionId, wake, wakeIdTaken };
+      return { event, wakeId, transitionId: transition.transitionId, wake, wakeIdTaken, keptWake };
     }
   }
 
@@ -10436,26 +10548,148 @@ export class QueueRepository {
     if (member.state === "in-progress") outcome.reconcile = seatMoveReconcileText(input.sourceSession, member.qitemId);
     if (now.action.wake === "rearm_one_shot" && priorJob) {
       const owed = now.action.retireOccurrences ?? [];
-      const retire = this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'retired', retired_at = ?, retired_by = ?, retirement_reason = ?
-        WHERE outbox_id = ? AND delivery_state = 'failed'`);
-      for (const id of owed) retire.run(ts, SEAT_MOVE_ACTOR, `move ${input.moveId}: the wake is re-armed for ${input.destinationSession}`, id);
       if (owed.length > 0) outcome.retiredOccurrences = owed;
-      const job = jobs.register({
-        policy: "periodic-reminder",
-        specYaml: rearmSpec!,
-        targetSession: input.destinationSession,
-        intervalSeconds: priorJob.intervalSeconds,
-        registeredBySession: SEAT_MOVE_ACTOR,
-      });
-      // The same deadline: the old timer's start, with its interval. A deadline already passed is due once, on the next pass.
-      jobs.recordEvaluation(job.jobId, priorJob.lastEvaluationAt ?? priorJob.registeredAt, false);
-      this.wakeRepo.record({ transitionId: core.transitionId, qitemId: member.qitemId, phase: "armed", kind: "timer", ref: job.jobId, deliveryStatus: null });
+      const jobId = this.rearmOneShot({ prior: priorJob, spec: rearmSpec!, sourceSpec: sourceSpec ?? undefined, retire: owed },
+        { qitemId: member.qitemId, transitionId: core.transitionId, destination: input.destinationSession, actor: SEAT_MOVE_ACTOR,
+          retireReason: `move ${input.moveId}: the wake is re-armed for ${input.destinationSession}`, ts }, jobs);
       outcome.wake = "one_shot_rearmed";
-      outcome.rearmedJobId = job.jobId;
+      outcome.rearmedJobId = jobId;
       outcome.replacedJobId = priorJob.jobId;
-      if (sourceSpec) jobs.updateSchedule(priorJob.jobId, sourceSpec, priorJob.intervalSeconds, priorJob.lastEvaluationAt);
     }
     return outcome;
+  }
+
+  /** #4420: a blocked row's park timer as a seat move would re-arm it for `destination` (its `rearm_one_shot`,
+   *  seatMoveMemberFacts), read while the row is still parked where it was: the timer, its spec for `destination`, the spec
+   *  for the rows that still wait on it at the source, and the failed occurrences to retire. `wakes` is the row the new
+   *  timer wakes (a handoff's successor): a default reminder that named this row names that one. Null when a seat move
+   *  wouldn't re-arm it (no owed one-shot, one on its way, a repeating wait, an attached watchdog) or its spec can't be
+   *  set for that seat and row without changing anything else. A move that keeps a row's wait (routeToFallback and
+   *  handoff `keepWait`) re-arms it as a seat move does, with rearmOneShot. */
+  private owedOneShot(qitemId: string, destination: string, wakes = qitemId): OwedOneShot | null {
+    const facts = this.seatMoveMemberFacts(qitemId);
+    const action = facts?.action;
+    if (!facts?.wake || facts.wake.kind !== "timer" || action?.kind !== "move" || action.wake !== "rearm_one_shot") return null;
+    const prior = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(facts.wake.ref);
+    if (!prior) return null;
+    const retargeted = rearmedSpec(prior.specYaml, destination);
+    const spec = retargeted && wakes !== qitemId && reminderMessageOf(prior.specYaml) === defaultParkWakeMessage(qitemId)
+      ? renamedReminderSpec(retargeted, defaultParkWakeMessage(wakes), destination) : retargeted;
+    const sourceSpec = this.sharedReminderRename(prior, qitemId);
+    if (!spec || sourceSpec === null) return null;
+    return { prior, spec, sourceSpec, retire: action.retireOccurrences ?? [] };
+  }
+
+  /** How a blocked row's park wake goes with it to `destination` when OpenRig moves the row with its wait (keepWait), read
+   *  while the row is still parked where it was. Never fewer wakes than it had: a blocker's wake follows (a handoff's
+   *  successor gets its own); a repeating wait follows a row moved in place, since it reads the row's owner at delivery; an
+   *  owed one-shot is re-armed (owedOneShot). Any other live wake (a one-shot already on its way or held for the old owner, a
+   *  spec or shared reminder that can't be set for `destination`, an attached watchdog, a repeating wait that names the row
+   *  a handoff closes) is replaced by an ordinary one-shot for `destination`, due when that wake was next due. So is a wake
+   *  that fired for the old owner and wasn't taken up there (`unconsumed`, the wake reader's word for it): it went to the
+   *  old owner, so the new one's is due at once. A row with no live or unconsumed wake keeps none: what it waits on releases
+   *  it, as before. `wakes` is the row the new owner's wake is for. */
+  private keptWakePlan(qitemId: string, destination: string, wakes: string, inPlace: boolean): KeptWakePlan {
+    const wake = this.wakeRepo.getStatus(qitemId);
+    if (!wake || (!wake.live && !wake.unconsumed)) return { kind: "none" };
+    if (wake.kind === "blocker") return inPlace ? { kind: "follows" } : { kind: "blocker" };
+    const job = (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).getById(wake.ref);
+    if (!job) return { kind: "none" };
+    const repeating = wake.kind === "timer" && isQueueWait(job.specYaml);
+    if (repeating && inPlace) return { kind: "follows" };
+    const owed = wake.kind === "timer" && !repeating ? this.owedOneShot(qitemId, destination, wakes) : null;
+    if (owed) return { kind: "rearm", owed };
+    const owner = this.getById(qitemId)?.destinationSession ?? "its seat";
+    // An occurrence of the timer already under way to the old owner (as seatMoveMemberFacts reads it): it stays addressed there.
+    const occurrence = wake.kind === "timer" && wake.phase === "armed" && this.hasOutboxTable() ? (this.db.prepare(
+      `SELECT delivery_state AS state FROM outbox_entries WHERE audit_pointer = ? AND substr(outbox_id, 1, 20) = 'watchdog-occurrence-'
+         AND delivery_state IN ('pending', 'sending', 'indeterminate', 'retained', 'delivered') LIMIT 1`).get(job.jobId) as { state: string } | undefined)?.state : undefined;
+    const held = wake.phase === "fired" ? wake.deliveryStatus === "retained" : occurrence === "retained";
+    const reason = wake.kind === "watchdog" ? `the watchdog ${job.jobId} attached to it stays with its own target`
+      : repeating ? `its repeating wait ${job.jobId} is set for ${qitemId}`
+      : held ? `its timer ${job.jobId} fired, and its wake is held for ${owner}`
+      : wake.phase === "fired" ? `its timer ${job.jobId} fired and its wake went to ${owner} (${wake.deliveryStatus ?? "delivery not known"}), where nothing took it up`
+      : occurrence ? `its timer ${job.jobId} fired, and its wake is on its way to ${owner}`
+      : `its timer ${job.jobId} can't be set for ${destination} as it is`;
+    // Due when it was next due: one that fired already is due again at once (at the fire, or now when the fire's time isn't
+    // on the job); any other when the scheduler would next run it (nextDueAt: on the scan interval when the job has one,
+    // and now when it is due now, as a watchdog that has never run is). The new timer keeps the job's own interval, which
+    // registration checked (a scan interval can be 0 or a fraction, which a timer can't take), counted back from that due
+    // time. A due time no date can hold leaves the job's own interval from its last run. A start on the epoch, which the
+    // scheduler reads as due now, moves a millisecond on.
+    const due = wake.phase === "fired" ? Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now())
+      : nextJobDueAt(job) ?? Date.now();
+    // A due time past any date is checked first: one interval back from it can be a date, but the timer's due (that start
+    // plus the interval) can't, and saying it would stop the move.
+    const started = Number.isNaN(new Date(due).getTime()) ? new Date(NaN) : new Date(due - job.intervalSeconds * 1000);
+    const startedAt = Number.isNaN(started.getTime()) ? job.lastEvaluationAt ?? job.registeredAt : new Date(started.getTime() || 1).toISOString();
+    return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
+  }
+
+  /** A keptWakePlan's writes, on the transition that moved the row (inside the move's transaction), and what they made of
+   *  the wake. `qitemId` is the row the wake is for now; `blockedOn`, its blocker. */
+  private applyKeptWake(plan: KeptWakePlan, at: { qitemId: string; blockedOn: string; transitionId: number; destination: string; actor: string;
+    retireReason: string; ts: string }): KeptWake {
+    if (plan.kind === "none") return { kind: "none" };
+    if (plan.kind === "follows") return { kind: "kept" };
+    if (plan.kind === "blocker") {
+      this.wakeRepo.record({ transitionId: at.transitionId, qitemId: at.qitemId, phase: "armed", kind: "blocker", ref: at.blockedOn, deliveryStatus: null });
+      return { kind: "kept" };
+    }
+    if (plan.kind === "rearm") {
+      this.rearmOneShot(plan.owed, at);
+      return { kind: "rearmed" };
+    }
+    const job = this.armParkTimer({ qitemId: at.qitemId, owner: at.destination, intervalSeconds: plan.intervalSeconds, actor: at.actor, startedAt: plan.startedAt });
+    this.wakeRepo.record({ transitionId: at.transitionId, qitemId: at.qitemId, phase: "armed", kind: "timer", ref: job.jobId, deliveryStatus: null });
+    return { kind: "replaced", reason: plan.reason, dueAt: new Date(Date.parse(plan.startedAt) + plan.intervalSeconds * 1000).toISOString() };
+  }
+
+  /** An ordinary `--wake-after` park timer for `owner` about `qitemId`: a periodic-reminder job with the default reminder (or
+   *  `message`), its interval counted from `startedAt`, else from its registration. The caller records it as the row's wake. */
+  private armParkTimer(input: { qitemId: string; owner: string; intervalSeconds: number; actor: string; message?: string; startedAt?: string }): WatchdogJob {
+    const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
+    const job = jobs.register({
+      policy: "periodic-reminder",
+      specYaml: [
+        "policy: periodic-reminder",
+        "target:",
+        `  session: ${JSON.stringify(input.owner)}`,
+        `message: ${JSON.stringify(input.message ?? defaultParkWakeMessage(input.qitemId))}`,
+        "",
+      ].join("\n"),
+      targetSession: input.owner,
+      intervalSeconds: input.intervalSeconds,
+      registeredBySession: input.actor,
+    });
+    jobs.recordEvaluation(job.jobId, input.startedAt ?? job.registeredAt, false);
+    return job;
+  }
+
+  /** #4420: re-arms an owed one-shot park timer for the row's new owner with the same deadline, on the transition that
+   *  moved the row: the failed occurrences it still owed are retired first, so they can't also reach the source; the new
+   *  timer wakes `qitemId`; and the timer left at the source for other rows names the rows it still wakes. Inside the
+   *  move's transaction. Returns the new timer's job id. */
+  private rearmOneShot(owed: OwedOneShot,
+    at: { qitemId: string; transitionId: number; destination: string; actor: string; retireReason: string; ts: string },
+    jobs: WatchdogJobsRepository = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)): string {
+    if (owed.retire.length > 0) {
+      const retire = this.db.prepare(`UPDATE outbox_entries SET delivery_state = 'retired', retired_at = ?, retired_by = ?, retirement_reason = ?
+        WHERE outbox_id = ? AND delivery_state = 'failed'`);
+      for (const id of owed.retire) retire.run(at.ts, at.actor, at.retireReason, id);
+    }
+    const job = jobs.register({
+      policy: "periodic-reminder",
+      specYaml: owed.spec,
+      targetSession: at.destination,
+      intervalSeconds: owed.prior.intervalSeconds,
+      registeredBySession: at.actor,
+    });
+    // The same deadline: the old timer's start, with its interval. A deadline already passed is due once, on the next pass.
+    jobs.recordEvaluation(job.jobId, owed.prior.lastEvaluationAt ?? owed.prior.registeredAt, false);
+    this.wakeRepo.record({ transitionId: at.transitionId, qitemId: at.qitemId, phase: "armed", kind: "timer", ref: job.jobId, deliveryStatus: null });
+    if (owed.sourceSpec) jobs.updateSchedule(owed.prior.jobId, owed.sourceSpec, owed.prior.intervalSeconds, owed.prior.lastEvaluationAt);
+    return job.jobId;
   }
 
   /** A one-shot that other blocked rows still wait on stays at the source for them. Its default reminder named the

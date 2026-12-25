@@ -55,14 +55,14 @@ describe("existence and state reads skip the waiting projection", () => {
     repo.update({ qitemId: row.qitemId, actorSession: "orch-lead@r", state: "blocked", blockedOn: "human-founder@kernel",
       summary: "Choose", evidenceRef: "/proof/1.md", transitionNote: "parked" });
     const ports = makeQueuePorts(repo, { loadHumanRegistry: registry } as never);
-    const getById = vi.spyOn(repo, "getById");
+    const getByIds = vi.spyOn(repo, "getByIds");
 
     const alerts = await ports.listHumanAlerts({ minimumLevel: "NOTICE" });
     const alert = alerts.find((a) => a.qitemId === row.qitemId);
     expect(alert, "the row is a human alert").toBeDefined();
     // Projected to the person it asks, as before.
     expect(alert).toMatchObject({ qitemId: row.qitemId, destinationSession: "human-founder@external", summary: "Choose" });
-    const episodeReads = getById.mock.calls.filter(([qitemId]) => qitemId === row.qitemId);
+    const episodeReads = getByIds.mock.calls.filter(([qitemIds]) => qitemIds.includes(row.qitemId));
     expect(episodeReads.length).toBeGreaterThan(0);
     expect(episodeReads.every(([, opts]) => opts?.waiting === false)).toBe(true);
   });
