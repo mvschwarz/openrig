@@ -113,8 +113,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     If your app refuses that run (Claude Code's auto mode can refuse a plugin install), tell them what it refused and
     why, and let them choose: add the plugin themselves on their app's own plugin screen, if it has one (in Claude Code,
     `/plugin`: its **Marketplaces** tab adds the folder `<plugins>/openrig`, then they install `openrig` from it), or
-    leave it out for now, so the team's questions won't come in by themselves and you check at each turn (SKILL.md step
-    2). Don't retry it another way. The shell install reports one option not yet set: that's the seat for the MCP tools,
+    leave it out for now: then the team's questions reach you only through the running wait (SKILL.md step 2), when
+    your app wakes you as it ends, and otherwise at your check each turn. Don't retry it another way. If they leave it
+    out, skip the reload and the active check below and go on with the wait and those checks. The shell install reports one option not yet set: that's the seat for the MCP tools,
     which this route leaves blank, so don't ask the person to set it. **Installed this way, the plugin does nothing in
     this conversation until the person types `/reload-plugins`** (you can't run it) or starts a new session. Ask for the
     reload: it keeps this conversation, and the hooks wake only the conversation that handed the work over.
@@ -126,9 +127,10 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     there, tell the person it's on.
   - **If they aren't there:** when your tool search says the `plugin:openrig:openrig` server failed to connect, the
     plugin did load, so don't ask again: say its tools didn't start, and check that `rig` resolves (above). Otherwise
-    say plainly that the plugin isn't active yet, so the team's questions won't come in by themselves. If what's missing
-    is the reload or their message, ask for it once more, the same way; after a native command that answered with an
-    error, use the shell install instead of asking for the command again. If it's still not active after that, say so
+    say plainly that the plugin isn't active yet, so the team's questions come in only through the running wait (SKILL.md
+    step 2), or at your check each turn. If what's missing is the reload or their message, ask for it once more, the same
+    way; after a native command that answered with an error, use the shell install instead of asking for the command
+    again, unless the shell install was refused (above). If it's still not active after that, say so
     and check at each turn (SKILL.md step 2).
   - **Active means the plugin loaded,** not that a question from the team has arrived: keep the wait running while
     work is open (SKILL.md step 2).
