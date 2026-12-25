@@ -111,8 +111,9 @@ export function sentence(s, r, named = false, nm = nameOf) {
     case "claim": return { cls: "r claim", text: html`${F(s.to ?? r?.to)} claimed ${t}.` };
     case "back": return { cls: "back", text: html`${named ? "It" : t} <b class="t">went back</b> to waiting${r?.to ? html` for ${A(r.to)}` : nothing}.` };
     case "pass": return { cls: "back", text: html`${F(s.from)} handed ${t} on to ${A(s.to)}.` };
-    // Whoever answered is named (answer attribution stays with them); "You" only for the viewer, or where the page knows no viewer at all.
-    case "answer": return { cls: "answer", text: html`<b class="t">${capital(s.by ? nm(s.by) : "you")} answered</b> ${t}.` };
+    // Whoever answered is named (answer attribution stays with them); "You" only for the viewer. A step that doesn't say who answered (an
+    // older log) credits nobody: "Answered".
+    case "answer": return { cls: "answer", text: s.by ? html`<b class="t">${capital(nm(s.by))} answered</b> ${t}.` : html`<b class="t">Answered</b> ${t}.` };
     case "file": return { cls: "done", text: html`${named ? "It" : t} <b class="t">was filed</b> in ${s.mission ?? r?.mission ?? "its mission"}${s.slice ? html` › ${s.slice}` : nothing}.` };
     case "done": return { cls: "done", text: html`${F(s.by ?? r?.to)} <b class="t">${s.how === "done" ? "finished" : s.how}</b> ${t}.` };
     case "message": return { cls: "r message", text: html`${F(s.from)} shared a message with the team.` };

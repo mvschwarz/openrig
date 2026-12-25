@@ -164,3 +164,11 @@ test("an answer typed at the terminal: someone at the terminal, or you on a mach
   assert.match(line({ k: "ask", from: "rosa@external", to: "lead@ops" }, rosa), /^You asked lead: /);
   assert.match(line({ k: "claim", to: "dev-build@ops" }, rosa), /^dev-build claimed /);
 });
+
+test("an answer whose step doesn't say who answered reads a neutral Answered, never You", async () => {
+  const { liveWho, feedNames } = await import("../web/places/work/live.mjs");
+  const text = (s, nm) => toHtml(sentence(s, { title: "Pick a date" }, false, nm).text).replace(/<[^>]*>/g, "");
+  for (const nm of [feedNames([], liveWho({ known: true, address: "rosa@external" }, { "rosa@external": "Rosa" })), feedNames([], liveWho({ known: false })), nameOf])
+    assert.equal(text({ k: "answer" }, nm), "Answered “Pick a date”.", "no by: nobody is credited");
+  assert.match(text({ k: "answer", by: "rosa@external" }, feedNames([], liveWho({ known: true, address: "rosa@external" }))), /^You answered /, "the viewer's own still says You");
+});
