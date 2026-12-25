@@ -536,7 +536,8 @@ configurations, as below; do not take the pin from a cached page summary.
 9. **Hand the goal to the team's lead.** Once the lead's `startupStatus` is
    `ready`, give it the person's goal in their own words, with the folder, as
    a queue row (`rig queue create --destination <lead> --summary "<the goal in a sentence>" --body-file <file> --tags
-   project:<id>,mission:<id>,slice:<id>`) so it is durable and wakes the lead. The tags are the goal's mission and slice
+   project:<id>,mission:<id>,slice:<id>`) so it is durable and wakes the lead. Its summary is the title Work shows the
+   person: name the work in their words ("Pottery site: first version"), never "the user" or "the person". The tags are the goal's mission and slice
    (the Advisor names them with the goal; `rig scope mission ls` shows them) and its project: Studio's Work shows the slice
    building and done by them, so a row without them leaves Work saying nothing has started. A row you create, this one or later work you give any team seat, says how its
    result comes back, because nothing else wakes you: end its body with "When it's done, hand this row back to me with

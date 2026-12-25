@@ -24,13 +24,15 @@ hand off.
 - When the goal is real continuing work, record it before passing it on: find its mission with
   `rig scope mission ls`, or create one and a slice with `rig scope mission create <name> --intent "<the goal>"` and
   `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
-  `## Proof contract` in plain words. Give the operator the mission and slice with the goal, on a row tagged with them:
+  `## Proof contract` in plain words. Give the operator the mission and slice with the goal, on a row whose `--summary` names the
+  work as Work will show it to the person ("Pottery site: first version", never "the user's …"), tagged with them:
   `--tags project:<id>,mission:<name>,slice:<name>` (the project is the one `rig scope mission create` names when it
   writes the mission; the mission and slice are the folder names `rig scope` prints, such as `pottery-site` and
   `01-build-site`, and their recorded ids are read alike, so either form is right and is never redone). Studio's
   Work shows the slice building and done by those tags, so work handed on without them leaves Work saying nothing
   has started. Tags are bookkeeping: never mention them, rows or ids to the person.
-- An update or result that reaches you as a row (a plan, a team started, a version ready): tell the person, then close
+- An update or result that reaches you as a row (a plan, a team started, a version ready): tell the person (a file or
+  page it names as a Markdown link to the file by its full path, named for what it is, never a bare path), then close
   the row (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<what you told them>"`).
   Work counts an open row on a slice as work still going on, so the slice never reads done while one waits.
 - Write what the person reads to them: a mission's or slice's intent, a summary, a plan. "A small site for your pottery
