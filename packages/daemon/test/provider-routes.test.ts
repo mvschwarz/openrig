@@ -406,6 +406,8 @@ describe("provider routes", () => {
         expect(inventory?.lifecycleState).toBe("recoverable");
       } else {
         expect(forecast).toMatchObject({snapshotId:snapshot.id,resumes:false,why:expect.stringContaining("stops for a decision")});
+        // The fresh-start step names the seat and the --reason `rig seat launch` requires, so it runs as written.
+        expect((forecast as { why: string }).why).toMatch(/rig seat launch '[^']+@[^']+' --fresh --reason "<why>"/);
         expect(inventory?.lifecycleState).toBe("detached");
       }
       // The same seat with no pod: only --snapshot-id restores it, and this snapshot recorded it absent, so no launch resumes
