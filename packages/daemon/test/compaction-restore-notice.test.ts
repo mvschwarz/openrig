@@ -681,6 +681,22 @@ describe("notices whose compaction debt ended without a delivery", () => {
     } finally { f.db.close(); }
   });
 
+  it("a cancel never re-closes a notice an owner reopened after closing it as canceled themselves", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one");
+      // The owner's own disposition: closes it as canceled, then changes their mind and reopens it.
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "canceled" });
+      await f.queue.update({ qitemId: restore, actorSession: "owner@demo", state: "pending", reopen: true,
+        transitionNote: "owner reopened: still needs a look" });
+      const beforeState = f.queue.getById(restore)!.state;
+      const beforeTransitions = f.queue.listTransitions(restore).length;
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "compaction_cancelled", attemptId: "one" });
+      expect(f.queue.getById(restore)!.state).toBe(beforeState);
+      expect(f.queue.listTransitions(restore)).toHaveLength(beforeTransitions);
+    } finally { f.db.close(); }
+  });
+
   it("r12 a conversation retirement closes only its notices without claiming a manual cancel", async () => {
     const f = await fixture();
     try {

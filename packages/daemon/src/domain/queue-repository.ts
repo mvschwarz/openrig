@@ -201,9 +201,9 @@ const OWED_HELD_SENDER_NOTICES_UNINDEXED_SQL = owedHeldSenderNoticesSql("outbox_
 const WAKE_NOT_RETAINED = "failed:wake not retained: ";
 
 import { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, isHandoffKeptState, isBlockerLive,
-  type QueueState } from "@openrig/work-rules/queue-states";
+  REOPEN_GUARDED_STATES, type QueueState } from "@openrig/work-rules/queue-states";
 export { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, HANDOFF_KEPT_STATES, isHandoffKeptState, ACTIVE_QUEUE_STATES,
-  isBlockerLive, type QueueState } from "@openrig/work-rules/queue-states";
+  isBlockerLive, REOPEN_GUARDED_STATES, type QueueState } from "@openrig/work-rules/queue-states";
 import { blockerReleasesWaiters, closureFieldsRefusal, CORE_CLAIM_POLICY, decideBlocker, decideBlockerClosed, decideClaim,
   decideCreate, reopenRefusal } from "@openrig/work-rules/queue-decisions";
 import { WORK_ITEM_COLUMNS, workItemOf, workItemOfRow, type WorkItemRow } from "./work-rules-item.js";

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type Database from "better-sqlite3";
 import { COMPACTION_RECORD_FILE, type ClaudeCompactionEnforcer, type CompactionDebtEnded, type PreparationFailure, type PreparationNoticeUnaddressed, type RestoreDeliveryFailure, type RestoreUptakeSettled, type RestoreUptakeUnknown } from "./claude-compaction-enforcer.js";
 import type { EventBus } from "./event-bus.js";
-import { isBlockerLive, isTerminalState, type QueueItem, type QueueRepository } from "./queue-repository.js";
+import { isBlockerLive, REOPEN_GUARDED_STATES, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { defaultResolveOrchestrator } from "./queue-owner.js";
 import { describeDefaultReceiver, resolveDefaultReceiver } from "./default-receiver.js";
 import { WorkflowHumanDestinationError, workflowHumanDestination } from "./workflow-human-destination.js";
@@ -198,7 +198,7 @@ function ownerReopened(queue: QueueRepository, qitemId: string): boolean {
   for (let i = 1; i < transitions.length; i++) {
     const previous = transitions[i - 1]!;
     const current = transitions[i]!;
-    if (isTerminalState(previous.state as QueueItem["state"]) && isBlockerLive(current.state as QueueItem["state"])
+    if ((REOPEN_GUARDED_STATES as readonly string[]).includes(previous.state) && isBlockerLive(current.state as QueueItem["state"])
       && current.actorSession !== "system:compaction") return true;
   }
   return false;
