@@ -179,10 +179,9 @@ rig network connect grok@research --hub <url> --token-file <file> --as grok@rese
   its network items stay waiting on the hub, and `rig network status` says why and what to do. Work it took, and answers
   to requests it made, before then are addressed to that name, so the queue gives them to the seat too. By that name,
   while the seat has no network binding of its own, `rig network disconnect` and a request find the seat, not the
-  member's binding, and say so: name the binding by its id. Disconnect the member's binding before you connect the seat
-  under that name, as `rig network status` says. A seat connected while the member's binding is still active takes the
-  member's own network requests: they go out through the seat's binding, as the seat, and their answers come back to
-  that name.
+  member's binding, and say so: name the binding by its id. Connecting the seat under that name is refused while the
+  member's binding is active (`member_binding_active`): disconnect the member's binding first, as `rig network status`
+  says. If whether that binding is active can't be read, the connect goes ahead.
 - **A rename is a disconnect and a new connect:** a member's binding isn't carried to another seat.
 - **Not yet:** a member doesn't join a network room, and `rig_whoami` doesn't show it its binding.
 

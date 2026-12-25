@@ -6424,6 +6424,41 @@ describe("network connector", () => {
       expect(memberBindings.find(b.id)).toMatchObject({ id: b.id, state: "active" });
     });
 
+    it("a local seat that took a connected member's name can't be connected under it while the member's binding is active: disconnect the member first", async () => {
+      const seat = "trip-planner@my-rig";
+      roster([{ seat }]);
+      const b = bindMember({ session: seat, hubSeat: `${seat}@${SELF}` });
+      const rigs = new RigRepository(db);
+      const rig = rigs.createRig("my-rig");
+      const pod = new PodRepository(db).createPod(rig.id, "trip", "trip").id;
+      const node = rigs.addNode(rig.id, "trip.planner", { runtime: "claude-code", podId: pod });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-trip-planner-2', ?, ?, 'running')").run(node.id, seat);
+      const connectSeat = () => memberBindings.create({ session: seat, hubUrl: "https://hub.example/mcp", hubSeat: `${seat}@${SELF}`, token: "tok-seat",
+        connection: "conn-seat", network: IDS.network });
+      expect(connectSeat).toThrow(expect.objectContaining({ code: "member_binding_active", status: 409,
+        message: `${seat} is also a hosted member's name here, and that member's network binding ${b.id} is active. Disconnect it first `
+          + `(rig network disconnect ${b.id}), then connect ${seat}.` }));
+      expect(memberBindings.ofSeat(seat)).toBeNull();
+      // With the member's binding gone, the seat connects under its name.
+      memberBindings.disconnect(b.id);
+      expect(connectSeat()).toMatchObject({ localSession: seat, nodeId: node.id, state: "active" });
+      // Unknown (the member's bindings can't be read just now): the connect proceeds, as before this stop.
+      const other = "trip-guide@my-rig";
+      roster([{ seat }, { seat: other }]);
+      bindMember({ session: other, hubSeat: `${other}@${SELF}`, connection: "conn-guide-member" });
+      const guide = rigs.addNode(rig.id, "trip.guide", { runtime: "claude-code", podId: pod });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-trip-guide', ?, ?, 'running')").run(guide.id, other);
+      const read = db.prepare.bind(db);
+      const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("hosted member's binding under a seat's name")) throw new Error("unreadable");
+        return read(sql);
+      }) as never);
+      try {
+        expect(memberBindings.create({ session: other, hubUrl: "https://hub.example/mcp", hubSeat: `${other}@${SELF}`, token: "tok-guide",
+          connection: "conn-guide-seat", network: IDS.network })).toMatchObject({ localSession: other, nodeId: guide.id, state: "active" });
+      } finally { spy.mockRestore(); }
+    });
+
     it("asks its requester: one question on the hub, the work waits on it with no separate waiting row, and the answer returns the work to it with a ring", async () => {
       // The released work's ring is a durable wake intent, which goes through the queue's outbox, as on a running daemon.
       memberRepo.attachOutbox(new OutboxHandler(db));

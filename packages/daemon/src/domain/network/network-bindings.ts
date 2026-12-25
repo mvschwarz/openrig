@@ -391,6 +391,19 @@ export class NetworkBindingStore {
     }
     const bound = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active'").get(nodeId) as { id: string } | undefined;
     if (bound) throw new NetworkBindingError("seat_already_connected", `${session} is already connected (${bound.id}). Disconnect it first.`, 409);
+    // A local seat under a hosted member's name while that member's binding is active: the member's own requests would go
+    // out through the seat's binding, as the seat. Only while that binding is known to be active; a read that fails proceeds.
+    if (nodeId !== memberKey(session)) {
+      let member: { id: string } | undefined;
+      try {
+        member = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active' /* a hosted member's binding under a seat's name */")
+          .get(memberKey(session)) as { id: string } | undefined;
+      } catch { member = undefined; }
+      if (member) {
+        throw new NetworkBindingError("member_binding_active", `${session} is also a hosted member's name here, and that member's network binding ${member.id} `
+          + `is active. Disconnect it first (rig network disconnect ${member.id}), then connect ${session}.`, 409);
+      }
+    }
     return { session, nodeId };
   }
 
