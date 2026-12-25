@@ -92,6 +92,7 @@ export async function handle(req, res, args) {
     // `reach` is the level the card starts on.
     if (!node.project && !node.mission && !qp.get("asker")) return json(res, 400, { ok: false, why: "Which work?" });
     const rf = await askReach(daemon, { ...node, asker: qp.get("asker") ?? "" });
+    if (rf.unread) return json(res, 200, { ok: true, names: {}, reaches: [], area: null, unread: true });
     if (!rf.area) return json(res, 200, { ok: true, names: rf.rig ? { rig: rf.rig } : {}, reaches: [], area: null, ...(rf.rig ? { reach: "rig" } : {}) });
     return json(res, 200, { ok: true, names: await nodeNames(cfg?.roots, rf.area), reaches: rf.reaches, reach: rf.reach, ...(rf.fromAsker ? { area: rf.area } : {}) });
   }

@@ -749,3 +749,24 @@ test("a kernel decision (a mission, no project) can be narrowed to its slice, wi
   assert.equal(reworded.code, 200, JSON.stringify(reworded.body));
   assert.deepEqual(JSON.parse(core.stream.find((s) => s.streamItemId === reworded.body.decision.id).body).scope, { mission: "m1-import", rig: "greystone" });
 });
+
+// A mission-only decision (a kernel's) never covers another project's mission that happens to share its id: unknown never reads wider.
+test("a mission-only scope doesn't cover a project's work with the same mission id", () => {
+  assert.equal(covers({ mission: "m1-import", rig: "kernel" }, { mission: "m1-import", slice: "s2", rig: "starter" }), true);
+  assert.equal(covers({ mission: "m1-import", rig: "kernel" }, { project: "importer", mission: "m1-import", slice: "s2", rig: "starter" }), false);
+});
+
+// An asker whose open rows can't be read gives no area and says so: the card offers no reach (never the whole rig), and the save is one-time.
+test("an untagged ask whose asker's rows can't be read: no reach offered, and a Standing Decide saves one-time", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const d0 = core.d;
+  const d = Object.assign(async (p) => String(p).startsWith("/api/queue/list?destinationSession=dev-review") ? { status: 503, body: null } : d0(p), d0);
+  const names = await call(decisions, d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.equal(names.code, 200);
+  assert.deepEqual(names.body, { ok: true, names: {}, reaches: [], area: null, unread: true });
+  const r = await decideInNeeds({ ...core, d }, cfg, { reach: "rig" });
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.kind, "one-time", "an unread area is never saved as the whole rig");
+});
