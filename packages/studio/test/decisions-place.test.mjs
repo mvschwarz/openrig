@@ -15,7 +15,7 @@ import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
-import { writeRecord } from "../server/places/lib/decisions.mjs";
+import { writeRecord, clip } from "../server/places/lib/decisions.mjs";
 import { createHost } from "../server/host.mjs";
 
 const dirs = [];
@@ -375,6 +375,29 @@ test("cited in: the citing agent's sentence is found in its own notes on the row
   assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]), [["dev-ci@greystone", "The job uses SQLite, per Importer database: SQLite."]]);
 });
 
+// In a walk, one agent that cited again on the same row filled Cited in with the same line 50 times, and pushed the other agents' citations
+// out of the newest 50.
+test("cited in: one entry per agent and row, at its latest citation; the rest counted are other citations, not repeats", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  for (let i = 0; i < 60; i++) core.cite(id, "dev-build@greystone", BUILD);
+  core.cite(id, "dev-review@greystone", BUILD);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.qitemId]), [["dev-review@greystone", REVIEW], ["dev-build@greystone", BUILD], ["dev-review@greystone", BUILD]]);
+  assert.equal(one.body.decision.citedMore, undefined, "nothing is hidden: three distinct citations");
+  assert.equal(one.body.decision.cited, 62, "the count is still every act");
+});
+
+test("cited in: a long sentence is cut at a word and marked, never mid-word", () => {
+  const long = `Following Importer database: SQLite, I ${"rewrote the fixtures, ".repeat(30)}and the noticeboard.`;
+  const out = clip(long);
+  assert.ok(out.length <= 400, String(out.length));
+  assert.match(out, / (rewrote|the|fixtures)…$/, out.slice(-30));
+  assert.equal(clip("Short, per Importer database: SQLite."), "Short, per Importer database: SQLite.");
+  assert.match(clip("x".repeat(500)), /^x{399}…$/, "one long word is cut at the limit");
+});
+
 test("a write that doesn't name the view it was made from is refused, like a stale one; nothing changes", async () => {
   const core = fakeCore(), cfg = cfgOf();
   const id = (await decideInNeeds(core, cfg)).body.decision.id;
@@ -685,4 +708,36 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   const shown = await call(decisions, core.d, cfg, { method: "POST", p: `/${id}/change`, body: { viewKey: "maya", decision: "SQLite.", kind: "standing", reach: "rig" } });
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
+});
+
+// On a local Studio the person who decides is the configured person's seat, or human@host when none is registered. The writer's own link
+// to the ask row is theirs, not an agent citing it, so Cited in and the count leave it out.
+for (const person of ["owner@shop", "human@host"]) {
+  test(`cited in: the person's own link to the ask row isn't a citation (decided as ${person})`, async () => {
+    const core = fakeCore(), cfg = cfgOf();
+    const w = await writeRecord(core.d, { title: "Pages: one file", decision: "One file.", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:40:00Z", source: ASK, project: "importer" }, person);
+    assert.equal(w.ok, true);
+    assert.deepEqual(core.actions.map((a) => a.readerSession), [person], "the writer linked the ask row");
+    core.cite(w.id, "dev-build@greystone", BUILD);
+    const one = await call(decisions, core.d, cfg, { p: `/${w.id}` });
+    assert.deepEqual(one.body.decision.citedIn.map((c) => c.agent), ["dev-build@greystone"]);
+    assert.equal(one.body.decision.cited, 1);
+  });
+}
+
+// Opening a decision reads each citation's row for its sentence; opening it again (or its drawer) within the cache window doesn't.
+test("cited in: reopening the detail reads no citation's row again", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  core.cite(id, "dev-build@greystone", BUILD);
+  let rowReads = 0;
+  const counted = Object.assign(async (p, ...rest) => { if (p.startsWith("/api/queue/") && (p.includes(REVIEW) || p.includes(BUILD))) rowReads++; return core.d(p, ...rest); }, core.d);
+  const first = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.equal(first.body.decision.citedIn.length, 2);
+  const afterFirst = rowReads;
+  assert.ok(afterFirst >= 2, String(afterFirst));
+  const again = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.deepEqual(again.body.decision.citedIn.map((c) => c.sentence), first.body.decision.citedIn.map((c) => c.sentence));
+  assert.equal(rowReads, afterFirst, "the second open reads no row");
 });

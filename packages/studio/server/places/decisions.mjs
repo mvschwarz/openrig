@@ -129,10 +129,22 @@ export async function handle(req, res, args) {
     const d = all.map.get(id);
     if (!d) return json(res, all.ok ? 404 : 503, { ok: false, why: all.ok ? "That decision isn't here." : all.why });
     const c = await citationsOf(daemon, d);
-    const shown = c.list.slice(-CITES_MAX);
-    const [citedIn, ask] = await Promise.all([pool(shown, 6, async (x) => ({ ...x, sentence: await sentenceFor(daemon, x, d) })), askOf(daemon, d)]);
+    // One entry per agent and row, at its latest citation: an agent that cites again on the same row (the skill says to cite what you act
+    // on, and re-reading lists it) would otherwise fill the page with the same line.
+    const latest = new Map(c.list.map((x) => [`${x.agent}\n${x.qitemId}`, x]));
+    const once = c.list.filter((x) => latest.get(`${x.agent}\n${x.qitemId}`) === x);
+    const shown = once.slice(-CITES_MAX);
+    // Each citation's sentence is read once per cache entry (CACHE_MS, dropped on any write here), so reopening the detail or its drawer
+    // doesn't read every row again.
+    entry.sentences ??= new Map();
+    const sentenceOf = (x) => {
+      const k = `${d.id}\n${x.agent}\n${x.qitemId}`;
+      if (!entry.sentences.has(k)) entry.sentences.set(k, sentenceFor(daemon, x, d).catch(() => { entry.sentences.delete(k); return null; }));
+      return entry.sentences.get(k);
+    };
+    const [citedIn, ask] = await Promise.all([pool(shown, 6, async (x) => ({ ...x, sentence: await sentenceOf(x) })), askOf(daemon, d)]);
     return json(res, 200, { ok: true, decision: { ...d, ...ask, ...(await reachFor(cfg?.roots, d)), cited: c.ok ? c.list.length : null, history: historyOf(all.map, id), citedIn,
-      ...(c.list.length > shown.length ? { citedMore: c.list.length - shown.length } : {}), ...(c.ok ? {} : { citedUnknown: true }),
+      ...(once.length > shown.length ? { citedMore: once.length - shown.length } : {}), ...(c.ok ? {} : { citedUnknown: true }),
       ...(d.status === "retired" && c.retired ? { retiredBy: c.retired.name, retiredAt: c.retired.at } : {}) } });
   }
 
