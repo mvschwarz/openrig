@@ -294,7 +294,7 @@ export function checkDaemonWorkspace(opts: CheckDaemonWorkspaceInput): DoctorChe
     status: "fail",
     message: `daemon resolved workspace root '${normDaemon}' but caller expected '${normExpected}'`,
     fixHint:
-      "restart the daemon (`rig daemon restart`) in a shell where OPENRIG_WORKSPACE_ROOT matches the expected workspace, or unset OPENRIG_WORKSPACE_ROOT to fall through to config + default",
+      "restart the daemon (`rig daemon stop`, then `rig daemon start`) in a shell where OPENRIG_WORKSPACE_ROOT matches the expected workspace, or unset OPENRIG_WORKSPACE_ROOT to fall through to config + default",
     evidence: { daemonResolvedRoot: normDaemon, expectedRoot: normExpected },
   };
 }
@@ -350,7 +350,7 @@ export function checkDaemonReload(opts: CheckDaemonReloadInput): DoctorCheck {
       check: "daemon_reload_needed",
       status: "warn",
       message: `config file mtime ${stat.mtime.toISOString()} is newer than daemon start ${daemonStartTime.toISOString()}`,
-      fixHint: "run `rig daemon restart` to pick up the latest config",
+      fixHint: "run `rig daemon stop`, then `rig daemon start`, to pick up the latest config",
       evidence: {
         configFilePath,
         configMtime: stat.mtime.toISOString(),
@@ -536,7 +536,7 @@ export function checkSdlcConventionSections(opts: CheckSliceDocsInput): DoctorCh
     status: "warn",
     message: `${offenders.length} slice work-node file${offenders.length === 1 ? " is" : "s are"} missing SDLC convention sections (Intent / Mini-requirements / Proof contract)`,
     fixHint:
-      "add the missing sections per docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md) (rig scope slice create scaffolds them); run rig scope audit <mission> for per-slice findings — advisory only, nothing is blocked",
+      "add the missing sections per docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md) (rig scope slice create scaffolds them); run rig scope audit --mission <mission> for per-slice findings — advisory only, nothing is blocked",
     evidence: { missionsRoot, slicesChecked, offenders },
   };
 }
