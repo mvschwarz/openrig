@@ -606,11 +606,13 @@ export function sliceTable(d, ctx, named = missionNames(d)) {
         s.intent ? html`<span class="sub wk-sintent">${s.intent}</span>` : ""}${next(s)}</td><td class=${`wk-c-where ${tone(w)}`}>${w}</td><td class="wk-c-owner">${owner(s)}</td><td class="wk-c-proof">${proof(s)}</td><td class="wk-c-moved">${ago(s.run?.last?.at) || html`<span class="muted">—</span>`}</td></tr>`; })}</tbody></table></div>`;
 }
 /** A mission with nothing started yet: no slices, or every one still Planned by its own records and none done or worked in Core's view.
- *  A slice whose work wasn't read isn't Planned, so a read that failed never reads as a new mission; nor does a mission whose execution
- *  view Core couldn't supply (executionWhy, a paired machine's mission): unknown is never "not started", and its notice stays. */
+ *  A slice whose work wasn't read isn't Planned, so a read that failed never reads as a new mission; nor does a mission whose work was read
+ *  only in part (itemsKnown false: a slice's run then comes from the rows that could be read), nor one whose execution view Core couldn't
+ *  supply (executionWhy, a paired machine's mission): unknown is never "not started", and its notice stays. */
 export function missionUnstarted(d) {
   const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed), x = d?.mission?.execution;
   if (!x && typeof d?.mission?.executionWhy === "string" && d.mission.executionWhy) return false;
+  if (d?.itemsKnown === false) return false;
   if (slices.some((/** @type {any} */ s) => s.past)) return false;   // Live's replay of a past moment draws its own view
   if (x && (x.complete || x.now?.length)) return false;
   return slices.every((/** @type {any} */ s) => whereWords(s) === "Planned" && !sliceClosed(s));

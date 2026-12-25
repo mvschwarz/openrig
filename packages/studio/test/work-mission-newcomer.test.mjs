@@ -81,6 +81,28 @@ test("a paired machine's mission whose execution view Core couldn't supply keeps
   });
 });
 
+test("a mission whose work Studio couldn't read in full is never taught as new: unread rows could be the work that's started", () => {
+  // One unreadable row: the server says itemsKnown false, and each slice's run comes only from the rows it could read.
+  const planned = [{ key: "01-a", title: "First issue" }, { key: "02-b", title: "Second issue" }];
+  assert.equal(plan.missionUnstarted({ mission: scaffold, slices: planned, itemsKnown: false }), false);
+  assert.equal(plan.missionUnstarted({ mission: scaffold, slices: [], itemsKnown: false }), false, "no slices yet, work unread");
+  assert.equal(plan.missionUnstarted({ mission: scaffold, slices: planned, itemsKnown: true }), true, "control: read in full, nothing started");
+  withStorage(memory(), () => {
+    const h = page({ mission: scaffold, slices: planned, itemsKnown: false });
+    assert.ok(!text(h).includes(NEW_WORDS)); assert.match(h, /How the work runs/);
+  });
+});
+
+test("a product term is taught once, where the person first meets it: a second new mission's lesson is folded, and still opens in one click", () => {
+  withStorage(memory(), () => {
+    assert.match(page({ mission: scaffold, slices: [] }), /<details class="wk-teach[^"]*"[^>]* open[^>]*>/, "the first new mission opens it");
+    _forgetTaught();   // a later page load, on another new mission
+    const other = page({ mission: { id: "bake-sale", title: "Mission — Bake Sale", project: "p" }, slices: [] });
+    assert.doesNotMatch(other, /<details class="wk-teach[^"]*"[^>]* open[^>]*>/, "the term isn't taught again");
+    assert.ok(text(other).includes(NEW_WORDS), "its first step is one click away");
+  });
+});
+
 test("a mission Core's execution view shows underway is not new, even while its slice rows still read Planned", () => {
   // Work not tied to a slice yet: the slice rows say Planned, but the execution view has work now (or a slice done).
   const planned = [{ key: "01-a", title: "First issue" }, { key: "02-b", title: "Second issue" }];
