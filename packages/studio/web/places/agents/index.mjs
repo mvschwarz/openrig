@@ -26,7 +26,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor, sendKeysOnce, UNSTICK_KEYS } from "./term-socket.mjs";
 import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
-import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice } from "./term-composer.mjs";
+import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -750,22 +750,40 @@ export const CWORDS = Object.freeze({
 export const UNSTICK_WORDS = Object.freeze({
   label: "Send a key to its terminal",
   escape: "Esc", interrupt: "Interrupt (Ctrl-C)",
-  interruptTitle: "Sends Ctrl-C to what it's doing now. The agent keeps running.",
+  interruptTitle: "Sends Ctrl-C once, to stop what it's doing now. On an agent that's doing nothing, a second Ctrl-C can quit it, so this waits a few seconds before it can be pressed again.",
   sent: (/** @type {string} */ k, /** @type {string} */ n) => `Sent ${k} to ${n}'s terminal.`,
   failed: (/** @type {string} */ n) => `Couldn't reach ${n}'s terminal. Open it and try there.`,
+  notWaiting: (/** @type {string} */ n) => `${n} isn't waiting on a choice any more, so nothing was sent.`,
 });
-/** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. */
-function unstickRow(a, ctx, say) {
+/** After a press, the row stays away this long: the next read of the agent decides whether a choice is still waiting. */
+const UNSTICK_QUIET_MS = 8000;
+/** How long Interrupt stays off after a press: two Ctrl-Cs on an idle Claude Code quit it. */
+export const INTERRUPT_REST_MS = 5000;
+/** The unstick buttons: each sends one key through the terminal socket (term-socket.mjs sendKeysOnce) and says what it sent. Esc and 1-4
+ *  go only while the agent, read again at the press, is still waiting on a choice: a key aimed at an old menu could otherwise answer a
+ *  new one nobody saw, or interrupt work. After a press the row goes away (onDone); it comes back when a later read shows a choice. */
+function unstickRow(a, ctx, say, onDone = () => {}) {
   const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
   const send = async (name, words) => {
+    // A read that fails sends anyway (fail open, as the composer does): the tap is the person's own act.
+    if (name !== "interrupt") {
+      const now = (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id);
+      if (now && !waitingOnChoice(now)) { say(UNSTICK_WORDS.notWaiting(a.name)); onDone(); return false; }
+    }
     const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
     const ok = info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys: UNSTICK_KEYS[name] }) : false;
     say(ok ? UNSTICK_WORDS.sent(words, a.name) : UNSTICK_WORDS.failed(a.name));
+    if (ok) onDone();
+    return ok;
   };
   for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
     const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
     if (title) b.title = title;
-    b.onclick = () => { b.disabled = true; send(name, words).finally(() => { b.disabled = false; }); };
+    b.onclick = () => {
+      const all = (/** @type {boolean} */ off) => { for (const x of row.querySelectorAll("button")) /** @type {HTMLButtonElement} */ (x).disabled = off; };
+      all(true);   // one key at a time
+      send(name, words).then((ok) => { if (name === "interrupt" && ok) setTimeout(() => all(false), INTERRUPT_REST_MS); else all(false); });
+    };
     row.append(b);
   }
   return row;
@@ -868,7 +886,12 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
     // Unstick it from here: while it's waiting on a choice, Esc, 1-4 and Interrupt go to its terminal through
     // Type's own socket, so a person on a phone can clear a menu without the terminal. Only where this Studio can type into it.
-    if ((state.statusLink || waitingOnChoice(a)) && a.capabilities?.terminal && !opts.noUnstick) out.append(unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }));
+    // Not again right after a press (state.unstickAt): the read that follows decides whether a choice is still waiting.
+    const justPressed = state.unstickAt && Date.now() - state.unstickAt < UNSTICK_QUIET_MS;
+    if ((state.statusLink || waitingOnChoice(a)) && !justPressed && a.capabilities?.terminal && !opts.noUnstick) {
+      const row = unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }, () => { state.unstickAt = Date.now(); row.remove(); });
+      out.append(row);
+    }
   };
   const toFile = (f) => ctx.href({ agent: a.id, tab: "conv", ...(about?.folder ? { folder: `${about.folder.root}:${about.folder.path}`, kind: about.kind, title: about.title } : about ? { about: about.item } : {}), peek: { file: f } });
   // Under Claude's own "Not logged in · Please run /login" (the WHOLE message, isNotSignedInBanner), Studio
@@ -1502,12 +1525,17 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     let fitState = { holder: null, you: false };
     function drawFit(f) {
       fitState = f;
-      if (!f.you && lease.holding) lease.lost();
+      // Not ours (someone else holds it, nobody does, or Core refused ours): this page stops renewing, and its leave sends nothing.
+      if (!f.you) lease.lost();
       if (!tfit) return;
-      const giveBack = html`<button class="or-btn small" type="button" data-fit-release @click=${() => { if (lease.holding) lease.stop(); else conn.send({ type: "fit-release" }); }}>${FIT_WORDS.undo}</button>`;
+      // Ours: let our own fit go. Someone else's: "Give the size back", a person's explicit act, which Core honours from any viewer.
+      const giveBack = html`<button class="or-btn small" type="button" data-fit-release @click=${() => { if (f.you) { lease.lost(); conn.send({ type: "fit-release" }); } else conn.send({ type: "fit-give-back" }); }}>${FIT_WORDS.undo}</button>`;
+      const refused = f.why === "fit_unavailable" ? FIT_WORDS.unavailable : f.why === "fit_bad_size" ? FIT_WORDS.badSize : "";
       render(f.you ? html`<span>${FIT_WORDS.fitted}</span> ${giveBack}`
         : f.holder ? html`<span>${FIT_WORDS.heldBy(f.holder)}</span> ${giveBack}`
-        : typing ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
+        : refused ? html`<span data-fit-refused>${refused}</span>`
+        // Offered on this machine's own terminals: a paired machine's older Core would ignore the request without a word.
+        : typing && !paired ? html`<button class="or-btn small" type="button" data-fit-start title=${FIT_WORDS.fitTitle} @click=${() => {
             const g = fitSize({ width: tv.clientWidth, height: tv.clientHeight, ratio, rowRatio });
             lease.start(g.cols, g.rows, FIT_WORDS.label(navigator.userAgent));
           }}>${FIT_WORDS.fit}</button>` : nothing, tfit);
@@ -1518,26 +1546,34 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const sayC = (w) => { if (said) said.textContent = w; };
     if (form && box) {
       // The agent's state now (not from when this view opened): the prompt may have come up since.
-      const fresh = async () => (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((x) => x?.id === a.id) ?? a;
+      const fresh = () => freshAgent(ctx, a);
+      let pictureBusy = false;   // words wait for a picture in flight, so the agent never answers before the picture's path is at the prompt
+      let pictureWaiting = false;   // a delivered picture's path sits at the prompt: an empty Send then sends it on its own
       form.onsubmit = async (e) => {
         e.preventDefault();
         if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
+        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
         // Words then Enter at a numbered menu: the menu ignores the words and Enter picks its highlighted option (a permission's "Yes").
         // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
         if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waitingWords(a.name)); return; }
-        for (const f of sendFrames(box.value)) conn.send(f);
-        box.value = ""; sayC("");
+        const frames = sendFrames(box.value, { pictureWaiting });
+        if (!frames.length) { sayC(COMPOSER_WORDS.empty); return; }
+        for (const f of frames) conn.send(f);
+        pictureWaiting = false; box.value = ""; sayC("");
       };
       const sendPicture = async (file) => {
         if (!file) return;
         // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
         if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
-        sayC(COMPOSER_WORDS.sendingPicture);
+        if (pictureBusy) { sayC(COMPOSER_WORDS.pictureBusy); return; }
+        pictureBusy = true; sayC(COMPOSER_WORDS.sendingPicture);
         try {
           const pic = await sendablePicture(file);
           const r2 = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal-image`, { method: "POST", body: { data: await base64Of(pic) } });
+          if (r2?.delivered) pictureWaiting = true;
           sayC(r2?.delivered ? COMPOSER_WORDS.pictureIn : COMPOSER_WORDS.pictureFailed(r2?.why));
         } catch { sayC(COMPOSER_WORDS.pictureFailed("")); }
+        finally { pictureBusy = false; }
       };
       el.querySelector("#tcfile")?.addEventListener("change", (e) => { sendPicture(e.target.files?.[0]); e.target.value = ""; }, { signal });
       box.addEventListener("paste", (e) => {

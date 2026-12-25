@@ -18,10 +18,13 @@ test("Core's fit frame is read; anything else isn't", () => {
   assert.deepEqual(fitFrame(bin({ type: "fit", holder: null, you: false })), { holder: null, you: false });
   assert.equal(fitFrame(bin({ type: "geometry", cols: 80, rows: 24 })), null);
   assert.equal(fitFrame(bin({ type: "fit", holder: 5 })), null);
+  // Core refused this viewer's fit: why comes back, so the page says it in words instead of a terminal code.
+  assert.deepEqual(fitFrame(bin({ type: "fit", holder: null, you: false, why: "fit_unavailable" })), { holder: null, you: false, why: "fit_unavailable" });
+  assert.deepEqual(fitFrame(bin({ type: "fit", holder: null, you: false, why: "<script>" })), { holder: null, you: false });
   assert.equal(fitFrame("text"), null);
 });
 
-test("the lease: start asks, renews while visible, stops renewing while hidden, and stop releases", () => {
+test("the lease: start asks, renews while visible, stops renewing while hidden; after a lapse, leaving sends nothing", () => {
   const sent = [], ticks = [];
   let visible = true;
   const lease = fitLease({ send: (f) => sent.push(f), visible: () => visible, setTimer: (fn) => { ticks.push(fn); return ticks.length; }, clearTimer: () => {} });
@@ -33,9 +36,16 @@ test("the lease: start asks, renews while visible, stops renewing while hidden, 
   assert.deepEqual(sent.splice(0), [], "after a hidden spell it never renews again: Core has let it go, and the person chooses Fit again");
   assert.equal(lease.holding, false);
   lease.stop();
+  assert.deepEqual(sent.splice(0), [], "a lapsed page's leave sends no release: Core gave the size back, and someone else may hold a fit now");
+  // Still holding: leaving releases this page's own fit, once.
+  lease.start(46, 30, "an iPhone"); sent.splice(0);
+  lease.stop();
   assert.deepEqual(sent.splice(0), [{ type: "fit-release" }]);
   lease.stop();
   assert.deepEqual(sent, [], "released once");
+  // Told it isn't the holder (lost): leaving sends nothing either.
+  lease.start(46, 30, "an iPhone"); sent.splice(0); lease.lost(); lease.stop();
+  assert.deepEqual(sent, []);
 });
 
 test("the socket hands fit frames to onFit and sends control frames only while open", () => {
@@ -66,6 +76,8 @@ test("unstick: a key goes only once the terminal has attached (its first screen 
   const p = sendKeysOnce({ connect: () => (ws = { sent: [], closed: false, send(d) { this.sent.push(d); }, close() { this.closed = true; } }), keys: ["Escape"], lingerMs: 10 });
   ws.onopen?.();
   assert.deepEqual(ws.sent, [], "open isn't attached yet");
+  ws.onmessage({ data: new ArrayBuffer(16) });
+  assert.deepEqual(ws.sent, [], "a binary frame (geometry, fit) isn't the screen: Core may still be attaching, and drops input queued for it");
   ws.onmessage({ data: "\x1b[H screen" });
   assert.deepEqual(ws.sent.map((d) => JSON.parse(d)), [{ type: "keys", keys: ["Escape"] }]);
   assert.equal(await p, true); assert.equal(ws.closed, true);

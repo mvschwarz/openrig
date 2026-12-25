@@ -13,6 +13,7 @@ export const FIT_WORDS = Object.freeze({
   undo: "Give the size back",
   heldBy: (/** @type {string} */ who) => `Sized for ${who} while they type.`,
   unavailable: "This terminal's size is fixed on its machine, so it can't be fitted.",
+  badSize: "This screen's size is outside what a terminal can be fitted to.",
   label: (/** @type {string} */ ua) => (/iPhone/.test(ua) ? "an iPhone" : /iPad/.test(ua) ? "an iPad" : /Android/.test(ua) ? "an Android phone" : "a phone"),
 });
 
@@ -28,14 +29,16 @@ export function fitSize({ width, height, ratio, rowRatio = 1.2, font = FIT_FONT 
   return { cols: clamp(width / (font * ratio), LIMITS.minCols, LIMITS.maxCols), rows: clamp(height / (font * rowRatio), LIMITS.minRows, LIMITS.maxRows) };
 }
 
-/** Core's fit frame (binary UTF-8 JSON {"type":"fit","holder":<label>|null,"you":bool}), or null for anything else. */
+/** Core's fit frame (binary UTF-8 JSON {"type":"fit","holder":<label>|null,"you":bool,"why"?:"fit_unavailable"|"fit_bad_size"}), or null
+ *  for anything else. why: Core refused this viewer's fit. */
 export function fitFrame(data) {
   try {
     const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
     if (!bytes || bytes.byteLength > 512) return null;
     const j = JSON.parse(new TextDecoder().decode(bytes));
     if (j?.type !== "fit" || !(j.holder === null || typeof j.holder === "string")) return null;
-    return { holder: j.holder === null ? null : String(j.holder).slice(0, 40), you: j.you === true };
+    const why = j.why === "fit_unavailable" || j.why === "fit_bad_size" ? j.why : null;
+    return { holder: j.holder === null ? null : String(j.holder).slice(0, 40), you: j.you === true, ...(why ? { why } : {}) };
   } catch { return null; }
 }
 
@@ -54,7 +57,9 @@ export function fitLease({ send, visible = () => typeof document === "undefined"
   };
   return {
     start(cols, rows, label) { holding = true; lapsed = false; send({ type: "fit", cols, rows, label }); clearTimer(timer); timer = setTimer(tick, intervalMs); },
-    stop() { if (holding) send({ type: "fit-release" }); holding = false; clearTimer(timer); timer = null; },
+    /** This page lets its own fit go (leaving Type, closing). Only while it still holds the lease: after a lapse Core has given the size
+     *  back already, and a release then could only meet a fit someone else took since (Core releases only the sender's own anyway). */
+    stop() { if (holding && !lapsed) send({ type: "fit-release" }); holding = false; clearTimer(timer); timer = null; },
     /** Core said someone else holds it, or nobody: this page no longer renews. */
     lost() { holding = false; clearTimer(timer); timer = null; },
     get holding() { return holding && !lapsed; },
