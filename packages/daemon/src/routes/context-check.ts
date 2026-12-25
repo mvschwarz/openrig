@@ -6,13 +6,14 @@
 //   POST /api/context/repairs/:id/apply     -> a person applies it from their own terminal; checks the seat again
 //   POST /api/context/repairs/:id/undo      -> a person puts an applied repair's line back; checks the seat again
 // The check reads only; it keeps each repair it finds. Applying is the one write: see context-check-service.ts.
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import type Database from "better-sqlite3";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
-import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { constantTimeEqual } from "../middleware/auth-bearer-token.js";
+import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps } from "../domain/context-check-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
-import { transportSenderSession } from "./require-sender-identity.js";
+import { fromLocalClient, transportSenderSession } from "./require-sender-identity.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { readSeatContext } from "../domain/seat-context.js";
 import { deriveCanonicalSessionName } from "../domain/session-name.js";
@@ -55,9 +56,20 @@ function canonical(logicalId: string, rigName: string): string {
 
 export function contextCheckRoutes(opts: { operatorToken?: string | null } = {}): Hono {
   const router = new Hono();
-  // Proposing, applying and undoing a repair are operator writes (they file a card or change a file), gated as Mission Control's
-  // writes are: with an operator bearer configured, only a request that presents it; with none, as before (#5439).
-  const requireOperator = authBearerTokenMiddleware({ expectedToken: opts.operatorToken ?? null });
+  // Proposing, applying and undoing a repair file a card or change a file. With an operator bearer configured, they take a seat on this
+  // machine the way its queue writes do (a client here that names its seat, naming no other host), or a caller presenting the operator
+  // bearer; anything else is refused. With none configured, as before (#5439). Seats never hold the bearer: an agent's own repair is
+  // taken as that seat, and recorded as it.
+  const seatOrOperator: MiddlewareHandler = async (c, next) => {
+    const token = opts.operatorToken ?? null;
+    if (!token) return next();
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header("Authorization") ?? "")?.[1];
+    if (presented && constantTimeEqual(presented, token)) return next();
+    const seat = transportSenderSession(c);
+    const namedHost = seat?.split("@")[2];
+    if (seat && fromLocalClient(c) && !(namedHost && namedHost !== getSelfHostId())) return next();
+    return c.json({ error: "unauthorized", message: "Proposing, applying or undoing a repair takes a seat on this machine or the operator's token: run it from a seat here (rig context repair ...), or with OPENRIG_AUTH_BEARER_TOKEN set." }, 401);
+  };
 
   // GET /api/context/seat?seat=<session name | logical id>[&rig=<rig>] — what the seat was told (seat-context.ts).
   router.get("/seat", (c) => {
@@ -99,7 +111,7 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
     return c.json(repair);
   });
 
-  router.post("/repairs/:id/propose", requireOperator, async (c) => {
+  router.post("/repairs/:id/propose", seatOrOperator, async (c) => {
     const body = await c.req.json().catch(() => ({})) as { person?: unknown };
     const person = typeof body.person === "string" ? body.person.trim() : "";
     if (!/^[^\s,]{1,200}$/.test(person)) return c.json({ error: "person_required", message: "Say who decides: { \"person\": \"<their id>\" }." }, 400);
@@ -120,14 +132,14 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
 
   // Apply and undo are recorded with whoever asked (`by`: the calling seat, or none for a person's own terminal); neither is refused
   // for being an agent's call. The session header names a caller; it isn't authentication (Build's read of #5439, C3).
-  router.post("/repairs/:id/undo", requireOperator, (c) => {
+  router.post("/repairs/:id/undo", seatOrOperator, (c) => {
     const result = undoRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
     return c.json({ error: result.code, message: result.message, ...(result.repair ? { repair: result.repair } : {}) }, status);
   });
 
-  router.post("/repairs/:id/apply", requireOperator, (c) => {
+  router.post("/repairs/:id/apply", seatOrOperator, (c) => {
     // A person applies a repair from their own terminal or by accepting its card (the daemon applies that itself); the usual way for an
     // agent is to propose it to a person (rig context repair propose).
     const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);

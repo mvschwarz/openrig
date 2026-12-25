@@ -91,7 +91,7 @@ describe("/api/context", () => {
     expect(((await again.json()) as { counts: { gaps: number } }).counts.gaps).toBe(0);
   });
 
-  it("with an operator bearer configured, proposing, applying and undoing a repair need it; reading and checking don't (#5439)", async () => {
+  it("with an operator bearer configured, proposing, applying and undoing a repair take a seat on this machine or the bearer; reading and checking take neither (#5439)", async () => {
     const app = checkApp("op-secret");
     const checked = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
     expect(checked.status).toBe(200);
@@ -102,6 +102,17 @@ describe("/api/context", () => {
       expect(res.status, verb).toBe(401);
     }
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/playbook.md first.`);
+    // A seat on this machine holds no bearer: its own apply and undo go through, recorded as that seat.
+    const local = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+    const bySeat = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local);
+    expect(bySeat.status).toBe(200);
+    expect(await (await app.request(`/api/context/repairs/${id}`)).json()).toMatchObject({ applied: { by: "dev2-qa@acme" } });
+    expect((await app.request(`/api/context/repairs/${id}/undo`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, local)).status).toBe(200);
+    // A seat header from off this machine, or naming another host, isn't a seat here.
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme" } }, { incoming: { socket: { remoteAddress: "203.0.113.9" } } })).status).toBe(401);
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme@other-host" } }, local)).status).toBe(401);
+    expect((await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { "x-openrig-session": "dev2-qa@acme", "x-forwarded-for": "203.0.113.9" } }, local)).status).toBe(401);
+    // The operator's bearer, with no seat.
     const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { authorization: "Bearer op-secret" } });
     expect(applied.status).toBe(200);
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
