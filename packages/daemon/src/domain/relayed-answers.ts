@@ -75,6 +75,8 @@ export type RelayAnswerWrite = {
     readonly primaryUser?: boolean;
     /** A person this linked computer's home vouches for: answers directly as a registered person does. */
     readonly vouched?: boolean;
+    /** That person as the home reports them ("<name> on <home>, as <home> reported"): the words the asker reads for them. */
+    readonly vouchedBy?: string;
     readonly eventId?: string;
     readonly recovering?: boolean;
     readonly attachments?: { readonly body: string; readonly tag: string };

@@ -586,14 +586,20 @@ function holdChannelOnce(opts: ReverseDialerOptions): Promise<boolean> {
       // Only a read is cancellable: a write handed to this daemon is left to finish, never half-cut by the channel.
       if (method === "GET") inflight.set(id, ac);
       const headers = { ...((frame.headers ?? {}) as Record<string, string>) };   // rev 2: the home's own bearer, as sent
-      // This came over the link to the home: say so with this boot's mark, never one the home's frame carried (home-link-mark.ts).
+      // A home's frame never carries the mark (home-link-mark.ts): any copy in it is dropped.
       for (const k of Object.keys(headers)) if (k.toLowerCase() === HOME_LINK_HEADER) delete headers[k];
-      headers[HOME_LINK_HEADER] = homeLinkMark();
+      // This boot's mark says the request came over the link to the home. Only Mission Control's action route reads it, so only that
+      // request carries it, and never through a redirect: a redirect keeps a request's own headers, so the mark could leave this
+      // machine (a sign-in door in front of the daemon redirects to its sign-in). A redirect answer comes back to the home as it is.
+      const marked = /^\/api\/mission-control\/action(?:[?#]|$)/.test(allowed.path);
+      if (marked) headers[HOME_LINK_HEADER] = homeLinkMark();
+      const redirect = marked ? (frame.redirect === "error" ? "error" : "manual")
+        : frame.redirect === "manual" || frame.redirect === "error" ? frame.redirect : undefined;
       let res: Response;
       try {
         res = await fetch(`${opts.localUrl.replace(/\/$/, "")}${allowed.path}`, {
           method, headers, ...(typeof frame.body === "string" ? { body: frame.body } : {}),
-          ...(frame.redirect === "manual" || frame.redirect === "error" ? { redirect: frame.redirect } : {}), signal: ac.signal,
+          ...(redirect ? { redirect } : {}), signal: ac.signal,
         });
       } catch (err) {
         inflight.delete(id);

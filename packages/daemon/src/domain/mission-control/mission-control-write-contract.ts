@@ -740,7 +740,8 @@ export class MissionControlWriteContract {
           input.appSubmission?.verify();
           const receipt = this.queueRepo.writeRelayedAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? undefined, nudge: input.notify,
-            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser, ...(input.vouched ? { vouched: true } : {}),
+            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser,
+              ...(input.vouched ? { vouched: true, vouchedBy: vouchedWords(input.vouched) } : {}),
               ...(input.closeAsk ? { closeAsk: true } : {}) } },
           { register, afterCommit: wake => { afterCommit.push(wake); } });
           input.appSubmission?.checkpoint(receipt.item);
@@ -923,7 +924,7 @@ export class MissionControlWriteContract {
         ],
         ...(input.appSubmission ? { verifyBeforeCreate: () => input.appSubmission!.verify() } : {}),
         // The reply's linked-home tag is the repository's to add, from this in-process flag: never one of the tags passed in.
-        ...(input.vouched ? { vouched: true as const } : {}),
+        ...(input.vouched ? { vouched: true as const, vouchedBy: vouchedWords(input.vouched) } : {}),
         inboundReplyTo: input.qitemId, ...(input.notify === false ? { nudge: false } : {}),
         // A park's answer is that park's (its ID carries the park), as Slack's is.
         ...(park ? { episodeKey: park.key } : {}),
@@ -1118,7 +1119,8 @@ export class MissionControlWriteContract {
     try {
       return this.eventBus.withNotifyEnvelope((register) => {
         const answered = this.queueRepo.answerNativeConversationAsk({ qitemId: ask.qitemId, actorSession: input.actorSession, questionId: question.id,
-          ...choice, words: shown, expectState: ask.state, identityProvenance: input.identityProvenance ?? null });
+          ...choice, words: shown, expectState: ask.state, identityProvenance: input.identityProvenance ?? null,
+          ...(input.vouched ? { vouchedBy: vouchedWords(input.vouched) } : {}) });
         const notice = runnerAnswerNotice(answered, this.db);
         return this.recordAnswer(input, before, shown, { outcome: "answered", unanswered: [], ...(notice ? { message: notice } : {}) },
           null, undefined, register);
@@ -1143,7 +1145,8 @@ export class MissionControlWriteContract {
     try {
       return this.withWakesAfterCommit((register, afterCommit) => {
         const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
-          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
+          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify,
+          ...(input.vouched ? { vouchedBy: vouchedWords(input.vouched) } : {}) }, { register, afterCommit });
         // Queued either way; when the agent's wake couldn't be kept (its held messages are full), it wasn't notified, and the
         // receipt says that rather than that the agent has the words.
         return this.recordAnswer(input, before, words, wordsPassedAnswer(passed.deliveredQitemId, passed.wakeNotRetained),
@@ -1219,7 +1222,7 @@ export class MissionControlWriteContract {
       : "No question was left unanswered to take them.";
     const returned = this.queueRepo.returnUnplacedReply({ qitemId: input.qitemId, actorSession: input.actorSession,
       questionId: input.questionId ?? null, text: words, why, nudge: input.notify,
-      identityProvenance: input.identityProvenance ?? undefined }, { register, afterCommit });
+      identityProvenance: input.identityProvenance ?? undefined, ...(input.vouched ? { vouchedBy: vouchedWords(input.vouched) } : {}) }, { register, afterCommit });
     const after = this.queueRepo.getById(input.qitemId);
     return this.recordAnswer(input, before, words, {
       outcome: "recorded",

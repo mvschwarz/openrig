@@ -275,6 +275,61 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(reply!.body).not.toContain("in Studio");
   });
 
+  it("every reply path carries the home's words for its person: an unplaced reply, a correction to a relayed answer, and a runner's prompt", async () => {
+    // Words for a question the ask doesn't have: they go back unplaced, from the person as the home reported them.
+    const sams = await ask("sam@external", { humanQuestions: SHIP });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "nope", decision: "Ship it Friday", auditNotes: vouch({ operationId: "op-u" }) })).status).toBe(200);
+    const unplaced = replies(sams.qitemId).find((r) => r.tags?.includes("human-reply-unplaced"));
+    expect(unplaced!.body).toContain(`Direct reply from ${SAID} on ${sams.qitemId}`);
+    // A relayed answer the person on the home corrects: the asker reads the correction as theirs, as the home reported it.
+    const relayed = await ask("sam@external", { humanQuestions: SHIP });
+    repo.writeRelayedAnswer({ qitemId: relayed.qitemId, actorSession: "reviewer@team", relay: { attributedTo: "sam@external", text: "Yes", channel: "meeting", questionId: "ship", optionId: "yes" } });
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, questionId: "ship", optionId: "no", auditNotes: vouch({ operationId: "op-c" }) })).status).toBe(200);
+    const correction = replies(relayed.qitemId).find((r) => r.tags?.includes("human-answer-correction"));
+    expect(correction!.body).toContain(`Direct correction from ${SAID} to the RELAYED answer`);
+    // A seat's own permission prompt in a conversation: a choice, and words for its agent to judge, both name the person as the home did.
+    const created = await app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ destinationSession: ASKER, body: "Help with this project", summary: "goal", nudge: false, returnRoute: "auto" }) },
+      { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+    const conversation = (await created.json() as { returnRoute: string }).returnRoute;
+    const NATIVE = { tags: ["runner-permission", "permission-node:n1", "permission-generation:g1", "permission-native-hook:claude-code"],
+      humanQuestions: [{ id: "permission", question: "Run this?", options: [{ id: "allow", label: "Yes" }, { id: "deny", label: "No" }] }] };
+    const prompt = await ask(conversation, NATIVE);
+    expect((await act({ verb: "answer", qitemId: prompt.qitemId, actorSession: PERSON, questionId: "permission", optionId: "allow", auditNotes: vouch({ operationId: "op-n" }) })).status).toBe(200);
+    expect(last(prompt.qitemId).transition_note).toContain(`direct reply from ${SAID} on`);
+    expect(last(prompt.qitemId).transition_note).not.toContain("in Studio");
+    const words = await ask(conversation, NATIVE);
+    expect((await act({ verb: "answer", qitemId: words.qitemId, actorSession: PERSON, decision: "Only in the docs folder", auditNotes: vouch({ operationId: "op-w" }) })).status).toBe(200);
+    expect(last(words.qitemId).transition_note).toContain(`${SAID} answered`);
+    expect(last(words.qitemId).transition_note).toContain("from their home");
+  });
+
+  it("an answer kept on its ask (the asker's rig isn't known here) keeps the home's words for its person, and the ask closes as theirs", async () => {
+    repo = new QueueRepository(db, bus, { validateRig: (session: string) => !session.endsWith("@far-rig") });
+    contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db), homeHostId: () => linkedTo });
+    mount();
+    const far = await ask("sam@external", { sourceSession: "writer@far-rig" });
+    expect((await act({ verb: "answer", qitemId: far.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch({ operationId: "op-k" }) })).status).toBe(200);
+    expect(repo.keptAnswer(far.qitemId)).toMatchObject({ actorSession: PERSON, words: "Ship it", vouchedBy: SAID });
+    expect(repo.getById(far.qitemId)?.state).toBe("done");
+    expect(last(far.qitemId).transition_note).toContain(SAID);
+  });
+
+  it("a vouched answer handed on doesn't mark its successor, and a stored tag without Mission Control's linked-home record isn't a vouch", async () => {
+    const sams = await ask("sam@external");
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch() })).status).toBe(200);
+    const [reply] = replies(sams.qitemId);
+    expect(reply!.tags).toContain(LINKED_HOME_TAG);
+    // Its recipient hands it on without naming tags: the successor inherits the others, never the reserved one.
+    const moved = await repo.handoff({ qitemId: reply!.qitemId, fromSession: ASKER, toSession: "helper@team", nudge: false } as never);
+    expect(moved.created.tags ?? []).not.toContain(LINKED_HOME_TAG);
+    // A row an older daemon stored with both tags as a caller's metadata, by someone who doesn't answer the ask: not its answer.
+    const other = await ask("sam@external");
+    const old = await repo.create({ sourceSession: "rogue@team", destinationSession: ASKER, body: "Ship it", summary: "old", nudge: false } as never);
+    db.prepare("UPDATE queue_items SET tags = ?, reply_to = ? WHERE qitem_id = ?").run(JSON.stringify(["human-answer", LINKED_HOME_TAG]), other.qitemId, old.qitemId);
+    expect(repo.answersForAsk(other.qitemId)).toEqual([]);
+  });
+
   it("right after a first link, before this computer has learned its home's id, the link's mark admits; once known, the stamp must name it", async () => {
     linkedTo = null;   // the dialer reads the home's id from its /healthz once the channel opens, best effort
     const sams = await ask();

@@ -3867,8 +3867,10 @@ export class QueueRepository {
     verifyBeforeCreate?: () => void;
     /** In-process only: a person this linked computer's home vouched for gave this answer, so the reply carries the reserved linked-home
      *  tag. Set by the write contract alone; a caller's own tags may never carry it (operator-configured tags included). */
-    vouched?: true }): Promise<QueueItem> {
-    const { episodeKey, verifyBeforeCreate, vouched, ...rest } = input;
+    vouched?: true;
+    /** In-process only, with `vouched`: the home's words for that person, kept with the answer when it can't go back. */
+    vouchedBy?: string }): Promise<QueueItem> {
+    const { episodeKey, verifyBeforeCreate, vouched, vouchedBy, ...rest } = input;
     // The tags it's given (a Slack route's own, say) never carry OpenRig's: only the in-process flag adds linked-home.
     const create = { ...rest, tags: withoutReservedTags(rest.tags) };
     // A runner's permission request is answered in its ask, and the runner reads the answer back. No reply row: it
@@ -3897,7 +3899,7 @@ export class QueueRepository {
       // or another person's answer then consumes it, as they would a returned answer's row (keptAnswer).
       const note = `${ANSWER_NOT_RETURNED_PREFIX} ${create.destinationSession} references an unknown rig, so the answer is kept on ${ask.qitemId}`
         + (episodeKey ? keptForPark(episodeKey) : "")
-        + `\n${KEPT_ANSWER_FROM}${create.sourceSession}\n${humanAnswerText(create.body)}`;
+        + `\n${KEPT_ANSWER_FROM}${create.sourceSession}${vouchedBy ? `\t${vouchedBy}` : ""}\n${humanAnswerText(create.body)}`;
       this.db.transaction(() => {
         verifyBeforeCreate?.();
         if (!this.answerNotReturned(ask.qitemId, episodeKey)) {
@@ -3918,12 +3920,24 @@ export class QueueRepository {
       && (park === undefined || t.transitionNote.split("\n", 1)[0]!.endsWith(keptForPark(park))))?.transitionNote ?? null;
   }
 
+  /** Whether Mission Control recorded this person's act on this ask as a linked home's forward (route linked-home), which it records
+   *  only after admitting the person: what a stored linked-home tag needs beside it to count. */
+  private homeVouchedAct(askId: string, actor: string): boolean {
+    this.hasMissionControlActions ??= !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_control_actions'").get();
+    return this.hasMissionControlActions && !!this.db.prepare(`SELECT 1 FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?
+      AND json_extract(audit_notes_json, '$.route') = 'linked-home' LIMIT 1`).get(askId, actor);
+  }
+  private hasMissionControlActions?: boolean;
+
   /** The answer kept on an ask whose source's rig isn't known here: who gave it and their words. It's the ask's committed
    *  answer, as a returned answer's row is for a known source. Null when none is kept. For a park, its own (answerNotReturned). */
-  keptAnswer(qitemId: string, park?: string): { actorSession: string; words: string } | null {
+  keptAnswer(qitemId: string, park?: string): { actorSession: string; words: string; vouchedBy?: string } | null {
     const lines = this.answerNotReturned(qitemId, park)?.split("\n");
     if (!lines?.[1]?.startsWith(KEPT_ANSWER_FROM)) return null;
-    return { actorSession: lines[1].slice(KEPT_ANSWER_FROM.length), words: lines.slice(2).join("\n") };
+    // A person a linked computer's home vouched for is kept with the home's words for them (after a tab: no address has one), so
+    // whoever completes the ask closes it as theirs, as the home reported them.
+    const [actorSession, vouchedBy] = lines[1].slice(KEPT_ANSWER_FROM.length).split("\t");
+    return { actorSession: actorSession!, words: lines.slice(2).join("\n"), ...(vouchedBy ? { vouchedBy } : {}) };
   }
 
   /** Every answer this person returned to the ask (one per park), oldest first: after close, a replay finds the one its
@@ -3967,8 +3981,9 @@ export class QueueRepository {
         && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
           // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
           || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))
-          // An answer a linked computer's home vouched for stays its person's: admission was checked when it was made.
-          || (row.tagged === 1 && row.vouched === 1)));
+          // An answer a linked computer's home vouched for stays its person's: admission was checked when it was made, and its
+          // Mission Control record says so (a tag alone could be an older daemon's caller metadata).
+          || (row.tagged === 1 && row.vouched === 1 && this.homeVouchedAct(askId, row.source_session))));
     const firstTagged = candidates.findIndex((row) => row.tagged === 1);
     const history = this.transitionLog.listForQitem(askId);
     // The ask's first close, whatever its state now: a reopen doesn't make later thread replies its answers.
@@ -4110,6 +4125,8 @@ export class QueueRepository {
       } else {
         if (!ask.relayedAnswers || this.isSharedChannel(input.actorSession)
           || (!input.direct.primaryUser && !input.direct.vouched && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");
+        // Who the asker reads: the home's words for a person it vouched for, else the address (which identity and retries use).
+        const from = input.direct.vouchedBy ?? input.actorSession;
         const text = input.direct.text ?? option?.label ?? "";
         if (!text.trim()) refuse("Supply the direct answer's words or option.");
         const { eventId, optionId, attachments, recovering, closeAsk } = input.direct;
@@ -4158,7 +4175,7 @@ export class QueueRepository {
             { kind: "unplaced-reply", qitemId: unplacedId, ...answer, questionId: null }] };
           const describe = (items: HumanQuestion[]) => items.map(q => `${q.id}: ${q.question}`).join("; ") || "none";
           deliver(unplacedId, `Direct reply (not placed): ${ask.summary ?? ask.qitemId}`,
-            `Direct reply from ${input.actorSession} on ${ask.qitemId}; no answer was changed.${named ? ` Selected question: ${named.id}.` : ""}\nOpen questions: ${describe(waiting ? openQuestions() : [])}\nQuestions with a relay: ${describe(relayedQuestions())}\n\n${text}`, "human-reply-unplaced");
+            `Direct reply from ${from} on ${ask.qitemId}; no answer was changed.${named ? ` Selected question: ${named.id}.` : ""}\nOpen questions: ${describe(waiting ? openQuestions() : [])}\nQuestions with a relay: ${describe(relayedQuestions())}\n\n${text}`, "human-reply-unplaced");
         } else if (question) {
           direct = { ...direct, [question.id]: optionId ?? typedReply };
         }
@@ -4166,7 +4183,7 @@ export class QueueRepository {
           correctionId = humanAnswerId(ask.qitemId, `relay-correction:${journal.corrections.length}`);
           journal = { ...journal, corrections: [...journal.corrections, { kind: "direct-correction", qitemId: correctionId, ...placedAnswer }] };
           deliver(correctionId, `Direct correction to a RELAYED answer: ${ask.summary ?? ask.qitemId}`,
-            `Direct correction from ${input.actorSession} to the RELAYED answer on ${ask.qitemId}${question ? `, question ${question.id}${optionId ? `, option ${optionId}` : ""}` : ""}. The relay stays in history. Do not repeat work already performed.\n\n${question && !named ? `${describeTypedReplyPlacement(question, typedReply)}:\n` : ""}${text}`, "human-answer-correction");
+            `Direct correction from ${from} to the RELAYED answer on ${ask.qitemId}${question ? `, question ${question.id}${optionId ? `, option ${optionId}` : ""}` : ""}. The relay stays in history. Do not repeat work already performed.\n\n${question && !named ? `${describeTypedReplyPlacement(question, typedReply)}:\n` : ""}${text}`, "human-answer-correction");
         } else if (!unplacedId) {
           journal = { ...journal, directAnswers: [...(journal.directAnswers ?? []), { kind: "direct-answer", ...placedAnswer }] };
         }
@@ -4242,7 +4259,9 @@ export class QueueRepository {
    * words from the same person for the same question are one reply: a retry returns the first, and nothing is sent twice.
    */
   returnUnplacedReply(input: { qitemId: string; actorSession: string; questionId: string | null; text: string; why: string;
-    nudge?: boolean; identityProvenance?: string; identityPrincipal?: string }, envelope?: {
+    nudge?: boolean; identityProvenance?: string; identityPrincipal?: string;
+    /** A person a linked computer's home vouched for, in the home's words: who the asker reads. */
+    vouchedBy?: string }, envelope?: {
     readonly register: NotifyRegister;
     readonly afterCommit: (wake: () => void) => void;
   }): { qitemId: string; created: boolean; kept?: true } {
@@ -4260,7 +4279,7 @@ export class QueueRepository {
       const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
       const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
         summary: `Direct reply (not placed): ${ask.summary ?? ask.qitemId}`,
-        body: `Direct reply from ${input.actorSession} on ${ask.qitemId}; no answer was changed. ${input.why}`
+        body: `Direct reply from ${input.vouchedBy ?? input.actorSession} on ${ask.qitemId}; no answer was changed. ${input.why}`
           + `${input.questionId ? ` Selected question: ${input.questionId}.` : ""}`
           + `\nOpen questions: ${open.map(q => `${q.id}: ${q.question}`).join("; ") || "none"}\n\n${input.text}`,
         tags: ["human-reply-unplaced", ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))],
@@ -4276,7 +4295,7 @@ export class QueueRepository {
         // that kept answer: they don't complete the set, and later answers aren't held back by them.
         this.transitionLog.append({ qitemId: ask.qitemId, state: ask.state, actorSession: "daemon@system",
           transitionNote: `${keptNote}: ${ask.sourceSession} references an unknown rig, so these words are kept on ${ask.qitemId}, not delivered`
-            + `\nfrom: ${input.actorSession}\n${create.body}` });
+            + `\nfrom: ${input.actorSession}${input.vouchedBy ? `\t${input.vouchedBy}` : ""}\n${create.body}` });
         return { qitemId, created: false, kept: true };
       }
       events.push(created.persistedEvent);
@@ -5156,7 +5175,8 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags) ?? source.tags, input.humanAlert);
+    // Inherited tags are filtered too: a vouched answer handed on doesn't mark its successor as one.
+    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags ?? source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -5349,7 +5369,8 @@ export class QueueRepository {
     const body = input.body ?? source.body;
     const priority = input.priority ?? source.priority;
     const tier = input.tier ?? source.tier;
-    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags) ?? source.tags, input.humanAlert);
+    // Inherited tags are filtered too: a vouched answer handed on doesn't mark its successor as one.
+    const handedTags = withHumanAlertTag(withoutReservedTags(input.tags ?? source.tags), input.humanAlert);
     const tags = handedTags ? JSON.stringify(handedTags) : null;
     const chain = JSON.stringify([...(source.chainOfRecord ?? []), source.qitemId]);
     const targetRepo = input.targetRepo === undefined ? source.targetRepo : input.targetRepo;
@@ -6984,7 +7005,9 @@ export class QueueRepository {
    *  hook reads the ask itself (returnConversationClose returns none for a runner's ask). A prompt no longer waiting is
    *  refused, as settleConversationQuestion refuses a question. Its events join the caller's notify envelope. */
   answerNativeConversationAsk(input: { qitemId: string; actorSession: string; questionId: string; optionId?: string; text?: string;
-    words: string; expectState: QueueState; identityProvenance?: string | null }): QueueItem {
+    words: string; expectState: QueueState; identityProvenance?: string | null;
+    /** A person a linked computer's home vouched for, in the home's words: their answer came from the home, not this Studio. */
+    vouchedBy?: string }): QueueItem {
     const result = this.db.transaction(() => {
       const ask = this.getById(input.qitemId);
       if (!ask || !this.isOpenConversationQuestion(ask) || !runnerPermissionOrigin(ask)) {
@@ -6999,7 +7022,7 @@ export class QueueRepository {
       }
       return this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, state: "done",
         closureReason: "no-follow-on", resolution: input.words, expectState: input.expectState,
-        transitionNote: `direct reply from ${input.actorSession} in Studio on ${ask.sourceSession}'s permission prompt, asked of ${ask.destinationSession}: `
+        transitionNote: `direct reply from ${input.vouchedBy ?? `${input.actorSession} in Studio`} on ${ask.sourceSession}'s permission prompt, asked of ${ask.destinationSession}: `
           + (input.optionId !== undefined ? input.optionId : "their plain yes or no in words"),
         ownerNotificationKind: "human-decision-resolved", identityProvenance: input.identityProvenance ?? null });
     })();
@@ -7017,7 +7040,9 @@ export class QueueRepository {
    *  hook reads words nobody decided on as still waiting, so nothing is allowed or denied by them. A prompt no longer
    *  waiting is refused, as answerNativeConversationAsk refuses it. Its events join the caller's notify envelope. */
   passNativeWordsToConversation(input: { qitemId: string; actorSession: string; words: string; expectState: QueueState;
-    identityProvenance?: string | null; nudge?: boolean }, envelope?: {
+    identityProvenance?: string | null; nudge?: boolean;
+    /** A person a linked computer's home vouched for, in the home's words: who the agent and the history name. */
+    vouchedBy?: string }, envelope?: {
     readonly register: NotifyRegister;
     readonly afterCommit: (wake: () => void) => void;
   }): { item: QueueItem; deliveredQitemId: string; wakeNotRetained: boolean } {
@@ -7033,10 +7058,10 @@ export class QueueRepository {
       if (!words || !this.placeTypedReply(ask, words)) {
         throw new QueueRepositoryError("answer_not_placed", `The person's words couldn't be kept on ${ask.qitemId}; nothing was written.`);
       }
-      const message = nativeWordsForConversation(ask, input.actorSession, words);
+      const message = nativeWordsForConversation(ask, input.vouchedBy ?? input.actorSession, words);
       events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, state: "done",
         closureReason: "no-follow-on", resolution: words, expectState: input.expectState,
-        transitionNote: `${WORDS_PASSED_NOTE}: ${input.actorSession} answered ${ask.sourceSession}'s permission prompt in Studio in their own words, `
+        transitionNote: `${WORDS_PASSED_NOTE}: ${input.vouchedBy ?? input.actorSession} answered ${ask.sourceSession}'s permission prompt ${input.vouchedBy ? "from their home" : "in Studio"} in their own words, `
           + `passed to ${ask.destinationSession} as ${message.qitemId} to judge; nothing is allowed or denied until an agent decides`,
         identityProvenance: input.identityProvenance ?? null }).persistedEvents);
       const create: QueueCreateInput = { qitemId: message.qitemId, sourceSession: input.actorSession, destinationSession: ask.destinationSession,
@@ -7641,7 +7666,7 @@ export class QueueRepository {
         const questions = item.humanQuestions ?? [];
         const decision = questions.length && unansweredQuestions(questions, item.humanAnswers ?? {}).length === 0
           ? formatHumanAnswers(questions, item.humanAnswers ?? {}).join("; ") : humanAnswerText(winner.body);
-        const vouchedWinner = winner.tags?.includes(LINKED_HOME_TAG) === true;
+        const vouchedWinner = winner.tags?.includes(LINKED_HOME_TAG) === true && this.homeVouchedAct(item.qitemId, winner.sourceSession);
         return this.closeDirectAsk(item, winner.sourceSession, decision, !vouchedWinner && !this.answersAsk(item, winner.sourceSession),
           this.answerIdentity(winner.qitemId), vouchedWinner ? "" : null);
       }
@@ -7654,9 +7679,10 @@ export class QueueRepository {
         const decision = questions.length && unansweredQuestions(questions, item.humanAnswers ?? {}).length === 0
           ? formatHumanAnswers(questions, item.humanAnswers ?? {}).join("; ") : kept.words;
         return this.closeDirectAsk(item, kept.actorSession, decision,
-          mine ? input.primaryUser === true : !this.answersAsk(item, kept.actorSession),
+          mine ? input.primaryUser === true : !kept.vouchedBy && !this.answersAsk(item, kept.actorSession),
           mine ? { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null } : { provenance: null, principal: null },
-          mine ? input.vouched ?? null : null, mine ? input.viaHome ?? null : null);
+          // The kept answer's own vouch, whoever completes it: the attribution it was accepted under.
+          kept.vouchedBy ?? (mine ? input.vouched ?? null : null), mine ? input.viaHome ?? null : null);
       }
       // A close that consumes this caller's own committed answer carries that answer's identity too, so attribution doesn't
       // depend on who completes it. Only a close with no committed answer takes the caller's.
