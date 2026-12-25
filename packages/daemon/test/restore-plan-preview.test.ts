@@ -165,6 +165,19 @@ describe("FR-6 restore-plan token state", () => {
     expect(preview.mutated).toBe(false);
   });
 
+  it("forecasts a tokenless Pi occupant's written session file as restore does: resumed, not a decision (#5224)", () => {
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "pi" }, { id: "n2", logicalId: "b", runtime: "pi" }]);
+    const tokenless = { resumeToken: null, resumeType: null, resumeProvenance: null };
+    const written = vi.fn((occupant: PreviewSessionRow, runtime: string | null) => occupant.nodeId === "n1" && runtime === "pi");
+    const preview = buildRestorePlanPreview(rig, null, [row("n1", tokenless), row("n2", tokenless)], undefined, NOW,
+      {}, undefined, undefined, undefined, undefined, written);
+    expect(preview.nodes[0]).toMatchObject({ intendedAction: "resume-original", freshRequired: false,
+      reason: expect.stringContaining("session file Pi wrote") });
+    // No evidence: restore's own rule, as before.
+    expect(preview.nodes[1]).toMatchObject({ intendedAction: "awaiting-decision", freshRequired: true });
+    expect(written).toHaveBeenCalledWith(expect.objectContaining({ id: "s-n1" }), "pi");
+  });
+
   it("unverified: a present token that was never probed", () => {
     const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code" }]);
     const p = buildRestorePlanPreview(rig, null, [row("n1", { resumeLastVerified: null, resumeLastProbeStatus: null })], undefined, NOW);

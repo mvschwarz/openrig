@@ -45,7 +45,7 @@ A fresh export avoids this case when the source still knows that the marker is `
 
 A transition can carry `writerRuntime`. OpenRig records it at the write when it can match the recorded writer's occupant generation to a managed launch or runtime switch. With no matching evidence, the field is absent. This includes writes relayed without origin runtime evidence and transitions written before this field existed. The runtime is a label, independent of authorization, model and review independence. It remains attached to the transition after the writer's seat changes runtime or retires. An older importer can read a valid v2 archive and drop this optional field because it inserts only the columns it knows.
 
-The origin identity is `(hostId, mintedAt)`. There is no `origin.generation`: the numeric host counter shown in the v3 archive and receipt examples is not a source identity field. Activation ordering and the receipt format belong to later work.
+The origin identity is `(hostId, mintedAt)`. There is no `origin.generation`: the numeric host counter shown in the v3 archive and receipt examples is not a source identity field. Activation ordering and the receipt format are described in [Queue transfer activation](queue-transfer-activation.md).
 
 `origin.openrigVersion` is the version bundled with the exporting CLI; it can differ from the running daemon's version. `origin.schemaMigration` records the source database's schema migration.
 

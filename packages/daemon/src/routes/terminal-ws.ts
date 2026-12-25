@@ -202,7 +202,10 @@ export function registerTerminalWs(
           openSocket: c.get("remoteSocketImpl") as RemoteTerminalDeps["openSocket"],
         });
       }
+      // `broker` is set once early frames have drained, so new frames go to it directly. `attached` is set as soon as
+      // attach succeeds, so a close during the drain detaches at once and the broker can drop input still queued.
       let broker: TerminalSessionBroker | null = null;
+      let attached: TerminalSessionBroker | null = null;
       let subscriber: TerminalSubscriber | null = null;
       // The WebSocket can close DURING the async attach (before the broker
       // reference resolves). Without this flag, onClose would find broker===null
@@ -217,21 +220,20 @@ export function registerTerminalWs(
       const earlyFrames: string[] = [];
       let earlyFrameBytes = 0;
 
-      const handleFrame = async (data: string): Promise<void> => {
-        if (!broker) return;
+      const handleFrame = async (target: TerminalSessionBroker, data: string): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
         try {
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
-            await broker.input({ type: "keys", keys: msg.keys as string[] });
+            await target.input({ type: "keys", keys: msg.keys as string[] });
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await broker.input({ type: "text", text: msg.text });
+            await target.input({ type: "text", text: msg.text });
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
             // viewer scrolls independently (read-only on the shared pane).
-            if (subscriber) await broker.scroll(subscriber, msg.offset);
+            if (subscriber) await target.scroll(subscriber, msg.offset);
           }
           // FR-7: there is intentionally NO resize branch. The broker owns the
           // fixed canonical geometry; a client-driven resize is ignored so
@@ -274,16 +276,18 @@ export function registerTerminalWs(
             sub.close(1011, "terminal attach failed");
             return;
           }
-          broker = b;
           // If the socket closed while attach was in flight, detach now so the
           // broker does not retain a dead subscriber (detach is idempotent).
+          attached = b;
           if (closed) { b.detach(sub); return; }
-          // Drain any frames that arrived while attach was in flight, in order.
+          // Drain any frames that arrived while attach was in flight, in order. The broker stays unset until the queue is
+          // empty, so a frame that arrives during the drain is queued behind the earlier ones instead of passing them.
           while (earlyFrames.length > 0 && !closed) {
             const next = earlyFrames.shift()!;
             earlyFrameBytes -= Buffer.byteLength(next, "utf8");
-            await handleFrame(next);
+            await handleFrame(b, next);
           }
+          broker = b;
         },
 
         async onMessage(evt: { data: unknown }, ws: { close(code: number, reason: string): void }) {
@@ -304,13 +308,13 @@ export function registerTerminalWs(
             earlyFrameBytes += bytes;
             return;
           }
-          await handleFrame(data);
+          await handleFrame(broker, data);
         },
 
         async onClose() {
           closed = true;
-          if (broker && subscriber) {
-            broker.detach(subscriber);
+          if (attached && subscriber) {
+            attached.detach(subscriber);
           }
         },
       };

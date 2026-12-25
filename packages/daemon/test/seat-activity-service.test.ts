@@ -307,6 +307,51 @@ describe("SeatActivityService", () => {
       }
     });
 
+    it("a scheduled poll whose seat read fails is reported, leaves no unhandled rejection, and the next tick polls", async () => {
+      const db = await makeDb();
+      db.prepare("INSERT INTO rigs (id, name) VALUES ('r1', 'rig-a')").run();
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id) VALUES ('n1', 'r1', 'dev')").run();
+      const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, ?, ?)")
+        .run("s1", "n1", "dev@rig", "running", ts);
+      // The pass's first read, before any of its per-seat catches, fails once as a locked database would.
+      const prepare = db.prepare.bind(db);
+      let failures = 0;
+      const read = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (failures === 0 && sql.includes("WHERE s.status = 'running'")) {
+          failures++;
+          throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        }
+        return prepare(sql);
+      }) as typeof db.prepare);
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", onUnhandled);
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const svc = new SeatActivityService({ tmux: makeTmuxAdapter({ "dev@rig": FIXED_NOW_EPOCH }), defaultWindowSeconds: 3, now: () => FIXED_NOW });
+      try {
+        svc.start(db, 100);
+        await vi.advanceTimersByTimeAsync(100);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(failures).toBe(1);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining("[seat-activity]"), expect.objectContaining({ code: "SQLITE_BUSY" }));
+        expect(unhandled).toEqual([]);
+        expect(svc.getSeatActivity("dev@rig")).toBeNull();
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(svc.getSeatActivity("dev@rig")?.isActiveWithinWindow).toBe(true);
+        expect(log.mock.calls.filter(([message]) => String(message).includes("[seat-activity]"))).toHaveLength(1);
+      } finally {
+        svc.stop();
+        log.mockRestore();
+        read.mockRestore();
+        vi.useRealTimers();
+        process.off("unhandledRejection", onUnhandled);
+        db.close();
+      }
+    });
+
     it("drops cached observations for seats no longer in the running set (memory hygiene)", async () => {
       const db = await makeDb();
       try {

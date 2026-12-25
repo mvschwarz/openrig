@@ -4,10 +4,14 @@
 // items live in Needs you (this place redirects there), everything else lives here.
 // Work draws through lit-html (shell/tpl.mjs): every value is escaped by default, lists are keyed, and a later
 // draw into the same element updates only what changed (the sidebar redraws as each read answers).
+import { liveClient, aboutItem } from "../../live.mjs";
+import { liveMain } from "./live.mjs";
+import { runLevel, missionAt, missionRowAt, notYetTpl, liveParams, setLiveParams, viewOf, piecesTpl, piecesOf, rowsTpl, boardTpl, diagramTpl, feedTpl, feedRows, latestOf, workspaceTpl, besideTpl, splitOf, onHold, agentsTpl, LW_WORDS, setPlaces, viewsOf, shownView, stepsRecorded } from "./live-work.mjs";   // Calm and Live: one page per level
+import { SIDEBAR_KINDS, sidebarPeek } from "./live-sidebar.mjs";   // Live's readings in the drawer: a slice and an agent
 import { lastUpdated } from "../../shell/times.mjs";
 import { html, nothing, render, trusted, mount, appIcon, live } from "../../shell/tpl.mjs";
 import { waiting, WAIT_WORDS } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
-import { gi, table, stateChip, whoWords, when, age, textHtml, refc, recordedAnswerHtml, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
+import { gi, table, stateChip, namedWords, actorWords, partiesOf, namesFor, itemAnswerHtml, when, age, textHtml, refc, historyRuns, styles, titleHtml, tourLine, tourChip, netFromWords, keyed, ORDER } from "./view.mjs";
 import { busyTyping } from "../../shell/cache.mjs";   // an item's re-read waits while the person types
 import { WKWORDS, unreadWhy, agentsOf, listModel, summaryWords, orderTpl, chipsTpl, noticeTpl, heldTpl, tableTpl, bookkeepingTpl, markTpl, progressOf, rowOf } from "./list.mjs";
 import { icon } from "../../kit/icons.mjs";
@@ -20,6 +24,7 @@ import { blockerLabel, waitWords } from "./blocker.mjs";
 import { workState, netName } from "../agents/index.mjs";   // the agent's own Work tab's words, so both tables read the same
 import { hereName, hhmm } from "../agents/machines.mjs";
 import { NWORDS } from "../agents/network-words.mjs";   // the outage line on Sent
+import { addressAfter, nameWithAddress } from "../agents/address-view.mjs";   // a network agent's address: after its name, or in its tooltip
 import { markdown } from "../../shell/markdown.mjs";
 import { servicesOverview, servicePage, areaPage, missionsOverview, serviceRows, servicesTable, flagDot } from "./services.mjs";
 import { decisionsMain, decisionPeek } from "./decisions.mjs";   // Work › Decisions; a decision in the one drawer
@@ -35,8 +40,8 @@ import { fleetWorkSection, fleetReadable } from "./fleet.mjs";   // the fleet's 
 import { machinesReading } from "./filling.mjs";   // which paired machines the sidebar is still reading (the MISSIONS head's spinner says them)
 
 // "services" and "missions" are the two overviews (their value is always "all").
-const KINDS = ["missions", "services", "view", "stream", "project", "mission", "slice", "agent", "item", "decision"];
-const OVERVIEWS = ["missions", "services"];
+const KINDS = ["workspace", "missions", "services", "view", "stream", "project", "mission", "slice", "agent", "item", "decision"];
+const OVERVIEWS = ["workspace", "missions", "services"];
 const kindOf = (r) => [...KINDS].reverse().find((k) => r[k] !== undefined);
 // The empty In flight view's words.
 export const IN_FLIGHT_EMPTY = "Nothing in flight. Conversations live in Agents. When your lead takes on a request that needs real work, it shows up here, from in flight to done.";
@@ -69,7 +74,7 @@ function framed(el, ctx) {
 /** @param {any} el */
 const unframed = (el) => { frames.delete(el); return el; };
 // Decisions sits between Needs you and Done.
-const VIEWS = [["in-flight", "In flight"], ["needs-you", "Needs you"], ["decisions", "Decisions"], ["done", "Done"], ["not-in-a-slice", "Not in a mission or service"], ["sent-network", "Sent to network agents"]];
+const VIEWS = [["in-flight", "In flight"], ["live", "Live"], ["needs-you", "Needs you"], ["decisions", "Decisions"], ["done", "Done"], ["not-in-a-slice", "Not in a mission or service"], ["sent-network", "Sent to network agents"]];
 // What this workspace sent to network agents. One host read,
 // memoised per page like the tree; a Studio without network agents (404) doesn't list the view.
 const sentMemo = new WeakMap();
@@ -160,19 +165,24 @@ const itemChip = (i) => html`<span class=${`or-chip ${stateTone(i)}`} data-state
  *  state, update time or open-ness moves, onChange redraws it, waiting while the person is typing (busy). It stops when the page is left.
  *  @param {string} id @param {any} i @param {any} ctx @param {AbortSignal} signal @param {() => void} onChange */
 export const ITEM_AGAIN_MS = 15_000, ITEM_AGAIN_MAX_MS = 60_000;
-export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any, everyMs?: number, maxMs?: number, busy?: () => boolean, roster?: any }} */ { win = globalThis, everyMs = ITEM_AGAIN_MS, maxMs = ITEM_AGAIN_MAX_MS, busy = () => false, roster = null } = {}) {
+/** Who took a Timeline step, worded as History words it: named only on proven provenance, Core's own daemon as OpenRig. */
+export const timelineBy = (e) => actorWords(e.actor, e.provenance);
+export const ITEM_EVENT_MS = 1_000;
+export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any, everyMs?: number, maxMs?: number, busy?: () => boolean, roster?: any, feed?: any }} */ { win = globalThis, everyMs = ITEM_AGAIN_MS, maxMs = ITEM_AGAIN_MAX_MS, busy = () => false, roster = null, feed = liveClient(win) } = {}) {
   if (!i?.open || signal?.aborted || typeof signal?.addEventListener !== "function") return;   // no page signal: nothing that could stop it
-  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null]);
+  const sig = (/** @type {any} */ x) => JSON.stringify([x?.state ?? null, x?.updatedAt ?? null, x?.open ?? null, x?.title ?? null]);
   const assignee = i.assignee?.kind === "agent" ? i.assignee.address : null;
   const agentSig = (r) => { const row = rowOf(i, agentsOf(r)); return JSON.stringify(row.held); };
-  const was = sig(i), wasAgent = agentSig(roster); let wait = everyMs, timer = /** @type {any} */ (null), moved = false, reading = false;
+  const was = sig(i), wasAgent = agentSig(roster); let wait = everyMs, timer = /** @type {any} */ (null), dueAt = 0, moved = false, reading = false;
+  const after = (/** @type {number} */ ms) => { clearTimeout(timer); dueAt = Date.now() + ms; timer = setTimeout(tick, ms); timer?.unref?.(); };
   const tick = async () => {
     timer = null; if (signal.aborted || reading) return;
     if (moved) { if (!busy()) { onChange(); return; } }
     else if (win.document?.visibilityState !== "hidden") {
       reading = true;
+      // ?timeline=0: the poll only compares state, so it never pays for the Timeline's chain reads.
       const [d, agents] = await Promise.all([
-        ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`, { signal, fresh: true }).catch(() => null),
+        ctx.api(`/api/places/work/item/${encodeURIComponent(id)}?timeline=0`, { signal, fresh: true }).catch(() => null),
         assignee ? ctx.api("/api/studio/agents", { signal, fresh: true }).catch(() => null) : null,
       ]).finally(() => { reading = false; });
       if (signal.aborted) return;
@@ -180,11 +190,19 @@ export function followItem(id, i, ctx, signal, onChange, /** @type {{ win?: any,
       if (agentMoved || (d && d.ok !== false && d.item && sig(d.item) !== was)) { moved = true; if (!busy()) { onChange(); return; } wait = everyMs; }
       else wait = Math.min(maxMs, wait * 2);
     }
-    timer = setTimeout(tick, wait); timer?.unref?.();
+    // The poll is the floor, stream or no stream: the read also refreshes the assignee's roster row (held at a prompt, paused), which
+    // this machine's stream never carries.
+    after(wait);
   };
-  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  // Live (web/live.mjs): an event naming this item, or a gap, only brings the next read sooner (an event coalesced to a second).
+  const soon = (/** @type {number} */ ms) => { if (signal.aborted || reading || (timer && dueAt <= Date.now() + ms)) return; after(ms); };
+  const off = feed ? feed.listen((msg) => {
+    if (msg.status === "gap") { soon(0); return; }
+    if (msg.events?.some((e) => aboutItem(e, id))) soon(ITEM_EVENT_MS);
+  }) : null;
+  signal.addEventListener("abort", () => { clearTimeout(timer); off?.(); }, { once: true });
   // unref: in Node (tests) a page that's never left mustn't keep the process alive; a browser's timer has no unref and runs as it should.
-  timer = setTimeout(tick, wait); timer?.unref?.();
+  after(wait);
 }
 
 /**
@@ -205,7 +223,7 @@ export async function sameNameOf(i, agents, ctx) {
  * @param {{ who: string, net?: boolean }} r @param {{ name: string, net: string, here: string, dir?: string } | null} same */
 export const historyWho = (r, same) => (same && r.who === same.name ? (r.net ? same.net : same.here) : r.who);
 async function itemPage(el, id, ctx, signal) {
-  const d = await ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`); if (signal.aborted) return;
+  const d = await ctx.api(`/api/places/work/item/${encodeURIComponent(id)}?timeline=0`); if (signal.aborted) return;
   if (d.ok === false) { draw(el, html`<div class="wl"><p class="muted">${d.why ?? "This item isn't available here."} <code class="qid">${id}</code></p></div>`); return; }
   const i = d.item;
   // One home: the person's open item opens in Needs you (replace, so Back doesn't bounce).
@@ -223,7 +241,6 @@ async function itemPage(el, id, ctx, signal) {
   if (d.ending?.resolution) { try { endingMd = await markdown(d.ending.resolution, { ctx, signal, studioFallback: true }); } catch { endingMd = null; } if (signal.aborted) return; }
   const agent = i.assignee?.kind === "agent" ? i.assignee : null;
   // The lead by name, never "your lead"; with neither an agent nor a lead, just "Ask about this".
-  const askTo = agent ? agent.name : ctx.lead ? ctx.lead.split("@")[0] : "";
   const w = d.waitingOn;
   const waiting = (w) => html`<span class="ev3">${w.kind ? waitWords(w) : html`Waiting on ${w.unavailable ? "another item (not available here)" : html`<a class="lnk" href="${ctx.href({ item: w.id })}" style="font-size:13px;line-height:20px">${w.yours && w.reference ? `your decision ${w.reference.ref}` : w.title ?? "another item"} →</a>`}`}</span>`;
   // A run of the same step reads as one line
@@ -238,15 +255,22 @@ async function itemPage(el, id, ctx, signal) {
   const roster = await Promise.resolve(ctx.api("/api/studio/agents")).catch(() => null); if (signal.aborted) return;
   const agents = agentsOf(roster), row = rowOf(i, agents), p = row.progress, a = row.a, ref = i.reference?.ref ?? "";
   same = await sameNameOf(i, agents, ctx); if (signal.aborted) return;
+  // The item page's one set of names (Live's rule): the item's parties (a network agent by its network address), its history's actors, the
+  // network sender's address, and a same-named agent in this machine's roster (sameNameOf), so two agents with one short name read apart
+  // on every line here (Assigned to, Ask, History, the answer, the ending).
+  const named = namesFor([...partiesOf(i, d.history ?? []), i.network?.fromAddress, i.network?.toAddress,
+    ...(same ? [...agents.keys()].filter((/** @type {string} */ k) => agents.get(k)?.name === same.name) : [])].filter(Boolean));
+  const askTo = agent ? namedWords(agent, named) : ctx.lead ? ctx.lead.split("@")[0] : "";   // apart from a namesake on the item
   const u = updatedWords(i.updatedAt);
   const showProg = i.open && (p.bar || row.paused || row.held || row.stuck || i.step);
   // A sent request's agent is the network's (no local address): its link opens that agent's own page by its network id, never bare Agents.
   const agentHrefId = agent?.address || (i.network && "to" in i.network && typeof i.network.toId === "string" ? `net:${i.network.toId}` : "");
-  const paint = () => draw(el, html`<div class="v2-page wk-page wk-item">${crumb(i, ctx, d.startedSlice, d.names)}${[
+  const paint = (tl, src) => { const s = src ?? d; const i = src ? src.item : s.item; const tlLink = (row, label) => tl.timelineOn ? html`${label}` : html`<a class="lnk" href="${ctx.href({ item: row })}">${label}</a>`; draw(el, html`<div class="v2-page wk-page wk-item">${crumb(i, ctx, s.startedSlice, s.names)}${[
     html`<div class="v2-headtext"><div class="wk-ititle"><h1 class="v2-title">${i.title ?? "(no summary)"}</h1>${itemChip(i)}${
       ref ? html`<button class="or-ref" type="button" data-copy=${ref} aria-label=${`Copy ref ${ref}`}>${ref} ${trusted(icon("copy", { size: 11 }))}</button>` : ""}</div>${
-      d.startedSlice?.ending && !d.ending ? legacy(endingHtml(d.startedSlice.ending, ctx)) : ""}${i.network ? html`<p class="wk-iline">${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}</p>` : ""}${tourLine(i)}${
-      html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${same && agent.name === same.name ? (same.dir === "to" ? same.net : same.here) : agent.name}</a>` : html`<b>${whoWords(i.assignee)}</b>`}${
+      s.startedSlice?.ending && !s.ending ? legacy(endingHtml(s.startedSlice.ending, ctx, named)) : ""}${i.network ? html`<p class="wk-iline" data-network-line>${netFromWords(same ? { ...i.network, [same.dir]: same.net } : i.network)}${
+        addressAfter("to" in i.network ? i.network.toAddress : i.network.fromAddress)}</p>` : ""}${tourLine(i)}${
+      html`<p class="wk-iline">Assigned to ${agent ? html`<a href="${ctx.href({ agent: agentHrefId })}">${markTpl(a?.app ?? "")}${namedWords(agent, named)}</a>` : html`<b>${namedWords(i.assignee, named)}</b>`}${
         i.stream ? ` · ${i.stream.name}` : ""} · ${u ? html`Updated <span title=${dayClock(i.updatedAt)}>${u}</span>` : "Last updated not recorded"}</p>`}</div>`,
     showProg ? html`<div class=${`wk-iprog wk-prog ${p.tone}`}>${p.bar ? html`<span class=${`or-steps ${p.tone === "warn" || p.tone === "bad" ? p.tone : ""}`} aria-hidden="true">${Array.from({ length: p.bar.n }, (_, j) => html`<i class=${j < p.bar.k ? "on" : ""}></i>`)}</span>` : ""}<span class="wk-progw">${p.words}</span></div>` : "",
     row.paused ? html`<div class="or-notice warn band wk-notice" role="status" data-work-prompt><p><span class="or-dot waiting" aria-hidden="true"></span><span><b>${a?.name ?? agent?.name}</b>${WKWORDS.noticeOne("this item")}</span></p>${
@@ -256,14 +280,19 @@ async function itemPage(el, id, ctx, signal) {
     html`<div class="or-acts"><button class="or-btn small secondary" type="button" data-ask>${askTo ? `Ask ${askTo} about this` : "Ask about this"}</button><button class="or-act" type="button" data-qid aria-expanded="${showId.has(i.id)}">Item id</button></div>`,
     showId.has(i.id) ? html`<div class="row"><code class="qid">${i.id}</code><button class="or-act" type="button" data-copy-id>Copy</button><span class="sub">The id agents use. You rarely need it.</span></div>` : "",
     w ? waiting(w) : "",
-    d.ending ? legacy(itemEndingHtml(d.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), { open: showAll.has(`answer:${i.id}`) })) : "",
+    s.ending ? legacy(itemEndingHtml(s.ending, ctx, (t) => (endingMd != null ? trusted(endingMd) : textHtml(t)), { open: showAll.has(`answer:${i.id}`), named: named })) : "",
     // Between agents, the body is one agent's brief to another: the title and
     // How it ended are the person's summary, so the brief stays folded behind its own name.
-    i.body && i.assignee?.kind === "agent" && !showAll.has(i.id) ? html`<button class="lnk" type="button" data-full style="align-self:flex-start">${WKWORDS.briefShow(agent?.name ?? i.assignee.name ?? "the agent")}</button>` :
+    i.body && i.assignee?.kind === "agent" && !showAll.has(i.id) ? html`<button class="lnk" type="button" data-full style="align-self:flex-start">${WKWORDS.briefShow(namedWords(agent, named) || agent?.name || i.assignee.name || "the agent")}</button>` :
     i.body ? html`<div class="qbody ${showAll.has(i.id) || i.assignee?.kind === "agent" ? "" : "clip"}">${bodyMd != null ? trusted(bodyMd) : textHtml(i.body)}</div><button class="lnk" type="button" data-full style="align-self:flex-start">${showAll.has(i.id) ? (i.assignee?.kind === "agent" ? WKWORDS.briefHide : "Show less") : "Show all"}</button>` : html`<p class="muted">The full text can't be read right now.</p>`,
-    i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? recordedAnswerHtml(i) : "",
-    html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${d.history ? html`${historyRuns(d.history, i, d.ending).map(step)}${d.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${d.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`]}</div>`);
+    i.ask?.recorded || i.ask?.answers || i.delegatedDecision ? itemAnswerHtml(i, s, named) : "",
+    html`<section class="wk-isec hist"><h2>History</h2><div class="wk-hist">${s.history ? html`${historyRuns(s.history, i, s.ending, named).map(step)}${s.historyBounded ? html`<span class="sub">The 50 most recent.</span>` : ""}` : html`<span class="sub">${s.historyWhy ?? "The history can't be read right now."}</span>`}</div></section>`,
+    // Timeline: the item's whole chain as one record — every transition in time order, each linking to its row.
+    (tl === undefined ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">Loading…</span></div></section>` : tl === null ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">The Timeline couldn't be read.</span></div></section>` : (tl.timeline || tl.related?.length) ? html`<section class="wk-isec hist"><h2>Timeline</h2><div class="wk-hist"><span class="sub">From the item's recorded links — activity as recorded, not independently verified handoffs.</span>${tl.timeline ? tl.timeline.map((e) => e.kind === "remote" ? html`<span class="ev3">${e.id} · ${e.via === "pushed" ? html`on ${e.on}` : html`pulled from another host through entry ${e.entry}`}</span>` : e.kind === "gap" ? html`<span class="ev3">${e.id} · ${e.gap === "unread" ? "couldn't be read just now" : e.gap === "erased" ? "content erased" : "not on this host: missing, archived or erased"}</span>` : html`<span class="ev3">${tlLink(e.row, e.rowLabel ?? e.row)} · ${e.state ? e.state[0].toUpperCase() + e.state.slice(1).replaceAll("-", " ") : "Updated"}${e.by && !(e.net && timelineBy(e) === "OpenRig") ? ` by ${timelineBy(e)}` : ""} · ${at(e.at)}</span>`) : ""}${tl.timelineOrderFuzzy ? html`<span class="sub">Clock times may not give an exact order.</span>` : ""}${tl.related?.length ? html`<span class="sub">Related: ${tl.related.map((x) => tlLink(x.id, x.label ?? x.id))} — this item's updates post into its thread.</span>` : ""}${tl.timelineOn ? html`<span class="sub">These items are on ${tl.timelineOn}, so they aren't linked: a link here would open this machine's item of that id.</span>` : ""}${tl.timelineBounded ? html`<span class="sub">The 300 most recent.</span>` : ""}${tl.timelineRowsTrimmed ? html`<span class="sub">Only the 30 most recent chain rows are shown.</span>` : ""}</div></section>` : ""),
+  ]}</div>`); };
   paint();
+  // The item opens before the chain walk finishes: the walk's reads have timeouts and later hops wait on earlier ones.
+  ctx.api(`/api/places/work/item/${encodeURIComponent(id)}`, { fresh: true, signal }).then((t) => { if (!signal.aborted) paint(t.ok === false ? null : t, t.ok !== false && t.item && JSON.stringify(t.item) !== JSON.stringify(d.item) ? t : undefined); }).catch(() => { if (!signal.aborted) paint(null); });
   followItem(id, i, ctx, signal, () => ctx.go(location.pathname + location.search, { replace: true }), { busy: () => busyTyping(el, globalThis.document?.activeElement), roster });
   if (globalThis.document?.createElement && typeof el.addEventListener === "function") { const off = installCopy(el); signal.addEventListener?.("abort", off, { once: true }); }
   el.addEventListener("click", (e) => {
@@ -283,9 +312,39 @@ function rowLinks(el, ctx, signal) {
   el.addEventListener("click", (e) => { if (e.target.closest("a,button,summary")) return; const tr = e.target.closest("tr[data-href]"); if (tr) ctx.go(tr.dataset.href); }, { signal });
 }
 
+/** A mission, Calm or Live (live-work.mjs): today's page with its step board, each card carrying its requests as pieces; By agent, the
+ *  Diagram in the board's place. Live re-reads its records when something in it happened, and a card that changed step glides there. */
+function missionLevel(el, r, d, plan, ctx, signal, planQ) {
+  const m = plan.mission, names = [m.id, m.recordedId].filter(Boolean).map(String);
+  /** @type {any} */ let cur = plan, last = null;
+  const paint = (/** @type {HTMLElement} */ body, /** @type {any} */ o) => {
+    last = { body, o };
+    // A past moment: each slice where the log puts it then (missionAt), never today's step; the present is today's records.
+    const then = o.past ? missionAt({ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }, o.requests).slices : cur.slices, shown = then === cur.slices ? cur : { ...cur, slices: then };
+    shown.lwPieces = (/** @type {any} */ sl) => piecesTpl(piecesOf(o.requests, { mission: names, slice: [sl.key, sl.id, ...(sl.aliases ?? [])].filter(Boolean), project: r.project }), { now: o.now });
+    const one = [{ ...shown.mission, slices: shown.slices }], v = shownView(r, head.views);
+    setPlaces(one, r.project ?? "");
+    // Rows, Board (today's step board, the default), Diagram (only with recorded steps) or Agents, in the board's place; Live's slices
+    // table is the feed (Calm keeps today's).
+    shown.lwUnder = true;   // the sentence and the time bar go under the mission's title
+    shown.lwVisual = v === "rows" ? rowsTpl({ missions: one, services: [], requests: o.requests, project: r.project ?? "", r, ctx, now: o.now })
+      : v === "diagram" ? diagramTpl({ missions: one, requests: o.requests, project: r.project ?? "", ctx, now: o.now, r })
+      : v === "agents" ? agentsTpl({ requests: o.requests, r, ctx, now: o.now, scope: new Set(names), missions: one }) : null;
+    // Live: the slices table is the feed, beside the page on a wide window (live-work.css's one width), after it on a narrow one.
+    shown.lwAside = o.live;
+    if (!o.live) { missionMain(body, r, d, shown, ctx, signal); return; }
+    const sp = splitOf(body);
+    missionMain(sp.work, r, d, shown, ctx, signal);
+    if (sp.side) render(html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(one, r.project ?? ""), latest: latestOf(o.steps, o.now), live: true, ctx, project: r.project ?? "", key: body, now: o.now, compact: true, r, within: one })}`, sp.side);
+  };
+  const head = { at: 2, project: r.project ?? m.project ?? "", mission: m.id, missionTitle: m.title ?? m.id, views: viewsOf(r, stepsRecorded([{ slices: plan.slices }])) };
+  return runLevel(el, { r, ctx, signal, head, paint, scope: () => new Set(names), missions: () => [{ id: m.id, recordedId: m.recordedId, project: r.project ?? m.project ?? "", slices: cur.slices }],
+    reread: async () => { const p = await ctx.api(`/api/places/work/plan?${new URLSearchParams(planQ)}`, { fresh: true }).catch(() => null); if (p?.ok && last) { cur = p; paint(last.body, last.o); } } });
+}
 function missionMain(el, r, d, plan, ctx, signal) {
   const m = plan.mission, scope = JSON.stringify([r.project ?? "", r.mission]), asItems = itemsView.has(scope);
-  const why = (words) => (plan.itemsKnown ? "" : html`<p class="sub" role="note">${plan.itemsWhy || words}</p>`);
+  // The items couldn't be read; or they were, but whether a waiting one is past its pickup deadline couldn't be checked (plan.stuckWhy).
+  const why = (words) => (plan.itemsKnown ? plan.stuckWhy ? html`<p class="sub" role="note">${plan.stuckWhy}</p>` : "" : html`<p class="sub" role="note">${plan.itemsWhy || words}</p>`);
   // A service (its SPEC says workshape: service, or it carries a service record: owner/standby, POLICY or
   // RUNBOOK) opens on its health view.
   if (m.workshape === "service") { styles("/places/work/services.css"); draw(el, html`<div class="wl" style="max-width:1040px">${servicePage(plan, ctx)}${relatedWork(plan, ctx)}</div>`); rowLinks(el, ctx, signal); return; }
@@ -341,6 +400,8 @@ function slicePageMain(el, r, d, plan, ctx) {
   const note = (t) => html`<p class="sub" role="note">${t}</p>`;
   const projected = isProjected(plan.slice);   // the slice page's own test (plan.mjs), so its header and its work table agree
   draw(el, html`<div class="wl" style="max-width:980px">${legacy(slicePage(plan, ctx))}${[
+    // Whether a waiting item is past its pickup deadline couldn't be checked (the mission page says it the same way).
+    plan.stuckWhy && !plan.slice.possibleOnly ? note(plan.stuckWhy) : "",
     // The table shows the same items the plan derived from (every binding, folder key or stable SPEC id), not a second query.
     plan.slice.possibleOnly ? note(plan.slice.itemsWhy)   // the anomaly rule: its work is possible, never assigned
       : Array.isArray(plan.slice.items) && projected ? html`${plan.itemsWhy ? note(plan.itemsWhy) : ""}${sliceWorkTpl(plan.slice.items, ctx)}`
@@ -361,7 +422,7 @@ function missionLine(m) {
     const older = chosen.reduce((n, s) => n + (s.unlabelled ?? 0), 0);
     return [`${chosen.length} slice${chosen.length === 1 ? "" : "s"}`, ...[...tally].map(([w, n]) => `${n} ${w}`), ...(proposed ? [`${proposed} proposed`] : []), ...(m.noWork ? ["No work yet"] : []), ...(older ? [olderUnlabelled(older)] : [])].join(" · ");
 }
-function projectMissionsHtml(plan, project, ctx) {
+function projectMissionsHtml(plan, project, ctx, lw = /** @type {any} */ (null)) {
   if (!plan) return "";
   // A project with no folder here (a tag-only project, or no Files roots) shows just its items, as before; only real doubt is said.
   // A project with no project folder says plainly what's missing (its items are in the views), never an empty page.
@@ -381,8 +442,19 @@ function projectMissionsHtml(plan, project, ctx) {
   const other = missions.filter((m) => m.shape?.shape !== "release");
   const closed = ended.length ? html`<details class="wk-more"><summary class="lnk">Closed (${ended.length})</summary><ul class="outl">${list(ended)}</ul></details>` : "";
   const svc = services.length ? html`<h3 class="h3s">Services</h3>${servicesTable(serviceRows(services.map((m) => ({ m, project })), ctx, { intent: false }))}` : "";
-  if (!releases.length) return html`${other.length ? html`<h3 class="h3s">Missions</h3><ul class="outl">${list(other)}</ul>` : ""}${svc}${closed}`;   // no release recorded: as before
-  return html`${trainHtml(releases, project, ctx)}${other.length ? html`<h3 class="h3s">Other missions</h3><ul class="outl">${list(other, (m) => li(m, m.shape?.shape === "unknown" ? html` <span class="sub" style="display:inline">Recorded as “${m.shape.shapeRaw}”</span>` : ""))}</ul>` : ""}${svc}${closed}`;
+  // The project's work: Rows (the default), Board or Diagram, then its slices table, the live feed (five, then Show all).
+  const v = lw ? shownView(lw.r, lw.views ?? viewsOf(lw.r)) : "rows", readable = (/** @type {any[]} */ ms) => ms.filter((m) => m.ok !== false);
+  if (lw) setPlaces(readable(missions), project);
+  const visual = (/** @type {any[]} */ ms) => (v === "board" ? boardTpl({ missions: readable(ms), requests: lw.requests, project, r: lw.r, ctx, now: lw.now, all: lw.all, end: lw.end })
+    : v === "diagram" ? diagramTpl({ missions: readable(ms), requests: lw.requests, project, ctx, now: lw.now, r: lw.r })
+    : v === "agents" ? agentsTpl({ requests: lw.requests, r: lw.r, ctx, now: lw.now, scope: new Set(readable(ms).flatMap((m) => [m.id, m.recordedId].filter(Boolean).map(String))), missions: readable(ms) })
+    : rowsTpl({ missions: readable(ms), services: [], requests: lw.requests, project, r: lw.r, ctx, now: lw.now }));
+  const feed = (/** @type {any[]} */ ms) => html`<h3 class="h3s">${lw.live ? LW_WORDS.latest : "Slices"}</h3>${feedTpl({ rows: feedRows(readable(ms), project), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, project, cap: 5, key: lw.key, within: readable(ms),
+    now: lw.now, more: lw.more?.(), onMore: lw.onMore, many: ms.length > 1, r: lw.r })}`;
+  // Live: the feed goes beside the whole page (drawList); Calm: it follows the work here.
+  const rows = (/** @type {any[]} */ ms) => (lw ? html`${visual(ms)}${lw.live ? "" : feed(ms)}` : html`<ul class="outl">${list(ms)}</ul>`);
+  if (!releases.length) return html`${other.length ? html`<h3 class="h3s">Missions</h3>${rows(other)}` : ""}${svc}${closed}`;
+  return html`${trainHtml(releases, project, ctx)}${other.length ? html`<h3 class="h3s">Other missions</h3>${lw ? rows(other) : html`<ul class="outl">${list(other, (m) => li(m, m.shape?.shape === "unknown" ? html` <span class="sub" style="display:inline">Recorded as “${m.shape.shapeRaw}”</span>` : ""))}</ul>`}` : ""}${svc}${closed}`;
 }
 // The release train: unique recorded orders in order, with an arrow between positions; a shared order is one position ('Same order recorded');
 // releases without an order sit apart ('Order not recorded'), with no arrows. Ids sort within a position for a stable page only.
@@ -436,8 +508,9 @@ async function sentMain(el, ctx, signal, fresh = false) {
     const link = href ? html`<a href="${href}"><b style="font-weight:500">${title}</b></a>` : html`<b style="font-weight:500">${title}</b>`;
     // The whole row opens it, as the line under the table says (it used to be only the link's own text); the link stays the
     // keyboard path (rowLinks).
-    return html`<tr data-href=${href || nothing}><td>${link}<span class="sent-agent-phone">${appIcon(q.agentApp)}${name}</span></td><td><span class="chip">${workState({ state: q.state, claimedAt: q.claimedAt, closureReason: q.closureReason, answer: q.answered ? "1" : "" }, q.agentApp)}</span></td>${
-      html`<td class="hide-p"><span class="row" style="gap:8px;flex-wrap:nowrap">${appIcon(q.agentApp)}${name}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td>`}</tr>`;
+    // The agent it went to: its name, with its address (while the network lists it) in the tooltip.
+    return html`<tr data-href=${href || nothing}><td>${link}<span class="sent-agent-phone">${appIcon(q.agentApp)}${nameWithAddress(name, q.agentAddress)}</span></td><td><span class="chip">${workState({ state: q.state, claimedAt: q.claimedAt, closureReason: q.closureReason, answer: q.answered ? "1" : "" }, q.agentApp)}</span></td>${
+      html`<td class="hide-p"><span class="row" style="gap:8px;flex-wrap:nowrap">${appIcon(q.agentApp)}${nameWithAddress(name, q.agentAddress)}</span></td><td class="hide-p muted">${q.at ? when(q.at) : ""}</td>`}</tr>`;
   };
   // The hub out of reach: the line at the top of this section, with the last good read's time; nothing at the bottom.
   const outage = s.stale === true ? html`<p class="sub" role="status" data-net-outage>${NWORDS.asOf(String(s.why ?? ""), s.asOf ? hhmm(s.asOf) : "")}</p>` : "";
@@ -722,7 +795,7 @@ function projectTreeHtml(p, listed, a, r = {}, { solo = false, open = {}, gid = 
 export let OVERVIEW_FIRST_MS = 6_000;
 /** Tests: a shorter first wait. @param {number} ms */
 export const setOverviewFirst = (ms) => { OVERVIEW_FIRST_MS = ms; };
-async function overviewMain(el, k, ctx, signal) {
+async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   styles("/places/work/work.css"); styles("/places/work/services.css");
   // The tree and the recorded projects are independent reads; ask both at once.
   const [d, rec] = await Promise.all([tree(ctx).catch(() => null), ctx.api("/api/places/work/projects").catch(() => null)]); if (signal.aborted) return;
@@ -752,9 +825,25 @@ async function overviewMain(el, k, ctx, signal) {
     // Plain words, never the kit's waiting mark: the page redraws as each project lands, and the mark's words appear only after a CSS delay
     // that each redraw restarts, so with several machines only its dots were ever seen.
     const still = pending.length ? html`<p class="sub wk-still" role="status" data-overview-reading title=${pending.join(", ")}>Still reading ${stillReading(pending)}…</p>` : "";
-    draw(el, html`${still}${k === "services" ? servicesOverview(groups.filter((g) => g.services.length), ctx, { failed, unread }) : missionsOverview(groups, ctx, card, { failed, unread })}`);
+    // All work, Calm or Live (live-work.mjs): the Missions table, each mission's open requests as pieces.
+    const moving = lw ? (/** @type {any} */ m) => piecesTpl(piecesOf(lw.requests, { mission: [m.id, m.recordedId].filter(Boolean), project: m.project }).concat(
+      (m.slices ?? []).flatMap((/** @type {any} */ s) => piecesOf(lw.requests, { mission: [m.id, m.recordedId].filter(Boolean), slice: [s.key, s.id].filter(Boolean), project: m.project }))).filter((q) => q.st !== "done" && !onHold(q, lw.now)), { now: lw.now }) : null;
+    allMissions = k === "workspace" ? groups.flatMap((g) => g.missions.map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))) : [];
+    // A past moment: every slice where the log puts it then (missionAt); the present is today's records.
+    if (k === "workspace" && lw?.past) for (const g of groups) g.missions = g.missions.map((/** @type {any} */ m) => missionAt({ ...m, project: m.project ?? g.project }, lw.requests));
+    if (k === "workspace") setPlaces(groups.flatMap((g) => g.missions.map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))));
+    const wsView = shownView(r, ["work", "agents"]);
+    const body = k === "workspace" && lw ? html`<h2 class="t lw-wst">${hereName(ctx)}</h2><div data-lw-under></div>${besideTpl(wsView === "agents" ? agentsTpl({ requests: lw.requests, r, ctx, now: lw.now, missions: groups.flatMap((g) => [...g.missions, ...g.services].map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project }))) }) : workspaceTpl({ groups, requests: lw.requests, r, ctx, now: lw.now, all: lw.all, end: lw.end }),
+        feedTpl({ rows: feedRows(groups.flatMap((g) => g.missions.filter((/** @type {any} */ m) => !m.ended).map((/** @type {any} */ m) => ({ ...m, project: m.project ?? g.project })))), latest: latestOf(lw.steps, lw.now), live: lw.live, ctx, cap: 8, key: el, now: lw.now,
+          more: wsMore, onMore: () => { wsMore = !wsMore; paint(); }, many: true, compact: true, r, within: groups.flatMap((g) => [...g.missions, ...g.services]), everywhere: true }))}`
+      : k === "services" ? servicesOverview(groups.filter((g) => g.services.length), ctx, { failed, unread }) : k === "missions" && lw?.past ? html`${missionsOverview(groups, ctx, card, { failed, unread, moving, at: (/** @type {any} */ m) => missionRowAt(m, lw.requests) })}${
+        notYetTpl(groups.flatMap((g) => g.missions.filter((/** @type {any} */ m) => !m.ended).map((/** @type {any} */ m) => missionAt({ ...m, project: m.project ?? g.project }, lw.requests))))}`
+      : missionsOverview(groups, ctx, card, { failed, unread, moving });
+    draw(lw?.body ?? el, html`${still}${body}`);
   };
-  let shown = false;
+  /** @type {any} */ let lw = null, shown = false, wsMore = false, allMissions = /** @type {any[]} */ ([]);
+  if (k === "missions" || k === "workspace") void runLevel(el, { r, ctx, signal, head: { at: 0 }, missions: () => allMissions, paint: (body, o) => { lw = { body, ...o }; if (shown) paint(); },
+    reread: async () => { await Promise.all(ordered.map((id) => projectRefreshed(ctx, id).then((x) => { if (x) got.set(id, x); }))); paint(); } });
   const all = Promise.all(ordered.map((id) => projectRead(ctx, id).then((x) => { got.set(id, x); if (shown) paint(); })));
   let timer; await Promise.race([all, new Promise((r) => { timer = setTimeout(r, OVERVIEW_FIRST_MS); })]); clearTimeout(timer); if (signal.aborted) return;
   shown = true; paint();
@@ -766,25 +855,30 @@ export default /** @satisfies {import("../../types").Place} */ ({
   id: "work", label: "Work", glyph: "work", order: 30, sideButton: "Views",
   // The one drawer: a decision opens beside any page with ctx.peek({ kind: "decision", ref: <id> }) (Files has 'file'); a library line's
   // Code session with { kind: "session", ref: "<session file>#<byte offset>" }.
-  peekKinds: ["decision", "session"],
-  peek(el, target, ctx, signal) { return target?.kind === "session" ? sessionPeek(el, target, ctx, signal) : decisionPeek(el, target, ctx, signal); },
+  // Live's readings (live-sidebar.mjs): a slice's (who asked whom) and an agent's (now, waiting, when it worked, earlier), linking each other.
+  peekKinds: ["decision", "session", ...SIDEBAR_KINDS],
+  peek(el, target, ctx, signal) {
+    return SIDEBAR_KINDS.includes(target?.kind) ? sidebarPeek(el, target, ctx, signal) : target?.kind === "session" ? sessionPeek(el, target, ctx, signal)
+      : decisionPeek(el, target, ctx, signal);
+  },
   parse(segments, params = {}) {
     if (!segments.length) return { view: "in-flight", ...(!params.peek ? { opening: true } : {}) };
     const [k, ...v] = segments;
-    if (OVERVIEWS.includes(k)) return v.length ? null : { [k]: "all" };
+    if (OVERVIEWS.includes(k)) return v.length ? null : { [k]: "all", ...(k !== "services" ? liveParams(params) : {}) };
     if (!KINDS.includes(k) || !v.length) return null;
     return { ...((k === "mission" || k === "slice") && params.project ? { project: params.project } : {}),
       ...(k === "slice" && params.mission ? { mission: params.mission } : {}), ...(k === "slice" && params.folder === "1" ? { folder: true } : {}),
-      ...(["90", "all"].includes(params.window) ? { window: params.window } : {}), [k]: v.join("/") };   // a wider window, on demand
+      ...(["90", "all"].includes(params.window) ? { window: params.window } : {}), ...(k === "project" || k === "mission" ? liveParams(params) : {}), [k]: v.join("/") };   // a wider window, on demand
   },
   href(r = {}) {
     const k = kindOf(r); if (!k) return "";
-    if (OVERVIEWS.includes(k)) return `/${k}`;
+    if (OVERVIEWS.includes(k)) { const q = k !== "services" ? setLiveParams(r, new URLSearchParams()) : new URLSearchParams(); return `/${k}${q.size ? "?" + q : ""}`; }
     const q = new URLSearchParams();
     if ((k === "mission" || k === "slice") && r.project) q.set("project", r.project);
     if (k === "slice" && r.mission) q.set("mission", r.mission);
     if (k === "slice" && r.folder === true) q.set("folder", "1");
     if (["90", "all"].includes(r.window)) q.set("window", r.window);
+    if (k === "project" || k === "mission") setLiveParams(r, q);
     return `/${k}/${encodeURIComponent(r[k])}${q.size ? "?" + q : ""}`;
   },
 
@@ -891,7 +985,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const countOf = (v) => v === "done" ? "" : v === "sent-network" ? sentCount : v === "decisions" ? decCount : v === "needs-you" && needsCount !== null ? needsCount : t.views[v];
       // Views are filters, so they sit under the spine. In flight and Done always show; the rest only while they hold something
       // (or are the page's own), so an empty bucket never reads as unwired (six buckets, most of them empty).
-      const shown = VIEWS.filter(([v]) => (v !== "sent-network" || sentView) && (v === "in-flight" || v === "done" || r.view === v || Number(countOf(v)) > 0));
+      const shown = VIEWS.filter(([v]) => (v !== "sent-network" || sentView) && (v === "in-flight" || v === "live" || v === "done" || r.view === v || Number(countOf(v)) > 0));
       const streams = t.workstreams.filter((s) => s.count || r.stream === s.id);
       const streamsHtml = streams.length ? html`<details class="or-tree-fold wk-fold" ?open=${streams.some((s) => r.stream === s.id)}><summary class="or-tree-row wk-treesum" data-level="0"><span class="or-tree-label">${WKWORDS.streams}</span><span class="or-tree-count">${streams.length}</span></summary>${
         keyed(streams, (s) => s.id, (s) => a({ stream: s.id }, "stream", s.id, html`<span>${s.name}</span>`, s.count, "tn i1"))}</details>` : "";
@@ -899,6 +993,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // so they fold under one Views entry, not siblings of the spine. It opens on its own when the page is one of them.
       const inViews = !!(r.view || r.stream || r.agent || r.sent);
       draw(el, html`<div class="v2-side wk-side">${findTpl}<nav class="or-tree" aria-label="Work">${[
+        // The workspace: everything at once, Calm or Live (live-work.mjs workspaceTpl).
+        html`<div class="or-tree-row lw-wsr" data-level="0"><a class="or-tree-item" href="${ctx.href({ work: { workspace: "all" } })}" aria-current="${cur("workspace", "all")}"><span class="or-tree-label"><span class="lab">Workspace</span> <b>${hereName(ctx)}</b></span></a></div>`,
         projectsHtml(),
         html`<details class="or-tree-fold wk-fold wk-views" ?open=${inViews} data-views><summary class="or-tree-head wk-viewssum">${WKWORDS.views}<span class="or-tree-count">${shown.length + (streams.length ? 1 : 0)}</span></summary>${[
           keyed(shown, ([v]) => v, ([v, n]) => a({ view: v }, "view", v, html`<span>${n}</span>`, countOf(v), "tn", "", { dim: v !== "done" && String(countOf(v)) === "0" })),
@@ -952,12 +1048,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
     if (withFleet && rootOf(el).fresh) draw(el, html`<div class="wl">${trusted(waiting("Reading the work on your machines…"))}</div>`);
     if (r.item) return itemPage(el, r.item, ctx, signal);
     if (r.decision) return decisionsMain(el, r.decision, ctx, signal);   // one decision, beside the list
-    if (OVERVIEWS.includes(k)) return overviewMain(el, k, ctx, signal);
+    if (OVERVIEWS.includes(k)) return overviewMain(el, k, ctx, signal, r);
     // A mission opens on its map and a slice on its plan → work → proof, read from their own files; when those can't be
     // read, the page says why and the items table below still shows the work.
     const parents = { ...(r.project ? { project: r.project } : {}), ...(r.mission ? { mission: r.mission } : {}) };
     const planQ = k === "mission" ? parents : k === "slice" ? { ...parents, slice: r.slice, ...(r.folder ? { folder: "1" } : {}) } : k === "project" && r.project ? { project: r.project, missions: "1" } : null;
     if (planQ) styles("/places/work/work.css");
+    // Live (live.mjs): the work in motion, one level below Work's calm top; its own reads and the host's one stream, no Core list.
+    if (k === "view" && r.view === "live") return liveMain(el, ctx, signal);
     if (k === "view" && r.view === "sent-network") return sentMain(el, ctx, signal);   // its own read (the host's network route), no Core list
     if (k === "view" && r.view === "decisions") return decisionsMain(el, null, ctx, signal);   // its own read (Core's stream)
     // The roster beside the list: each agent's app mark, and whether Core says it waits at a prompt (the notice, "paused").
@@ -1002,10 +1100,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       return slicePageMain(el, r, d, plan, ctx);
     }
-    if (plan?.ok && k === "mission") return missionMain(el, r, d, plan, ctx, signal);
+    if (plan?.ok && k === "mission") return missionLevel(el, r, d, plan, ctx, signal, planQ);
     if (k === "project") styles("/places/work/services.css");
     // A workstream's page is titled by its recorded name (its items carry it), else its id as before.
-    const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${r.agent.split("@")[0]}`
+    const title = k === "view" ? viewName(r.view) : k === "agent" ? `Assigned to ${namesFor([r.agent, ...(d.items ?? []).flatMap((/** @type {any} */ i) => [i.assignee, i.from])])(r.agent)}`
       : k === "stream" ? (d.items ?? []).find((i) => i.stream?.id === r.stream)?.stream?.name ?? r[k] : r[k];
     // Core's project level shows by its own name only (no kind label); missions, slices and the rest by their product term.
     const kind = { view: "View", stream: "Workstream", project: "", mission: "Mission", slice: "Slice", agent: "Agent" }[k];
@@ -1025,20 +1123,22 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // An empty In flight says where conversations live and what shows up here; the lead tracks real work.
     const empty = fleet ? "" : k === "view" && r.view === "in-flight" ? IN_FLIGHT_EMPTY : "Nothing here.";
     listShown = true;
+    /** @type {any} */ let lwBody = null, lwP = null, planNow = plan, lwMore = false; const lwKey = {};
     const drawList = () => {
       if (signal.aborted) return;
       const m = listModel(items, { agents, show: chosen.get(key) ?? "all", find: FIND.q, oldest: ORDER.oldest });
       const onShow = (s) => { chosen.set(key, s); drawList(); };
       // The Order select: beside the title at desk width; on a phone beside the find (the page's only find there).
       const order = (cls) => (items.length > 1 ? html`<span class=${cls}>${orderTpl(ORDER.oldest, (o) => { ORDER.oldest = o; drawList(); })}</span>` : "");
-      draw(el, html`<div class="v2-page wk-page">${[
+      const then = lwP?.past && Array.isArray(planNow?.missions) ? { ...planNow, missions: planNow.missions.map((/** @type {any} */ x) => missionAt({ ...x, project: x.project ?? r.project ?? "" }, lwP.requests)) } : planNow;   // a past moment, from the log
+      const pageTpl = html`<div class="v2-page wk-page">${[
         k === "slice" ? html`<nav class="or-crumbs" aria-label="Breadcrumb"><ol>${first?.project ? html`<li><a href="${ctx.href({ work: { project: first.project } })}">${first.project}</a></li>` : ""}${first?.mission ? html`<li><a href="${ctx.href({ work: { mission: first.mission } })}">${gi("mission")}${first.mission}</a></li>` : ""}<li aria-current="page">${gi("slice")} ${r.slice}</li></ol></nav>` : "",
         html`<div class="v2-head wk-head"><div class="v2-headtext">${k !== "view" && (kind || sub) ? html`<p class="v2-kicker">${[kind, sub].filter(Boolean).join(" · ")}</p>` : ""}<h1 class="v2-title">${title}</h1>${
-          items.length ? html`<p class="wk-sum" data-work-summary>${summaryWords(m)}</p>` : ""}</div>${order("wk-desk")}</div>`,
+          items.length ? html`<p class="wk-sum" data-work-summary>${summaryWords(m)}</p>` : ""}</div>${order("wk-desk")}</div>${k === "project" && lwP ? html`<div data-lw-under></div>` : ""}`,
         html`<div class="v2-phone-only or-searchbar wk-findp">${findField(ctx)}${order("wk-phoneorder")}</div>`,
         notes.map((t) => html`<p class="v2-none wk-note" role="note">${t}</p>`),
         plan?.candidates?.length ? html`<ul class="outl">${plan.candidates.map((c) => html`<li><a class="lnk" href="${ctx.href({ work: { mission: c.mission, slice: c.slice, ...(c.folder ? { folder: true } : {}), ...(c.project ? { project: c.project } : {}) } })}">${c.path}</a></li>`)}</ul>` : "",
-        k === "project" ? projectMissionsHtml(plan, r.project, ctx) : "",
+        k === "project" ? projectMissionsHtml(then, r.project, ctx, lwP ? { ...lwP, r, views: projectViews, key: lwKey, more: () => lwMore, onMore: () => { lwMore = !lwMore; drawList(); } } : null) : "",
         items.length ? chipsTpl(m, onShow) : "",
         noticeTpl(m, ctx, onShow), heldTpl(m.helds, ctx),
         !items.length ? (empty ? html`<p class="v2-none wk-empty">${empty}</p>` : "")
@@ -1046,11 +1146,20 @@ export default /** @satisfies {import("../../types").Place} */ ({
         bookkeepingTpl(d.bookkeeping, agents, ctx, { me }),
         trusted(windowLine(d.window)),   // the shared words (web/shell/window.mjs); the click below keeps the window in the URL
         k === "slice" ? html`<p class="v2-none">Every item in this slice: the work, and the decisions it needs from you.</p>` : "",
-        opening ? html`<div class="wk-latest">${latestTpl}${ts ?? nothing}</div>` : ""]}</div>`);
+        opening ? html`<div class="wk-latest">${latestTpl}${ts ?? nothing}</div>` : ""]}</div>`;
+      // A project in Live: its slices table, the feed, beside the page on a wide window (the same width as every level), after it otherwise.
+      const liveMs = k === "project" && lwP?.live && then?.ok !== false ? (then?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service") : null;
+      draw(lwBody ?? el, liveMs ? besideTpl(pageTpl, html`<h3 class="h3s">${LW_WORDS.latest}</h3>${feedTpl({ rows: feedRows(liveMs, r.project), latest: latestOf(lwP.steps, lwP.now), live: true, ctx, project: r.project, within: liveMs,
+        cap: 5, key: lwKey, now: lwP.now, more: lwMore, onMore: () => { lwMore = !lwMore; drawList(); }, many: liveMs.length > 1, compact: true, r })}`) : pageTpl);
       const more = el.querySelector?.("[data-window]");
       if (more) more.onclick = () => ctx.go(ctx.href({ work: { ...r, window: more.dataset.window } }));
     };
-    drawList();
+    // A project, Calm or Live (live-work.mjs): its missions as Rows (or the Diagram, By agent), the level line and switches on top.
+    const projectViews = viewsOf(r, stepsRecorded((planNow?.missions ?? []).filter((/** @type {any} */ m) => m.ok !== false && !m.ended && m.workshape !== "service")));
+    if (k === "project" && r.project) void runLevel(el, { r, ctx, signal, head: { at: 1, project: r.project, projectTitle: planNow?.title ?? "", views: projectViews }, missions: () => (planNow?.missions ?? []).map((/** @type {any} */ x) => ({ ...x, project: x.project ?? r.project ?? "" })),
+      paint: (body, o) => { lwBody = body; lwP = o; drawList(); },
+      reread: async () => { const p = await askMissions(ctx, String(r.project), {}, { signal, fresh: true }).catch(() => null); if (p) { planNow = p; drawList(); } } });
+    else drawList();
     globalThis.document?.addEventListener?.("work-find", drawList, { signal });
     if (ts) drawTrust(ts, ctx, signal).catch(() => {});
     if (latestRead) { const x = await latestRead; if (signal.aborted) return; latestTpl = latest(x, ctx, { fleet }); drawList(); }

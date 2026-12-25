@@ -21,6 +21,8 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
 import { DispatchBuffer } from "./dispatch-buffer.js";
 import { parseSessionName } from "../session-name.js";
+import { getSelfHostId } from "../hosts/fanout-contract.js";
+import { canonicalSenderSession } from "../../routes/require-sender-identity.js";
 
 // ── Schema (closed enums; extend only additively behind the contract) ──
 export const HUMAN_ENTITY_CLASSES = new Set(["human"]);          // M1's only class
@@ -1110,16 +1112,20 @@ export function loadHumanRegistry(home: string = getOpenRigHome(), opts: { readO
 }
 
 /** Resolve every registered spelling of a human to its canonical external address.
- * Identity comes from the registry entity, never from a domain/suffix allow-list. */
+ * Identity comes from the registry entity, never from a domain/suffix allow-list. A name qualified by another machine (an
+ * agent's pod-seat@rig@location, or a person's address there) names someone on that machine, so it never resolves to a person
+ * registered here under the same spelling. One qualified by this machine's own id reads as its local name
+ * (canonicalSenderSession). */
 export function resolveRegisteredHumanAddress(
   sessionRef: string | null | undefined,
   entities: readonly HumanFragment[],
+  selfId: string | null = getSelfHostId(),
 ): string | null {
   if (!sessionRef) return null;
-  const parsed = parseSessionName(sessionRef);
+  const parsed = parseSessionName(canonicalSenderSession(sessionRef, selfId));
   const identity = parsed.kind === "external"
     ? parsed.local
-    : parsed.kind === "canonical"
+    : parsed.kind === "canonical" && !parsed.rig.includes("@")
       ? parsed.member
       : null;
   if (!identity) return null;

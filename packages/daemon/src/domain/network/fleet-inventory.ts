@@ -117,19 +117,16 @@ export function loadInventoryRegistry(path: string = defaultHostRegistryPath()):
  *  installation id at the time. Only that enrollment's copy of the snapshot carries the seat's participant. */
 export interface ParticipantEnrollment { enrollment: string; account: string }
 
-/** The participant a local seat is connected as through an enrollment: the account's network (its rig, `n-<network>`,
- *  without the prefix), the name, and the enrollment it was made through. A `--hub` binding, or an account rig of
- *  another form, has none. */
+/** The participant a local seat is connected as through an enrollment: the network the hub said it's on (the binding's
+ *  own network id, never read from its address), the name it's listed as, and the enrollment it was made through. A
+ *  `--hub` binding, or one whose network the hub hasn't said yet, has none. */
 function participantsByNode(bindings: NetworkBinding[]): Map<string, { network: string; name: string; through: ParticipantEnrollment }> {
   const out = new Map<string, { network: string; name: string; through: ParticipantEnrollment }>();
   for (const binding of bindings) {
     if (binding.state !== "active" || !binding.installationId || !binding.accountInstallationId || !binding.participantName
-      || out.has(binding.nodeId)) continue;
-    const rig = binding.hubSeat.slice(binding.hubSeat.lastIndexOf("@") + 1);
-    if (rig.startsWith("n-") && rig.length > 2) {
-      out.set(binding.nodeId, { network: rig.slice(2), name: binding.participantName,
-        through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
-    }
+      || !binding.networkId || out.has(binding.nodeId)) continue;
+    out.set(binding.nodeId, { network: binding.networkId, name: binding.participantName,
+      through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
   }
   return out;
 }
@@ -376,6 +373,10 @@ export interface FleetInventoryDeps extends FleetInventoryReadDeps {
     /** The network's machine directory read (machine-directory.ts): the account's answer as it came. */
     readDirectory?(installation: NetworkInstallation, report: { coreVersion: string | null; capabilities: readonly string[] }): Promise<{ status: number; body: unknown }>;
   };
+  /** Each enrollment's seat runtimes, sent on their own (no participant list) when they changed since this process last sent
+   *  them (network-installations.ts refreshRuntimes). Checked every round, shared or not: what agent a connected seat runs
+   *  is part of its listing, not of the fleet inventory. */
+  identities?: { refreshRuntimes(installation: NetworkInstallation): Promise<"sent" | "unchanged" | "busy" | "none" | "refused"> };
   /** Where each enrollment's machine directory is kept. With it, each round also reads the directory of every enrollment
    *  that's due, whether or not its inventory is shared: discovery doesn't depend on sharing. */
   directory?: MachineDirectory;
@@ -481,6 +482,8 @@ export class FleetInventoryExporter {
       this.fresh.clear();
       await this.readDirectories(installations, at);
       if (this.stopRequested) return;
+      await this.refreshRuntimes(installations);
+      if (this.stopRequested) return;
       const due = installations.filter((installation) => {
         const entry = this.entry(installation);
         if (entry.state.state === "stopped") return false;
@@ -564,6 +567,21 @@ export class FleetInventoryExporter {
       }
       const waitMs = directory.record(installation, answer);
       this.directoryDue.set(installation.id, { account: installation.installationId, nextAt: this.now().getTime() + waitMs });
+    }
+  }
+
+  /** Each enrollment's seat runtimes, one at a time, each bounded by the account deadline. Nothing goes unless they changed;
+   *  a failure is logged and tried again later, and never holds up the inventory. */
+  private async refreshRuntimes(installations: NetworkInstallation[]): Promise<void> {
+    const identities = this.deps.identities;
+    if (!identities) return;
+    for (const installation of installations) {
+      if (this.stopRequested) return;
+      try {
+        if (await identities.refreshRuntimes(installation) === "sent") this.deps.log?.(`seat runtimes: sent for ${installation.id}`);
+      } catch (error) {
+        this.deps.log?.(`seat runtimes: ${installation.id} not delivered (${error instanceof NetworkBindingError ? error.code : "local_error"})`);
+      }
     }
   }
 

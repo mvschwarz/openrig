@@ -710,6 +710,11 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 /* The header's state reads as the card's state line (a dot and words at the meta size), never the name's size beside it. */
 .v2a-short{color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);letter-spacing:0}
 .v2a-sub{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}
+/* A network agent's address (pod-seat@rig@location): muted monospace, byte-exact, broken anywhere so a long one never widens the page.
+   The head's line under the title, a card's line under the name, and after a name in Work's drawer and Needs you. */
+.or-address{color:var(--or-muted);font:400 var(--or-tag-size,12px)/var(--or-tag-lh,18px) var(--or-mono);overflow-wrap:anywhere}
+.v2a-address{margin:2px 0 0}
+.or-agent-card-address{grid-column:1/-1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v2a-now{margin:0;color:var(--or-text-2);font:400 var(--or-label-size)/var(--or-label-lh) var(--or-sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v2a-now:empty{display:none}
 .v2a-note{margin:0;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans)}

@@ -3,7 +3,7 @@
 // live tiles are the Agents page's Cards (views.mjs), reading the same GET /api/studio/agents/latest. What stays here are the wall's pure
 // rules that their tests still pin (tile text, exchange and status words, Needs-me seats, the read batch); views.mjs doesn't draw them.
 import { html, render, nothing, repeat, mount, appIcon } from "../../shell/tpl.mjs";
-import { APP, stateWord, conversation, pinsOf, kept, ago2, chatLabel, networkAgent, noNetwork, netName, netApp, sentStatus, CONN, raceTimeout, NET_WAIT_MS, networkList, distinctNames, rigGroups, messageKeys } from "./index.mjs";
+import { APP, stateWord, conversation, pinsOf, kept, ago2, chatLabel, networkAgent, noNetwork, netName, netApp, sentStatus, CONN, raceTimeout, NET_WAIT_MS, networkList, distinctNames, rigGroups, messageKeys, byAddressOnly } from "./index.mjs";
 import { otherMachinesAgents, MWORDS, hereName, hhmm } from "./machines.mjs";
 import { rowOf, stateLine } from "./everything.mjs";
 
@@ -140,7 +140,8 @@ function marks(s) {
 // Keyed rows (the conversation's messageKeys), so a read that adds a message adds one row and the others stay in place.
 export function tileMessages(a, messages) {
   const shown = (messages ?? []).slice(-TILE_MESSAGES), keys = messageKeys(shown);
-  return repeat(shown, (m, i) => keys[i], (m) => html`<div class="wmsg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""}"><span class="lab lab2">${chatLabel(m, a.name, `To ${a.name}`)}${m.at ? " · " + ago2(m.at) : ""}</span><div class="wtx">${tileText(m.text)}</div></div>`);
+  // A network exchange matched to this agent by address alone says so on its agent's lines (exchangeMessages' addressOnly).
+  return repeat(shown, (m, i) => keys[i], (m) => html`<div class="wmsg ${m.from === "me" ? "me" : ""} ${m.from === "other" ? "other" : ""}"><span class="lab lab2">${chatLabel(m, m.addressOnly ? byAddressOnly(a.name) : a.name, `To ${a.name}`)}${m.at ? " · " + ago2(m.at) : ""}</span><div class="wtx">${tileText(m.text)}</div></div>`);
 }
 /** An agent with no Chat record. Pi gets its own words; the link goes to the agent's own Terminal when it has one. */
 export function noChatHtml(a, ctx) {
@@ -150,19 +151,22 @@ export function noChatHtml(a, ctx) {
     : html`<p class="wnochat">${lead}, so follow this one in the Terminal app.</p>`;
 }
 
-/** A network agent's exchanges as tile lines, oldest first: your request, then its answer; a request it sent you is its own line. */
+/** A network agent's exchanges as tile lines, oldest first: your request, then its answer; a request it sent you is its own line.
+ *  An exchange matched to the agent by address alone (addressOnly) marks the agent's lines, so the tile doesn't say this agent
+ *  wrote them. */
 export function exchangeMessages(requests, previous = [], observedAt = Date.now()) {
   const old = new Map(previous.map((m) => [m.key, m])), events = [];
-  const add = (key, from, text, at) => {
+  const add = (key, from, text, at, addressOnly = false) => {
     const before = old.get(key), recorded = Date.parse(at);
     // Observation orders undated text only; it is never displayed as the answer's time.
     const orderAt = Number.isFinite(recorded) ? recorded : before?.text === text && Number.isFinite(before.orderAt) ? before.orderAt : observedAt;
-    events.push({ key, from, text, at: Number.isFinite(recorded) ? at : "", orderAt });
+    events.push({ key, from, text, at: Number.isFinite(recorded) ? at : "", orderAt, ...(addressOnly && from === "agent" ? { addressOnly: true } : {}) });
   };
   // The publisher lists newest updated exchanges first. This is the tie order when event times are unknown.
   for (const q of [...(requests ?? [])].reverse()) {
-    add(`${q.id}:request`, q.direction === "received" ? "agent" : "me", typeof q.text === "string" ? q.text : q.summary ?? "", q.at ?? "");
-    if (q.direction !== "received" && q.answer) add(`${q.id}:answer`, "agent", q.answer, q.answeredAt ?? "");
+    const byAddress = q.addressOnly === true;
+    add(`${q.id}:request`, q.direction === "received" ? "agent" : "me", typeof q.text === "string" ? q.text : q.summary ?? "", q.at ?? "", byAddress);
+    if (q.direction !== "received" && q.answer) add(`${q.id}:answer`, "agent", q.answer, q.answeredAt ?? "", byAddress);
   }
   return events.sort((a, b) => a.orderAt - b.orderAt);
 }
@@ -170,7 +174,7 @@ export function exchangeMessages(requests, previous = [], observedAt = Date.now(
 export function netStatus(n, requests, now = Date.now()) {
   if (CONN[n.connection]) return CONN[n.connection];
   const sent = [...(requests ?? [])].filter((q) => q.direction !== "received").sort((x, y) => (Date.parse(y.at) || 0) - (Date.parse(x.at) || 0))[0];
-  const st = sent ? sentStatus(sent, n.name, n.app) : "";
+  const st = sent ? sentStatus(sent, sent.addressOnly === true ? byAddressOnly(n.name) : n.name, n.app) : "";
   if (st) return st;
   if (sent?.answer) return Number.isFinite(Date.parse(sent.answeredAt)) ? `Done · ${ago2(sent.answeredAt, now)}` : "Done";
   return n.checkedInAt ? `Checked in · ${ago2(n.checkedInAt, now)}` : "Not known";
