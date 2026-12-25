@@ -91,6 +91,8 @@ export interface OutboxEntry {
   retiredAt?: string | null;
   retiredBy?: string | null;
   retirementReason?: string | null;
+  /** When the send log's retention removed this message's text (retention.send_log_text_days); null while it's kept. */
+  textScrubbedAt?: string | null;
 }
 
 interface OutboxEntryRow {
@@ -107,6 +109,7 @@ interface OutboxEntryRow {
   guard_binding?: string | null;
   retired_at?: string | null;
   retired_by?: string | null;
+  text_scrubbed_at?: string | null;
   retirement_reason?: string | null;
 }
 
@@ -186,6 +189,7 @@ export class OutboxHandler {
   private readonly hasIdentityProvenanceColumn: boolean;
   private readonly hasIdentityPrincipalColumn: boolean;
   private readonly hasGuardDeliveryColumn: boolean;
+  private readonly hasTextScrubbedColumn: boolean;
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -193,6 +197,7 @@ export class OutboxHandler {
     this.hasIdentityProvenanceColumn = columns.includes("identity_provenance");
     this.hasIdentityPrincipalColumn = columns.includes("identity_principal");
     this.hasGuardDeliveryColumn = columns.includes("guard_delivery");
+    this.hasTextScrubbedColumn = columns.includes("text_scrubbed_at");
   }
 
   /** The optional original-conversation constraint shares the existing durable delivery receipt. */
@@ -206,20 +211,33 @@ export class OutboxHandler {
     return row?.guard_delivery ? JSON.parse(row.guard_delivery) : undefined;
   }
 
-  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
+  /** `identityText` is the message a relayed send wraps in its envelope: a retry's re-stamped envelope around the same message
+   *  is the same input. The input's digest (that message, or a plain send's text) is kept from the first bind, so a retry
+   *  still matches after the send log has removed the stored text, and changed text still conflicts. */
+  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string; identityText?: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
     if (!this.hasGuardDeliveryColumn) throw new OutboxHandlerError("expected_identity_unavailable", "The durable conditional-delivery schema is unavailable.");
     this.db.transaction(() => {
       const prior = this.getById(input.outboxId), bound = this.expectedIdentity(input.outboxId);
       if (this.runnerReceipt(input.outboxId) && !bound)
         throw new OutboxHandlerError("delivery_identity_conflict", "This native ID already selects a different original-conversation constraint.");
-      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || prior.body !== input.body)
+      const digest = createHash("sha256").update(input.identityText ?? input.body).digest("hex");
+      const kept = prior ? this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null } : null;
+      const keptDigest = kept?.guard_delivery ? (JSON.parse(kept.guard_delivery) as { inputDigest?: string }).inputDigest : undefined;
+      // Once the send log removed the stored text, its empty body names nothing: only the kept digest says what was sent.
+      const sameInput = !prior || (prior.textScrubbedAt == null && prior.body === input.body) || keptDigest === digest;
+      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || !sameInput)
         || bound && ["nodeId", "sessionName", "runtime", "nativeId"].some(key => bound[key as keyof ExpectedConversation] !== expected[key as keyof ExpectedConversation]))
         throw new OutboxHandlerError("delivery_identity_conflict", "This delivery ID already selects different input or an original conversation.");
       if (!prior) this.record(input);
+      // A retry after a positive no-input result, or of a held send, types the envelope it carries now; the record keeps that,
+      // and a failed send whose text the send log removed has it again.
+      else if (prior.body !== input.body) this.db.prepare(`UPDATE outbox_entries SET body=?${this.hasTextScrubbedColumn ? ", text_scrubbed_at=NULL" : ""}
+        WHERE outbox_id=? AND delivery_state IN ('failed','retained')`).run(input.body, input.outboxId);
       const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null };
       const receipt = row.guard_delivery ? JSON.parse(row.guard_delivery) : { ids: [input.outboxId] };
       this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?")
-        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}) }), input.outboxId);
+        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}),
+          ...(!prior ? { inputDigest: digest } : {}) }), input.outboxId);
     })();
   }
 
@@ -1051,6 +1069,7 @@ export class OutboxHandler {
         retiredBy: row.retired_by ?? null,
         retirementReason: row.retirement_reason ?? null,
       } : {}),
+      ...(row.text_scrubbed_at !== undefined ? { textScrubbedAt: row.text_scrubbed_at } : {}),
     };
   }
 }

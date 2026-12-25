@@ -69,7 +69,7 @@ export function proofRoutes(): Hono {
         const rig = rigFromSession(transportSenderSession(c as never));
         if (rig && c.get("settingsStore" as never)) {
           try {
-            const selected = selectRigProject(projectCatalogPaths(c).catalog, rig);
+            const selected = selectRigProject(projectCatalogPaths(c).catalog, rig, warnings);
             if (selected) literalRoot = projectById(c, selected.id).missionsRoot;
           } catch (e) {
             // An explicit prefix can still select a project when the rig default is ambiguous or unavailable.
@@ -90,7 +90,7 @@ export function proofRoutes(): Hono {
       const rig = rigFromSession(session);
       if (rig && c.get("settingsStore" as never)) {
         try {
-          const selected = selectRigProject(projectCatalogPaths(c).catalog, rig);
+          const selected = selectRigProject(projectCatalogPaths(c).catalog, rig, warnings);
           if (selected) { id = selected.id; selectedBy = "rig"; }
         } catch (e) {
           warnings.push(`Rig project selection failed: ${e instanceof Error ? e.message : String(e)}; using configured workspace. Fix the catalog or select with --project or a project: prefix.`);

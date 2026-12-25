@@ -269,6 +269,18 @@ export interface AttentionRollup {
   attention: AttentionRow[];
 }
 
+function countByStatus(instances: RenderInstance[]): AttentionRollup["counts"] {
+  const counts = { total: instances.length, active: 0, waiting: 0, completed: 0, failed: 0, aborted: 0 };
+  for (const inst of instances) {
+    if (inst.status === "active") counts.active += 1;
+    else if (inst.status === "waiting") counts.waiting += 1;
+    else if (inst.status === "completed") counts.completed += 1;
+    else if (inst.status === "failed") counts.failed += 1;
+    else if (inst.status === "aborted") counts.aborted += 1;
+  }
+  return counts;
+}
+
 /**
  * Compose the rollup from list rows. Pure arithmetic over
  * pre-classified rows (the arch ruling's boundary: counting +
@@ -277,17 +289,13 @@ export interface AttentionRollup {
  * in instance.deadline). Per-instance dedup by instanceId (rail 2):
  * an instance with multiple attention reasons renders ONCE with all
  * of them.
+ *
+ * `daemonCounts` is given when the rows leave finished instances out (#5295): those need no attention, only counting.
  */
-export function composeAttentionRollup(instances: RenderInstance[]): AttentionRollup {
-  const counts = { total: instances.length, active: 0, waiting: 0, completed: 0, failed: 0, aborted: 0 };
+export function composeAttentionRollup(instances: RenderInstance[], daemonCounts?: AttentionRollup["counts"]): AttentionRollup {
+  const counts = daemonCounts ? { ...daemonCounts } : countByStatus(instances);
   const attention: AttentionRow[] = [];
   for (const inst of instances) {
-    if (inst.status === "active") counts.active += 1;
-    else if (inst.status === "waiting") counts.waiting += 1;
-    else if (inst.status === "completed") counts.completed += 1;
-    else if (inst.status === "failed") counts.failed += 1;
-    else if (inst.status === "aborted") counts.aborted += 1;
-
     const classes: string[] = [];
     const reasons: string[] = [];
     if (inst.status === "failed") {

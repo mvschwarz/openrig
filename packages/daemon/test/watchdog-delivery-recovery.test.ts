@@ -124,14 +124,22 @@ describe("an undelivered scheduled occurrence remains owed", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it("exhausts definite no-input retries instead of churning forever", async () => {
+  it("tries a scheduled duty's definite no-input occurrence for the rest of its service day at a bounded pace, then ends it, never churning past its next regular occurrence", async () => {
     const send = vi.fn(async () => unavailable), f = boot(database(), send), job = arm(f);
+    const outboxIds = () => new Set(f.outbox.listForSender("watchdog@system").filter(e => e.auditPointer === job.jobId).map(e => e.outboxId));
     await f.scheduler.runTickNow();
-    for (let i = 0; i < 6; i++) { later(300); await f.scheduler.runTickNow(); }
-    expect(send).toHaveBeenCalledTimes(4); // Original attempt and the existing three-retry cap.
+    // The original attempt and the three-retry cap (to +900 s), then owed tries every 300 s while the next one fits before
+    // the next regular occurrence at +3600 s: the last at +3300 s, twelve in all, one occurrence.
+    for (let i = 0; i < 11; i++) { later(300); await f.scheduler.runTickNow(); }
+    expect(send).toHaveBeenCalledTimes(12);
+    expect(outboxIds().size).toBe(1);
+    expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("was missed");
     expect(f.jobs.getByIdOrThrow(job.jobId).state).toBe("active");
-    expect(f.history.listForJob(job.jobId)[0]?.evaluationNotes?.nextAction).toContain("exhausted");
     expect(f.jobs.getByIdOrThrow(job.jobId).lastFireAt).not.toBeNull();
+    // Nothing more for it: the next try is the next regular occurrence, on its own schedule and under a new identity.
+    later(299); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(12);
+    later(1); await f.scheduler.runTickNow(); expect(send).toHaveBeenCalledTimes(13);
+    expect(outboxIds().size).toBe(2);
   });
 
   // #4707 review: an artifact job keeps its receipt for custody only. A refusal before input leaves it active and owed, as

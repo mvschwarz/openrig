@@ -50,5 +50,7 @@ Scope research to the unknown that could change the plan; scope an adversarial
 pass to the failure modes the author may miss. Record the questions resolved and
 the resulting design changes so the owner can judge the value of the selected
 rung. Run planned research before build dispatch, while its answers can still
-shape the spec. Record the chosen rung in the slice's frontmatter as
-`approved-spec-dial:`; `rig view show execution` shows it as `planning_dial`.
+shape the spec. Record the chosen rung in the slice's `SPEC.md` frontmatter (not
+`slice.yaml`) as `approved-spec-dial:`; no command writes it for you.
+`rig view show execution` shows it as `planning_dial`, or `INDETERMINATE` when the
+field is absent.

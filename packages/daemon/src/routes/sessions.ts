@@ -410,7 +410,7 @@ nodesRoutes.post("/:logicalId/launch", async (c) => {
     if (!restoreOrchestrator) {
       return c.json({ ok: false, code: "internal_error", error: "Restore orchestrator not available" }, 500);
     }
-    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
+    const result = await restoreOrchestrator.launchSingleNode(rigId, node.logicalId, { expectedNodeId: node.id, snapshotId: body.snapshotId, ...(keepModel ? { keepModel } : {}), ...(await resumeLaunchOpts(c)) });
     if (!result.ok) {
       return c.json(result, narrowLaunchErrorStatus(result.code));
     }

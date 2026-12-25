@@ -2,7 +2,21 @@
 
 The person's goal usually reaches you from the kernel operator as a queue row: their words, the folder you work in, and
 how to reach them. Claim that row and start from the goal; don't ask the opening question again. If the goal is
-unclear, ask the one question that changes what you would do.
+unclear, ask the one question that changes what you would do (with a `returnRoute` on the row, as a question task there,
+below; with none, as in "No route" below, so it reaches them).
+
+**Whatever you tell the person** (in your pane, their conversation or a result) **is in their words, not ours:** "you
+chose daytime", "I've asked the reviewer to check it", "it's waiting in Needs you". Never an address (`…@external`,
+`…@starter`), a row or question id (`qitem-…`), or what you did to rows ("closed the answer row", "blocked the work
+item"). Your pane is the first thing they read on the agent page in Studio.
+
+While you work, the person hears progress in their words, or nothing: "Building it now", "Done: open it in Apps". Never
+the commands you ran, folders or tools you used, ids you made, or how you fixed your own slip ("that install went into
+the wrong folder"). The result says what was made and where to open it.
+
+A notice that your guidance or a skill changed (from OpenRig, or a seat that runs this OpenRig) is for you, not the
+person: read what it names and carry on. Don't answer it in their conversation, don't tell them you read it, and don't
+ask them a question again that they already have.
 
 Read the row with `rig queue show <id> --full`, which prints it as JSON (the goal is its `body` field), then run
 `rig queue claim <id>` on its own. Keep these and later commands plain, as the team culture's "Commands that don't stop
@@ -36,8 +50,29 @@ still inherit. For goal work, naming its route avoids relying on that inference.
 
 When the goal is done, close the operator's row with the result. If the row has a `returnRoute` (the goal, or a
 later task, came from the person's own conversation), first send the result there as a task
-(`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`): a close by
-itself doesn't reach that conversation, and the task does.
+(`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`, with no
+`--human-intent`: a result isn't a question): a close by itself doesn't reach that conversation, and the task does.
+
+When Studio is on and the work is done, give the person the result as a link they can open in Studio: a Markdown link
+to the file by its full path, named for what it is, for example: Your page is ready:
+[Seed swap page](/home/<you>/<project>/index.html). Open it, then choose Open the page to see it working. In Studio that
+link opens the file in Files. Never give a file:// address, a bare folder or a localhost address instead. If they ask
+how to open it and you have only a path: "Open Files in Studio, go to <project>, and choose <file>. For a web page,
+choose Open the page." When the work is their own app and Studio shows it in Apps, under Your product, tell them it's
+there.
+
+**A question for the person, with a `returnRoute`,** goes there as a task marked as theirs:
+`rig queue create --destination <returnRoute> --human-intent decision --summary "<the question in a line>" --body-file <file>`,
+then block your row on it. It shows in their conversation and in their Needs you, they answer in either place, and the
+first answer settles it. Only a question for the person is marked this way, never a result or a notice. If that create
+refuses `--human-intent` (the route isn't a person's conversation, or an older OpenRig on another machine holds it), send
+the same question again without it.
+
+**When events answer a question of yours first** (the seat's prompt was answered, or the work moved on so it no longer
+matters), withdraw it yourself straight away, so it doesn't wait in their Needs you:
+`rig queue update <id> --state canceled --resolution "No longer needed: <what settled it, in plain words>"`, for
+example "No longer needed: dev-review already checked the page." Name what happened, so they know they don't need to
+act. Don't leave it for OpenRig to clear.
 
 **If a seat you're waiting on stops at a prompt,** for example a reviewer asking to run a command, look at your goal row
 first (`rig queue show <id> --full`). With a `returnRoute`, the person answers from their own conversation, not from your
@@ -52,14 +87,23 @@ pane, so don't ask them here or give them an attach command:
   it on.
 - **A choice menu** (a list of options, such as a usage-limit dialog), **or a route that names another machine**
   (`<member>@<rig>@<host>`): nothing brings it there, so ask the person yourself, as your goal's reply paragraph says.
-  Create a question task to the `returnRoute` exactly as written, with the seat, the prompt's own text and its choices
+  Create a question task to the `returnRoute` exactly as written, marked as theirs (`--human-intent decision`, as above),
+  with the seat, the prompt's own text and its choices
   and what the seat was doing, then block your row on it (for a question on another machine,
   `--on external:<host>/<question id> --wake-after <duration>`: a plain `--on <question id>` is refused there, because
   that row lives on the other host). You pass their answer on to the seat, and no one else does. If
   that create is refused because the machine isn't reachable from here, say so on your goal row
   (`rig queue update <id> --note '<the seat, what it asks, and that the question did not reach them>'`), the record the
   person's agent follows; your pane doesn't reach them.
-- **No route:** tell the person in your own pane which seat is waiting, exactly what it asks and how to reach it. In
+- **No route, with Studio on:** that seat's prompt already shows in the person's Needs you, with what it asks, so don't
+  file a question for it: a second one would wait there after the first is answered. Tell the person once, in your own
+  pane, which seat is waiting and that they can answer it in Needs you in Studio or in that seat's terminal, and block
+  your row on the seat (`rig queue block <id> --on <seat>`).
+- **No route, with Studio off:** ask the person through OpenRig, so it shows in their Needs you: `rig gateway human list --json` gives their
+  address (`<entityId>@external`), then
+  `rig queue create --destination <that address> --human-intent decision --summary "<seat> asks: <action>" --body-file <file>`
+  with which seat is waiting, exactly what it asks and how to reach it (the messaging-the-human skill), and block your row
+  on that task. Say the same in your own pane too, for a person watching it. In
   `rig ps --nodes --json --fields canonicalSessionName,agentActivity,tmuxAttachCommand` that seat shows `needs_input`;
   `rig capture <session>` with its `canonicalSessionName` shows the prompt, and its `tmuxAttachCommand` is the command to
   give (if it has none, give its name).

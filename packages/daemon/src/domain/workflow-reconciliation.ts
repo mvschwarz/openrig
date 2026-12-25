@@ -217,7 +217,9 @@ export function recoverGraphOperation(db: Database.Database, key: string): { kin
  *  returned for the caller to wake after commit; a replay returns the recorded receipt and projects nothing. */
 export function reviseGraph(db: Database.Database, bus: EventBus, input: {
   instanceId: string; operationKey: string; expectedVersion: number; expectedDigest: string; actorSession: string; reason: string;
-}, projector?: Pick<WorkflowProjector, "planRevisionSuccessors" | "projectRevisionSuccessors">) {
+}, projector?: Pick<WorkflowProjector, "planRevisionSuccessors" | "projectRevisionSuccessors">,
+/** Called once the request's shape is valid and its instance has been read: a refusal after it concerns a known instance. */
+onKnown?: () => void) {
   const fail = (message: string, details?: Record<string, unknown>): never => { throw new WorkflowInstanceError("lifecycle_revision_conflict", message, details); };
   if (typeof input.operationKey !== "string" || !input.operationKey.trim() || typeof input.actorSession !== "string" || !input.actorSession.trim() || typeof input.reason !== "string" || !input.reason.trim() || !Number.isSafeInteger(input.expectedVersion) || typeof input.expectedDigest !== "string" || !input.expectedDigest)
     fail("Revision needs the inspected version/digest, stable operation key, actor and decision. Run rig workflow revise <instance>.");
@@ -234,6 +236,7 @@ export function reviseGraph(db: Database.Database, bus: EventBus, input: {
   bus.withNotifyEnvelope(register => {
     if (recoverGraphOperation(db, input.operationKey)) fail("Operation committed concurrently; recover its exact key before another attempt.");
     const store = new WorkflowInstanceStore(db), instance = store.getByIdOrThrow(input.instanceId);
+    onKnown?.();
     if (instance.version !== input.expectedVersion) fail("The instance progressed since inspection. Inspect again before choosing a revision.", { expectedVersion: input.expectedVersion, actualVersion: instance.version });
     const { view, compilation } = proposal(db, instance, true);
     if (view.proposedDigest !== input.expectedDigest) fail("Authored input changed since inspection. Inspect the new proposal before applying it.", { expectedDigest: input.expectedDigest, actualDigest: view.proposedDigest });

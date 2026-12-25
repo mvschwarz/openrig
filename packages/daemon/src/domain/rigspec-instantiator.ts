@@ -129,6 +129,8 @@ export class RigInstantiator {
 
         for (const specNode of spec.nodes) {
           const node = this.rigRepo.addNode(rig.id, specNode.id, {
+            // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+            nativePermissionDefault: true,
             role: specNode.role,
             runtime: specNode.runtime,
             model: specNode.model,
@@ -1900,6 +1902,8 @@ export class PodRigInstantiator {
         // Create node
         const createUnit = this.db.transaction(() => {
           const node = this.deps.rigRepo.addNode(rigId, qualifiedId, {
+            // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+            nativePermissionDefault: true,
             // OPR.0.4.6.FAC1 (VM-caught): the pod-aware bootstrap
             // instantiate-from-YAML path (`rig up <spec>`) creates agent
             // nodes via this INLINE addNode, NOT createMemberNode — so
@@ -2251,6 +2255,8 @@ export class PodRigInstantiator {
     try {
       nodeId = this.db.transaction(() => {
         const node = this.deps.rigRepo.addNode(rigId, qualifiedId, {
+          // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+          nativePermissionDefault: true,
           runtime: member.runtime,
           model: member.model,
           effort: member.effort,
@@ -2355,6 +2361,8 @@ export class PodRigInstantiator {
       if (spec) keepAlive = resolveKeepAlive(spec, profile, input.member);
     }
     const node = this.deps.rigRepo.addNode(input.rigId, input.qualifiedId, {
+      // A seat a spec materializes launches Claude in Claude's own mode by default (migration 214).
+      nativePermissionDefault: true,
       role: input.member.role,
       runtime: input.member.runtime,
       model: input.member.model,

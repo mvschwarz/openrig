@@ -44,6 +44,10 @@ Leave the project ready for another outcome at the same owner address.
 Under the team's default permissions, `rig` commands, simple read-only commands such as `ls`, `cat` and `grep`, and the
 project's test command usually run without asking. Other commands, and anything that looks like hidden shell code, can
 stop for the person's approval. So keep commands plain:
+- Run one command per tool call. In a chain (`&&`, `;` or `|`) every part must already be allowed, or the whole command
+  asks, and Claude Code can't check a subshell (`( … )` or `$( … )`) before it runs, so that asks too. To look around
+  before you start, use separate read-only commands (`pwd`, `ls`, `git status`) and your file-reading tool, not one
+  combined survey.
 - Run `rig` commands as they are: don't pipe their output into `python3` or another program, and don't put
   `$VARIABLES` in them.
 - Write files with your file-writing tool, not a shell heredoc. A file outside the project folder may still ask: tell

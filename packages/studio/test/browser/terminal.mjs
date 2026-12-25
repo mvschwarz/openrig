@@ -1,0 +1,184 @@
+// One agent's Terminal tab as a person meets it, against a fake ctx and a fake terminal socket. The agent's pane size comes
+// from the host's terminal info (or is unknown), the bytes are scripted, and the box size is set per scenario. run() is the gate's check
+// list (e2e/specs/harnesses.spec.mjs); open() draws one scenario for the screenshot spec (e2e/specs/terminal.spec.mjs).
+import place from "/web/places/agents/index.mjs";
+import { FONT_MIN, FONT_READABLE } from "/web/places/agents/term-fit.mjs";
+
+const ID = "builder@team";
+const H = { geometry: { cols: 132, rows: 40 }, size: null, herdr: null, team: null, stream: [], sent: [], openAll: { ok: true, opened: 2, absent: 0 }, posts: [] };
+const store = new Map();
+// A fresh ctx per scenario: herdrWhere (agent-page.mjs) keeps its Herdr read per ctx for a minute, and each opening must see
+// the scenario's own answer, not the opening before it.
+const makeCtx = () => {
+  const ctx = {
+    workspace: "harness", lead: "lead@team", went: [],
+    has: (cap) => cap !== "network" && !(cap === "onMachinePage" && !globalThis.harnessOnMachinePage),
+    href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}${t.tab ? `?tab=${t.tab}` : ""}` : "/"),
+    go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
+    store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
+    api: async (path, o = {}) => {
+      if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
+      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };   // the button's data source, its own endpoint
+      if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
+        capabilities: { conversation: true, terminal: true, work: true } }] };
+      if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry };
+      if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal-size`) return { geometry: H.size ?? H.geometry };
+      if (path === "/api/studio/place") return { team: H.team };
+      return { ok: true, items: [] };
+    },
+  };
+  return ctx;
+};
+// The terminal socket: opens at once and delivers the scripted bytes, as Core's broker does (a seed, then output). It fires open as a
+// browser's WebSocket does, so the tab reaches its live state (term-socket.mjs sets "open" on it) and says "Watching", not "Connecting".
+class FakeSocket {
+  constructor(url) { this.url = url; this.readyState = 0; FakeSocket.last = this; setTimeout(() => { this.readyState = 1; this.onopen?.({}); for (const b of H.stream) this.onmessage?.({ data: b }); }, 0); }
+  send(d) { H.sent.push(d); }
+  close() { this.readyState = 3; }
+}
+globalThis.WebSocket = FakeSocket;
+
+const main = () => document.getElementById("main");
+const rows = () => [...main().querySelectorAll(".xterm-rows > div")];
+const rowText = (i) => (rows()[i]?.textContent ?? "").replace(/ /g, " ").replace(/\s+$/, "");
+const fontPx = () => parseFloat(getComputedStyle(main().querySelector(".xterm-rows") ?? main()).fontSize) || 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms = 5000) { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (fn()) return true; await sleep(30); } return false; }
+
+let ctrl = null;
+/** Draws the Terminal tab for one scenario: the reported pane size (null = unknown), the box size, the bytes, Herdr's offer. */
+async function open({ geometry = { cols: 132, rows: 40 }, width = 1100, height = 760, stream = [], herdr = null, team = null } = {}) {
+  ctrl?.abort(); main().replaceChildren();
+  Object.assign(H, { geometry, size: null, herdr, team, stream, sent: [] });
+  main().style.width = `${width}px`; main().style.height = `${height}px`;
+  ctrl = new AbortController();
+  await place.main(main(), { agent: ID, tab: "term" }, makeCtx(), ctrl.signal);
+  await until(() => rows().length > 0 && (stream.length === 0 || rows().some((r) => r.textContent.trim())));
+  // xterm paints on its next frame, and the font fit settles after the ResizeObserver's first call. A fixed 120 ms wait was too short on a
+  // busy machine (the whole-suite gate runs harnesses side by side): wait until the font and the last row's place hold for three samples.
+  let last = "", same = 0;
+  for (let i = 0; i < 60 && same < 3; i++) {
+    await sleep(50);
+    const r = rows().at(-1)?.getBoundingClientRect(), now = `${fontPx()}|${rows().length}|${Math.round(r?.top ?? -1)}|${Math.round(r?.bottom ?? -1)}`;
+    same = now === last ? same + 1 : 0; last = now;
+  }
+  return { rows: rows().length, font: fontPx() };
+}
+
+// A Claude-Code-like full-screen frame: the alternate screen, a boxed header, colour, a prompt on the last row.
+export const TUI = (cols, rows) => {
+  const vis = (s) => s.replace(/\x1b\[[0-9;]*m/g, "").length;   // colour codes take no columns
+  const box = (s) => `\x1b[38;5;208m│\x1b[0m ${s}${" ".repeat(Math.max(0, cols - 4 - vis(s)))} \x1b[38;5;208m│\x1b[0m`;
+  return ["\x1b[?1049h\x1b[H\x1b[2J",
+    `\x1b[38;5;208m╭${"─".repeat(cols - 2)}╮\x1b[0m\r\n`, box("\x1b[1m✻ Welcome to the agent\x1b[0m") + "\r\n", box("cwd: /home/workspace/project") + "\r\n",
+    `\x1b[38;5;208m╰${"─".repeat(cols - 2)}╯\x1b[0m\r\n\r\n`,
+    "\x1b[32m●\x1b[0m Read \x1b[1msrc/app.ts\x1b[0m (128 lines)\r\n", "\x1b[33m●\x1b[0m Edit \x1b[1msrc/app.ts\x1b[0m: \x1b[31m-1\x1b[0m \x1b[32m+3\x1b[0m\r\n",
+    "\x1b[34m●\x1b[0m Bash(npm test)\r\n  ⎿  \x1b[32m14 passed\x1b[0m, 0 failed\r\n",
+    `\x1b[${rows};1H\x1b[7m > \x1b[0m Type a message${" ".repeat(Math.max(0, cols - 18))}\x1b[${rows};5H`];
+};
+
+window.harness = { H, open, rows, rowText, fontPx, TUI };
+window.harness.run = async () => {
+  const out = [], check = (name, ok, detail = "") => out.push({ name, ok: Boolean(ok), detail });
+  // 1. Wide: the agent's 132 columns fill the box by font size.
+  let r = await open({ geometry: { cols: 132, rows: 40 }, width: 1100, stream: ["$ npm test\r\n\x1b[32m✓ 14 passed\x1b[0m\r\n"] });
+  const screen = main().querySelector(".xterm-screen"), box = main().querySelector("#tv");
+  check("the terminal takes the agent's 40 rows", r.rows === 40, `rows ${r.rows}`);
+  check("once its socket is open, the tab says it's watching, never still connecting", main().textContent.includes("Watching. Choose Type to take part.") && !main().textContent.includes("Connecting to"),
+    main().textContent.match(/(Watching[^.]*\.|Connecting to[^…]*…)/)?.[0] ?? "neither");
+  check("the font grows to fill a wide box", r.font > FONT_MIN, `font ${r.font}`);
+  const sr = screen?.getBoundingClientRect();
+  check("132 columns fill the box's width, or the whole screen fills its height (within 8%)", sr && box && sr.width <= box.clientWidth + 1 &&
+    (sr.width >= 0.92 * box.clientWidth || sr.height >= 0.92 * box.clientHeight), `${Math.round(sr?.width)}x${Math.round(sr?.height)} in ${box?.clientWidth}x${box?.clientHeight}`);
+  // The output and the cursor's row (row 3, where the next command goes) in view: when the whole 40 rows can't fit, the view keeps to the
+  // cursor, not to the empty last rows (a view kept at the bottom showed a blank terminal for Claude Code's inline prompt).
+  const firstRow = rows()[0]?.getBoundingClientRect(), cursorRow = rows()[2]?.getBoundingClientRect(), tvb = box?.getBoundingClientRect();
+  check("the text is readable (11 px or more), and the output and the cursor's row are in view", r.font >= FONT_READABLE && firstRow && cursorRow && firstRow.top >= tvb.top - 1 && cursorRow.bottom <= tvb.bottom + 1,
+    `font ${r.font}, rows 1-3 at ${Math.round(firstRow?.top)}-${Math.round(cursorRow?.bottom)} in ${Math.round(tvb?.top)}-${Math.round(tvb?.bottom)}`);
+  // A pane wider than the box at the smallest font scrolls sideways, and says so (~170 columns at a 900 px
+  // window looked cut off, a Mac hiding the scrollbar); one that fits says nothing.
+  const wrong = [];
+  for (const cols of [160, 172, 190]) for (const width of [1000, 1180, 1340]) {
+    await open({ geometry: { cols, rows: 30 }, width, height: 1400, stream: ["x".repeat(cols) + "\r\n"] });
+    const w = main().querySelector(".xterm-screen")?.getBoundingClientRect().width ?? 0, bw = main().querySelector("#tv")?.clientWidth ?? 0;
+    const note = !(main().querySelector("#twide")?.hidden ?? true);
+    if ((w > bw + 0.5) !== note) wrong.push(`${cols} cols in ${bw}px: ${Math.round(w)}px, note ${note ? "shown" : "hidden"}`);
+  }
+  check("a pane wider than the box says to scroll sideways; one that fits says nothing", wrong.length === 0, wrong.join("; "));
+  // 2. A long line wraps exactly where an 80-column terminal wraps it.
+  await open({ geometry: { cols: 80, rows: 24 }, stream: ["x".repeat(200)] });
+  check("a 200-character line wraps at 80 columns: 80, 80, 40", [rowText(0).length, rowText(1).length, rowText(2).length].join() === "80,80,40", [rowText(0).length, rowText(1).length, rowText(2).length].join());
+  // 3. A narrower box: the same columns, a smaller font (never fewer columns).
+  const before = fontPx(); main().style.width = "640px"; await sleep(250);
+  check("narrowing the box shrinks the font and keeps 80 columns", fontPx() < before && rowText(0).length === 80, `${before} -> ${fontPx()}`);
+  // 4. The agent's own resize (the host's terminal-size) is followed.
+  H.size = { cols: 100, rows: 30 }; await until(() => rows().length === 30, 4500);
+  check("the agent's own resize to 100x30 is followed", rows().length === 30, `rows ${rows().length}`);
+  // 5. Phone width: the font stops at its minimum and the terminal scrolls sideways.
+  r = await open({ geometry: { cols: 132, rows: 40 }, width: 390, stream: ["$ ls\r\n"] });
+  check("at phone width the font stops at its minimum", r.font === FONT_MIN, `font ${r.font}`);
+  // 6. Unknown size: Core's canonical 90 columns, said plainly.
+  r = await open({ geometry: null, stream: ["$ ls\r\n"] });
+  check("an unknown size is shown 90 columns wide, and says so", main().textContent.includes("terminal size isn't known, so it's shown 90 columns wide") && rows().length === 27, `rows ${rows().length}`);
+  // 7. A full-screen TUI paints in place.
+  await open({ geometry: { cols: 100, rows: 30 }, stream: TUI(100, 30) });
+  check("a full-screen TUI's prompt is on its last row", rowText(29).includes("Type a message"), rowText(29).slice(0, 40));
+  const last = rows()[29]?.getBoundingClientRect(), tvr = main().querySelector("#tv").getBoundingClientRect();
+  check("its prompt row is inside the visible box (no scrolling to find it)", last && last.bottom <= tvr.bottom + 1, `${Math.round(last?.bottom)} vs ${Math.round(tvr.bottom)}`);
+  check("its boxed header spans exactly its 100 columns", rowText(0).length === 100 && rowText(0).startsWith("╭") && rowText(0).endsWith("╮") && rowText(1).length === 100 && rowText(1).endsWith("│"), `${rowText(0).length}`);
+  // 7b. On a real box (Claude Code's 80x24 pane): at 1280x720 the prompt row fell out of view (xterm draws whole-pixel rows: 15.25 px
+  // drew 18 px rows, 432 px in a 401 px box), and on short windows the box ran past the bottom (#tv's min-height). At every box height,
+  // the last row must be inside the terminal box AND the visible area; under the readable floor the view keeps to the bottom.
+  const missed = [];
+  for (const h of [300, 360, 420, 480, 520, 560, 600, 640, 680, 720, 760]) {
+    await open({ geometry: { cols: 80, rows: 24 }, width: 856, height: h, stream: TUI(80, 24) });
+    const l = rows()[23]?.getBoundingClientRect(), tb = main().querySelector("#tv").getBoundingClientRect(), mb = main().getBoundingClientRect();
+    const seen = Math.min(tb.bottom, mb.bottom);
+    if (!(l && l.bottom <= seen + 1 && l.top >= tb.top - 1 && rowText(23).includes("Type a message"))) missed.push(`${h}px: row 24 at ${Math.round(l?.top)}-${Math.round(l?.bottom)}, visible ${Math.round(tb.top)}-${Math.round(seen)}, font ${fontPx()}`);
+  }
+  check("an 80x24 full-screen app's prompt row is in view at every box height (300-760 px)", missed.length === 0, missed.join("; "));
+  // 7c. Claude Code draws INLINE. After a resize (Herdr attaching made it 174x49) its prompt sits near the top
+  // and the last rows are empty, so a view kept at the bottom showed no text at all on a phone. The cursor's row must be in view instead.
+  const inline = ["\x1b[H\x1b[2J", "  Claude Code v2.1\r\n", "  ~/project\r\n\r\n", "─".repeat(60) + "\r\n", "❯ Try \"fix typecheck errors\"\r\n", "─".repeat(60) + "\r\n",
+    "  ⏵⏵ accept edits on\r\n", "\x1b[5;3H"];   // the cursor parked on the prompt (row 5)
+  const lost = [];
+  for (const [w, h] of [[390, 760], [856, 300], [452, 360], [1100, 420]]) {   // a phone, a short laptop window, a phone sideways, a short wide box
+    await open({ geometry: { cols: 174, rows: 49 }, width: w, height: h, stream: inline });
+    await sleep(150);
+    const pr = rows()[4]?.getBoundingClientRect(), tb = main().querySelector("#tv").getBoundingClientRect(), seen = Math.min(tb.bottom, main().getBoundingClientRect().bottom);
+    if (!(pr && rowText(4).startsWith("❯") && pr.top >= tb.top - 1 && pr.bottom <= seen + 1)) lost.push(`${w}x${h}: prompt at ${Math.round(pr?.top)}-${Math.round(pr?.bottom)}, visible ${Math.round(tb.top)}-${Math.round(seen)}`);
+  }
+  check("an inline app's prompt near the top of a tall pane (Claude Code after a resize) stays in view in a short box", lost.length === 0, lost.join("; "));
+  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it.
+  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it. The agent page's header draws its own
+  // rig-in-Herdr link from the same read, so the tab's link is told apart by its place in the terminal bar.
+  const barLink = () => main().querySelector('.v2a-termbar a[href="/team/"]');
+  await open({ herdr: "forwarded", team: "/team/" }); await until(barLink, 2000);
+  const a = barLink();
+  check("'Open all terminals' opens /team/ in a new tab", a && a.textContent.includes("Open all terminals") && a.target === "_blank" && a.rel.includes("noopener"), a?.outerHTML ?? "none");
+  // The offer follows /api/studio/terminal/herdr (the Agents page's own read), never the terminal info route (#5241): a later
+  // opening whose read says no Herdr offers nothing.
+  await open({ herdr: null, team: "/team/" }); await sleep(200);
+  check("an opening whose own read says no Herdr offers nothing", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
+  await open({ herdr: "forwarded", team: null }); await sleep(200);
+  check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
+  // 9. The owner's own computer a button that asks Core to open Herdr here, and its result lines.
+  const herdrButton = () => [...main().querySelectorAll(".herdr button")].find((b) => b.textContent.includes("Open all terminals"));
+  const clickAndRead = async () => { herdrButton().click(); await until(() => main().querySelector('.herdr [role="status"]'), 2000); return main().querySelector('.herdr [role="status"]')?.textContent ?? ""; };
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000);
+  check("on this computer: a button (no new tab), tooltip names the machine and Herdr's size", herdrButton() && !main().querySelector('a[href="/team/"]') && herdrButton().title === "Every agent's terminal side by side, in Herdr on harness. While Herdr is open, your agents' terminals take its size.");
+  H.posts = []; H.openAll = { ok: true, opened: 2, absent: 0 };
+  check("it opens and says where: 'Opened in Herdr on harness.'", (await clickAndRead()) === "Opened in Herdr on harness." && H.posts.length === 1);
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 1 };
+  check("some agents not running: said", (await clickAndRead()) === "Opened in Herdr on harness. Some agents weren't running, so they're not in it.");
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "herdr exited with code 1" };
+  check("a technical reason becomes the plain line", (await clickAndRead()) === "Herdr didn't open. Try again, or open Herdr yourself.");
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, kind: "herdr_down", why: "Herdr isn't running on this computer." };
+  check("Herdr stopped: the refusal names the machine", (await clickAndRead()) === "Herdr didn't open: Herdr isn't running on harness.");
+  await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: false, why: "Herdr has no window open yet" };
+  check("a plain reason is said as it is", (await clickAndRead()) === "Herdr didn't open: Herdr has no window open yet.");
+  H.openAll = { ok: true, opened: 2, absent: 0 };
+  ctrl?.abort(); main().replaceChildren();
+  return out;
+};
+window.harnessReady = true;
