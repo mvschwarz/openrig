@@ -40,6 +40,7 @@ function fixture(t, version, pins = {}, { assembled = true, plugin = {}, baselin
   const tag = pages.tag ?? `v${version}`;
   write('README.md', `# OpenRig\n\n${skill(tag)}${script(tag)}`);
   reference('docs/reference', tag);
+  write('skills/README.md', `# Skills\n\n${skill(tag)}`);
   if (assembled) reference('packages/cli/daemon/docs/reference', pages.assembled ?? tag);
   const plugins = (dir, openrig, core) => {
     for (const rel of MANIFESTS) json(`${dir}/openrig/${rel}`, { name: 'openrig', version: openrig });
@@ -131,12 +132,13 @@ test("the install pages must link this release's tag, and every other link is na
     'docs/reference/getting-started.md:3 links skills/rigs at "<release-tag>", not "v0.7.13"',
     'docs/reference/getting-started.md:4 links scripts/install.sh at "<release-tag>", not "v0.7.13"',
     'docs/reference/quickstart.md:3 links skills/rigs at "<release-tag>", not "v0.7.13"',
+    'skills/README.md:3 links skills/rigs at "<release-tag>", not "v0.7.13"',
   ]);
   const dest = join(root, 'out');
   assert.throws(() => packRelease(root, dest), /The install pages must link this release's tag, v0\.7\.13, in source and in the assembled CLI; set them in the release preparation/);
   assert.equal(existsSync(dest), false);
   // The last release's tag and main's unreleased skill are refused the same way.
-  for (const tag of ['v0.7.12', 'main']) assert.equal(installTagMismatches(fixture(t, '0.7.13', {}, { pages: { tag } }), '0.7.13').length, 8);
+  for (const tag of ['v0.7.12', 'main']) assert.equal(installTagMismatches(fixture(t, '0.7.13', {}, { pages: { tag } }), '0.7.13').length, 9);
   // npm packs the assembled copies: current source over a stale assembly is refused, with the rebuild step.
   const stale = fixture(t, '0.7.13', {}, { pages: { assembled: 'v0.7.12' } });
   assert.deepEqual(installTagMismatches(stale, '0.7.13'), [
