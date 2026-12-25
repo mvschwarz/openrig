@@ -18,11 +18,14 @@ const ctx = {
   workspace: "harness", lead: LEAD, went: [],
   has: (cap) => cap !== "network" && !(cap === "onMachinePage" && !globalThis.harnessOnMachinePage),   // no network on this Studio: the Network section isn't drawn or read
   href: (t) => (t.agent ? `/agents/${encodeURIComponent(t.agent)}${t.tab ? `?tab=${t.tab}` : ""}` : t.item ? `/work/item/${t.item}` : "/"),
-  go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => {},
+  go: (to) => ctx.went.push(to), refreshSidebar: async () => {}, live: () => { ctx.lives = (ctx.lives ?? 0) + 1; },
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, init = {}) => {
     H.reads.push(path);
-    if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: clone(H.roster) };
+    if (path === "/api/studio/agents") {
+      if (H.rosterHold) await H.rosterHold;
+      return H.rosterWhy ? { ok: false, why: H.rosterWhy } : { ok: true, canSend: true, agents: clone(H.roster) };
+    }
     // The machines place as a one-machine Studio answers it (server/places/machines.mjs: { machines: [] }). Its catch-all below has no
     // machines array, which Everything rightly reads as a list that failed and says so in an extra row.
     if (path === "/api/places/machines/") return { machines: [] };
@@ -140,9 +143,12 @@ window.harness.run = async () => {
   const addingWas = { ...ADDING };
   Object.assign(ADDING, { waitMs: 400, pollMs: 50 });
   let reads = H.reads.length;
+  const livesBefore = ctx.lives ?? 0;
   await place.main(main(), { agent: "nobody@team", tab: "conv" }, ctx, ctrl.signal);
   check("an agent the roster doesn't list yet: Studio is adding it, and doesn't say it isn't listed",
     main().textContent.includes("Studio is adding this agent…") && !main().textContent.includes("doesn't list"), main().textContent);
+  // The page keeps itself current, so the shell never redraws it: a soft redraw would start its minute again.
+  check("the adding page keeps itself current: the shell doesn't redraw it", (ctx.lives ?? 0) > livesBefore, String(ctx.lives));
   await wait(650);
   check("it read the roster again while it waited", H.reads.slice(reads).filter((p) => p === "/api/studio/agents").length >= 3, H.reads.slice(reads).join(","));
   check("an agent that isn't here says so once the wait is up", main().textContent.includes("This Studio doesn't list this agent.")
@@ -161,6 +167,32 @@ window.harness.run = async () => {
   reads = H.reads.length;
   await wait(250);
   check("leaving the page stops its reads", !H.reads.slice(reads).includes("/api/studio/agents"), H.reads.slice(reads).join(","));
+  // While the roster can't be read, the page says why, as it checks and once the wait is up, never "doesn't list".
+  H.rosterWhy = "Studio couldn't read the agents just now.";
+  ctrl.abort(); ctrl = new AbortController();
+  await place.main(main(), { agent: "nobody@team", tab: "conv" }, ctx, ctrl.signal);
+  check("an unreadable roster says why while it checks", main().textContent.includes(H.rosterWhy) && !main().textContent.includes("doesn't list"), main().textContent);
+  await wait(650);
+  check("and still says why once the wait is up", main().textContent.includes(H.rosterWhy) && !main().textContent.includes("doesn't list"), main().textContent);
+  delete H.rosterWhy;
+  ctrl.abort(); ctrl = new AbortController();
+  // A roster read still pending at the wait's end doesn't hold the page: it says so on time, and an answer that arrives later
+  // neither draws again nor moves the page.
+  let release = () => {};
+  const wentSlow = ctx.went.length;
+  await place.main(main(), { agent: "slow@team", tab: "conv" }, ctx, ctrl.signal);
+  // Its first read answered (the page is drawn); the next one, the first poll, doesn't until released.
+  H.rosterHold = new Promise((resolve) => { release = resolve; });
+  await wait(650);
+  check("a read still pending at the wait's end: the page says the agent isn't listed, on time", main().textContent.includes("This Studio doesn't list this agent.")
+    && !main().textContent.includes("Studio is adding"), main().textContent);
+  H.roster = [...H.roster, agent("slow", "team")];
+  release(); delete H.rosterHold;
+  await wait(150);
+  check("and its late answer doesn't draw again or move the page", ctx.went.length === wentSlow && main().textContent.includes("This Studio doesn't list this agent."),
+    JSON.stringify(ctx.went.slice(wentSlow)));
+  H.roster = H.roster.filter((x) => x.id !== "slow@team");
+  ctrl.abort(); ctrl = new AbortController();
   Object.assign(ADDING, addingWas);
   // The agent page's header (agent-page.mjs): Core's true state, the subline, Now, Pop out.
   ctrl.abort(); ctrl = new AbortController();

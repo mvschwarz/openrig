@@ -250,19 +250,23 @@ function addingAgent(el, route, ctx, signal, last) {
     shown = w;
     page(w ? html`<p class="muted">${w}</p>` : trusted(waiting(ADDING_WORDS.adding, { long: ADDING_WORDS.long })));
   };
-  const end = Date.now() + ADDING.waitMs;
+  // The page keeps itself current: a shell redraw (another place's read changing the cache) would start its minute again.
+  ctx.live?.();
   /** @type {ReturnType<typeof setTimeout> | undefined} */ let timer;
+  let done = false;
+  const stop = () => { done = true; clearTimeout(timer); clearTimeout(deadline); };
+  // The wait ends on time, its own timer, even while a read is still pending; a read that answers later draws nothing.
+  const deadline = setTimeout(() => { if (done || signal.aborted) return; stop(); page(html`<p class="muted">${why(last) || ADDING_WORDS.notListed}</p>`); }, ADDING.waitMs);
   const read = async () => {
-    if (signal.aborted) return;
+    if (signal.aborted || done) return;
     const r = await roster(ctx, signal, { fresh: true }).catch(() => null);
-    if (signal.aborted) return;
-    if (r?.agents?.some((/** @type {any} */ x) => x.id === route.agent)) { ctx.go(location.pathname + location.search, { replace: true }); return; }
+    if (signal.aborted || done) return;
+    if (r?.agents?.some((/** @type {any} */ x) => x.id === route.agent)) { stop(); ctx.go(location.pathname + location.search, { replace: true }); return; }
     if (r) last = r;
-    if (Date.now() >= end) { page(html`<p class="muted">${why(last) || ADDING_WORDS.notListed}</p>`); return; }
     checking();
-    timer = setTimeout(read, Math.min(ADDING.pollMs, Math.max(0, end - Date.now())));
+    timer = setTimeout(read, ADDING.pollMs);
   };
-  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  signal.addEventListener("abort", stop, { once: true });
   checking();
   timer = setTimeout(read, Math.min(ADDING.pollMs, ADDING.waitMs));
 }
