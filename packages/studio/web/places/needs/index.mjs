@@ -712,6 +712,8 @@ export const answerableHere = (i, data, layer = "") => {
  *  questions, words only, updates and the rest keep the whole form. @param {any} i @param {any} data */
 export const onePressOf = (i, data, layer = "") => { const qs = i?.ask?.questions;
   return answerableHere(i, data, layer) && !isPromptPick(i) && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
+/** A permission prompt answers on its pick and can't carry words beside it. */
+export const PICK_WORDS = Object.freeze({ prompt: "Your words can't go with this choice. Press Decide to send them on their own, or clear them to choose." });
 export const MORE_WORDS = Object.freeze({ fold: "More ways to answer", words: "Goes with your words", standing: "Agents follow this from now on" });
 /** The line for what a press carries, or "". @param {{ words: boolean, standing: boolean } | undefined} w */
 const carriesLine = (w) => [w?.words ? MORE_WORDS.words : "", w?.standing ? MORE_WORDS.standing : ""].filter(Boolean).join(" · ");
@@ -906,7 +908,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
 
 /** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
  *  options chosen. Nothing is sent. Once per card per page: after that the page's own state is the draft. */
-function restoreDrafts({ notes, chosen, restored }, items) {
+/** keepPicks: whether a card's form shows picks (a one-press card's doesn't, so a draft's picks would go unseen with its words). */
+function restoreDrafts({ notes, chosen, restored }, items, keepPicks = (/** @type {any} */ _i) => true) {
   for (const i of items ?? []) {
     const k = keyOf(i);
     if (restored.has(k)) continue;
@@ -914,7 +917,7 @@ function restoreDrafts({ notes, chosen, restored }, items) {
     if (notes.has(`own:${k}`) || chosen.has(k)) continue;
     const dr = readDraft(i); if (!dr) continue;
     if (dr.text) notes.set(`own:${k}`, dr.text);
-    if (Object.keys(dr.choices).length) chosen.set(k, dr.choices);
+    if (Object.keys(dr.choices).length && keepPicks(i)) chosen.set(k, dr.choices);
   }
 }
 let pruned = false;
@@ -1272,7 +1275,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const draw = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
       const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
-      restoreDrafts(state, d.items);
+      restoreDrafts(state, d.items, (/** @type {any} */ i) => !onePressOf(i, d, r.layer));
       const { base, items, shown } = lists();
       // Too little to filter: the cards alone (fewToFilter).
       const few = fewToFilter(d, r, F());
@@ -1705,6 +1708,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
     };
     // Cards whose answer is in flight on this page: a second press sends nothing until it's done.
     const deciding = new Set();
+    // Whether the person has words on this card (in its box, or kept from before): a pick that can't carry them doesn't go.
+    const wordsOn = (/** @type {any} */ it) => { const k = keyOf(it), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
+      if (typeof typed === "string") notes.set(`own:${k}`, typed);
+      return !!String(notes.get(`own:${k}`) ?? "").trim(); };
     // One press on an open card (onePressOf), and A there: the answer is held undoMs with Undo, then sent. What the fold holds goes with it:
     // the person's words (never dropped), for the card's one question, and the switch once they've turned it on; the row and the hold
     // line say so. The fold is locked while the answer is held (inert), so what goes is what the line said. before() runs as it sends
@@ -1802,7 +1809,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // A seat's permission prompt in the person's conversation (one question: Allow once / Deny) answers when an option is pressed, like
         // the recommendation's quick button; there's nothing else to set, and Decide sat apart (a person pressed Allow once three times
         // over 80 s and nothing was sent). Typed words still go with Decide.
-        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
+        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) {
+          // Words in its box can't go with a pick: said, and nothing sent (they stay, for Decide).
+          if (wordsOn(it)) { notes.set(keyOf(it), { outcome: "refused", why: PICK_WORDS.prompt }); draw(); return; }
+          pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
         const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // One press on an open card (onePressOf), or A there: pressAnswer.
@@ -1817,10 +1827,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
       if (ds.undo) { if (unhold(ds.undo)) { pressing.delete(ds.undo); pressWith.delete(ds.undo); draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
-      // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
+      // A closed card's option: one click answers, as a one-time answer. When the card holds the person's words, the option opens the
+      // card instead (the words show, and go with a press there): never an answer that leaves them behind.
       if (ds.pick) {
-        // One click answers: the closed card's choice goes as a one-time answer.
         const it = find(ds.pick); if (!it) return;
+        if (wordsOn(it)) { refocus = keyOf(it); ctx.go(ctx.href({ needs: { ...r, open: keyOf(it) } }), { replace: true }); return; }
         pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return;
       }
       if (ds.done) {

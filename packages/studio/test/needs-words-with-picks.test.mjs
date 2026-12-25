@@ -63,6 +63,22 @@ const answerWith = async (f, cfg, body) => {
 };
 const answers = (f) => f.posts.filter((b) => b.verb === "answer").map((b) => (b.optionId ? [b.questionId, b.optionId] : [b.questionId, b.decision]));
 
+test("server: a retry of words beside a pick that already landed is this person's own answer: its reply says where the words went", async () => {
+  _resetAgents();
+  const f = fakeCore(row([Q1])), cfg = cfgOf();
+  // Core keeps each answer's words in the row's answers (what the card's recorded answer reads): an option as its label, words as sent.
+  const post = f.d.post;
+  f.d.post = async (p, b) => { const r = await post(p, b), x = f.laptop.get(ASK);
+    if (r.status === 200) f.laptop.set(ASK, { ...x, answers: [...(x.answers ?? []), { text: b.optionId ? Q1.options.find((o) => o.id === b.optionId)?.label : b.decision, by: b.actorSession, at: "2026-01-05T04:05:00Z" }] });
+    return r; };
+  const it = (await call(f.d, cfg, { p: "items" })).body.items.find((i) => i.id === ASK);
+  const body = { viewKey: "maya", id: ASK, machine: "laptop", revision: it.revision, operationId: "op-words-0002", choices: { q1: "change" }, text: "Say thanks.", textFor: "q1" };
+  assert.equal((await call(f.d, cfg, { method: "POST", p: "answer", body })).body.outcome, "recorded");
+  const again = await call(f.d, cfg, { method: "POST", p: "answer", body });   // the first send's reply never came back
+  assert.equal(again.body.already?.words, "Change: Say thanks.", "Core recorded the option's label, then the words");
+  assert.ok(again.body.sentTo, `the first send's receipt comes back, as for any landed answer: ${JSON.stringify(Object.keys(again.body))}`);
+});
+
 test("server: picks plus words on two questions: the other pick goes, then the words answer their question after its pick, and the ask closes with both", async () => {
   _resetAgents();
   const f = fakeCore(row([Q1, Q2])), cfg = cfgOf();

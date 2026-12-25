@@ -853,7 +853,7 @@ export function releasePage(d, ctx) {
  *  Proposals stay outside the totals. null: nothing to count. @param {any} d */
 export function missionProgress(d) {
   const x = d?.mission?.execution ?? null;
-  if (x && Number.isFinite(x.total) && x.total > 0) return { done: x.complete, total: x.total, known: true, line: EXEC_WORDS.progressLine(x) };
+  if (x && Number.isFinite(x.total) && x.total > 0 && Number.isFinite(x.complete)) return { done: x.complete, total: x.total, known: true, line: EXEC_WORDS.progressLine(x) };
   const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed);
   if (!slices.length) return null;
   const words = slices.map(whereWords), tally = new Map();

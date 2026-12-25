@@ -1358,7 +1358,7 @@ async function answer(c, body, { daemon, json, res }) {
     // the first send's (landedReceipt). Another machine's is also kept for Decided and says what happened next there, as a recorded
     // answer does (its held work was un-parked already, so only the agent's answer row is found).
     const rec = it.ask?.recorded, by = rec?.by;
-    const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords))
+    const landedMine = (!machine || now.direct === true) && typeof rec?.text === "string" && (rec.text === sentWords || (!!setWords && rec.text === setWords) || (forWords !== null && rec.text === forWords))
       && (by?.kind === "you" || by?.address === c.actor || by?.address === personAddress(c.person));
     const mine = !!machine && landedMine;
     const receipt = landedMine ? await landedReceipt(c, { id, it, row: now.row, convo: false, machine, judging: false, notNotified: false, reply: replyWords, operationId }) : null;
@@ -1379,7 +1379,7 @@ async function answer(c, body, { daemon, json, res }) {
   const settled = async (/** @type {any} */ item, /** @type {any} */ was, /** @type {string | null} */ by, /** @type {any} */ row, /** @type {boolean} */ isConvo, /** @type {any} */ card = undefined) => {
     // The actor this answer went as (Core's answerAs when it was used), else, before a send, the one it would go as.
     const me = by !== null && (by === sentAs || by === c.actor || (!c.verified && by === personAddress(c.person)));
-    const mineLanded = was.place === "studio" && me && ((sentWords !== null && was.words === sentWords) || (!!setWords && was.words === setWords));
+    const mineLanded = was.place === "studio" && me && ((sentWords !== null && was.words === sentWords) || (!!setWords && was.words === setWords) || (forWords !== null && was.words === forWords));
     if (!mineLanded) return json(res, 409, { ok: false, outcome: "changed", why: "This was already answered, so your answer wasn't sent.", already: was, item });
     // Words on a seat's permission prompt in the person's conversation: Core's card says whether they went to its agent to judge.
     const judgeable = isConvo && !machine && typeof text === "string" && !!text.trim() && Array.isArray(row?.tags) && row.tags.includes("runner-permission");
@@ -1510,7 +1510,7 @@ async function answer(c, body, { daemon, json, res }) {
   // And Studio's own note of it, so Decided finds this answer again after a reload (home's Decided reads home's Core only). The answer
   // stands whatever happens here.
   if (machine && outcome === "recorded" && afterItem?.open === false) await keepRemoteDecided(c, { machine, id, title: it.title ?? null,
-    from: askerAddr, words: sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
+    from: askerAddr, words: forWords ?? sentWords ?? (setWords || null), held: heldIds, by: sentAs ?? actor }).catch(() => null);
   // Where the answer actually went, and Your replies' note of it, by the same rule a retry that finds it landed uses (landedReceipt).
   const receipt = await landedReceipt(c, { id, it, row: after.row, convo, machine, judging, notNotified, reply: outcome === "recorded" ? replyWords : null, operationId });
   return json(res, 200, { ok: true, outcome, item: afterItem, ...receipt,

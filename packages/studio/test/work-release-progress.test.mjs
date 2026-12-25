@@ -16,6 +16,9 @@ test('Core\'s execution view wins when the host read it (the TUI\'s own numbers 
   const p=missionProgress(rel([slice('a','done'),slice('b','build')],{execution:{complete:3,total:5,working:1,waiting:0,proofUnknown:1,open:true,now:[],waves:[]}}));
   assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:3,total:5,known:true});
   assert.equal(p.line,'3/5 outcomes complete · 1 working · 1 proof unknown');});
+test('an execution view without a number of done isn\'t drawn as a bar (no NaN): the slices\' own records count instead',()=>{
+  const p=missionProgress(rel([slice('a','done'),slice('b','build')],{execution:{total:5,working:1,open:true,now:[],waves:[]}}));
+  assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:1,total:2,known:true});});
 
 test('a slice whose place can\'t be read makes the count Not known, never a guess; proposals are outside the totals; nothing to count draws nothing',()=>{
   const unread=missionProgress(rel([slice('a','done'),{key:'b',title:'b',column:0,runUnknown:true,deps:[]}]));
