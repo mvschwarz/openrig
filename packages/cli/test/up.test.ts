@@ -1946,6 +1946,42 @@ describe("Up CLI", () => {
     expect(exitCode).toBeUndefined();
   });
 
+  it("names a snapshot of a kind it doesn't know by that kind, not as automatic", async () => {
+    const origListeners = server.listeners("request");
+    server.removeAllListeners("request");
+    server.on("request", async (req: http.IncomingMessage, res: http.ServerResponse) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.url === "/api/specs/library" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([]));
+      } else if (req.url === "/api/rigs/summary" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([{ id: "r-auto", name: "auto-only-rig", nodeCount: 1, lifecycleState: "recoverable" }]));
+      } else if (req.url === "/api/up" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "restored", rigId: "r-auto", rigName: "auto-only-rig", rigResult: "fully_restored", nodes: [], warnings: [], snapshotKind: "backup" }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "auto-only-rig"]);
+    });
+
+    server.removeAllListeners("request");
+    for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
+
+    const output = logs.join("\n");
+    expect(output).toContain("Restoring from the snapshot of kind backup (kind=backup); no auto-pre-down snapshot available.");
+    expect(output).not.toContain("manual snapshot");
+    expect(output).not.toContain("automatic");
+    expect(output).toContain('Rig "auto-only-rig" restored');
+    expect(exitCode).toBeUndefined();
+  });
+
   it("L3b: does NOT print manual-fallback note when restore came from auto-pre-down", async () => {
     const origListeners = server.listeners("request");
     server.removeAllListeners("request");

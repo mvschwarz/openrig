@@ -18,6 +18,10 @@ import type { StatusDeps } from "./status.js";
 import type { RemoteOpResult } from "../remote-host-ops.js";
 import { formatThreePart, type ThreePartRejection } from "./workflow-errors.js";
 
+/** The snapshot kinds OpenRig takes itself (snapshot-repository.ts: the pre-down and periodic captures, and EVENT_SNAPSHOT_KINDS). */
+const AUTOMATIC_SNAPSHOT_KINDS: ReadonlySet<string> = new Set(["auto-pre-down", "auto-periodic", "fresh-launch", "handover", "runtime-switch",
+  "provider-switch", "auto-rehydrate", "pre_restore"]);
+
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 // Larger delays overflow Node's timer and become a one-millisecond timeout.
 const MAX_UP_TIMEOUT_MS = 2_147_483_647;
@@ -745,9 +749,12 @@ wait expires, check rig ps before deciding what to do next.
         // top-of-output scan.
         if (snapshotKind && snapshotKind !== "auto-pre-down") {
           // A snapshot OpenRig took itself (a fresh launch, a handover, ...) is named automatic: only a `rig snapshot` is manual.
+          // Another kind (the snapshot API takes any name) is given by that name, with no claim about who took it.
           console.log(snapshotKind === "manual"
             ? `Restoring from manual snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
-            : `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
+            : AUTOMATIC_SNAPSHOT_KINDS.has(snapshotKind)
+              ? `Restoring from the automatic ${snapshotKind.replace(/^auto-/, "")} snapshot (kind=${snapshotKind}); no auto-pre-down snapshot available.`
+              : `Restoring from the snapshot of kind ${snapshotKind} (kind=${snapshotKind}); no auto-pre-down snapshot available.`);
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
