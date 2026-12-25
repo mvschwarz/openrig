@@ -1605,7 +1605,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
    *  reads one (roomScope); another spelling is one when the daemon's human registry resolves it to a registered person
    *  (a person may be addressed as their seat or an alias), as the Feed's view of that address reports it (perspective).
    *  Only that is used, and `seat` keeps the read to this seat's own questions. "unchecked": the daemon couldn't say. */
-  const roomDestination = async (value: string): Promise<boolean | "unchecked"> => {
+  const roomDestination = async (value: string, opts: { noPerspective?: "unchecked" } = {}): Promise<boolean | "unchecked"> => {
     if (scope?.destination(value)) return true;
     const params = new URLSearchParams({ view: value, kind: "action" });
     const own = seatOf();
@@ -1613,7 +1613,12 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
     try {
       const res = await client.get(`/api/attention?${params.toString()}`);
       if (res.status >= 400) return "unchecked";
-      return ((res.data ?? {}) as { perspective?: { basis?: unknown } }).perspective?.basis === "chosen-here";
+      const read = (res.data ?? {}) as { perspective?: { basis?: unknown }; sources?: Array<{ source?: unknown; state?: unknown }> };
+      // No perspective because the person registry didn't load (the daemon names it): it couldn't say, which a caller that
+      // must know asks to be told, not "not a person". No perspective with nobody registered is a plain no.
+      if (!read.perspective && opts.noPerspective
+        && read.sources?.some((s) => s.source === "person registry" && s.state === "unavailable")) return opts.noPerspective;
+      return read.perspective?.basis === "chosen-here";
     } catch {
       return "unchecked";
     }
@@ -2442,7 +2447,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         && !isHumanSeatSessionRef(seat) && sender.session === seat && !sender.originUnknown;
       // A seat the daemon reads as a registered person's (a person's alias, which the name alone doesn't show) keeps auto, as
       // the daemon wouldn't take it as self; so does one it couldn't classify just now.
-      const route = asked?.trim() === "auto" && frontDoorSeat && await roomDestination(seat!) === false ? "self" : asked;
+      const route = asked?.trim() === "auto" && frontDoorSeat && await roomDestination(seat!, { noPerspective: "unchecked" }) === false ? "self" : asked;
       const taskNote = note && route === "auto"
         ? note.replace(/ There's no return address: it follows this by its task id\.\]$/, " Its team's questions come back to this conversation's issued return route.]") : note;
       const sentTags = callerTags(tags, !!access?.external);

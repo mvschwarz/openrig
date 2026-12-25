@@ -20,7 +20,7 @@ import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
 import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
 import { SessionRegistry } from "../../daemon/src/domain/session-registry.js";
-import { addHumanFragment } from "../../daemon/src/domain/gateway/human-registry.js";
+import { addHumanFragment, projectionPath, writeProjection } from "../../daemon/src/domain/gateway/human-registry.js";
 import { RunnerPermissions } from "../../daemon/src/domain/runner-permissions.js";
 import { DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
@@ -771,6 +771,12 @@ describe("MCP queue tools on the daemon's queue routes", () => {
       const unknown = await make(await conversationServer(null, { frontDoor: true }), "auto");
       expect(unknown.row.returnRoute).toMatch(issued);
     } finally { if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl; }
+    // A person registry the daemon can't load (a registered person whose projection is missing): it can't say whether the seat
+    // is a person, so auto stays auto.
+    expect(addHumanFragment({ entityId: "kim", class: "human", displayName: "Kim", address: "kim@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
+    fs.rmSync(projectionPath(home), { force: true });
+    expect((await make(await conversationServer(null, { frontDoor: true }), "auto")).row.returnRoute).toMatch(issued);
+    expect(writeProjection(home).ok).toBe(true);
     // A seat named like an agent's that is a registered person's alias (person "sam", seat sam@team) keeps auto.
     expect(addHumanFragment({ entityId: "sam", class: "human", displayName: "Sam", address: "sam@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
     process.env.OPENRIG_SESSION_NAME = "sam@team";
