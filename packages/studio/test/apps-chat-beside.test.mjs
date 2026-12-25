@@ -77,6 +77,22 @@ test("Talk to <keeper> (the row and the phone's menu) opens the conversation bes
   assert.doesNotMatch(p.el.innerHTML, /href="\/agents\/keeper@team"/);
 });
 
+test("an app with no keeper (Core's registered apps carry none) still offers Talk to, beside the app: this Studio's lead, not a keeper line", async (t) => {
+  const p = page([LOOSE]); t.after(() => p.done());
+  await p.open("loose");
+  assert.match(p.el.innerHTML, /<button class="or-btn small" type="button" data-app-talk aria-pressed="false">Talk to lead<\/button>/);
+  assert.doesNotMatch(p.el.innerHTML, /Kept by/, "the lead isn't named as the app's keeper");
+  p.part("[data-app-talk]").onclick();
+  assert.deepEqual(p.peeks, [{ kind: "app-agent", ref: "lead@team" }], "the same agent an app's own open-agent opens");
+  assert.match(p.el.innerHTML, /<a role="menuitem" href="\/apps\/loose\?peek=app-agent:lead@team" data-app-talk-menu>Talk to lead<\/a>/);
+});
+
+test("no keeper and no lead: no Talk to (there's no one to name)", async (t) => {
+  const p = page([LOOSE], { lead: null }); t.after(() => p.done());
+  await p.open("loose");
+  assert.doesNotMatch(p.el.innerHTML, /data-app-talk/);
+});
+
 test("open-agent from the app on screen: its keeper, the seat it names, or the lead; already open on that agent, nothing happens", async (t) => {
   const p = page([BOARD, LOOSE]); t.after(() => p.done());
   await p.open("board"); const board = p.frame("Board").contentWindow;

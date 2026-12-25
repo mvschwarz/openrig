@@ -398,8 +398,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // Talk to <keeper>: its conversation beside the app (the drawer), so the app stays on screen and keeps running. The row's button is
     // pressed while that conversation is open, and pressing it again closes it (as its ✕ does); the phone's menu item opens it (the sheet
     // then covers the menu, and its own way back closes it).
-    const talkHref = by ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: a.by } }) : "";
-    const talkKey = by ? `app-agent:${a.by}` : "";
+    // An app with no keeper (Core's registered apps carry none) talks to this Studio's lead, as its own open-agent does (chatRef); the
+    // lead isn't named as its keeper.
+    const talkTo = chatRef(undefined, a, ctx.lead), talker = talkTo === "-" ? "" : short(talkTo);
+    const talkHref = talker ? ctx.href({ app: route.app, peek: { kind: "app-agent", ref: talkTo } }) : "";
+    const talkKey = talker ? `app-agent:${talkTo}` : "";
     let talking = !!talkKey && new URL(location.href).searchParams.get("peek") === talkKey;
     // An app that asks to open in its own tab (the contract's popout) has no frame here: its page says so, with the way to open it.
     const popout = a.popout === true ? String(a.url || a.frame || "") : "";
@@ -412,11 +415,11 @@ export default /** @satisfies {import("../../types").Place} */ ({
     fresh(el, html`<div class="ap-open" data-staged=${st ? "" : nothing}><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
       by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span><span class="ap-markup" id="appmarkup"></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
-      by ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(by)}</button>` : nothing}${
+      talker ? html`<button class="or-btn small" type="button" data-app-talk aria-pressed=${String(talking)}>${AWORDS.talk(talker)}</button>` : nothing}${
       a.url ? html`<a class="or-btn small" href=${a.url} target="_blank" rel="noopener" data-app-newtab>${AWORDS.newTab}<or-icon name="external" size="14"></or-icon><span class="or-sr"> (opens in a new tab)</span></a>` : nothing}<button class="or-btn small" type="button" id="archbtn" title=${a.archived ? "Show it with your apps again" : "Hide it in Archived; nothing about the app changes"}>${a.archived ? AWORDS.restore : AWORDS.archive}</button>${
       // On a phone the row is the name and Open in a new tab; Talk to and Archive move into this menu, so nothing is out of reach.
       html`<or-menu class="ap-more" label=${`More for ${a.name}`}><details class="or-menu"><summary aria-label=${`More for ${a.name}`}><or-icon name="more" size="18"></or-icon></summary><div class="or-menu-panel" role="menu" aria-label=${`More for ${a.name}`}>${
-        by ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
+        talker ? html`<a role="menuitem" href=${talkHref} data-app-talk-menu>${AWORDS.talk(talker)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${
       !a.frame && !popout ? html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`
@@ -437,7 +440,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const talk = /** @type {HTMLButtonElement | null} */ (el.querySelector("[data-app-talk]"));
     if (talk) {
       const press = (/** @type {boolean} */ on) => { talking = on; talk.setAttribute("aria-pressed", String(on)); };
-      talk.onclick = () => (talking ? ctx.go(ctx.href({ app: route.app }), { replace: true }) : ctx.peek?.({ kind: "app-agent", ref: a.by }));
+      talk.onclick = () => (talking ? ctx.go(ctx.href({ app: route.app }), { replace: true }) : ctx.peek?.({ kind: "app-agent", ref: talkTo }));
       // The drawer says when it opens (on which reading) and closes, whichever way it was opened or closed (this button, ✕, Esc, an app's open-agent).
       const viewer = (/** @type {any} */ e) => e?.target?.id === "viewer";
       globalThis.window?.addEventListener?.("or-drawer-open", (/** @type {any} */ e) => { if (viewer(e)) press(e.target.dataset?.peek === talkKey); }, { signal });
