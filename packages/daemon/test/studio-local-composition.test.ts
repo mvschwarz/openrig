@@ -34,6 +34,10 @@ describe("local Studio composition", () => {
       .toMatchObject({ versioned: ["writing"], roots: { project: "/work", writing: "/studio/data/writing" } });
   });
 
+  it("keeps the apps' marks in a file in Studio's own data, so they survive a restart", () => {
+    expect(localStudioComposition(options()).runtime.sdkEnvironment).toMatchObject({ OPENRIG_STUDIO_ANNOTATIONS: "/studio/data/annotations.json" });
+  });
+
   it("tells the SDK's providers which daemon is this box's own, and leaves Tailscale sign-in to the owner", () => {
     const { runtime } = localStudioComposition(options());
     expect(runtime.sdkEnvironment).toMatchObject({ STUDIO_HOSTS_DAEMON: "http://127.0.0.1:7433", STUDIO_LOCAL_OWNER: "1" });

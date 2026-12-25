@@ -224,6 +224,9 @@ export function localStudioComposition(options: LocalStudioCompositionOptions) {
     sdkEnvironment: {
       OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined, OPENRIG_STUDIO_DAEMON_KEY: undefined,
       STUDIO_PROFILE: "", STUDIO_LOCAL_OWNER: "1",
+      // The apps' marks (annotations) are kept in a file in Studio's own data, so a person's and an agent's marks survive a restart;
+      // without it the SDK keeps them in memory and its panel says they aren't saved.
+      OPENRIG_STUDIO_ANNOTATIONS: path.join(options.studioDir, "data", "annotations.json"),
       // The hosts provider (Connections, live state) needs to know which daemon is this box's own.
       STUDIO_HOSTS_DAEMON: options.daemonUrl,
       // STUDIO_ALLOWED_ORIGINS, the SDK's own check on writes and sockets through the UI's proxy, gets the whole list.
