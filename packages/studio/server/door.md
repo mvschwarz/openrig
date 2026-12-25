@@ -8,9 +8,11 @@ A door is one ES module that follows the Studio SDK's **server hooks** contract 
 `@openrig/studio` package). OpenRig loads the same module in both Studio processes:
 
 - **the UI host** (`server/host.mjs`), which serves Studio's pages and API and forwards the apps to the SDK;
-- **the SDK** (`tools/studio.mjs`), which runs the apps, as its `STUDIO_SERVER_HOOKS`.
+- **the SDK** (`tools/studio.mjs`), which runs the apps, as its `STUDIO_SERVER_HOOKS`. With a `localSocket` and an
+  `agentPort` (below), the SDK's hooks are OpenRig's agent hooks, which load your door inside them (see **Agents and the
+  apps**).
 
-So one module decides every request and WebSocket upgrade on both.
+So one module decides every person's request and WebSocket upgrade on both.
 
 ## Turning it on
 
@@ -90,7 +92,7 @@ export default async function install(ctx) {
   bound is the UI host's, the public entry; on the SDK's own loopback port a door that never answers leaves that request
   waiting.
 - **Every request** goes through admission, static files and API included, except `GET`/`HEAD /healthz`, which a
-  supervisor must always be able to ask, and requests on the local socket (below).
+  supervisor must always be able to ask, and requests on the local socket and the agent socket (below).
 - **Cookies and renewal are yours.** Studio keeps no session of its own. Headers you set on `res` before calling
   `next` stay on the answer the UI host sends, so set or renew your cookie there.
 - **Check that a change came from your own pages.** Server hooks replace the SDK's loopback gate, so a door that admits
@@ -208,11 +210,42 @@ only this computer, so there's no sign-in to skip.
 - **An agent on the local socket** names itself with `x-openrig-session`: its seat, which Core must report running on this
   computer. `GET /api/studio/agent` answers what this Studio offers it, `{ ok, seat, apps, entry }`. `entry` is `true` when an
   agent port is set, and then `POST /api/studio/agent-entry` with `{ "app": "<id>" }` (and Studio's own `Origin`) makes a link to one of the apps on the agent
-  port, usable once within a minute. `apps` says whether this Studio serves its apps to an agent; it is `false` for now, since the
-  apps runtime admits requests only through your door and nothing carries an agent's seat to it.
+  port, usable once within a minute. `apps` says whether this Studio serves its apps to an agent: `true` with a door, a local
+  socket, an agent port and the apps runtime (see **Agents and the apps**), else `false`, and then an agent finds no apps to
+  open.
 - **The agent port** (`agentPort`) listens on 127.0.0.1 only and answers only at `127.0.0.1:<agentPort>`. Any process on this
   computer can reach a loopback port, another user's included, so the port serves nothing without a link: opening one sets a
   cookie for this port alone, good for 30 minutes.
+
+### Agents and the apps
+
+With a `localSocket` and an `agentPort`, an agent on this computer opens the apps (Files, Writing) as itself, over the local
+socket or through a link on the agent port. Your door still decides every person's request; agents never pass through it.
+
+- **How it's wired.** OpenRig gives the SDK its own hooks module, `server/agent-hooks.mjs`, as `STUDIO_SERVER_HOOKS`, with
+  your door's path in `OPENRIG_STUDIO_DOOR`. It loads your door with the same `ctx` and passes on everything your door returns:
+  its admission, `describe`, `transformShell`, `place`, `onHealth` and `child`. Its `close` closes the agent socket, then calls
+  yours. People's requests are decided exactly as without it.
+- **The agent socket.** The agent hooks also listen on one more unix socket, `apps-agent.sock` beside the local socket, in the
+  same 0700 folder (`apps-agent-2.sock` when the local socket already has that name). The socket is 0600. It has no TCP
+  listener.
+- **Who can reach it.** Only processes on this computer running as the user OpenRig runs as: the socket is 0600 in a folder
+  that is 0700, owned by that user, under its home, with no folder above it writable by another user. Of those, only the UI
+  host sends on it, and only for a seat it has checked with OpenRig as running on this computer.
+- **What an app sees.** The principal `{ access: "agent", agent: "<member@rig>" }`, and the request header
+  `x-openrig-identity: {"agent":"<member@rig>"}`, written from the checked seat alone. An agent is attributed as itself, by its
+  seat, never as a person or as the computer's owner.
+- **What it keeps out.** A person or process on another computer, and any other user on this one, can't open the socket, so they
+  can't be taken for an agent. Everything from outside the computer reaches the apps through the UI's port and your door, as
+  before.
+- **What it refuses.** A request with no seat, more than one, or one that isn't exactly `member@rig` gets `403` and reaches no
+  app. Every header but plain request metadata is dropped, so a cookie, `Authorization`, a sign-in pass or an identity header sent
+  on the socket never reaches an app. WebSocket upgrades are refused: the apps an agent opens use plain requests, and the
+  terminals stay a person's.
+- **When it's off.** Without a `localSocket` or an `agentPort`, the SDK loads your door directly, as before. It also does when
+  the Studio's `studio.json` names your door as `serverHooks` (the SDK reads that first), or when the agent socket's path would be
+  too long for a socket; OpenRig's log says why. If the agent socket's folder fails its check when the SDK starts, the SDK runs on
+  with your door alone and its log says why. In each case agents find no apps to open, and people are unaffected.
 
 ### No shell Terminal behind a door
 

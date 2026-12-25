@@ -50,6 +50,8 @@ import { kernelMember } from "../web/places/agents/kernel-team.mjs";
 import { createLiveHub, createLiveReads, serveLive } from "./live.mjs";
 import { previewService } from "./preview-service.mjs";
 import { slotsOf } from "./preview-gateway.mjs";
+import { AGENT_SEAT, prepareLocalSocket } from "./local-socket.mjs";
+export { prepareLocalSocket };
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // What this host is, for agents on the box (a read-only, decisive signal: GET /api/studio/info from the box's own shell).
@@ -260,6 +262,9 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // routes before it tells the person it's ready. It admits only a single-use link minted over the local socket (loopback isn't a
     // boundary: another user on this machine can reach it), so the link is the gate. Never the ingress. Off unless set.
     agentPort: Number.isInteger(c.agentPort) && c.agentPort >= 1024 && c.agentPort <= 65535 ? c.agentPort : null,
+    // agentAppsSocket: where the apps runtime's hooks (agent-hooks.mjs) take an agent's app requests, beside the local socket, when Core
+    // gave the runtime those hooks. Checked where it's used (agentAppsSocketOf); off unless set.
+    agentAppsSocket: typeof c.agentAppsSocket === "string" && c.agentAppsSocket ? c.agentAppsSocket : null,
     daemon: String(c.daemon ?? env.OPENRIG_URL ?? "http://127.0.0.1:7433").replace(/\/$/, ""),
     bearer: c.bearerEnv ? env[c.bearerEnv] ?? "" : "",
     // The key this machine's OpenRig gives Studio when it starts it, so an agent's app request it carries (rig studio drive|focus|annotate)
@@ -2809,9 +2814,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // - the local socket (0600, only the box user reaches it; req.openrigLocalSocket, set only by its own listener, never the TCP
   //   port), with x-openrig-session naming a seat Core says is live on this box;
   // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
-  // An agent reaches only the apps' own paths (SDK_PATH, forwarded with the agent claim) and, over the local socket, the link mint. The
-  // ingress listener never reads the agent header or the agent cookie.
-  const AGENT_SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}@[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+  // An agent reaches only the apps' own paths (SDK_PATH, minus the terminals) and, over the local socket, the link mint. Its app requests go
+  // to the apps runtime over the runtime's agent socket (sdkProxy, agent-hooks.mjs), with the checked seat, and the apps see it as that
+  // agent. The ingress listener never reads the agent header or the agent cookie.
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
   const liveSeats = new Map(), agentLinks = new Map(), agentSessions = new Map();
   const sweep = (m) => { const t = now(); for (const [k, v] of m) if (v.until <= t) m.delete(k); };
@@ -2848,11 +2853,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const url = new URL(req.url, "http://x");
-    // What this machine offers an agent, so a check can tell "not here yet" from "the app failed". entry: whether it has an agent port for
-    // the links below. apps: whether this Studio serves its apps to an agent, which it doesn't yet, door or not: the apps runtime admits a
-    // request only through the door (or, with none, its loopback gate as the owner), neither carries an agent's seat, and sdkProxy forwards
-    // no agent's request. So false, matching what an app request from an agent gets.
-    if (url.pathname === "/api/studio/agent" && req.method === "GET") return json(res, 200, { ok: true, seat, apps: false, entry: Boolean(cfg.agentPort) });
+    // What this machine offers an agent, so a check can tell "nothing here" from "the app failed". entry: whether it has an agent port for
+    // the links below. apps: whether this Studio serves its apps to an agent, which it does over the apps runtime's agent socket
+    // (agentAppsSocketOf: a door, this socket, an agent port and the apps runtime), matching what an app request from an agent gets.
+    if (url.pathname === "/api/studio/agent" && req.method === "GET") return json(res, 200, { ok: true, seat, apps: Boolean(agentAppsSocketOf(cfg)), entry: Boolean(cfg.agentPort) });
     if (url.pathname === "/api/studio/agent-entry" && req.method === "POST") {
       const bad = requestGuard(req, cfg, { write: true });
       if (bad) return json(res, 403, { ok: false, why: bad });
@@ -3914,6 +3918,16 @@ export function sameSecret(given, want) {
   const a = Buffer.from(given), b = Buffer.from(want);
   return a.length === b.length && timingSafeEqual(a, b);
 }
+/** Where this host sends an agent's app requests: the apps runtime's agent socket (agent-hooks.mjs, which Core gives the runtime as its
+ *  server hooks with the door inside), named in the config as agentAppsSocket. Only behind a door, with a local socket, an agent port and
+ *  the apps runtime, in the local socket's own 0700 folder, and never the local socket or Files' socket. Else null: no apps for an agent. */
+export function agentAppsSocketOf(cfg) {
+  const s = cfg?.agentAppsSocket;
+  if (!cfg?.door || !cfg.localSocket || !cfg.agentPort || !cfg.sdkRuntime || typeof s !== "string" || !path.isAbsolute(s)) return null;
+  if (path.dirname(s) !== path.dirname(cfg.localSocket) || s === cfg.localSocket || s === filesTarget(cfg).socket) return null;
+  return s;
+}
+export const AGENT_NO_APPS = "This machine has no apps for an agent to open.";
 
 async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGuard(r, cfg, o)) {
   const bad = guard(req, { write: req.method !== "GET" && req.method !== "HEAD" });
@@ -3921,19 +3935,27 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
   if (!viewer?.admitted && !agent) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
   const target = new URL(url.pathname + url.search, cfg.sdkRuntime);
-  // An agent's claim only ever went over a sign-in's owner-only socket, never on the TCP forward; this Studio has none.
-  if (agent) return json(res, 403, { ok: false, why: "This machine's apps can't be opened by an agent yet." });
+  // An agent (a seat this host checked with Core: agentLocal, agentListener) goes over the apps runtime's agent socket, never the TCP
+  // forward, which admits only through the door. Without that socket there's nothing for an agent to open here.
+  const agentSock = agent ? agentAppsSocketOf(cfg) : null;
+  if (agent && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
   // Sign-ins turned off here (studio.json lists apps without "accounts"): said as that, so the page never reads it as a failed check. After
-  // the request check, admission and the agent refusal above, so a refused request is refused as before. Only a readable list without it
+  // the request check and admission above, so a refused request is refused as before. Only a readable list without it
   // counts; anything unknown goes to the runtime as before.
   if (ACCOUNTS_CALL.test(url.pathname) && appListed(cfg, "accounts") === false) return json(res, 404, { ok: false, why: "Sign-ins is turned off on this machine.", kind: ACCOUNTS_OFF });
   // Built from an allowlist: nothing identity-shaped from the client passes, and no cookie at all. Our loopback owner is never an SDK
-  // sign-in.
-  const headers = forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
+  // sign-in. A person behind a door: the door's credentials too, for the runtime's door to decide again. An agent: no credentials at all,
+  // only its checked seat in x-openrig-session (the request's own was dropped by the allowlist and replaced here), which the agent socket
+  // turns into the apps' identity header. Its Host is the address its page was opened at (the agent port's, which the providers' own
+  // same-origin rule compares with the page's Origin), else the runtime's.
+  const headers = agent
+    ? { ...forwardHeaders(req, SDK_FORWARD), host: req.openrigAgentListener === true ? `127.0.0.1:${cfg.agentPort}` : target.host, "x-openrig-session": agent }
+    : forwardHeaders(req, cfg.door ? SDK_DOOR_FORWARD : SDK_FORWARD);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
   let r; try {
-    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30000) });
+    const init = { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30000) };
+    r = agentSock ? await socketFetch(agentSock)(target, init) : await fetch(target, init);
   } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
   // An app page keeps its own policy (the SDK's); ours isn't imposed on it. It may only be framed by this Studio.
   const out = { "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "content-security-policy": "frame-ancestors 'self'" };
@@ -4094,14 +4116,16 @@ export function studioHostTakesSocket(appsRoot, { read = (f) => fs.readFileSync(
   try { return /arg\(\s*["']--socket["']/.test(read(path.join(appsRoot, "providers/studio-host/host-server.mjs"))); } catch { return false; }
 }
 
-/** fetch over a unix socket (enough for the Files bridge: status, headers, json(), and body as a web stream). The URL's host is ignored. */
+/** fetch over a unix socket (enough for the Files bridge and an agent's app requests: status, headers, json(), arrayBuffer(), and body as a
+ *  web stream). The URL's host is ignored. */
 export function socketFetch(socketPath) {
   return (u, init = {}) => new Promise((resolve, reject) => {
     const url = new URL(u);
     const req = http.request({ socketPath, path: url.pathname + url.search, method: init.method || "GET", headers: { host: "localhost", ...(init.headers || {}) }, signal: init.signal }, (res) => {
       const headers = new Headers(); for (const [k, v] of Object.entries(res.headers)) if (v != null) headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
       const text = () => new Promise((ok, bad) => { let b = ""; res.setEncoding("utf8"); res.on("data", (d) => { b += d; }); res.on("end", () => ok(b)); res.on("error", bad); });
-      resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, headers, text, json: async () => JSON.parse(await text()), get body() { return Readable.toWeb(res); } });
+      const arrayBuffer = () => new Promise((ok, bad) => { const b = []; res.on("data", (d) => { b.push(d); }); res.on("end", () => { const all = Buffer.concat(b); ok(all.buffer.slice(all.byteOffset, all.byteOffset + all.length)); }); res.on("error", bad); });
+      resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, headers, text, json: async () => JSON.parse(await text()), arrayBuffer, get body() { return Readable.toWeb(res); } });
     });
     req.on("error", reject); if (init.body) req.write(init.body); req.end();
   });
@@ -4399,27 +4423,6 @@ export async function warmAgents(cfg, { fetchImpl = null } = {}) {
     if (fetchImpl) { const r = await fetchImpl(`http://127.0.0.1:${cfg.port}/api/studio/agents`, { headers: { "x-studio-warm": "1" } }); return r?.status ?? 0; }
     return (await localGet(cfg, "/api/studio/agents", { "x-studio-warm": "1" })).status;
   } catch { return 0; }
-}
-
-/** The local socket's folder and path, checked strictly before listening. The folder is under the
- * Studio user's home, owned by this process's uid, mode exactly 0700, and not a link; no folder above it is writable by another user
- * (unless sticky); a stale entry at the socket path is removed only if it is a socket. Anything else refuses to start. */
-export function prepareLocalSocket(sock, { home = homedir(), uid = process.getuid?.(), fsi = fs } = {}) {
-  const dir = path.dirname(sock), rhome = path.resolve(home);
-  if (!path.isAbsolute(sock) || !(path.resolve(dir) + path.sep).startsWith(rhome + path.sep)) throw new Error(`the local socket must be inside the Studio user's home (${rhome})`);
-  let st; try { st = fsi.lstatSync(dir); } catch { fsi.mkdirSync(dir, { mode: 0o700 }); st = fsi.lstatSync(dir); }
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`the local socket's folder ${dir} must be a real folder`);
-  if (uid !== undefined && st.uid !== uid) throw new Error(`the local socket's folder ${dir} must be owned by this user`);
-  if ((st.mode & 0o777) !== 0o700) throw new Error(`the local socket's folder ${dir} must have mode 0700`);
-  for (let d = path.dirname(dir); ; d = path.dirname(d)) {
-    const a = fsi.statSync(d);
-    if ((a.mode & 0o022) && !(a.mode & 0o1000)) throw new Error(`a folder above the local socket (${d}) is writable by another user`);
-    if (uid !== undefined && a.uid !== uid && a.uid !== 0) throw new Error(`a folder above the local socket (${d}) belongs to another user`);
-    if (d === path.dirname(d)) break;
-  }
-  let e = null; try { e = fsi.lstatSync(sock); } catch { e = null; }
-  if (e) { if (!e.isSocket()) throw new Error(`${sock} exists and isn't a socket`); fsi.unlinkSync(sock); }
-  return sock;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
