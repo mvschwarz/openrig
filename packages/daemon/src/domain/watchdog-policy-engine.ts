@@ -1286,6 +1286,7 @@ export class WatchdogPolicyEngine {
       return { job: this.jobsRepo.getById(job.jobId) ?? job, outcome: actualOutcome, history, delivery, meaningful: false };
     }
     if (unresolvedParkedOwner) {
+      this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.deliveryAccounted(job.jobId);
       return { job: this.jobsRepo.getByIdOrThrow(job.jobId), outcome: actualOutcome, history, delivery, meaningful: false };
     }

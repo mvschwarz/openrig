@@ -285,7 +285,9 @@ async function parkedReminder(f: ReturnType<typeof fixture>, noteFailure?: "fals
   const engine = new WatchdogPolicyEngine({ jobsRepo: s.jobs, historyLog: s.history, eventBus: new EventBus(f.db),
     deliver: f.deliver, additionalPolicies: [policy], now: () => new Date(at), resolveTargetGeneration: readGeneration });
   const tick = () => { at += 120_000; return engine.evaluate(s.jobs.getByIdOrThrow(job.jobId)); };
-  return { ...s, row, rows, job, policy, tick };
+  const scheduler = new WatchdogScheduler({ jobsRepo: s.jobs, policyEngine: engine, now: () => new Date(at) });
+  const pass = (elapsedMs: number) => { at += elapsedMs; return scheduler.runTickNow(); };
+  return { ...s, row, rows, job, policy, tick, pass };
 }
 
 function compactionFor(f: ReturnType<typeof fixture>) {
@@ -310,6 +312,38 @@ describe("current parked-owner reminders", () => {
   const replaceOccupant = (f: ReturnType<typeof fixture>) => {
     f.db.exec("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES ('gb','a',2,'g2','fresh')");
   };
+
+  it("paces unresolved parked-owner attempts at the job cadence, then sends to the current occupant", async () => {
+    const f = fixture(undefined, true);
+    f.db.prepare("UPDATE nodes SET logical_id='logical-worker' WHERE id='a'").run();
+    await f.enable();
+    const s = await parkedReminder(f);
+    const send = f.transport.send.bind(f.transport);
+    const sending = vi.spyOn(f.transport, "send").mockImplementationOnce((...args) => {
+      f.db.prepare("DELETE FROM bindings WHERE node_id='a'").run();
+      return send(...args);
+    });
+    const reserves = () => s.repo.listTransitions(s.row.qitemId)
+      .filter(t => t.transitionNote?.startsWith("parked-owner wake reserved:"));
+
+    await s.pass(0);
+    for (let second = 0; second < 119; second++) await s.pass(1000);
+    expect(sending).toHaveBeenCalledTimes(1);
+    expect(reserves()).toHaveLength(1);
+    expect(s.history.listForJob(s.job.jobId, 1000)).toHaveLength(1);
+    expect(f.submissions).toEqual([]);
+    expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(false);
+
+    replaceOccupant(f);
+    f.db.prepare("INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES ('restored','a',?,'%1')").run(seat);
+    await s.pass(1000);
+    expect(sending).toHaveBeenCalledTimes(2);
+    expect(reserves()).toHaveLength(2);
+    expect(reserves().at(-1)?.transitionNote).toContain("generation g2;");
+    expect(s.history.listForJob(s.job.jobId, 1000)).toHaveLength(2);
+    expect(f.submissions).toHaveLength(1);
+    expect(s.history.listForJob(s.job.jobId, 1000).filter(h => h.outcome === "sent")).toHaveLength(1);
+  });
 
   it("retries a guard lease rejection returned before beforeWrite without failed-wake custody", async () => {
     const f = fixture(undefined, true);
@@ -375,7 +409,8 @@ describe("current parked-owner reminders", () => {
     const first = await attempt;
     expect(await sending.mock.results[0]!.value).toMatchObject({ reason: "guard_target_unknown", sent: false });
     expect(first.history).toMatchObject({ outcome: "failed", evaluationNotes: { deliveryInputPhase: "not_reached", deliveryRecipientUnresolved: true } });
-    expect(s.jobs.getByIdOrThrow(s.job.jobId)).toMatchObject({ lastEvaluationAt: before.lastEvaluationAt, lastFireAt: before.lastFireAt });
+    expect(s.jobs.getByIdOrThrow(s.job.jobId).lastEvaluationAt).toBe(first.history?.evaluatedAt);
+    expect(s.jobs.getByIdOrThrow(s.job.jobId).lastFireAt).toBe(before.lastFireAt);
     expect(f.pastes).toEqual([]);
     expect(f.submissions).toEqual([]);
     expect(queueRecoveryOwnsWake(f.db, s.repo.getById(s.row.qitemId, { waiting: false }))).toBe(false);
@@ -451,7 +486,7 @@ describe("current parked-owner reminders", () => {
     expect(f.pastes).toEqual([]);
     expect(f.submissions).toEqual([]);
     expect(s.history.latestAcceptedSendTo(s.job.jobId, seat, "g1")).toBeNull();
-    expect(s.jobs.getByIdOrThrow(s.job.jobId)).toMatchObject({ lastEvaluationAt: before.lastEvaluationAt, lastFireAt: before.lastFireAt });
+    expect(s.jobs.getByIdOrThrow(s.job.jobId)).toMatchObject({ lastEvaluationAt: first.history?.evaluatedAt, lastFireAt: before.lastFireAt });
 
     // A fresh evaluation can select and account for the actual current occupant.
     readable = true;
