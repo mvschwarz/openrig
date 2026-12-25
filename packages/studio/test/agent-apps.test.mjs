@@ -217,7 +217,7 @@ const fromDaemon = (w, seat, key = DAEMON_KEY) => fetch(`http://127.0.0.1:${w.cf
   headers: { "content-type": "application/json", "x-openrig-daemon-key": key, "x-openrig-session": seat }, body: "{}" });
 /** The host as Core starts it behind a door, in this process: an ingress port, the local socket and the agent port, with an apps runtime
  *  stand-in on TCP (where people's requests go) and one on the agent socket (where an agent's go). */
-async function hostWorld(t, { agentSocket = true, tcpDoor = false } = {}) {
+async function hostWorld(t, { agentSocket = true, tcpDoor = false, funnel = undefined } = {}) {
   const { dir } = homeWithFolder();
   const localSock = path.join(dir, "local.sock"), agentSock = path.join(dir, "apps-agent.sock");
   const tcpSeen = [], sockSeen = [];
@@ -227,7 +227,7 @@ async function hostWorld(t, { agentSocket = true, tcpDoor = false } = {}) {
   const [port, agentPort] = [await freePort(), await freePort()];
   const cfg = { port, origins: [], daemon: await fakeDaemon(t), bearer: "", workspace: "W", owner: { name: "Owner" }, writes: false, appsRoot: null, roots: {},
     door: doorFile(), localSocket: localSock, agentPort, daemonKey: DAEMON_KEY, sdkRuntime: `http://127.0.0.1:${tcpRuntime.address().port}`,
-    ...(agentSocket ? { agentAppsSocket: agentSock } : {}), apps: [{ id: "notes", frame: "/surfaces/notes.html" }] };
+    ...(agentSocket ? { agentAppsSocket: agentSock } : {}), ...(funnel ? { funnel } : {}), apps: [{ id: "notes", frame: "/surfaces/notes.html" }] };
   const h = await createHost(cfg); t.after(() => h.close());
   const serve = (mark, listen) => { const s = http.createServer((req, res) => { mark(req); return h(req, res); }); s.on("upgrade", (req, socket, head) => { mark(req); return h.upgrade(req, socket, head); }); return new Promise((r) => { listen(s, r); t.after(() => { s.closeAllConnections?.(); s.close(); }); }); };
   await serve((req) => { req.openrigLocal = true; }, (s, r) => s.listen(port, "127.0.0.1", r));
@@ -330,6 +330,13 @@ test("host: behind a door with no agent socket, drive says there are no apps to 
 test("host: the key never lets a request a Funnel relayed past the door", async (t) => {
   const w = await hostWorld(t);
   const r = await verbFromDaemon(w, "open", { headers: { "tailscale-funnel-request": "1" } });
+  assert.notEqual(r.status, 200); await r.body?.cancel();
+  assert.equal(w.sockSeen.length, 0);
+});
+
+test("host: while this machine is exposed on the internet, the key never lets a request past the door", async (t) => {
+  const w = await hostWorld(t, { funnel: { overflow: true } });
+  const r = await verbFromDaemon(w, "open");
   assert.notEqual(r.status, 200); await r.body?.cancel();
   assert.equal(w.sockSeen.length, 0);
 });
