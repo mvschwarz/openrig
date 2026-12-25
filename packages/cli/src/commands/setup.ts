@@ -221,6 +221,9 @@ export { selectCodexProviderAuth, type CodexProviderAuth } from "../provider-aut
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 5 * 60_000;
 const HERDR_INSTALL_COMMAND = "curl -fsSL https://herdr.dev/install.sh | sh";
+/** What setup says before it runs Herdr's installer, and in a dry run: it's a third-party script, from where, and how to skip it. */
+const HERDR_INSTALLER_WORDS = `Herdr's own installer, a third-party script from herdr.dev (${HERDR_INSTALL_COMMAND})`;
+const HERDR_DRY_RUN = `Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (${HERDR_INSTALL_COMMAND}), unless herdr is already installed. Skip it with --no-herdr.`;
 
 const CORE_STEP_IDS = [
   "brew",
@@ -327,7 +330,7 @@ function findHerdrCommand(deps: SetupDeps): string | null {
   return null;
 }
 
-function installHerdr(deps: SetupDeps, platform: NodeJS.Platform): SetupStep {
+function installHerdr(deps: SetupDeps, platform: NodeJS.Platform, progress?: (line: string) => void): SetupStep {
   if (platform !== "darwin" && platform !== "linux") {
     return { id: "herdr_install", status: "skipped", message: "Automatic herdr installation is supported on macOS and Linux." };
   }
@@ -335,6 +338,7 @@ function installHerdr(deps: SetupDeps, platform: NodeJS.Platform): SetupStep {
   const present = command !== null;
   try {
     if (!command) {
+      progress?.(`herdr_install: running ${HERDR_INSTALLER_WORDS}; --no-herdr skips it`);
       installCommand(deps, HERDR_INSTALL_COMMAND);
       command = findHerdrCommand(deps);
       if (!command) throw new Error("The installer returned, but the herdr binary could not be verified.");
@@ -544,7 +548,9 @@ function runtimeConfigDisclosure(deps: SetupDeps): RuntimeConfigDisclosure[] {
   ]);
 }
 
-export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void }): Promise<SetupResult> {
+export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void;
+  /** Said before a step runs something the person should know about (a third-party installer), in every output mode. */
+  notice?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
   const runtimeConfig = runtimeConfigDisclosure(deps);
@@ -574,6 +580,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
           : opts.ghostty === false ? "Ghostty declined (--no-ghostty)."
           : opts.ghostty === true ? "Dry run: Ghostty installation would be attempted."
           : "Dry run: the installing agent offers Ghostty once; only Yes installs it.")
+        : id === "herdr_install" ? HERDR_DRY_RUN
         : platform !== "darwin" ? NON_DARWIN_DRY_RUN_SKIPS[id] : undefined;
       steps.push({ id, status: "skipped", message: platformSkip ?? `Dry run: ${id} would be attempted.` });
     }
@@ -656,7 +663,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   // 3. Herdr is the default view provider. Leave optional cmux installations untouched.
   steps.push(opts.herdr === false
     ? { id: "herdr_install", status: "skipped", message: "Skipped: herdr installation declined (--no-herdr)." }
-    : installHerdr(deps, platform));
+    : installHerdr(deps, platform, opts.notice));
   steps.push(installGhostty(deps, platform, opts.ghostty));
 
   // 4. Claude Code runtime
@@ -1062,9 +1069,11 @@ tmux scrollback:
       }
       // With --json, stdout stays one JSON result; stderr says what a long run is doing while it works.
       const progress = opts.json && !opts.dryRun ? (line: string) => console.error(`rig setup: ${line}`) : undefined;
+      // Before a step runs a third-party installer, in either mode (stderr, so --json's stdout stays one document).
+      const notice = opts.dryRun ? undefined : (line: string) => console.error(`rig setup: ${line}`);
       progress?.("running every setup step (installs and checks can take a few minutes); the JSON result prints when they finish.");
       const doctorDeps = opts.dryRun ? undefined : buildDefaultDoctorDeps(deps);
-      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress });
+      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress, notice });
 
       if (opts.json) {
         console.log(JSON.stringify({ ...result, nextSteps: goldenPathNextSteps() }, null, 2));

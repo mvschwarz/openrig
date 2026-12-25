@@ -309,7 +309,29 @@ describe("rig setup", () => {
   it("--dry-run on darwin still reports brew and herdr_install as would be attempted", async () => {
     const dry = await runSetup(makeDeps({ platform: "darwin" }), { dryRun: true });
     expect(dry.steps.find((s) => s.id === "brew")).toEqual({ id: "brew", status: "skipped", message: "Dry run: brew would be attempted." });
-    expect(dry.steps.find((s) => s.id === "herdr_install")).toEqual({ id: "herdr_install", status: "skipped", message: "Dry run: herdr_install would be attempted." });
+    expect(dry.steps.find((s) => s.id === "herdr_install")).toEqual({ id: "herdr_install", status: "skipped", message: "Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh), unless herdr is already installed. Skip it with --no-herdr." });
+  });
+
+  // A newcomer's walk: nothing said setup runs a third-party installer. The dry run says what it fetches, from where, and how to
+  // skip it; a real run says so just before it runs it, and only when herdr isn't already installed.
+  it("says it runs Herdr's third-party installer, from where, and how to skip it: in the dry run, and just before it runs", async () => {
+    const dry = await runSetup(makeDeps({ platform: "linux" }), { dryRun: true });
+    expect(dry.steps.find((s) => s.id === "herdr_install")?.message).toBe("Dry run: would install Herdr with its own installer, a third-party script from herdr.dev that isn't pinned to a version (curl -fsSL https://herdr.dev/install.sh | sh), unless herdr is already installed. Skip it with --no-herdr.");
+    const said: string[] = [], ran: string[] = [];
+    let installed = false;
+    const deps = makeDeps({ platform: "linux", exec: (cmd: string) => {
+      if (cmd.includes("herdr") && cmd.endsWith("--version")) { if (installed) return "herdr 0.9.5\n"; throw new Error("not found"); }
+      if (cmd.includes("herdr.dev/install.sh")) { ran.push(said.length ? said[said.length - 1]! : "nothing said yet"); installed = true; return ""; }
+      if (cmd === "tmux -V") return "tmux 3.4\n";
+      if (cmd === "claude --version") return "2.1.101 (Claude Code)\n";
+      if (cmd === "claude auth status") return "Authenticated\n";
+      if (cmd === "codex --version") return "codex-cli 0.118.0\n";
+      if (cmd === "codex login status") return "Logged in\n";
+      return "";
+    } });
+    const real = await runSetup(deps, { notice: (line) => said.push(line) });
+    expect(real.steps.find((s) => s.id === "herdr_install")?.status, JSON.stringify(real.steps.find((s) => s.id === "herdr_install"))).toBe("applied");
+    expect(ran).toEqual(["herdr_install: running Herdr's own installer, a third-party script from herdr.dev (curl -fsSL https://herdr.dev/install.sh | sh); --no-herdr skips it"]);
   });
 
   it("core profile execution with all tools present returns pass/applied steps and ready=true", async () => {
