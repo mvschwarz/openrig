@@ -133,3 +133,13 @@ test("a linked machine's Advisor: no mark from a stale network list; the mark co
   const fresh = buildModel({ hereName: "north-box", agents: [], others, net: net([ADV]), owner: true });
   assert.equal(fresh.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, true);
 });
+
+// This computer's own row follows the linked rows' rule: the mark only from a current network read. The host names its own default seat
+// from the module's ownDefault whether the read is current or the last good copy, so the page decides, for every row, by the one flag.
+test("this computer's own Advisor: no mark from a stale network read; a current read marks it", () => {
+  const here = [seat("advisor-lead", "kernel", "advisor")];
+  const stale = buildModel({ hereName: "north-box", agents: here, net: { ...net([]), stale: true, asOf: ago(10), why: "The network isn't reachable right now.", ownDefaultAdvisor: "advisor-lead@kernel" }, owner: true });
+  assert.equal(stale.locations.find((l) => l.key === "here").rows[0].defaultAdvisor, undefined);
+  const fresh = buildModel({ hereName: "north-box", agents: here, net: { ...net([]), ownDefaultAdvisor: "advisor-lead@kernel" }, owner: true });
+  assert.equal(fresh.locations.find((l) => l.key === "here").rows[0].defaultAdvisor, true);
+});

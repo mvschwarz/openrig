@@ -358,14 +358,15 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   /** @type {Loc[]} */
   const locations = [];
   // The network's default Advisor's address (the hub's defaultAdvisor), for a linked machine's own row of it. Only from a current read: the
-  // last good list, served while the hub can't be read, can't say who holds the role now, so a linked row shows no mark from it.
+  // last good list, served while the hub can't be read, can't say who holds the role now, so no machine's row (this one's or a linked
+  // one's) shows a mark from it. The network's own rows still show that list, greyed, as of its time.
   const netCurrent = !!net && net.ok !== false && net.stale !== true && Array.isArray(net.agents);
   const defaultAddresses = new Set((netCurrent ? net.agents : []).filter((/** @type {any} */ a) => a?.defaultAdvisor === true && typeof a.address === "string").map((/** @type {any} */ a) => a.address));
   // A location named apart from its team keeps the team's name too.
   const place = hereLocation && hereLocation !== hereName ? hereLocation : hereName;
   locations.push({ key: "here", name: place, sub: hereSub, kind: "here", why: "", page: "", reach: null, readAt: null, ...(place !== hereName ? { team: hereName } : {}),
     // This computer's own seat that's the network's default Advisor (the host's ownDefaultAdvisor): its row is marked as every other Studio marks it.
-    rows: agents.map((a) => { const r = local(a, "here", { machine: hereName, machineId: null }, a.id); return net?.ownDefaultAdvisor === a.id ? { ...r, defaultAdvisor: true } : r; }) });
+    rows: agents.map((a) => { const r = local(a, "here", { machine: hereName, machineId: null }, a.id); return netCurrent && net?.ownDefaultAdvisor === a.id ? { ...r, defaultAdvisor: true } : r; }) });
   // A machine this one's Core paired (its host registry) is reached through this machine (a paired machine): it
   // nests under this machine as "<name> · through <this machine>", never "· your computer" (only this machine is) and never "Unnamed machine".
   for (const o of Array.isArray(others) ? others : []) {
