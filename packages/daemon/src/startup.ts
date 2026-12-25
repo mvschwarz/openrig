@@ -2146,6 +2146,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         sessionRegistry,
         tmuxAdapter,
         agentActivityStore,
+        // #1641: a pane that reads unknown takes a Claude seat's own idle report, as `rig ps` shows it.
+        seatActivity: seatActivityService,
         eventBus,
         hookBridge,
         slowOpRecorder,

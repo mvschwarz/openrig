@@ -188,6 +188,10 @@ export interface ArbitratedSeatState {
   usageLimit?: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null } | null;
   /** Which rung decided `activity` — confidence made visible. */
   decidedBy: EvidenceRungId | null;
+  /** When the evidence that decided `activity` was observed, in that evidence's own time (for the self-report, the time
+   *  Claude Code gave its status). Null when no rung decided. A reader compares it with the rung's `lastEvidenceAt` to
+   *  tell whether that rung said anything newer that `activity` doesn't carry, such as a waiting status. */
+  decidedAt?: string | null;
   /** Monotonic arbitrated-state sequence (wait-after-seq consumes it). */
   seq: number;
   changedAt: string;

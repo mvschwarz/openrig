@@ -394,3 +394,113 @@ describe.each([false, true])("post-compact drain readiness (guarded=%s)", (guard
     expect(tmux.sendText).toHaveBeenCalledTimes(1);
   });
 });
+
+// #1641, traced by sk91: `rig compact` on a Claude seat whose hooks are silent and whose pane reads unknown. The real
+// enforcer and SessionTransport over an inert tmux adapter; only the seat's arbitrated state is a stand-in. The seat's own
+// idle report, given after the preparation request was written, lets the idle wait and the /compact send go. Today the
+// attempt ends map_complete_seat_never_idle, and so does one whose report is from before that request.
+describe("#1641: rig compact takes the seat's own idle report when the pane reads unknown", () => {
+  const SESSION = "worker@my-team";
+  const UNKNOWN_PANE = ["❯", "custom status line 1", "custom status line 2", "-- INSERT -- ⏵⏵ auto mode on",
+    "Update available · run brew upgrade claude-code", "/rc"].join("\n");
+  let db: Database.Database;
+  let home: string;
+  let clock: number;
+  let writes: string[];
+  let idleAt: number | null;
+  let enforcer: ClaudeCompactionEnforcer;
+
+  beforeEach(() => {
+    db = createAllMigrationsTestDb();
+    home = mkdtempSync(join(tmpdir(), "compaction-self-report-"));
+    const rigRepo = new RigRepository(db);
+    const sessionRegistry = new SessionRegistry(db);
+    const rig = rigRepo.createRig("my-team");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, SESSION);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "fixture-session", "hook");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: SESSION });
+    clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    writes = [];
+    idleAt = null;
+    let mapWritten = false;
+    const tmux = {
+      hasSession: async () => true,
+      readWindow: async () => null,
+      probeSession: async () => ({ state: "present" }),
+      getPanePid: async () => null,
+      getPaneCommand: async () => null,
+      capturePaneContent: vi.fn(async () => UNKNOWN_PANE),
+      // The seat answers the preparation request: it writes its map, and once the request is submitted (Enter) its own
+      // status turns idle.
+      sendText: vi.fn(async (_target: string, text: string) => {
+        writes.push(text);
+        const marker = text.match(/<!-- openrig-compaction-complete .*? -->/)?.[0];
+        const target = text.match(/Write this attempt's complete restore map to ("(?:[^"\\]|\\.)*")/);
+        if (marker && target) {
+          const file = JSON.parse(target[1]!) as string;
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, `# Completed fixture map\n${marker}\n`);
+          mapWritten = true;
+        }
+        return { ok: true };
+      }),
+      sendKeys: vi.fn(async () => {
+        if (mapWritten && idleAt === null) idleAt = clock + 1;
+        return { ok: true };
+      }),
+      listSessions: async () => [],
+      listWindows: async () => [],
+      listPanes: async () => [],
+    };
+    const seatActivity = {
+      getSeatStateBySession: (name: string) => {
+        if (name !== SESSION || idleAt === null) return null;
+        const at = new Date(idleAt).toISOString();
+        return { seatNodeId: node.id, activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, needsInputEvidence: null,
+          decidedBy: "self-report", decidedAt: at, seq: 2, changedAt: at, lastSwap: null,
+          rungs: [{ rung: "self-report", sourceId: "claude:pid-json", trust: "authoritative", lastEvidenceAt: at }] };
+      },
+    };
+    const transport = new SessionTransport({
+      db, rigRepo, sessionRegistry, tmuxAdapter: tmux, seatActivity,
+      now: () => new Date(clock), sleep: async (ms: number) => { clock += ms; }, waitForIdlePollMs: 100,
+    } as never);
+    const settings = new SettingsStore(join(home, "settings.json"));
+    settings.set("policies.claude_compaction.enabled", "true");
+    settings.set("policies.claude_compaction.threshold_percent", "80");
+    enforcer = new ClaudeCompactionEnforcer(settings, transport, {
+      openrigHome: home, resolveOccupantGeneration: () => "gen-1", manualPrepWaitMs: 3_000,
+      now: () => clock, sleep: async (ms: number) => { clock += ms; },
+    });
+  });
+
+  afterEach(() => {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  const compacts = () => writes.filter((text) => text.startsWith("/compact"));
+  const manual = () => enforcer.triggerManualCompact({ sessionName: SESSION, runtime: "claude-code", usedPercentage: 90 }, { operatorInitiated: true });
+
+  it("premise: the pane reads unknown", () => {
+    expect(classifyPaneActivity(UNKNOWN_PANE, { runtime: "claude-code" })).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
+  });
+
+  it("an idle report given after the preparation request sends /compact", async () => {
+    expect(await manual()).toMatchObject({ triggered: true, stage: "compact-sent" });
+    expect(writes[0]).toContain("OpenRig manual compaction was requested");
+    expect(compacts()).toHaveLength(1);
+  });
+
+  it("an idle report from before the preparation request sends no /compact, as today", async () => {
+    idleAt = clock - 60_000;
+    // Today's ending for this seat: the idle wait reads unknown until the deadline, which then stops the attempt.
+    expect(await manual()).toMatchObject({ triggered: false, reason: "map_complete_seat_never_idle" });
+    expect(writes[0]).toContain("OpenRig manual compaction was requested");
+    expect(compacts()).toEqual([]);
+  });
+});

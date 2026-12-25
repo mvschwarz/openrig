@@ -52,6 +52,7 @@ import { newPinHolder, readPinSizing, recordPin, releasePin, WINDOW_SIZE_PRIOR_O
 import { latestHookPermissionPending, latestHookWaitsOnPerson, type AgentActivityStore } from "./agent-activity-store.js";
 import type { EventBus } from "./event-bus.js";
 import type { AgentActivity } from "./types.js";
+import type { SeatActivityService } from "./seat-activity-service.js";
 import { DeliveryGuardError, type AdmissionInput, type GuardTarget, type SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { withUrgentLine } from "./urgent-line.js";
 import { wrapPaneEnvelope, appendDeliveredSegment, type EnvelopeScope } from "../lib/pane-envelope.js";
@@ -2348,6 +2349,11 @@ export interface SendOpts {
    *  latest hook may predate the state that matters, such as a post-compact drain whose newest hook
    *  can be the Stop from before /compact. */
   readinessFromPaneOnly?: boolean;
+  /** Internal (#1641): on a pane that is read but shows nothing recognisable, a Claude seat's own report of being idle at
+   *  its prompt counts only when it was made after this time (epoch ms). Managed compaction passes when its preparation
+   *  request was written, so an idle from before that turn can't stand for its end. A pane-only read takes the report
+   *  only when this is given. */
+  selfReportIdleAfter?: number;
   /** Internal, for the managed compaction's post-compaction turn boundary only. The rows above the input box are then
    *  indented compaction output, so the pane classifier can't see the status head; a complete, framed, empty Claude box
    *  with its mode footer and no live status reads idle for this send. Every other send keeps unknown as never idle. */
@@ -2615,6 +2621,10 @@ interface SessionTransportDeps {
   sessionRegistry: SessionRegistry;
   tmuxAdapter: TmuxAdapter;
   agentActivityStore?: AgentActivityStore;
+  /** #1641: the arbitrated seat state that `rig ps` and the watchdog's idle gate read. When a pane is read but shows
+   *  nothing recognisable, a Claude seat's own report of being idle at its prompt counts as idle (selfReportIdle).
+   *  Absent, such a pane stays unknown, as before. */
+  seatActivity?: Pick<SeatActivityService, "getSeatStateBySession">;
   // Picker overrides and native OMP navigation keys require a working audit sink.
   eventBus?: EventBus;
   /** Slice 13: an opted-in Claude seat's hook bridge. Absent, every seat gets typed delivery as before. */
@@ -2678,6 +2688,7 @@ export class SessionTransport {
   private sessionRegistry: SessionRegistry;
   private tmuxAdapter: TmuxAdapter;
   private agentActivityStore?: AgentActivityStore;
+  private seatActivity?: Pick<SeatActivityService, "getSeatStateBySession">;
   private eventBus?: EventBus;
   private hookBridge?: HookBridge;
   private queueWakeApplicable?: (entries: readonly QueueWakeFacts[]) => boolean;
@@ -2713,6 +2724,7 @@ export class SessionTransport {
     this.sessionRegistry = deps.sessionRegistry;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.agentActivityStore = deps.agentActivityStore;
+    this.seatActivity = deps.seatActivity;
     this.eventBus = deps.eventBus;
     this.hookBridge = deps.hookBridge;
     this.now = deps.now ?? (() => new Date());
@@ -3991,6 +4003,7 @@ export class SessionTransport {
       binding: { sessionName, nodeId: meta.nodeId, occupant: meta.occupant, pane: meta.pane },
       privateInput: opts.dangerouslyInteract === true,
       readinessFromPaneOnly: opts.readinessFromPaneOnly === true,
+      selfReportIdleAfter: opts.selfReportIdleAfter,
       postCompactTurnBoundary: opts.postCompactTurnBoundary === true,
       allowDraft: opts.allowDraftWhileIdle === true,
       allowUnknown: opts.allowUnknownWhileIdle === true,
@@ -4397,6 +4410,7 @@ export class SessionTransport {
         binding: observed?.binding,
         privateInput: opts?.dangerouslyInteract === true,
         readinessFromPaneOnly: opts?.readinessFromPaneOnly === true,
+        selfReportIdleAfter: opts?.selfReportIdleAfter,
         postCompactTurnBoundary: opts?.postCompactTurnBoundary === true,
         allowDraft: opts?.allowDraftWhileIdle === true,
         allowUnknown: opts?.allowUnknownWhileIdle === true,
@@ -4460,6 +4474,7 @@ export class SessionTransport {
           privateInput: opts.dangerouslyInteract === true,
           binding: observed?.binding,
           readinessFromPaneOnly: opts.readinessFromPaneOnly === true,
+          selfReportIdleAfter: opts.selfReportIdleAfter,
           postCompactTurnBoundary: opts.postCompactTurnBoundary === true,
           allowDraft: opts.allowDraftWhileIdle === true,
           allowUnknown: opts.allowUnknownWhileIdle === true,
@@ -4489,6 +4504,7 @@ export class SessionTransport {
           attachmentType: sessionMeta.attachmentType,
           binding: observed?.binding,
           readinessFromPaneOnly: opts.readinessFromPaneOnly === true,
+          selfReportIdleAfter: opts.selfReportIdleAfter,
           postCompactTurnBoundary: opts.postCompactTurnBoundary === true,
         }, opts.dangerouslyInteract === true);
         if (recheck.state !== "idle" && !(opts.allowUnknownWhileIdle && recheck.state === "unknown") && !(opts.allowDraftWhileIdle && this.deliversOverDraft(recheck))) {
@@ -5290,13 +5306,14 @@ export class SessionTransport {
    *  observation within `timeoutMs` and no wait after it: a busy reading returns at once. With `readinessFromPaneOnly`,
    *  the reading comes from the pane, not a fresh idle hook, so a draft typed just after a turn ended is seen (#3766 fleet). */
   async waitUntilIdle(sessionName: string, timeoutMs: number, signal?: AbortSignal, opts?: { singleObservation?: boolean; allowDraft?: true;
-    readinessFromPaneOnly?: true; onObservation?: (activity: AgentActivity) => void }) {
+    readinessFromPaneOnly?: true; selfReportIdleAfter?: number; onObservation?: (activity: AgentActivity) => void }) {
     const meta = this.getSessionMeta(sessionName);
     return this.waitForIdle({ sessionName, runtime: meta.runtime, attachmentType: meta.attachmentType, timeoutMs, signal,
       binding: { sessionName, nodeId: meta.nodeId, occupant: meta.occupant, pane: meta.pane },
       ...(opts?.allowDraft ? { allowDraft: true } : {}),
       ...(opts?.singleObservation ? { singleObservation: true } : {}),
       ...(opts?.readinessFromPaneOnly ? { readinessFromPaneOnly: true } : {}),
+      ...(opts?.selfReportIdleAfter !== undefined ? { selfReportIdleAfter: opts.selfReportIdleAfter } : {}),
       ...(opts?.onObservation ? { onObservation: opts.onObservation } : {}) });
   }
 
@@ -5311,6 +5328,7 @@ export class SessionTransport {
     privateInput?: boolean;
     binding?: ObservedBinding;
     readinessFromPaneOnly?: boolean;
+    selfReportIdleAfter?: number;
     postCompactTurnBoundary?: boolean;
     allowDraft?: boolean;
     allowUnknown?: boolean;
@@ -5420,7 +5438,8 @@ export class SessionTransport {
    *  caller's cancellation. Null when the deadline or the cancellation wins; the abandoned observation is ignored,
    *  never delivered on. */
   private async observeReadinessWithin(
-    input: { sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding; readinessFromPaneOnly?: boolean; postCompactTurnBoundary?: boolean; privateInput?: boolean },
+    input: { sessionName: string; runtime: string | null; attachmentType: string | null; binding?: ObservedBinding; readinessFromPaneOnly?: boolean;
+      selfReportIdleAfter?: number; postCompactTurnBoundary?: boolean; privateInput?: boolean },
     remainingMs: number,
     cancel?: AbortSignal,
   ): Promise<AgentActivity | null> {
@@ -5535,6 +5554,7 @@ export class SessionTransport {
     attachmentType: string | null;
     binding?: ObservedBinding;
     readinessFromPaneOnly?: boolean;
+    selfReportIdleAfter?: number;
     postCompactTurnBoundary?: boolean;
   }, privateInput = false): Promise<AgentActivity> {
     const now = this.now();
@@ -5730,7 +5750,30 @@ export class SessionTransport {
         reason: `${hookActivity.rawSubtype ?? hookActivity.rawEvent ?? "needs_input"}; ${LATEST_HOOK_ONLY}`,
       };
     }
+    // #1641: a Claude pane that was read but shows nothing recognisable, with no permission request or person's wait in the
+    // hooks above, takes the seat's own report of being idle at its prompt, as `rig ps` shows it: newer than the time the
+    // caller names, when it names one. A pane-only read takes the report only when its caller names that time.
+    if (probe.state === "unknown" && probe.reason === "no_activity_signal" && input.runtime === "claude-code"
+        && (!input.readinessFromPaneOnly || input.selfReportIdleAfter !== undefined)
+        && this.selfReportIdle(input.sessionName, binding?.nodeId ?? null, input.selfReportIdleAfter)) {
+      return { ...probe, state: "idle", reason: "self_report_idle" };
+    }
     return probe;
+  }
+
+  /** #1641: whether the arbitrated seat state (what `rig ps` and the watchdog's idle gate read) says this seat is idle at
+   *  its prompt on its own report: decided by the self-report, nothing waiting on a person, and the report that decided it
+   *  is the self-report's newest, so a waiting status it gave later can't hide behind an older hook's answer. With
+   *  `after`, the report must also be newer than that time. Anything else, or no state, keeps the pane's unknown. */
+  private selfReportIdle(sessionName: string, nodeId: string | null, after: number | undefined): boolean {
+    let state: ReturnType<SeatActivityService["getSeatStateBySession"]>;
+    try { state = this.seatActivity?.getSeatStateBySession(sessionName) ?? null; } catch { return false; }
+    if (!state || (nodeId !== null && state.seatNodeId !== nodeId)) return false;
+    if (state.activity !== "idle-at-prompt" || state.decidedBy !== "self-report" || state.needsInput.count !== 0) return false;
+    const decidedAt = state.decidedAt ? Date.parse(state.decidedAt) : NaN;
+    const newest = state.rungs.find((rung) => rung.rung === "self-report")?.lastEvidenceAt;
+    if (!Number.isFinite(decidedAt) || newest !== state.decidedAt) return false;
+    return after === undefined || decidedAt > after;
   }
 
   // OPR.0.4.1.10 — a runtime-hook is authoritative for send-readiness only within the tight send
