@@ -66,6 +66,26 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
     } finally { await b.dispose(); }
   });
 
+  it("with no client attached (an agent nobody has opened in tmux), the give-back still puts the pane's own size back", async () => {
+    // tmux resizes a window only for its clients: giving window-size back alone left the agent at the phone's width (an 80x24
+    // pane fitted to 36x17 stayed 36x17 after the lease lapsed, a release, and the phone leaving).
+    await tmux("new-session", "-d", "-s", "fit-noclient", "-x", "120", "-y", "40");
+    const b = broker("fit-noclient", { fitLeaseMs: 300 }), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      expect(await size("fit-noclient")).toBe("46x30");
+      expect(await b.fitTo(phone.sub, 40, 25, "phone")).toBe(true);   // a second fit by the same viewer keeps the first size to give back
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-noclient")).toBe("120x40");
+      expect(await record("fit-noclient")).toBe("");
+      // and a missed lease
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      await until(async () => (await size("fit-noclient")) === "120x40");
+      expect(phone.last()).toEqual({ holder: null, you: false });
+    } finally { await b.dispose(); }
+  });
+
   it("only an explicit fit takes over: connecting, typing and renewing never do; a missed lease gives the size back", async () => {
     await nativeSession("fit-lease");
     const b = broker("fit-lease", { fitLeaseMs: 300 }), phone = viewer(), desk = viewer();

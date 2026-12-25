@@ -249,7 +249,9 @@ export class TerminalSessionBroker {
   // viewer that last asked. Its size is held on a lease the holder renews while it types; a missed renewal, the holder
   // leaving Type (an explicit release), idling or disconnecting gives the size back. Every change bumps fitGen, so a stale
   // release, timer or renewal from an earlier holder never undoes a newer holder's width.
-  private fit: { sub: TerminalSubscriber; label: string; gen: number; holder: string; window: string; timer: ReturnType<typeof setTimeout> | null; lastInputAt: number } | null = null;
+  // before: the pane's size when this pin began, put back at the give-back (as a readable capture does), since tmux doesn't
+  // resize a window with no client attached when its window-size comes back.
+  private fit: { sub: TerminalSubscriber; label: string; gen: number; holder: string; window: string; before: { width: number; height: number } | null; timer: ReturnType<typeof setTimeout> | null; lastInputAt: number } | null = null;
   private fitGen = 0;
   private readonly fitLeaseMs: number;
   private readonly fitIdleMs: number;
@@ -812,10 +814,14 @@ export class TerminalSessionBroker {
     const held = await withWindowPin(window, async () => {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;
+      let before = this.fit?.window === window ? this.fit.before : null;
       if (!holder) {
         const sizing = await readPinSizing(this.tmux, window);
         if (!sizing) return false;
         if (sizing.live === "manual" && !(await this.tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) return false;
+        // A window already manual under OpenRig's pin (a fixed-geometry broker) gets its size back from that pin's holder.
+        const pane = sizing.live === "manual" ? null : await this.tmux.getPaneCursorPosition(this.sessionName).catch(() => null);
+        before = pane ? { width: pane.width, height: pane.height } : null;
         holder = newPinHolder();
         if (!(await recordPin(this.tmux, sizing, holder))) return false;
         await this.tmux.setWindowOption(window, "window-size", "manual").catch(() => {});
@@ -823,7 +829,7 @@ export class TerminalSessionBroker {
       if (gen !== this.fitGen) return false;
       await this.tmux.resizeWindow(window, cols, rows).catch(() => {});
       if (this.fit?.timer) clearTimeout(this.fit.timer);
-      this.fit = { sub, label: shown, gen, holder, window, timer: null, lastInputAt: Date.now() };
+      this.fit = { sub, label: shown, gen, holder, window, before, timer: null, lastInputAt: Date.now() };
       this.armFit(gen);
       return true;
     });
@@ -871,7 +877,7 @@ export class TerminalSessionBroker {
       return true;
     });
     if (!done) return false;
-    const result = await releasePin(this.tmux, f.window, f.holder).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f)).catch(() => "failed" as const);
     // This broker's own fixed geometry still holds the window: put its size back (no other fit has started meanwhile).
     if (result === "kept-by-another-holder" && this.pinnedWindow === f.window && !this.fit) {
       await withWindowPin(f.window, async () => { if (!this.fit) await this.tmux.resizeWindow(f.window, this.cols, this.rows).catch(() => {}); });
@@ -887,8 +893,15 @@ export class TerminalSessionBroker {
     if (!f) return;
     if (f.timer) clearTimeout(f.timer);
     this.fit = null;
-    const result = await releasePin(this.tmux, f.window, f.holder).catch(() => "failed" as const);
+    const result = await releasePin(this.tmux, f.window, f.holder, this.sizeBack(f)).catch(() => "failed" as const);
     if (result === "failed") this.onCleanup?.(`window:${f.window}`, new Error(`terminal ${this.sessionName}: a fit's size could not be given back`));
+  }
+
+  /** As the last holder, before the window gets its own sizing back: the pane's size from before the fit. A window with
+   *  clients then follows them again; one with none (an agent nobody has attached to) would otherwise keep the phone's width. */
+  private sizeBack(f: { window: string; before: { width: number; height: number } | null }): (() => Promise<void>) | undefined {
+    const before = f.before;
+    return before ? async () => { await this.tmux.resizeWindow(f.window, before.width, before.height).catch(() => {}); } : undefined;
   }
 
   private async restoreWindowSize(): Promise<void> {
