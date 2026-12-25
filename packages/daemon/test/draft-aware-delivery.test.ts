@@ -10,7 +10,7 @@ import { buildPostCompactRestorePrompt } from "../src/domain/claude-compaction-e
 import { EventBus } from "../src/domain/event-bus.js";
 import { COALESCED_INTO, DRAFT_HELD_BEHIND_EARLIER, DRAFT_HELD_PER_SENDER, OutboxHandler } from "../src/domain/outbox-handler.js";
 import { attachDraftHeldReoffer, createDraftHeldReoffer } from "../src/domain/draft-held-reoffer.js";
-import { HOOK_BRIDGE_LIVE_BOUND_MS, HookBridge } from "../src/domain/hook-bridge.js";
+import { HOOK_BRIDGE_CHANNEL, HOOK_BRIDGE_LIVE_BOUND_MS, HookBridge } from "../src/domain/hook-bridge.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
@@ -4245,6 +4245,60 @@ describe("a paste whose Enter the draft-aware guard withheld", () => {
     expect(f.repo.withheldPasteFinding("worker@test")?.standing.outboxId).toBe(id);
     // Past the follow-up's span, it's still a wake that couldn't wake, for the stuck sweep's finding.
     expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
+  });
+
+  // The seat's hook bridge hands a message to Claude's context at a turn boundary: nothing goes into the input, so the
+  // paste is still there.
+  it("a message handed to the seat's hook bridge after a wake's paste leaves the paste named, and a wake that couldn't wake", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { item, id } = await wake(f);
+    const since = receipt(f, id).withheldPaste.pastedAt as string;
+    const left = f.bodies.a;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    // The seat's waiter arms at its turn's Stop; the next message is queued for it, taken and handed to Claude's hook.
+    const bridge = new HookBridge(f.db, { lease: (node, fn) => f.guard.exclusive(node, fn) });
+    (f.transport as unknown as { hookBridge: unknown }).hookBridge = bridge;
+    bridge.setPreference("a", true, "human@test", "wake at turn boundaries");
+    const { armId } = bridge.arm({ nodeId: "a", sessionName: "worker@test", generation: "g1", hookEvent: "Stop" });
+    const bridged = await f.send("bridged", "handed to the hook", { verify: false, actorSession: "pm@test" });
+    expect(bridged).toMatchObject({ ok: true, outcome: "bridged", sent: false });
+    const polled = await bridge.pollUnderLease("a", armId) as { action: string; batchId: string };
+    expect(polled.action).toBe("deliver");
+    const [handed, ...more] = bridge.ack("a", "worker@test", "g1", armId, polled.batchId).outboxIds;
+    expect(more).toEqual([]);
+    expect(handed).toBe(bridged.outboxIds![0]);
+    expect(f.outbox.getById(handed!)!.deliveryState).toBe("delivered");
+    expect(receipt(f, handed!)).toMatchObject({ channel: HOOK_BRIDGE_CHANNEL, state: "handed-to-hook" });
+    expect(f.outbox.getById(handed!)!.tsDispatched > since).toBe(true);
+    expect(keys(f)).toEqual([]);
+    expect(f.bodies.a).toBe(left);
+    expect((await heldMessages(f)).inputHolds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${since}`);
+    expect(getNodeInventoryEntry(f.db, "rig", "a")?.inputHolds).toBe(`input holds OpenRig's unsubmitted message ${id} since ${since}`);
+    expect(f.repo.withheldPasteFinding("worker@test")?.standing.outboxId).toBe(id);
+    expect(f.repo.withheldWakeStuck(f.repo.getById(item.qitemId)!, Date.now() + 24 * 60 * 60_000)).toBe(true);
+  });
+
+  // With the guard's record gone, only a later delivery's receipt can end the naming. A typed one's receipt has no
+  // channel, and it reached the input: the guard read the input empty before its paste.
+  it("after a daemon restart, a message typed after a wake's paste ends its naming", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable();
+    collapsed(f);
+    const { id } = await wake(f);
+    const reopened = fixture(f.db.serialize());
+    expect((await heldMessages(reopened)).inputHolds).toContain(`input holds OpenRig's unsubmitted message ${id} since `);
+    // Someone at the seat cleared the input, or submitted it there, and the next message is typed.
+    reopened.bodies.a = "";
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const next = await reopened.send("next", "next work", { verify: false });
+    expect(next).toMatchObject({ ok: true, sent: true });
+    expect(reopened.submissions).toEqual(["next work"]);
+    expect(receipt(reopened, next.outboxIds![0]!).channel).toBeUndefined();
+    // Nothing settled the paste's own receipt: that delivery alone ends it.
+    expect(receipt(reopened, id).withheldResolved).toBeUndefined();
+    expect((await heldMessages(reopened)).inputHolds).toBeUndefined();
+    expect(getNodeInventoryEntry(reopened.db, "rig", "a")?.inputHolds).toBeUndefined();
+    expect(reopened.repo.withheldPasteFinding("worker@test")).toBeNull();
   });
 
   it("a message the seat's level now holds stays held with its sender's later ones, and another sender's admitted message still goes", async () => {
