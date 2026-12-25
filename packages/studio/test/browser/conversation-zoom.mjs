@@ -20,7 +20,7 @@ const answer = (path) => {
   return { ok: true, items: [] };
 };
 
-async function open(agent, zoom) {
+async function open(agent, zoom, ref) {
   const frame = document.createElement("iframe"); frame.style.border = "0"; frame.srcdoc = FRAME;
   const size = (z) => { frame.style.width = `${Math.round(1280 * 100 / z)}px`; frame.style.height = `${Math.round(800 * 100 / z)}px`; };
   size(zoom); document.body.append(frame);
@@ -28,7 +28,7 @@ async function open(agent, zoom) {
   const win = /** @type {any} */ (frame.contentWindow), doc = win.document, store = new Map(), ctrl = new AbortController();
   const ctx = { workspace: "harness", lead: null, has: () => false, href: () => "/", go() {}, live() {}, refreshSidebar: async () => {},
     store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) }, api: async (path) => JSON.parse(JSON.stringify(answer(path))) };
-  void win.place.main(doc.getElementById("slot-main"), { agent, tab: "conv" }, ctx, ctrl.signal);
+  void win.place.main(doc.getElementById("slot-main"), { agent, tab: "conv", ref }, ctx, ctrl.signal);
   const page = doc.querySelector(".vmain"), thread = () => doc.querySelector(".conv-b"), rows = () => [...doc.querySelectorAll(".conv-b .msg")];
   await until(() => rows().length >= messages.length); await wait(400);
   // What shows of an element: inside each box that clips it, and below the tabs.
@@ -68,6 +68,11 @@ window.harness = { run: async () => {
     check(`${who}, 400%: at the end, a new message is followed`, p.newest() > 20, p.newest());
     await p.scroll(9999);
     check(`${who}, 400%: the composer is below it`, p.composer() > 60, p.composer());
+    p.close();
+  }
+  for (const z of [100, 200, 400]) {
+    const p = await open(PEER, z, "q9");
+    check(`a network agent, ${z}%: a Work link opens on its own exchange`, p.first() === "Message 9", p.first());
     p.close();
   }
   return out;

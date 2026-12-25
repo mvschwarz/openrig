@@ -504,6 +504,7 @@ function markShort(view, signal) {
   page.addEventListener("scroll", keep, { capture: true, passive: true, signal });
   page.addEventListener("click", () => requestAnimationFrame(keep), { signal });
   const ro = new ResizeObserver(() => {
+    const t = at ? null : thread(); if (t && !followEnd(t)) back = readerPlace(t);   // the first run: a Work link has already gone to its exchange
     view.toggleAttribute("data-short", page.offsetHeight > 0 && page.offsetHeight - /** @type {HTMLElement} */ (view).offsetTop < SHORT_PX);
     at = size(); back();
   });
