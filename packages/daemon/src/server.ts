@@ -2,6 +2,7 @@ import { html } from "hono/html";
 import { studioEntryLocation } from "./domain/studio-startup.js";
 import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
+import { bodyLimit } from "hono/body-limit";
 import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
@@ -964,7 +965,11 @@ export function createApp(deps: AppDeps): Hono {
   // gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
   // so this takes none. It's carried to Studio's agent-write path with the key Studio was given at start; Studio checks the seat is live
   // and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
-  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb", async c => {
+  // An agent's request is read only up to what Studio's agent-write takes (256 KiB), so a larger one is refused here, before the shared
+  // daemon holds it; Studio refuses it too, so nothing that works is refused.
+  const STUDIO_AGENT_BODY_MAX = 256 * 1024;   // Studio's agent-write readBody cap
+  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb", bodyLimit({ maxSize: STUDIO_AGENT_BODY_MAX,
+    onError: (c) => c.json({ ok: false, why: "That's too large for an app's request (over 256 KB). Nothing was sent." }, 413) }), async c => {
       // A browser page never acts as an agent, even one at this daemon's own address: browsers send an Origin or Sec-Fetch-Site
       // (a same-origin GET too); the CLI's request carries neither.
       if (c.req.header("origin") !== undefined || c.req.header("sec-fetch-site") !== undefined) {
@@ -976,18 +981,27 @@ export function createApp(deps: AppDeps): Hono {
       }
       const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
       if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
-      // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
-      const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
-      if (custody) return c.json({ ...custody.body, why: custody.body.message }, custody.status);   // rig studio prints `why`
       const entry = deps.studioEntry;
       const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
       if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
       const query = new URL(c.req.url).search;
+      // The body first (bounded above; the limit's own refusal passes through to it), so the custody check sits next to the forward.
+      let body: string | undefined;
+      if (c.req.method === "POST") {
+        try { body = await c.req.text(); }
+        catch (error) {
+          if ((error as Error)?.name === "BodyLimitError") throw error;
+          return c.json({ ok: false, why: "The request didn't arrive whole. Nothing was sent." }, 400);
+        }
+      }
+      // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
+      const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json({ ...custody.body, why: custody.body.message }, custody.status);   // rig studio prints `why`
       try {
         const res = await fetch(`${studio.replace(/\/+$/, "")}/api/studio/agent-write/${appId}/${verb}${query}`, {
           method: c.req.method,
           headers: { "content-type": "application/json", "x-openrig-daemon-key": deps.studioDaemonKey, "x-openrig-session": canonicalSenderSession(seat) },
-          ...(c.req.method === "POST" ? { body: await c.req.text() } : {}),
+          ...(body !== undefined ? { body } : {}),
           signal: AbortSignal.timeout(15_000),
         });
         return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });

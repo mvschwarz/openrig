@@ -185,6 +185,39 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await drive("dev-qa@team", "g-qa")).status).toBe(200);
     expect((await drive("dev-impl@team")).status).toBe(200);
     expect(reached).toBe(3);
+    // A switch that commits while the request's body is still arriving is seen: the check runs after the read, next to the forward.
+    const lead = rigRepo.addNode(rig.id, "lead", { runtime: "claude-code" });
+    const body = new ReadableStream({
+      start(ctl) { ctl.enqueue(new TextEncoder().encode('{"say":')); },
+      pull(ctl) {
+        insert.run("sw-late", lead.id, "dev-lead@team", "openrig-switch-late", "g-lead", "g-lead-new", "committed", "2026-11-08T08:30:00Z");
+        ctl.enqueue(new TextEncoder().encode('"hi"}')); ctl.close();
+      },
+    });
+    const late = await app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST", body, duplex: "half",
+      headers: { "X-OpenRig-Session": "dev-lead@team", "X-OpenRig-Occupant-Generation": "g-lead", "content-type": "application/json" } } as RequestInit);
+    expect([late.status, (await late.json()).error]).toEqual([409, "occupant_retired_by_switch"]);
+    expect(reached).toBe(3);
+  });
+
+  it("rig studio's route reads an agent's request only up to Studio's own limit (256 KiB): larger is refused before it reaches Studio", async () => {
+    const sizes: number[] = [];
+    const studio = http.createServer((req, res) => {
+      let n = 0; req.on("data", (c: Buffer) => { n += c.length; });
+      req.on("end", () => { sizes.push(n); res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); });
+    });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const app = createApp(fixture({ webUiEnabled: true, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } }));
+    const post = (body: string) => app.request("http://127.0.0.1/api/studio/apps/quickstart/annotations", { method: "POST", body,
+      headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" } });
+    const atLimit = `{"note":"${"x".repeat(256 * 1024 - 11)}"}`;
+    expect(Buffer.byteLength(atLimit)).toBe(256 * 1024);
+    expect((await post(atLimit)).status).toBe(200);
+    const over = await post(`${atLimit} `);
+    expect([over.status, (await over.json()).why]).toEqual([413, "That's too large for an app's request (over 256 KB). Nothing was sent."]);
+    expect(sizes).toEqual([256 * 1024]);
   });
 
   it("does not pass an extension path or unknown family to lifecycle recovery", async () => {
