@@ -72,6 +72,33 @@ export function paneGeometry(seat, { tmpdir = process.env.TMUX_TMPDIR, run = exe
   });
 }
 
+/** Core's terminal plan for one rig (GET /api/terminal/preview?view=rig:<id>&provider=herdr), as a page may see it: per page, the grid's
+ *  split tree (direction right|down, the ratio) with each leaf a seat's pane ({ seat, label, runtime, readOnly, remote }) or a blank
+ *  filler. The panes' tmux commands never leave the host. Bounded: 20 pages, a tree depth of 40, seats and labels at 240 characters. */
+export function terminalLayout(rig, grids, pages, body = {}) {
+  const text = (v) => String(v ?? "").slice(0, 240);
+  const out = grids.slice(0, 20).map((g, i) => {
+    // Core's grid puts the page's panes in its leaves in order, then the blanks (buildTileGrid): the k-th labelled leaf is the page's k-th
+    // pane. Matched by that order, not by label, so two panes with the same label still draw their own seats.
+    const panes = (Array.isArray(pages[i]) ? pages[i] : []);
+    let k = 0;
+    const node = (n, depth) => {
+      if (!n || typeof n !== "object" || depth > 40) return { type: "blank" };
+      if (n.type === "split") {
+        const ratio = Number(n.ratio);
+        return { type: "split", direction: n.direction === "right" ? "right" : "down", ratio: Number.isFinite(ratio) && ratio > 0 && ratio < 1 ? ratio : 0.5, first: node(n.first, depth + 1), second: node(n.second, depth + 1) };
+      }
+      const x = typeof n.label === "string" && n.label ? panes[k++] : null;
+      if (x && (typeof x.seat !== "string" || !x.seat)) return { type: "blank" };
+      return x ? { type: "pane", seat: text(x.seat), label: text(x.label), runtime: text(x.runtime), readOnly: x.readOnly === true, remote: typeof x.host === "string" && !!x.host } : { type: "blank" };
+    };
+    return { root: node(g?.root, 0), columns: Number(g?.columns) || 1, rows: Number(g?.rows) || 1 };
+  });
+  // Not shown: seats Core couldn't tile (no live session), and seats it tiled but couldn't confirm (degraded: an unreachable host).
+  const absent = [...(Array.isArray(body?.composed?.absent) ? body.composed.absent : []), ...(Array.isArray(body?.composed?.degraded) ? body.composed.degraded : [])];
+  return { rig: text(rig), planId: text(body?.planId), pages: out, absent: absent.slice(0, 100).filter((a) => a && typeof a.seat === "string").map((a) => ({ seat: text(a.seat), why: text(a.reason) })) };
+}
+
 export function inlineDisposition(name) {
   const ascii = String(name).replace(/[^\x20-\x7e]|["\\]/g, "_");
   const utf8 = encodeURIComponent(String(name)).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
@@ -3037,7 +3064,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       // read): 'desktop' (Herdr on this computer; one status read, only on the owner's own computer), 'forwarded' (Herdr's /team/ through
       // this host; config only), or null.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null });
+        // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
+        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -3061,6 +3089,22 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const opened = rigs.reduce((n, x) => n + (Array.isArray(x?.opened) ? x.opened.length : 0), 0), absent = rigs.reduce((n, x) => n + (Array.isArray(x?.absent) ? x.absent.length : 0), 0);
         if (r.status !== 200 || r.body?.ok !== true) return json(res, 200, { ok: false, why: String(r.body?.error ?? r.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
         return json(res, 200, { ok: true, opened, absent });
+      }
+      // One rig's terminals as Herdr lays them out, for an app that draws them in Studio's own terminals: Core's own plan (one pane
+      // per live seat, in member order, pages of 16, a near-square grid of equal splits), read whether or not Herdr runs. Only the
+      // shape and each pane's seat go to the page: the plan's tmux commands stay here.
+      if (p === "/api/studio/terminal/layout" && req.method === "GET") {
+        const one = url.searchParams.get("rig") ?? "";
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
+        const ps = await daemon("/api/ps");
+        // A readable inventory is a 200 with a list; anything else is "couldn't be read", never "that isn't a rig here".
+        const listed = ps.status === 200 && Array.isArray(ps.body);
+        const rig = (listed ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
+        if (!rig) return json(res, listed ? 404 : 503, { ok: false, why: listed ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
+        const v = await daemon(`/api/terminal/preview?${new URLSearchParams({ view: `rig:${rig.rigId}`, provider: "herdr" })}`);
+        const grids = Array.isArray(v.body?.grids) ? v.body.grids : null, pages = Array.isArray(v.body?.composed?.pages) ? v.body.composed.pages : null;
+        if (v.status !== 200 || !grids || !pages) return json(res, 503, { ok: false, why: "Core's layout for this rig couldn't be read just now." });
+        return json(res, 200, { ok: true, ...terminalLayout(one, grids, pages, v.body) });
       }
       // After a sign-in on Accounts: agents that were waiting at that runtime's login don't
       // come up on their own; each sat at 'Not logged in' and had lost its start-up message. Accounts asks here once it sees the sign-in
@@ -3616,7 +3660,11 @@ const STATUS = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Se
 // typing(id, seat), for a paired machine's agent: "on", or "off"/"unknown" (its machine's list says this Studio doesn't type into it, or
 // can't be read now). Then the viewer's side goes through wsInputFilter: the screen streams as before, scroll-back passes, and keys and
 // text are dropped, decided per message, so an open socket loses typing as soon as the list says so. Core's relay drops them too.
-export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null) {
+// A local agent goes through the same filter: before a key or text, its seat must still be a running agent in this Studio's roster
+// (read again at most every recheckMs), so an agent that quit to its shell since the socket opened never gets keys into that shell.
+// Only a read that says the seat isn't available stops keys: a read that fails, or takes longer than readMs, keeps the last known state,
+// so a busy machine never swallows keystrokes and a slow read never holds a key for long.
+export function terminalUpgrade(cfg, roster, connect = net.connect, paired = null, typing = null, { recheckMs = 750, readMs = 300 } = {}) {
   const refuse = (socket, code, why) => { try { socket.end(`HTTP/1.1 ${code} ${why}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`); } catch { socket.destroy(); } };
   return async (req, socket, head) => {
     const pathname = new URL(req.url, "http://x").pathname;
@@ -3631,6 +3679,28 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
       if (!a && rosterReadWhy(r, id)) return refuse(socket, 503, "Service Unavailable");
       if (!a || !a.available) return refuse(socket, 404, "Not Found");
       target = `/api/terminal/${encodeURIComponent(a.seat)}`;
+      let seen = { at: Date.now(), running: true };
+      // One roster read at a time, with one budget (readMs) for that read: keys that come while it's within budget wait on it; once it's
+      // past its budget, later keys take the last known state at once, and the read still updates it when it lands. An answer that
+      // says the seat's rig couldn't be read (the test the socket uses when it opens) is no answer: the last known state stands.
+      let inflight = null, deadline = 0;
+      const running = async () => {
+        if (Date.now() - seen.at < recheckMs) return seen.running;
+        if (inflight && Date.now() >= deadline) return seen.running;
+        if (!inflight) {
+          deadline = Date.now() + readMs;
+          inflight = Promise.resolve().then(() => roster(viewer, id)).then((r) => {
+            const a = r?.list?.find((x) => x.seat === id);
+            return !a && rosterReadWhy(r, id) ? null : !!a?.available;
+          }, () => null).then((now) => { inflight = null; if (now !== null) seen = { at: Date.now(), running: now }; return now; });
+        }
+        let timer;
+        const late = new Promise((ok) => { timer = setTimeout(() => ok(null), Math.max(0, deadline - Date.now())); });
+        const now = await Promise.race([inflight, late]).finally(() => clearTimeout(timer));
+        return now === null ? seen.running : now;
+      };
+      filter = wsInputFilter({ allow: async (payload) => (await running()) || watchFrame(payload) });
+      filter.on("error", () => socket.destroy()); filter.on("close", () => socket.destroy());
     } else {
       if (typeof paired !== "function") return refuse(socket, 404, "Not Found");
       let id, seat, t; try { id = decodeURIComponent(pm[1]); seat = decodeURIComponent(pm[2]); } catch { return refuse(socket, 400, "Bad Request"); }
@@ -3657,7 +3727,8 @@ export function terminalUpgrade(cfg, roster, connect = net.connect, paired = nul
     up.on("connect", () => {
       if (socket.destroyed) return up.destroy();
       up.write(`GET ${target} HTTP/1.1\r\nHost: ${d.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n${cfg.terminalBearer ? `Authorization: Bearer ${cfg.terminalBearer}\r\n` : ""}\r\n`);
-      // A paired agent's viewer side goes through its filter, the bytes that came with the upgrade request first.
+      // The viewer's side goes through its filter (every local agent; a paired one when typing is known), the bytes that came with the
+      // upgrade request first.
       const toCore = filter ?? up;
       if (filter) filter.pipe(up);
       if (head?.length) toCore.write(head);
