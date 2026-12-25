@@ -199,8 +199,11 @@ export function foreignPath(p: string, exists: (p: string) => boolean, home: str
   if (at === p) return false;
   const top = at === "/" ? "/" : at;
   if (top === "/") return true;                             // nothing of it is here: /Users/x on Linux, /opt/x absent
-  const homesRoot = nodePath.dirname(home);                // /home or /Users
-  if (top === homesRoot) return true;                       // another user's home that this machine doesn't have
+  // Another user's home that this machine doesn't have: the deepest part that's here is a folder of homes (this user's own home's, or the
+  // usual /Users and /home, whatever folder this daemon's home is in), and the path isn't under this user's own home.
+  const homesRoots = new Set([nodePath.dirname(home), "/Users", "/home"]);
+  const own = nodePath.relative(home, p);
+  if (homesRoots.has(top) && (own.startsWith("..") || nodePath.isAbsolute(own))) return true;
   return false;                                             // it reaches into this machine's own tree: a real gap
 }
 

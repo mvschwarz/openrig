@@ -134,6 +134,14 @@ describe("foreignPath", () => {
     expect(foreignPath("/home/me/wrok/a.md", exists, "/home/me")).toBe(false);
     expect(foreignPath("/home/me/work/missing.md", exists, "/home/me")).toBe(false);
   });
+  it("on a Mac, another person's /Users folder is another machine's, wherever this daemon's own home is; a typo in your own is a gap", () => {
+    const mac = new Set(["/", "/Users", "/Users/maya", "/Users/maya/code", "/private/var/run/openrig-home"]);
+    const onMac = (p: string) => mac.has(p);
+    expect(foreignPath("/Users/rosa/code/x.md", onMac, "/Users/maya")).toBe(true);
+    expect(foreignPath("/Users/rosa/code/x.md", onMac, "/private/var/run/openrig-home")).toBe(true);   // a home outside /Users
+    expect(foreignPath("/Users/maya/cdoe/x.md", onMac, "/Users/maya")).toBe(false);
+    expect(foreignPath("/Users/maya/code/missing.md", onMac, "/private/var/run/openrig-home")).toBe(false);
+  });
 });
 
 describe("pickByWords", () => {
