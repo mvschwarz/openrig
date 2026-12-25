@@ -92,8 +92,47 @@ export function splitDiff(out, fileBytes = CAPS.fileBytes) {
   return by;
 }
 
+// The tests a delivery recorded with its code result (openrig.code-result/v1 tests, written by code-result.mjs --tests-*): found by the
+// revision in each Files root's code-results/<project>/<slice>/<row>.json, a bounded walk kept for INDEX_MS.
+export const INDEX_MS = 60_000, INDEX_FILES = 2_000;
+const COUNT = (v) => Number.isInteger(v) && v >= 0 && v < 10_000_000;
+const SHORT = (v, max) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
+/** A manifest's tests record, checked the way the daemon's codeResultOf checks it, or null. */
+export function testsOf(t) {
+  if (!t || typeof t !== "object" || Array.isArray(t) || !COUNT(t.passed) || !COUNT(t.failed)) return null;
+  if (t.skipped !== undefined && !COUNT(t.skipped)) return null;
+  if (t.command !== undefined && !SHORT(t.command, 200)) return null;
+  if (t.failing !== undefined && !(Array.isArray(t.failing) && t.failing.length <= 20 && t.failing.every((n) => SHORT(n, 200)))) return null;
+  return { passed: t.passed, failed: t.failed, ...(t.skipped !== undefined ? { skipped: t.skipped } : {}), ...(t.command ? { command: t.command } : {}),
+    ...(t.failing?.length ? { failing: t.failing } : {}), ...(SHORT(t.at, 40) && Number.isFinite(Date.parse(t.at)) ? { at: t.at } : {}) };
+}
+let index = null;   // { at, key, byRevision: Map(revision -> tests) }
+export function testsFor(revision, roots = {}, { now = Date.now, fsx = fs } = {}) {
+  const key = JSON.stringify(Object.values(roots ?? {}).sort());
+  if (!index || index.key !== key || now() - index.at > INDEX_MS) {
+    const byRevision = new Map(); let n = 0;
+    const list = (d) => { try { return fsx.readdirSync(d, { withFileTypes: true }).filter((e) => !e.name.startsWith(".")).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
+    for (const base of Object.values(roots ?? {})) {
+      const top = path.join(base, "code-results");
+      for (const p of list(top)) if (p.isDirectory()) for (const sl of list(path.join(top, p.name))) if (sl.isDirectory())
+        for (const f of list(path.join(top, p.name, sl.name))) {
+          if (n >= INDEX_FILES) break;
+          if (!f.isFile() || !f.name.endsWith(".json")) continue;
+          n++;
+          try {
+            const m = JSON.parse(fsx.readFileSync(path.join(top, p.name, sl.name, f.name), "utf8").slice(0, 64_000));
+            const t = m?.kind === "openrig.code-result/v1" && typeof m.revision === "string" ? testsOf(m.tests) : null;
+            if (t) byRevision.set(m.revision, t);
+          } catch { /* not a manifest: skipped */ }
+        }
+    }
+    index = { at: now(), key, byRevision };
+  }
+  return index.byRevision.get(revision) ?? null;
+}
+
 const kept = new Map();   // target -> answer
-export function _resetChanges() { kept.clear(); }
+export function _resetChanges() { kept.clear(); index = null; }
 
 /**
  * readChange(target, { roots, seatDirs }) -> { ok: true, change: { repo, base, revision, files: [...], added, removed, cut } } or
@@ -102,7 +141,9 @@ export function _resetChanges() { kept.clear(); }
 export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   const c = changeOf(target);
   if (!c) return { ok: false, why: "That isn't a change Studio can read." };
-  if (kept.has(target)) return kept.get(target);
+  // The diff never changes, so it's kept; the tests are looked up each time, since a delivery may record them after a first look.
+  const withTests = (a) => { const t = a.ok ? testsFor(a.change.revision, where?.roots) : null; return t ? { ...a, change: { ...a.change, tests: t } } : a; };
+  if (kept.has(target)) return withTests(kept.get(target));
   const dir = await findCheckout(candidates(where, c.repo, fsx), c, { run });
   if (!dir) return { ok: false, why: "This change isn't in any folder this Studio reads.", forge: c.href };
   // A single commit is its own change from its parent; a short id is expanded so the page names the exact commits.
@@ -129,5 +170,5 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   } };
   if (kept.size >= KEEP) kept.delete(kept.keys().next().value);
   kept.set(target, answer);
-  return answer;
+  return withTests(answer);
 }

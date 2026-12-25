@@ -17,3 +17,15 @@ test("project, slice and row id must each be one plain path segment", () => {
   for (const ok of ["my-project", "07-launch-page", "qitem-20300114074027-0123456789abcdef", "v1.2_x"]) assert.ok(plainSegment(ok), ok);
   for (const bad of ["..", "../x", "a/b", "/abs", ".hidden", "a..b", "", "a b", "x\\y", "a".repeat(161), null, undefined]) assert.ok(!plainSegment(bad), String(bad));
 });
+
+test("the tests flags become the manifest's tests record: counts, the command and failing names, with the time; nothing without them", async () => {
+  const { testsFrom } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/code-result.mjs");
+  const opt = (o) => (n) => o[n] ?? null;
+  const at = () => "2026-12-25T06:34:00.000Z";
+  assert.equal(testsFrom(opt({}), at), null);
+  assert.deepEqual(testsFrom(opt({ "--tests-passed": "480", "--tests-failed": "1", "--tests-skipped": "4", "--tests-command": "npm test", "--tests-failing": "adds an item, lists items" }), at),
+    { passed: 480, failed: 1, skipped: 4, command: "npm test", failing: ["adds an item", "lists items"], at: "2026-12-25T06:34:00.000Z" });
+  for (const bad of [{ "--tests-passed": "3" }, { "--tests-passed": "-1", "--tests-failed": "0" }, { "--tests-passed": "1.5", "--tests-failed": "0" },
+    { "--tests-passed": "1", "--tests-failed": "0", "--tests-command": "x".repeat(201) }, { "--tests-passed": "1", "--tests-failed": "0", "--tests-failing": Array(21).fill("t").join(",") }])
+    assert.throws(() => testsFrom(opt(bad), at), /tests/, JSON.stringify(bad));
+});

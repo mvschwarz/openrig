@@ -54,6 +54,24 @@ export interface CodeResult {
   branch?: string;
   /** Where the revision can be fetched from when a local clone lacks it. */
   fetch?: { remote: string; ref: string };
+  /** The tests the work ran at this revision, as its author recorded them (code-result.mjs --tests-*): counts, never test output. */
+  tests?: CodeResultTests;
+}
+export interface CodeResultTests { passed: number; failed: number; skipped?: number; command?: string; failing?: string[]; at?: string }
+
+const COUNT = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 10_000_000;
+const SHORT = (v: unknown, max: number): v is string => typeof v === "string" && v.trim().length > 0 && v.length <= max;
+/** A recorded tests line: whole counts, a short command, at most 20 short failing names, a time. -> the record, or why not. */
+export function testsOf(t: unknown): { tests: CodeResultTests } | { why: string } {
+  if (!isRecord(t)) return { why: "tests must be a record: passed, failed, and optionally skipped, command, failing, at" };
+  if (!COUNT(t.passed) || !COUNT(t.failed)) return { why: "tests.passed and tests.failed must be whole numbers" };
+  if (t.skipped !== undefined && !COUNT(t.skipped)) return { why: "tests.skipped must be a whole number" };
+  if (t.command !== undefined && !SHORT(t.command, 200)) return { why: "tests.command must be a short line (at most 200 characters)" };
+  if (t.failing !== undefined && !(Array.isArray(t.failing) && t.failing.length <= 20 && t.failing.every((n) => SHORT(n, 200)))) return { why: "tests.failing must list at most 20 short test names" };
+  if (t.at !== undefined && !(SHORT(t.at, 40) && Number.isFinite(Date.parse(t.at)))) return { why: "tests.at must be a time" };
+  return { tests: { passed: t.passed, failed: t.failed, ...(t.skipped !== undefined ? { skipped: t.skipped as number } : {}),
+    ...(t.command !== undefined ? { command: t.command as string } : {}), ...(t.failing !== undefined ? { failing: t.failing as string[] } : {}),
+    ...(t.at !== undefined ? { at: t.at as string } : {}) } };
 }
 
 // A full commit id, SHA-1 or SHA-256. A short id or a branch isn't exact.
@@ -74,15 +92,18 @@ export function codeResultOf(read: FileRead): { codeResult: CodeResult } | { cod
     const value = doc[key];
     if (typeof value !== "string" || !COMMIT.test(value)) return issue(`${key} must be a full commit id (40 or 64 lowercase hex), not a branch or a short id`);
   }
-  const { paths, branch, fetch } = doc;
+  const { paths, branch, fetch, tests } = doc;
   if (paths !== undefined && (!Array.isArray(paths) || !paths.every((p) => typeof p === "string" && p.length > 0))) return issue("paths must be a list of repository paths");
   if (branch !== undefined && typeof branch !== "string") return issue("branch must be a string");
   if (fetch !== undefined && !(isRecord(fetch) && typeof fetch.remote === "string" && fetch.remote.trim() && typeof fetch.ref === "string" && fetch.ref.trim())) {
     return issue("fetch must name a remote and a ref");
   }
+  const t = tests === undefined ? null : testsOf(tests);
+  if (t && "why" in t) return issue(t.why);
   return { codeResult: {
     repo: doc.repo, base: doc.base as string, revision: doc.revision as string, paths: (paths as string[] | undefined) ?? [],
     ...(typeof branch === "string" ? { branch } : {}),
     ...(isRecord(fetch) ? { fetch: { remote: fetch.remote as string, ref: fetch.ref as string } } : {}),
+    ...(t ? { tests: t.tests } : {}),
   } };
 }

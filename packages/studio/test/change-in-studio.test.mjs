@@ -156,3 +156,22 @@ test("forgeOf and diffLines: the forge link for a change this Studio can't read;
   assert.equal(forgeOf("pantry@1234567"), null);
   assert.deepEqual(diffLines("@@ -1 +1,2 @@\n a\n-b\n+c\n\\ No newline at end of file\n").map((l) => l.kind), ["hunk", "ctx", "del", "add", "note"]);
 });
+
+test("the tests a delivery recorded with its code result come with the change, found by its revision; a malformed record isn't shown", async () => {
+  _resetChanges();
+  const r = repo();
+  const folder = path.join(r.root, "code-results", "pantry", "01-add", );
+  fs.mkdirSync(folder, { recursive: true });
+  const target = `pantry@${r.base}..${r.revision}`;
+  const first = await readChange(target, { roots: { work: r.root } });
+  assert.equal(first.change.tests, undefined, "none recorded yet");
+  fs.writeFileSync(path.join(folder, "qitem-1.json"), JSON.stringify({ kind: "openrig.code-result/v1", repo: r.dir, base: r.base, revision: r.revision, paths: [],
+    tests: { passed: 12, failed: 1, skipped: 2, command: "node --test", failing: ["adds an item"], at: "2026-12-25T06:34:00.000Z" } }));
+  fs.writeFileSync(path.join(folder, "qitem-2.json"), JSON.stringify({ kind: "openrig.code-result/v1", repo: r.dir, base: r.base, revision: "f".repeat(40), tests: { passed: "lots" } }));
+  const { testsFor } = await import("../server/places/lib/change.mjs");
+  assert.deepEqual(testsFor(r.revision, { work: r.root }, { now: () => Date.now() + 120_000 }),
+    { passed: 12, failed: 1, skipped: 2, command: "node --test", failing: ["adds an item"], at: "2026-12-25T06:34:00.000Z" }, "recorded after a first look: found once the index refreshes");
+  assert.equal(testsFor("f".repeat(40), { work: r.root }), null);
+  const again = await readChange(target, { roots: { work: r.root } });
+  assert.equal(again.change.tests.passed, 12, "a kept change still gets tests recorded after it was first read");
+});

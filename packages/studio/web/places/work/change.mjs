@@ -15,7 +15,19 @@ export const CHANGE_WORDS = Object.freeze({
   binary: "A binary file: no lines to show.",
   noLines: "No line changes (a rename or a mode change).",
   renamed: (from) => `from ${from}`,
+  tests: "Tests",
+  testsLine: (t) => [`${t.passed} passed`, `${t.failed} failed`, ...(t.skipped ? [`${t.skipped} skipped`] : [])].join(", "),
+  testsFailing: "Failing:",
+  noTests: "No tests were recorded with this change.",
 });
+
+/** The tests recorded with the change (its code result's tests), or a line saying none were. Exported for the tests. */
+export function testsView(t) {
+  return html`<section class="chg-tests" id="tests"><h3>${CHANGE_WORDS.tests}</h3>${
+    t ? html`<p><span class=${t.failed ? "chg-del" : "chg-add"}>${CHANGE_WORDS.testsLine(t)}</span>${t.command ? html` <span class="muted">(<span class="mono">${t.command}</span>)</span>` : nothing}</p>${
+      t.failing?.length ? html`<p class="muted">${CHANGE_WORDS.testsFailing}</p><ul class="chg-files">${t.failing.map((n) => html`<li>${n}</li>`)}</ul>` : nothing}`
+      : html`<p class="muted">${CHANGE_WORDS.noTests}</p>`}</section>`;
+}
 
 const short = (c) => String(c ?? "").slice(0, 8);
 const HOST = /^[A-Za-z0-9][\w.-]{0,80}$/;
@@ -70,6 +82,7 @@ export function changeView(c) {
         c.forge ? html` · <a class="lnkin" href=${c.forge} target="_blank" rel="noopener">${CHANGE_WORDS.onForge(c.forge)}</a>` : nothing}</p>
       ${c.cut ? html`<p class="chg-note">${CHANGE_WORDS.cut}</p>` : nothing}
     </div>
+    ${testsView(c.tests ?? null)}
     <ul class="chg-files">${c.files.map((f, i) => html`<li><a class="lnkin mono" href=${`#chg-${i}`}>${f.path}</a> <span class="chg-add">+${f.added}</span> <span class="chg-del">−${f.removed}</span></li>`)}</ul>
     ${c.files.map((f, i) => html`<section class="chg-file" id=${`chg-${i}`}>
       <h3 class="chg-name"><span class="mono">${f.path}</span>${f.from ? html` <span class="muted">${CHANGE_WORDS.renamed(f.from)}</span>` : nothing}</h3>
