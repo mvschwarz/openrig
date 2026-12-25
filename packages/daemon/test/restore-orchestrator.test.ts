@@ -4903,6 +4903,39 @@ describe("RestoreOrchestrator", () => {
     } finally { start.mockRestore(); }
   });
 
+  // The fork's rollback says why no fresh start is offered, as the other two no-context rollbacks do, after the fork's own message.
+  it("a no-context seat's fork rollback says why no fresh start is offered, after the fork's own message", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4b";
+    const { snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    const { StartupOrchestrator } = await import("../src/domain/startup-orchestrator.js");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode").mockResolvedValue({ ok: false, startupStatus: "failed",
+      errors: ["The saved Claude fork can't be reopened."], warnings: [], missingConversation: true, claudeForkUnavailable: true } as never);
+    try {
+      const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.result.nodes[0]!.error).toBe("The saved Claude fork can't be reopened. This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.");
+    } finally { start.mockRestore(); }
+  });
+
+  // Whether a fresh start is offered is read from the seat's live saved context, as the fresh launch reads it: a context saved after the
+  // snapshot makes that start good, so the seat is offered one again, with the ordinary words, and isn't marked as having none.
+  it("a context saved after the snapshot: a failed context-free resume offers the fresh start again and isn't marked", async () => {
+    const token = "00000000-0000-4000-8000-0000000f0c4c";
+    const { node, snap, adapter } = seatWithoutStartupContext("claude-code", token);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", "[]", "[]", "claude-code");
+    adapter.launchHarness.mockResolvedValueOnce({ ok: false as const, error: "Claude resume failed: no conversation found for the requested session", recovery: "retry_fresh", missingConversation: true as const } as never);
+    const result = await createOrchestrator({ listProcesses: nativeLineage("claude-code", token) }).restore(snap.id, { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const node0 = result.result.nodes[0]!;
+    expect(node0.status).toBe("awaiting-decision");
+    expect(node0.noStartupContext).toBeUndefined();
+    expect(node0.error).not.toContain("no fresh start is offered here");
+    expect(node0.error).toContain("--fresh");
+  });
+
   it("a full restore reports a recreated seat's current session to its owner", async () => {
     const { node: savedNode, snap, adapter } = seatWithoutStartupContext("claude-code", "00000000-0000-4000-8000-0000000f7e54");
     db.prepare("DELETE FROM nodes WHERE id = ?").run(savedNode.id);
