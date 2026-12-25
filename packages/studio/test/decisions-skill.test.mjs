@@ -1,0 +1,154 @@
+// The decisions skill's script (the packaged openrig-core skill) against a fake `rig` that answers as Core does: stream list as an
+// array, queue whoami, and queue list's in-progress rows. Names are invented.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readAll, myWork, forWork, covers, askedOnly, reachWords, showText, appliesTo } from "../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs";
+
+const rec = (o) => ({ schema: "openrig.decision/v1", title: "T", decision: "D", kind: "standing", decidedBy: { name: "Maya" }, at: "2026-11-23T04:41:00.000Z", scope: {}, ...o });
+const item = (r, archivedAt = null) => ({ streamItemId: r.id, streamSortKey: r.id, body: JSON.stringify(r), archivedAt });
+function fakeRig({ items, me, shows = {}, list = null }) {
+  return (args) => {
+    if (args[0] === "stream" && args[1] === "list") return items;
+    if (args[0] === "queue" && args[1] === "whoami") return me;
+    if (args[0] === "queue" && args[1] === "list") {
+      if (list === "old-cli") throw new Error("unknown option");
+      return list ?? (me?.asDestination?.recent ?? []).filter((r) => r.state === "in-progress");
+    }
+    if (args[0] === "queue" && args[1] === "show") return shows[args[2]] ?? {};
+    throw new Error("unexpected " + args.join(" "));
+  };
+}
+const SQLITE = rec({ id: "decision-20261123-0441-importer-database", title: "Importer database: SQLite", scope: { project: "importer", rig: "glazeyard" }, source: { qitemId: "qitem-ask" } });
+const NOTES = rec({ id: "decision-20261123-0440-v0-4-release-notes", title: "v0.4 release notes: publish", kind: "one-time", scope: { project: "importer" }, source: { qitemId: "qitem-old" } });
+const OLD = rec({ id: "decision-20261122-0100-ci", title: "CI: GitHub", scope: { project: "importer" } });
+const NEW = rec({ id: "decision-20261123-0500-ci", title: "CI: Buildkite", scope: { project: "importer" }, replaces: OLD.id });
+const GONE = rec({ id: "decision-20261123-0300-lint", title: "Lint: strict", scope: { project: "importer" } });
+
+test("reads every record, skips what isn't one, and derives status", () => {
+  const all = readAll(fakeRig({ items: [item(SQLITE), item(OLD, "2026-11-23 05:00:00"), item(NEW), item(GONE, "2026-11-23 05:10:00"),
+    { streamItemId: "x", body: "a plain note" }, { streamItemId: "decision-20261123-0000-y", body: JSON.stringify({ schema: "other" }) }] }));
+  assert.deepEqual(all.map((d) => [d.id, d.status]), [[SQLITE.id, "active"], [OLD.id, "changed"], [NEW.id, "active"], [GONE.id, "retired"]]);
+  assert.equal(all[1].replacedBy, NEW.id);
+});
+
+test("for each in-progress row: this work's own decisions (one-time included, through handoffs), then the area's Standing ones", () => {
+  const run = fakeRig({
+    items: [item(SQLITE), item(NOTES), item(OLD, "x"), item(NEW), item(GONE, "y")],
+    me: { session: "dev-build@glazeyard", asDestination: { recent: [
+      { qitemId: "qitem-now", state: "in-progress", tags: ["project:importer"], handedOffFrom: "qitem-old", summary: "Release" },
+      { qitemId: "qitem-done", state: "done", tags: ["project:importer"] }] } },
+    shows: { "qitem-old": { handedOffFrom: null } },
+  });
+  const [w] = forWork(readAll(run), myWork(run));
+  assert.deepEqual(w.chain, ["qitem-now", "qitem-old"]);
+  assert.deepEqual(w.own.map((d) => d.id), [NOTES.id], "the one-time decision made on the row it was handed on from");
+  assert.deepEqual(w.area.map((d) => d.id).sort(), [SQLITE.id, NEW.id].sort(), "active Standing ones for project importer; not the changed or retired");
+});
+
+// The asking agent's row is blocked on its ask, not handed on from it, so an answer to its own ask must still be listed as
+// this work's (one-time included), and nobody else's ask leaks in.
+test("this work's own decisions include answers to this seat's own asks in the row's area", () => {
+  const ASKED = rec({ id: "decision-20261123-0900-test-db-sign-off", title: "Test DB sign-off: approved", kind: "one-time", scope: { project: "importer", slice: "s2" }, askedBy: "dev-build@glazeyard", source: { qitemId: "qitem-ask-2" } });
+  const OTHER = rec({ id: "decision-20261123-0901-other", title: "Other: yes", kind: "one-time", scope: { project: "importer", slice: "s2" }, askedBy: "dev-qa@glazeyard", source: { qitemId: "qitem-ask-3" } });
+  const ELSEWHERE = rec({ id: "decision-20261123-0902-elsewhere", title: "Elsewhere: yes", kind: "one-time", scope: { project: "billing" }, askedBy: "dev-build@glazeyard", source: { qitemId: "qitem-ask-4" } });
+  const run = fakeRig({ items: [item(ASKED), item(OTHER), item(ELSEWHERE)],
+    me: { session: "dev-build@glazeyard", asDestination: { recent: [{ qitemId: "qitem-now", state: "in-progress", tags: ["project:importer", "slice:s2"] }] } } });
+  const [w] = forWork(readAll(run), myWork(run));
+  assert.deepEqual(w.own.map((d) => d.id), [ASKED.id]);
+  assert.deepEqual(w.area, [], "one-time decisions never reach the area");
+});
+
+// With no row in progress, the seat's own asks' answers still show; a Standing line says where it applies.
+test("answers to this seat's own asks show with no row in progress; a Standing line says where it applies", () => {
+  const ASKED = rec({ id: "decision-20261123-0910-db", title: "Test DB: SQLite", kind: "standing", scope: { project: "importer", mission: "m1" }, askedBy: "dev-build@glazeyard" });
+  const run = fakeRig({ items: [item(ASKED)], me: { session: "dev-build@glazeyard", asDestination: { recent: [] } } });
+  const all = readAll(run), out = forWork(all, myWork(run));
+  assert.deepEqual(out, []);
+  assert.deepEqual(askedOnly(all, out, "dev-build@glazeyard").map((d) => d.id), [ASKED.id]);
+  assert.deepEqual(askedOnly(all, out, "someone@else"), []);
+  assert.equal(reachWords({ project: "importer", mission: "m1" }), " (all of m1)");
+  assert.equal(reachWords({ project: "importer", mission: "m1", slice: "s2" }), " (only s2)");
+  assert.equal(reachWords({ project: "importer" }), " (all of importer)");
+  assert.equal(reachWords({ rig: "glazeyard" }), "");
+});
+
+test("covers: a node and what's under it; a rig-only decision covers its rig", () => {
+  assert.equal(covers({ project: "p", mission: "m" }, { project: "p", mission: "m", slice: "s" }), true);
+  assert.equal(covers({ project: "p", mission: "m" }, { project: "p" }), false);
+  assert.equal(covers({ rig: "r" }, { rig: "r", project: "x" }), true);
+  assert.equal(covers({}, { rig: "r" }), false);
+});
+
+// The script runs as a program however it's reached: through a path with a space (a %20 in its URL) or a symlinked folder (Node
+// realpaths the main module, argv[1] isn't). It would print nothing and exit 0 there, which an agent would read as "no decisions".
+// A fake `rig` on RIG_BIN answers, so the run shows the script's own output.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+test("the script runs as a program through a path with a space and through a symlink", () => {
+  const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions skill "));
+  try {
+    fs.mkdirSync(path.join(tmp, "with space"));
+    const spaced = path.join(tmp, "with space", "decisions.mjs");
+    fs.copyFileSync(src, spaced);
+    fs.symlinkSync(path.join(tmp, "with space"), path.join(tmp, "linked"));
+    const fake = path.join(tmp, "rig");
+    fs.writeFileSync(fake, `#!/bin/sh\ncase "$1 $2" in\n  "stream list") echo '[]' ;;\n  "queue whoami") echo '{"session":"a@r","asDestination":{"recent":[]}}' ;;\n  "queue list") echo '[]' ;;\nesac\n`, { mode: 0o755 });
+    for (const p of [spaced, path.join(tmp, "linked", "decisions.mjs")]) {
+      const out = execFileSync(process.execPath, [p], { encoding: "utf8", env: { ...process.env, RIG_BIN: fake } });
+      assert.match(out, /No work in progress/, p);
+    }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+// After a change of where it applies, an agent reading `show` must see it: otherwise it keeps citing it on a slice it no longer
+// covers. `show` says where a Standing decision applies.
+test("show says where a Standing decision applies; a one-time one has no such line", () => {
+  const d = { ...rec({ id: "decision-20261123-1434-csv", title: "CSV delimiter: comma", decision: "Comma (,)", scope: { project: "importer", mission: "m1", slice: "s1-tests", rig: "glazeyard" } }), status: "active" };
+  assert.match(showText(d), /\nApplies to: only s1-tests\. Work outside that isn't settled by it\.\n/);
+  assert.equal(appliesTo({ project: "importer", mission: "m1" }), "all of m1");
+  assert.equal(appliesTo({ rig: "glazeyard" }), "all of the glazeyard rig's work");
+  assert.doesNotMatch(showText({ ...d, kind: "one-time" }), /Applies to/);
+});
+
+// --json is one shape, { work, asked }, never rows with a stray { asked } object after them.
+test("--json is one shape: { work: [...], asked: [...] }", () => {
+  const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions-json-"));
+  try {
+    const rec = JSON.stringify({ schema: "openrig.decision/v1", id: "decision-20261123-0910-db", title: "Test DB: SQLite", decision: "SQLite", kind: "standing", decidedBy: { name: "Maya" }, at: "2026-11-23T09:10:00.000Z", askedBy: "a@r", scope: { project: "p" } });
+    const list = JSON.stringify([{ streamItemId: "decision-20261123-0910-db", streamSortKey: "1", archivedAt: null, body: rec }]);
+    const fake = path.join(tmp, "rig");
+    fs.writeFileSync(fake, `#!/bin/sh\ncase "$1 $2" in\n  "stream list") cat <<'J'\n${list}\nJ\n ;;\n  "queue whoami") echo '{"session":"a@r","asDestination":{"recent":[]}}' ;;\n  "queue list") echo '[]' ;;\nesac\n`, { mode: 0o755 });
+    const out = JSON.parse(execFileSync(process.execPath, [src, "--json"], { encoding: "utf8", env: { ...process.env, RIG_BIN: fake } }));
+    assert.deepEqual(Object.keys(out).sort(), ["asked", "work"]);
+    assert.deepEqual(out.work, []); assert.deepEqual(out.asked.map((d) => d.id), ["decision-20261123-0910-db"]);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+// whoami's recent list is short and mixed-state: a seat holding many rows must still see every in-progress one, so the script reads
+// the in-progress list itself, and falls back to the recent list only on a CLI without it.
+test("every in-progress row is read from the in-progress list, past whoami's short recent list; an older CLI falls back to it", () => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ qitemId: `qitem-${i}`, state: "in-progress", tags: ["project:importer"] }));
+  const me = { session: "dev-build@glazeyard", asDestination: { recent: rows.slice(0, 3) } };
+  assert.equal(myWork(fakeRig({ items: [], me, list: rows })).length, 12);
+  assert.deepEqual(myWork(fakeRig({ items: [], me, list: "old-cli" })).map((w) => w.row), ["qitem-0", "qitem-1", "qitem-2"]);
+  assert.deepEqual(myWork(fakeRig({ items: [], me, list: rows }))[11].scope, { project: "importer", mission: undefined, slice: undefined, rig: "glazeyard" });
+});
+
+// The record Studio writes when a person decides is the one this reads: the same schema, id, scope and status rule.
+test("reads the body Studio's own decision record writer makes", async () => {
+  const { format } = await import("../server/places/lib/decision-record.mjs");
+  const body = format({ id: "decision-20261123-0441-importer-database", title: "Importer database: SQLite", decision: "Use SQLite for the importer.",
+    kind: "standing", "decided-by": "Maya", at: "2026-11-23T04:41:00.000Z", project: "importer", rig: "glazeyard", source: "qitem-ask" });
+  const [d] = readAll(fakeRig({ items: [{ streamItemId: "decision-20261123-0441-importer-database", streamSortKey: "1", body, archivedAt: null }] }));
+  assert.equal(d.status, "active");
+  assert.equal(d.title, "Importer database: SQLite");
+  assert.equal(d.decidedBy.name, "Maya");
+  assert.equal(covers(d.scope, { project: "importer", mission: "m1", rig: "glazeyard" }), true);
+  assert.equal(d.source.qitemId, "qitem-ask");
+});

@@ -10,7 +10,9 @@ path light. Do not install a release process for a first task.
 
 Run `rig whoami --json` and check `rig queue list --owned --limit 1000`.
 Claim an assigned row before working. For a vague request, inspect the relevant
-code first, then ask for the one decision that changes the outcome.
+code first, then ask for the one decision that changes the outcome. Before you
+ask, read what the person already decided for this work with the packaged
+`decisions` skill: follow it rather than ask again, and cite the one you act on.
 When the user starts with a terminal message, create and claim the durable task
 from your own seat before implementation; an unbound user shell need not forge
 a queue identity.

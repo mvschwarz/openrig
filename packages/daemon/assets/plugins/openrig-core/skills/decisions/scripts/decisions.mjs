@@ -1,0 +1,129 @@
+#!/usr/bin/env node
+// decisions: the decisions that apply to your work, as one-line pointers, and how to cite one. Reads only `rig` (no other dependency).
+//   node decisions.mjs                    decisions for each of your in-progress rows: this work's own, then the area's Standing ones
+//   node decisions.mjs show <id>          one decision in full: what was decided, why, who, when, from where, its status
+//   node decisions.mjs cite <id> <row>    record that <row> acts on it (rig stream act <id> --work <row>)
+//   add --json for machine output: { work: [per row], asked: [answers to your own asks no row shows] }
+// A decision is a stream item tagged `decision` whose body is JSON with schema openrig.decision/v1 (Studio writes it when a person decides
+// in Needs you). Status is derived as Studio derives it: changed when a newer decision replaces it, retired when archived with no
+// successor, else active. Only active decisions are listed for your work.
+import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const SCHEMA = "openrig.decision/v1";
+const RIG = process.env.RIG_BIN || "rig";
+const rig = (args) => JSON.parse(execFileSync(RIG, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
+
+/** Every decision record in the stream, archived ones included, each with its status. */
+export function readAll(run = rig) {
+  const items = []; let after = null;
+  for (let page = 0; page < 50; page++) {
+    const got = run(["stream", "list", "--tag", "decision", "--include-archived", "--limit", "200", "--json", ...(after ? ["--after", after] : [])]);
+    const list = Array.isArray(got) ? got : got?.items ?? [];
+    for (const it of list) {
+      let j = null; try { j = JSON.parse(it.body); } catch { /* not a record */ }
+      if (j?.schema === SCHEMA && j.id === it.streamItemId && j.title && j.decision) items.push({ ...j, archivedAt: it.archivedAt ?? null });
+    }
+    if (list.length < 200) break;
+    after = list.at(-1)?.streamSortKey; if (!after) break;
+  }
+  const replacedBy = new Map(items.filter((d) => d.replaces).map((d) => [d.replaces, d.id]));
+  return items.map((d) => ({ ...d, status: replacedBy.has(d.id) ? "changed" : d.archivedAt ? "retired" : "active", ...(replacedBy.has(d.id) ? { replacedBy: replacedBy.get(d.id) } : {}) }));
+}
+
+/** A decision covers its work node and everything under it; a rig-only one covers that rig's work. */
+export function covers(scope = {}, work = {}) {
+  const node = ["project", "mission", "slice"];
+  if (node.some((k) => scope[k])) return node.every((k) => !scope[k] || scope[k] === work[k]);
+  return !!scope.rig && scope.rig === work.rig;
+}
+
+const tag = (tags, p) => (tags ?? []).find((t) => typeof t === "string" && t.startsWith(p + ":"))?.slice(p.length + 1);
+
+/** Your in-progress rows, each as a piece of work: its scope and the rows it was handed on from (its own decisions are this work's).
+ *  The rows come from the whole in-progress list, not whoami's short recent list, so none is missed however many you hold. */
+export function myWork(run = rig, me = run(["queue", "whoami", "--json"])) {
+  const session = String(me?.session ?? "");
+  let rows = [];
+  try {
+    const got = session ? run(["queue", "list", "--destination", session, "--state", "in-progress", "--limit", "500", "--full", "--json"]) : [];
+    rows = Array.isArray(got) ? got : got?.items ?? [];
+  } catch { rows = (me?.asDestination?.recent ?? []).filter((r) => r?.state === "in-progress"); }   // an older CLI: the recent list
+  const rigName = session.split("@")[1];
+  return rows.map((r) => {
+    const chain = [r.qitemId]; let from = r.handedOffFrom;
+    for (let hop = 0; from && hop < 8; hop++) { chain.push(from); try { from = run(["queue", "show", from, "--json"])?.handedOffFrom ?? null; } catch { from = null; } }
+    return { row: r.qitemId, summary: r.summary ?? "", chain, asker: session || null, scope: { project: tag(r.tags, "project"), mission: tag(r.tags, "mission"), slice: tag(r.tags, "slice"), rig: rigName } };
+  });
+}
+
+/** Where a Standing decision applies, after its title: "(all of <mission>)", "(only <slice>)" or "(all of <project>)". */
+export const reachWords = (s = {}) => s.slice ? ` (only ${s.slice})` : s.mission ? ` (all of ${s.mission})` : s.project ? ` (all of ${s.project})` : "";
+/** Where a Standing decision applies, in words for `show`: a rig-only one is the whole rig's. */
+export const appliesTo = (s = {}) => s.slice ? `only ${s.slice}` : s.mission ? `all of ${s.mission}` : s.project ? `all of ${s.project}` : s.rig ? `all of the ${s.rig} rig's work` : "nowhere named";
+/** `show <id>` as text: what was decided, why, where it applies (Standing), who and when, and its status. */
+export function showText(d) {
+  const out = [`${d.title}  [${d.status}${d.kind === "one-time" ? ", one-time" : ""}]`, `${d.decision}${d.reason ? " " + d.reason : ""}`];
+  if (d.kind === "standing") out.push(`Applies to: ${appliesTo(d.scope)}. Work outside that isn't settled by it.`);
+  out.push(`Decided by ${d.decidedBy?.name} at ${d.at}${d.askedBy ? `; asked by ${d.askedBy}` : ""}${d.source?.qitemId ? `; from ${d.source.qitemId}` : ""}`);
+  if (d.words) out.push(`Their words: ${d.words}`);
+  if (d.status === "changed") out.push(`Changed: follow ${d.replacedBy} instead, where it applies.`);
+  if (d.status === "retired") out.push("Retired: agents no longer follow it.");
+  return out.join("\n");
+}
+const line = (d) => `- ${d.id} · ${d.title}${d.kind === "standing" ? reachWords(d.scope) : ""} · decided by ${d.decidedBy?.name ?? "?"}, ${String(d.at).slice(0, 16).replace("T", " ")}Z${d.kind === "one-time" ? " · one-time" : ""}`;
+
+/** Active decisions answering this seat's own asks that no listed row already shows (its tags differ, or it has no row in progress). */
+export function askedOnly(all, out, session) {
+  const listed = new Set(out.flatMap((w) => w.own.map((d) => d.id)));
+  return all.filter((d) => d.status === "active" && !!session && d.askedBy === session && !listed.has(d.id));
+}
+
+// This work's own decisions: those made on the row or the rows it was handed on from, and those answering an ask this seat made for work
+// in the row's area (the asker's own row isn't the ask, so a one-time answer would otherwise be acted on but never listed or cited).
+const mine = (d, w) => w.chain.includes(d.source?.qitemId) || (!!w.asker && d.askedBy === w.asker && covers(d.scope, w.scope));
+
+/** For each piece of work: its own active decisions, then the area's active Standing ones that aren't already its own. */
+export function forWork(all, work) {
+  const active = all.filter((d) => d.status === "active");
+  return work.map((w) => ({
+    ...w,
+    own: active.filter((d) => mine(d, w)),
+    area: active.filter((d) => d.kind === "standing" && covers(d.scope, w.scope) && !mine(d, w)),
+  }));
+}
+
+function main(argv) {
+  const json = argv.includes("--json"), args = argv.filter((a) => a !== "--json");
+  if (args[0] === "show") {
+    const d = readAll().find((x) => x.id === args[1]);
+    if (!d) { console.error(`No decision ${args[1]}.`); process.exit(1); }
+    if (json) { console.log(JSON.stringify(d, null, 2)); return; }
+    console.log(showText(d));
+    return;
+  }
+  if (args[0] === "cite") {
+    if (!args[1] || !args[2]) { console.error("cite <decision id> <your queue row>"); process.exit(2); }
+    execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { stdio: "inherit" });
+    return;
+  }
+  const me = rig(["queue", "whoami", "--json"]);
+  const all = readAll(), out = forWork(all, myWork(rig, me));
+  // Answers to this seat's own asks show even when it has no row in progress.
+  const asked = askedOnly(all, out, me?.session ?? null);
+  if (json) { console.log(JSON.stringify({ work: out, asked }, null, 2)); return; }
+  if (!out.length && !asked.length) { console.log("No work in progress, so no decisions to show. `node decisions.mjs show <id>` reads one."); return; }
+  for (const w of out) {
+    console.log(`${w.row}${w.summary ? ` (${w.summary.slice(0, 80)})` : ""}`);
+    console.log(w.own.length ? `Decided for this work:\n${w.own.map(line).join("\n")}` : "Decided for this work: none yet.");
+    console.log(w.area.length ? `Standing for this area:\n${w.area.map(line).join("\n")}` : "Standing for this area: none.");
+  }
+  if (asked.length) console.log(`You asked for these (no row in progress matches their area):\n${asked.map(line).join("\n")}`);
+  console.log('\nActing on one? Say so in your words ("…, per <title>.") and record it: node decisions.mjs cite <id> <your row>.');
+}
+
+// Run as a program when this file is the one node was asked to run: compared as real paths, so a space (a %20 in the URL) or a symlinked
+// folder still runs it (a URL compare printed nothing there, which reads as "no decisions").
+const isMain = (() => { try { return !!process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]); } catch { return false; } })();
+if (isMain) main(process.argv.slice(2));

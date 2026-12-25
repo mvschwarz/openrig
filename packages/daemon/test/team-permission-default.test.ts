@@ -265,4 +265,29 @@ describe("team launch permission defaults", () => {
     const bare = `node ${script} draft post`;
     expect(hook.decide(bare, hook.teamPolicy(bare, {}, () => false))).toBeUndefined();
   });
+
+  // The decisions reader: a team seat reads the person's decisions for its work and cites the one it acts on without a prompt, by the
+  // vendored script's absolute path; never node itself, and nothing for the kernel, whose own list already allows node.
+  it("a team's Claude seats may read and cite decisions with the bundled decisions script, and nothing wider", () => {
+    const home = mkdtempSync(join(tmpdir(), "decisions-allow-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    const allow = (choice: Record<string, unknown>) => {
+      const args = operationalLaunchArgs("claude-code", { managedCompaction: false, ...choice } as any);
+      return (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    };
+    const team = () => allow({ teamPermissionDefault: true, launchPosture: "floor" });
+    const reads = (rules: string[]) => rules.filter((rule) => rule.includes("decisions.mjs"));
+    expect(reads(team())).toEqual([]);   // left out: no script, no rule
+    const script = join(plugin, "skills", "decisions", "scripts", "decisions.mjs");
+    mkdirSync(join(plugin, "skills", "decisions", "scripts"), { recursive: true });
+    writeFileSync(script, "");
+    const expected = [...new Set([script, realpathSync(script)])].flatMap((at) => [`Bash(node ${at})`, `Bash(node ${at} --json)`, `Bash(node ${at} show *)`, `Bash(node ${at} cite *)`]);
+    expect(reads(team())).toEqual(expected);
+    expect(team().filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
+    expect(allow({ kernelAuthority: true }).filter((rule) => expected.includes(rule))).toEqual([]);
+  });
 });
