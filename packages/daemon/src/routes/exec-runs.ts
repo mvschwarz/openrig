@@ -1,12 +1,13 @@
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import { ExecRunRefusal, type ExecRunEvent, type ExecRunEvents, type ExecRunGap, type ExecRunItem } from "../domain/exec-run-events.js";
-import { requireSenderIdentity } from "./require-sender-identity.js";
+import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 
 /**
  * #4903: an exec run's events. `POST /runs/<runId>/events` is the connector's report (internal, on the same terms as its
  * queue writes: the sender header names the seat, which must hold the run's row); `GET /runs/<runId>/events` is the run's
- * stream for local callers, on the same terms as the queue's reads.
+ * stream for a client on this machine, checked as the queue's pull routes check theirs. Anything else reads it with an
+ * app credential's run-read grant (core-app.ts).
  */
 export function execRunRoutes(deps: { events?: ExecRunEvents }): Hono {
   const app = new Hono();
@@ -24,7 +25,9 @@ export function execRunRoutes(deps: { events?: ExecRunEvents }): Hono {
     }
   });
 
-  app.get("/runs/:runId/events", (c) => streamRunEvents(c, deps.events, c.req.param("runId")));
+  app.get("/runs/:runId/events", (c) => fromLocalClient(c) ? streamRunEvents(c, deps.events, c.req.param("runId"))
+    : c.json({ ok: false, code: "exec_run_local_client_required",
+      message: "This route takes a client on this machine. Another machine or an app reads a run with an app credential's run-read grant, at /api/apps/v1/runs/<runId>/events." }, 403));
   return app;
 }
 
@@ -60,70 +63,47 @@ export function streamRunEvents(c: Context, events: ExecRunEvents | undefined, r
   const last = lastRaw !== undefined && /^\d+$/.test(lastRaw.trim()) ? Number(lastRaw.trim()) : null;
 
   return streamSSE(c, async (stream) => {
-    // A caller with a credential (the app route) is checked again before each item and every `recheckMs`: once it no
-    // longer may read the run, the stream ends.
-    let refused = false;
-    const allowed = () => { if (!refused && opts.allowed && !opts.allowed()) refused = true; return !refused; };
-    // The run's terminal event: once it's written, replayed or live, the stream ends.
-    let ended = false;
-    const write = async (item: ExecRunItem) => {
-      if (ended) return;
-      if (!allowed()) { finish(); return; }
-      await (item.kind === "event"
-        ? stream.writeSSE(eventFrame(item.event))
-        : stream.writeSSE({ event: "gap", data: JSON.stringify(item.gap) }));
-      if (item.kind === "event" && item.event.type === "run.outcome") { ended = true; finish(); }
-    };
-    const erasedGap = (gap: ExecRunGap) => stream.writeSSE({ event: "gap", data: JSON.stringify(gap) });
+    const send = (item: ExecRunItem) => stream.writeSSE(item.kind === "event"
+      ? eventFrame(events.asKept(item.event)) : { event: "gap", data: JSON.stringify(item.gap) });
     if (run.erasedAt) {
-      await erasedGap({ runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" });
+      await send({ kind: "gap", gap: { runId, fromSeq: 1, toSeq: Math.max(1, run.lastSeq), reason: "erased" } });
       return;
     }
-
-    let finish = () => {};
-    const done = new Promise<void>((resolve) => { finish = resolve; stream.onAbort(() => resolve()); });
-    const recheck = opts.allowed ? setInterval(() => { if (!allowed()) finish(); }, opts.recheckMs ?? 15_000) : null;
-    const buffer: ExecRunItem[] = [];
-    let replaying = true;
-    let sentUpTo = 0;
+    // What's still to go out, in order: the replay, then live items as they're stored. Each goes once the reader has
+    // taken the one before, and is checked as it goes, so an erasure or a lost grant covers all a slow reader hasn't
+    // been sent yet.
+    const waiting: ExecRunItem[] = [];
     let erased: ExecRunGap | null = null;
-    // Live items are sent once each, after anything already sent; a gap reaching back over what was sent is cut to start
-    // after it.
-    const sendLive = (item: ExecRunItem) => {
-      if (itemEnd(item) <= sentUpTo) return Promise.resolve();
-      const shown: ExecRunItem = item.kind === "gap" ? { kind: "gap", gap: { ...item.gap, fromSeq: Math.max(item.gap.fromSeq, sentUpTo + 1) } } : item;
-      sentUpTo = itemEnd(item);
-      return write(shown);
-    };
-    const unsubscribe = events.subscribe(runId, (item) => {
-      if (replaying) buffer.push(item);
-      else sendLive(item).catch(() => {});
-    }, (gap) => {
-      erased = gap;
-      if (!replaying) erasedGap(gap).catch(() => {}).finally(finish);
-      else finish();
-    });
+    let over = false;
+    let wake = () => {};
+    const stop = () => { over = true; wake(); };
+    stream.onAbort(stop);
+    // A caller with a credential (the app route) is checked again before each item and every `recheckMs`: once it no
+    // longer may read the run, the stream ends.
+    const allowed = () => { if (!over && opts.allowed && !opts.allowed()) stop(); return !over; };
+    const recheck = opts.allowed ? setInterval(allowed, opts.recheckMs ?? 15_000) : null;
+    const unsubscribe = events.subscribe(runId, (item) => { waiting.push(item); wake(); }, (gap) => { erased = gap; wake(); });
     try {
-      const now = events.run(runId);
-      sentUpTo = last ?? (replayAll ? 0 : (now?.lastSeq ?? run.lastSeq));
+      let sentUpTo = last ?? (replayAll ? 0 : run.lastSeq);
       // A run whose outcome is already at or before where this stream starts has nothing more to send.
       const outcome = events.outcomeSeq(runId);
       if (outcome !== null && outcome <= sentUpTo) return;
-      for (const item of events.replay(runId, sentUpTo)) {
-        if (erased || stream.aborted || refused || ended) break;
-        await write(item);
-        sentUpTo = Math.max(sentUpTo, itemEnd(item));
+      for (const item of events.replay(runId, sentUpTo)) waiting.push(item);
+      while (!erased && allowed()) {
+        const item = waiting.shift();
+        if (!item) {
+          await new Promise<void>((resolve) => { wake = resolve; });
+          continue;
+        }
+        // Sent once each: a gap reaching back over what was sent starts after it.
+        if (itemEnd(item) <= sentUpTo) continue;
+        const next: ExecRunItem = item.kind === "gap" ? { kind: "gap", gap: { ...item.gap, fromSeq: Math.max(item.gap.fromSeq, sentUpTo + 1) } } : item;
+        sentUpTo = itemEnd(next);
+        await send(next);
+        // The run's terminal event: once it's sent, replayed or live, the stream ends.
+        if (next.kind === "event" && next.event.type === "run.outcome") return;
       }
-      while (buffer.length > 0 && !erased && !ended) {
-        for (const item of buffer.splice(0)) await sendLive(item);
-      }
-      replaying = false;
-      if (refused || ended) return;
-      if (erased) {
-        await erasedGap(erased);
-        return;
-      }
-      await done;
+      if (erased && !over) await send({ kind: "gap", gap: erased });
     } finally {
       if (recheck) clearInterval(recheck);
       unsubscribe();

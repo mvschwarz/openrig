@@ -1058,7 +1058,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
   app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
-  // #4903: exec run events (the connector's report, and the run's stream for local callers), on the queue's terms.
+  // #4903: exec run events: the connector's report, on its queue writes' terms, and the run's stream for clients on this machine.
   const execRunEvents = deps.queueRepo ? new ExecRunEvents(deps.rigRepo.db, deps.queueRepo, {}, deps.eventBus) : undefined;
   app.route("/api/exec", execRunRoutes({ events: execRunEvents }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,

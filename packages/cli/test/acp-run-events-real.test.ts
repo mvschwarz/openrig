@@ -122,7 +122,7 @@ describe("a run's events, from the real connector to the real daemon and back", 
       const taken = (seq: number) => expect.poll(() => (db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(runId) as { last_seq: number } | undefined)?.last_seq,
         { timeout: 10_000 }).toBe(seq);
       const gaps = () => db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = ?").all(runId);
-      events.ready();
+      events.ready(repo.getById(task)!.claimedAt);
       updates(50); await taken(50);
       // The connector keeps 1,000 while the daemon is away, so the oldest 200 of these are lost.
       away = true; updates(1_200);
@@ -138,4 +138,25 @@ describe("a run's events, from the real connector to the real daemon and back", 
       expect(first).toMatchObject({ event: "gap", data: { runId, fromSeq: 1, toSeq: 351, reason: "mixed" } });
     } finally { away = false; vi.unstubAllEnvs(); }
   }, 60_000);
+
+  it("a run whose first report was held up past a release and a new claim by the same seat isn't taken as the new claim's", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", SEAT);
+    try {
+      const task = "qitem-run-events-reclaimed", runId = `acp-events-reclaimed-${process.pid}`;
+      await repo.create({ qitemId: task, sourceSession: "reviewer@studio", destinationSession: SEAT, body: "a held report", nudge: false });
+      const queue = daemonAcpQueue(new DaemonClient(url()));
+      await queue.claim(task);
+      const events = queue.runEvents!(runId, task);
+      away = true;
+      const before = turnedAway;
+      events.ready((await queue.show(task)).claimedAt!);
+      events.emit("run.state", { state: "started" });
+      await expect.poll(() => turnedAway).toBeGreaterThan(before);
+      repo.unclaim(task, SEAT, "test");
+      repo.claim({ qitemId: task, destinationSession: SEAT });
+      away = false;
+      await events.close();
+      expect((await fetch(`${url()}/api/exec/runs/${runId}/events`)).status).toBe(404);
+    } finally { away = false; vi.unstubAllEnvs(); }
+  });
 });

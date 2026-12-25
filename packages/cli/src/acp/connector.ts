@@ -17,6 +17,8 @@ export interface AcpQueueRow {
   body: string;
   resolution?: string | null;
   tags?: string[] | null;
+  /** When the row was claimed, which names the claim (#4903). */
+  claimedAt?: string | null;
 }
 
 /** The queue verbs the connector uses, as the calling seat. `rig acp` wires these to the daemon's queue API. */
@@ -101,7 +103,7 @@ export async function runAcpAssignment(queue: AcpQueue, options: AcpRunOptions):
   if (row.state === "pending") { await queue.claim(options.qitemId); row = await queue.show(options.qitemId); }
   if (row.state !== "in-progress") throw new Error(`${options.qitemId} is ${row.state}; rig acp runs an in-progress or pending row`);
   const events = options.events;
-  events?.ready();
+  events?.ready(row.claimedAt ?? null);
 
   mkdirSync(dirname(options.logPath), { recursive: true });
   const log = (entry: Record<string, unknown>) => appendFileSync(options.logPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);

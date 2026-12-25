@@ -27,17 +27,18 @@ export function runOutcome(ended: { kind: string; summary?: string; stopReason?:
 export const RUN_EVENT_MAX_BYTES = 64 * 1024;
 
 export interface RunEvent { seq: number; type: RunEventType; at: string; data: Record<string, unknown>; truncated?: true }
-export interface RunEventBatch { qitemId: string; events: RunEvent[]; lost?: Array<{ fromSeq: number; toSeq: number }> }
+export interface RunEventBatch { qitemId: string; claimedAt: string | null; events: RunEvent[]; lost?: Array<{ fromSeq: number; toSeq: number }> }
 /** What sending a batch came to: taken; not taken but worth trying again; or refused for good (the run's row was claimed
  *  again or erased), after which nothing more is sent. */
 export type RunEventSendResult = "ok" | "retry" | "stop";
 
-/** Where the connector reports. `ready` once the run holds its row: nothing is sent before (the daemon accepts a run's
- *  events only while its row is claimed). `close` sends what's left, waiting a bounded time. */
+/** Where the connector reports. `ready` once the run holds its row, with the claim's time (the row's `claimedAt`), which
+ *  every batch names: the daemon accepts a run's events only while that claim stands. Nothing is sent before, so a run that
+ *  never held its row reports nothing. `close` sends what's left, waiting a bounded time. */
 export interface RunEventSink {
   /** `at` defaults to now; a caller reporting an earlier moment (the run's request) gives its time. */
   emit(type: RunEventType, data: Record<string, unknown>, at?: string): void;
-  ready(): void;
+  ready(claimedAt: string | null): void;
   close(): Promise<void>;
 }
 
@@ -113,7 +114,7 @@ export class RunEventReporter implements RunEventSink {
   private seq = 0;
   private buffer: RunEvent[] = [];
   private lost: Array<{ fromSeq: number; toSeq: number }> = [];
-  private isReady = false;
+  private claim: { claimedAt: string | null } | null = null;
   private stopped = false;
   /** Once the daemon refuses the run: the first number it didn't take. What follows is reported lost at close. */
   private refusedFrom: number | null = null;
@@ -145,26 +146,26 @@ export class RunEventReporter implements RunEventSink {
     this.kick();
   }
 
-  ready(): void {
-    this.isReady = true;
+  ready(claimedAt: string | null): void {
+    this.claim = { claimedAt };
     this.kick();
   }
 
   /** Sends what's waiting, a batch at a time, unless a send or a retry is already under way. */
   private kick(): void {
-    if (!this.isReady || this.stopped || this.sending || this.retry) return;
+    if (!this.claim || this.stopped || this.sending || this.retry) return;
     if (this.buffer.length === 0 && this.lost.length === 0) return;
     // The next batch starts once this one is settled, so an event that arrived meanwhile goes out without waiting for
     // another.
-    this.sending = this.sendBatch().finally(() => { this.sending = null; this.kick(); });
+    this.sending = this.sendBatch(this.claim).finally(() => { this.sending = null; this.kick(); });
   }
 
-  private async sendBatch(): Promise<void> {
+  private async sendBatch(claim: { claimedAt: string | null }): Promise<void> {
     const events = this.buffer.slice(0, this.batchMax);
     const lost = this.lost.map((range) => ({ ...range })); // a copy: an overflow meanwhile extends this.lost, not what's sent
     let result: RunEventSendResult;
     try {
-      result = await this.send({ qitemId: this.options.qitemId, events, ...(lost.length ? { lost } : {}) });
+      result = await this.send({ qitemId: this.options.qitemId, ...claim, events, ...(lost.length ? { lost } : {}) });
     } catch {
       result = "retry";
     }
@@ -187,8 +188,9 @@ export class RunEventReporter implements RunEventSink {
 
   /** Sends what's left, waiting at most `closeWaitMs`; then stops. A run never hangs on its report. */
   async close(): Promise<void> {
+    const claim = this.claim;
+    if (!claim) { this.stopped = true; return; }
     const deadline = Date.now() + this.closeWaitMs;
-    this.isReady = true;
     while (!this.stopped && (this.buffer.length > 0 || this.lost.length > 0 || this.sending) && Date.now() < deadline) {
       if (this.retry) { clearTimeout(this.retry); this.retry = null; }
       this.kick();
@@ -200,7 +202,7 @@ export class RunEventReporter implements RunEventSink {
     // seat sends it after a refusal as not received.
     if (this.refusedFrom !== null && this.seq >= this.refusedFrom) {
       const left = Math.max(1, deadline - Date.now());
-      await Promise.race([this.send({ qitemId: this.options.qitemId, events: [], lost: [{ fromSeq: this.refusedFrom, toSeq: this.seq }] }).catch(() => "retry"),
+      await Promise.race([this.send({ qitemId: this.options.qitemId, ...claim, events: [], lost: [{ fromSeq: this.refusedFrom, toSeq: this.seq }] }).catch(() => "retry"),
         new Promise((resolve) => setTimeout(resolve, left))]);
       this.refusedFrom = null;
     }

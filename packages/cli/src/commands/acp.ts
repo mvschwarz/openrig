@@ -38,6 +38,7 @@ export function daemonAcpQueue(client: DaemonClient): AcpQueue {
       return {
         qitemId: String(row.qitemId), state: String(row.state), destinationSession: String(row.destinationSession),
         body: typeof row.body === "string" ? row.body : "", resolution: (row.resolution as string | null) ?? null, tags: (row.tags as string[] | null) ?? null,
+        claimedAt: (row.claimedAt as string | null) ?? null,
       };
     },
     async claim(qitemId) { ok(await client.post(`/api/queue/${encodeURIComponent(qitemId)}/claim`, {}), `queue claim ${qitemId}`); },

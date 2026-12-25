@@ -17,7 +17,7 @@ import { RunEventReporter, RUN_EVENT_MAX_BYTES, runOutcome, type RunEventBatch, 
 import { runAcpAssignment, type AcpQueue, type AcpQueueRow } from "../src/acp/connector.js";
 
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
-const SEAT = "builder@studio";
+const SEAT = "builder@studio", CLAIMED = "2026-12-14T18:00:00.000Z";
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
@@ -43,7 +43,7 @@ describe("the connector's run event reporter", () => {
       if (batches.length === 1) await first;
       return "ok";
     }, { qitemId: "qitem-task", retryMs: 5 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("run.state", { state: "started" });
     reporter.emit("session.update", { update: {} }); // arrives while event 1 is being sent
     release();
@@ -66,7 +66,7 @@ describe("the connector's run event reporter", () => {
     // Before the run holds its row, 1 and 2 overflow: lost 1-2, buffer [3, 4].
     for (let i = 0; i < 4; i += 1) reporter.emit("session.update", { update: {} });
     holding = true;
-    reporter.ready(); // sends [3] with lost 1-2, and is held
+    reporter.ready(CLAIMED); // sends [3] with lost 1-2, and is held
     reporter.emit("session.update", { update: {} }); // 5: drops 3, which is being sent
     reporter.emit("session.update", { update: {} }); // 6: drops 4, which never was
     holding = false;
@@ -87,19 +87,19 @@ describe("the connector's run event reporter", () => {
     reporter.emit("session.bound", { sessionId: "s-1", loaded: false });
     await settle();
     expect(d.batches).toEqual([]);
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("session.update", { update: { sessionUpdate: "agent_message_chunk" } });
     await reporter.close();
     const sent = d.batches.flatMap((b) => b.events);
     expect(sent.map((e) => [e.seq, e.type])).toEqual([[1, "run.state"], [2, "session.bound"], [3, "session.update"]]);
-    expect(d.batches.every((b) => b.qitemId === "qitem-task")).toBe(true);
+    expect(d.batches.every((b) => b.qitemId === "qitem-task" && b.claimedAt === CLAIMED)).toBe(true);
     expect(sent.every((e) => typeof e.at === "string")).toBe(true);
   });
 
   it("retries a batch the daemon didn't take, with the same numbers, and never skips or repeats one once taken", async () => {
     const d = daemon(["retry", "retry", "ok"]);
     const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("run.state", { state: "started" });
     reporter.emit("session.update", { update: {} });
     await reporter.close();
@@ -115,7 +115,7 @@ describe("the connector's run event reporter", () => {
     const batches: RunEventBatch[] = [];
     const reporter = new RunEventReporter(async (batch) => { batches.push(structuredClone(batch)); return up ? "ok" : "retry"; },
       { qitemId: "qitem-task", retryMs: 5, maxBuffered: 3 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     for (let i = 1; i <= 6; i++) reporter.emit("session.update", { update: { n: i } });
     await settle();
     up = true;
@@ -128,7 +128,7 @@ describe("the connector's run event reporter", () => {
   it("once the daemon refuses the run, sends no more events, and at close reports what it couldn't deliver as lost", async () => {
     const d = daemon(["ok", "stop"]);
     const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("run.state", { state: "started" });
     await settle();
     reporter.emit("session.update", { update: {} });
@@ -139,10 +139,19 @@ describe("the connector's run event reporter", () => {
     expect(d.batches.map((b) => [b.events.map((e) => e.seq), b.lost ?? []])).toEqual([[[1], []], [[2], []], [[], [{ fromSeq: 2, toSeq: 4 }]]]);
   });
 
+  it("a run that never held its row has no claim to report under, so it sends nothing", async () => {
+    const d = daemon();
+    const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
+    reporter.emit("run.state", { state: "started" });
+    reporter.emit("run.outcome", { outcome: "failed" });
+    await reporter.close();
+    expect(d.batches).toEqual([]);
+  });
+
   it("cuts an oversized event to the cap, keeping its type and shape, marked truncated", async () => {
     const d = daemon();
     const reporter = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("session.update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(200 * 1024) } } });
     await reporter.close();
     const event = d.batches[0]!.events[0]!;
@@ -153,7 +162,7 @@ describe("the connector's run event reporter", () => {
 
   it("gives up waiting at close when the daemon never answers, so a run never hangs on its report", async () => {
     const reporter = new RunEventReporter(() => new Promise<RunEventSendResult>(() => {}), { qitemId: "qitem-task", retryMs: 5, closeWaitMs: 50 });
-    reporter.ready();
+    reporter.ready(CLAIMED);
     reporter.emit("run.state", { state: "started" });
     const started = Date.now();
     await reporter.close();
@@ -167,7 +176,7 @@ function memoryQueue(body: string, answer = "allow-once") {
   let asks = 0;
   const queue: AcpQueue = {
     show: async (id) => ({ ...rows.get(id)! }),
-    claim: async (id) => { rows.get(id)!.state = "in-progress"; },
+    claim: async (id) => { Object.assign(rows.get(id)!, { state: "in-progress", claimedAt: CLAIMED }); },
     update: async (id, change) => { const row = rows.get(id)!; if (change.state) row.state = change.state; row.notes.push(change.note); },
     create: async (row) => {
       const id = `qitem-ask-${++asks}`;
@@ -181,9 +190,9 @@ function memoryQueue(body: string, answer = "allow-once") {
 /** What the connector emitted, and when it said the run holds its row. */
 function sink() {
   const events: Array<{ type: RunEventType; data: Record<string, any> }> = [];
-  let readyAt = -1;
-  const s: RunEventSink = { emit: (type, data) => { events.push({ type, data }); }, ready: () => { readyAt = events.length; }, close: async () => {} };
-  return { s, events, readyAt: () => readyAt };
+  let readyAt = -1, claim: string | null | undefined;
+  const s: RunEventSink = { emit: (type, data) => { events.push({ type, data }); }, ready: (claimedAt) => { readyAt = events.length; claim = claimedAt; }, close: async () => {} };
+  return { s, events, readyAt: () => readyAt, claim: () => claim };
 }
 
 function run(extra: Record<string, unknown> = {}) {
@@ -199,6 +208,7 @@ describe("the connector reports what it does", () => {
     const outcome = await runAcpAssignment(q.queue, run({ events: e.s }));
     expect(outcome.kind).toBe("completed");
     expect(e.readyAt()).toBe(0);
+    expect(e.claim()).toBe(CLAIMED); // read after the claim, so it names this one
     // run.state and the terminal run.outcome are its callers' (at the run record's start and end), never the connector's.
     expect(e.events.map((x) => x.type)).toEqual(["session.bound", "prompt.started", "session.update", "session.update", "session.update"]);
     expect(e.events[1]!.data).toEqual({ promptId: expect.stringMatching(/:1$/) });

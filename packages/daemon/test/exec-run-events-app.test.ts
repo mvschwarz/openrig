@@ -45,12 +45,12 @@ function fixture() {
     await repo.create({ qitemId, sourceSession: "reviewer@test", destinationSession: seat, body: "Synthetic run row", nudge: false });
     repo.claim({ qitemId, destinationSession: seat });
     const posted = await app.request(`/api/exec/runs/${runId}/events`, { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": seat },
-      body: JSON.stringify({ qitemId, events: [{ seq: 1, type: "run.state", at: NOW, data: { state: "started" } }] }) });
+      body: JSON.stringify({ qitemId, claimedAt: repo.getById(qitemId)!.claimedAt, events: [{ seq: 1, type: "run.state", at: NOW, data: { state: "started" } }] }) });
     expect(posted.status).toBe(200);
   };
   const post = (runId: string, qitemId: string, seq: number, seat = SEAT) => app.request(`/api/exec/runs/${runId}/events`, { method: "POST",
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": seat },
-    body: JSON.stringify({ qitemId, events: [{ seq, type: "session.update", at: NOW, data: { update: { n: seq } } }] }) });
+    body: JSON.stringify({ qitemId, claimedAt: repo.getById(qitemId)!.claimedAt, events: [{ seq, type: "session.update", at: NOW, data: { update: { n: seq } } }] }) });
   return { db, repo, access, app, send, issue, run, post };
 }
 

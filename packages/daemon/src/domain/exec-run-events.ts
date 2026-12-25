@@ -8,9 +8,10 @@ import type { EventBus } from "./event-bus.js";
  * `rig acp run`) and reports what it already does to its own daemon, numbered per run from 1; this keeps those events,
  * bounded, and serves them. One executor and one permission-answer path stay where they are: nothing here acts.
  *
- * A run is bound to its queue row's claim at its first batch (the claimant, `claimed_at`, the claim's generation), so a
- * batch is accepted only while the row is claimed by that run: once the row is released or claimed again, the run's
- * later batches are refused. The connector is the single writer under that claim, so a missing number is a real gap.
+ * A run belongs to one claim of its queue row: the claimant and `claimed_at`, which every batch names as the connector
+ * read it when it took the row. A batch is accepted only while that claim stands: once the row is released or claimed
+ * again, even by the same seat, the run's batches are refused, its first one included. The connector is the single writer
+ * under that claim, so a missing number is a real gap.
  *
  * What a run's records keep to, whatever order batches come in:
  * - It has one `run.outcome` at most, and that's its last number: one numbered before anything the run already has is
@@ -64,6 +65,8 @@ export interface ExecRun {
 
 export interface ExecRunBatch {
   qitemId: string;
+  /** The row's `claimedAt` as the connector read it once it held the row: which claim the run is under. */
+  claimedAt: string | null;
   events: Array<{ seq: number; type: ExecRunEventType; at?: string; data: Record<string, unknown>; truncated?: boolean }>;
   /** Events the connector couldn't deliver and dropped from its buffer. */
   lost?: Array<{ fromSeq: number; toSeq: number }>;
@@ -91,8 +94,9 @@ const runFace = (row: RunRow): ExecRun => ({
 function readBatch(input: unknown): ExecRunBatch {
   const bad = (message: string) => new ExecRunRefusal(400, "invalid_batch", message);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw bad("The body must be a JSON object.");
-  const { qitemId, events, lost } = input as Record<string, unknown>;
+  const { qitemId, claimedAt, events, lost } = input as Record<string, unknown>;
   if (typeof qitemId !== "string" || !qitemId) throw bad("qitemId is required: the run's queue row.");
+  if (claimedAt !== null && typeof claimedAt !== "string") throw bad("claimedAt is required: the row's claimedAt when the run took it (null when it has none).");
   if (!Array.isArray(events)) throw bad("events must be an array.");
   for (const event of events as Array<Record<string, unknown>>) {
     if (!event || typeof event !== "object") throw bad("Each event must be an object.");
@@ -120,9 +124,10 @@ export class ExecRunEvents {
     this.maxEvents = bounds.maxEvents ?? EXEC_RUN_DEFAULT_BOUNDS.maxEvents;
     this.maxBytes = bounds.maxBytes ?? EXEC_RUN_DEFAULT_BOUNDS.maxBytes;
     // A run whose connector is gone (killed, crashed) reports nothing more. Its row going out of the run's claim
-    // (released, closed, handed off, claimed again) is what ends it; at start, rows that did so while the daemon was down.
+    // (released, closed, handed off, moved to another seat, claimed again) is what ends it; at start, rows that did so
+    // while the daemon was down.
     bus?.subscribe((event) => {
-      if (event.transient || !["queue.unclaimed", "queue.claimed", "queue.updated", "queue.handed_off"].includes(event.type)) return;
+      if (event.transient || !["queue.unclaimed", "queue.claimed", "queue.updated", "queue.handed_off", "qitem.fallback_routed"].includes(event.type)) return;
       const qitemId = (event as { qitemId?: unknown }).qitemId;
       if (typeof qitemId === "string") this.endAbandoned(qitemId);
     });
@@ -215,8 +220,8 @@ export class ExecRunEvents {
     // A claim is its time: `claimed_at` changes only when the row is claimed and is cleared when it's released. A seat's
     // runtime switch moves its claims to the successor generation without a new claim, so the generation isn't compared.
     const claimedAt = (this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(batch.qitemId) as { claimed_at: string | null } | undefined)?.claimed_at ?? null;
-    if (before && before.claimed_at !== claimedAt) {
-      refuse("claim_changed", `Row ${batch.qitemId} was claimed again since run ${runId} began; its later events aren't accepted.`);
+    if (batch.claimedAt !== claimedAt || (before && before.claimed_at !== claimedAt)) {
+      refuse("claim_changed", `Row ${batch.qitemId} was claimed again since run ${runId} began; its events aren't accepted.`);
     }
     // An outcome is the run's last number. One numbered before what the run already has would end every stream ahead of
     // events the daemon keeps.
@@ -230,18 +235,14 @@ export class ExecRunEvents {
         this.db.prepare(`INSERT INTO exec_runs (run_id, qitem_id, session, claimed_at, created_at) VALUES (?, ?, ?, ?, ?)`)
           .run(runId, batch.qitemId, session, claimedAt, now);
       }
-      const permissionErased = this.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND content_erased_at IS NOT NULL
-        UNION ALL SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?`);
       const insert = this.db.prepare(`INSERT OR IGNORE INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const event of [...batch.events].sort((a, b) => a.seq - b.seq)) {
         if (this.gapsAt(runId, [event.seq]).length > 0) continue;
         // runId, qitemId and at are the daemon's, set when served: an event's own are dropped.
-        const { runId: _runId, qitemId: _qitemId, at: _at, ...own } = event.data;
+        const { runId: _runId, qitemId: _qitemId, at: _at, ...sent } = event.data;
         // A permission row erased before its event arrives: the event is kept as erasure leaves the ones already stored.
-        if (event.type.startsWith("permission.") && typeof own.permissionQitemId === "string" && permissionErased.get(own.permissionQitemId, own.permissionQitemId)) {
-          delete own.toolCall; delete own.options;
-        }
+        const own = this.asKept({ type: event.type, data: sent }).data;
         let dataJson = JSON.stringify(own);
         let truncated = event.truncated === true;
         if (Buffer.byteLength(dataJson) > EXEC_RUN_EVENT_MAX_BYTES) { dataJson = "{}"; truncated = true; }
@@ -375,6 +376,16 @@ export class ExecRunEvents {
     this.addGaps(runId, ranges, "trimmed");
     this.db.prepare("UPDATE exec_runs SET first_kept_seq = MAX(first_kept_seq, ?) WHERE run_id = ?").run(ranges.at(-1)![1] + 1, runId);
     return ranges.map(([from]) => from);
+  }
+
+  /** An event as erasure leaves it: a permission event whose permission row has been erased has no tool call or options.
+   *  The store asks as an event arrives, and a stream as it sends one it read before. */
+  asKept<T extends Pick<ExecRunEvent, "type" | "data">>(event: T): T {
+    const permission = event.type.startsWith("permission.") ? event.data.permissionQitemId : null;
+    if (typeof permission !== "string" || !this.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = @permission AND content_erased_at IS NOT NULL
+      UNION ALL SELECT 1 FROM queue_erased_ids WHERE qitem_id = @permission`).get({ permission })) return event;
+    const { toolCall: _toolCall, options: _options, ...data } = event.data;
+    return { ...event, data };
   }
 
   /** The number of the run's `run.outcome`, its terminal event, once it has one. */

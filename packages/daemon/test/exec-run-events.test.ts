@@ -22,17 +22,27 @@ function fixture(bounds: { maxEvents?: number; maxBytes?: number } = {}, opts: {
   // A store that hears the queue's events ends a run whose row leaves its claim; without them it only refuses.
   const events = new ExecRunEvents(db, repo, bounds, opts.hearsRows === false ? undefined : bus);
   const app = new Hono(); app.route("/api/exec", execRunRoutes({ events }));
-  const post = (runId: string, body: unknown, session: string | null = SEAT) => app.request(`/api/exec/runs/${runId}/events`, {
-    method: "POST", headers: { "Content-Type": "application/json", ...(session ? { "X-OpenRig-Session": session } : {}) }, body: JSON.stringify(body),
-  });
-  const get = (runId: string, query = "", headers: Record<string, string> = {}, signal?: AbortSignal) =>
-    app.request(`/api/exec/runs/${runId}/events${query}`, { headers, signal });
+  // As the connector does, a run's batches all name the claim its row had when the run first reported; a body can name another.
+  const claims = new Map<string, string>();
+  const post = (runId: string, body: { qitemId: string } & Record<string, unknown>, session: string | null = SEAT) => {
+    const run = `${runId} ${body.qitemId}`, now = repo.getById(body.qitemId)?.claimedAt;
+    if (now && !claims.has(run)) claims.set(run, now);
+    return app.request(`/api/exec/runs/${runId}/events`, {
+      method: "POST", headers: { "Content-Type": "application/json", ...(session ? { "X-OpenRig-Session": session } : {}) },
+      body: JSON.stringify({ claimedAt: claims.get(run) ?? null, ...body }),
+    });
+  };
+  const get = (runId: string, query = "", headers: Record<string, string> = {}, signal?: AbortSignal, peer = "127.0.0.1") =>
+    app.request(`/api/exec/runs/${runId}/events${query}`, { headers, signal }, from(peer));
   const claimed = async (qitemId: string, destination = SEAT) => {
     await repo.create({ qitemId, sourceSession: OTHER, destinationSession: destination, body: "Synthetic run row", nudge: false });
     repo.claim({ qitemId, destinationSession: destination });
   };
   return { db, repo, events, post, get, claimed };
 }
+
+/** The request's TCP peer, as the Node server gives it. */
+const from = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress } } });
 
 const update = (seq: number, text = `chunk ${seq}`) => ({ seq, type: "session.update", at: NOW,
   data: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
@@ -295,16 +305,20 @@ describe("exec run events: retention past any date", () => {
 });
 
 describe("exec run events: the daemon's routes", () => {
-  it("are mounted at /api/exec on the daemon's app, with no bearer, as the queue's are", async () => {
+  it("are mounted at /api/exec on the daemon's app, with no bearer: the report on the queue's terms, the stream for this machine", async () => {
     const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
     // The daemon passes its queue repository; the test app takes one through appDeps.
     const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     const { app } = createTestApp(db, { appDeps: { queueRepo } });
-    const read = await app.request("/api/exec/runs/run-unknown/events?replay=all");
+    const read = await app.request("/api/exec/runs/run-unknown/events?replay=all", {}, from("127.0.0.1"));
     expect(read.status).toBe(404);
     expect(await read.text()).toBe("");
+    // Another machine, with no Origin and no bearer: the queue answers it, a run's stream doesn't.
+    const other = from("192.0.2.9");
+    expect((await app.request("/api/exec/runs/run-unknown/events", {}, other)).status).toBe(403);
+    expect((await app.request("/api/queue/list", {}, other)).status).toBe(200);
     const write = await app.request("/api/exec/runs/run-unknown/events", { method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": SEAT },
-      body: JSON.stringify({ qitemId: "qitem-missing", events: [] }) });
+      body: JSON.stringify({ qitemId: "qitem-missing", claimedAt: null, events: [] }) });
     expect(write.status).toBe(404);
     expect(await write.json()).toMatchObject({ ok: false, code: "row_not_found" });
   });
@@ -790,6 +804,129 @@ describe("exec run events: gap records stay bounded", () => {
     const f = fixture(); await f.claimed("qitem-a");
     for (let seq = 1; seq <= 200; seq += 2) await f.post("run-a", { qitemId: "qitem-a", events: [], lost: [{ fromSeq: seq, toSeq: seq }] });
     expect(gaps(f)).toEqual([{ from_seq: 1, to_seq: 199, reason: "not-received" }]);
+  });
+});
+
+describe("exec run events: who may read a run directly", () => {
+  it("a client on this machine; another machine, a relay or a proxy is refused, the same whether or not the run exists", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "running")] });
+    for (const peer of ["127.0.0.1", "::1", "::ffff:127.0.0.1"]) {
+      expect((await frames(await f.get("run-a", "", {}, undefined, peer), 1)).map((e) => e.id), peer).toEqual(["1"]);
+    }
+    const refused = async (runId: string, headers: Record<string, string>, peer?: string) => {
+      const response = await f.get(runId, "", headers, undefined, peer);
+      return { status: response.status, body: await response.json() };
+    };
+    const another = await refused("run-a", {}, "192.0.2.9");
+    expect(another).toMatchObject({ status: 403, body: { ok: false, code: "exec_run_local_client_required" } });
+    expect(await refused("run-never", {}, "192.0.2.9")).toEqual(another);
+    expect(await refused("run-a", { "X-Forwarded-For": "192.0.2.9" })).toEqual(another);
+    expect(await refused("run-a", { "X-OpenRig-Relay": "1" })).toEqual(another);
+  });
+});
+
+describe("exec run events: a run is under the claim its connector took", () => {
+  it("refuses a first report that comes after its row was released and claimed again by the same seat, and keeps nothing", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const taken = f.repo.getById("qitem-a")!.claimedAt;
+    f.repo.unclaim("qitem-a", SEAT, "test");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    f.repo.claim({ qitemId: "qitem-a", destinationSession: SEAT });
+    const late = await f.post("run-old", { qitemId: "qitem-a", claimedAt: taken, events: [state(1, "started"), update(2)] });
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ ok: false, code: "claim_changed" });
+    expect(f.events.run("run-old")).toBeNull();
+    // The new claim's own run is taken.
+    expect((await f.post("run-new", { qitemId: "qitem-a", events: [state(1, "started")] })).status).toBe(200);
+  });
+
+  it("refuses a report that doesn't say which claim it's under", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const unsaid = await f.post("run-a", { qitemId: "qitem-a", claimedAt: undefined, events: [state(1, "started")] });
+    expect(unsaid.status).toBe(400);
+    expect(await unsaid.json()).toMatchObject({ code: "invalid_batch" });
+  });
+
+  it("ends a run whose row is moved to another seat under the same id, at once", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const live = frames(await f.get("run-a", "?replay=none"), 10, 1500);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    f.repo.routeToFallback("qitem-a", OTHER, "the seat is gone");
+    expect((await live).map((e) => [e.event, e.data.outcome ?? e.data.reason])).toEqual([["gap", "not-received"], ["run.outcome", "unknown"]]);
+  });
+});
+
+describe("exec run events: a reader slower than the run", () => {
+  const ask = (seq: number) => ({ seq, type: "permission.requested", at: NOW, data: { requestId: 7, permissionQitemId: "qitem-ask",
+    toolCall: { title: "secret tool" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } });
+  /** A reader that takes frames only when told to. The stream holds two ahead of it: one taken, one on its way. */
+  function slow(response: Response) {
+    const reader = response.body!.getReader(), decoder = new TextDecoder();
+    return async (count: number) => {
+      const out: Array<{ event: string; data: any }> = [];
+      const deadline = Date.now() + 1000;
+      while (out.length < count) {
+        const next = await Promise.race([reader.read(), new Promise<null>((resolve) => setTimeout(() => resolve(null), Math.max(1, deadline - Date.now())))]);
+        if (!next || next.done) break;
+        const text = decoder.decode(next.value);
+        out.push({ event: /^event: (.*)$/m.exec(text)![1]!, data: JSON.parse(/^data: (.*)$/m.exec(text)![1]!) });
+      }
+      return out;
+    };
+  }
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  for (const [how, query, before, after] of [
+    ["in a replay", "?replay=all", [state(1, "started"), update(2), update(3), update(4), ask(5)], []],
+    ["live", "?replay=none", [state(1, "started")], [update(2), update(3), update(4), ask(5)]],
+  ] as const) {
+    for (const action of ["scrub", "delete"] as const) {
+      it(`isn't sent the tool call of a permission row erased (${action}) before it got there, ${how}`, async () => {
+        const f = fixture(); await f.claimed("qitem-a");
+        await f.repo.create({ qitemId: "qitem-ask", sourceSession: SEAT, destinationSession: OTHER, body: "Synthetic ask", nudge: false });
+        await f.post("run-a", { qitemId: "qitem-a", events: [...before] });
+        const take = slow(await f.get("run-a", query));
+        await settled();
+        if (after.length > 0) await f.post("run-a", { qitemId: "qitem-a", events: [...after] });
+        await settled();
+        await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-ask", action }] }, apply: true, nowIso: NOW });
+        const sent = await take(before.length + after.length - (after.length > 0 ? 1 : 0));
+        const permission = sent.find((e) => e.event === "permission.requested")!;
+        expect(permission.data).toEqual({ runId: "run-a", at: NOW, requestId: 7, permissionQitemId: "qitem-ask" });
+      });
+    }
+  }
+
+  for (const [how, taken] of [["still in its replay", 0], ["between its replay and live events", 4]] as const) {
+    it(`gets no more of a run erased while it's ${how}, only that it was erased`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(3)] });
+      const take = slow(await f.get("run-a"));
+      await settled();
+      await f.post("run-a", { qitemId: "qitem-a", events: [4, 5, 6, 7, 8, 9].map((seq) => update(seq)) });
+      expect((await take(taken)).length).toBe(taken);
+      await settled();
+      await eraseQueue(f.db, { scope: { kind: "ids", entries: [{ qitemId: "qitem-a", action: "scrub" }] }, apply: true, nowIso: NOW });
+      const rest = await take(10);
+      expect(rest.at(-1)).toMatchObject({ event: "gap", data: { reason: "erased" } });
+      // Only what was already on its way when it was erased.
+      expect(rest.length - 1).toBeLessThanOrEqual(2);
+    });
+  }
+});
+
+describe("exec run events: the sweep's batch size", () => {
+  it("removes at most the sweep's batch of runs at a time", async () => {
+    const f = fixture();
+    for (const n of [1, 2, 3]) {
+      await f.claimed(`qitem-${n}`);
+      await f.post(`run-${n}`, { qitemId: `qitem-${n}`, events: [{ seq: 1, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    }
+    f.db.prepare("UPDATE exec_runs SET ended_at = ?").run(new Date(Date.parse(NOW) - 40 * 86_400_000).toISOString());
+    const summary = await runQueueRetentionSweep(f.db, { nowIso: NOW, execRunEventsRetentionDays: 30, batchSize: 1, maxBatchesPerTable: 2 });
+    expect(summary.execRunsDeleted).toBe(2);
   });
 });
 

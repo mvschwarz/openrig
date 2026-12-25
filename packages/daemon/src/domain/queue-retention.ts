@@ -848,7 +848,8 @@ export async function runQueueRetentionSweep(
   }
 
   for (let i = 0; i < maxBatches; i++) {
-    const removed = pruneExecRunEvents(db, opts.nowIso, opts.execRunEventsRetentionDays ?? RETENTION_DEFAULTS.execRunEventsRetentionDays);
+    const removed = pruneExecRunEvents(db, opts.nowIso, opts.execRunEventsRetentionDays ?? RETENTION_DEFAULTS.execRunEventsRetentionDays,
+      opts.batchSize ?? RETENTION_DEFAULTS.batchSize);
     if (removed === 0) break;
     summary.execRunsDeleted += removed;
     await yieldToLoop();

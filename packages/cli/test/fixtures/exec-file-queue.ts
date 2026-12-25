@@ -23,7 +23,7 @@ export function fileQueue(file: string): AcpQueue {
       if (!row) throw new Error(`queue show ${id} returned HTTP 404`);
       return { ...row };
     },
-    claim: async (id) => change((rows) => { rows[id]!.state = "in-progress"; }),
+    claim: async (id) => change((rows) => { rows[id]!.state = "in-progress"; rows[id]!.claimedAt = new Date().toISOString(); }),
     update: async (id, update) => change((rows) => {
       rows[id]!.notes.push(update.note);
       if (update.state) rows[id]!.state = update.state;

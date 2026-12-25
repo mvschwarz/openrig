@@ -242,7 +242,9 @@ POST /api/apps/v1/credentials
   depend on a run being linked to a human question. It covers every run whose row is in a named rig:
   - other people's and other apps' runs in that rig, not only the actors';
   - earlier runs still retained, including ones from before the credential was issued;
-  - a rig removed and recreated under the same name, whose runs it reads like the old rig's.
+  - a rig removed and recreated under the same name, whose runs it reads like the old rig's;
+  - a run whose row was moved into the rig under the same id (a fallback or a seat move). The run ends when its row
+    moves, and what it recorded is read with the new rig's grant, no longer with the old one's.
 
   Revoke the credential to end it.
 - A credential issued for `human-answer` alone, or before grants were stored, is exactly as it was. A `run-read`-only
