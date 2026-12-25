@@ -74,6 +74,20 @@ describe("long human asks (#897)", () => {
     expect(onPosted).toHaveBeenCalledOnce();
   });
 
+  it("delivers four full questions whose thens would overflow the primary, labels only, with a long brief in the thread", async () => {
+    const posts: Post[] = [];
+    const questions = ["q1", "q2", "q3", "q4"].map((id) => ({ id, question: `${id} `.padEnd(100, "x"),
+      options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o} `.padEnd(75, "l"), then: `${id}${o} `.padEnd(160, "t") })) }));
+    const deliver = subsystemSlackDeliver({ ...stores("then"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });
+    expect(await deliver(decision("then", { body: longBody, humanQuestions: questions }))).toEqual({ ok: true });
+    for (const p of posts) {
+      expect(p.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+      for (const b of p.blocks) if (b.text) expect(b.text.text.length).toBeLessThanOrEqual(SLACK_SECTION_CAP);
+    }
+    expect(posts[0]!.blocks.filter((b) => b.type === "actions")).toHaveLength(4);
+    expect(posts[0]!.text).toContain(`• ${"q4d ".padEnd(75, "l")}`);
+  });
+
   it("leaves a brief that fits exactly as before: one message, no thread", async () => {
     const posts: Post[] = [];
     const deliver = subsystemSlackDeliver({ ...stores("short"), botToken: "synthetic", channel: "C", sourceLabel: "fixture", fetchImpl: recorder(posts) });

@@ -411,4 +411,35 @@ describe("an option's then: one line on what happens next, beside its label", ()
     const message = buildOutboundMessage({ qitemId: "q-then-shared", summary: "Refunds", body: "Pick one.", sharedChannel: true, humanQuestions: refund(true) }, { sourceLabel: "test" });
     expect(sections(message.blocks).join("\n")).toContain("• Move to 14 days: Support updates the help page");
   });
+
+  // The longest valid thens, escaped: 160 "&" become 800 units each, so one question's four lines exceed one section.
+  const amps = (shared = false) => ({ qitemId: "q-then-amps", summary: "Pick", body: "Pick one.", sharedChannel: shared, humanQuestions: [{ id: "q1", question: "Which?",
+    options: ["a", "b", "c", "d"].map((id) => ({ id, label: `Option ${id}`, then: "&".repeat(160) })) }] });
+
+  for (const shared of [false, true]) {
+    it(`options whose thens outgrow one section are listed across several, whole lines only${shared ? " (shared channel)" : ""}`, () => {
+      const message = buildOutboundMessage(amps(shared), { sourceLabel: "test" });
+      const lists = sections(message.blocks).filter((t) => t.startsWith("• "));
+      expect(lists.length).toBe(2);
+      for (const t of lists) expect(t.length).toBeLessThanOrEqual(SLACK_SECTION_CAP);
+      const lines = lists.join("\n").split("\n");
+      expect(lines).toEqual(["a", "b", "c", "d"].map((id) => `• Option ${id}: ${"&amp;".repeat(160)}`));
+      expect(message.text).toContain(lines.join("\n"));
+      expect(message.text.length).toBeLessThanOrEqual(SLACK_TEXT_CAP);
+    });
+  }
+
+  // Four questions at a valid size: each question and its list fit, but with every then the complete text is over budget.
+  const full = (then: boolean) => ({ qitemId: "q-then-full", summary: "Pick", body: "Pick one.", humanQuestions: ["q1", "q2", "q3", "q4"].map((id) => ({
+    id, question: `${id} `.padEnd(100, "x"),
+    options: ["a", "b", "c", "d"].map((o) => ({ id: o, label: `${id}${o} `.padEnd(75, "l"), ...(then ? { then: `${id}${o} `.padEnd(160, "t") } : {}) })),
+  })) });
+
+  it("when the thens would push the message over its complete budget, it is sent as it would be without them", () => {
+    const plain = buildOutboundMessage(full(false), { sourceLabel: "test" });
+    const message = buildOutboundMessage(full(true), { sourceLabel: "test" });
+    expect(message).toEqual(plain);
+    expect(message.text).toContain(`• ${"q4d ".padEnd(75, "l")}`);
+    expect(message.text).not.toContain("tttt");
+  });
 });
