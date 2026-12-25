@@ -2,7 +2,6 @@
 // on a mission with nothing started (taught once on this browser, then folded), and progress in plain words. Text invented.
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { toHtml } from "./browser/tpl-string.mjs";
 import * as plan from "../web/places/work/plan.mjs";
 import { levelLine } from "../web/places/work/live-work.mjs";
@@ -70,6 +69,18 @@ test("a mission whose slices are all planned (none started, none done) gets the 
   });
 });
 
+test("a paired machine's mission whose execution view Core couldn't supply keeps its notice; it is never taught as new", () => {
+  // Unknown is never "not started": with no view and Core's reason for it, the page says that reason, not "tell your Advisor".
+  const why = "This mission's diagram is on Mac mini and can't be shown here yet.";
+  const away = { mission: { ...scaffold, executionWhy: why }, slices: [] };
+  assert.equal(plan.missionUnstarted(away), false);
+  withStorage(memory(), () => {
+    const h = page(away);
+    assert.ok(text(h).includes(why), "the paired-machine notice is gone");
+    assert.ok(!text(h).includes(NEW_WORDS), "the new-mission lesson replaced the notice");
+  });
+});
+
 test("a mission Core's execution view shows underway is not new, even while its slice rows still read Planned", () => {
   // Work not tied to a slice yet: the slice rows say Planned, but the execution view has work now (or a slice done).
   const planned = [{ key: "01-a", title: "First issue" }, { key: "02-b", title: "Second issue" }];
@@ -92,9 +103,6 @@ test("progress in plain words: '<done> of <total> slices done', then working and
   assert.equal(plan.EXEC_WORDS.progressLine({ ...x, complete: 1, working: 1 }), "1 of 3 slices done · 1 working");
   assert.equal(plan.EXEC_WORDS.progressLine({ ...x, waiting: 2 }), "0 of 3 slices done · 2 waiting");
   assert.equal(plan.EXEC_WORDS.progressLine({ ...x, working: 1, waiting: 2 }), "0 of 3 slices done · 1 working · 2 waiting");
-  // The cell says the count once: the bar, then this line (it said "1 of 5 [bar] 1 of 5 slices done").
-  const src = fs.readFileSync(new URL("../web/places/work/plan.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(src, /<b>\$\{x\.complete\} of \$\{x\.total\}<\/b>/, "the Progress cell repeats its count before the bar");
 });
 
 test("How the work runs says what Core recorded in plain words, and nothing for what it didn't", () => {
@@ -111,6 +119,8 @@ test("How the work runs says what Core recorded in plain words, and nothing for 
   const h = toHtml(plan.executionHtml({ mission: { id: "m", execution: one }, slices: [{ key: "01-a", id: "M.1", title: "First" }] }, ctx));
   assert.doesNotMatch(h, /eligibility|in this read|declared/);
   assert.match(text(h), /Now Nothing in progress right now\. Next First/);
+  // The Progress cell says the count once, as rendered: the bar, then "0 of 1 slices done" (it said "1 of 5 [bar] 1 of 5 slices done").
+  assert.equal(text(h).split("0 of 1").length - 1, 1, `the Progress cell repeats its count: ${text(h)}`);
   // Nothing next: every slice done; the work in progress; or nothing lined up.
   const done = reduceExecution({ q4_ladder: [ladder("01-a", "M.1", "closed", "closed")], q2_sequencing: [seq("01-a", "M.1")] });
   assert.equal(done.next, null); assert.equal(done.nextWhy, "Every slice is done.");
