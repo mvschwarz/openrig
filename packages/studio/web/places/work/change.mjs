@@ -1,3 +1,4 @@
+// @ts-check
 // A change, opened in Studio (Work › Change, and the one drawer beside any page): the files and lines a code result's commits changed,
 // read from a checkout on this machine by /api/places/change (server/places/lib/change.mjs). A change that can't be read here says why
 // in words, with its forge link when there is one.
