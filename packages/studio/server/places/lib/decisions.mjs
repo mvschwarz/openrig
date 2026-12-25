@@ -61,7 +61,9 @@ export function cachedCites(daemon, entry, d) {
 export function derive(items) {
   const byId = new Map(items.map((x) => [x.rec.id, x]));
   const replacedBy = new Map();
-  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
+  // The first replacement written stands (the Change route archives a later rival written at the same moment), so a rival never
+  // becomes its successor, whatever order the rest are in.
+  for (const x of items) if (x.rec.replaces && byId.has(x.rec.replaces) && !replacedBy.has(x.rec.replaces)) replacedBy.set(x.rec.replaces, x.rec.id);
   const out = new Map();
   for (const x of items) {
     const next = replacedBy.get(x.rec.id) ?? null;
@@ -180,9 +182,11 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
     // work, not the one that handed it on, is told; work done under the old version came with it.
     let q = cited, one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
     // Core lays the successors over a handed-on row (GET /api/queue/:id `successors`; its handedOffTo and closureTarget name a seat).
-    for (let hop = 0; hop < 8 && one.status === 200 && (one.body?.state === "handed-off" || (one.body?.state === "done" && one.body?.closureReason === "handed_off_to")); hop++) {
+    // A row superseded by another (canceled, or closed, with closure reason superseded) is followed the same way to its replacement.
+    const onward = (b) => b?.state === "handed-off" || (b?.state === "done" && b?.closureReason === "handed_off_to") || b?.closureReason === "superseded";
+    for (let hop = 0; hop < 8 && one.status === 200 && onward(one.body); hop++) {
       const succ = (Array.isArray(one.body.successors) ? one.body.successors : []).filter((x) => typeof x?.qitemId === "string" && QITEM.test(x.qitemId));
-      const next = (succ.find((x) => ["pending", "in-progress", "blocked"].includes(x.state)) ?? succ.find((x) => x.state === "handed-off" || x.state === "done"))?.qitemId;
+      const next = (succ.find((x) => ["pending", "in-progress", "blocked"].includes(x.state)) ?? succ.find((x) => ["handed-off", "done", "canceled"].includes(x.state)))?.qitemId;
       if (!next) break;
       q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
     }

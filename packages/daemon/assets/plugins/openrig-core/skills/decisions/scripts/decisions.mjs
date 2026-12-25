@@ -33,7 +33,10 @@ export function readAll(run = rig, incomplete = null) {
     after = list.at(-1)?.streamSortKey; if (!after) { full = true; break; }
   }
   if (!full) incomplete?.push(`Only the first ${PAGES * PAGE} decision records were read; newer ones aren't listed here (Studio's Work › Decisions has them all).`);
-  const replacedBy = new Map(items.filter((d) => d.replaces).map((d) => [d.replaces, d.id]));
+  // The first replacement written stands, as Studio's writer decides it: two Changes at once each write one, and the later rival is
+  // archived again. So a later record replacing the same decision is never its successor.
+  const replacedBy = new Map();
+  for (const d of items) if (d.replaces && !replacedBy.has(d.replaces)) replacedBy.set(d.replaces, d.id);
   return items.map((d) => ({ ...d, status: replacedBy.has(d.id) ? "changed" : d.archivedAt ? "retired" : "active", ...(replacedBy.has(d.id) ? { replacedBy: replacedBy.get(d.id) } : {}) }));
 }
 
@@ -99,17 +102,23 @@ export function askedOnly(all, out, session) {
 }
 
 /** The rows each active decision is cited on (`rig stream act <id> --work <row>`), as `rig stream show` reports them: id → Set of rows.
- *  Read for the active one-time decisions only (a Standing one reaches the work through its area anyway), at most CITE_READS of them,
- *  newest first; past that, or on a failed read, `incomplete` says so. */
+ *  Every citation comes from the stream's whole history (`outcome.citations`): its `readers` keep each seat's newest action only, so a
+ *  seat that cited one decision on two rows shows one there. A `rig` that reports no citations is read through its readers, and
+ *  `incomplete` says an earlier row may be missing. Read for the active one-time decisions only (a Standing one reaches the work through
+ *  its area anyway), at most CITE_READS of them, newest first; past that, or on a failed read, `incomplete` says so. */
 export function citesOf(all, run = rig, incomplete = null) {
   const out = new Map();
+  let oldCli = false;
   const want = all.filter((d) => d.status === "active" && d.kind === "one-time").sort((a, b) => String(b.at).localeCompare(String(a.at)));
   if (want.length > CITE_READS) incomplete?.push(`Where decisions are cited was read for the newest ${CITE_READS} one-time decisions only.`);
   for (const d of want.slice(0, CITE_READS)) {
     try {
-      const readers = run(["stream", "show", d.id, "--json"])?.outcome?.readers;
+      const outcome = run(["stream", "show", d.id, "--json"])?.outcome;
+      if (Array.isArray(outcome?.citations)) { out.set(d.id, new Set(outcome.citations.filter((x) => x?.work).map((x) => String(x.work)))); continue; }
+      const readers = outcome?.readers;
       if (!Array.isArray(readers)) { incomplete?.push(`Where ${d.id} is cited couldn't be read.`); continue; }
       out.set(d.id, new Set(readers.filter((x) => x?.action === "act" && x.work).map((x) => String(x.work))));
+      if (!oldCli) { oldCli = true; incomplete?.push("This rig reports only each seat's newest citation, so a row a seat cited a decision on earlier may be missing (a newer rig reports them all)."); }
     } catch { incomplete?.push(`Where ${d.id} is cited couldn't be read.`); }
   }
   return out;
@@ -136,7 +145,9 @@ function main(argv) {
     const incomplete = [], d = readAll(rig, incomplete).find((x) => x.id === args[1]);
     if (!d && incomplete.length) { console.error(`No decision ${args[1]} among those read. ${incomplete.join(" ")}`); process.exit(1); }
     if (!d) { console.error(`No decision ${args[1]}.`); process.exit(1); }
-    if (json) { console.log(JSON.stringify(d, null, 2)); return; }
+    // A read that stopped short may have missed the record that changed this one, so its status may be out of date: said, never hidden.
+    if (json) { console.log(JSON.stringify({ ...d, incomplete }, null, 2)); return; }
+    if (incomplete.length) console.log(`Incomplete: its status may be out of date.\n${incomplete.map((x) => `- ${x}`).join("\n")}\n`);
     console.log(showText(d));
     return;
   }
@@ -144,13 +155,18 @@ function main(argv) {
     if (!args[1] || !args[2]) { console.error("cite <decision id> <your queue row>"); process.exit(2); }
     // Cite only a decision that's still in force: one changed or retired meanwhile would be cited after its notice went out, and the
     // row would never hear of it.
-    let d = null; try { d = readAll().find((x) => x.id === args[1]); } catch { /* unread: cite as asked */ }
+    // When its status can't be confirmed (the read failed or stopped short, or it isn't among those read), it's cited as asked and the
+    // output says so: an unknown never stops the work.
+    let d = null, unsure = "";
+    try { const inc = []; d = readAll(rig, inc).find((x) => x.id === args[1]) ?? null; unsure = !d ? "it isn't among the decisions read" : inc.length ? "the decisions read stopped short" : ""; }
+    catch (e) { unsure = `the decisions couldn't be read: ${String(e?.stderr || e?.message || e).trim().split("\n")[0]}`; }
     if (d?.status === "changed") { console.error(`${args[1]} was changed: read ${d.replacedBy} (node decisions.mjs show ${d.replacedBy}) and cite that if it applies. Nothing was cited.`); process.exit(1); }
     if (d?.status === "retired") { console.error(`${args[1]} was retired: agents no longer follow it. Nothing was cited.`); process.exit(1); }
     // Many rows cite one decision, so the stream's "other work is already linked" advice doesn't apply: only the outcome is printed.
     try { execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (e) { console.error(`Couldn't cite ${args[1]} on ${args[2]}: ${String(e?.stderr || e?.message || e).trim()}`); process.exit(1); }
-    console.log(`Cited ${args[1]} on ${args[2]}.`);
+    console.log(unsure ? `Cited ${args[1]} on ${args[2]}; its current status couldn't be confirmed (${unsure}), so check \`node decisions.mjs show ${args[1]}\` later.`
+      : `Cited ${args[1]} on ${args[2]}.`);
     return;
   }
   let me;

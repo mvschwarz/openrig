@@ -31,3 +31,27 @@ test("a cited row handed on since: its open successor's owner is told, once, and
   assert.match(notices[1].body, /Your open row qitem-d \("Classes page"\) cited it\./);
   assert.deepEqual(r, { told: 2, missed: 0 });
 });
+
+test("a cited row superseded since (canceled, closure reason superseded): its open replacement's owner is told", async () => {
+  const { d, posts } = fakeDaemon({
+    "qitem-a": { state: "canceled", closureReason: "superseded", closureTarget: "qitem-b", destinationSession: "dev-build@bakery", summary: "Booking page",
+      successors: [{ qitemId: "qitem-b", destinationSession: "dev-build@bakery", state: "in-progress", via: "closureTarget" }] },
+    "qitem-b": { state: "in-progress", destinationSession: "dev-build@bakery", summary: "Booking page, again" },
+  });
+  const r = await noticeCiters(d, [{ qitemId: "qitem-a" }], "Pages: one file.", "owner@external", "op", "Decision changed: Pages");
+  const notices = posts.filter((p) => p.path === "/api/queue/create").map((p) => p.body);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /Your open row qitem-b \("Booking page, again"\) carries work handed on from qitem-a, which cited it\./);
+  assert.deepEqual(r, { told: 1, missed: 0 });
+});
+
+// Two Changes at once each write a replacement; the Change route keeps the first written and archives the rival. Its status read agrees.
+import { derive } from "../server/places/lib/decisions.mjs";
+import { parse, format } from "../server/places/lib/decision-record.mjs";
+test("the first replacement written stands: a later rival is never the successor", () => {
+  const r = (id, o = {}) => parse(format({ id, title: "CI: x", decision: "x", kind: "standing", "decided-by": "Maya", at: "2026-11-23T05:00:00.000Z", project: "p", ...o })).rec;
+  const old = r("decision-20261123-0400-ci"), first = r("decision-20261123-0500-ci", { replaces: old.id }), rival = r("decision-20261123-0501-ci", { replaces: old.id });
+  const map = derive([{ rec: old, archivedAt: "x" }, { rec: first, archivedAt: null }, { rec: rival, archivedAt: "y" }]);
+  assert.equal(map.get(old.id).replacedBy, first.id);
+  assert.equal(map.get(rival.id).status, "retired");
+});

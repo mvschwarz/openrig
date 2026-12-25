@@ -6,12 +6,15 @@ import { readAll, myWork, forWork, citesOf, covers, askedOnly, reachWords, showT
 
 const rec = (o) => ({ schema: "openrig.decision/v1", title: "T", decision: "D", kind: "standing", decidedBy: { name: "Maya" }, at: "2026-11-23T04:41:00.000Z", scope: {}, ...o });
 const item = (r, archivedAt = null) => ({ streamItemId: r.id, streamSortKey: r.id, body: JSON.stringify(r), archivedAt });
-function fakeRig({ items, me, shows = {}, list = null, cites = {} }) {
+function fakeRig({ items, me, shows = {}, list = null, cites = {}, oldCli = false }) {
   return (args) => {
     if (args[0] === "stream" && args[1] === "list") return typeof items === "function" ? items(args) : items;
     if (args[0] === "stream" && args[1] === "show") {
       if (cites[args[2]] === "fail") throw new Error("unreadable");
-      return { streamItemId: args[2], outcome: { readers: (cites[args[2]] ?? []).map((work) => ({ reader: "x@r", action: "act", work })) } };
+      // As Core's CLI: readers keep each seat's newest action; citations (a newer CLI) every row from the whole history.
+      const rows = cites[args[2]] ?? [], readers = rows.length ? [{ reader: "x@r", action: "act", work: rows.at(-1) }] : [];
+      return { streamItemId: args[2], outcome: { readers: oldCli ? rows.map((work) => ({ reader: "x@r", action: "act", work })) : readers,
+        ...(oldCli ? {} : { citations: rows.map((work) => ({ reader: "x@r", work })) }) } };
     }
     if (args[0] === "queue" && args[1] === "whoami") return me;
     if (args[0] === "queue" && args[1] === "list") {
@@ -210,8 +213,10 @@ test("cite prints only its outcome; outside a seat the script says so in one lin
     const fake = path.join(tmp, "rig");
     fs.writeFileSync(fake, `#!/bin/sh\ncase "$1 $2" in\n  "stream act") echo 'Other work is already linked to this item. Consider joining it.' ;;\n  "queue whoami") echo 'session required' >&2; exit 2 ;;\nesac\n`, { mode: 0o755 });
     const env = { ...process.env, RIG_BIN: fake };
+    // This fake can't list decisions, so the status isn't confirmed: cited anyway, and said so (an unknown never stops the work).
     const out = execFileSync(process.execPath, [src, "cite", "decision-20261123-0910-db", "qitem-w"], { encoding: "utf8", env });
-    assert.equal(out.trim(), "Cited decision-20261123-0910-db on qitem-w.");
+    assert.match(out.trim(), /^Cited decision-20261123-0910-db on qitem-w; its current status couldn't be confirmed \(the decisions couldn't be read: .*\), so check `node decisions\.mjs show decision-20261123-0910-db` later\.$/);
+    assert.doesNotMatch(out, /Other work is already linked/);
     let err = "";
     try { execFileSync(process.execPath, [src], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }); } catch (e) { err = String(e.stderr); }
     assert.match(err, /^Your seat couldn't be read \(rig queue whoami\): .*Run this from an agent seat\.\n$/);
@@ -235,5 +240,43 @@ test("cite refuses a changed or retired decision, naming what replaced it", () =
     assert.match(run("decision-20261123-0910-a").err, /was changed: read decision-20261123-0911-b .*Nothing was cited\./);
     assert.match(run("decision-20261123-0912-c").err, /was retired: .*Nothing was cited\./);
     assert.equal(run("decision-20261123-0911-b").out.trim(), "Cited decision-20261123-0911-b on qitem-w.");
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+// One seat citing a one-time decision on two rows: both rows count (the stream's readers keep the seat's newest action only). An older
+// rig that reports no citations is read through its readers, and the list says an earlier row may be missing.
+test("a decision one seat cited on two rows is each row's own; an older rig says an earlier row may be missing", () => {
+  const all = readAll(fakeRig({ items: [item(NOTES)] }));
+  const both = citesOf(all, fakeRig({ items: [item(NOTES)], cites: { [NOTES.id]: ["qitem-a", "qitem-b"] } }), []);
+  assert.deepEqual([...both.get(NOTES.id)], ["qitem-a", "qitem-b"]);
+  const inc = [];
+  citesOf(all, fakeRig({ items: [item(NOTES)], cites: { [NOTES.id]: ["qitem-a"] }, oldCli: true }), inc);
+  assert.equal(inc.length, 1); assert.match(inc[0], /only each seat's newest citation/);
+});
+
+// Two Changes at once each write a replacement; Studio's writer keeps the first and archives the later rival. The reader agrees.
+test("the first replacement written stands; a later rival is never the successor", () => {
+  const RIVAL = rec({ id: "decision-20261123-0501-ci", title: "CI: CircleCI", scope: { project: "importer" }, replaces: OLD.id });
+  const all = readAll(fakeRig({ items: [item(OLD, "x"), item(NEW), item(RIVAL, "2026-11-23 05:02:00")] }));
+  assert.equal(all.find((d) => d.id === OLD.id).replacedBy, NEW.id);
+  assert.equal(all.find((d) => d.id === RIVAL.id).status, "retired");
+});
+
+// show after a read that stopped short: the decision prints, under a note that its status may be out of date; --json carries it too.
+test("show after an incomplete read says its status may be out of date, in text and in --json", () => {
+  const src = fileURLToPath(new URL("../../daemon/assets/plugins/openrig-core/skills/decisions/scripts/decisions.mjs", import.meta.url));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "decisions-show-"));
+  try {
+    // Every page is full (200 records), so the read stops at its page limit.
+    const page = JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ ...item(NOTES), streamSortKey: `k${i}` })));
+    fs.writeFileSync(path.join(tmp, "page.json"), page);
+    const fake = path.join(tmp, "rig");
+    fs.writeFileSync(fake, `#!/bin/sh\ncat "${path.join(tmp, "page.json")}"\n`, { mode: 0o755 });
+    const env = { ...process.env, RIG_BIN: fake };
+    const out = execFileSync(process.execPath, [src, "show", NOTES.id], { encoding: "utf8", env });
+    assert.match(out, /^Incomplete: its status may be out of date\.\n- Only the first 10000 decision records were read/);
+    assert.match(out, /v0\.4 release notes: publish/);
+    const j = JSON.parse(execFileSync(process.execPath, [src, "show", NOTES.id, "--json"], { encoding: "utf8", env }));
+    assert.equal(j.id, NOTES.id); assert.equal(j.incomplete.length, 1);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

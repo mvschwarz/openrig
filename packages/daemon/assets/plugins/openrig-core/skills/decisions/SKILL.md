@@ -63,7 +63,8 @@ The person can change or retire any decision. For each of your open rows that ci
 you did on that row against it, follow the new version from then on (cite the new id), say on that row what you changed, then close
 the notice. A changed decision's old id no longer applies.
 
-`cite` cites only a decision still in force: for a changed one it names the new id to read instead. A notice can still miss you,
+`cite` cites only a decision still in force: for a changed one it names the new id to read instead. When it can't confirm the
+decision's status (the decisions couldn't all be read), it cites it anyway and says so; check it with `show` later. A notice can still miss you,
 say if the person changed the decision just as you cited it, or the notice couldn't be delivered. So before you act on a decision
 again later, run the list or `show` it: a changed decision says what replaced it.
 
