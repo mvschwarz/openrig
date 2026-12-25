@@ -56,8 +56,8 @@ export const pickTiming = { settleMs: 700 };
 // An open card's A, a closed card's option and a To-do's Done hold their answer undoMs (Decide, decideHoldMs), saying "Answering in 5 s · Undo", before it sends:
 // Core can't reopen an answered ask. The holds
 // live here, by item key, not in main(): moving within Studio (another card, the list, a chip, Later, another place) aborts main()'s signal
-// but never cancels a hold, so triage (A, then the next card) keeps it; only Undo cancels. Reloading or closing the page drops it with the
-// page's timers, and nothing is sent.
+// but never cancels a hold, so triage (A, then the next card) keeps it; only Undo cancels. Reloading or closing the page sends it at once
+// (flushHolds, on pagehide, as a keepalive request), so leaving gives up only the countdown, never the answer.
 /** @type {Map<string, { until: number, words: (s: number) => string, send: () => unknown, timer: any, tick: any }>} */
 const holds = new Map();
 /** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
