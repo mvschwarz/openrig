@@ -130,6 +130,34 @@ describe("workflow acceptance proof subject (advisory)", () => {
     expect(await f.project(run)).toMatchObject({ instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } });
   });
 
+  it.each(["directory-link", "recorded-path"])("keeps a bound %s inside the recorded mission before reading its ledger", async mode => {
+    const f = fixture(), member = join(f.mission, "work/01-build"), missionPath = join(f.mission, "mission.yaml");
+    fs.mkdirSync(dirname(member), { recursive: true }); fs.renameSync(f.slice, member);
+    f.write(missionPath, { kind: "mission", metadata: { name: "trial", status: "active" },
+      composition: { slices: [{ ref: "work/01-build/slice.yaml", order: 1, active: true }] } });
+    f.write(join(member, "slice.yaml"), { kind: "slice", metadata: { id: "review", status: "active" }, composition: { mission: "../../mission.yaml" },
+      execution: { actor_role: "reviewer", preferred_targets: ["judge@rig"], allowed_exits: ["done"],
+        acceptance: { ...f.acceptance, proof_subject: { ref: f.page, scope: "missing-fallback" } } } });
+    const run = await f.runtime.instantiateLifecycle({ missionPath, operationKey: "mission-boundary", rootObjective: "Review", createdBySession: "owner@rig" });
+    const other = join(f.root, "missions/trial-neighbor/slices/01-build"), ledger = join(other, "proof/judgments");
+    f.write(join(other, "slice.yaml"), { kind: "slice", metadata: { id: "neighbor" } });
+    f.write(join(other, "SPEC.md"), "## Proof contract\n- [ ] An unrelated promise.\n");
+    fs.mkdirSync(ledger, { recursive: true });
+    if (mode === "directory-link") {
+      fs.renameSync(member, join(f.mission, "work/saved-member")); fs.symlinkSync(other, member, "junction");
+    } else {
+      const binding = { ...run.instance.lifecycleBinding, sources: run.compilation.sources.map(source =>
+        source.kind === "slice" ? { ...source, path: join(other, "slice.yaml") } : source) };
+      f.db.prepare("UPDATE workflow_instances SET lifecycle_binding_json = ? WHERE instance_id = ?")
+        .run(JSON.stringify(binding), run.instance.instanceId);
+    }
+    const reads = vi.spyOn(fs, "readdirSync");
+    const inspected = f.runtime.inspect(run.instance.instanceId).frontier[0]!.proofSubject, projected = await f.project(run);
+    expect({ inspected, projected }).toMatchObject({ inspected: { state: "unknown", judgment: null },
+      projected: { instance: { status: "completed" }, proofSubject: { state: "unknown", judgment: null } } });
+    expect(reads.mock.calls.some(([file]) => file === ledger)).toBe(false);
+  });
+
   it("refreshes coverage on an absorbed waiting replay without another trail row", async () => {
     const f = fixture(); f.judge(); const run = await f.start();
     await f.project(run, "waiting"); f.write(f.page, "changed while waiting");
