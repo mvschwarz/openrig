@@ -1506,11 +1506,20 @@ async function answer(c, body, { daemon, json, res }) {
     ...(saved?.ok ? { decision: { id: saved.id, title: saved.decision.title } } : saved ? { decisionWhy: saved.why } : {}),
     ...(next ? { next: { ...next, machineName: machinesPlace.names(daemon).get(machine) ?? null } } : {}) });
 }
+/** Who a Decisions record says decided: the verified actor by id and name; anyone with no person of their own here, by the email they
+ *  signed in with. Behind a door, someone with no person here decides as themselves only: the write goes as the card's person (writerFor),
+ *  but the record never takes that person's id or name, so Decisions never names them or marks it "you" for them.
+ *  @param {any} c @param {unknown} actor @returns {{ actorId: string | null, name: string }} */
+export function decidedBy(c, actor) {
+  if (c.door && !c.verified) return { actorId: null, name: c.actedBy ?? DOOR_SOMEONE };
+  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
+  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((/** @type {any} */ h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  return { actorId: /** @type {any} */ (actorId), name: String(name) };
+}
 async function decide(c, daemon, it, body, actor) {
   const { recordFromAnswer } = await import("./lib/decision-from-answer.mjs");
   // Who decided: the verified actor by name; anyone with no person of their own here, by the email they signed in with.
-  const actorId = typeof actor === "string" && actor.endsWith("@external") ? actor.slice(0, -9) : (c.door ? null : c.person?.entityId) ?? actor;
-  const name = c.actedBy && !c.verified ? c.actedBy : c.who?.people?.find((h) => h.id === actorId)?.name || (actorId === c.person?.entityId ? c.person.name : null) || actorId;
+  const { actorId, name } = decidedBy(c, actor);
   return recordFromAnswer(daemon, { it, choices: body.choices, text: body.text, edit: body.decision, person: { entityId: actorId }, name, actor })
     .catch(() => ({ ok: false, why: "This decision couldn't be saved to Decisions." }));
 }

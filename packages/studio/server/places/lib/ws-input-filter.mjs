@@ -67,6 +67,14 @@ export function wsInputFilter({ allow, onDrop = () => {}, onBad = () => {}, max 
     }
   }
   /** The session ended: from now on nothing goes on, a message still being decided included, whatever the browser is still told. */
-  t.revoke = () => { dead = true; buf = Buffer.alloc(0); msg = null; };
+  t.revoke = () => {
+    dead = true; buf = Buffer.alloc(0); msg = null;
+    // Frames already decided and waiting in the readable side (the upstream was slow to take them) don't go on either: the filter is let
+    // go of its upstream, and what it holds is read and dropped (not destroyed, so the socket's own close stays the host's).
+    t.unpipe();
+    t.removeAllListeners("data");
+    t.on("data", () => {});
+    t.resume();
+  };
   return t;
 }

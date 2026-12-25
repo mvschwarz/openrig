@@ -696,3 +696,34 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
+
+test("behind a door, someone with no person here answers Maya's card with a decision: the record never names Maya or is marked hers", async () => {
+  // Viewing as nobody, so Maya's card is labelled hers (its for), and the write goes as her address: the case the record must not copy.
+  const nobody = { owner: true, entityId: null, people: viewer.people, actorEntityId: null, actorSession: null, actorLocal: false };
+  for (const [visitor, named] of [[nobody, "Someone signed in to this Studio"], [{ ...nobody, admittedEmail: "visitor@example.com" }, "visitor@example.com"]]) {
+    const core = fakeCore(), cfg = cfgOf();
+    const it = (await call(needs, core.d, cfg, { p: "/items" })).body.items.find((i) => i.id === ASK);
+    const r = await call(needs, core.d, cfg, { method: "POST", p: "/answer", who: visitor,
+      body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: `op-door-${named.length}`, viewKey: null, decision: { kind: "standing" } } });
+    assert.equal(r.code, 200, JSON.stringify(r.body));
+    const list = await call(decisions, core.d, cfg, { p: "/" });
+    const rec = list.body.decisions.find((x) => x.id === r.body.decision?.id);
+    assert.ok(rec, JSON.stringify(list.body));
+    assert.notEqual(rec.decidedBy?.entityId, "maya", "never the card's person's id");
+    assert.doesNotMatch(JSON.stringify(rec), /"Maya"|"you"/, "never named Maya, never marked as hers");
+    assert.match(JSON.stringify(rec), new RegExp(named.replace(/[.]/g, "\\.")), "named as who acted");
+  }
+});
+
+test("who a decision record names: behind a door, a visitor with no person is never given the card's person, even when the write goes as them", async () => {
+  const { decidedBy } = await import("../server/places/needs.mjs");
+  const people = [{ id: "maya", name: "Maya" }];
+  // The write goes as Maya's address (her card, answered for her); the record must not copy it.
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: null, person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"),
+    { actorId: null, name: "Someone signed in to this Studio" });
+  assert.deepEqual(decidedBy({ door: true, verified: false, actedBy: "visitor@example.com", person: null, who: { people } }, "maya@external"),
+    { actorId: null, name: "visitor@example.com" });
+  // A verified person behind a door, and the local route, read as before.
+  assert.deepEqual(decidedBy({ door: true, verified: true, actedBy: null, person: null, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+  assert.deepEqual(decidedBy({ door: false, verified: false, actedBy: null, person: { entityId: "maya", name: "Maya" }, who: { people } }, "maya@external"), { actorId: "maya", name: "Maya" });
+});
