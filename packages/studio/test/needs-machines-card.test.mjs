@@ -27,17 +27,17 @@ test("another machine's card says 'on <machine>'; home's doesn't", async () => {
   assert.equal((e.innerHTML.match(/· on laptop/g) ?? []).length, 1, "only the laptop's card names a machine");
 });
 
-test("without conversations, Ask on another machine's card names the agent its note goes to; with them, the lead", async () => {
+test("Ask on another machine's card asks the agent there inside the card, with or without this Studio's conversations (an Ask row there)", async () => {
   const it = itemOf("q-laptop", { machine: "laptop" }), route = { layer: "current", stream: "all", open: keyOf(it) };   // keyed by (machine, id)
   const base = { api: async () => body([it]), href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} }, lead: "lead@team" };
   const desk = el();
   await needs.main(desk, route, { ...base, has: (cap) => cap !== "network" }, signal);
-  // Where no thread can open, the note is never called Ask; it still lands on builder's row.
-  assert.match(desk.innerHTML, /data-focusreply="laptop\/q-laptop"[^>]*>Add a note</, "the note box writes to builder's row on the laptop");
-  assert.match(desk.innerHTML, /Add a note to this request/);
+  // The card's question goes to builder on the laptop as an Ask row (machineask), which needs no conversation here.
+  assert.match(desk.innerHTML, /data-tstart="laptop\/q-laptop"[^>]*>Ask builder</, "builder, by name, inside the card");
   const full = el();
   await needs.main(full, route, { ...base, has: () => true }, signal);
-  assert.match(full.innerHTML, /data-ask="laptop\/q-laptop"[^>]*>Ask lead about this</, "with conversations it opens the lead's");
+  assert.match(full.innerHTML, /data-tstart="laptop\/q-laptop"[^>]*>Ask builder</, "the same with conversations: never this Studio's lead");
+  assert.doesNotMatch(full.innerHTML, /Ask lead about this/);
 });
 
 test("its answer carries its machine; home's answer carries none", async () => {

@@ -124,13 +124,13 @@ test('no Work strip; the header says work keeps moving (· N agents working), on
   assert.doesNotMatch((await draw([itemOf('a')],{},{agents:{agents:[{id:'c@r',state:'idle'}]}})).html,/agents working/,'none working: not said');
 });
 
-test('multi-machine: another machine\'s card keys by <machine>/<id>, is asked through the lead (no in-card thread), and has no path line', async () => {
+test('multi-machine: another machine\'s card keys by <machine>/<id>, is asked inside the card (its owner there, card-thread.mjs), and has no path line', async () => {
   const remote = itemOf('qitem-20261123000009-99999999', { machine: 'laptop', path: null });
   const { html } = await draw([remote, itemOf('b')], { open: 'laptop/qitem-20261123000009-99999999' });
   assert.match(html, /data-open="laptop\/qitem-20261123000009-99999999"/);
   assert.match(html, /class="feed focus"/, 'focus works on a remote card too');
-  assert.doesNotMatch(html, /data-tstart="laptop\//, 'home\'s conversations can\'t reach another machine\'s agent');
-  assert.match(html, /data-ask="laptop\/qitem-20261123000009-99999999"/);
+  assert.match(html, new RegExp(`data-tstart="laptop/${remote.id}"`), 'another machine\'s agent is asked inside the card, through an Ask row there');
+  assert.doesNotMatch(html, new RegExp(`data-ask="laptop/${remote.id}"`), 'never a trip to a conversation that can\'t reach it');
   assert.doesNotMatch(html.split('data-open="b"')[0], /Came up through/);
 });
 
@@ -143,11 +143,13 @@ test('two cards, one owner: each answer shows only in the card whose question ca
   assert.deepEqual(threadOf(m,'fee').map((x)=>x.text),['Would waiving the fee cost much?','FEE: no data.','FEE: more.']);
 });
 
-test('who Ask talks to: the owner, else the lead; another machine\'s card keeps the multi-machine route; no lead, no Ask on a desk',async()=>{
+test('who Ask talks to: the owner, else the lead; another machine\'s card asks its owner there, else that machine\'s Advisor; no lead, no Ask on a desk',async()=>{
   const lead={kind:'agent',name:'lead',address:'lead@team'},impl={kind:'agent',name:'impl',address:'impl@team'};
   assert.deepEqual(askeeOf({assignee:{kind:'you'},from:{kind:'person',name:'Sam'}},'pay-lead@payrig'),{kind:'agent',name:'pay-lead',address:'pay-lead@payrig'});
   assert.equal(askeeOf({assignee:impl,asker:lead},'pay-lead@payrig'),impl,'an owner is asked first');
-  assert.equal(askeeOf({machine:'laptop',asker:lead},'pay-lead@payrig'),null,'another machine: through the lead\'s conversation, as for multi-machine');
+  assert.deepEqual(askeeOf({machine:'laptop',asker:lead},'pay-lead@payrig'),{...lead,machine:'laptop'},'another machine: its own agent, asked there (never this Studio\'s lead)');
+  assert.deepEqual(askeeOf({machine:'laptop',assignee:impl,asker:lead},null),{...impl,machine:'laptop'},'the owner there first');
+  assert.deepEqual(askeeOf({machine:'laptop',from:{kind:'person'}},null),{kind:'agent',name:'Advisor · laptop',address:'advisor-lead@kernel',machine:'laptop'},'no agent on it: that machine\'s Advisor');
   assert.equal(askeeOf({from:{kind:'person'}},null),null);
   const noOwnerItem=itemOf('c',{asker:null,from:{kind:'unknown',address:'operator@payrig'}});
   assert.match((await draw([noOwnerItem],{open:'c'},{has:(k)=>k!=='network',lead:'pay-lead@payrig'})).html,/data-tstart="c"[^>]*>Ask pay-lead/);

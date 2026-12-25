@@ -1477,7 +1477,9 @@ async function answer(c, body, { daemon, json, res }) {
     // words_need_judging): nothing was recorded or sent.
     if (r.status === 400 && r.body?.reason === "words_need_judging") return json(res, 400, { ok: false, outcome: "refused", why: wordsNeedJudgingWhy(whoName(it.asker)) });
     // A refusal after an earlier question was taken still changed the item, so it says so (and the served read is dropped).
-    if (r.status >= 400) return json(res, r.status === 403 ? 403 : 400, { ok: false, outcome: "refused", why: (last ? "Part of your answer was recorded; the rest wasn't taken: " : "") + (why(r.body) ?? "OpenRig didn't take that answer."), ...(last ? { partlySent: true } : {}) });
+    // unknownPerson: that machine doesn't know who answered (Core's answer_not_recorded there), so the page can say it on its other cards
+    // before anyone chooses.
+    if (r.status >= 400) return json(res, r.status === 403 ? 403 : 400, { ok: false, outcome: "refused", ...(machine && r.body?.error === "answer_not_recorded" && r.body?.reason !== "words_need_judging" ? { unknownPerson: true } : {}), why: (last ? "Part of your answer was recorded; the rest wasn't taken: " : "") + (why(r.body) ?? "OpenRig didn't take that answer."), ...(last ? { partlySent: true } : {}) });
     last = r.body;
     // A partial set changes the item's revision; the next question is answered against the revision Core holds now.
     if (calls.length > 1) { const again = await current(c, daemon, id, machine); if (!again.item) return json(res, 200, { ok: false, outcome: "unknown", why: "Part of the answer was sent; the rest couldn't be checked." }); rev = again.item.revision; }

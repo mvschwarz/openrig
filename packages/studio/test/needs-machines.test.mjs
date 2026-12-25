@@ -475,13 +475,20 @@ test("a code forwarded from the other machine is never the words: answer_not_rec
     return (await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: REMOTE, machine: "laptop", revision: remoteRevision(f.laptop.get(REMOTE)), text: "Merge it", operationId: OP(n) } })).body; };
   const nr = await answer(failed("remote-error", 400, "answer_not_recorded"), 60);
   assert.equal(nr.outcome, "refused");
+  assert.equal(nr.unknownPerson, true, "another machine's answer_not_recorded: its other cards can say so before anyone chooses");
   assert.match(nr.why, /didn't record your answer\. Usually that's because it doesn't know you as a person yet: whoever runs it can add you there with the same id you use here\.$/);
   for (const [code, status, n] of [["qitem_not_found", 404, 61], ["not_an_update", 409, 62], ["decision_revision_changed", 409, 63]]) {
     const r = await answer(failed("remote-error", status, code), n);
+    assert.equal(r.unknownPerson, undefined, `${code}: not about the person`);
     assert.doesNotMatch(JSON.stringify(r), new RegExp(`"why":"${code}"`), code);
     assert.ok(typeof r.why === "string" && !/^[a-z0-9_]+$/.test(r.why), `${code}: ${r.why}`);
   }
   // A sentence from Core still passes through as it was said.
   assert.equal((await answer(failed("remote-error", 400, "Not yours to answer."), 64)).why, "Not yours to answer.");
   assert.equal(MACHINES_WORDS.notRecorded("Maya's laptop").startsWith("Maya's laptop didn't record your answer."), true);
+  // A home card's answer_not_recorded is never another machine's: no unknownPerson.
+  const f = fake(), cfg = cfgOf(), post = f.d.post;
+  f.d.post = async (p, b) => (!b.hostId && b.verb === "answer" ? { status: 400, body: { error: "answer_not_recorded" } } : post(p, b));
+  const home = (await call(f.d, cfg, { method: "POST", p: "answer", body: { viewKey: "maya", id: HOME, revision: "r1", text: "Merge it", operationId: OP(65) } })).body;
+  assert.equal(home.outcome, "refused"); assert.equal(home.unknownPerson, undefined);
 });
