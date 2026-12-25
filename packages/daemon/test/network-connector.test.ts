@@ -1001,12 +1001,32 @@ describe("network connector", () => {
       expect(db.prepare("SELECT binding_id, outcome FROM network_receipts WHERE hub_qitem_id = 'hub-ready-1'").get()).toEqual({ binding_id: b.id, outcome: "done" });
     });
 
+    // The hub erases a request's words at the pickup note (a Slack request's text, say), so it goes at the claim, not with
+    // the binding's next poll up to 30 s later, or never when the answer comes first.
+    it("a local pickup reaches the hub as its pickup note within moments, though the binding's next poll is 30 s away", async () => {
+      const b = bind();
+      hub.add("hub-pickup-1");
+      const s = started();
+      const local = await taken("hub-pickup-1");
+      await vi.waitFor(() => expect(db.prepare("SELECT queued_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-pickup-1'").get()).toMatchObject({ queued_sent_at: expect.any(String) }), PROMPT);
+      expect(Date.parse(s.snapshot().bindings[0]!.nextPassAt!) - Date.now()).toBeGreaterThan(20_000);
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([b.id]);
+      await vi.waitFor(() => expect(hub.items.get("hub-pickup-1")!.notes.at(-1)).toMatch(/^Picked up by the local seat at /), PROMPT);
+      expect(hub.items.get("hub-pickup-1")!.notes.filter((n: string) => n.startsWith("Picked up")).length).toBe(1);
+      // Reported once: the pickup makes nothing due again.
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+    });
+
     it("a handed-on item's result goes back as soon as its successor closes, and the handoff itself isn't a result", async () => {
       bind();
       hub.add("hub-ready-2");
       started();
       const local = await taken("hub-ready-2");
       repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      // The claim's own pickup note goes first; then the handoff makes nothing due.
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-2")!.notes.some((n: string) => n.startsWith("Picked up by the local seat"))).toBe(true), PROMPT);
       const { created } = await repo.handoff({ qitemId: local.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false });
       expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
       expect(networkBindingsReadyAfter(db, created.qitemId)).toEqual([]);
