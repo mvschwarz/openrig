@@ -12,7 +12,12 @@ export const COMPOSER_WORDS = Object.freeze({
   pictureFailed: (/** @type {string} */ why) => why || "The picture didn't reach the agent. Try again.",
   down: "The terminal isn't connected, so nothing was sent.",
   waiting: (/** @type {string} */ n) => `${n} is waiting on a choice. Answer it first (Esc clears it), then send the picture.`,
+  waitingWords: (/** @type {string} */ n) => `${n} is waiting on a choice, so your words weren't sent: Enter would pick an option. Answer it first (Esc clears it), then Send.`,
 });
+
+/** Whether the agent is waiting on a choice in its terminal: the roster's own "waiting" state, or Core's activity reading a prompt
+ *  ("needs-input", which is how a Claude Code permission question arrives; its state stays "running"). */
+export const waitingOnChoice = (/** @type {any} */ a) => a?.state === "waiting" || (a?.about?.activity ?? a?.activity) === "needs-input";
 
 /** The picture types Core takes as they are; anything else (HEIC, a huge PNG) is redrawn as a JPEG first. */
 export const SENDABLE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);

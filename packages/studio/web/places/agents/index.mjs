@@ -26,7 +26,7 @@ import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
 import { termConnection, frameFor, sendKeysOnce, UNSTICK_KEYS } from "./term-socket.mjs";
 import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
-import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture } from "./term-composer.mjs";
+import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
 import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch says so, with Type: honest terminal input
 import { knowsView } from "./knows.mjs";   // the What it knows tab
@@ -868,7 +868,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     if (state.statusLink) { const l = document.createElement("a"); l.className = "lnk"; l.href = ctx.href({ agent: a.id, tab: "term" }); l.textContent = "Open its terminal →"; out.append(" ", l); }
     // Unstick it from here: while it's waiting on a choice, Esc, 1-4 and Interrupt go to its terminal through
     // Type's own socket, so a person on a phone can clear a menu without the terminal. Only where this Studio can type into it.
-    if ((state.statusLink || a.state === "waiting") && a.capabilities?.terminal && !opts.noUnstick) out.append(unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }));
+    if ((state.statusLink || waitingOnChoice(a)) && a.capabilities?.terminal && !opts.noUnstick) out.append(unstickRow(a, ctx, (words) => { state.status = words; state.statusLink = false; out.firstChild && (out.firstChild.textContent = words); }));
   };
   const toFile = (f) => ctx.href({ agent: a.id, tab: "conv", ...(about?.folder ? { folder: `${about.folder.root}:${about.folder.path}`, kind: about.kind, title: about.title } : about ? { about: about.item } : {}), peek: { file: f } });
   // Under Claude's own "Not logged in · Please run /login" (the WHOLE message, isNotSignedInBanner), Studio
@@ -1517,16 +1517,21 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
     const form = el.querySelector("#tcompose"), box = el.querySelector("#tcbox"), said = el.querySelector("#tcsaid");
     const sayC = (w) => { if (said) said.textContent = w; };
     if (form && box) {
-      form.onsubmit = (e) => {
+      // The agent's state now (not from when this view opened): the prompt may have come up since.
+      const fresh = async () => (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((x) => x?.id === a.id) ?? a;
+      form.onsubmit = async (e) => {
         e.preventDefault();
         if (conn.state !== "open") { sayC(COMPOSER_WORDS.down); return; }
+        // Words then Enter at a numbered menu: the menu ignores the words and Enter picks its highlighted option (a permission's "Yes").
+        // While it waits on a choice, the words stay in the box and the choice is answered first (the unstick keys, or the terminal).
+        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waitingWords(a.name)); return; }
         for (const f of sendFrames(box.value)) conn.send(f);
         box.value = ""; sayC("");
       };
       const sendPicture = async (file) => {
         if (!file) return;
         // A path typed into a numbered menu could choose an option: while it waits on a choice, answer that first.
-        if (a.state === "waiting") { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
+        if (waitingOnChoice(await fresh())) { sayC(COMPOSER_WORDS.waiting(a.name)); return; }
         sayC(COMPOSER_WORDS.sendingPicture);
         try {
           const pic = await sendablePicture(file);
