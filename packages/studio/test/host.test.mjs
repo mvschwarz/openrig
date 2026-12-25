@@ -241,7 +241,7 @@ test("Files: a path outside its root is refused before studio-host is asked", as
 
 test("Terminal watches THIS agent's own screen (its key), never another's", async (t) => {
   const log = []; const get = await serve(t, CFG, { boxChat: fakeChat(log) });
-  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null, herdr: null });
+  assert.deepEqual(await (await get("/api/studio/agents/lead%40team/terminal")).json(), { watch: true, type: false, ws: null, session: "lead@team", text: "$ npm test\n✓ 14 passed", geometry: null });   // no herdr: the info route never waits on the Herdr check (#5241)
   assert.equal(log.at(-1).verb, "agent-aaa/curtain");
 });
 

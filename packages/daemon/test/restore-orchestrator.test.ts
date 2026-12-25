@@ -2271,6 +2271,18 @@ describe("RestoreOrchestrator", () => {
       { nodeId: "a", logicalId: "a", status: "resumed" },
       { nodeId: "b", logicalId: "b", status: "left_attached" },
     ])).toBe("partially_restored");
+    // Nor does it make a restore whose every launched seat failed a partial one. One seat that came back does, and so does
+    // a rig with only external seats, where nothing was launched and nothing failed.
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+    ])).toBe("failed");
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+      { nodeId: "c", logicalId: "c", status: "resumed" },
+    ])).toBe("partially_restored");
+    expect(rollupRestoreRigResult([{ nodeId: "b", logicalId: "b", status: "left_attached" }])).toBe("partially_restored");
     expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
@@ -6075,6 +6087,75 @@ describe("RestoreOrchestrator", () => {
       // --fresh is the ONLY deliberate fresh-prime — it bypasses the FR-7 stop-and-ask.
       expect(nodeResult!.status).toBe("fresh-primed");
     }
+  });
+
+  describe("#5224: a tokenless Pi occupant whose own launch named a session file Pi wrote", () => {
+    // Pi wrote its file while the daemon couldn't take the runner's identity, and the runner stopped before announcing
+    // it again: the sessions row has no token, but the seat's runner sidecar names its launch and the written file.
+    function piSeat(opts: { grantSession?: "own" | "other" | "none"; written?: boolean; runtime?: string } = {}) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-written-"));
+      const file = path.join(dir, "2026-12-21T00-00-00-000Z_0197.jsonl");
+      if (opts.written !== false) fs.writeFileSync(file, "first message\n");
+      const rig = rigRepo.createRig("pi-rig");
+      db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-pi", rig.id, "Dev");
+      const node = rigRepo.addNode(rig.id, "dev.pi", { runtime: opts.runtime ?? "pi", podId: "pod-pi" });
+      const earlier = sessionRegistry.registerSession(node.id, "dev-pi@pi-rig");
+      const session = sessionRegistry.registerSession(node.id, "dev-pi@pi-rig");
+      sessionRegistry.updateStatus(earlier.id, "superseded");
+      sessionRegistry.updateStatus(session.id, "running");
+      const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      if ((opts.grantSession ?? "own") !== "none") {
+        db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, run_id, session_id)
+          VALUES ('agrant-pi', ?, ?, 'sha', 'runner-launch', '2026-12-21T00:00:00Z', 'launch-own', ?)`)
+          .run(node.id, generation, opts.grantSession === "other" ? earlier.id : session.id);
+      }
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)").run(node.id, "[]", "[]", "[]", opts.runtime ?? "pi");
+      const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+      sessionRegistry.updateStatus(session.id, "exited");
+      db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+      const launchHarness = vi.fn(async () => ({ ok: true as const, resumeToken: file, resumeType: "pi_session_file" }));
+      const readRunnerSidecar = vi.fn(() => ({ state: { launchId: "launch-own", sessionFile: file } }));
+      const adapter = {
+        runtime: opts.runtime ?? "pi",
+        listInstalled: vi.fn(async () => []),
+        project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+        deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+        checkReady: vi.fn(async () => ({ ready: true })),
+        launchHarness,
+        readRunnerSidecar,
+      };
+      return { dir, file, snap, adapter, launchHarness, readRunnerSidecar, session };
+    }
+
+    it("resumes the written file, though no token was stored", async () => {
+      const s = piSeat();
+      try {
+        const warnings: string[] = [];
+        const result = await createOrchestrator().restore(s.snap.id, { adapters: { pi: s.adapter } });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        warnings.push(...result.result.warnings);
+        expect(result.result.nodes[0]).toMatchObject({ status: "resumed" });
+        expect(s.launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: s.file }));
+        expect(warnings.join("\n")).toContain("no resume token was recorded, but the session file Pi wrote for this occupant is on disk");
+      } finally { fs.rmSync(s.dir, { recursive: true, force: true }); }
+    });
+
+    it.each([
+      ["the sidecar's launch was granted for another session (a replaced occupant)", { grantSession: "other" as const }],
+      ["no run grant ties the sidecar to the session", { grantSession: "none" as const }],
+      ["the named file isn't on disk", { written: false }],
+      ["the seat runs OMP", { runtime: "omp" }],
+    ])("keeps today's stop when %s", async (_why, opts) => {
+      const s = piSeat(opts);
+      try {
+        const result = await createOrchestrator().restore(s.snap.id, { adapters: { [opts.runtime ?? "pi"]: s.adapter } });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.result.nodes[0]).toMatchObject({ status: "awaiting-decision", error: expect.stringContaining("no resume token was captured") });
+        expect(s.launchHarness).not.toHaveBeenCalled();
+      } finally { fs.rmSync(s.dir, { recursive: true, force: true }); }
+    });
   });
 
   it("fresh-primed restore replays snapshot text without a later live override", async () => {
