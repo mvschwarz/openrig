@@ -118,6 +118,25 @@ test("covers: a node and what's under it; a rig-only decision covers its rig", (
   assert.equal(covers({}, { rig: "r" }), false);
 });
 
+// A network's decision reaches the rows that network sent this seat (the connector tags them network:<id>), and no other row.
+test("a network's Standing decision is listed for the work that network sent, never for other work", () => {
+  const NET = rec({ id: "decision-20261225-1002-refund-window", title: "Refund window", decision: "Keep it at 30 days", reason: null, words: null,
+    scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null } });
+  assert.equal(covers({ network: "net_harbor" }, { network: "net_harbor", rig: "bakery" }), true);
+  assert.equal(covers({ network: "net_harbor" }, { network: "net_other", rig: "bakery" }), false);
+  assert.equal(covers({ network: "net_harbor" }, { project: "importer", rig: "bakery" }), false);
+  const run = fakeRig({ items: [item(NET)],
+    me: { session: "dev-build@bakery", asDestination: { recent: [
+      { qitemId: "qitem-net", state: "in-progress", tags: ["network-binding:bind_1", "network:net_harbor"], summary: "Refund question" },
+      { qitemId: "qitem-own", state: "in-progress", tags: ["project:importer"], summary: "Own work" }] } } });
+  const work = myWork(run);
+  assert.deepEqual(work.map((w) => w.scope.network), ["net_harbor", undefined]);
+  const out = forWork(readAll(run), work, citesOf(readAll(run), run));
+  assert.deepEqual(out.map((w) => w.area.map((d) => d.id)), [[NET.id], []]);
+  assert.equal(reachWords(NET.scope), " (this network's work)");
+  assert.equal(appliesTo(NET.scope), "the work this network sends");
+});
+
 // The script runs as a program however it's reached: through a path with a space (a %20 in its URL) or a symlinked folder (Node
 // realpaths the main module, argv[1] isn't). It would print nothing and exit 0 there, which an agent would read as "no decisions".
 // A fake `rig` on RIG_BIN answers, so the run shows the script's own output.

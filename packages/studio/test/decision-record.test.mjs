@@ -93,6 +93,27 @@ test("a decision covers its node and everything under it; a rig-only one covers 
   assert.equal(covers({}, { rig: "greystone" }), false);
 });
 
+// A network's decision (a person said it in their chat; the connector copies the network's record into the stream with scope.network)
+// covers the work that network sent this machine, and nothing else: work from no network, or from another, isn't settled by it.
+test("a network's decision covers that network's work only, and its record keeps the network", () => {
+  const body = JSON.stringify({ schema: SCHEMA, id: "decision-20261225-1002-refund-window", title: "Refund window", decision: "Keep it at 30 days",
+    reason: null, kind: "standing", decidedBy: { name: "Avery", entityId: "con_avery" }, at: "2026-12-25T10:02:00.000Z",
+    scope: { network: "net_harbor" }, source: { network: "net_harbor", via: "chat", app: null }, words: null });
+  const p = parse(body);
+  assert.equal(p.ok, true, p.why);
+  const scope = toApi(p.rec).scope;
+  assert.deepEqual(scope, { network: "net_harbor" });
+  assert.equal(covers(scope, { network: "net_harbor", rig: "greystone" }), true);
+  assert.equal(covers(scope, { network: "net_harbor", project: "importer", rig: "greystone" }), true);
+  assert.equal(covers(scope, { network: "net_other", rig: "greystone" }), false);
+  assert.equal(covers(scope, { rig: "greystone", project: "importer" }), false, "work from no network isn't settled by a network's decision");
+  // A network and a node together: both must hold.
+  assert.equal(covers({ network: "net_harbor", project: "importer" }, { network: "net_harbor", project: "importer" }), true);
+  assert.equal(covers({ network: "net_harbor", project: "importer" }, { project: "importer" }), false);
+  assert.equal(covers({ network: "net_harbor", project: "importer" }, { network: "net_harbor", project: "billing" }), false);
+  assert.equal(validate({ ...base(), network: "not a name" }).ok, false);
+});
+
 // What real agents wrote.
 test("an asker's proposal: on its own line, inline in a one-line body, or a topic the answer completes", async () => {
   const { proposalOf } = await import("../server/places/lib/decision-record.mjs");

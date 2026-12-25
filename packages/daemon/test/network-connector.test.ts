@@ -4755,6 +4755,14 @@ describe("network connector", () => {
       }
     });
 
+    it("tags the work it takes with its network, so a decision that network's people made applies to it", async () => {
+      const b = bind();
+      hub.add("hub-for-network");
+      await pass(b.id);
+      // Red before: the item named its binding, not its network, so no reader could tell which network's decisions cover it.
+      expect(runs("hub-for-network")[0]!.tags).toContain(`network:${NETWORK}`);
+    });
+
     it("takes the work addressed to its connection, never work at its address for another connection, and says when the hub sends work without connection ids", async () => {
       const b = bind();
       hub.add("hub-own");
