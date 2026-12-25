@@ -113,6 +113,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(h.calls).toContain("relaunch rig-1 dev.a snap-1 with work keeping effort high");
     expect(result.seat?.effort).toContain("kept the running effort high");
     expect(result.seat?.effort).toContain("the runtime default");
+    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort <level> --reason "<why>" chooses one.`);
     expect(h.ref()).toMatchObject({ label: "work" });
   });
 
@@ -127,7 +128,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(result.seat?.effort).toContain("asked to keep the running effort high");
     expect(result.seat?.effort).toContain("explicit effort choice at that time, else the snapshot's effort");
     expect(result.seat?.effort).not.toContain("saved effort low");
-    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} high`);
+    expect(result.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort high --reason "<why>"`);
   });
 
   it("reports the seat's chosen effort when a choice saved during the switch won at restore's launch-effort seam", async () => {
@@ -154,6 +155,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     expect(u.seat?.effort).toContain("couldn't be read");
     expect(u.seat?.effort).toContain("didn't report resuming");
     expect(u.seat?.effort).not.toContain("kept");
+    expect(u.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort <level> --reason "<why>" chooses one first.`);
   });
 
   it("keeps a running --effort that differs from the seat's saved, authored one", async () => {
@@ -309,7 +311,7 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "unknown", reasons: ["relaunch_threw"], seat: { restart: { recoveryCommand: "rig launch rig dev.a --snapshot-id snap-1" } } });
     expect(r.seat?.effort).toContain("asked to keep the running effort high");
-    expect(r.seat?.effort).toContain(`rig seat set-effort ${SEAT} high`);
+    expect(r.seat?.effort).toContain(`rig seat set-effort ${SEAT} --effort high --reason "<why>"`);
   });
 
   it("a token the relaunch couldn't apply is reported: the reference is saved, the token didn't take effect, and the warning is carried", async () => {

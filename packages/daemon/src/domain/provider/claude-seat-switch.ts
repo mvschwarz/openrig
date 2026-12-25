@@ -265,7 +265,7 @@ function effortNote(seat: string, effort: Awaited<ReturnType<NonNullable<ClaudeS
         + `to keep ${keepEffort}, run rig seat set-effort ${seat} --effort ${keepEffort} --reason "<why>" first.`;
     }
     if (effort === null) {
-      return `the running effort couldn't be read, and the relaunch didn't report resuming. ${recovery}; rig seat set-effort ${seat} <level> chooses one first.`;
+      return `the running effort couldn't be read, and the relaunch didn't report resuming. ${recovery}; rig seat set-effort ${seat} --effort <level> --reason "<why>" chooses one first.`;
     }
     if (effort.running === effort.relaunch && !effort.relaunchIsSeatChoice) return undefined;
     return `the relaunch didn't report resuming. ${recovery}.`;
@@ -276,7 +276,7 @@ function effortNote(seat: string, effort: Awaited<ReturnType<NonNullable<ClaudeS
   }
   if (selected.source === "kept") {
     return `kept the running effort ${named(selected.effort)}: the seat has no effort choice of its own, so the relaunch kept what it ran with. `
-      + `Its saved effort, ${named(effort === null ? null : effort.relaunch)}, is unchanged; rig seat set-effort ${seat} <level> chooses one.`;
+      + `Its saved effort, ${named(effort === null ? null : effort.relaunch)}, is unchanged; rig seat set-effort ${seat} --effort <level> --reason "<why>" chooses one.`;
   }
   if (effort === null) {
     return selected.source === "seat_choice"
