@@ -131,7 +131,8 @@ function api({ capable = true, persistence = "file", saveOk = true, readOk = tru
 async function setup(o = {}) {
   const { win, doc, clock, observers, advance } = page();
   const stage = node("div", doc), slot = node("span", doc);
-  const frames = { board: frame(`${ORIGIN}/surfaces/board.html`, o.inner ?? null), notes: frame(`${ORIGIN}/surfaces/notes.html`), own: frame("https://shop.example.com/") };
+  // o.frames: the same frames again, as Apps hands a new layer the frames it kept.
+  const frames = o.frames ?? { board: frame(`${ORIGIN}/surfaces/board.html`, o.inner ?? null), notes: frame(`${ORIGIN}/surfaces/notes.html`), own: frame("https://shop.example.com/") };
   let current = o.start === undefined ? "board" : o.start;
   const layer = fakeLayer(o.layer), a = api(o.api), ac = new AbortController();
   let slotted = 0;
@@ -202,6 +203,40 @@ test("Esc while marking is marked handled, so the chat beside the app stays open
   assert.equal(key().defaultPrevented, true, "markup on: Esc is the layer's");
   s.handle.destroy();
   assert.equal(key().defaultPrevented, false, "gone with the layer");
+});
+
+// The chat beside the app (the shell's drawer, #viewer) keeps its own keys while marking: its composer's Esc is the drawer's, and typing a
+// message isn't working on marks, so it doesn't hold back an agent's marks.
+const inDrawer = { tagName: "TEXTAREA", closest: (sel) => (sel === "#viewer" ? {} : null) };
+const onPage = { tagName: "BODY", closest: () => null };
+test("while marking, an Esc in the chat beside the app is left to the chat; an Esc on the page is still the layer's", async () => {
+  const s = await setup();
+  const key = (target) => { const e = { key: "Escape", target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }; s.win.fire("keydown", e); return e; };
+  s.slot.children[0].click();
+  assert.equal(key(inDrawer).defaultPrevented, false, "the composer's Esc is the drawer's");
+  assert.equal(key(onPage).defaultPrevented, true, "on the page, Esc puts the tool down and doesn't close the chat");
+  s.handle.destroy();
+});
+
+test("while marking, typing in the chat beside the app or in a field outside it doesn't hold back the board; a key on the page does", async () => {
+  const s = await setup();
+  await s.layer.seen.loads[0];
+  s.slot.children[0].click();
+  s.api.setBoard("board", [M1, AGENT]);
+  s.win.fire("keydown", { key: "a", target: inDrawer });
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board"], "a message being typed beside the app: the agent's mark shows on the next poll");
+  s.api.setBoard("board", [M1]);
+  s.win.fire("keydown", { key: "a", target: { tagName: "INPUT", closest: () => null } });
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board"], "nor the sidebar's search");
+  s.api.setBoard("board", [M1, AGENT]);
+  s.win.fire("keydown", { key: "Delete", target: onPage });
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board"], "a shortcut on the page holds this poll");
+  await s.advance(2000);
+  assert.deepEqual(s.layer.seen.surfaces, ["board", "board", "board"]);
+  s.handle.destroy();
 });
 
 test("an app on another origin is never sent the markup message", async () => {
@@ -275,6 +310,45 @@ test("setActive: the next app's board loads, markup goes off for the app left be
   assert.equal(shell.scope(), "board\u0000page-2", "back to the same frame: its context still holds");
   s.frames.board = frame(`${ORIGIN}/surfaces/board.html`); s.handle.setActive("board");
   assert.equal(shell.scope(), "board", "a new frame for the app is a new document: nothing declared yet");
+});
+
+// Apps keeps a visited app's frame and attaches a new layer each time the app is shown again. The kept app doesn't load again, so it never
+// declares again: what it declared has to outlive the layer, or coming back shows (and saves into) its default board.
+test("what an app declared outlives its layer: a new layer over the same frame keeps its board and target; a new frame starts with nothing", async () => {
+  const innerDoc = { id: "inner" }, nested = { tagName: "IFRAME", contentDocument: innerDoc, getBoundingClientRect: () => ({ left: 10, top: 20, width: 300, height: 200 }) };
+  const outerDoc = { getElementById: (id) => (id === "artifactFrame" ? nested : null) };
+  const s = await setup({ inner: outerDoc }), src = s.frames.board.contentWindow;
+  s.handle.message({ t: "annotation-context", id: "page-2" }, src); s.handle.message({ t: "annotation-target", frame: "artifactFrame" }, src);
+  s.ac.abort();   // the page went (another app was shown); the frame is kept
+  const t = await setup({ frames: s.frames }), shell = t.layer.seen.shell;
+  assert.equal(shell.scope(), "board\u0000page-2", "back to the same frame: still the board it declared");
+  assert.equal(shell.active().context, "page-2");
+  assert.equal(t.api.calls.find((c) => c.path.startsWith("/api/annotations?")).path, "/api/annotations?scope=board%00page-2", "the first board read is that one, never the default");
+  assert.equal(shell.target().doc, innerDoc, "and marks still anchor inside the frame it named");
+  t.ac.abort();
+  const u = await setup({ frames: { ...s.frames, board: frame(`${ORIGIN}/surfaces/board.html`, outerDoc) } });
+  assert.equal(u.layer.seen.shell.scope(), "board", "a new frame for the app is a new document: it inherits nothing");
+  assert.equal(u.layer.seen.shell.target().doc, outerDoc);
+  u.ac.abort();
+});
+
+test("when Apps drops an app's frame, what it declared goes with it", async (t) => {
+  const A = await import("../web/places/apps/index.mjs"), H = await host();
+  A._useAnnotations(H); t.after(() => A._useAnnotations(null));
+  const { doc } = page(), st = A.frameStage(node("div", doc), (_a, src) => Object.assign(frame(src), { remove() {} }));
+  const { el } = st.show({ id: "board", frame: "/surfaces/board.html" });
+  const frames = { board: el };
+  const s = await setup({ frames });
+  s.handle.message({ t: "annotation-context", id: "page-2" }, el.contentWindow);
+  s.ac.abort();
+  const kept = await setup({ frames });
+  assert.equal(kept.layer.seen.shell.scope(), "board\u0000page-2", "kept while the frame is kept");
+  kept.ac.abort();
+  st.drop("board");
+  // The same element can't come back after a drop; reusing it here shows the declaration itself is gone, not only out of reach.
+  const after = await setup({ frames });
+  assert.equal(after.layer.seen.shell.scope(), "board", "dropped with the frame");
+  after.ac.abort();
 });
 
 test("destroy removes the layer, the overlay, the button and the handle; the place's signal does the same", async () => {

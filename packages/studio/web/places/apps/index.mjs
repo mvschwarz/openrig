@@ -179,7 +179,8 @@ const declared = new Map();
  *  @param {HTMLElement} stage @param {(a: any, src: string) => HTMLIFrameElement} make */
 export function frameStage(stage, make) {
   /** @type {Map<string, { el: HTMLIFrameElement, frame: string, unmount: boolean }>} */ const frames = new Map();
-  const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); };
+  // What the app declared (its header, and its board and target for marks) goes with its frame: a new frame is a new document.
+  const drop = (/** @type {string} */ id) => { frames.get(id)?.el.remove(); frames.delete(id); declared.delete(id); loadedAnnotations?.forgetDeclared?.(id); };
   return {
     stage, frames, drop,
     frameOf: (/** @type {string} */ id) => frames.get(id)?.el ?? null,
@@ -239,11 +240,12 @@ function follow(stage, ph, signal) {
 /** @type {{ id: string, hash: string } | null} */ let wantPlace = null;
 // A popout app opened from a click (its new tab) isn't opened again by a redraw of the same page a moment later.
 let popped = { id: "", at: 0 };
-// The annotation layer (another module; this place works without it): loaded once, on the first open app.
-/** @type {Promise<any> | null} */ let annotations = null;
-const annotationsHost = () => (annotations ??= import("./annotations-host.mjs").catch(() => null));
+// The annotation layer (another module; this place works without it): loaded once, on the first open app. Held once loaded too, so a
+// dropped frame can let go of what its app declared there and then (frameStage's drop); before it loads, nothing was declared.
+/** @type {Promise<any> | null} */ let annotations = null, /** @type {any} */ loadedAnnotations = null;
+const annotationsHost = () => (annotations ??= import("./annotations-host.mjs").then((m) => (loadedAnnotations = m), () => null));
 /** Tests: the annotation module this place loads (a stand-in), or null to load the real one again. */
-export const _useAnnotations = (/** @type {any} */ mod) => { annotations = mod ? Promise.resolve(mod) : null; };
+export const _useAnnotations = (/** @type {any} */ mod) => { loadedAnnotations = mod ?? null; annotations = mod ? Promise.resolve(mod) : null; };
 /** The frame messages that belong to the annotation layer: passed to it from the app on screen, nothing else done with them. */
 const LAYER_MESSAGES = new Set(["annotation-context", "annotation-target", "annotation-refresh", "open-markup"]);
 

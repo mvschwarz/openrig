@@ -33,6 +33,14 @@ export const BOARD_POLL_MS = 2000;
 /** How long the app's area must stop changing size before marks are re-measured (the chat opening or closing beside it). */
 export const RESIZE_SETTLE_MS = 150;
 
+// What each app declared (its context and nested target), with the frame it was declared in. Kept here, outside any one layer: Apps keeps
+// a visited app's frame and attaches a new layer each time the app is shown again, and a kept app doesn't load again, so it never declares
+// again. Read only for the frame it was declared in: a new frame is a new document that hasn't declared anything yet. Apps drops it with
+// the frame (forgetDeclared).
+/** @type {Map<string, { frame: HTMLIFrameElement | null, context: string | null, target: string | null }>} */ const declared = new Map();
+/** The app's frame is gone (Apps dropped it): what it declared goes with it. */
+export const forgetDeclared = (/** @type {string} */ id) => { declared.delete(id); };
+
 const markId = (/** @type {any} */ r) => (r && typeof r === "object" && typeof r.id === "string" ? r.id : null);
 /** JSON with its keys sorted, so two marks with the same fields compare equal whatever order they were written in. */
 const canon = (/** @type {any} */ v) => JSON.stringify(v, (_k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
@@ -132,10 +140,9 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   /** @type {Set<(on: boolean) => void>} */ const markupListeners = new Set();
   /** @type {Set<(id: string | null) => void>} */ const surfaceListeners = new Set();
   /** @type {Set<() => void>} */ const refreshListeners = new Set();
-  // What each app declared (its context and nested target), with the frame it was declared in: Apps draws a new frame when an app is
-  // opened again, and a new document hasn't declared anything yet.
-  /** @type {Map<string, { frame: HTMLIFrameElement | null, context: string | null, target: string | null }>} */ const declared = new Map();
   let markupOn = false, shown = activeId(), shownFrame = shown ? frameOf(shown) : null, /** @type {any} */ layer = null, button = null, gone = false;
+  // The shell's drawer: the chat beside the app. Its keys are its own while marking (see stirKey and escapeForLayer).
+  const inDrawer = (/** @type {any} */ t) => !!t?.closest?.("#viewer");
   // The page's own timers (a window's, so a test page can bring its own clock).
   const timers = win && typeof win.setTimeout === "function" ? win : globalThis;
   const later = (/** @type {() => void} */ fn, /** @type {number} */ ms) => timers.setTimeout(fn, ms);
@@ -215,16 +222,18 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   // Is the person drawing or editing a mark? The layer doesn't expose its draft or drag, so this reads the overlay the layer draws in:
   //   - a pointer pressed on the overlay and not yet released (drawing a shape, or dragging a mark): pointerdown on the overlay sets it,
   //     pointerup or pointercancel anywhere on the page clears it;
-  //   - a press, a release, a key or typed input on the overlay, or a key anywhere on the page while markup is on (the layer's
-  //     shortcuts: delete, undo, a tool), since the last poll: a reload waits a whole poll after the person last touched a mark, so it
-  //     never lands between a release and the save that follows it;
+  //   - a press, a release, a key or typed input on the overlay, or a key on the page while markup is on (the layer's shortcuts: delete,
+  //     undo, a tool), since the last poll: a reload waits a whole poll after the person last touched a mark, so it never lands between a
+  //     release and the save that follows it. Not a key typed in the chat beside the app or in a text field outside the overlay (the
+  //     sidebar's search): that's the person writing, not marking, and it mustn't hold back an agent's marks;
   //   - the keyboard focus in a text field inside the overlay (the note being typed);
   //   - a save of this page's still on its way.
   let pressed = false, stirred = false;
   const press = () => { pressed = true; stirred = true; };
   const release = () => { if (pressed) { pressed = false; stirred = true; } };
   const stir = () => { stirred = true; };
-  const stirKey = () => { if (markupOn) stirred = true; };
+  const writing = (/** @type {any} */ t) => !!t && !overlay.contains?.(t) && (inDrawer(t) || t.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName ?? ""));
+  const stirKey = (/** @type {KeyboardEvent} */ e) => { if (markupOn && !writing(e?.target)) stirred = true; };
   const typing = () => {
     const el = /** @type {any} */ (doc?.activeElement);
     if (!el || !overlay.contains?.(el)) return false;
@@ -271,9 +280,10 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
   };
   const onVisibility = () => { if (visible()) startPoll(); else stopPoll(); };
   doc?.addEventListener?.("visibilitychange", onVisibility);
-  // While marking, Esc is the layer's (it puts the drawing tool down): marked handled before the shell's own Esc listener sees it, so
-  // it doesn't also close the conversation beside the app. The layer still gets it: this neither stops nor swallows the key.
-  const escapeForLayer = (/** @type {KeyboardEvent} */ e) => { if (markupOn && e.key === "Escape") e.preventDefault(); };
+  // While marking, Esc on the page is the layer's (it puts the drawing tool down): marked handled before the shell's own Esc listener sees
+  // it, so it doesn't also close the conversation beside the app. The layer still gets it: this neither stops nor swallows the key. An Esc
+  // inside the drawer is the drawer's and its composer's, as when not marking.
+  const escapeForLayer = (/** @type {KeyboardEvent} */ e) => { if (markupOn && e.key === "Escape" && !inDrawer(e.target)) e.preventDefault(); };
   win?.addEventListener?.("keydown", escapeForLayer, true);
 
   // The app's area resized (the chat opened or closed beside it, the window changed): re-measure once it has settled.
@@ -357,7 +367,8 @@ export async function attachAnnotations({ stage, frameOf, activeId, onMarkupButt
       button?.remove(); button = null;
       if (typeof unslot === "function") unslot();
       overlay.remove(); restorePosition();
-      markupListeners.clear(); surfaceListeners.clear(); refreshListeners.clear(); declared.clear();
+      // What the app declared stays: its frame may be kept for the next layer (forgetDeclared lets it go with the frame).
+      markupListeners.clear(); surfaceListeners.clear(); refreshListeners.clear();
       // The layer's stylesheet goes with the last layer on the page.
       try { if (!doc.querySelector?.(".studio-annotations")) doc.querySelector?.("link[data-studio-annotations]")?.remove(); } catch { /* no document */ }
     },

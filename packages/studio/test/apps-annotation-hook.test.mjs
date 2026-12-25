@@ -7,6 +7,7 @@ import { page } from "./apps-frame-harness.mjs";
 
 const BOARD = { id: "board", name: "Board", frame: "/surfaces/board.html", archived: false };
 const NOTES = { id: "notes", name: "Notes", frame: "/surfaces/notes.html", archived: false };
+const TERM = { id: "term", name: "Terminal", frame: "/surfaces/term.html", archived: false, unmountOnBlur: true };
 /** A stand-in layer module: records each attach, the messages it's passed, setActive and destroy. */
 function standIn() {
   const calls = [];
@@ -52,6 +53,28 @@ test("the layer is let go with its page: a switch destroys it and attaches a new
   assert.equal(mod.calls[1].o.stage, mod.calls[0].o.stage, "the same stage: the frames stay in it");
   p.leave();
   assert.equal(mod.calls[1].destroyed >= 1, true);
+});
+
+// The real layer host over the kept frames (only the SDK's layer is a stand-in): a kept app doesn't load again when the person comes back, so
+// it never declares again, and the new page's layer must still use the board it declared.
+test("a kept app keeps the board it declared: Board -> Notes -> Board, the layer's board is still Board's page-2", async (t) => {
+  const H = await import("../web/places/apps/annotations-host.mjs"), shells = [];
+  const layer = { attach(shell) { shells.push(shell); return { detach() {} }; } };
+  const mod = { ...H, attachAnnotations: (o) => H.attachAnnotations({ ...o, importLayer: async () => layer }) };
+  const p = page([BOARD, NOTES, TERM], { annotations: mod }); t.after(() => p.done());
+  await p.open("board"); const board = p.frame("Board");
+  p.send(board.contentWindow, { t: "annotation-context", id: "page-2" });
+  assert.equal(shells.at(-1).scope(), "board\u0000page-2");
+  await p.open("notes");
+  assert.equal(shells.at(-1).scope(), "notes", "the next app's own board");
+  await p.open("board");
+  assert.equal(p.frame("Board"), board, "the same kept frame, never reloaded");
+  assert.equal(shells.at(-1).scope(), "board\u0000page-2", "and still the board it declared, not its default");
+  // An app that asks to lose its frame on switch-away starts again on return, with nothing declared.
+  await p.open("term"); p.send(p.frame("Terminal").contentWindow, { t: "annotation-context", id: "tab-2" });
+  assert.equal(shells.at(-1).scope(), "term\u0000tab-2");
+  await p.open("board"); await p.open("term");
+  assert.equal(shells.at(-1).scope(), "term", "a fresh frame: its default board until it declares again");
 });
 
 test("no layer module, or one that fails: the app opens and works as before", async (t) => {
