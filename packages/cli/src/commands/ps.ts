@@ -719,8 +719,9 @@ function agentLivenessLine(seat: string, node: NodeEntry): string {
   const { command, observedAt, state } = node.agentLiveness!;
   if (state === "exited") {
     return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
-      + `check at ${observedAt}). To bring it back on its conversation: rig seat stop ${seat} --reason "<why>", then `
-      + `rig launch ${node.rigName} ${node.logicalId} (rig seat restart ${seat} names the snapshot).`;
+      + `check at ${observedAt}). To bring it back: rig seat stop ${seat} --reason "<why>", then `
+      + `rig launch ${node.rigName} ${node.logicalId} --plan shows the snapshot it would use, and `
+      + `rig launch ${node.rigName} ${node.logicalId} --snapshot-id <snapshot> brings it back on its conversation.`;
   }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `

@@ -896,6 +896,29 @@ describe("OPR.0.4.0.25 — rig ps token-safe defaults", () => {
     }
   });
 
+  // An agent proven exited into its shell: the step is true for any seat (a Codex one here). rig launch --plan shows the
+  // snapshot it would use, and --snapshot-id brings it back on its conversation.
+  it("names the stop, the launch plan and the snapshot launch for a seat whose agent exited to its shell", async () => {
+    const at = "2026-11-27T12:15:30.000Z";
+    const codex = { ...makeFatNode("rig-a", "openrig-build", "ops.codex"), runtime: "codex", storedSessionStatus: "running",
+      agentLiveness: { state: "exited", reason: "agent_exited_to_shell", command: "zsh", observedAt: at } };
+    RIG_A_NODES.push(codex as unknown as (typeof RIG_A_NODES)[number]);
+    try {
+      for (const view of [[], ["--full"]]) {
+        const out = (await captureLogs(async () => {
+          await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "--rig", "openrig-build", ...view]);
+        })).logs.join("\n");
+        expect(out).toContain(`Liveness (ops-codex@openrig-build): recorded running, agent exited: the pane holds an idle zsh `
+          + `with nothing running in it (identity check at ${at}). To bring it back: rig seat stop ops-codex@openrig-build `
+          + `--reason "<why>", then rig launch openrig-build ops.codex --plan shows the snapshot it would use, and `
+          + "rig launch openrig-build ops.codex --snapshot-id <snapshot> brings it back on its conversation.");
+        expect(out).not.toContain("rig seat restart");
+      }
+    } finally {
+      RIG_A_NODES.splice(RIG_A_NODES.length - 1);
+    }
+  });
+
   // #4443: a ready Codex pane is the runtime, not the conversation it was asked to resume. The daemon's
   // conversationUnverified shows beside the ready startup, and a proven seat's row stays as it was.
   it("shows a ready Codex seat's unproven conversation beside its startup, and leaves a proven seat alone", async () => {

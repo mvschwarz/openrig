@@ -390,8 +390,9 @@ function printHuman(status: SeatStatusResponse): void {
   const agent = status.agent_liveness;
   if (agent?.state === "exited") {
     console.log(`Agent: exited: the pane holds an idle ${agent.command} with nothing running in it (identity check at `
-      + `${agent.observedAt}). To bring it back on its conversation: rig seat stop ${status.seat_ref} --reason "<why>", then `
-      + `rig launch ${status.rig_name} ${status.logical_id} (rig seat restart ${status.seat_ref} names the snapshot).`);
+      + `${agent.observedAt}). To bring it back: rig seat stop ${status.seat_ref} --reason "<why>", then `
+      + `rig launch ${status.rig_name} ${status.logical_id} --plan shows the snapshot it would use, and `
+      + `rig launch ${status.rig_name} ${status.logical_id} --snapshot-id <snapshot> brings it back on its conversation.`);
   }
   if (agent?.state === "not_verified") {
     console.log(`Agent: not verified: the pane's foreground is ${agent.command}, not a verified ${status.runtime ?? "agent"} agent `
