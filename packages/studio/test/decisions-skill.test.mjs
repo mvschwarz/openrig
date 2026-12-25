@@ -186,3 +186,14 @@ test("reads the body Studio's own decision record writer makes", async () => {
   assert.equal(covers(d.scope, { project: "importer", mission: "m1", rig: "bakery" }), true);
   assert.equal(d.source.qitemId, "qitem-ask");
 });
+
+// In a walk with "Before you ask" alone, a starter builder claimed four rows and never read the decisions; an A/B of
+// fresh builder seats on a row that crossed a Standing decision added the script it forbade 2/2, and 2/2 read and followed it once the
+// line put the read right after the claim. The starter's culture keeps the read on pickup, before any change, not only before an ask.
+test("the starter's culture reads the decisions on pickup, before any change, not only before an ask", async () => {
+  const { readFileSync } = await import("node:fs");
+  const flat = (p) => readFileSync(new URL(p, import.meta.url), "utf8").replace(/\s+/g, " ");
+  const starter = flat("../../daemon/specs/rigs/launch/starter/CULTURE.md");
+  assert.match(starter, /Claim an assigned row, then, before you change anything, read what the person already decided for this work with the packaged `decisions` skill/);
+  assert.match(flat("../../daemon/specs/rigs/launch/kernel/culture/CULTURE.md"), /Before you act on work or ask the person anything, read what's already decided for it with the packaged `decisions` skill/);
+});
