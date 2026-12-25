@@ -94,12 +94,13 @@ const SUBMIT_REPORT_FIRST_LOOK_MS = 1000;
 
 /** Where a typed message to a Claude or Codex seat stands after its Enter (#14). `reported`: the seat reported taking a
  *  prompt. `clear`: its input box reads empty, and it's a Codex seat or one whose hooks aren't known to report. `unconfirmed`: neither, and
- *  `staged` says OpenRig's own text is still in the box. `retries`: how many more Enters went onto that text. */
-type TypedSubmission = ({ state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string })
+ *  `staged` says OpenRig's own text is still in the box, and `label` that it showed only as a collapsed paste label, which
+ *  a later send never takes for OpenRig's. `retries`: how many more Enters went onto that text. */
+type TypedSubmission = ({ state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string; label?: true })
   & { harness?: "Claude" | "Codex" };
 // What a look at the box says about OpenRig's own staged text: still there, replaced or cleared, or no reading at all.
 type Ownership = "own" | "changed" | "unreadable";
-const ownershipOf = (seen: "full" | "collapsed" | "clear" | "other" | "unreadable"): Ownership =>
+const ownershipOf = (seen: "full" | "collapsed" | "label" | "clear" | "other" | "unreadable"): Ownership =>
   seen === "full" || seen === "collapsed" ? "own" : seen === "unreadable" ? "unreadable" : "changed";
 type GuardedEnter = (staged: string, stillOwn: () => Promise<Ownership>, cancelled?: () => boolean) =>
   Promise<{ ok: true } | { ok: false; changed?: true; unreadable?: true; detail: string }>;
@@ -124,8 +125,9 @@ export interface WithheldPasteTry {
 function typedSubmissionNote(sessionName: string, submission: TypedSubmission, resubmit = true): string | undefined {
   if (submission.state === "unconfirmed") {
     return `OpenRig couldn't confirm '${sessionName}' took this message: ${submission.reason}.${submission.staged
-      ? resubmit ? " The next message OpenRig types to this seat submits it first; or press Enter in that pane."
-        : " The paste was left for inspection." : ""} See it with: rig capture ${sessionName}.`;
+      ? !resubmit ? " The paste was left for inspection."
+        : submission.label ? " It shows only as a collapsed paste label, which a later send can't tell from a person's own paste, so OpenRig won't submit it by itself: press Enter in that pane."
+        : " The next message OpenRig types to this seat submits it first; or press Enter in that pane." : ""} See it with: rig capture ${sessionName}.`;
   }
   if (submission.retries === 0) return undefined;
   return submission.state === "reported"
@@ -135,8 +137,19 @@ function typedSubmissionNote(sessionName: string, submission: TypedSubmission, r
 
 /** The way past a refused draft: it may be OpenRig's own earlier message, which OpenRig can't always recognize (#14). */
 function draftRefusalHint(sessionName: string): string {
-  return ` If it's OpenRig's own earlier message (a lost Enter can leave one as a lone [Pasted text …] label, and OpenRig doesn't`
-    + ` recognize one after a daemon restart), press Enter in that pane to submit it, or clear it; see it with: rig capture ${sessionName}.`;
+  return ` If it's OpenRig's own earlier message (a lost Enter can leave one as a lone [Pasted text …] label, which OpenRig can't`
+    + ` tell from a person's own paste), press Enter in that pane to submit it, or clear it; see it with: rig capture ${sessionName}.`;
+}
+
+/** #14, a later send: the input box shows only a collapsed paste label the size of OpenRig's own earlier message, left
+ *  unsubmitted there since `since`. A label is never Enter authority on a later send, as for the draft-aware guard (#1871):
+ *  it could be a person's own paste of the same size, and tmux lists only the terminal clients attached now, so someone who
+ *  pasted and then detached leaves no sign. What this send's result says about it: held with no Enter, or joined. */
+function unprovenLeftoverNote(sessionName: string, since: number, joined: boolean): string {
+  const seen = `The input box shows only a collapsed paste label the size of OpenRig's own earlier message, unsubmitted there since ${new Date(since).toISOString()}.`
+    + " OpenRig can't show the label is that message and not a person's own paste: tmux lists only the terminal clients attached now, so someone who pasted and then detached leaves no sign.";
+  return joined ? `${seen} So OpenRig didn't submit it by itself first; this message joined it.`
+    : ` ${seen} So OpenRig pressed no Enter on it. See it with: rig capture ${sessionName}. If the paste is OpenRig's message, press Enter in that pane to submit it; otherwise leave it.`;
 }
 
 // A Claude seat whose recorded pane is no longer in its tmux session. The usual cause is a seat resumed by hand in its
@@ -4232,8 +4245,9 @@ export class SessionTransport {
     };
     // #14: OpenRig's own earlier message still in the box is submitted before this one, so this one neither joins it nor,
     // under transport.draft_delivery refuse, is refused as if it were a person's draft. Only exactly that text, for the
-    // same occupant, counts (a collapsed label only with no writable client active since its paste); anything else is
-    // left alone and the draft rules apply as before.
+    // same occupant and with no writable client active since its paste, counts; anything else is left alone and the draft
+    // rules apply as before. A collapsed label never counts here (ownTypedText's `exact`): a person may have pasted the
+    // same size at the terminal and detached, which tmux can't show. Such a label keeps the record, and the result says so.
     // A caller that cancels before the leftover's Enter gets none: the leftover stays OpenRig's for a later send.
     // Draft-aware preflight can also recognize a paste whose Enter was withheld. That record belongs to the guard,
     // not ownLeftovers above; its recovery runs at the adapter's paste boundary, with fresh ownership checks (#4887).
@@ -4242,8 +4256,11 @@ export class SessionTransport {
     // Set once Enter went in on the leftover, confirmed or not, so a later cancellation doesn't say no input started.
     let ownLeftoverPressed = false;
     let ownLeftoverStillStaged = false;
+    // When this send found only a collapsed label the size of OpenRig's leftover: since when that message was there.
+    let ownLeftoverUnproven: number | null = null;
     const submitOwnLeftover = async (): Promise<boolean> => {
       ownLeftoverStillStaged = false;
+      ownLeftoverUnproven = null;
       if (opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return false;
       const nodeId = sessionMeta.nodeId;
       const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
@@ -4251,14 +4268,18 @@ export class SessionTransport {
       if (!nodeId || !left || cancel?.aborted) return false;
       const readOwn = async () => this.ownTypedText(sessionName, await this.runStage("session_transport.submit_confirm_capture",
         () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null),
-        left.text, left.pastedAt, runtime === "codex" ? "codex" : "claude-code");
+        left.text, left.pastedAt, runtime === "codex" ? "codex" : "claude-code", true);
       const ownership = async () => ownershipOf(await readOwn());
-      const stillOwn = async () => await ownership() === "own";
       // After a reading that showed this message still staged, a look that can't read the box adds no evidence either
       // way: the stop stands until the box is seen clear or showing something else.
       const stagedAfter = (seen: Awaited<ReturnType<typeof readOwn>>, lastSawStaged: boolean) =>
         seen === "full" || seen === "collapsed" || (seen === "unreadable" && lastSawStaged);
-      if (left.occupant !== this.currentOccupant(nodeId) || !await stillOwn()) { this.ownLeftovers.delete(nodeId); return false; }
+      if (left.occupant !== this.currentOccupant(nodeId)) { this.ownLeftovers.delete(nodeId); return false; }
+      const first = await readOwn();
+      // Only a label of its size: maybe OpenRig's message, never Enter authority. It stays recorded, so each later send
+      // says so, until the box reads empty or shows something else.
+      if (first === "label") { ownLeftoverUnproven = left.pastedAt; return false; }
+      if (ownershipOf(first) !== "own") { this.ownLeftovers.delete(nodeId); return false; }
       let watch: PromptSubmitWatch | null = null;
       try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName) : null; }
       catch { /* the box read below */ }
@@ -4277,7 +4298,7 @@ export class SessionTransport {
         // Its retries read the caller's cancellation too, so a cancel after this Enter presses no more.
         const submission = watch ? await this.confirmTypedSubmission({
           sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text: left.text, pastedAt: left.pastedAt, watch,
-          enter: (staged, stillOwnText) => guardedEnter(staged, stillOwnText, cancelledNow),
+          enter: (staged, stillOwnText) => guardedEnter(staged, stillOwnText, cancelledNow), exact: true,
         }) : undefined;
         if (!watch) await this.sleep(200);
         if (submission?.state !== "reported") {
@@ -4294,6 +4315,9 @@ export class SessionTransport {
         watch?.stop();
       }
     };
+    // What a draft refusal, or a message joining the draft, says when that draft was only such a label.
+    const draftHint = () => ownLeftoverUnproven === null ? draftRefusalHint(sessionName) : unprovenLeftoverNote(sessionName, ownLeftoverUnproven, false);
+    const unprovenJoined = () => ownLeftoverUnproven === null ? undefined : unprovenLeftoverNote(sessionName, ownLeftoverUnproven, true);
     // Cancelled after Enter went in on OpenRig's leftover: this message isn't typed, and the result says what happened to
     // the earlier one (submitted when Claude took it or its box cleared; otherwise pressed, and whether it was taken unknown).
     const cancelledSend = (): SendResult => ownLeftoverSubmitted ? { ...callerCancelled(sessionName), ownPasteSubmitted: true,
@@ -4709,7 +4733,7 @@ export class SessionTransport {
         if (!promptOverride && !opts?.preserveInput && draft && (guardOwnLeftover || await submitOwnLeftover())) {
           // Our earlier message is either submitted (#14), or the guard will recheck and submit it before this paste (#4887).
         } else if (!promptOverride && this.deliversOverDraft(readiness, opts)) {
-          sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName)].filter(Boolean).join(" ");
+          sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined()].filter(Boolean).join(" ");
           draftAdvised = true;
         } else if (!promptOverride) {
           return {
@@ -4718,7 +4742,7 @@ export class SessionTransport {
             reason: "target_needs_input",
             sent: false, inputPhase: "not_reached",
             activity: readiness,
-            error: `Refused: '${sessionName}' is at an interactive prompt (${readiness.reason}).${draft ? draftRefusalHint(sessionName)
+            error: `Refused: '${sessionName}' is at an interactive prompt (${readiness.reason}).${draft ? draftHint()
               : ` A message must not select or approve it.${promptRoute(sessionName, readiness)}${clearAttentionHint(sessionName, readiness.reason)}`} No text was sent.`,
           };
         }
@@ -4807,9 +4831,9 @@ export class SessionTransport {
           // Wait evidence keeps its waitedMs and attempts; the activity is this draft's, not the idle the wait ended on.
           return observe({ ok: false, sessionName, reason: "target_needs_input", sent: false, inputPhase: "not_reached",
             ...(waitMode ? waitEvidence : {}), activity,
-            error: `Refused: '${sessionName}' is at an interactive prompt (prompt_draft): its input box holds a draft and transport.draft_delivery is refuse.${draftRefusalHint(sessionName)} No text was sent.` });
+            error: `Refused: '${sessionName}' is at an interactive prompt (prompt_draft): its input box holds a draft and transport.draft_delivery is refuse.${draftHint()} No text was sent.` });
         }
-        sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName)].filter(Boolean).join(" ");
+        sendAdvisory = [sendAdvisory, draftJoinedAdvisory(sessionName), unprovenJoined()].filter(Boolean).join(" ");
       }
     }
 
@@ -5146,13 +5170,13 @@ export class SessionTransport {
    *  whose hooks don't report, is confirmed from its input box. Without a report, the input box is looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
    *  still there gets the guarded Enter again, at most STARTUP_SUBMIT_RETRIES times. Nothing is ever typed again. */
   private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; runtime: "claude-code" | "codex"; text: string;
-    pastedAt: number; watch: PromptSubmitWatch; enter?: GuardedEnter }): Promise<TypedSubmission> {
+    pastedAt: number; watch: PromptSubmitWatch; enter?: GuardedEnter; exact?: boolean }): Promise<TypedSubmission> {
     const { sessionName, readTarget, runtime, text, pastedAt, watch } = input;
     const harness = runtime === "codex" ? "Codex" : "Claude";
     const result = (r: TypedSubmission): TypedSubmission => ({ ...r, harness });
     const look = async () => this.ownTypedText(sessionName,
       await this.runStage("session_transport.submit_confirm_capture",
-        () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null), text, pastedAt, runtime);
+        () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null), text, pastedAt, runtime, input.exact);
     let retries = 0;
     const again = (what: string) => retries ? `${what}, after OpenRig pressed Enter again on its own message` : what;
     // A seat whose hooks aren't known to report gets one look, as a fresh start's does: only OpenRig's own text still in
@@ -5189,10 +5213,11 @@ export class SessionTransport {
         return { state: "unconfirmed", retries, staged: false, reason: again(seen === "unreadable" ? "its input box couldn't be read"
           : "its input box shows something other than this message") };
       }
-      // OpenRig's own text is still in the box: Claude never got that Enter.
-      if (!input.enter) return result({ state: "unconfirmed", retries, staged: true, reason: "the message is still in its input box after the single Enter" });
+      // OpenRig's own text is still in the box: Claude never got that Enter. Shown only as its label, a later send won't take it.
+      const label = seen === "collapsed" ? { label: true as const } : {};
+      if (!input.enter) return result({ state: "unconfirmed", retries, staged: true, reason: "the message is still in its input box after the single Enter", ...label });
       if (retries >= STARTUP_SUBMIT_RETRIES) {
-        return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, after OpenRig pressed Enter on it ${retries + 1} times` };
+        return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, after OpenRig pressed Enter on it ${retries + 1} times`, ...label };
       }
       const entered = await input.enter(text, async () => ownershipOf(await look()));
       if (!entered.ok && entered.changed) {
@@ -5201,7 +5226,7 @@ export class SessionTransport {
       }
       if (!entered.ok) return { state: "unconfirmed", retries, staged: true, reason: entered.unreadable
         ? "the message was still in its input box when OpenRig last read it, and the box couldn't be read again before another Enter"
-        : `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})` };
+        : `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})`, ...label };
       retries++;
       if (await reportedBeforeLook()) return { state: "reported", retries };
     }
@@ -5211,9 +5236,12 @@ export class SessionTransport {
    *  Claude's collapsed label for a paste of its line count), `clear`, `other` (anything else, a person's paste of the
    *  same shape included) or `unreadable`. `full` and `collapsed` also need no writable client active since the paste,
    *  the draft-aware guard's rule for a late label (#1871/#2429): the text compare ignores whitespace so a wrapped row
-   *  still matches, so a person's edit of only spaces or line breaks reads the same, and a label shows no text at all. */
+   *  still matches, so a person's edit of only spaces or line breaks reads the same, and a label shows no text at all.
+   *  That rule holds only inside the send that pasted it. `exact`, for a later send: only this text counts, and such a
+   *  label reads `label`, never OpenRig's (the guard's rule for a later delivery). It could be a person's own paste of
+   *  the same size, and tmux lists only the clients attached now, so a person who pasted and then detached leaves no sign. */
   private async ownTypedText(sessionName: string, pane: string | null, text: string, pastedAt: number,
-    runtime: "claude-code" | "codex" = "claude-code"): Promise<"full" | "collapsed" | "clear" | "other" | "unreadable"> {
+    runtime: "claude-code" | "codex" = "claude-code", exact = false): Promise<"full" | "collapsed" | "label" | "clear" | "other" | "unreadable"> {
     if (!pane?.trim()) return "unreadable";
     let shown: "full" | "collapsed" | null;
     if (runtime === "codex") {
@@ -5238,6 +5266,7 @@ export class SessionTransport {
       shown = state === "staged" ? "full" : startupOwnCollapsedPaste(pane, text, "claude-code") ? "collapsed" : null;
       if (!shown) return startupNoInputLine(pane, "claude-code") ? "unreadable" : "other";
     }
+    if (exact && shown === "collapsed") return "label";
     if (typeof this.tmuxAdapter.lastClientActivity !== "function") return "other";
     try {
       const last = await this.tmuxAdapter.lastClientActivity(sessionName);
