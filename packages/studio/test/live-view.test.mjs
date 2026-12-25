@@ -180,3 +180,16 @@ test("Work's Live levels drop the last viewer when a later open read fails, so a
   heard(null);   // the next view's read failed
   assert.equal(viewerNow().known, false); assert.equal(viewerNow().person("rosa@external"), "a person");
 });
+
+test("a request to the person at the terminal (human@host) is a person's request: waiting on you where no one is registered, named otherwise", async () => {
+  const open = [{ type: "queue.created", qitemId: "q9", createdAt: "2026-12-20T08:40:00.000Z", sourceSession: "lead@ops", destinationSession: "human@host", summary: "Approve the plan" }];
+  const page = async (viewer) => {
+    const api = async (p) => (p === "/api/live/open" ? { events: open, viewer, people: {} } : p === "/api/live/seen" ? { seq: 0 } : p === "/api/live/usual" ? usual : p.startsWith("/api/live/page") ? { events: [], next: null } : null);
+    const el = fakeEl({}), ac = new AbortController();
+    try { await liveMain(el, { api, href: () => "/" }, ac.signal, { win: {}, now: () => NOW }); return el.innerHTML; } finally { ac.abort(); }
+  };
+  const alone = await page({ known: true, everyone: true });
+  assert.match(alone, /1 open · 1 waiting on you/); assert.match(alone, /needs you/);
+  const others = await page({ known: true, address: "rosa@external" });
+  assert.match(others, /1 open/); assert.doesNotMatch(others, /waiting on you/); assert.match(others, /needs someone at the terminal/);
+});

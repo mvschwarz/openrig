@@ -18,6 +18,9 @@ import { coverage } from "./live-cover.mjs";
 export const WINDOW_MS = 12 * 3_600_000, HOUR_MS = 3_600_000, FOLD_MS = 4_000, TICK_MS = 15_000, PAGE_LIMIT = 500, PAGES_MAX = 10;
 const isPerson = (a) => typeof a === "string" && a.endsWith("@external");
 const isTerminal = (/** @type {unknown} */ a) => typeof a === "string" && /^human(?:-[A-Za-z0-9._-]+)?@(kernel|host)$/.test(a);
+/** A request to a person, as Live draws it (a "need"): a registered person's, or the terminal's person (human@host, where this machine's
+ *  operator's requests go when no one is registered), as Work's Live levels count it. */
+const toPerson = (/** @type {unknown} */ a) => isPerson(a) || isTerminal(a);
 /** An agent as a person reads it: the part of its address before the first "@"; a person is "you". */
 export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0] || "someone");
 /**
@@ -29,7 +32,8 @@ export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0
  */
 export function liveWho(viewer, people = null) {
   const known = !!viewer?.known, me = typeof viewer?.address === "string" ? viewer.address : null;
-  const you = (/** @type {unknown} */ a) => isPerson(a) && known && (viewer.everyone === true || a === me);
+  // The terminal's person is "you" only where no one is registered (Core's unattributed view); a registered person is "you" only as the viewer.
+  const you = (/** @type {unknown} */ a) => known && (isPerson(a) ? viewer.everyone === true || a === me : isTerminal(a) && viewer.everyone === true);
   // Core's unattributed person at the terminal (human@host, human-<x>@kernel|host; a TUI answer is recorded so): "you" only where this
   // machine has no one registered; otherwise nobody can say who it was.
   const person = (/** @type {unknown} */ a) => (isTerminal(a) ? (known && viewer.everyone === true ? "you" : "someone at the terminal")
@@ -131,7 +135,7 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   let root = null;
   const draw = () => { if (signal.aborted) return; if (!root || root.parentNode !== el) root = mount(el); render(page(), root); };
   const add = (events, { live = false } = {}) => {
-    const fresh = events.map((e) => { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return stepOf(e, { isPerson }); }).filter(Boolean);
+    const fresh = events.map((e) => { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); return stepOf(e, { isPerson: toPerson }); }).filter(Boolean);
     if (!fresh.length) return;
     if (live && paused) { held = mergeSteps(held, fresh).filter((s) => !steps.some((p) => p.seq > 0 && p.seq === s.seq)); draw(); return; }
     steps = mergeSteps(steps, fresh);
@@ -145,10 +149,10 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
   usual = u?.agents ? u : null; seenSeq = Number(seen?.seq) || 0;
   who = liveWho(open?.viewer, open?.people);
   followStuck(ctx, signal, (m) => { stuck = m; draw(); }, { win });
-  steps = (open?.events ?? []).map((e) => stepOf(e, { isPerson })).filter(Boolean);
+  steps = (open?.events ?? []).map((e) => stepOf(e, { isPerson: toPerson })).filter(Boolean);
   // Whether the page shows the whole log up to now (live-cover.mjs): the opening history, then any catch-up after a gap, each read to its
   // end from the pages' own cursor; Behind live until then, and for good if the snapshot was cut short or events were pruned.
-  const opening = (/** @type {any[]} */ evs) => { for (const e of evs) { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); const s = stepOf(e, { isPerson }); if (s) steps.push(s); } };
+  const opening = (/** @type {any[]} */ evs) => { for (const e of evs) { if (Number(e.seq) > lastSeq) lastSeq = Number(e.seq); const s = stepOf(e, { isPerson: toPerson }); if (s) steps.push(s); } };
   const cover = coverage(ctx, signal, { limit: PAGE_LIMIT, pagesMax: PAGES_MAX, add: (evs) => (opened ? add(evs, { live: true }) : opening(evs)), changed: () => { if (opened) draw(); } });
   await cover.start(`since=${encodeURIComponent(new Date(now() - WINDOW_MS).toISOString())}&limit=${PAGE_LIMIT}`, !!open?.events && !open.more);
   if (signal.aborted) return;
