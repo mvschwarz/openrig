@@ -13,6 +13,7 @@ import { PodRepository } from "../src/domain/pod-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { defaultParkWakeMessage, QueueRepository, QueueRepositoryError } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { nextDueAt } from "../src/domain/watchdog-due.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
 import { makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
@@ -6403,6 +6404,53 @@ describe("network connector", () => {
         expect(timer).toMatchObject({ targetSession: NEW, intervalSeconds: 3600, state: "active" });
         expect(timer.specYaml).toContain(successor);
         expect(Date.parse(timer.lastEvaluationAt!) + 3600 * 1000).toBe(from + dueAfterMs);
+      });
+
+      // Red before: a watchdog that has never run is due at once (its first run doesn't wait), but the timer that took its
+      // place counted the watchdog's interval, or its scan interval, from its registration, so the new seat's wake waited.
+      it.each([["no scan interval", undefined], ["a 7200s scan interval", 7200]] as const)("work parked with a watchdog that hasn't run yet, on %s, is carried with a timer for the new seat due at once, as the watchdog was", async (_, scan) => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const jobs = new WatchdogJobsRepository(db);
+        const watchdog = jobs.register({ policy: "artifact-pool-ready", specYaml: `policy: artifact-pool-ready\ntarget:\n  session: ${OLD}\ncontext:\n  pools:\n    - path: /tmp/artifacts\n`,
+          targetSession: OLD, intervalSeconds: 3600, scanIntervalSeconds: scan, registeredBySession: OLD });
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: "external:vendor-approval", wakeWatchdogId: watchdog.jobId });
+        expect(jobs.getById(watchdog.jobId)!.lastEvaluationAt).toBeNull();
+        expect(nextDueAt(jobs.getById(watchdog.jobId)!)).toBeNull();
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const [moved] = carried.body.carried.moved as Array<{ from: string; to: string; wake?: string }>;
+        expect(repo.getById(moved!.to)).toMatchObject({ state: "blocked", blockedOn: "external:vendor-approval", destinationSession: NEW });
+        const after = repo.getParkWakeStatus(moved!.to)!;
+        expect(after).toMatchObject({ kind: "timer", live: true, intervalSeconds: 3600 });
+        const timer = jobs.getById(after.ref)!;
+        expect(timer).toMatchObject({ targetSession: NEW, intervalSeconds: 3600, state: "active" });
+        expect(nextDueAt(timer)).toBeLessThanOrEqual(Date.now());
+        expect(moved!.wake).toBe(`its wake couldn't go with it as it was (the watchdog ${watchdog.jobId} attached to it stays with its own target), so a timer for ${NEW} takes its place, due at once`);
+      });
+
+      // Red before: a start counted back to exactly the epoch was stored as the new timer's last run, and the scheduler reads
+      // that as due now, so a timer the carry said was due in 2033 was due at once.
+      it("work parked with a watchdog due exactly one of its intervals after the epoch is carried with a timer due when the watchdog was, not at once", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const jobs = new WatchdogJobsRepository(db);
+        const interval = 2_000_000_000;
+        const lastRun = "2026-12-24T12:00:00.000Z";
+        const watchdog = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: ${OLD}\nmessage: Check the vendor's answer.\n`,
+          targetSession: OLD, intervalSeconds: interval, scanIntervalSeconds: (interval * 1000 - Date.parse(lastRun)) / 1000, registeredBySession: OLD });
+        jobs.recordEvaluation(watchdog.jobId, lastRun, false);
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: "external:vendor-approval", wakeWatchdogId: watchdog.jobId });
+        expect(nextDueAt(jobs.getById(watchdog.jobId)!)).toBe(interval * 1000);
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const [moved] = carried.body.carried.moved as Array<{ from: string; to: string; wake?: string }>;
+        const after = repo.getParkWakeStatus(moved!.to)!;
+        expect(after).toMatchObject({ kind: "timer", live: true, intervalSeconds: interval });
+        const timer = jobs.getById(after.ref)!;
+        // Its start is a millisecond after the epoch, so it is due a millisecond after the watchdog was.
+        expect(nextDueAt(timer)).toBe(interval * 1000 + 1);
+        expect(moved!.wake).toBe(`its wake couldn't go with it as it was (the watchdog ${watchdog.jobId} attached to it stays with its own target), so a timer for ${NEW} takes its place, due at ${new Date(interval * 1000 + 1).toISOString()}`);
       });
 
       // Red before: the carry handed the work to a new item and parked that one on the person directly, with no ask of its own.

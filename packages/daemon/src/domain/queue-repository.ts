@@ -10408,14 +10408,15 @@ export class QueueRepository {
       : occurrence ? `its timer ${job.jobId} fired, and its wake is on its way to ${owner}`
       : `its timer ${job.jobId} can't be set for ${destination} as it is`;
     // Due when it was next due: one that fired already is due again at once (at the fire, or now when the fire's time isn't
-    // on the job); any other on the scheduler's cadence, the scan interval when the job has one. The new timer keeps the
-    // job's own interval, which registration checked (a scan interval can be 0 or a fraction, which a timer can't take),
-    // counted back from that due time. A due time no date can hold leaves the job's own interval from its last run.
-    const from = job.lastEvaluationAt ?? job.registeredAt;
+    // on the job); any other when the scheduler would next run it (nextDueAt: on the scan interval when the job has one,
+    // and now when it is due now, as a watchdog that has never run is). The new timer keeps the job's own interval, which
+    // registration checked (a scan interval can be 0 or a fraction, which a timer can't take), counted back from that due
+    // time. A due time no date can hold leaves the job's own interval from its last run. A start on the epoch, which the
+    // scheduler reads as due now, moves a millisecond on.
     const due = wake.phase === "fired" ? Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now())
-      : job.scanIntervalSeconds == null ? null : Date.parse(from) + Number(job.scanIntervalSeconds) * 1000;
-    const started = due === null ? null : new Date(due - job.intervalSeconds * 1000);
-    const startedAt = started && !Number.isNaN(started.getTime()) ? started.toISOString() : from;
+      : nextJobDueAt(job) ?? Date.now();
+    const started = new Date(due - job.intervalSeconds * 1000);
+    const startedAt = Number.isNaN(started.getTime()) ? job.lastEvaluationAt ?? job.registeredAt : new Date(started.getTime() || 1).toISOString();
     return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
   }
 
