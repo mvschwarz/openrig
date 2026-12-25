@@ -46,12 +46,28 @@ export function limited(signal, ms) {
   if (signal?.aborted) ac.abort(); else signal?.addEventListener("abort", () => ac.abort(), { once: true });
   return { signal: ac.signal, late, done: () => fired, SLOW };
 }
-/** A bare absolute path in an agent's text (e.g. /home/ubuntu/media/page-2.png) as a Markdown link, resolved like any other. Paths inside code
- *  or an existing link are left alone. `found` collects the paths it made links of (the caller's pathLinks: unresolved, they stay text).
- *  @param {unknown} text @param {Set<string>} [found] */
-export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
+/** A folder's name in words: "pottery-site" reads "Pottery site". @param {string} name */
+const inWords = (name) => { const w = String(name).replace(/^\.+/, "").replace(/[-_]+/g, " ").trim(); return w ? w[0].toUpperCase() + w.slice(1) : String(name); };
+/** What a person reads for a server path (never the path itself): a folder by its name in words ("/home/hosted/work/pottery-site"
+ *  reads "Pottery site"), a file by its name and its folder's ("index.html in Pottery site"). The link still goes where the path does.
+ *  @param {string} p */
+export function pathLabel(p) {
+  const parts = String(p).replace(/\/+$/, "").split("/").filter(Boolean);
+  const last = parts.at(-1) ?? "", folder = parts.at(-2) ?? "";
+  const file = /\.[A-Za-z0-9]{1,8}$/.test(last) && !String(p).endsWith("/");
+  if (!file) return inWords(last);
+  // A file right in a home folder (/home/ana/notes.md) is just its name: "Ana" names the account, not a project.
+  const homeOwn = parts.length === 3 && /^(?:home|Users)$/.test(parts[0]);
+  return folder && !homeOwn && !/^(?:home|Users|tmp|srv|opt|var|root|workspace)$/.test(folder) ? `${last} in ${inWords(folder)}` : last;
+}
+/** A bare absolute path in an agent's text (e.g. /home/ubuntu/media/page-2.png) as a Markdown link, resolved like any other (one that names a
+ *  file in Files then reads by its name, pathLabel, never the server path). Paths inside code or an existing link are left alone, and so is
+ *  any path `keep` says to keep (a Press post's Studio routes). `found` collects the paths it made links of (the caller's pathLinks:
+ *  unresolved, they stay as written: /usr/bin/node isn't the person's file, and its name alone would mislead).
+ *  @param {unknown} text @param {Set<string>} [found] @param {(p: string) => boolean} [keep] */
+export const withPaths = (text, found, keep = () => false) => String(text ?? "").split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
   : part.replace(/(^|[\s(,;])(\/(?:[\w.@~+-]+\/)+[\w.@~+-]*[\w@~+-]\/?)(?=$|[\s),;:.](?:\s|$)|[\s),;:])/gm, (all, pre, p) => {
-    if (pre === "(") return all;
+    if (pre === "(" || keep(p)) return all;
     found?.add(p);
     return `${pre}[${p}](<${p}>)`;
   })).join("");
@@ -70,7 +86,10 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   // pathLinks (an agent's own messages: the operator handed over /home/<you>/my-site/index.html as text): a bare
   // absolute path that names a file in Files becomes its Files link; one that doesn't stays as written, never "(not available)".
   const bare = new Set();
-  if (pathLinks && !file) fm.body = withPaths(fm.body, bare);
+  if (pathLinks && !file) fm.body = withPaths(fm.body, bare, studioLinks ? (p) => !!studioRoute(p, STUDIO_PATH) : undefined);
+  // A bare path with no file extension names a folder, as an agent writes a project ("/home/<you>/work/pottery-site", no trailing slash):
+  // asked and linked as a folder, or Files can't find it and it stays the server path.
+  const isFolder = (/** @type {string} */ href) => folderRef(href) || (bare.has(String(href)) && !/\.[A-Za-z0-9]{1,8}$/.test(String(href).replace(/\/+$/, "")));
   const meta = fm.meta !== null && fm.meta.trim() ? `<pre class="md-meta" aria-label="File details">${esc(fm.meta)}</pre>` : "";
   const tokens = parser.lexer(fm.body);
   const hrefs = new Set(); parser.walkTokens(tokens, (t) => { if (t.type === "link" || t.type === "image") hrefs.add(String(t.href ?? "")); });
@@ -105,7 +124,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
         const { signal: within, late, done } = limited(signal, resolveMs);
         try {
           // seat: a conversation's own agent, whose working folder a bare name like "index.html" is read from (host.mjs seatFolder).
-          const ask = (/** @type {boolean} */ bySeat) => Promise.race([ctx.api(`/api/studio/files/resolve${qs({ target: href, root: file?.root ?? "", path: file?.path ?? "", entry: folderRef(href) ? "1" : "", ...(!file && seat && bySeat ? { seat } : {}) })}`, { signal: within }), late]);
+          const ask = (/** @type {boolean} */ bySeat) => Promise.race([ctx.api(`/api/studio/files/resolve${qs({ target: href, root: file?.root ?? "", path: file?.path ?? "", entry: isFolder(href) ? "1" : "", ...(!file && seat && bySeat ? { seat } : {}) })}`, { signal: within }), late]);
           const fileOf = (/** @type {any} */ r) => (r && r.ok !== false && r.file && typeof r.file.root === "string" && typeof r.file.path === "string" ? r.file : null);
           const r = await ask(true);
           if (r === SLOW || done()) return SLOW;
@@ -132,7 +151,9 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     if (resolved?.unchecked) return `${label} <span class="gone">(not linked)</span>`;
     // quiet (Needs you's cards): a reference to nothing here reads as written, with no "(not available)" after it.
     if (!resolved?.file) return quiet || bare.has(String(href)) ? label : unavailable(label);
-    let dest = folderRef(href) ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
+    // A bare path that names the person's file reads by its name, never the server path ("Pottery site").
+    if (bare.has(String(href))) label = esc(pathLabel(String(href)));
+    let dest = isFolder(href) ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
     const anchor = fragmentOf(String(href));
     if (anchor) { const u = new URL(dest, "https://studio.invalid"); u.searchParams.set("anchor", anchor); dest = u.pathname + u.search; }
     return `<a class="lnkin" href="${esc(dest)}">${label}</a>`;
@@ -143,7 +164,7 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     const f = links.get(String(href))?.file;
     // Marked12 already escapes image-token text for its alt attribute (including quotes); escaping it twice changes what people hear.
     const label = text || "Image";
-    if (!f || folderRef(href) || !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(f.path)) return link(href, title, label);
+    if (!f || isFolder(href) || !/\.(?:png|jpe?g|gif|webp|avif)$/i.test(f.path)) return link(href, title, label);
     return `<a class="lnkin" href="${esc(toFile(f))}"><img src="/api/studio/files/raw${esc(qs({ root: f.root, path: f.path }))}" alt="${label}" loading="lazy" decoding="async" style="display:block;max-width:100%;height:auto;max-height:480px;object-fit:contain"></a>`;
   };
   const table = renderer.table.bind(renderer);

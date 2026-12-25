@@ -45,8 +45,14 @@ const NOTICE_TAGS = Object.freeze(["openrig-notice:guidance-changed", "openrig-n
 const NOTICE_LINES = Object.freeze(["OpenRig: your guidance has just changed.", "OpenRig: Studio has moved."]);
 const HUB_ITEM = /^network-hub-item:qitem-netout-[0-9a-z]{8,64}$/;
 const NETWORK_INSTRUCTIONS = /^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/;
+/** The organize-work kit's notices to a seat (its update, install and remove tells), sent through Core's notice path: a row from daemon@kernel
+ *  with exactly one of these tags (exact keys, never a prefix). */
+const KIT_TAGS = Object.freeze(["openrig-notice:kit-updated", "openrig-notice:kit-installed", "openrig-notice:kit-removed"]);
+/** Which bookkeeping kinds are OpenRig's notices TO an agent, for the agent's Conversation (index.mjs folds them out of the person's words):
+ *  "instructions" for the ones that change what the agent reads (guidance, standing instructions, the kit), "notice" for the rest. */
+export const CONVERSATION_NOTICE = Object.freeze({ "operator-notice": "instructions", "network-instructions": "instructions", "kit-notice": "instructions", "team-notice": "notice" });
 /** The kind of Core bookkeeping a row is, for Work's fold, or null for work. @param {any} row @param {Parameters<typeof classify>[1]} [who]
- *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "relay" | "correction" | null} */
+ *  @returns {"team-notice" | "stream" | "permission" | "answer" | "operator-notice" | "network-instructions" | "kit-notice" | "relay" | "correction" | null} */
 export function workBookkeeping(row, who = {}) {
   if (!row || typeof row !== "object" || typeof row.qitemId !== "string") return null;
   const id = row.qitemId, tags = Array.isArray(row.tags) ? row.tags.filter((t) => typeof t === "string") : [], kernel = row.sourceSession === "daemon@kernel";
@@ -58,6 +64,7 @@ export function workBookkeeping(row, who = {}) {
   if (kernel && (tags.some((t) => NOTICE_TAGS.includes(t))
     || (row.destinationSession === "operator-agent@kernel" && NOTICE_LINES.includes(String(row.summary ?? ""))))) return "operator-notice";
   if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
+  if (kernel && tags.some((t) => KIT_TAGS.includes(t))) return "kit-notice";
   if (row.destinationSession === "daemon@kernel" && tags.includes("network-direction:outbound") && tags.some((t) => HUB_ITEM.test(t))
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";

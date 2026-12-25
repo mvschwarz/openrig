@@ -21,6 +21,8 @@ export const ACTIVE_MS = 10 * 60_000;
 
 /** The rig OpenRig runs itself (its advisor, operator and queue worker): Core names it "kernel". */
 export const KERNEL_RIG = "kernel";
+/** Core's launch teams (daemon/specs/rigs/launch) by the names a person reads. */
+const LAUNCH_TEAMS = /** @type {Record<string, string>} */ (Object.freeze({ starter: "Starter team", "first-project": "First project team", "first-project-claude": "First project team", "first-project-mixed": "First project team" }));
 export const LWORDS = Object.freeze({
   allAgents: "All agents", pinned: "Pinned", locations: "Locations", find: "Find an agent, rig or location", addLocation: "Add a location",
   hosted: "OpenRig hosts", yourComputer: "your computer", ownersComputer: "the owner's computer", chatApps: "Chat agents", codingApps: "Coding agents", personal: "Personal agents", internet: "Other agents", elsewhereNet: "Other computers", anotherComputer: "another computer", notReachable: "not reachable", stillReading: "still reading",
@@ -41,11 +43,16 @@ export const LWORDS = Object.freeze({
   // The kernel is the person's own team: its rig's name, "Kernel (Manager)", and the one
   // teaching line, open on this browser's first look and folded after.
   kernelGroup: "Kernel (Manager)",
+  /** A team's name for a rig: the kernel's, Core's launch teams by their names (never the spec's rig id: "Starter team", not "starter"), or a
+   *  team a person named as it is. @param {string} rig */
+  team: (rig) => (rig === KERNEL_RIG ? "Kernel (Manager)" : LAUNCH_TEAMS[rig] ?? rig),
+  /** The kernel members folded off the first view (the Queue worker). @param {string[]} names */
+  kernelMore: (names) => `Also in your team: ${names.join(", ")}`,
   kernelTeachSummary: "What are they?",
   kernelTeach: "They come with OpenRig. Add more agents, or whole teams, any time.",
   // All agents' one first action: the lead of the team with the most recent activity, or adding a team.
   // A local rig by the product's word for it, as the sidebar shows it ("the starter rig's lead"); a Hosted team by its own name.
-  talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
+  talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? (/\bteam$/i.test(team) ? `Talk to ${name}, the ${team}'s lead →` : `Talk to ${name}, the ${team} rig's lead →`)
     : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
   addFirstTeam: "Add a team to get started →",
   offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",

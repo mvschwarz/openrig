@@ -1026,7 +1026,8 @@ const home = /** @satisfies {import("../../types").Place} */ ({
     if (route.read) read(ctx, "/api/places/needs/badge").then((b) => { if (signal.aborted) return; needs = needsCount(b); draw(); });
     if (d?.ok !== false && typeof d?.text === "string" && !d.broken) {
       // The post's own path rides its Studio links, so the page they open offers "← Back to <title> · <day>" (web/shell/back.mjs).
-      const h = await markdown(d.text, { ctx, signal, studioLinks: true, back: d.kind === "post" && d.date && d.slug ? `/home/${d.date}/posts/${d.slug}` : null }).catch(() => ""); if (signal.aborted) return;
+      // pathLinks: a server path in a post reads as its project's name, never the path
+      const h = await markdown(d.text, { ctx, signal, studioLinks: true, pathLinks: true, back: d.kind === "post" && d.date && d.slug ? `/home/${d.date}/posts/${d.slug}` : null }).catch(() => ""); if (signal.aborted) return;
       body = trusted(h); draw();
     }
   },

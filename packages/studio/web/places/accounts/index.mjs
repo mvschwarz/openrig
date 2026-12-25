@@ -305,7 +305,8 @@ export function providersUsed(roster) {
     const p = a?.app === RUNTIME.claude ? "claude" : a?.app === RUNTIME.codex ? "codex" : null;
     if (p && !out.includes(p)) out.push(p);
   }
-  return out;
+  // Agents listed, but none with a runtime Studio knows: the team's providers aren't known, so nothing is judged unused.
+  return out.length ? out : null;
 }
 /** The person's next needed sign-in, the one orange on Sign-ins: the first provider this machine's agents use that isn't signed in (or
  *  whose sign-in stopped working). None when everything they need is signed in. @param {any} d @returns {"claude" | "codex" | ""} */
@@ -337,6 +338,11 @@ export function takeStartParam() {
   if (want) { u.searchParams.delete("start"); try { history.replaceState(history.state, "", u.pathname + u.search + u.hash); } catch { /* the address stays; the start is still once */ } }
   return want;
 }
+/** Whether Sign-ins shows a service's card: every service but Claude and Codex; those two only where the machine's team uses them, or
+ *  they're signed in here. @param {any} id @param {any} d */
+export const shownProvider = (id, d) => (id !== "claude" && id !== "codex") || used(id, d) || d?.signin?.current?.[id]?.signedIn === true || seatSaysIn(d, id)
+  // A seat here waiting on that provider's sign-in: the team uses it, whatever its runtime reads.
+  || (Array.isArray(d?.roster?.agents) && d.roster.agents.some((/** @type {any} */ a) => a?.about?.signinNeeded === id));
 /** Whether this machine's agents use the provider (unknown roster: assumed, so nothing is hidden). @param {"claude" | "codex"} p @param {any} d */
 export const used = (p, d) => { const u = providersUsed(d?.roster); return !u || u.includes(p); };
 /** Sign-ins' order: the providers this machine's agents use first, in that order; then an urgent card; then the page's order.
@@ -631,6 +637,9 @@ export default /** @satisfies {import("../../types").Place} */ ({
         : unset ? [own("claude"), own("codex"), quiet("github"), opCard(d, true), vercelCard(d, true), quiet("ts")]
         : [claudeCard(d, true), codexCard(d, true), githubCard(d, true), opCard(d, true), vercelCard(d, true), tsCard(d, true)];
       if (!unset && !off && !noPy) cards.splice(0, cards.length, ...signinOrder(cards, d));
+      // Only the coding providers this machine's team uses: a Claude team never reads "Codex isn't signed in here". One
+      // that's signed in anyway still shows, and so does every provider while the team isn't known yet.
+      cards.splice(0, cards.length, ...cards.filter((c) => shownProvider(c.id, d)));
       side.head = headOf(ctx); side.rows = cards.map((c) => ({ id: c.id, name: c.name, state: c.state })); drawSide();
       const notice = off ? html`<div class="or-notice" role="note" data-accounts-off>${W.accountsOff}</div>`
         : noPy ? html`<div class="or-notice" role="note" data-signin-no-python>${W.noPython}</div>`
@@ -705,6 +714,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const addedTpl = (d, x) => { const by = adderOf(d, x); return by === undefined ? nothing : html` <span class="v2-dim">· ${by ? W.addedBy(by) : W.addedNone}</span>`; };
     // The card's "what" line names who added the account the agents use.
     const whatOf = (d, p, x) => { const by = x ? adderOf(d, x) : undefined; return by === undefined ? W[p].what : by ? W.whatBy[p](by) : W.whatNone[p]; };
+    // Sign out is always the card's LAST action (after Sign in again and Add another): it ends the sign-in at the provider, so it never
+    // lands in the spot an earlier action held (after a failed finish, "Check" became "Sign out" under the person's next click).
     const signOutBtn = (p, x) => (x ? btn(W.signOut, () => { st.signingOut[p] = x.accountId; paint(); }, { busy: st.busy.has(p), attr: "signout" }) : nothing);
     const signOutAsk = (p, x) => {
       if (!x || st.signingOut[p] !== x.accountId) return nothing;
@@ -769,7 +780,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       const others = can ? othersOpen(d, a) : "";
       if (can && openNow(a)) {
         body = html`${starterOf(d, a) ? html`<p class="or-hint" data-started-by>${W.startedBy(starterOf(d, a))}</p>` : nothing}<ol class="or-flow acct-steps" role="list"><li><a class="or-link" href=${a.link} target="_blank" rel="noopener noreferrer">${P.open}</a></li>
-          <li>${P.paste}<div class="acct-row"><input class="or-input" id="acct-claude-code" type="password" autocomplete="off" spellcheck="false" aria-label=${P.paste}>
+          <li>${P.paste}<div class="acct-row"><input class="or-input" id="acct-claude-code" type="password" autocomplete="one-time-code" spellcheck="false" aria-label=${P.paste}>
           ${btn(P.finish, () => { const i = /** @type {HTMLInputElement} */ (el.querySelector("#acct-claude-code")); const code = i.value.trim(); i.value = ""; if (code) act("claude", "/api/signin/code", { attemptId: a.attemptId, code }); }, { primary: true, busy })}</div></li></ol>
           ${restartLink("claude", a)}`;
       } else if (a?.status === "verifying" && !a.stale) {
@@ -778,7 +789,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         body = html`${stopped ? nothing : lineOf(P.signedIn(cur.account || active?.label || "", when(cur.since)))}${stopped || !attemptAfter(a, cur) ? nothing : lastTry(a, Boolean(others))}${accountRows(d, "claude", can)}${can ? signOutAsk("claude", active ?? OTHER_ROW) : nothing}
           ${active?.cameBack ? say({ text: W.cameBack(active.label || P.name), bad: true, asIs: true }) : nothing}`;
         acts = can ? html`${!checking ? btn(P.again, () => act("claude", "/api/signin/start", startBody("claude", active ? { mode: "reauth", account: active.accountId } : {})), { busy }) : nothing}
-          ${signOutBtn("claude", active ?? (d.signin?.accounts?.claudeOther === true ? OTHER_ROW : null))}${linkBtn(P.add, () => act("claude", "/api/signin/start", startBody("claude", { mode: "add" })), "add")}` : nothing;
+          ${linkBtn(P.add, () => act("claude", "/api/signin/start", startBody("claude", { mode: "add" })), "add")}${signOutBtn("claude", active ?? (d.signin?.accounts?.claudeOther === true ? OTHER_ROW : null))}` : nothing;
       } else if (cur.signedIn === false) {
         // "Not signed in yet." is the Sign in app's own answer; under "Signed in on this computer" it would contradict the state word. So
         // would an old attempt's failure line ("The sign-in stopped before it finished."): left out too.
@@ -811,7 +822,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         body = html`${stopped ? nothing : lineOf(P.signedIn(active?.label))}${stopped || !attemptAfter(a, cur) ? nothing : lastTry(a, Boolean(others))}${accountRows(d, "codex", can)}${can ? signOutAsk("codex", active ?? OTHER_ROW) : nothing}
           ${active?.cameBack ? say({ text: W.cameBack(active.label || P.name), bad: true, asIs: true }) : nothing}${notASignin(d)}`;
         acts = can ? html`${!checking && active ? btn(W.claude.again, () => act("codex", "/api/signin/start", startBody("codex", { mode: "reauth", account: active.accountId })), { busy }) : nothing}
-          ${signOutBtn("codex", active ?? (otherKey(d) ? OTHER_ROW : null))}${linkBtn(P.add, () => act("codex", "/api/signin/start", startBody("codex", { mode: "add" })), "add")}` : nothing;
+          ${linkBtn(P.add, () => act("codex", "/api/signin/start", startBody("codex", { mode: "add" })), "add")}${signOutBtn("codex", active ?? (otherKey(d) ? OTHER_ROW : null))}` : nothing;
       } else if (cur.signedIn === false) {
         body = html`${checking || seatSaysIn(d, "codex") ? nothing : html`<p>${P.none}</p>`}${checking || seatSaysIn(d, "codex") ? nothing : lastTry(a, Boolean(others))}${notASignin(d)}${savedRows(d, "codex", can)}`;
         acts = can && !checking ? btn(P.start, () => act("codex", "/api/signin/start", startBody("codex")), { primary: nextSignin(d) === "codex", busy }) : nothing;

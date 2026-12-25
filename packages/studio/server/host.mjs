@@ -23,7 +23,7 @@ import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
 import { isNotSignedInBanner } from "../web/places/agents/signin-banner.mjs";
 import { displaySummary } from "./places/lib/items.mjs";
-import { workBookkeeping } from "./places/lib/housekeeping.mjs";
+import { workBookkeeping, CONVERSATION_NOTICE } from "./places/lib/housekeeping.mjs";
 import { studioReach, serveReach, REACH_PATH } from "./studio-reach.mjs";
 import { pressDuties, coreRoster } from "./press-duties.mjs";
 import { startNotify, promptsOf } from "./places/needs-notify.mjs";
@@ -1135,13 +1135,16 @@ export function deliveredBlocks(text, { person = null } = {}) {
     // The whole body must be Core's nudge (never a relayed one: a network hub's prefix is someone else's words), and its original stays.
     const nudge = openrig && !q ? nudgeLine(body) : null;
     if (nudge) { out.push({ sender: "OpenRig", handoff: false, summary: nudge, event: true, original: m[0].replace(/^\n/, "") }); continue; }
-    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
+    // A hand-off keeps its row's id, so the host can tell OpenRig's notices to the agent from work by the row itself (markNotices).
+    out.push({ sender: openrig ? "OpenRig" : seat[1], ...(openrig ? {} : { address: m[1].trim() }), handoff: !!q, ...(q ? { qitemId: q[1] } : {}), summary: summary.slice(0, 200), original: m[0].replace(/^\n/, "") });
   }
   if (!found) return null;
   textPart(t.slice(at));
   return out;
 }
 
+/** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
+const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000;
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -2276,7 +2279,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (!(r?.status === 200 && Array.isArray(r.body))) throw new Error("queue unreadable");   // unknown, never "nothing open"
       // A roster receipt records the team, and a network's standing instructions are the seat's to read: neither is work left
       // for a stopped agent. Use Work's exact Core markers.
-      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions"].includes(workBookkeeping(x) ?? ""));
+      const row = r.body.find((x) => typeof x?.qitemId === "string" && !["team-notice", "network-instructions", "kit-notice"].includes(workBookkeeping(x) ?? ""));
       if (row) return { id: row.qitemId, title: displaySummary(row) || "an item in Work" };
     }
     return null;
@@ -2355,6 +2358,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // box-chat marks a person's own Studio send with by: "<address>" (Apps, own-sends). Labels are per request, never stored with a shared
   // read: "You" when it's THIS viewer's send address, else the person's name from Core's people, else unmarked ("To <agent>" on the page).
   const sentBy = (addr, labels) => !addr || !labels ? {} : labels.mine && addr === labels.mine ? { by: "you" } : (labels.nameOf?.(addr) ? { byName: labels.nameOf(addr) } : {});
+  /** OpenRig's notices TO the agent among a conversation's hand-offs (its standing instructions, a guidance change, the organize-work kit's
+   *  tells, the roster notice): known by the ROW the hand-off names, by Core's own marks (from daemon@kernel, its openrig-notice tag or id;
+   *  lib/housekeeping.mjs workBookkeeping), never by wording or by the "OpenRig" label alone (a network member's request arrives from
+   *  daemon@kernel too). Each gets notice: "instructions" | "notice", and the page folds it out of the person's words (fold.mjs). A row that
+   *  can't be read stays as it was. Rows are read once per id (their tags never change), a few at a time, within a budget. */
+  const noticeKinds = new Map();
+  const markNotices = async (messages) => {
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && typeof m.qitemId === "string" && !noticeKinds.has(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+    await Promise.all(ids.map(async (id) => {
+      const r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      if (r.status === 200 && r.body) noticeKinds.set(id, CONVERSATION_NOTICE[workBookkeeping(r.body) ?? ""] ?? null);
+      else if (r.status === 404) noticeKinds.set(id, null);
+    }));
+    while (noticeKinds.size > NOTICE_CACHE) noticeKinds.delete(noticeKinds.keys().next().value);
+    return markKnown(messages);
+  };
+  /** The same marks from what's already been read, with no read: for the wall's tight latest reads. */
+  const markKnown = (messages) => messages.map((m) => (typeof m?.qitemId === "string" && noticeKinds.get(m.qitemId) ? { ...m, notice: noticeKinds.get(m.qitemId) } : m));
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
     // Unwrap a paste wrapper, then sort harness and OpenRig plumbing from the person's words (plumbingOf).
     .flatMap((x) => {
@@ -2380,7 +2401,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // into a seat's startup).
     if (_by && !blocks) return [{ ...plain, sent: true, ...sentBy(_by, labels) }];
     return blocks ? blocks.map((b) => (b.person ? { from: "me", text: b.summary, at: m.at } : b.event ? { from: "other", sender: b.sender, handoff: false, text: b.summary, event: true, original: b.original, at: m.at }
-      : { from: "other", ...personSender(b, labels), handoff: b.handoff, original: b.original, at: m.at })) : [plain];
+      : { from: "other", ...personSender(b, labels), handoff: b.handoff, ...(b.qitemId ? { qitemId: b.qitemId } : {}), original: b.original, at: m.at })) : [plain];
   });
   // A person's answer handed to the lead would read "Handoff from <customer id> ·
   // <customer id>@external answered: …". A person (an @external address) is named the way answeredTitle names them: "You" for this
@@ -2497,7 +2518,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
     if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: markKnown(chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP)), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2510,7 +2531,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: chatMessages(c.messages, labels).slice(-LATEST_KEEP), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: markKnown(chatMessages(c.messages, labels).slice(-LATEST_KEEP)), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {
@@ -3435,7 +3456,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const key = await viewerKey(req), va = typeof c?.viewer?.address === "string" ? c.viewer.address : "";
           const trusted = !!va && !!c.viewer.human?.address && c.viewer.human.address === va;
           if (key) { if (trusted) sendsAs.set(key, va); else sendsAs.delete(key); }
-          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: chatMessages(c.messages, await labelsFor(key)) });
+          return json(res, 200, { canSend: cfg.writes, ...(cfg.writes ? {} : { why: "Sending to agents isn't turned on for this machine." }), messages: await markNotices(chatMessages(c.messages, await labelsFor(key))) });
         }
         // Conversation continuity (Core's reads through box-chat): the boundary facts for this agent's Conversation, and
         // one earlier session's messages, read on request and kept apart from the current thread (the page's send matching never sees them).

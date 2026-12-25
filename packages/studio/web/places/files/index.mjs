@@ -150,7 +150,10 @@ export function table(rows) {
  *  would otherwise draw dark text on a dark theme). @param {string} name @param {string} url @param {string} text */
 export function pageTpl(name, url, text, truncated = false, { compact = false } = {}) {
   // compact: the shell's side viewer, whose head already offers Open full (one way out, not two); Files' own view keeps Open the page.
-  return html`<iframe title=${name} src=${url} sandbox="" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
+  // allow-scripts, never with allow-same-origin: a page styled by its own script (a Tailwind tag, which agents' pages often use) drew bare
+  // in a frame with no scripts (a Hosted first run's preview). Its scripts run in an opaque origin, never as Studio: no
+  // cookies, no storage, no reach into this page. The file server's own policy (the SDK's sandbox allow-scripts) still applies on top.
+  return html`<iframe title=${name} src=${url} sandbox="allow-scripts" referrerpolicy="no-referrer" style="display:block;width:100%;height:70vh;min-height:320px;border:0;background:white"></iframe>${compact ? nothing : html`<p class="sub"><a class="or-link" href=${url} target="_blank" rel="noopener">Open the page<span class="vh"> (opens in a new tab)</span></a></p>`}<details><summary>Show the source</summary><pre class="term" style="white-space:pre-wrap;box-shadow:none">${text}</pre>${truncated ? html`<p class="sub">Showing the start of this file.</p>` : ""}</details>`;
 }
 
 async function view(el, root, path, ctx, signal, { compact = false } = {}) {

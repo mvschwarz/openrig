@@ -11,7 +11,9 @@ const ctx = { href: (t) => (t.file ? `/files/${t.file.root}/${t.file.path}` : "#
 
 test("a bare path to a file in Files links; one that isn't stays text; code and the Markdown form are as before", async () => {
   const out = await markdown("Your page is ready: /home/ana/seed-swap/index.html. It runs on /usr/bin/node.", { ctx, pathLinks: true, breaks: true });
-  assert.match(out, /<a class="lnkin" href="\/files\/seed-swap\/index\.html">\/home\/ana\/seed-swap\/index\.html<\/a>/);
+  // It reads by its name, never the server path: "index.html in Seed swap".
+  assert.match(out, /<a class="lnkin" href="\/files\/seed-swap\/index\.html">index\.html in Seed swap<\/a>/);
+  assert.doesNotMatch(out, /\/home\/ana/, "no server path left in what the person reads");
   assert.match(out, /runs on \/usr\/bin\/node\./, "not in Files: as written");
   assert.doesNotMatch(out, /not available/);
   const code = await markdown("Run `cat /home/ana/seed-swap/index.html`", { ctx, pathLinks: true });
@@ -20,4 +22,17 @@ test("a bare path to a file in Files links; one that isn't stays text; code and 
   assert.match(md, /the page <span class="gone">\(not available\)<\/span>/, "an explicit link that resolves to nothing still says so");
   const off = await markdown("Your page: /home/ana/seed-swap/index.html", { ctx });
   assert.doesNotMatch(off, /lnkin/, "without pathLinks (a file, a post): no change");
+});
+
+test("a project folder reads as the project's name; a Press post's Studio route is left as it is", async () => {
+  const { pathLabel } = await import("../web/shell/markdown.mjs");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site"), "Pottery site");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site/"), "Pottery site");
+  assert.equal(pathLabel("/home/hosted/work/pottery-site/index.html"), "index.html in Pottery site");
+  assert.equal(pathLabel("/home/ana/notes.md"), "notes.md");
+  // As Studio's Files resolve answers: a folder only when asked as an entry (entry=1); asked as a file, it isn't found.
+  const folderCtx = { ...ctx, api: async (url) => new URL(url, "http://x").searchParams.get("entry") === "1" ? { ok: true, file: { root: "work", path: "pottery-site" } } : { ok: false } };
+  const out = await markdown("The site is in /home/hosted/work/pottery-site now.", { ctx: folderCtx, pathLinks: true });
+  assert.match(out, />Pottery site<\/a>/);
+  assert.doesNotMatch(out, /\/home\/hosted/);
 });

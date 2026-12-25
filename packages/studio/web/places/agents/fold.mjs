@@ -145,6 +145,31 @@ const MOVED_TALK = /\b(?:queue item|(?:the|that|this) (?:row|notice|hand-?off))\
 /** The move is the person's news, however it's worded. A turn that names an address (with or without http://) or the
  *  move itself never folds: "Studio has moved to 127.0.0.1:9451 …", "Studio is now at 127.0.0.1:9451 …". */
 const MOVED_NEWS = /\b(?:\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[0-9a-f:]+\])(?::\d{2,5})?\b|\bmoved\b|\bnow at\b/i;
+/** OpenRig's notices TO the agent, known by their row (the host's markNotices: from daemon@kernel with Core's openrig-notice tag or id, never
+ *  by wording): notice "instructions" (its standing instructions, a guidance change, the organize-work kit) or "notice" (the roster notice).
+ *  Text written for an agent isn't the person's conversation: they fold, never drop, so each is one click away. */
+const isMarkedNotice = (/** @type {any} */ m) => !!m && m.from === "other" && m.sender === "OpenRig" && (m.notice === "instructions" || m.notice === "notice");
+const isMarkedInstructions = (/** @type {any} */ m) => isMarkedNotice(m) && m.notice === "instructions";
+/** The one muted line for OpenRig's instruction notices and the agent's turns about them */
+export const instructionsWords = (/** @type {string} */ agent) => `OpenRig updated ${agent}'s instructions.`;
+/** The agent's turn about such a notice: it names the row, the notice, its instructions or OpenRig's own sessions ("the row's own text says
+ *  to mark it done once read"; "no sessions of the person's own were found (only OpenRig's own 5, which are skipped)"). */
+// Real replies say it many ways (a Claude Code Advisor on a fresh Core: "Informational only; marking it done."):
+// marking/marked/mark it done or read, informational, no action needed, nothing to do.
+const NOTICE_TALK = /\b(?:queue item|(?:the|that|this) (?:row|notice|hand-?off)|standing instructions|mark(?:ed|ing)? (?:it|this|that|the row|the notice)(?: as)? (?:done|read)|informational(?: only)?|no action (?:is )?(?:needed|required)|(?:needs?|needed) no action|nothing (?:for me )?to do|OpenRig's own|CLAUDE\.md|(?:re-?read|read) (?:the|my|its) instructions)\b/i;
+/** The agent's turns from k that only answer a marked notice: short, about it (NOTICE_TALK), no link, no ask, no news (a queue id or a bare
+ *  count isn't news). The first turn that isn't stops the fold, so anything for the person shows. */
+const noticeAnswers = (/** @type {any[]} */ messages, /** @type {number} */ k) => {
+  const out = [];
+  for (let x = k; x < messages.length; x++) {
+    const m = messages[x], t = String(m?.from === "agent" ? m.text ?? "" : "");
+    if (!t || t.length > ANSWER_MAX * 2 || FOR_THE_PERSON.test(t) || !NOTICE_TALK.test(t)) break;
+    const plain = t.replace(QITEM_ID, "").replace(/\b\d+\b/g, "");
+    if (sentences(plain).some((y) => ASKS.test(y) || NEWS.test(y))) break;
+    out.push(m);
+  }
+  return out;
+};
 /** The conversation's rows and folds, in order, keyed like the rows (a fold by its first notice, so a growing run updates in place and keeps
  *  its open state).
  *  - OpenRig's checks on stuck work fold into their own line.
@@ -199,6 +224,13 @@ export function foldEntries(messages, keys) {
       let j = i; while (j + 1 < messages.length && isStuckWorkCheck(messages[j + 1])) j++;
       entries.push({ key: `stuck:${keys[i]}`, stuck: messages.slice(i, j + 1) }); i = j; continue;
     }
+    // OpenRig's instruction notices (marked by their row) and the agent's turns about them: one muted line, "OpenRig updated <agent>'s instructions."
+    if (isMarkedInstructions(messages[i])) {
+      let j = i; while (j + 1 < messages.length && isMarkedInstructions(messages[j + 1])) j++;
+      const run = messages.slice(i, j + 1), replies = noticeAnswers(messages, j + 1);
+      entries.push({ key: `instructions:${keys[i]}`, guidance: run, by: "OpenRig", instructions: true, ...(replies.length ? { replies, order: messages.slice(i, j + 1 + replies.length) } : {}) });
+      i = j + replies.length; continue;
+    }
     const seat = isGuidanceNotice(messages[i]), ours = !seat && isOpenRigGuidance(messages[i]);
     if (seat || ours) {
       const same = (/** @type {any} */ m) => (seat ? isGuidanceNotice(m) && m.sender === messages[i].sender : isOpenRigGuidance(m));
@@ -218,11 +250,11 @@ export function foldEntries(messages, keys) {
       i = at - 1; continue;
     }
     if (!isOpenRigNotice(messages[i])) { entries.push({ key: keys[i], m: messages[i] }); continue; }
-    let j = i; while (j + 1 < messages.length && isOpenRigNotice(messages[j + 1]) && !isOpenRigGuidance(messages[j + 1])) j++;
+    let j = i; while (j + 1 < messages.length && isOpenRigNotice(messages[j + 1]) && !isOpenRigGuidance(messages[j + 1]) && !isMarkedInstructions(messages[j + 1])) j++;
     const run = messages.slice(i, j + 1), replies = run.some(isOpenRigMoved) ? answers(j + 1, [], MOVED_TALK, MOVED_NEWS)
-      : run.some(isOpenRigRoster) ? rosterAnswers(j + 1) : [];
+      : run.some(isOpenRigRoster) ? rosterAnswers(j + 1) : run.some(isMarkedNotice) ? noticeAnswers(messages, j + 1) : [];
     entries.push({ key: `notices:${keys[i]}`, run, ...(replies.length ? { replies } : {}) }); i = j + replies.length;
   }
   return entries;
 }
-export const isOpenRigNotice = (m) => isOpenRigMoved(m) || isOpenRigRoster(m) || (!!m && m.from === "other" && m.sender === "OpenRig" && !m.handoff && OPENRIG_NOTICE.some((r) => r.test(String(m.text ?? ""))));
+export const isOpenRigNotice = (m) => isMarkedNotice(m) || isOpenRigMoved(m) || isOpenRigRoster(m) || (!!m && m.from === "other" && m.sender === "OpenRig" && !m.handoff && OPENRIG_NOTICE.some((r) => r.test(String(m.text ?? ""))));

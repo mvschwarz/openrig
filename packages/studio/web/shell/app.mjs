@@ -125,7 +125,10 @@ const icon = (name) => `<span class="g"><or-icon name="${esc(name)}" size="20"><
 // A machine page: an added machine's own page, inside its primary Studio. The chooser leads back.
 const MACHINE = Object.freeze({ name: machineName, back: "Back to your Studio" });   // a name with the word "machine" in it stays as is
 // This machine's name: the setup copy in studio-ui.json.
-const workspaceName = () => S.info.workspace || "";
+/** The workspace as a person reads it: a name, never a server path. A workspace configured as a folder ("/home/hosted/work") reads by that
+ *  folder's name in words ("Work"). */
+const workspaceName = () => { const w = String(S.info.workspace || ""); if (!w.startsWith("/")) return w;
+  const last = w.replace(/\/+$/, "").split("/").filter(Boolean).at(-1) ?? ""; const words = last.replace(/[-_]+/g, " ").trim(); return words ? words[0].toUpperCase() + words.slice(1) : ""; };
 const hereName = () => (S.info.machinePage?.studio ? MACHINE.name(workspaceName() || "This") : workspaceName() || WORDS.thisMachine);
 // No "Ask your lead" in the header: its button and ⌘K are gone; a lead is asked from its own Conversation.
 // Your mode: At my desk, the one that's live; Away is coming soon.

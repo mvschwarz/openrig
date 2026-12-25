@@ -691,7 +691,7 @@ test("multi-machine regressions: an added machine's page adds no location; anoth
 test("a Hosted box's generic rig 'hosted' reads as its team in the tree, the rigs table and the rig page", () => {
   const v = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
   // The location is "Hosted machine <n>"; the rig is its team (l.team), else the location's name.
-  assert.match(v, /rig === HOSTED_RIG && \(l\?\.team \|\| l\?\.name\) \? String\(l\.team \|\| l\.name\) : rig/);
+  assert.match(v, /rig === HOSTED_RIG && \(l\?\.team \|\| l\?\.name\) \? String\(l\.team \|\| l\.name\) : LWORDS\.team\(rig\)/);
   assert.match(v, /import \{ HOSTED_RIG \} from "\.\/agent-page\.mjs";/, "one constant");
   assert.match(v, /label: rigName\(rig, l\) \|\| "—", text: rigName\(rig, l\),/, "the tree");
   assert.match(v, /<b>\$\{rigName\(g\.rig, l\) \|\| "—"\}<\/b><\/a>/, "the location's rigs table");

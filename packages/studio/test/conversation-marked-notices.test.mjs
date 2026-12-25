@@ -1,0 +1,106 @@
+// OpenRig's notices TO an agent (its standing instructions, a guidance change, the organize-work kit's tells) never read as the person's
+// conversation (a new Hosted customer's first run). They're known by the ROW the hand-off names, by Core's own marks (from
+// daemon@kernel, an openrig-notice tag or id), never by wording or by the "OpenRig" label alone: a network member's request arrives from
+// daemon@kernel too. They fold into one muted line with the agent's turns about them, never dropped.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { foldEntries, instructionsWords } from "../web/places/agents/fold.mjs";
+import { workBookkeeping, CONVERSATION_NOTICE } from "../server/places/lib/housekeeping.mjs";
+
+const keys = (ms) => ms.map((_, i) => String(i));
+const from = (text, x = {}) => ({ from: "other", sender: "OpenRig", handoff: true, text, ...x });
+const agent = (text) => ({ from: "agent", text });
+const me = (text) => ({ from: "me", text });
+
+test("the rows Core marks as notices to an agent: standing instructions, guidance, the kit's three tells; never a member's request", () => {
+  const kernel = { sourceSession: "daemon@kernel" };
+  const kind = (row) => CONVERSATION_NOTICE[workBookkeeping(row) ?? ""] ?? null;
+  assert.equal(kind({ ...kernel, qitemId: "qitem-network-instructions-0123456789abcdef-01234567", tags: ["openrig-notice:network-instructions"] }), "instructions");
+  assert.equal(kind({ ...kernel, qitemId: "qitem-x", tags: ["openrig-notice:guidance-changed"] }), "instructions");
+  for (const t of ["openrig-notice:kit-updated", "openrig-notice:kit-installed", "openrig-notice:kit-removed"]) assert.equal(kind({ ...kernel, qitemId: "qitem-k1", tags: [t] }), "instructions", t);
+  assert.equal(kind({ ...kernel, qitemId: "qitem-roster-ready-0123456789abcdef0123", tags: ["roster-ready"] }), "notice");
+  // A network member's request: from daemon@kernel, but no notice mark. It stays the agent's input, shown.
+  assert.equal(kind({ ...kernel, qitemId: "qitem-netin-abc", tags: ["network-direction:inbound"] }), null);
+  // The kit's tag from a seat isn't OpenRig's: only daemon@kernel's rows count.
+  assert.equal(kind({ sourceSession: "dev-lead@team", qitemId: "qitem-k2", tags: ["openrig-notice:kit-updated"] }), null);
+});
+
+test("a marked instructions notice and the agent's turns about it fold into one muted line; the person's next words and the agent's answer show", () => {
+  const ms = [
+    from("OpenRig: your standing instructions for the network OpenRig network (xgdsawfka5dd2vkl)", { notice: "instructions" }),
+    agent("Done. The row's own text says to mark it done once read, so I closed it."),
+    me("Can you build me a pottery site?"),
+    agent("Yes. I'll start with the home page and a gallery."),
+  ];
+  const e = foldEntries(ms, keys(ms));
+  assert.equal(e.length, 3);
+  assert.equal(e[0].instructions, true);
+  assert.deepEqual(e[0].guidance, [ms[0]]);
+  assert.deepEqual(e[0].replies, [ms[1]]);
+  assert.equal(e[1].m, ms[2]); assert.equal(e[2].m, ms[3]);
+  assert.equal(instructionsWords("Advisor"), "OpenRig updated Advisor's instructions.");
+});
+
+test("the kit's update notice and the agent's bookkeeping reply fold; a reply with a link, a question or news shows", () => {
+  const kit = from("OpenRig: Organize my work was updated.", { notice: "instructions" });
+  const quiet = agent("I re-read my instructions. No sessions of the person's own were found (only OpenRig's own 5, which are skipped).");
+  assert.deepEqual(foldEntries([kit, quiet], ["0", "1"])[0].replies, [quiet]);
+  for (const t of ["I read the row. Which page should I start with?", "I read the row. Your site is up: [Pottery site](/files/work/pottery-site/index.html)", "The row says to re-read, but the build failed."]) {
+    const e = foldEntries([kit, agent(t)], ["0", "1"]);
+    assert.equal(e.length, 2, t); assert.equal(e[1].m.text, t);
+  }
+});
+
+test("a real Advisor's short answers to a kit notice fold too", () => {
+  const kit = from("OpenRig: Organize my work was updated.", { notice: "instructions" });
+  for (const t of ["Informational only; marking it done.", "Noted. No action needed, so I've marked it as read.", "Nothing for me to do here; marked it done."]) {
+    const e = foldEntries([kit, agent(t)], ["0", "1"]);
+    assert.equal(e.length, 1, t); assert.equal(e[0].replies?.[0]?.text, t, t);
+  }
+  // still shows: a question, news or a link, however it opens
+  for (const t of ["Informational only. Should I reorganize your sessions now?", "Marking it done, but the kit failed to load."]) {
+    const e = foldEntries([kit, agent(t)], ["0", "1"]);
+    assert.equal(e.length, 2, t);
+  }
+});
+
+test("an unmarked hand-off from OpenRig (a member's request through the hub) stays the agent's input, shown", () => {
+  const req = from("Please add a dark mode toggle to the settings page");
+  const e = foldEntries([req, agent("On it: adding the toggle.")], ["0", "1"]);
+  assert.equal(e.length, 2); assert.equal(e[0].m, req);
+});
+
+test("the host marks a hand-off from OpenRig as a notice by reading its row; an unmarked row, or one it can't read, stays as it was", async (t) => {
+  const http = (await import("node:http")).default;
+  const { createHost } = await import("../server/host.mjs");
+  const AGENTS = [{ key: "agent-aaa", seat: "advisor@kernel", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
+  const nudge = (id, summary) => `[from daemon@kernel]\nFrom: daemon@kernel\nTo: advisor@kernel\n---\nQueue handoff: ${id} - check your queue. Summary: ${summary}\n---\n↩ Sent by OpenRig itself, not by a seat. Act on the row it names.`;
+  const transcript = [
+    { from: "user", text: nudge("qitem-network-instructions-0123456789abcdef-01234567", "OpenRig: your standing instructions for the network Acme (acme)"), at: "2026-12-25T10:00:00Z" },
+    { from: "user", text: nudge("qitem-netin-member1", "Please add a dark mode toggle"), at: "2026-12-25T10:01:00Z" },
+    { from: "user", text: nudge("qitem-gone-000000", "Something"), at: "2026-12-25T10:02:00Z" },
+  ];
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb === "agent-aaa" ? [200, { messages: transcript }] : [403, {}]) };
+  const rows = {
+    "qitem-network-instructions-0123456789abcdef-01234567": { qitemId: "qitem-network-instructions-0123456789abcdef-01234567", sourceSession: "daemon@kernel", tags: ["openrig-notice:network-instructions"] },
+    "qitem-netin-member1": { qitemId: "qitem-netin-member1", sourceSession: "daemon@kernel", tags: ["network-direction:inbound"] },
+  };
+  const read = [];
+  const fetchImpl = async (url, init) => {
+    const m = /\/api\/queue\/([^/?]+)$/.exec(String(url));
+    if (m) { const id = decodeURIComponent(m[1]); read.push(id); return rows[id] ? new Response(JSON.stringify(rows[id]), { status: 200 }) : new Response("{}", { status: 404 }); }
+    return new Response("{}", { status: 404 });
+  };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "advisor@kernel", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const get = async () => (await fetch(`http://127.0.0.1:${s.address().port}/api/studio/agents/advisor%40kernel/conversation`)).json();
+  const out = await get();
+  const others = out.messages.filter((m) => m.from === "other");
+  assert.equal(others.length, 3, JSON.stringify(out.messages));
+  assert.equal(others[0].notice, "instructions");
+  assert.equal(others[1].notice, undefined, "a member's request stays the agent's input");
+  assert.equal(others[2].notice, undefined, "a row that can't be found stays as it was");
+  await get();
+  assert.equal(read.filter((id) => id === "qitem-network-instructions-0123456789abcdef-01234567").length, 1, "a row is read once: its tags never change");
+});
