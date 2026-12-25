@@ -1,0 +1,89 @@
+// A service page shows its schedule: each standing duty's clock from the reminder whose watchdog id the
+// running-a-service skill writes beside it in SPEC.md, read from Core's own job; and what the service handled in the last day.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { dutyLines, everyWords, clockOf, dutiesOf, handledOf, _resetDuties, MAX_DUTIES } from "../server/places/lib/duties.mjs";
+
+const ID1 = "01AAAAAAAAAAAAAAAAAAAAAAAA", ID2 = "01BBBBBBBBBBBBBBBBBBBBBBBB", ID3 = "01CCCCCCCCCCCCCCCCCCCCCCCC";
+const SPEC = `---
+workshape: service
+---
+# Backups
+
+## Standing duties
+- Backup restore test, weekly (watchdog \`${ID1}\`)
+- Nightly backup check: ${ID2}
+- Answer restore requests within a day
+1. Rotate the old copies — reminder ${ID3}
+
+## Areas
+- Not a duty ${"01DDDDDDDDDDDDDDDDDDDDDDDD"}
+`;
+
+test("the duties are the Standing duties lines that name a reminder, in their own words, and nothing past the section", () => {
+  assert.deepEqual(dutyLines(SPEC), [
+    { words: "Backup restore test, weekly", jobId: ID1 },
+    { words: "Nightly backup check", jobId: ID2 },
+    { words: "Rotate the old copies", jobId: ID3 },
+  ]);
+  assert.deepEqual(dutyLines("# A service\n\nNo duties here."), []);
+  const many = `## Standing duties\n${Array.from({ length: 20 }, (_, i) => `- duty ${i} 01${String(i).padStart(24, "A").replace(/[ILOU]/g, "A")}`).join("\n")}`;
+  assert.equal(dutyLines(many).length, MAX_DUTIES);
+});
+
+test("how often, in words", () => {
+  assert.deepEqual([86_400, 604_800, 172_800, 3_600, 21_600, 1_800, 0].map(everyWords), ["Daily", "Weekly", "Every 2 days", "Hourly", "Every 6 hours", "Every 30 minutes", "Repeating"]);
+});
+
+test("a duty's clock: next is the last reminder plus the interval; late only past a grace; a stopped job says so", () => {
+  const t = Date.parse("2026-12-25T09:00:00.000Z");
+  const job = { state: "active", intervalSeconds: 86_400, lastFireAt: "2026-12-25T08:00:00.000Z", registeredAt: "2026-12-20T08:00:00.000Z" };
+  assert.deepEqual(clockOf(job, t), { every: "Daily", next: "2026-12-26T08:00:00.000Z", state: "on-schedule" });
+  // Before its first reminder: from the registration.
+  assert.equal(clockOf({ ...job, lastFireAt: null, registeredAt: "2026-12-25T08:30:00.000Z" }, t).next, "2026-12-26T08:30:00.000Z");
+  // A daily clock's grace is 5% of a day (72 minutes): an hour past next is still on schedule, two hours is late.
+  const due = Date.parse("2026-12-26T08:00:00.000Z");
+  assert.equal(clockOf(job, due + 3_600_000).state, "on-schedule");
+  assert.deepEqual(clockOf(job, due + 7_200_000), { every: "Daily", next: "2026-12-26T08:00:00.000Z", state: "late", lateSince: "2026-12-26T08:00:00.000Z" });
+  // A short clock's grace is at least 10 minutes.
+  const quick = { ...job, intervalSeconds: 300, lastFireAt: "2026-12-25T09:00:00.000Z" };
+  assert.equal(clockOf(quick, Date.parse("2026-12-25T09:14:00.000Z")).state, "on-schedule");
+  assert.equal(clockOf(quick, Date.parse("2026-12-25T09:16:00.000Z")).state, "late");
+  assert.deepEqual(clockOf({ ...job, state: "stopped" }, t), { every: "Daily", next: null, state: "stopped" });
+});
+
+test("duties read Core's jobs once each, kept a minute; a missing job and an unreadable one are said apart", async () => {
+  _resetDuties();
+  const asked = [];
+  let clock = Date.parse("2026-12-25T09:00:00.000Z");
+  const daemon = async (p) => {
+    asked.push(p);
+    if (p.endsWith(ID1)) return { status: 200, body: { jobId: ID1, state: "active", intervalSeconds: 604_800, lastFireAt: "2026-12-21T04:00:00.000Z" } };
+    if (p.endsWith(ID2)) return { status: 404, body: { error: "job_not_found" } };
+    return { status: 503 };
+  };
+  const d = await dutiesOf(SPEC, daemon, { now: () => clock });
+  assert.deepEqual(d.map((x) => [x.words, x.known, x.state ?? null, x.next ?? null]), [
+    ["Backup restore test, weekly", true, "on-schedule", "2026-12-28T04:00:00.000Z"],
+    ["Nightly backup check", true, "missing", null],
+    ["Rotate the old copies", false, null, null],
+  ]);
+  assert.deepEqual(asked, [`/api/watchdog/${ID1}`, `/api/watchdog/${ID2}`, `/api/watchdog/${ID3}`]);
+  await dutiesOf(SPEC, daemon, { now: () => clock + 30_000 });
+  assert.equal(asked.length, 3, "kept for a minute");
+  await dutiesOf(SPEC, daemon, { now: () => clock + 61_000 });
+  assert.equal(asked.length, 6, "read again after it");
+});
+
+test("handled overnight: the agents' finished work in the last day, beside what waits on the person", () => {
+  const now = Date.parse("2026-12-25T09:00:00.000Z");
+  const items = [
+    { state: "done", assignee: { kind: "agent" }, updatedAt: "2026-12-25T02:00:00.000Z" },
+    { state: "done", assignee: { kind: "agent" }, updatedAt: "2026-12-24T10:00:00.000Z" },
+    { state: "done", assignee: { kind: "agent" }, updatedAt: "2026-12-24T08:00:00.000Z" },   // more than a day ago
+    { state: "done", assignee: { kind: "you" }, updatedAt: "2026-12-25T03:00:00.000Z" },     // the person's own, not handled for them
+    { state: "pending", open: true, assignee: { kind: "you" } },
+    { state: "pending", open: true, assignee: { kind: "you" }, fyi: true },
+  ];
+  assert.deepEqual(handledOf(items, now), { day: 2, forYou: 1 });
+});

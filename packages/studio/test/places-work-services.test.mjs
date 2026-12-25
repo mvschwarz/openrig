@@ -290,3 +290,27 @@ test('an SDLC mission keeps its rule: a row without a project still makes comple
   const b = await get(fixture(), 'project=ops&mission=builder', rows); assert.equal(b.ok, true, b.why);
   assert.equal(b.itemsKnown, false); assert.match(b.itemsWhy, /isn't labelled with its project/); assert.equal(b.mission.service, undefined);
 });
+
+// The service's schedule, from the reminder whose id its SPEC.md names beside the duty, and what it handled in the last day.
+test('a service page shows each standing duty\'s clock from its reminder, and what the service handled in the last day',async()=>{
+  const cfg=fixture(),spec=path.join(cfg.roots.work,'ops/missions/accounts/SPEC.md'),ID='01JQ7Z4X9M2K8V3N5P6R7S8T9W';
+  fs.appendFileSync(spec,`\n## Standing duties\n- Weekly usage check (watchdog ${ID})\n- Answer account requests within a day\n`);
+  const asked=[];let body;
+  await handle({method:'GET',url:'http://x/api/places/work/plan?project=ops&mission=accounts'},{},{path:'/plan',viewer:{owner:true,entityId:'maya'},cfg,json:(_r,_s,b)=>{body=b;return true;},
+    daemon:async p=>{const u=new URL(p,'http://fake');asked.push(u.pathname);
+      if(u.pathname===`/api/watchdog/${ID}`)return{status:200,body:{jobId:ID,state:'active',intervalSeconds:604800,lastFireAt:ago(24),registeredAt:ago(24*30)}};
+      if(u.pathname==='/api/queue/list'){let r=ROWS;for(const t of u.searchParams.getAll('tag'))r=r.filter(x=>x.tags.includes(t));return{status:200,body:r};}return{status:200,body:[]};}});
+  assert.equal(body.ok,true,body.why);
+  const s=body.mission.service;
+  assert.equal(s.duties.length,1);
+  assert.deepEqual([s.duties[0].words,s.duties[0].every,s.duties[0].state,s.duties[0].next],['Weekly usage check','Weekly','on-schedule',new Date(Date.parse(ago(24))+604800e3).toISOString()]);
+  assert.ok(asked.includes(`/api/watchdog/${ID}`));
+  assert.equal(typeof s.handled.day,'number');
+  const h=htmlString(svc.servicePage(body,ctx));
+  assert.match(h,/WEEKLY DUTY/);assert.match(h,/Weekly usage check/);assert.match(h,/On schedule/);assert.match(h,/handled in the last day · \d+ for you/);
+  // A stopped reminder and a service with no duty naming one are said plainly.
+  const stopped=htmlString(svc.scheduleHtml({duties:[{words:'Weekly usage check',known:true,every:'Weekly',state:'stopped',next:null}],handled:{day:0,forYou:0}}));
+  assert.match(stopped,/Stopped/);
+  assert.match(htmlString(svc.scheduleHtml({duties:[],handled:{day:3,forYou:1}})),/No standing duty here names its reminder yet[\s\S]*3 handled in the last day · 1 for you/);
+  assert.equal(svc.scheduleHtml({}),'','a page with neither (the project list) draws nothing');
+});
