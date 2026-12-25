@@ -62,7 +62,13 @@ export function checkClaudeAuth(deps: ProviderAuthDeps, installed: boolean): Pro
         status: "fail",
         message: `Claude Code is installed but not ready to launch: ${(err as Error).message}`,
         reason: "Claude Code seats cannot launch until the Claude CLI is logged in and usable.",
-        fix: "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
+        // Inside Claude Code's tool (CLAUDECODE=1), a token sign-in (CLAUDE_CODE_OAUTH_TOKEN) isn't passed to the commands it
+        // runs, so it can't be seen here: the person runs setup in their own terminal. Nothing reads or asks for the token.
+        fix: (deps.env ?? process.env).CLAUDECODE === "1"
+          ? "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
+            + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set. If you haven't signed in, run `claude auth login` "
+            + "or open `claude` once, then rerun `rig setup`."
+          : "Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.",
       };
     }
   } else {

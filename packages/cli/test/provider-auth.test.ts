@@ -48,6 +48,27 @@ describe("selectCodexProviderAuth", () => {
   });
 });
 
+// A person who signed in with a setup token (CLAUDE_CODE_OAUTH_TOKEN): Claude Code doesn't pass that token to the commands it
+// runs, so setup run from its tool can't see the sign-in. The words say so and send them to their own terminal, as the rigs skill
+// does; someone not signed in at all still gets claude auth login. Nothing reads or asks for the token.
+describe("claude_auth inside Claude Code's tool", () => {
+  const notSignedIn = { exec: () => { throw new Error("not logged in"); } };
+  const TOKEN_WORDS = "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
+    + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set. If you haven't signed in, run `claude auth login` "
+    + "or open `claude` once, then rerun `rig setup`.";
+  it("inside the tool with no sign-in it can see: names the token case first, and keeps claude auth login for no sign-in", () => {
+    const check = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true);
+    expect(check.status).toBe("fail");
+    expect(check.fix).toBe(TOKEN_WORDS);
+  });
+  it("in a terminal with no sign-in: claude auth login, as before", () => {
+    expect(checkClaudeAuth(deps({ ...notSignedIn, env: {} }), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");
+  });
+  it("signed in: unchanged, inside the tool or not", () => {
+    for (const env of [{ CLAUDECODE: "1" }, {}]) expect(checkClaudeAuth(deps({ env }), true)).toEqual({ name: "claude_auth", status: "pass", message: "Claude Code authentication available." });
+  });
+});
+
 describe("checkClaudeAuth and checkCodexAuth", () => {
   it("passes when the installed CLI auth probe succeeds", () => {
     expect(checkClaudeAuth(deps(), true).status).toBe("pass");
