@@ -1897,6 +1897,21 @@ describe("MCP Server", () => {
       await cleanup();
     });
 
+    it("rig_queue_create carries a person's choices (humanQuestions, each option's then included) as the CLI's --human-questions-file does", async () => {
+      const postFn = vi.fn(async () => ({ status: 201, data: { qitemId: "qitem-1" } }));
+      await setup({ post: postFn });
+      const humanQuestions = [{ id: "window", question: "Which refund window?", options: [
+        { id: "keep", label: "Keep 30 days", recommended: true, then: "Support keeps answering refunds the way it does now." },
+        { id: "short", label: "Move to 14 days" },
+      ] }];
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Pick one.", humanQuestions } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Which name?" } });
+      const bodies = postFn.mock.calls.map((call) => (call as unknown as [string, Record<string, unknown>])[1]);
+      expect(bodies[0]!.humanQuestions).toEqual(humanQuestions);
+      expect(bodies[1]).not.toHaveProperty("humanQuestions");
+      await cleanup();
+    });
+
     it("rig_queue_create reuses a given request id and names it when the outcome is unknown", async () => {
       const postFn = vi.fn(async () => { throw new Error("timed out after 5000ms"); });
       await setup({ post: postFn });
