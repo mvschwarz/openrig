@@ -1311,12 +1311,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       try { retireUnclaimedReminder(deps.queueRepo, notice.qitem_id); }
       catch (error) { deps.log?.(`Parked-owner reminder ${notice.qitem_id} kept: source reconciliation failed: ${String(error)}`); }
     }
-    // #5310: and OpenRig's relays to a person's conversation whose work has ended, by the escalation each one records.
+    // #5310: and OpenRig's relays to a person's conversation whose work has ended, by the escalation each one records. The
+    // note on a held relay is a same-state daemon note: bookkeeping, not the holder's response, so its park and wake stand.
     const openRelays = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
       AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(RELAY_TAG) as Array<{ qitem_id: string }>;
     for (const relay of openRelays) {
       if (dueToYield()) await yieldLoop();
-      try { retireEndedRelay(deps.queueRepo, relay.qitem_id, "stuck-sweep@system"); }
+      try {
+        retireEndedRelay(deps.queueRepo, relay.qitem_id, "daemon@system",
+          (workId, target) => custodyVerifiedTargets(deps.db, workId, [target]).has(target));
+      }
       catch (error) { deps.log?.(`Relay ${relay.qitem_id} kept: its work couldn't be reconciled: ${String(error)}`); }
     }
     const suppressionMinutes = deps.ladderSuppressionMinutes ?? resolveLadderSuppressionMinutes();

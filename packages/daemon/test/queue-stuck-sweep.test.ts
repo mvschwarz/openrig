@@ -35,6 +35,7 @@ import type { NetworkBinding } from "../src/domain/network/network-bindings.js";
 import type { HubSession } from "../src/domain/network/hub-client.js";
 import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RELAY_TAG, relayTaskId } from "../src/domain/return-route.js";
+import { lastMeaningfulTransition } from "../src/domain/queue-waiting.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
 
@@ -2051,25 +2052,33 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
   });
 
   it("a relay whose work has ended retires, naming that work; one whose work is open, missing or a prompt's stays; a claimed one keeps its custody", async () => {
-    const [done, handed, unrecorded, open, prompt] = [await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"),
-      await mkRow("dev@r")];
+    const [done, handed, crossHost, mismatched, unrecorded, open, prompt] = [await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"),
+      await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r")];
     db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(done.qitemId);
     // A handoff records its successor; a generic update can write handed-off with none, which isn't a handoff the relay can trust.
     db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = 'next@r', closure_reason = 'handed_off_to', closure_target = 'next@r' WHERE qitem_id = ?")
       .run(handed.qitemId);
+    // Across hosts the close records the successor id it derives, on that host.
+    repo.closeCrossHostHandoffSource({ qitemId: crossHost.qitemId, fromSession: "dev@r", toSession: "next@r2", terminalState: "handed-off",
+      closureTarget: `${deriveCrossHostSuccessorId(crossHost.qitemId, "next@r2", "mock-parent")}@mock-parent` });
+    // A recorded next owner this closure doesn't name is left from an earlier handoff, not this one.
+    db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = 'next@r', closure_reason = 'handed_off_to', closure_target = 'other@r' WHERE qitem_id = ?")
+      .run(mismatched.qitemId);
     db.prepare("UPDATE queue_items SET state = 'handed-off' WHERE qitem_id = ?").run(unrecorded.qitemId);
     db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on', tags = ? WHERE qitem_id = ?")
       .run(JSON.stringify(["wake-prompt-refusal"]), prompt.qitemId);
-    const relays = { done: await relayFor(done.qitemId), handed: await relayFor(handed.qitemId), unrecorded: await relayFor(unrecorded.qitemId),
+    const relays = { done: await relayFor(done.qitemId), handed: await relayFor(handed.qitemId), crossHost: await relayFor(crossHost.qitemId),
+      mismatched: await relayFor(mismatched.qitemId), unrecorded: await relayFor(unrecorded.qitemId),
       open: await relayFor(open.qitemId), prompt: await relayFor(prompt.qitemId), missing: await relayFor("qitem-no-such-work"),
       claimed: await relayFor(done.qitemId, "2") };
     db.prepare("UPDATE queue_items SET state = 'in-progress', claimed_at = ? WHERE qitem_id = ?").run(new Date().toISOString(), relays.claimed);
     await runSweep({ resolveOrchestrator: () => "orch@r" });
-    for (const [relay, work, state] of [[relays.done, done.qitemId, "done"], [relays.handed, handed.qitemId, "handed-off"]] as const) {
+    for (const [relay, work, state] of [[relays.done, done.qitemId, "done"], [relays.handed, handed.qitemId, "handed-off"],
+      [relays.crossHost, crossHost.qitemId, "handed-off"]] as const) {
       expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
       expect(relayNotes(relay)).toEqual([expect.stringContaining(`the work it was raised for, ${work}, has ended (${state})`)]);
     }
-    for (const relay of [relays.unrecorded, relays.open, relays.prompt, relays.missing]) {
+    for (const relay of [relays.mismatched, relays.unrecorded, relays.open, relays.prompt, relays.missing]) {
       expect(repo.getById(relay)!.state).toBe("pending");
       expect(relayNotes(relay)).toEqual([]);
     }
@@ -2091,11 +2100,47 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(relayNotes(relay)).toHaveLength(1);
     repo.unclaim(relay, "worker@r", "returned unanswered");
     await runSweep({ resolveOrchestrator: () => "orch@r" });
-    expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
-    // The close carries the same words; nothing else is noted, then or on a later pass.
-    expect(relayNotes(relay)).toHaveLength(2);
+    expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on", closureTarget: "work-ended" });
+    // The close is recorded with its reason and target, without the words again; nothing else is noted, then or on a later pass.
+    expect(repo.listTransitions(relay).filter((t) => t.state === "done"))
+      .toEqual([expect.objectContaining({ closureReason: "no-follow-on", closureTarget: "work-ended", transitionNote: null })]);
+    expect(relayNotes(relay)).toHaveLength(1);
     await runSweep({ resolveOrchestrator: () => "orch@r" });
-    expect(relayNotes(relay)).toHaveLength(2);
+    expect(relayNotes(relay)).toHaveLength(1);
+  });
+
+  it("a relay whose work went to another host under that host's own id retires once the close recorded that host's answer", async () => {
+    // The cross-host close takes the id the other host answers with, which is its own when the derived one is held there by
+    // other work, and records that answer as custody-verified with the close (routes/queue.ts). With no such record, the
+    // same target confirms nothing, so its relay stays.
+    const [confirmed, unconfirmed] = [await mkRow("dev@r"), await mkRow("dev@r")];
+    for (const [work, successor, answered] of [[confirmed, "qitem-20990101000000-ownid001@mock-parent", true],
+      [unconfirmed, "qitem-20990101000000-ownid002@mock-parent", false]] as const) {
+      repo.closeCrossHostHandoffSource({ qitemId: work.qitemId, fromSession: "dev@r", toSession: "next@r2", terminalState: "handed-off",
+        closureTarget: successor,
+        ...(answered ? { preCloseNote: `custody-verified: ${successor} (the successor mock-parent answered with, under its own id there)` } : {}) });
+    }
+    const relays = { confirmed: await relayFor(confirmed.qitemId), unconfirmed: await relayFor(unconfirmed.qitemId) };
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relays.confirmed)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    expect(relayNotes(relays.confirmed)).toEqual([expect.stringContaining(`${confirmed.qitemId}, has ended (handed-off)`)]);
+    expect(repo.getById(relays.unconfirmed)!.state).toBe("pending");
+    expect(relayNotes(relays.unconfirmed)).toEqual([]);
+  });
+
+  it("a held relay's retirement note isn't its holder's response: the wait and timer checks still read the holder's last move", async () => {
+    const work = await mkRow("dev@r");
+    db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(work.qitemId);
+    const relay = await relayFor(work.qitemId);
+    repo.claim({ qitemId: relay, destinationSession: "worker@r" });
+    await repo.update({ qitemId: relay, actorSession: "worker@r", state: "blocked", blockedOn: "external:vendor" } as never);
+    const parked = lastMeaningfulTransition(db, relay);
+    expect(parked).not.toBeNull();
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relay)!.state).toBe("blocked");
+    expect(relayNotes(relay)).toHaveLength(1);
+    // The unconsumed-wait check and the wake ladder read this as the holder's latest response.
+    expect(lastMeaningfulTransition(db, relay)).toEqual(parked);
   });
 
   it("an unclaimed finding filed about OpenRig's relay before this change closes, naming why", async () => {
