@@ -54,12 +54,19 @@ describe("selectCodexProviderAuth", () => {
 describe("claude_auth inside Claude Code's tool", () => {
   const notSignedIn = { exec: () => { throw new Error("not logged in"); } };
   const TOKEN_WORDS = "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
-    + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set. If you haven't signed in, run `claude auth login` "
+    + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set (if the daemon is already running, stop it first "
+    + "with `rig daemon stop`; the team's agents keep running). If you haven't signed in, run `claude auth login` "
     + "or open `claude` once, then rerun `rig setup`.";
   it("inside the tool with no sign-in it can see: names the token case first, and keeps claude auth login for no sign-in", () => {
     const check = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true);
     expect(check.status).toBe("fail");
     expect(check.fix).toBe(TOKEN_WORDS);
+  });
+  // The agent may already have started the daemon without the token: then rig daemon start refuses, and the running daemon still
+  // lacks it. The words cover that case with a stop first, as doctor's own fix does.
+  it("covers a daemon the agent already started: stop it first, and the agents keep running", () => {
+    expect(checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true).fix)
+      .toContain("(if the daemon is already running, stop it first with `rig daemon stop`; the team's agents keep running)");
   });
   it("in a terminal with no sign-in: claude auth login, as before", () => {
     expect(checkClaudeAuth(deps({ ...notSignedIn, env: {} }), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");
