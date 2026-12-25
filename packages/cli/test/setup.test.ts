@@ -514,7 +514,7 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean; otherWriter?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const links = new Set(opts.brokenLink ? ["/home/ada/.profile"] : []);
       const said: string[] = [], asked: string[] = [];
@@ -522,6 +522,8 @@ describe("rig setup", () => {
         readFile: (p) => opts.unreadable ? null : files[p] ?? null,
         appendFile: (p, c) => {
           // A write that gets part of the line in before it fails (EFBIG under a file-size limit, say).
+          // Another writer's line lands first (an editor saving the profile meanwhile).
+          if (opts.otherWriter) files[p] = (files[p] ?? "") + "export EDITOR=vim\n";
           if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
           if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c;
         },
@@ -569,20 +571,26 @@ describe("rig setup", () => {
       const made = await run({ answer: true, partial: true });
       expect(made.files).toEqual({});
       const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": "# mine\n" } });
-      expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after "# mine". To add it yourself, put this line in it:`, `  ${LINE}`]);
+      expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
     });
     // A profile that's a broken link (a dotfiles link to a drive that isn't mounted) reads as nothing, but it's the person's
     // file: a failed write leaves the link where it was.
-    it("a failed write to a profile that's a broken link leaves the link", async () => {
-      const { links, files, said } = await run({ answer: true, unwritable: true, brokenLink: true });
+    it("a profile that's a broken link isn't written at all: the link stays, and setup prints the line", async () => {
+      const { links, files, said } = await run({ answer: true, partial: true, brokenLink: true });
       expect([...links, files]).toEqual(["/home/ada/.profile", {}]);
-      expect(said).toEqual(["Couldn't write /home/ada/.profile (EACCES: permission denied), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+      expect(said).toEqual(["Couldn't tell what /home/ada/.profile is (a link whose target can't be read), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
     });
-    // The words for a long last line quote its start with "…", and a file the write created says so.
-    it("a partial write's words quote a long last line's start, and name a file the write created", async () => {
-      const long = `export EDITOR="${"v".repeat(80)}"`;
-      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": `${long}\n` } });
-      expect(left.said[0]).toBe(`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after the line that starts "${long.slice(0, 60)}…". To add it yourself, put this line in it:`);
+    // A rollback touches only what setup itself wrote: another writer's change meanwhile is kept, and setup says to check the file.
+    it("a failed write after another writer changed the profile leaves both, and says to check it", async () => {
+      const { files, said } = await run({ answer: true, partial: true, otherWriter: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE.slice(0, 8)}`);
+      expect(said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and something else changed it meanwhile, so setup left it as it is. Its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
+    });
+    // The words never quote the profile's own text (it can hold a secret), and a file the write created says so.
+    it("a partial write's words quote none of the profile, and name a file the write created", async () => {
+      const secret = `export API_KEY="${"s".repeat(40)}"`;
+      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": `${secret}\n` } });
+      expect(left.said.join("\n")).not.toContain("API_KEY");
       const made = await run({ answer: true, partial: true, restoreFails: true });
       expect(made.said[0]).toBe("Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:");
     });
@@ -612,6 +620,21 @@ describe("rig setup", () => {
       [`echo PATH=${BIN}\n`]])("still offers when the profile only mentions it: %j", async (profile) => {
       const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
       expect(asked).toHaveLength(1);
+    });
+    // A PATH set for one command (`PATH=… cmd …`), or a line left unfinished, isn't a PATH entry: the offer stays.
+    it.each([[`PATH=/usr/bin some-command ${BIN}\n`], [`export PATH="${BIN}\n`]])("still offers for a command-scoped or unfinished line: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(1);
+    });
+    // The line setup writes escapes $, `, " and \ in the folder: it's recognized as already there, as is a plain quoted spelling.
+    it("recognizes the escaped folder spelling it writes, and a plain quoted one", async () => {
+      for (const profile of ['export PATH="/home/ada/a\\$b/bin:$PATH"\n', "PATH='/home/ada/a$b/bin':$PATH\n", 'PATH="/a b:/home/ada/a\\$b/bin:$PATH"\n']) {
+        const said: string[] = [], asked: string[] = [];
+        await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: "/home/ada/a$b/bin", readFile: () => profile, appendFile: () => { throw new Error("no write"); },
+          exists: () => true, say: (l) => said.push(l), ask: async (q) => { asked.push(q); return false; } });
+        expect(asked, profile).toEqual([]);
+        expect(said[0], profile).toContain("already puts /home/ada/a$b/bin on PATH");
+      }
     });
     it.each([[`PATH="${BIN}:$PATH"\n`], [`export PATH=${BIN}:$PATH\n`], [`  export PATH="$HOME/x:${BIN}" # mine\n`], [`PATH+=":${BIN}"\n`]])(
       "counts an active PATH assignment naming it: %j", async (profile) => {

@@ -911,19 +911,26 @@ export function sameInstallOf(ownDir: string, rigPath: string, readText: (p: str
   } catch { return null; }
 }
 
-/** A profile line's PATH value when the line assigns PATH (`PATH=…`, `PATH+=…`, with or without `export`), without a comment
- *  after it (a `#` outside quotes that starts a word); null for any other line: a comment, another variable, a command. */
+/** A profile line's PATH value when the line sets PATH for the shell (`PATH=…`, `PATH+=…`, with or without `export`): the value
+ *  up to its first unquoted space, `;`, `&` or `|`. Null for any other line: a comment, another variable, a command, a PATH set
+ *  only for the command after it (`PATH=… cmd`), or a line left with an open quote (unfinished). A comment after it doesn't count. */
 export function pathAssignmentValue(line: string): string | null {
-  let quote: string | null = null, end = line.length;
-  for (let i = 0; i < line.length; i++) {
+  const m = /^\s*(export\s+)?PATH\+?=/.exec(line);
+  if (!m) return null;
+  let quote: string | null = null, i = m[0].length;
+  for (; i < line.length; i++) {
     const c = line[i]!;
     if (quote) { if (c === quote) quote = null; else if (c === "\\" && quote === '"') i++; continue; }
     if (c === "\\") { i++; continue; }
-    if (c === '"' || c === "'") quote = c;
-    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]!))) { end = i; break; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (/[\s;&|]/.test(c)) break;
   }
-  const m = /^\s*(?:export\s+)?PATH\+?=(.*)$/.exec(line.slice(0, end));
-  return m ? m[1]!.trim() : null;
+  if (quote) return null;
+  const rest = line.slice(i).trim();
+  // After a plain assignment, anything but a comment or another command means it's set for that one command only. After
+  // `export`, more words are more names.
+  if (!m[1] && rest && !/^(#|;|&&|\|\||&)/.test(rest)) return null;
+  return line.slice(m[0].length, i);
 }
 
 /** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
@@ -956,8 +963,10 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
   const current = read ?? "";
   // Only a PATH assignment naming exactly this folder counts: not a comment, another variable, a comment after a PATH line, nor
   // a folder that only starts with its name.
-  const folder = new RegExp(`(^|[:="'\\s])${input.binDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[:"'\\s])`);
-  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && folder.test(value); })) {
+  // The folder as written plainly, or as setup's own line writes it (its $, `, " and \ escaped).
+  const spelled = (dir: string) => new RegExp(`(^|[:="'\\s])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[:"'\\s])`);
+  const folders = [spelled(input.binDir), spelled(input.binDir.replace(/[\\$`"]/g, "\\$&"))];
+  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && folders.some((f) => f.test(value)); })) {
     // Doctor warned anyway (that's why this runs): the folder is there, so something else is missing.
     input.say(`${profile} already puts ${input.binDir} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`);
     return;
@@ -969,20 +978,29 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
     if (latest === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
     let before: number | "absent" | "unknown" = "unknown";
     try { before = input.sizeBefore?.(profile) ?? "unknown"; } catch { before = "unknown"; }
-    try { input.appendFile(profile, `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`); }
+    // What's at the path can't be told (a link whose target can't be read): a failed write there couldn't be put back, so
+    // nothing is written.
+    if (input.sizeBefore && before === "unknown") return byHand(`Couldn't tell what ${profile} is (a link whose target can't be read)`);
+    const added = `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`;
+    try { input.appendFile(profile, added); }
     catch (e) {
-      // A write can change part of the file before it fails (EFBIG, ENOSPC): put it back, and say it's unchanged only once it
-      // reads back as it was.
+      // A write can change part of the file before it fails (EFBIG, ENOSPC). Only setup's own bytes are put back: the file as
+      // it was plus the start of this line. Anything else there means another writer changed it meanwhile, and it's left as it
+      // is. It's said to be unchanged only once it reads back as it was. The words never quote the profile's own text.
       const why = `Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`;
-      if (before !== "unknown") try { input.restore?.(profile, before); } catch { /* checked below */ }
+      const was = latest ?? "";
       let now: string | null = null;
       try { now = input.readFile(profile); } catch { now = null; }
-      if (latest === null ? !input.exists(profile) : now === latest) return byHand(why);
-      const last = (latest ?? "").trimEnd().split("\n").at(-1)?.trim() ?? "";
-      input.say(before === "absent"
-        ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
-        : `${why}, and it may now end with part of the line: check its end, and remove anything after ${!last ? "what was there"
-          : last.length > 60 ? `the line that starts "${last.slice(0, 60)}…"` : `"${last}"`}. To add it yourself, put this line in it:`);
+      const ours = now === null ? latest === null : now.startsWith(was) && added.startsWith(now.slice(was.length));
+      if (ours && now !== null && now !== was) try { input.restore?.(profile, before); } catch { /* checked below */ }
+      if (ours) {
+        try { now = input.readFile(profile); } catch { now = null; }
+        if (latest === null ? !input.exists(profile) : now === latest) return byHand(why);
+      }
+      const partial = `its last line may be part of this one, starting "export PATH=": check the end of the file and remove it`;
+      input.say(!ours ? `${why}, and something else changed it meanwhile, so setup left it as it is. ${partial[0]!.toUpperCase()}${partial.slice(1)}. To add it yourself, put this line in it:`
+        : before === "absent" ? `${why}, and it may now hold part of the line: it didn't exist before, so it can be removed. To add it yourself, put this line in it:`
+        : `${why}, and ${partial}. To add it yourself, put this line in it:`);
       input.say(`  ${line}`);
       return;
     }
