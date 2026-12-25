@@ -5,6 +5,7 @@ import { operationalLaunchArg } from "../adapters/kernel-authority.js";
 import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
 import { codexMemberEnvelope, codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
 import { codexResumeEnvelopeArgs } from "./codex-rebuild-permissions.js";
+import { codexReviewerArg } from "./codex-approvals.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultApplies } from "./codex-network-default.js";
 import { codexResumeKeepsSavedRoots } from "./codex-version.js";
 import {
@@ -175,6 +176,11 @@ export function buildCodexResumeDisplay(
   // none recorded it adds nothing, and the recovery notes say so.
   const networkArg = !choice && input.recordedLaunch?.networkOverride === true && codexNetworkDefaultApplies(observeCodexSandbox(posture))
     ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
+  // The managed resume names the person as the approvals reviewer on the floor and on-request, so the printed command does
+  // too. It goes by the seat's settings alone: it can't read the seat's Codex config, where a reviewer the config names
+  // makes the managed resume leave the flag out.
+  const reviewerArg = codexReviewerArg(permissions ? permissions.approval
+    : codexNetworkDefaultApplies(observeCodexSandbox(posture)) ? "floor" : undefined, []);
   const postureArg = posture + operationalLaunchArg(
     "codex",
     choice
@@ -185,7 +191,7 @@ export function buildCodexResumeDisplay(
           nonInterruptive: input.nonInterruptive,
           launchPosture: effectivePosture,
         },
-  ) + networkArg;
+  ) + reviewerArg + networkArg;
   const daemonOptOut = (input.codexDaemonOptOut ?? input.recordedLaunch?.daemonOptOut) === true;
   const command = buildCodexResumeCore(
     resumeToken,
