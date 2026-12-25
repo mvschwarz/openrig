@@ -3625,9 +3625,12 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   const headers = forwardHeaders(req, SDK_FORWARD);
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, 4 * 1024 * 1024).catch(() => null);
   if (body === null) return json(res, 413, { ok: false, why: "That request is too large." });
+  // The time limit is for the runtime's answer, not its body: an app's live stream (/api/events) runs as long as the page keeps it, and
+  // pipeBody cancels it when the page goes. (A limit on the whole fetch cut every app's stream at 30 s, and the app fell to polling.)
+  const answer = new AbortController(), late = setTimeout(() => answer.abort(), cfg.sdkAnswerMs ?? 30000);
   let r; try {
-    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30000) });
-  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
+    r = await fetch(target, { method: req.method, headers, body, redirect: "manual", signal: answer.signal });
+  } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); } finally { clearTimeout(late); }
   // An app page keeps its own policy (the SDK's); ours isn't imposed on it. It may only be framed by this Studio.
   const out = { "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "content-security-policy": "frame-ancestors 'self'" };
   Object.assign(out, passHeaders(r, ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control", "content-security-policy", "location"]));
