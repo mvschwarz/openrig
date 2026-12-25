@@ -139,6 +139,7 @@ import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type Seat
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { readRestorePoolState } from "./seat-pool-slots.js";
 import { seatEverStarted, stopBeforeStart } from "./seat-stop-before-start.js";
+import { piWrittenConversation } from "./pi-written-conversation.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -227,8 +228,11 @@ export function periodicCarryIsCurrent(db: Database.Database, rigSessions: reado
 /** What `rig launch` does for this node from this snapshot without --fresh, read as the restore path reads it: the
  *  occupant, then the pre-launch stop-and-ask check, then the resume decision (restoreNodeWithCompensation and the
  *  resume step after it). An exited agent's message offers stop-then-launch as a resume only when this says so. */
-export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtime: string | null, savedRuntime: string | null, resumePeriodicCarry = false, declaredRestorePolicy?: string | null):
-  { kind: "resume" } | { kind: "fresh" | "decision" | "unrecoverable"; why: string } {
+export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtime: string | null, savedRuntime: string | null, resumePeriodicCarry = false, declaredRestorePolicy?: string | null,
+  /** #5224: whether the occupant's own launch named a session file Pi has written, which restore resumes though no token
+   *  was stored (pi-written-conversation.ts). */
+  writtenConversation?: (session: Session, runtime: string | null) => boolean):
+  { kind: "resume"; writtenFile?: true } | { kind: "fresh" | "decision" | "unrecoverable"; why: string } {
   const occupant = resolveActiveSnapshotSession(data, nodeId);
   if (occupant.kind === "ambiguous") return { kind: "unrecoverable", why: "can't tell which saved session is this seat's" };
   const session = occupant.kind === "resolved" ? occupant.session
@@ -251,7 +255,11 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
   if (communityHarnessOf(session.communityHarness, runtime) && communityHarnessStopsRestore(runtime, session.resumeType, session.resumeToken)) {
     return { kind: "decision", why: "is a community harness whose preset can't resume this seat's saved conversation (launch-only, or the id isn't this harness's own)" };
   }
-  if (!session.resumeToken) return { kind: "decision", why: "has no resume token for this seat" };
+  if (!session.resumeToken) {
+    // As restore's pre-launch stop does: a tokenless built-in Pi occupant resumes the session file Pi wrote for it.
+    return occupant.kind === "resolved" && writtenConversation?.(session, runtime) ? { kind: "resume", writtenFile: true }
+      : { kind: "decision", why: "has no resume token for this seat" };
+  }
   if (!session.resumeType || session.resumeType === "none") return { kind: "fresh", why: "records no resume source for this seat" };
   return { kind: "resume" };
 }
@@ -675,7 +683,7 @@ export class RestoreOrchestrator {
           reason: stoppedBeforeStart.has(current.logicalId) ? "stopped before its first start, not started"
             : stoppedAfterStart.has(current.logicalId) ? "deliberately stopped, not started"
             : unclaimed.has(current.logicalId) ? "unclaimed, not started" : "drained pool agent, not started",
-          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rig.rig.name} ${current.logicalId}` } : {}) }));
+          ...(stoppedAfterStart.has(current.logicalId) ? { restoreCommand: `rig launch ${rigId} ${current.id}` } : {}) }));
       const withKeptDown = keptDown.length > 0 ? { keptDown } : {};
       const skippedSeats = excludedNodes.filter((excluded) => excluded.reason === "current_seat_not_in_intended_roster");
       // A required startup file that is missing holds only its own seat. That seat isn't launched, because it would start
@@ -753,23 +761,25 @@ export class RestoreOrchestrator {
         if (svcRecord) {
           const bootResult = await this.serviceOrchestrator.boot(rigId);
           if (!bootResult.ok) {
+            const result: RestoreResult = {
+              snapshotId,
+              preRestoreSnapshotId: preRestoreSnapshot.id,
+              rigResult: "failed",
+              nodes: [],
+              warnings: [...validation.warnings, `Service boot failed: ${bootResult.error}`],
+              snapshotSelection,
+              intendedRoster: topology.intendedRoster,
+              excludedNodes,
+              // A single-seat launch does not rerun this service gate. Keep the facts without recommending it.
+              ...(keptDown.length > 0 ? { keptDown: keptDown.map(({ nodeId, logicalId, reason }) => ({ nodeId, logicalId, reason })) } : {}),
+            };
             this.eventBus.emit({
               type: "restore.completed",
               rigId,
               snapshotId,
-              result: {
-                snapshotId,
-                preRestoreSnapshotId: preRestoreSnapshot.id,
-                rigResult: "failed",
-                nodes: [],
-                warnings: [`Service boot failed: ${bootResult.error}`],
-                snapshotSelection,
-                intendedRoster: topology.intendedRoster,
-                excludedNodes,
-                ...withKeptDown,
-              },
+              result,
             });
-            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}` };
+            return { ok: false, code: "service_boot_failed", message: `Service boot failed before agent restore: ${bootResult.error}. Repair services and retry the full restore${keptDown.length ? " before starting kept-down seats" : ""}.`, result };
           }
         }
       }
@@ -812,7 +822,7 @@ export class RestoreOrchestrator {
           + `Start it with: rig launch ${rigName} ${kept.logicalId}`);
       }
       for (const kept of keptDown.filter((kept) => stoppedAfterStart.has(kept.logicalId))) {
-        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName));
+        restoreWarnings.push(stoppedSnapshotReason(kept.logicalId, rigName, kept.restoreCommand));
       }
       // Nothing launched because every selected seat is kept down: the rig is as the pool or person wants it, not a failed
       // restore (the empty rollup is `failed`).
@@ -985,6 +995,8 @@ export class RestoreOrchestrator {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
     snapshotId?: string;
+    /** The node already resolved by the caller; a recreated logical seat must not replace it. */
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1042,6 +1054,7 @@ export class RestoreOrchestrator {
     fsOps?: { exists(path: string): boolean };
     holdReason?: string;
     snapshotId?: string;
+    expectedNodeId?: string;
     keepPane?: boolean;
     keepClaudeLaunch?: boolean;
     keepEffort?: string;
@@ -1064,7 +1077,7 @@ export class RestoreOrchestrator {
     if (!selected.ok && selected.code === "no_usable_snapshot") {
       // The commands name the rig by its id: two rigs may share a name, and both commands take an id, which is never ambiguous.
       const name = rig.rig.name;
-      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${logicalIds[0]}` : "the same launch";
+      const again = logicalIds.length === 1 ? `rig launch ${rigId} ${opts.expectedNodeId ?? logicalIds[0]}` : "the same launch";
       return { ...selected, message: `Rig ${name} has no usable snapshot, so ${logicalIds.join(", ")} can't be launched from one yet. `
         + `Take one with: rig snapshot ${rigId}, then run ${again} again.` };
     }
@@ -1088,6 +1101,9 @@ export class RestoreOrchestrator {
     if (targetNodes.length === 0) return { ok: false, code: "no_matching_nodes", message: `No nodes match logical ids: ${logicalIds.join(", ")}` };
     if (targetNodes.some(saved => !allNodes.some(current => current.id === saved.id && current.logicalId === saved.logicalId))) {
       return { ok: false, code: "selection_changed", message: SNAPSHOT_SEAT_CHANGED };
+    }
+    if (opts.expectedNodeId && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.expectedNodeId)) {
+      return { ok: false, code: "selection_changed", message: "The requested node is no longer this seat. Refresh before launching." };
     }
     if (opts.selectedHistory && (targetNodes.length !== 1 || targetNodes[0]!.id !== opts.selectedHistory.nodeId
       || !allNodes.some(node => node.id === opts.selectedHistory!.nodeId && node.logicalId === logicalIds[0]))) {
@@ -1203,7 +1219,8 @@ export class RestoreOrchestrator {
         // can pin this snapshot; an automatic carry must be selected automatically again.
         const liveNode = allNodes.find(current => current.logicalId === node.logicalId);
         const outcome = snapshotLaunchOutcome(snapshot.data, node.id, liveNode ? liveNode.runtime : node.runtime, node.runtime,
-          resumePeriodicCarry && liveNode?.id === node.id, liveNode?.restorePolicy);
+          resumePeriodicCarry && liveNode?.id === node.id, liveNode?.restorePolicy,
+          (saved, savedRuntime) => piWrittenConversation(this.db, opts.adapters?.["pi"], { ...saved, runtime: savedRuntime }) !== null);
         const automaticCarry = resumePeriodicCarry
           && resolveActiveSnapshotSession(snapshot.data, node.id).kind === "none"
           && !!snapshot.data.periodicResumeSourcesByNode?.[node.id];
@@ -1211,7 +1228,9 @@ export class RestoreOrchestrator {
         const relaunch = outcome.kind === "resume"
           ? automaticCarry
             ? `To retry automatic resume: rig seat stop ${idleSession} --reason "<why>", then ${launchCommand} (this closes the pane; launch reselects the latest usable snapshot rather than pinning this one, so the result depends on that new selection). `
-            : `To resume its conversation: rig seat stop ${idleSession} --reason "<why>", then ${launchCommand} (this closes the pane, and launch resumes from that snapshot's resume token). `
+            : outcome.writtenFile
+              ? `To resume its conversation: rig seat stop ${idleSession} --reason "<why>", then ${launchCommand} (this closes the pane; that snapshot records no resume token, and launch resumes the session file Pi wrote for this occupant). `
+              : `To resume its conversation: rig seat stop ${idleSession} --reason "<why>", then ${launchCommand} (this closes the pane, and launch resumes from that snapshot's resume token). `
           : `Stopping it and launching from snapshot ${snapshot.id} won't resume this conversation: that snapshot ${outcome.why}, so launch would `
             + `${outcome.kind === "fresh" ? "start a fresh conversation" : outcome.kind === "decision" ? "start nothing and ask for a decision" : "fail"}. `;
         launched.push({
@@ -1831,7 +1850,7 @@ export class RestoreOrchestrator {
           ...notStarted };
       }
     }
-    const resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
+    let resumeSession = currentSession ?? (occupantResolution.kind === "resolved" ? occupantResolution.session : carried ?? null);
     if (occupantResolution.kind === "none" && preserveStoppedCurrent && !freshRequested && !carried) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: stoppedSnapshotReason(node.logicalId, data.rig.name) };
     }
@@ -1903,7 +1922,16 @@ export class RestoreOrchestrator {
           error: communityLaunchOnlyRestoreReason(node.runtime, node.logicalId, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name),
         };
       }
-      if (policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested) {
+      // #5224: a built-in Pi occupant whose own launch named a session file Pi has written resumes it, though no token was
+      // stored for it (Pi wrote it while the daemon couldn't take the runner's identity). Positive evidence only.
+      const written = policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested
+        ? piWrittenConversation(this.db, opts?.adapters?.["pi"], { ...snapSession, runtime: liveNode ? liveNode.runtime : node.runtime })
+        : null;
+      if (written && snapSession) {
+        resumeSession = { ...snapSession, resumeType: "pi_session_file", resumeToken: written };
+        warnings?.push(`${node.logicalId}: no resume token was recorded, but the session file Pi wrote for this occupant is on disk, so restore resumes it.`);
+      }
+      if (policy === "resume_if_possible" && snapSession && !snapSession.resumeToken && !freshRequested && !written) {
         const sourceNote = resumeSourceRecorded
           ? `resume source '${snapSession?.resumeType}' recorded but no token available`
           : `no resume token was captured for this seat`;

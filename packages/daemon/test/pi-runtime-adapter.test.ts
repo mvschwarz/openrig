@@ -297,8 +297,9 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     const fs = memFs();
     const sendShellCommand = vi.fn(async (_t: string, text: string) => {
       // The runner "starts" and writes its launch-stamped sidecar before the
-      // adapter polls.
+      // adapter polls; Pi has written its first message.
       fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      fs.files[SESSION_FILE] = "first message";
       expect(text).toContain("--no-approve"); // default trust posture, explicit
       expect(text).toContain("--model 'zai/glm-5.2'");
       return { ok: true as const };
@@ -310,6 +311,22 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     // Seat isolation dirs were created.
     expect(fs.dirs.has(piSeatPaths(STATE_ROOT, SESSION).agentDir)).toBe(true);
     expect(fs.dirs.has(piSeatPaths(STATE_ROOT, SESSION).sessionsDir)).toBe(true);
+  });
+
+  it("reports a ready fresh seat without claiming the session file Pi hasn't written yet (#5224)", async () => {
+    // Pi reports its session file at ready but writes it at the first user message: a refused or unsent first
+    // prompt leaves no conversation to resume after a reboot.
+    const fs = memFs();
+    const sendShellCommand = vi.fn(async (_t: string, text: string) => {
+      fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(SESSION_FILE, launchIdFrom(text));
+      return { ok: true as const };
+    });
+    const adapter = adapterWith(fs, mockTmux({ sendShellCommand }));
+    const result = await adapter.launchHarness(binding, { name: SESSION });
+    expect(result).toEqual({ ok: true, appliedLaunch: PI_FLOOR_EFFECT });
+    expect(adapter.readSessionFile(SESSION)).toEqual({ ok: false, reason: "missing_sidecar" });
+    fs.writeFile(SESSION_FILE, "first message");
+    expect(adapter.readSessionFile(SESSION)).toEqual({ ok: true, sessionFile: SESSION_FILE });
   });
 
   it("passes the seat's effort as --thinking for Pi and OMP only when selected", async () => {
@@ -421,6 +438,8 @@ describe("PiRuntimeAdapter.launchHarness", () => {
     const sendShellCommand = vi.fn(async (_t: string, text: string) => {
       expect(text).toContain(`--fork '${parent}'`);
       fs.files[piSeatPaths(STATE_ROOT, SESSION).runnerStatePath] = readyState(child, launchIdFrom(text));
+      // Pi writes a fork's child file with the parent's history before the session starts.
+      fs.files[child] = "forked history";
       return { ok: true as const };
     });
     const adapter = adapterWith(fs, mockTmux({ sendShellCommand }));
@@ -499,7 +518,7 @@ describe("PiRuntimeAdapter.checkReady / readSessionFile", () => {
   });
 
   it("exposes the sidecar as the resume-token capture store (piRunnerStateStore shape)", () => {
-    const fs = memFs({ [piSeatPaths(STATE_ROOT, SESSION).runnerStatePath]: readyState() });
+    const fs = memFs({ [piSeatPaths(STATE_ROOT, SESSION).runnerStatePath]: readyState(), [SESSION_FILE]: "history" });
     const adapter = adapterWith(fs, mockTmux());
     expect(adapter.readSessionFile(SESSION)).toEqual({ ok: true, sessionFile: SESSION_FILE });
     expect(adapter.readSessionFile("missing@rig")).toEqual({ ok: false, reason: "missing_sidecar" });
@@ -609,8 +628,9 @@ describe("launch-attempt scoping — stale artifacts never count", () => {
       // pending one stamped for THIS attempt.
       const pending = JSON.parse(fs.files[statePath]!);
       expect(pending).toMatchObject({ ready: false, launchId: launchIdFrom(text) });
-      // Then the "runner" reports ready for THIS attempt with the NEW file.
+      // Then the "runner" reports ready for THIS attempt with the NEW file, which Pi has written.
       fs.files[statePath] = readyState(NEW_FILE, launchIdFrom(text));
+      fs.files[NEW_FILE] = "first message";
       return { ok: true as const };
     });
     const adapter = adapterWith(fs, mockTmux({ sendShellCommand }));
@@ -1161,6 +1181,7 @@ it("stages a Pi account successor with canonical identity and a separate state d
     expect(target).toBe("staging-pane");
     expect(text).toContain(`--session-name '${SESSION}' --state-root '${stagedRoot}'`);
     fs.files[stagedPath] = readyState(token, launchIdFrom(text));
+    fs.files[token] = "first message";
     return { ok: true as const };
   });
   const adapter = new PiRuntimeAdapter({ tmux: mockTmux({ sendShellCommand }), fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER });

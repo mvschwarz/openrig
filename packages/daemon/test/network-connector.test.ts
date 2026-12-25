@@ -1010,12 +1010,32 @@ describe("network connector", () => {
       expect(db.prepare("SELECT binding_id, outcome FROM network_receipts WHERE hub_qitem_id = 'hub-ready-1'").get()).toEqual({ binding_id: b.id, outcome: "done" });
     });
 
+    // The hub erases a request's words at the pickup note (a Slack request's text, say), so it goes at the claim, not with
+    // the binding's next poll up to 30 s later, or never when the answer comes first.
+    it("a local pickup reaches the hub as its pickup note within moments, though the binding's next poll is 30 s away", async () => {
+      const b = bind();
+      hub.add("hub-pickup-1");
+      const s = started();
+      const local = await taken("hub-pickup-1");
+      await vi.waitFor(() => expect(db.prepare("SELECT queued_sent_at FROM network_receipts WHERE hub_qitem_id = 'hub-pickup-1'").get()).toMatchObject({ queued_sent_at: expect.any(String) }), PROMPT);
+      expect(Date.parse(s.snapshot().bindings[0]!.nextPassAt!) - Date.now()).toBeGreaterThan(20_000);
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([b.id]);
+      await vi.waitFor(() => expect(hub.items.get("hub-pickup-1")!.notes.at(-1)).toMatch(/^Picked up by the local seat at /), PROMPT);
+      expect(hub.items.get("hub-pickup-1")!.notes.filter((n: string) => n.startsWith("Picked up")).length).toBe(1);
+      // Reported once: the pickup makes nothing due again.
+      expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
+    });
+
     it("a handed-on item's result goes back as soon as its successor closes, and the handoff itself isn't a result", async () => {
       bind();
       hub.add("hub-ready-2");
       started();
       const local = await taken("hub-ready-2");
       repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      // The claim's own pickup note goes first; then the handoff makes nothing due.
+      await vi.waitFor(() => expect(hub.items.get("hub-ready-2")!.notes.some((n: string) => n.startsWith("Picked up by the local seat"))).toBe(true), PROMPT);
       const { created } = await repo.handoff({ qitemId: local.qitemId, fromSession: "dev-impl@lab", toSession: "review@lab", nudge: false });
       expect(networkBindingsReadyAfter(db, local.qitemId)).toEqual([]);
       expect(networkBindingsReadyAfter(db, created.qitemId)).toEqual([]);
@@ -6872,7 +6892,7 @@ describe("a connected seat's standing instructions for its network, from OpenRig
     expect(body).not.toMatch(/nothing wakes you/i);
     // What goes back, as each request says it: progress and the answer, which is the closing note when there's no
     // resolution. Red before: it said the seat's notes stay on this computer.
-    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.");
+    expect(body).toContain("The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub.");
     // The request names them by their id, so the seat can read them again after its conversation moved on.
     const [work] = repo.list({ limit: 50 }).filter((i) => (i.tags ?? []).includes("network-hub-item:hub-1"));
     expect(work!.body).toContain(`Put in your answer only what this network's standing instructions allow: rig queue show ${id} reads them.`);

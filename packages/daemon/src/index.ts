@@ -3,7 +3,7 @@ import { cachedHookReviewCandidates, makeKernelHookReviewReader } from "./domain
 import { serve, type ServerType } from "@hono/node-server";
 import fs from "node:fs";
 import os from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { localStudioIdentity, registerInstallingPerson, teamFolderRoots } from "./domain/studio-local-identity.js";
 import { ghConfigDir, vercelGlobalDir } from "./domain/studio-signin-folders.js";
 import { environmentFileRefusal, keepStudioNotice, packagedStudio, startManagedStudio, studioReadyEntry, studioUiCapabilities, StudioSignInNotIncluded, StudioWorkspaceNotReady, writeStudioUiConfig } from "./domain/studio-startup.js";
@@ -36,6 +36,8 @@ import {
   resolveStuckSweepIntervalSeconds,
   runStuckSweep,
 } from "./domain/queue-stuck-sweep.js";
+import { runRemoteBlockerPass, type RemoteHostReads } from "./domain/remote-blocker.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { seatEvidenceReader } from "./domain/seat-evidence.js";
 import { seatSignedOut } from "./domain/agent-activity-store.js";
 import {
@@ -141,7 +143,7 @@ export function startPeriodicSnapshotScheduler(deps: {
 /** What a sweep did to the send log's text, for the daemon log: the messages whose text it removed, or, while the first
  *  archive window is open, the date removal may start. Nothing when there was nothing to do. */
 export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendLogScrubbed" | "sendLogKeptUntil">, days: number): string | null {
-  const save = "save messages with `rig queue outbox-list --rig <rig> --limit -1 --json`, or keep all text with `rig config set retention.send_log_text_days 0`.";
+  const save = "save messages on this machine, once for each rig, with `rig queue outbox-list --rig <rig> --limit -1 --json > <rig>-messages.json` (a message sent to another machine is in that machine's log), or keep all text with `rig config set retention.send_log_text_days 0`.";
   if (summary.sendLogScrubbed > 0)
     return `[queue-retention] Removed the text of ${summary.sendLogScrubbed} completed sent message(s) older than ${days} days; their sender, recipient, times and delivery outcome stay. Before later messages reach that age, ${save}`;
   if (summary.sendLogKeptUntil === "unknown")
@@ -163,6 +165,7 @@ export function sendLogRetentionLine(summary: Pick<RetentionSweepSummary, "sendL
  *  shutdown), or null when disabled. */
 export function startQueueRetentionScheduler(deps: {
   rigRepo: { db: import("better-sqlite3").Database };
+  eventBus?: import("./domain/event-bus.js").EventBus;
   settingsStore?: { resolveOne(key: string): { value: unknown } };
 }): ReturnType<typeof setInterval> | null {
   const store = deps.settingsStore;
@@ -181,6 +184,7 @@ export function startQueueRetentionScheduler(deps: {
     // Read once: the log names the window this sweep used, even if the setting changes while it runs.
     const sendLogTextDays = num("retention.send_log_text_days", RETENTION_DEFAULTS.sendLogTextDays);
     void runQueueRetentionSweep(db, {
+      eventBus: deps.eventBus,
       nowIso: new Date().toISOString(),
       transitionsRetentionDays: num("retention.transitions_days", RETENTION_DEFAULTS.transitionsRetentionDays),
       watchdogRetentionDays: num("retention.watchdog_days", RETENTION_DEFAULTS.watchdogRetentionDays),
@@ -222,6 +226,8 @@ export function startStuckSweepScheduler(deps: {
   contextUsageStore?: import("./domain/context-usage-store.js").ContextUsageStore;
   /** A seat signed out of its provider gets no finding of its own (seatSignedOut). */
   agentActivityStore?: Pick<import("./domain/agent-activity-store.js").AgentActivityStore, "latestUnsupersededProviderFailure">;
+  /** How the check of `host:` blockers reaches other hosts (set by createApp; absent: the registry and global fetch). */
+  remoteHostReads?: RemoteHostReads;
 }): { stop(): void } | null {
   const queueRepo = deps.queueRepo;
   if (!queueRepo) return null;
@@ -236,9 +242,20 @@ export function startStuckSweepScheduler(deps: {
   let skipped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  // The check of rows waiting on another host's item runs on the same tick, with its own one-at-a-time flag: a slow host
+  // never holds back the local sweep, and a long local sweep never holds back the check.
+  let remoteRunningSince: string | null = null;
+  const runRemoteOnce = (): void => {
+    if (remoteRunningSince) return;
+    remoteRunningSince = new Date().toISOString();
+    void Promise.resolve(runRemoteBlockerPass({ repo: queueRepo, loadRegistry: loadHostRegistry, ...deps.remoteHostReads })).catch((err: unknown) => {
+      console.error(`[remote-blocker] pass error: ${err instanceof Error ? err.message : String(err)}`);
+    }).finally(() => { remoteRunningSince = null; });
+  };
   const runOnce = (): void => {
     if (stopped) return;
     timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+    runRemoteOnce();
     if (runningSince) {
       // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
       skipped++;
@@ -484,6 +501,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
 
   let lifecycleReady = process.platform !== "win32";
   deps.startupReady = () => lifecycleReady;
+  // The key this daemon carries an agent's app requests to its Studio with: one per daemon process, in memory only, given to Studio at start.
+  deps.studioDaemonKey = randomBytes(32).toString("base64url");
 
   // Multi-bind via N serve() instances sharing the same Hono app.
   // Hono's serve() targets a single host:port; for multi-bind we spawn
@@ -595,7 +614,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
         // The folders the person's teams work in, door or not; the identity refresh keeps them current. Never the owner's
         // home folder by itself.
         teamRoots,
-        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken,
+        bearerToken: bearer.operatorToken, terminalBearerToken: bearer.terminalToken, daemonKey: deps.studioDaemonKey,
         signIn: {
           home: path.join(studioDir, "data/signin"), box: signInBox, agentHome: home,
           codexHome: process.env.CODEX_HOME || path.join(home, ".codex"),

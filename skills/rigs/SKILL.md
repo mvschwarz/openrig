@@ -14,9 +14,9 @@ connector is already configured, its tools are also available here, and each too
 For requests through them, OpenRig's reference in its own repository has more:
 [Requests through OpenRig's MCP tools](https://github.com/mvschwarz/openrig/blob/main/docs/reference/mcp-requests.md).
 
-**Read this file through now, before you act.** It's short: the principles first, then the four steps. Each step names
+**Read this file through now, before you act.** The principles come first, then the four steps. Each step names
 the file in `references/` that holds its cases; open that file when you reach the step. If a read comes back shortened,
-read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).
+read it in parts (`sed -n '1,150p' SKILL.md`, then `'151,300p'`, then `'301,$p'`).
 
 **If this skill reached you as a file, not through your skill tool,** that's expected when you added it to a session
 that was already running: Claude Code doesn't list a skills folder created after the session started until the person

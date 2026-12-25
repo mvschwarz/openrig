@@ -30,8 +30,9 @@ export const CODEX_CORE_PLUGIN_KEY = `${CODEX_CORE_PLUGIN}@${CODEX_CORE_MARKETPL
 export const CODEX_CONVERSATION_PLUGIN_KEY = "openrig@openrig-app";
 export const CODEX_CONVERSATION_PLUGIN_OFF = `plugins.${CODEX_CONVERSATION_PLUGIN_KEY}.enabled=false`;
 
-/** A config file Codex loads for a seat. `managed`: Codex's legacy managed config, which outranks launch flags. */
-export type CodexVisibleLayer = CodexConfigLayerRead & { managed?: boolean };
+/** A config file Codex loads for a seat. `managed`: Codex's legacy managed config, which outranks launch flags. `project`: a
+ *  folder's `.codex/config.toml`, which Codex loads only in a folder it trusts. */
+export type CodexVisibleLayer = CodexConfigLayerRead & { managed?: boolean; project?: boolean };
 
 /** Whether a `plugins` table at any depth (the top level, or a legacy `[profiles.<name>]`) names the conversation plugin. */
 function namesConversationPlugin(value: unknown): boolean {

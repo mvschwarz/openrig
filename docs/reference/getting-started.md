@@ -51,9 +51,9 @@ Don't copy credentials into a project to get around them.
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs unless you give it
+>   `--providers`, checks both Claude Code and Codex and may install a missing one; `rig setup --providers claude`
+>   (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
 >     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
@@ -268,14 +268,15 @@ curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/in
 The same command without `--dry-run`,
 `curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
-present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
-Codex and may install a missing one, as described below. A failed step prints
+present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. On its own,
+`rig setup` checks both Claude Code and Codex and may install a missing one, as described below. To set up only the
+selected providers, add `--providers claude` (or `codex`, or `claude,codex`) after `sh -s --`, with or without
+`--dry-run`; the script passes it to both setup steps, and setup skips the providers not selected. A failed step prints
 `FAILED [n/4] <command or check> (exit <code>)` for steps 1–3. If step 4 is not ready, it reports
 `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any Fix, then rerun
-`rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider
-sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
-[Start the kernel](#start-the-kernel-and-check-its-state). To install only what the selected providers need, go step
-by step instead:
+`rig setup` with the same `--providers`, if you gave one; the CLI does not need reinstalling. If the only remaining
+failures are provider sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
+[Start the kernel](#start-the-kernel-and-check-its-state). To run each step yourself instead:
 
 ### Choose your providers
 
@@ -1079,9 +1080,10 @@ What it costs:
 ## Stop your teams
 
 `rig down <rig-name>` ends that rig's agent sessions and work in progress.
-A terminal OpenRig didn't start, such as a seat joined with `rig attach --self`
-from a tmux pane, is left running: `rig down` names it with the commands to stop it by hand, and
-exits 2.
+A terminal OpenRig didn't start, such as a seat `rig attach --self` recorded as a tmux pane, is left running as its
+owner's: `rig down` releases its seat, as `rig unclaim` does, and names it ("Released, not stopped"). A seat recorded
+as an external CLI (joined outside tmux, or from a pane whose tmux details OpenRig couldn't read) is left running and
+keeps its claim ("Not stopped"); `rig unclaim` releases it.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
 before stopping them, then what still depends on those seats: open rows routed or

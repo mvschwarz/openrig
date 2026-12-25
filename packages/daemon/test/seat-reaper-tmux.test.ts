@@ -47,7 +47,7 @@ it.each([false, true])("exercises real isolated tmux without an agent provider (
     expect((await run("display-message", "-p", "-t", pane, "#{pane_id}:#{pane_dead}")).trim()).toBe(`${pane}:${observe ? 0 : 1}`);
     expect(new SessionRegistry(f.db).getBindingForNode("a")?.tmuxPane).toBe(pane);
     expect(getNodeInventory(f.db, "r")[0]?.standbyStopped).toBe(observe ? undefined : true);
-    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id='s'").get()).toEqual({ resume_token: "/fixture/session.jsonl" });
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id='s'").get()).toEqual({ resume_token: f.sessionFile });
     expect(f.db.prepare("SELECT count(*) AS count FROM sessions").get()).toEqual({ count: 1 });
     expect(f.events().at(-1)).toMatchObject(observe ? { decision: "would-reap-observe" } : { phase: "effect", result: { ok: true } });
   } finally {
