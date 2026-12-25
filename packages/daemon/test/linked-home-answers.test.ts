@@ -427,4 +427,15 @@ describe("a linked computer takes its home's forwarded act for a person the home
       VALUES ('mca-legacy-1', 'annotate', ?, 'rogue@team', '2026-12-01T00:00:00.000Z', ?)`).run(other.qitemId, JSON.stringify({ route: "linked-home" }));
     expect(repo.answersForAsk(other.qitemId)).toEqual([]);
   });
+
+  // A whole reply from the home's person that closes a relayed ask names them as the home reported them, not by address.
+  it("a whole reply from the home's person closing a relayed ask names them as the home reported them", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const relayed = await ask("sam@external", { humanQuestions: TWO });
+    repo.writeRelayedAnswer({ qitemId: relayed.qitemId, actorSession: "reviewer@team", relay: { attributedTo: "sam@external", text: "Yes", channel: "meeting", questionId: "ship", optionId: "yes" } });
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, decision: "Ship it Monday, all of it", closeAsk: true, auditNotes: vouch({ operationId: "op-whole" }) })).status).toBe(200);
+    const ret = replies(relayed.qitemId).find((r) => r.tags?.includes("relayed-answer"));
+    expect(ret!.body).toContain(`Whole reply from ${SAID}, closing the ask`);
+    expect(ret!.body).not.toContain(`Whole reply from ${PERSON}`);
+  });
 });

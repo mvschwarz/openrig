@@ -94,7 +94,7 @@ export function renderRelayedAnswers(journal: RelayJournal, questions: readonly 
   return [...journal.relays.filter(relay => !journal.corrections.some(answer => answer.questionId === relay.questionId)).map(relay => {
     const target = relay.questionId === null ? "" : `; question ${relay.questionId}${relay.optionId ? `, option ${relay.optionId}` : ""}`;
     return `RELAYED answer attributed to ${relay.by}; recorded by ${relay.recordedBy} via ${JSON.stringify(relay.channel)} at ${relay.at}${relay.answeredAt ? `; answered at ${relay.answeredAt}` : ""}${target}:\n${relay.text}`;
-  }), ...questions.filter(q => direct[q.id] != null).map(q => {
+  }), ...questions.filter(q => formatHumanAnswers([q], direct).length > 0).map(q => {
     // The person who gave this question's direct answer, as the home reported them, when the home vouched for them.
     const reported = [...(journal.directAnswers ?? []), ...journal.corrections].filter(a => a.questionId === q.id).at(-1)?.reportedAs;
     return `Direct answer: ${formatHumanAnswers([q], direct)[0]}${reported ? ` (from ${reported})` : ""}`;

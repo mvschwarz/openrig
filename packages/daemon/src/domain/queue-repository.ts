@@ -4216,7 +4216,7 @@ export class QueueRepository {
         }
       }
       const completed = !fenced && !unplacedId && ask.state === "pending" && (unanswered().length === 0 || closedByWords !== null);
-      const closingWords = closedByWords === null ? "" : `Whole reply from ${input.actorSession}, closing the ask${closedByWords.open.length
+      const closingWords = closedByWords === null ? "" : `Whole reply from ${("direct" in input && input.direct.vouchedBy) || input.actorSession}, closing the ask${closedByWords.open.length
         ? ` with ${closedByWords.open.length} question${closedByWords.open.length === 1 ? "" : "s"} unanswered (${closedByWords.open.join(", ")})` : ""}:\n${closedByWords.text}\n\n`;
       if (completed) {
         if (!journal.returnId) {
