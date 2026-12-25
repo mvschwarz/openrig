@@ -180,6 +180,18 @@ describe("readRigOverhead — per seat, team and honest unknowns", async () => {
     const stale = (await readRigOverhead(db, "demo", new TranscriptTurnCache(), { since: "2026-12-24T00:00:00Z" }))!;
     expect(stale.seats.find((s) => s.logicalId === "fresh")!.status).not.toBe("measured");
   });
+
+  it("a conversation the session rows already name isn't counted again from the live sample's copy at another path", async () => {
+    const db = seed(), h = tmp(), d = tmp(), lines = claudeTranscript(14, { turns: 4, sessionId: "native-both", start: "2026-12-24T10:00:00Z" });
+    mkdirSync(join(h, ".claude", "projects", "proj"), { recursive: true });
+    writeFileSync(join(h, ".claude", "projects", "proj", "native-both.jsonl"), lines.join("\n") + "\n");
+    writeFileSync(join(d, "copy.jsonl"), lines.join("\n") + "\n");
+    db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run("n-fresh", "fresh@demo", "running", "claude_id", "native-both", "2026-12-24 10:00:00");
+    db.prepare("INSERT INTO context_usage (node_id, transcript_path, session_id, session_name) VALUES (?, ?, ?, ?)").run("n-fresh", join(d, "copy.jsonl"), "native-both", "fresh@demo");
+    const found = seatTranscripts(db, "n-fresh", { since: "2026-12-24T00:00:00.000Z", until: null }, { env: {}, homedir: h });
+    expect(found.sources.map((s) => s.nativeId)).toEqual(["native-both"]);
+  });
 });
 
 // A big or many-file rig must never stall the daemon or re-read everything on each poll, and a
@@ -388,6 +400,31 @@ describe("a seat is credited only with its own conversation", () => {
     expect(await warm.read(f, "claude-code", { notBefore, expectedId: "recorded-id" })).toEqual({ ok: false, mismatch: true });
     // Its own old transcript still answers with nothing in the window.
     expect(await new TranscriptTurnCache().read(f, "claude-code", { notBefore, expectedId: "another-id" })).toEqual({ ok: true, turns: [] });
+  });
+
+  it("a file cut short while it's being read isn't counted as read in full", async () => {
+    const f = join(tmp(), "shrinks.jsonl");
+    writeFileSync(f, claudeTranscript(15, { turns: 40, sessionId: "s-15" }).join("\n") + "\n");
+    // The size is taken first; the file is then cut before its bytes are read.
+    const open = async (p: string) => { const fh = await fsp.open(p, "r"); const stat = fh.stat.bind(fh);
+      (fh as unknown as { stat: unknown }).stat = async () => { const st = await stat(); truncateSync(p, 100); return st; }; return fh; };
+    expect((await new TranscriptTurnCache(256, open).read(f, "claude-code", { expectedId: "s-15" })).ok).toBe(false);
+  });
+
+  it("an old transcript's identity is read once, not again on every read while it's unchanged", async () => {
+    const f = join(tmp(), "old-once.jsonl");
+    writeFileSync(f, claudeTranscript(16, { turns: 2 }).join("\n") + "\n");
+    utimesSync(f, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+    let bytes = 0;
+    const open = async (p: string) => { const fh = await fsp.open(p, "r"); const read = fh.read.bind(fh) as (...a: unknown[]) => Promise<{ bytesRead: number }>;
+      (fh as unknown as { read: unknown }).read = async (...a: unknown[]) => { const r = await read(...a); bytes += r.bytesRead; return r; }; return fh; };
+    const cache = new TranscriptTurnCache(256, open), opts = { notBefore: Date.parse("2026-06-01T00:00:00Z"), expectedId: "session-16" };
+    expect(await cache.read(f, "claude-code", opts)).toEqual({ ok: true, turns: [] });
+    const first = bytes;
+    expect(first).toBeGreaterThan(0);
+    expect(await cache.read(f, "claude-code", opts)).toEqual({ ok: true, turns: [] });
+    expect(bytes).toBe(first);
+    expect(await cache.read(f, "claude-code", { ...opts, expectedId: "another" })).toEqual({ ok: false, mismatch: true });
   });
 
   it("Codex: a rollout whose first line is empty identifies nothing, as the raw-record route reads it", async () => {

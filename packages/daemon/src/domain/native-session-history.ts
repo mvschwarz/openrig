@@ -301,10 +301,11 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
       fs.statSync(sessions); // no sessions folder at all: absent (ENOENT, below)
       for (const offset of [0, -1, 1]) {
         const date = new Date(day + offset * 86_400_000).toISOString().slice(0, 10).split("-");
-        let names: string[];
-        try { names = fs.readdirSync(path.join(sessions, ...date)); } catch { continue; }
-        const name = names.find((n) => n.startsWith("rollout-") && n.endsWith(suffix));
-        if (name) return path.join(sessions, ...date, name);
+        let entries: fs.Dirent[];
+        try { entries = fs.readdirSync(path.join(sessions, ...date), { withFileTypes: true }); } catch { continue; }
+        // Only a file is a record, as the walk below reads them: a folder with a rollout's name doesn't hide the real one.
+        const entry = entries.find((e) => e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(suffix));
+        if (entry) return path.join(sessions, ...date, entry.name);
       }
       return "unknown";
     }

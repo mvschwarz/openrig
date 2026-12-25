@@ -3,7 +3,8 @@
 // A read stays a read: nothing here writes. Each seat's native sessions come from Core's own session rows
 // (native-session-history.ts); their record files are located the way the native-sessions list locates them. Files are
 // read incrementally (only bytes appended since the last read), so a live view can refresh every few seconds.
-// Only counts, kinds and timestamps are kept (coordination-overhead.ts); no transcript text is stored or served.
+// Only counts, kinds and timestamps are kept (coordination-overhead.ts); no transcript text is stored or served. The one
+// exception is in memory only: a file's last line, while it has no newline yet, waits in the cache until it's complete.
 //
 // Honesty rails: a seat whose transcript can't be found or read is `unknown` with its reason, never 0%. A seat with no
 // model calls in the window is `no_calls`. Codex seats are measured with the same rules but flagged `rough`: the method's
@@ -88,6 +89,8 @@ const CHUNK = 1 << 20;
 export class TranscriptTurnCache {
   private files = new Map<string, CachedFile>();
   private pending = new Map<string, Promise<TranscriptRead>>();
+  /** Old files' identities, read from their start (headIdentity) and never their turns. */
+  private heads = new Map<string, { ino: number; size: number; mtimeMs: number; runtime: OverheadRuntime; id: string | undefined }>();
   constructor(private readonly maxFiles = 256,
     private readonly openFile: (path: string) => Promise<fs.promises.FileHandle> = (path) => fs.promises.open(path, "r")) {}
 
@@ -112,7 +115,11 @@ export class TranscriptTurnCache {
       if (!f && opts.notBefore !== undefined && st.mtimeMs < opts.notBefore) {
         // Nothing in the window, so its turns aren't parsed; but whose record it is still decides, as it does for a cached file.
         if (opts.expectedId === undefined) return { ok: true, turns: [] };
-        const id = await headIdentity(fh, runtime, st.size);
+        // The identity read once is kept while the file is unchanged (same inode, size and time), so a poll doesn't read it again.
+        const known = this.heads.get(path);
+        const id = known && known.ino === st.ino && known.size === st.size && known.mtimeMs === st.mtimeMs && known.runtime === runtime
+          ? known.id : await headIdentity(fh, runtime, st.size);
+        this.heads.set(path, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, runtime, id });
         if (id === opts.expectedId) return { ok: true, turns: [] };
         if (id !== undefined) return { ok: false, mismatch: true };
         // The start of the file didn't say whose it is: read it in full, as any uncached file is.
@@ -139,6 +146,9 @@ export class TranscriptTurnCache {
         // A last line still being written waits for its newline.
         f.rest = Buffer.from(data);
       }
+      // Cut short while it was read (the file ended before the size taken at the start): not read in full, so not counted as
+      // read. The next read starts it again from the start when it's smaller than what was read.
+      if (f.offset < st.size) return { ok: false };
       f.usedAt = Date.now();
       if (opts.expectedId !== undefined) {
         const id = f.parser.nativeId;
@@ -156,6 +166,7 @@ export class TranscriptTurnCache {
   /** Drop the least recently read files beyond the cache's size, never one in `keep` (the files the read just made needs) or one
    *  being read: a rig with more transcripts than the size keeps them all, rather than reading each one cold on every poll. */
   trim(keep: ReadonlySet<string> = new Set()): void {
+    for (const p of this.heads.keys()) if (!keep.has(p)) this.heads.delete(p);
     const limit = Math.max(this.maxFiles, keep.size);
     if (this.files.size <= limit) return;
     const drop = [...this.files.entries()].filter(([p]) => !keep.has(p) && !this.pending.has(p))
@@ -231,7 +242,9 @@ export function seatTranscripts(db: Database.Database, nodeId: string, window: {
     { transcript_path: string | null; session_id: string | null; session_name: string | null; occupant_generation: string | null } | undefined;
   const runtime = (db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(nodeId) as { runtime: string | null } | undefined)?.runtime;
   // The sample's own conversation id goes with the path, so the opened file must be that conversation (a sample without one isn't used).
+  // A conversation the session rows already found is never counted again from another copy of it at another path.
   if (cur?.transcript_path && cur.session_id && runtime === "claude-code" && !seen.has(cur.transcript_path)
+    && !out.sources.some((src) => src.nativeId === cur.session_id)
     && contextSampleOwnership(db, nodeId, { sessionId: cur.session_id, sessionName: cur.session_name, occupantGeneration: cur.occupant_generation }) === "current") {
     seen.add(cur.transcript_path);
     out.sources.push({ path: cur.transcript_path, runtime: "claude-code", nativeId: cur.session_id });
