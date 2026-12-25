@@ -277,6 +277,9 @@ test("Work's sorting line: reading, stopped with the Operator's own Restart, don
   const done = { read: 10, total: 10, reading: false, updatedAt: today };
   assert.equal(progressWords(done, { lib: lib(), now }), "Your Operator has read your sessions: 4 projects so far. It checks for new ones every 10 minutes.");
   assert.equal(progressWords(done, { lib: lib({ projects: [{ id: "a" }] }), now }), "Your Operator has read your sessions: 1 project so far. It checks for new ones every 10 minutes.");
+  // The interval the kit recorded, so the done line and the next check can't disagree.
+  assert.equal(progressWords(done, { lib: lib({ checkEveryMs: 3_600_000 }), now }), "Your Operator has read your sessions: 4 projects so far. It checks for new ones every hour.");
+  assert.equal(progressWords(done, { lib: lib({ checkEveryMs: 900_000 }), now }), "Your Operator has read your sessions: 4 projects so far. It checks for new ones every 15 minutes.");
   // Folded on a later day: only the next check, small and muted, in this browser's time.
   const old = { ...done, updatedAt: lastWeek };
   assert.equal(progressState(old, { lib: lib(), now }), "between"); assert.equal(progressWords(old, { lib: lib(), now }), "");

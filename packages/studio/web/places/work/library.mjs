@@ -12,7 +12,7 @@ import { teachMissions, TEACH_LIBRARY } from "./teaching.mjs";
 export const LWORDS = Object.freeze({
   reading: (/** @type {number} */ read, /** @type {number} */ total) => `Your Operator is reading your sessions: ${read} of ${total} so far. New items appear here as it goes.`,
   // The first pass finished today (shown for the rest of that day, then folded into the next check's line).
-  done: (/** @type {number} */ n) => `Your Operator has read your sessions: ${n} ${n === 1 ? "project" : "projects"} so far. It checks for new ones every 10 minutes.`,
+  done: (/** @type {number} */ n, /** @type {string} */ every = "10 minutes") => `Your Operator has read your sessions: ${n} ${n === 1 ? "project" : "projects"} so far. It checks for new ones every ${every}.`,
   // After the first pass, small and muted: the person's own clock, and only when the kit recorded the timer's last check.
   next: (/** @type {string} */ time) => `Next check for new sessions: ${time}.`,
   // Core reads the Operator stopped while the count waits: never "reading" while it isn't.
@@ -82,7 +82,14 @@ export function progressState(status, { firstLook = true, lib = null, now = Date
 export function progressWords(status, { firstLook = true, lib = null, now = Date.now() } = {}) {
   const st = progressState(status, { firstLook, lib, now });
   return st === "starting" ? LWORDS.starting : st === "reading" ? LWORDS.reading(status.read, status.total) : st === "stopped" ? LWORDS.stopped(status.read, status.total)
-    : st === "done" ? LWORDS.done(Array.isArray(lib?.projects) ? lib.projects.length : 0) : "";
+    : st === "done" ? LWORDS.done(Array.isArray(lib?.projects) ? lib.projects.length : 0, everyWords(lib?.checkEveryMs)) : "";
+}
+/** The timer's interval as the done line says it ("10 minutes", "an hour", "90 minutes"), from the kit's record; 10 minutes, the
+ *  timer's own default, when none was recorded. @param {unknown} ms */
+export function everyWords(ms) {
+  const m = Math.round(Number(ms) / 60_000);
+  if (!Number.isFinite(m) || m < 1) return "10 minutes";
+  return m === 1 ? "minute" : m === 60 ? "hour" : m % 60 === 0 ? `${m / 60} hours` : `${m} minutes`;
 }
 /** "Next check for new sessions: 7:00 AM." after the first pass, in the person's own time (this browser's), or "" when the kit recorded no
  *  check, or it's already past (a timer that's late isn't promised). @param {any} status @param {{ lib?: any, now?: number, time?: (d: Date) => string }} [o] */

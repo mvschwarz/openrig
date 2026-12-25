@@ -337,8 +337,9 @@ export async function libraryOf(roots, projectDir) {
   // The library's own name, as Work names any project (project.yaml metadata.name), for the crumbs on its pages.
   const name = projectTitle((await readText(roots, nodePath.join(projectDir, "project.yaml"))).text ?? "");
   // When the intake timer checks next (its last check plus its interval, as the kit records each tick), for "Next check for new sessions".
-  const nextCheckAt = nextCheckOf((await readText(roots, nodePath.join(projectDir, ".organize", "intake-tick.json"))).text);
-  return { status, projects, ...(name ? { name } : {}), ...(nextCheckAt ? { nextCheckAt } : {}) };
+  const tick = (await readText(roots, nodePath.join(projectDir, ".organize", "intake-tick.json"))).text;
+  const nextCheckAt = nextCheckOf(tick), checkEveryMs = nextCheckAt ? checkEveryOf(tick) : null;
+  return { status, projects, ...(name ? { name } : {}), ...(nextCheckAt ? { nextCheckAt } : {}), ...(checkEveryMs ? { checkEveryMs } : {}) };
 }
 
 /** The intake timer's next check from the kit's tick record ({ at, everyMs }), or null: nothing recorded, words that aren't a time, or a
@@ -351,9 +352,19 @@ export function nextCheckOf(text, now = Date.now()) {
   return now - next > 2 * every ? null : new Date(next).toISOString();
 }
 
+/** The session statuses Core's own transitions name for a session that isn't running. Anything else it hasn't confirmed ('unknown', its
+ *  default, kept on a probe that couldn't read the pane) is unknown here too, never stopped: a Restart of a working Operator interrupts it. */
+const SESSION_STOPPED = new Set(["exited", "detached", "superseded"]);
+/** The timer's interval from the kit's tick record (the same bounds as nextCheckOf), or null. @param {string | null} text */
+export function checkEveryOf(text) {
+  let o = null; try { o = JSON.parse(String(text ?? "")); } catch { return null; }
+  const every = Number(o?.everyMs);
+  return Number.isFinite(every) && every >= 60_000 && every <= 24 * 3600_000 ? every : null;
+}
+
 /** Whether the library's Operator is running, by Core's own reading of its kernel seat (the one the agents' pages read): false when its
- *  session isn't running, or a shell is in front of the agent (agentLiveness not_verified, shell_foreground: the agent quit); true when it
- *  runs; null when Core couldn't be read or doesn't list it. @param {any} daemon */
+ *  session ended (SESSION_STOPPED), or a shell is in front of the agent (agentLiveness not_verified, shell_foreground: the agent quit);
+ *  true when it runs; null when Core couldn't be read, doesn't list it, or hasn't confirmed its session. @param {any} daemon */
 export async function operatorRunning(daemon, operator = "operator-agent@kernel") {
   const ps = await Promise.resolve(daemon("/api/ps")).catch(() => null);
   const rigs = ps?.status === 200 && Array.isArray(ps.body) ? ps.body : null;
@@ -362,7 +373,8 @@ export async function operatorRunning(daemon, operator = "operator-agent@kernel"
   const n = await Promise.resolve(daemon(`/api/rigs/${encodeURIComponent(kernel.rigId)}/nodes`)).catch(() => null);
   const node = n?.status === 200 && Array.isArray(n.body) ? n.body.find((/** @type {any} */ x) => x?.canonicalSessionName === operator) : null;
   if (!node || typeof node.sessionStatus !== "string") return null;
-  if (node.sessionStatus !== "running") return false;
+  if (SESSION_STOPPED.has(node.sessionStatus)) return false;
+  if (node.sessionStatus !== "running") return null;
   return !(node.agentLiveness?.state === "not_verified" && node.agentLiveness?.reason === "shell_foreground");
 }
 

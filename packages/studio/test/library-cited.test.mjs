@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseSpec, parseProof, derive, citedLine, citedSources, sourcesStatus } from "../server/places/lib/planproof.mjs";
-import { handle, nextCheckOf, operatorRunning } from "../server/places/work.mjs";
+import { handle, nextCheckOf, checkEveryOf, operatorRunning } from "../server/places/work.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 
 const CHAT = "Deck review · Claude chat · Dec 10 · https://claude.ai/chat/abc";
@@ -166,6 +166,7 @@ test("the next check is the kit's last tick plus its interval; a missing, odd or
   assert.equal(nextCheckOf(JSON.stringify({ at: "soon", everyMs: 600_000 }), now), null);
   assert.equal(nextCheckOf(JSON.stringify({ at, everyMs: 5 }), now), null, "an interval that isn't the timer's");
   assert.equal(nextCheckOf(JSON.stringify({ at, everyMs: 600_000 }), Date.parse("2026-12-25T08:00:00Z")), null, "a timer this far behind isn't running");
+  assert.equal(checkEveryOf(JSON.stringify({ at, everyMs: 600_000 })), 600_000); assert.equal(checkEveryOf(JSON.stringify({ at, everyMs: 5 })), null);
 });
 
 test("the Operator's running state is Core's own reading of its kernel seat: stopped, a shell in front, running, or unknown", async () => {
@@ -173,7 +174,10 @@ test("the Operator's running state is Core's own reading of its kernel seat: sto
     u === "/api/ps" ? { status: 200, body: ps } : u === "/api/rigs/r-kernel/nodes" ? { status: 200, body: node ? [node] : [] } : { status: 404, body: null };
   const op = (x) => ({ canonicalSessionName: "operator-agent@kernel", logicalId: "operator.agent", ...x });
   assert.equal(await operatorRunning(daemon(op({ sessionStatus: "running" }))), true);
-  assert.equal(await operatorRunning(daemon(op({ sessionStatus: "exited" }))), false, "its session ended");
+  for (const st of ["exited", "detached", "superseded"]) assert.equal(await operatorRunning(daemon(op({ sessionStatus: st }))), false, `its session ended (${st})`);
+  // A status Core hasn't confirmed (its default, kept when a probe couldn't read the pane) is unknown, never stopped: no Restart of a
+  // working Operator.
+  for (const st of ["unknown", "starting", "something-new"]) assert.equal(await operatorRunning(daemon(op({ sessionStatus: st }))), null, st);
   assert.equal(await operatorRunning(daemon(op({ sessionStatus: "running", agentLiveness: { state: "not_verified", reason: "shell_foreground", command: "bash", observedAt: "x" } }))), false, "the agent quit: a shell in front");
   assert.equal(await operatorRunning(daemon(op({ sessionStatus: null }))), null, "Core doesn't say");
   assert.equal(await operatorRunning(daemon(null)), null, "no Operator listed");
