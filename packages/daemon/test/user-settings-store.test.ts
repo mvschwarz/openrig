@@ -394,6 +394,11 @@ describe("SettingsStore (User Settings v0)", () => {
     for (const raw of ["-1", "2.5", "90days"]) expect(() => store.set("retention.send_log_text_days", raw)).toThrow(/retention\.send_log_text_days/);
   });
 
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new SettingsStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new SettingsStore(configPath).resolveOne("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
+  });
+
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
     new SettingsStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
     expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);

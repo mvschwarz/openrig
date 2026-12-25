@@ -11,6 +11,12 @@ import type { EventBus } from "./event-bus.js";
  * A run is bound to its queue row's claim at its first batch (the claimant, `claimed_at`, the claim's generation), so a
  * batch is accepted only while the row is claimed by that run: once the row is released or claimed again, the run's
  * later batches are refused. The connector is the single writer under that claim, so a missing number is a real gap.
+ *
+ * What a run's records keep to, whatever order batches come in:
+ * - It has one `run.outcome` at most, and that's its last number: one numbered before anything the run already has is
+ *   refused, and taking one closes the numbers below it (any that never arrived is a gap from then on). So nothing more
+ *   is stored once it's there, and nothing kept is hidden behind it.
+ * - Between two neighbouring kept events there's at most one gap, so there are never more gaps than kept events and one.
  */
 
 /** The event types a connector reports; anything else is refused. */
@@ -122,8 +128,9 @@ export class ExecRunEvents {
   }
 
   /** Ends each run on the row that reported no outcome and whose row is no longer claimed by it: a `not-received` gap
-   *  from the next number (what the connector may have sent and didn't deliver), then `run.outcome` `unknown`, which
-   *  ends its streams. A run whose row stays claimed stays open: the connector may still be running. */
+   *  for the next number (what the connector may have sent and didn't deliver) and any below it that never arrived, then
+   *  `run.outcome` `unknown`, which ends its streams. A run whose row stays claimed stays open: the connector may still
+   *  be running. */
   endAbandoned(qitemId: string): void {
     const runs = this.db.prepare("SELECT * FROM exec_runs WHERE qitem_id = ? AND erased_at IS NULL").all(qitemId) as RunRow[];
     if (runs.length === 0) return;
@@ -135,17 +142,17 @@ export class ExecRunEvents {
       const added: ExecRunItem[] = [];
       this.db.transaction(() => {
         const now = (this.db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(run.run_id) as { last_seq: number }).last_seq;
-        const gap: ExecRunGap = { runId: run.run_id, fromSeq: now + 1, toSeq: now + 1, reason: "not-received" };
-        this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(run.run_id, gap.fromSeq, gap.toSeq);
+        const missing = this.addMissing(run.run_id, 1, now + 1);
         const at = new Date().toISOString();
         // The issue's run.outcome, plus `endedBy` so a reader can tell the daemon ended it, not the run's connector.
         const data = { outcome: "unknown", endedBy: "daemon" };
         this.db.prepare(`INSERT INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
           VALUES (?, ?, ?, 'run.outcome', ?, 0, NULL, ?)`).run(run.run_id, now + 2, run.qitem_id, JSON.stringify(data), at);
         this.db.prepare("UPDATE exec_runs SET last_seq = ?, ended_at = COALESCE(ended_at, ?) WHERE run_id = ?").run(now + 2, at, run.run_id);
-        added.push({ kind: "gap", gap }, { kind: "event", event: { runId: run.run_id, qitemId: run.qitem_id, seq: now + 2, type: "run.outcome", at, data } });
+        added.push({ kind: "event", event: { runId: run.run_id, qitemId: run.qitem_id, seq: now + 2, type: "run.outcome", at, data } });
         // The outcome counts toward the run's bounds as any event does; what it trims is reported, in order.
-        added.push(...this.trim(run.run_id).map((trimmed) => ({ kind: "gap" as const, gap: trimmed })));
+        const trimmed = this.trim(run.run_id);
+        added.push(...this.gapsAt(run.run_id, [...missing, ...trimmed]).map((gap) => ({ kind: "gap" as const, gap })));
       })();
       for (const item of added.sort((a, b) => itemSeq(a) - itemSeq(b))) live.emit(`item:${run.run_id}`, item);
     }
@@ -168,8 +175,9 @@ export class ExecRunEvents {
    *  the ranges it lost as `not-received` gaps, then the bound. Streams open on the run get what's new. */
   ingest(runId: string, session: string, input: unknown): { runId: string; lastSeq: number; accepted: number } {
     const received = readBatch(input);
-    // A run has one outcome, its last event: a batch's first run.outcome ends it, and anything numbered after it (a
-    // second outcome, events, lost ranges) is dropped. So one outcome (at most 64 KiB) is all the bounds never trim.
+    // A run has one outcome, its last event: a batch's lowest-numbered run.outcome ends it, and anything the batch
+    // numbers after it (a second outcome, events, lost ranges) is dropped. So one outcome (at most 64 KiB) is all the
+    // bounds never trim.
     const end = Math.min(...received.events.filter((e) => e.type === "run.outcome").map((e) => e.seq));
     const batch: ExecRunBatch = !Number.isFinite(end) ? received : {
       ...received,
@@ -184,7 +192,8 @@ export class ExecRunEvents {
     if (before?.erased_at || rowErased) throw new ExecRunRefusal(409, "run_erased", `Run ${runId}'s row was erased; its events aren't kept.`);
     if (before && before.qitem_id !== batch.qitemId) throw new ExecRunRefusal(409, "run_row_mismatch", `Run ${runId} is ${before.qitem_id}'s run, not ${batch.qitemId}'s.`);
     // The run has its outcome (its own, or the daemon's once its row left the run's claim): nothing after it is taken
-    // or recorded.
+    // or recorded. Every number before it is an event or a gap by then, so nothing new is taken there either; a retried
+    // batch is answered as taken.
     const outcome = before ? this.outcomeSeq(runId) : null;
     if (outcome !== null && [...batch.events.map((e) => e.seq), ...(batch.lost ?? []).map((r) => r.toSeq)].some((seq) => seq > outcome)) {
       throw new ExecRunRefusal(409, "run_ended", `Run ${runId} has ended (its outcome is event ${outcome}); nothing after it is accepted.`);
@@ -203,6 +212,11 @@ export class ExecRunEvents {
     if (before && before.claimed_at !== claimedAt) {
       refuse("claim_changed", `Row ${batch.qitemId} was claimed again since run ${runId} began; its later events aren't accepted.`);
     }
+    // An outcome is the run's last number. One numbered before what the run already has would end every stream ahead of
+    // events the daemon keeps.
+    if (outcome === null && Number.isFinite(end) && before && end <= before.last_seq) {
+      throw new ExecRunRefusal(409, "outcome_not_last", `Run ${runId} already has events or gaps up to ${before.last_seq}, so event ${end} can't be its outcome.`);
+    }
     const now = new Date().toISOString();
     const added: ExecRunItem[] = [];
     const store = this.db.transaction(() => {
@@ -210,13 +224,12 @@ export class ExecRunEvents {
         this.db.prepare(`INSERT INTO exec_runs (run_id, qitem_id, session, claimed_at, created_at) VALUES (?, ?, ?, ?, ?)`)
           .run(runId, batch.qitemId, session, claimedAt, now);
       }
-      const inGap = this.db.prepare("SELECT 1 FROM exec_run_gaps WHERE run_id = ? AND ? BETWEEN from_seq AND to_seq");
       const permissionErased = this.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ? AND content_erased_at IS NOT NULL
         UNION ALL SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?`);
       const insert = this.db.prepare(`INSERT OR IGNORE INTO exec_run_events (run_id, seq, qitem_id, type, data_json, truncated, permission_qitem_id, at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const event of [...batch.events].sort((a, b) => a.seq - b.seq)) {
-        if (inGap.get(runId, event.seq)) continue;
+        if (this.gapsAt(runId, [event.seq]).length > 0) continue;
         // runId, qitemId and at are the daemon's, set when served: an event's own are dropped.
         const { runId: _runId, qitemId: _qitemId, at: _at, ...own } = event.data;
         // A permission row erased before its event arrives: the event is kept as erasure leaves the ones already stored.
@@ -232,66 +245,93 @@ export class ExecRunEvents {
           added.push({ kind: "event", event: { runId, qitemId: batch.qitemId, seq: event.seq, type: event.type, at, data: JSON.parse(dataJson), ...(truncated ? { truncated: true as const } : {}) } });
         }
       }
-      // A lost range is only what isn't already kept: a stored event (one the reporter dropped while it was in flight)
-      // or a recorded gap is never reported again, and a retry's longer range adds what lies past them.
-      const storedIn = this.db.prepare("SELECT seq AS from_seq, seq AS to_seq FROM exec_run_events WHERE run_id = ? AND seq BETWEEN ? AND ?");
-      const gapsIn = this.db.prepare("SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = ? AND to_seq >= ? AND from_seq <= ?");
-      for (const range of batch.lost ?? []) {
-        const kept = [...storedIn.all(runId, range.fromSeq, range.toSeq), ...gapsIn.all(runId, range.fromSeq, range.toSeq)] as Array<{ from_seq: number; to_seq: number }>;
-        let next = range.fromSeq;
-        const missing: Array<{ fromSeq: number; toSeq: number }> = [];
-        for (const k of kept.sort((a, b) => a.from_seq - b.from_seq)) {
-          if (k.from_seq > next) missing.push({ fromSeq: next, toSeq: Math.min(k.from_seq - 1, range.toSeq) });
-          next = Math.max(next, k.to_seq + 1);
-        }
-        if (next <= range.toSeq) missing.push({ fromSeq: next, toSeq: range.toSeq });
-        for (const m of missing) {
-          this.db.prepare("INSERT INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(runId, m.fromSeq, m.toSeq);
-          added.push({ kind: "gap", gap: { runId, fromSeq: m.fromSeq, toSeq: m.toSeq, reason: "not-received" } });
-        }
-      }
+      // Taking the outcome closes the run: a number before it that never arrived is a gap, as a lost one is.
+      const missing = [...(batch.lost ?? []), ...(outcome === null && Number.isFinite(end) && end > 1 ? [{ fromSeq: 1, toSeq: end - 1 }] : [])]
+        .flatMap((range) => this.addMissing(runId, range.fromSeq, range.toSeq));
       const highest = Math.max(0, ...batch.events.map((e) => e.seq), ...(batch.lost ?? []).map((r) => r.toSeq));
       this.db.prepare("UPDATE exec_runs SET last_seq = MAX(last_seq, ?) WHERE run_id = ?").run(highest, runId);
       if (batch.events.some((e) => e.type === "run.outcome")) this.db.prepare("UPDATE exec_runs SET ended_at = COALESCE(ended_at, ?) WHERE run_id = ?").run(now, runId);
       const trimmed = this.trim(runId);
-      return trimmed;
+      return this.gapsAt(runId, [...missing, ...trimmed]);
     });
-    const trimmed = store();
+    const gaps = store();
     // What was trimmed in the same batch is sent as its gap, never as events.
     // Checked against the gaps' intervals: a trimmed gap can span the run's whole history.
-    const wasTrimmed = (seq: number) => trimmed.some((gap) => seq >= gap.fromSeq && seq <= gap.toSeq);
-    const sent = [...added.filter((i) => i.kind !== "event" || !wasTrimmed(i.event.seq)), ...trimmed.map((gap) => ({ kind: "gap" as const, gap }))]
+    const inGap = (item: ExecRunItem) => gaps.some((gap) => itemSeq(item) >= gap.fromSeq && itemSeq(item) <= gap.toSeq);
+    const sent = [...added.filter((item) => !inGap(item)), ...gaps.map((gap) => ({ kind: "gap" as const, gap }))]
       .sort((a, b) => itemSeq(a) - itemSeq(b));
     for (const item of sent) live.emit(`item:${runId}`, item);
     const run = this.run(runId)!;
-    return { runId, lastSeq: run.lastSeq, accepted: added.filter((i) => i.kind === "event").length };
+    return { runId, lastSeq: run.lastSeq, accepted: added.length };
   }
 
   /** The numbers a refused batch from the run's own seat carried (its events and lost ranges), past what the run already
-   *  has, as one `not-received` gap (joined to one that ends just before); streams open on the run hear it. */
+   *  has, as a `not-received` gap; streams open on the run hear it. */
   private recordRefused(runId: string, batch: ExecRunBatch): void {
     const seqs = [...batch.events.map((e) => e.seq), ...(batch.lost ?? []).flatMap((r) => [r.fromSeq, r.toSeq])];
     if (seqs.length === 0) return;
-    let gap: ExecRunGap | null = null;
-    this.db.transaction(() => {
+    const gaps = this.db.transaction((): ExecRunGap[] => {
       const run = this.db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(runId) as { last_seq: number } | undefined;
-      if (!run) return;
+      if (!run) return [];
       const fromSeq = Math.max(Math.min(...seqs), run.last_seq + 1), toSeq = Math.max(...seqs);
-      if (toSeq < fromSeq) return;
-      const joined = this.db.prepare("SELECT from_seq FROM exec_run_gaps WHERE run_id = ? AND reason = 'not-received' AND to_seq = ?").get(runId, fromSeq - 1) as { from_seq: number } | undefined;
-      if (joined) this.db.prepare("UPDATE exec_run_gaps SET to_seq = ? WHERE run_id = ? AND from_seq = ?").run(toSeq, runId, joined.from_seq);
-      else this.db.prepare("INSERT OR IGNORE INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'not-received')").run(runId, fromSeq, toSeq);
+      if (toSeq < fromSeq) return [];
+      this.addGap(runId, fromSeq, toSeq, "not-received");
       this.db.prepare("UPDATE exec_runs SET last_seq = MAX(last_seq, ?) WHERE run_id = ?").run(toSeq, runId);
-      gap = { runId, fromSeq: joined?.from_seq ?? fromSeq, toSeq, reason: "not-received" };
+      return this.gapsAt(runId, [fromSeq]);
     })();
-    if (gap) live.emit(`item:${runId}`, { kind: "gap", gap } satisfies ExecRunItem);
+    for (const gap of gaps) live.emit(`item:${runId}`, { kind: "gap", gap } satisfies ExecRunItem);
+  }
+
+  /** Records the numbers from `fromSeq` to `toSeq`, none of them a kept event, as missing: one gap with every other gap
+   *  between the same two kept events, and any number between those that was never told. A joined gap reads `trimmed` if
+   *  any of it was. */
+  private addGap(runId: string, fromSeq: number, toSeq: number, reason: "trimmed" | "not-received"): void {
+    const kept = this.db.prepare(`SELECT (SELECT MAX(seq) FROM exec_run_events WHERE run_id = @runId AND seq < @fromSeq) AS below,
+      (SELECT MIN(seq) FROM exec_run_events WHERE run_id = @runId AND seq > @toSeq) AS above`).get({ runId, fromSeq, toSeq }) as { below: number | null; above: number | null };
+    const between = [runId, kept.below ?? 0, kept.above ?? Number.MAX_SAFE_INTEGER] as const;
+    const beside = this.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = ? AND from_seq > ? AND from_seq < ?")
+      .all(...between) as Array<{ from_seq: number; to_seq: number; reason: string }>;
+    if (beside.length > 0) this.db.prepare("DELETE FROM exec_run_gaps WHERE run_id = ? AND from_seq > ? AND from_seq < ?").run(...between);
+    this.db.prepare("INSERT INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, ?)").run(runId,
+      Math.min(fromSeq, ...beside.map((gap) => gap.from_seq)), Math.max(toSeq, ...beside.map((gap) => gap.to_seq)),
+      reason === "trimmed" || beside.some((gap) => gap.reason === "trimmed") ? "trimmed" : "not-received");
+  }
+
+  /** Records what's neither a kept event nor in a gap from `fromSeq` to `toSeq` as `not-received`: a stored event (one the
+   *  reporter dropped while it was in flight) is never reported lost, and a retry's longer range adds what lies past what's
+   *  kept. Returns a number in each range it recorded, for `gapsAt`. */
+  private addMissing(runId: string, fromSeq: number, toSeq: number): number[] {
+    const told = this.db.prepare(`SELECT seq AS from_seq, seq AS to_seq FROM exec_run_events WHERE run_id = @runId AND seq BETWEEN @fromSeq AND @toSeq
+      UNION ALL SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = @runId AND to_seq >= @fromSeq AND from_seq <= @toSeq
+      ORDER BY from_seq`).all({ runId, fromSeq, toSeq }) as Array<{ from_seq: number; to_seq: number }>;
+    const missing: Array<[number, number]> = [];
+    let next = fromSeq;
+    for (const one of told) {
+      if (one.from_seq > next) missing.push([next, one.from_seq - 1]);
+      next = Math.max(next, one.to_seq + 1);
+    }
+    if (next <= toSeq) missing.push([next, toSeq]);
+    for (const [from, to] of missing) this.addGap(runId, from, to, "not-received");
+    return missing.map(([from]) => from);
+  }
+
+  /** The gaps that hold any of these numbers, each once, as they now are. Gaps never overlap, so the one that holds a
+   *  number is the last that starts at or before it. */
+  private gapsAt(runId: string, seqs: number[]): ExecRunGap[] {
+    const last = this.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = ? AND from_seq <= ? ORDER BY from_seq DESC LIMIT 1");
+    const found = new Map<number, ExecRunGap>();
+    for (const seq of seqs) {
+      const gap = last.get(runId, seq) as { from_seq: number; to_seq: number; reason: ExecRunGapReason } | undefined;
+      if (gap && gap.to_seq >= seq) found.set(gap.from_seq, { runId, fromSeq: gap.from_seq, toSeq: gap.to_seq, reason: gap.reason });
+    }
+    return [...found.values()];
   }
 
   /** Over the run's bound (a total over every stored type), deletes events until it's within it, and records them as
-   *  `trimmed` gaps (joined to a trimmed gap that ends just before). What goes first keeps the run's most useful history:
+   *  `trimmed` gaps. What goes first keeps the run's most useful history:
    *  `session.update`s, then its states and session events, then its permission history, each oldest first, and never its
-   *  `run.outcome`. Returns the gaps it wrote or grew. */
-  private trim(runId: string): ExecRunGap[] {
+   *  `run.outcome`. Returns a number in each range it trimmed, for `gapsAt`. */
+  private trim(runId: string): number[] {
     // One scan: the run's size in bytes of stored JSON, then its events in trimming order until it's within bound.
     const size = this.db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(data_json AS BLOB))), 0) AS bytes FROM exec_run_events WHERE run_id = ?")
       .get(runId) as { n: number; bytes: number };
@@ -310,20 +350,15 @@ export class ExecRunEvents {
       }
     }
     if (removed.length === 0) return [];
-    removed.sort((a, b) => a - b); // so each joins the gap the one before it made
-    const touched = new Map<number, ExecRunGap>();
-    for (const seq of removed) {
-      const before = this.db.prepare("SELECT from_seq, to_seq FROM exec_run_gaps WHERE run_id = ? AND reason = 'trimmed' AND to_seq = ?").get(runId, seq - 1) as { from_seq: number; to_seq: number } | undefined;
-      if (before) {
-        this.db.prepare("UPDATE exec_run_gaps SET to_seq = ? WHERE run_id = ? AND from_seq = ?").run(seq, runId, before.from_seq);
-        touched.set(before.from_seq, { runId, fromSeq: before.from_seq, toSeq: seq, reason: "trimmed" });
-      } else {
-        this.db.prepare("INSERT INTO exec_run_gaps (run_id, from_seq, to_seq, reason) VALUES (?, ?, ?, 'trimmed')").run(runId, seq, seq);
-        touched.set(seq, { runId, fromSeq: seq, toSeq: seq, reason: "trimmed" });
-      }
+    const ranges: Array<[number, number]> = [];
+    for (const seq of removed.sort((a, b) => a - b)) {
+      const last = ranges.at(-1);
+      if (last && last[1] === seq - 1) last[1] = seq;
+      else ranges.push([seq, seq]);
     }
-    this.db.prepare("UPDATE exec_runs SET first_kept_seq = MAX(first_kept_seq, ?) WHERE run_id = ?").run(Math.max(...removed) + 1, runId);
-    return [...touched.values()];
+    for (const [from, to] of ranges) this.addGap(runId, from, to, "trimmed");
+    this.db.prepare("UPDATE exec_runs SET first_kept_seq = MAX(first_kept_seq, ?) WHERE run_id = ?").run(ranges.at(-1)![1] + 1, runId);
+    return ranges.map(([from]) => from);
   }
 
   /** The number of the run's `run.outcome`, its terminal event, once it has one. */

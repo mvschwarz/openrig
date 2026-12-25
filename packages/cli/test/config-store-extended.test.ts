@@ -628,6 +628,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     }
   });
 
+  it("retention.exec_run_events_days: a setting saved as 1e21 days reads back from the file as saved, never as the 30-day default", () => {
+    new ConfigStore(configPath).set("retention.exec_run_events_days", "1000000000000000000000");
+    expect(new ConfigStore(configPath).resolveWithSource("retention.exec_run_events_days")).toMatchObject({ value: 1e21, source: "file" });
+  });
+
   it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
     new ConfigStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
     expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);

@@ -225,9 +225,12 @@ server-sent events. An app reads the same stream through its app credential ([Co
   number; `?replay=none` sends only what arrives from now on. Live events are sent once, never repeated after a replay.
 - What isn't there is said in place, as `event: gap` with `{runId, fromSeq, toSeq, reason}`, and the stream goes on:
   - `trimmed`: dropped by the run's bound (below);
-  - `not-received`: the connector couldn't deliver them: its buffer overflowed while the daemon was away, or the daemon
-    refused them because the run's row was claimed again or released;
+  - `not-received`: they never arrived: the connector's buffer overflowed while the daemon was away, the daemon refused
+    them because the run's row was claimed again or released, or the run ended without them;
   - `erased`: the run's row was erased. A stream open on it ends with this gap, and a new one sends it and ends.
+
+  Between two kept events there's at most one gap: missing numbers next to each other are joined, and a joined gap says
+  `trimmed` if any of it was.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
 - **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
@@ -245,8 +248,15 @@ server-sent events. An app reads the same stream through its app credential ([Co
   2. the run's states and session events (`run.state`, `session.bound`, `prompt.started`);
   3. its permission history (`permission.requested`, `permission.answered`).
 
-  The `run.outcome` is never removed. A run keeps one: its first `run.outcome` ends it, and anything a batch numbers
-  after it is dropped. Every removed range is reported in place as a `trimmed` gap.
+  The `run.outcome` is never removed, and a run has one at most: its last event.
+  - The first one the daemon takes ends the run. Any number before it that never arrived is a `not-received` gap from
+    then on, so nothing more is stored, whatever its number. A batch with a number after it is refused (`run_ended`); in
+    the batch that carries the outcome, anything numbered after it is dropped.
+  - An outcome numbered before an event or gap the run already has is refused (`outcome_not_last`), so it can't hide
+    what's kept. The run stays open.
+
+  Every removed range is reported in place as a `trimmed` gap. A run never has more gaps than kept events and one, so
+  its gap records stay bounded too.
 - **By age:** a run's events are removed `retention.exec_run_events_days` days after the run ends, at its `run.outcome`
   (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
   The daily retention sweep removes them. A run that hasn't ended is kept, however quiet, since its row still holds the

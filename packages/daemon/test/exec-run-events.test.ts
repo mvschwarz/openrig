@@ -6,6 +6,7 @@ import { ExecRunEvents } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { execRunRoutes } from "../src/routes/exec-runs.js";
+import { startQueueRetentionScheduler } from "../src/index.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import { createTestApp } from "./helpers/test-app.js";
 
@@ -595,6 +596,160 @@ describe("exec run events: what arrives after an erasure stays erased", () => {
         data: { requestId: 7, toolCall: { title: "secret tool" }, options, permissionQitemId: "qitem-ask" } }] });
       const stored = JSON.parse((f.db.prepare("SELECT data_json FROM exec_run_events WHERE run_id = 'run-a' AND seq = 2").get() as { data_json: string }).data_json);
       expect(stored).toEqual({ requestId: 7, permissionQitemId: "qitem-ask" });
+    });
+  }
+});
+
+describe("exec run events: one outcome, last, whatever order batches come in", () => {
+  const outcome = (seq: number, value = "completed") => ({ seq, type: "run.outcome", at: NOW, data: { outcome: value } });
+  const served = async (f: ReturnType<typeof fixture>) => (await frames(await f.get("run-a"), 200, 1500))
+    .map((e) => e.event === "gap" ? `gap ${e.data.fromSeq}-${e.data.toSeq} ${e.data.reason}` : `${e.id} ${e.data.outcome ?? e.event}`);
+
+  it("takes no second outcome numbered before the first: the number it skipped is already a gap", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), outcome(3)] });
+    const late = await f.post("run-a", { qitemId: "qitem-a", events: [outcome(2, "failed")] });
+    expect([late.status, await late.json()]).toMatchObject([200, { accepted: 0, lastSeq: 3 }]);
+    expect(await served(f)).toEqual(["1 run.state", "gap 2-2 not-received", "3 completed"]);
+  });
+
+  it("a reader already on the stream hears of the skipped number before the outcome", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")] });
+    const reading = frames(await f.get("run-a"), 10, 1500);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await f.post("run-a", { qitemId: "qitem-a", events: [outcome(4)] });
+    expect((await reading).map((e) => e.id ?? `${e.data.fromSeq}-${e.data.toSeq}`)).toEqual(["1", "2-3", "4"]);
+  });
+
+  it("refuses an outcome numbered before what the run already has, so nothing stored is ever hidden behind it", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(3), update(4)] });
+    for (const seq of [2, 3]) {
+      const early = await f.post("run-a", { qitemId: "qitem-a", events: [outcome(seq)] });
+      expect([early.status, await early.json()]).toMatchObject([409, { code: "outcome_not_last" }]);
+    }
+    expect(f.events.outcomeSeq("run-a")).toBeNull();
+    expect(f.db.prepare("SELECT ended_at FROM exec_runs WHERE run_id = 'run-a'").get()).toEqual({ ended_at: null });
+    // The run goes on, and its real outcome ends it.
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [outcome(5)] })).status).toBe(200);
+    expect(await served(f)).toEqual(["1 run.state", "gap 2-2 not-received", "3 session.update", "4 session.update", "5 completed"]);
+  });
+
+  it("refuses an outcome whose number was already reported lost", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")], lost: [{ fromSeq: 2, toSeq: 4 }] });
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [outcome(3)] })).status).toBe(409);
+    expect(f.db.prepare("SELECT ended_at FROM exec_runs WHERE run_id = 'run-a'").get()).toEqual({ ended_at: null });
+  });
+
+  it("answers a retry of the batch that ended the run as taken, and changes nothing", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const last = { qitemId: "qitem-a", events: [state(1, "started"), outcome(3)], lost: [{ fromSeq: 2, toSeq: 2 }] };
+    await f.post("run-a", last);
+    const before = await served(f);
+    expect((await f.post("run-a", last)).status).toBe(200);
+    expect(await served(f)).toEqual(before);
+  });
+
+  it("a run the daemon ends reports what never arrived before it, too", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(4)] });
+    f.repo.unclaim("qitem-a", SEAT, "test");
+    expect(await served(f)).toEqual(["1 run.state", "gap 2-3 not-received", "4 session.update", "gap 5-5 not-received", "6 unknown"]);
+  });
+
+  it("holds in any order of events, outcomes and lost ranges: one outcome, last, every number told once, and no more gaps than kept events and one", async () => {
+    // A small repeatable generator, so a failure names its seed.
+    const random = (seed: number) => () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    for (let seed = 1; seed <= 60; seed++) {
+      const next = random(seed), pick = (n: number) => 1 + Math.floor(next() * n);
+      const f = fixture({ maxEvents: 6 }); await f.claimed("qitem-a");
+      let ended: number | null = null;
+      for (let batch = 0; batch < 40; batch++) {
+        const seq = pick(60);
+        const kind = next();
+        const events = kind < 0.08 ? [outcome(seq, `o${batch}`)] : kind < 0.8 ? [kind < 0.5 ? update(seq) : state(seq, "running")] : [];
+        const lost = kind >= 0.8 ? [{ fromSeq: seq, toSeq: seq + pick(3) - 1 }] : [];
+        await f.post("run-a", { qitemId: "qitem-a", events, lost });
+        const at = f.events.outcomeSeq("run-a");
+        if (ended !== null) expect(at, `seed ${seed}`).toBe(ended);
+        ended = at;
+        const items = f.events.replay("run-a", 0);
+        const outcomes = items.filter((i) => i.kind === "event" && i.event.type === "run.outcome");
+        const gaps = items.filter((i) => i.kind === "gap").length;
+        expect(outcomes.length, `seed ${seed}`).toBeLessThanOrEqual(1);
+        expect(gaps, `seed ${seed}`).toBeLessThanOrEqual(items.length - gaps + 1);
+        // In order, and no number told twice; once ended, every number up to the outcome is told.
+        let told = 0;
+        for (const item of items) {
+          const [from, to] = item.kind === "event" ? [item.event.seq, item.event.seq] : [item.gap.fromSeq, item.gap.toSeq];
+          expect(from, `seed ${seed}`).toBeGreaterThan(told);
+          if (ended !== null) expect(from, `seed ${seed}`).toBe(told + 1);
+          told = to;
+        }
+        if (ended !== null) expect(told, `seed ${seed}`).toBe(ended);
+      }
+    }
+  });
+});
+
+describe("exec run events: gap records stay bounded", () => {
+  const ask = (seq: number) => ({ seq, type: "permission.requested", at: NOW, data: { requestId: seq } });
+  const gaps = (f: ReturnType<typeof fixture>) => f.db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = 'run-a' ORDER BY from_seq").all() as Array<{ from_seq: number; to_seq: number; reason: string }>;
+  const kept = (f: ReturnType<typeof fixture>) => (f.db.prepare("SELECT COUNT(*) AS n FROM exec_run_events WHERE run_id = 'run-a'").get() as { n: number }).n;
+
+  it("a run alternating between updates and permission requests keeps no more gaps than kept events and one", async () => {
+    const f = fixture({ maxEvents: 50 }); await f.claimed("qitem-a");
+    for (let from = 1; from <= 1_000; from += 100) {
+      await f.post("run-a", { qitemId: "qitem-a", events: Array.from({ length: 100 }, (_, i) => (from + i) % 2 ? update(from + i) : ask(from + i)) });
+    }
+    expect(kept(f)).toBe(50);
+    expect(gaps(f).length).toBeLessThanOrEqual(51);
+    expect(gaps(f)[0]).toEqual({ from_seq: 1, to_seq: 901, reason: "trimmed" });
+  });
+
+  it("a trimmed event joins the gap on either side, and one that joins a not-received gap reads trimmed", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(4)], lost: [{ fromSeq: 3, toSeq: 3 }] });
+    expect(gaps(f)).toEqual([{ from_seq: 3, to_seq: 3, reason: "not-received" }]);
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(5, "running"), state(6, "running")] });
+    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 4, reason: "trimmed" }]);
+  });
+
+  it("lost ranges reported one at a time join, with no kept event between them", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    for (let seq = 1; seq <= 200; seq += 2) await f.post("run-a", { qitemId: "qitem-a", events: [], lost: [{ fromSeq: seq, toSeq: seq }] });
+    expect(gaps(f)).toEqual([{ from_seq: 1, to_seq: 199, reason: "not-received" }]);
+  });
+});
+
+describe("exec run events: the setting the sweep uses", () => {
+  // 40 days ago and 20 days ago, by the real clock: the scheduler takes none.
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  for (const [setting, left] of [[30, ["run-20"]], [10, []], [60, ["run-20", "run-40"]], [0, ["run-20", "run-40"]], [undefined, ["run-20"]]] as const) {
+    it(`retention.exec_run_events_days ${setting ?? "unset"} ${setting === 0 ? "keeps every run" : `leaves ${left.length} of 2`}`, async () => {
+      const f = fixture();
+      for (const days of [20, 40]) {
+        await f.claimed(`qitem-${days}`);
+        await f.post(`run-${days}`, { qitemId: `qitem-${days}`, events: [{ seq: 1, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+        f.db.prepare("UPDATE exec_runs SET ended_at = ? WHERE run_id = ?").run(ago(days), `run-${days}`);
+      }
+      const values: Record<string, unknown> = { "retention.enabled": true, "retention.exec_run_events_days": setting };
+      let sweeps = 0;
+      const handle = startQueueRetentionScheduler({ rigRepo: { db: f.db }, settingsStore: { resolveOne: (key: string) => {
+        if (key === "retention.exec_run_events_days") sweeps += 1;
+        return { value: values[key] };
+      } } });
+      try {
+        await expect.poll(() => (f.db.prepare("SELECT run_id FROM exec_runs ORDER BY run_id").all() as Array<{ run_id: string }>).map((r) => r.run_id), { timeout: 5000 }).toEqual(left);
+        // Nothing more goes later, either.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((f.db.prepare("SELECT run_id FROM exec_runs ORDER BY run_id").all() as Array<{ run_id: string }>).map((r) => r.run_id)).toEqual(left);
+        expect(sweeps).toBe(1);
+      } finally {
+        if (handle) clearInterval(handle);
+      }
     });
   }
 });
