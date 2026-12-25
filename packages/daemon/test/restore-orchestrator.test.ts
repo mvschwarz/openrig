@@ -4754,6 +4754,8 @@ describe("RestoreOrchestrator", () => {
     // A fresh seat launch refuses without a saved startup context, so the rollback offers none.
     expect(node0.error ?? "").not.toContain("--fresh");
     if (status === "awaiting-decision") expect(node0.error).toContain("This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here. Restore the original session manually.");
+    // And `rig up` / `rig start` don't offer it one either: the seat says it has no startup context, as an unresumable seat with none does.
+    if (status === "awaiting-decision") expect(node0.noStartupContext).toBe(true);
     expect(node0.restoreGaps).toEqual(["startup_context: no saved startup context; restore tried the saved conversation without replaying a saved startup plan."]);
     expect(result.result.warnings).toContain("Restore: dev.moved: no saved startup context, so restore tries its saved conversation without replaying a saved startup plan.");
     expect([...(node0.restoreGaps ?? []), ...result.result.warnings].filter((line) => line.includes("startup context"))
@@ -4874,6 +4876,8 @@ describe("RestoreOrchestrator", () => {
       const node0 = result.result.nodes[0]!;
       expect(node0).toMatchObject({ status: "awaiting-decision", stage: "resume_rolled_back" });
       expect(node0.error).toContain("the runtime reported fresh continuity");
+      // It has no saved startup context, so nothing offers it a fresh start.
+      expect(node0.noStartupContext).toBe(true);
       expect(notice).toHaveBeenCalledWith(expect.objectContaining({
         seats: [{ nodeId: node0.nodeId, logicalId: "dev.moved", cause: node0.error, rolledBack: true }],
       }));

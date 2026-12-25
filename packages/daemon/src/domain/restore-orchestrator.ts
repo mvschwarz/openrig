@@ -3446,6 +3446,8 @@ export class RestoreOrchestrator {
                   logicalId: node.logicalId,
                   status: "awaiting-decision",
                   stage: "resume_rolled_back",
+                  // A seat with no saved startup context can't be started fresh, so `rig up` and `rig start` offer it none.
+                  ...(resumeWithoutContext ? { noStartupContext: true as const } : {}),
                   error: resumeWithoutContext
                     ? `Original session unresumable: resume attempted but the runtime reported fresh continuity. The blank session was rolled back; no session is running. ${noContextFresh}`
                     : `Original session unresumable: resume attempted but the runtime reported fresh continuity. The blank session was rolled back; no session is running. If that degradation is acceptable, start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
@@ -3502,6 +3504,7 @@ export class RestoreOrchestrator {
                   logicalId: node.logicalId,
                   status: "awaiting-decision",
                   stage: "resume_rolled_back",
+                  ...(resumeWithoutContext ? { noStartupContext: true as const } : {}),
                   error: resumeWithoutContext
                     ? `Original session unresumable: ${startupResult.errors.join("; ")}. The blank session was rolled back; no session is running.${update} ${noContextFresh} Restore the original session manually.`
                     : `Original session unresumable: ${startupResult.errors.join("; ")}. The blank session was rolled back; no session is running.${update} OpenRig's records can't tell whether this conversation was ever used. If you know this seat was never used, nothing is lost by starting only this seat fresh, ${steps}. Otherwise restore the original session manually.`,
