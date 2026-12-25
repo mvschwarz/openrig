@@ -10,14 +10,19 @@ export function sliceWhole(text: string, end: number): string {
 /** The most a line from elsewhere shows: an account's advice, a runner's diagnostic. */
 export const DISPLAY_TEXT_MAX = 400;
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const EMOJI = /\p{Extended_Pictographic}/u;
+const UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 /** Text from elsewhere (an account's advice or network name, a runner's diagnostic or pane label) as one line a person can read:
- *  terminal sequences removed, control, format and line-separator characters made spaces, and whitespace folded. A joiner
- *  between two emoji stays, so a joined emoji (a family, a flag) keeps its one picture. */
+ *  terminal sequences removed, control, format and line-separator characters made spaces, and whitespace folded. An emoji stays
+ *  one picture: a grapheme that is an emoji keeps its joiners, skin tone, variation selector and flag tags. Bidi and other control
+ *  characters always break a grapheme, so none can hide inside one.
+ *  The CLI prints network names by this rule too (packages/cli/src/commands/network.ts plainLine, without the emoji rule); a change to
+ *  one belongs in the other. */
 export function displayLine(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch: string, at: number, all: string) =>
-    ch === "‍" && EMOJI.test(all.slice(Math.max(0, at - 2), at)) && EMOJI.test(all.slice(at + 1, at + 3)) ? ch : " ")
-    .replace(/\s+/g, " ").trim();
+  let line = "";
+  for (const { segment } of GRAPHEMES.segment(stripVTControlCharacters(text))) line += EMOJI.test(segment) ? segment : segment.replace(UNSHOWN, " ");
+  return line.replace(/\s+/g, " ").trim();
 }
 
 /** displayLine, cut to `max` UTF-16 units and never inside a surrogate pair, so it never ends in half an emoji. */
