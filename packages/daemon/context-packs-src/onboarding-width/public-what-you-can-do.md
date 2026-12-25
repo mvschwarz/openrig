@@ -500,8 +500,9 @@ unseen — which makes messages the one delivery channel that never gets skipped
 your context, your compaction and your replacement — and it is the only thing that does.
 
 **What carries over a restart, compaction or handover, and what may not.** The records always persist: queue rows,
-their history, missions and slices, and snapshots (each rig keeps the newest 10 of each kind, periodic and event, so an
-older snapshot is pruned). A seat's transcript is different: it's a bounded copy of its pane's
+their history, missions and slices, and snapshots. Each rig keeps its newest periodic snapshots (10 by default, set by
+`snapshots.periodic.retention_keep`) and its newest 10 event snapshots. It also keeps an older event snapshot that's still
+the newest one restore can use, or that a pool comeback needs. The rest are pruned. A seat's transcript is different: it's a bounded copy of its pane's
 recent lines (1000 by default), rewritten as the pane changes, so only its session-boundary markers carry over. The conversation itself is conditional:
 `rig up --existing` resumes a seat's native conversation when its resume token still works (for a seat whose restore
 policy is `resume_if_possible`, an agent seat's default). When it doesn't,
