@@ -2,9 +2,10 @@ import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
-import { networkClosedElsewhere } from "../domain/network/network-connector.js";
-import { NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
-import { listNetworkPeers, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { carryHeldBinding, networkClosedElsewhere } from "../domain/network/network-connector.js";
+import { directAddressProblem, networkLocalOf, NetworkInstallationStore, RenewedElsewhere, type AccountFetch } from "../domain/network/network-installations.js";
+import { listNetworkPeers, noteEndedBindingRequests, originateNetworkRequest } from "../domain/network/network-requests.js";
+import { closeEndedNetworkInstructions, networkInstructionsState } from "../domain/network/network-instructions.js";
 import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
@@ -35,6 +36,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
   const store = (c: Context) => new NetworkBindingStore(db(c), home);
   const installations = (c: Context) => new NetworkInstallationStore(db(c), home, { fetch: opts?.accountFetch, selfHostId: opts?.selfHostId ?? getSelfHostId, timeoutMs: opts?.accountTimeoutMs,
+    onBindingEnded: (ended) => {
+      const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      if (queueRepo) noteEndedBindingRequests({ db: db(c), queueRepo }, ended, (line) => console.warn(`[network] ${line}`));
+    },
     machineName: () => thisMachineName({
       setting: () => (c.get("settingsStore" as never) as SettingsStore | undefined)?.resolveOne("host.name"),
       rigNames: () => (c.get("rigRepo" as never) as RigRepository | undefined)?.listUnarchivedRigNames() ?? [],
@@ -59,24 +64,54 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const inventory = c.get("fleetInventory" as never) as { status(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
+    // A seat on an account's network whose name breaks the network's rule is held there: its binding is
+    // kept and active, and `held` says why in the rule's words, for any reader that shows the binding.
+    const held = (b: { installationId: string | null; state: string; nodeId: string }): string | null => {
+      if (!b.installationId || b.state !== "active") return null;
+      const named = networkLocalOf(db(c), b.nodeId, true);
+      return named.ok ? null : named.message;
+    };
+    // Where each binding's standing instructions stand (network-instructions.ts): given isn't read.
     const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
-      network: enrolled.networkOf(b) }));
+      network: enrolled.networkOf(b), held: held(b), instructions: networkInstructionsState(db(c), b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
-  // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
-  // (`network` names which enrollment when there are several).
+  // With a hub URL and token, bind to that hub directly, as the address the hub assigned (`hubSeat`, three parts); with
+  // neither, through an enrolled account, as the seat's own name (`network` names which enrollment when there are several).
+  // With `binding`, carry that held binding, with its connection and open work, to the seat (carryHeldBinding).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
-      if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
+      if (body.binding !== undefined) {
+        if (body.hubUrl !== undefined || body.token !== undefined || body.hubSeat !== undefined || body.network !== undefined) {
+          throw new NetworkBindingError("invalid_carry", "A carried binding stays on its own network and connection: give the seat and the binding only.");
+        }
+        const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+        if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so the binding's work can't be moved with it.", 503);
+        const enrolled = installations(c);
+        const carried = await carryHeldBinding({ db: db(c), queueRepo, bindings: store(c), home, installations: enrolled }, { session: body.session, binding: body.binding });
+        // Its next pass takes its work now, not at the next poll.
+        (c.get("networkConnector" as never) as { resultReady?(ids: string[]): void } | undefined)?.resultReady?.([carried.binding.id]);
+        const { binding, ...carry } = carried;
+        return c.json({ ...binding, network: enrolled.networkOf(binding), carried: carry });
+      }
+      if (body.hubUrl === undefined && body.token === undefined) {
+        // A seat joins an account's network as its own name, so there's no other name to give.
+        if (body.participantName !== undefined || body.hubSeat !== undefined) {
+          throw new NetworkBindingError("name_not_chosen", "A seat connects through the account as its own name, so there's no participant name to give: run rig network connect <seat> without --as. Its address on the network is its name at this machine's id.");
+        }
         // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
         const enrolled = installations(c);
-        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        const binding = await enrolled.connect(store(c), { session: body.session, network: body.network });
         return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
-      return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
+      // The address the hub assigned is checked as the account's answer is: the seat's own name at this machine's id.
+      const bindings = store(c);
+      const problem = directAddressProblem(db(c), bindings.freeSeat(body.session).nodeId, body.hubSeat, (opts?.selfHostId ?? getSelfHostId)());
+      if (problem) throw new NetworkBindingError("address_not_this_seat", problem, 400);
+      return c.json(bindings.create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }
   });
 
@@ -132,10 +167,21 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.post("/bindings/:id/disconnect", async (c) => {
     const body = (await json(c)) ?? {};
     const bindings = store(c);
-    const target = bindings.find(c.req.param("id"));
+    let target;
+    try { target = bindings.find(c.req.param("id")); } catch (error) { return refused(c, error); }
     if (!target) return refused(c, new NetworkBindingError("binding_not_found", `No network binding or connected seat is named '${c.req.param("id")}'.`, 404));
     let cleanup: unknown = null;
     try { bindings.disconnect(target.id, typeof body.reason === "string" ? body.reason : undefined); } catch (error) { cleanup = error; }
+    // The seat's open standing instructions were for this connection: they close with it. One that can't is said on the binding,
+    // or in the log when even that write fails; either way the account removal below still runs.
+    const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+    const left = bindings.get(target.id);
+    const unclosed = queueRepo && left ? closeEndedNetworkInstructions({ db: db(c), queueRepo }, left) : null;
+    if (unclosed) {
+      try { bindings.recordError(target.id, unclosed); } catch (error) {
+        console.warn(`[network] ${target.id}: ${unclosed} It couldn't be recorded on the binding: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     try {
       const enrolled = installations(c);
       const ended = await enrolled.removeAtAccount(bindings, bindings.get(target.id)!);
@@ -153,7 +199,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   const requestDeps = (c: Context) => {
     const queueRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
     if (!queueRepo) throw new NetworkBindingError("queue_unavailable", "This daemon's queue isn't available, so no request can be recorded.", 503);
-    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect };
+    return { db: db(c), queueRepo, bindings: store(c), home, connect: opts?.hubConnect, installations: installations(c) };
   };
   router.get("/bindings/:id/peers", async (c) => {
     try {
@@ -175,7 +221,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       const derived = requireSenderIdentity(c, { verb: "network request" });
       const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
       const result = await originateNetworkRequest(deps, target, {
-        peer: body.peer, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        peer: body.peer, peerConnection: body.peerConnection, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
         caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
           ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
       });

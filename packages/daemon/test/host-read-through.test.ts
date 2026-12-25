@@ -188,6 +188,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/queue/open-human-updates",
       "/api/queue/list", // a paired machine's queue
       "/api/queue/commit-transitions",
+      "/api/queue/usual",
       "/api/queue/:qitemId",
       "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
       "/api/rigs/:rigId/nodes/:logicalId/native-sessions", // a paired seat's earlier conversations

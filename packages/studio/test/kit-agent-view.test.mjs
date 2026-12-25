@@ -55,7 +55,7 @@ test("the way back: Studio's network-agent page links to the same agent's page o
   assert.equal(networkAgentLink({ network: { url: "http://x" }, seat: "chatgpt", label: "x" }), "", "never a plain-http address");
   assert.equal(networkAgentLink({ network: null, seat: "chatgpt", label: "x" }), "", "no network read: no link");
   const src = (await import("node:fs")).readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /networkAgentLink\(\{ network: ctx\.cloud\?\.site \? \{ url: `\$\{ctx\.cloud\.site\}\/account\$\{ctx\.cloud\.net \? `\?n=\$\{encodeURIComponent\(ctx\.cloud\.net\)\}` : ""\}` \} : null,/, "the network page places it from openrig.ai's address and the network's id (ctx.cloud)");
+  assert.match(src, /const netPage = ctx\.cloud\?\.site \? \{ url: `\$\{ctx\.cloud\.site\}\/account\$\{ctx\.cloud\.net \? `\?n=\$\{encodeURIComponent\(ctx\.cloud\.net\)\}` : ""\}` \} : null;\n\s*const back = networkAgentLink\(\{ network: netPage,/, "the network page places it from the network site's address and the network's id (ctx.cloud)");
 });
 
 test("the same crumb on both sides: Studio's network agent ends its breadcrumb with its own name, after its place", async () => {

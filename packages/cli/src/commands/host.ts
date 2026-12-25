@@ -1200,7 +1200,9 @@ The response gives the attempt ID. When OPENRIG_REVERSE_DIAL_URL is configured o
 
 If the home machine requires sign-in (a sign-in door in front of its daemon), add --headers-file <path> with the door's pass, the same file format as a host's headers_file. This daemon reads it for every dial.
 
-Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's operator token.
+Run rig host dial-home <address> --attempt <id> on this machine. Read the matching code on the home daemon with GET /api/hosts/reverse-attempts/<id> (using the same operator token), then approve here with rig host approve <code>. On approval, the home machine receives this machine's link token: OPENRIG_AUTH_BEARER_TOKEN when OpenRig here runs with one, otherwise a private file OpenRig makes on the first link (secrets/link-token in the OpenRig home), with no restart. That file is only what the link uses; it doesn't change what this machine's own routes check.
+
+If OPENRIG_AUTH_BEARER_TOKEN is later set to a different value, it wins and the home no longer recognizes this machine: link again, or set it to the file's value.
 
 Replying to the home by queue: linking lets the home reach this machine, not this machine reach the home, and the link doesn't collect rows staged here. The home pulls them only through an ssh entry of its own for this machine with queue_pull, which this machine can't see. Without that, a rig queue create to the home (a seat's reply to a person there) needs this machine to pair with the home:
   1. If a pull receiver stands for the home here, remove it: rig host remove <alias>. A pull receiver for the home keeps every create staged, even after pairing (and pairing under its alias is refused while it's there). If it's an http entry set to receive by pull, it already has the home's address: rig host edit <alias> --queue-delivery "" makes it push instead, then rig host doctor <alias> checks that it reaches the home, and step 2 isn't needed.
@@ -1223,7 +1225,7 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
               ? `Linked to ${st.homeUrl} as '${st.hostId}': the home's address answered with a redirect, as a sign-in door does without a pass it takes (next try ${st.nextDialAt}). Check the headers file and the address.`
               : `Linked to ${st.homeUrl} as '${st.hostId}': waiting for the home machine (next try ${st.nextDialAt}).`;
           case "refused": return `The home machine (${st.homeUrl}) refused this machine's last dial (HTTP 401). If this machine was forgotten there or its operator token changed, link it again with a new attempt made on the home machine.`;
-          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this daemon runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN), so it has no grant to present.`;
+          case "no-token": return `Linked to ${st.homeUrl}, but not dialing: this machine has no link token (OPENRIG_AUTH_BEARER_TOKEN, or the file linking made), so it has no grant to present. Link it again with a new attempt made on the home machine.`;
           case "linking": return st.code ? `Waiting for approval on this machine: if the home machine shows code ${st.code}, approve it with rig host approve ${st.code}.` : `Connecting to ${st.homeUrl}…`;
           default: return st.config ? `Linked to ${st.config.homeUrl}, not dialing right now.` : "This machine isn't linked to a home machine.";
         }
@@ -1250,14 +1252,16 @@ A create whose outcome was unknown is retried only with the --id it printed, nev
         // whose pairing is refused here. The check only advises: a daemon too old to say (no setup), or a read of it that fails, links as
         // before, and a check that couldn't tell is said and doesn't stop the link (the pairing's approval here still decides).
         const auth = operatorAuthHeaders(opts.bearer);
-        type Setup = { operatorToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; approverUnknown?: string; unspent?: string };
+        type Setup = { operatorToken?: string; linkToken?: string; tokenRemedy?: string; approver?: { message?: string } | null; approverUnknown?: string; unspent?: string };
         let setup: Setup | undefined;
         try { const before = await client.get<State & { setup?: Setup }>("/api/hosts/dial-home"); setup = before.status === 200 ? before.data?.setup : undefined; }
         catch { setup = undefined; }
         const unspent = setup?.unspent ?? "This run sent nothing to the home, so it didn't use the link command. Once that's done, run the same command again if it's still unused and under 10 minutes old; otherwise make a new one on the home.";
         if (setup) {
+          // operatorToken is what OpenRig's routes check; linkToken (a daemon that makes the link's token itself) says linking needs
+          // no token here when the check has none. An older daemon without it can't link without one.
           const steps = [
-            ...(setup.operatorToken === "absent" ? [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."]
+            ...(setup.operatorToken === "absent" ? (setup.linkToken ? [] : [setup.tokenRemedy ?? "OpenRig on this machine runs without an operator token (OPENRIG_AUTH_BEARER_TOKEN); start it with one."])
               : Object.keys(auth).length === 0 ? [DIAL_HOME_TERMINAL_TOKEN] : []),
             ...(setup.approver?.message ? [setup.approver.message.replace(/ No approval row was created\.$/, "")] : []),
           ];

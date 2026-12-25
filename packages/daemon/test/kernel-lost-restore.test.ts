@@ -21,7 +21,7 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { Reconciler } from "../src/domain/reconciler.js";
-import { bootKernelIfNeeded, classifyManagedKernel } from "../src/domain/kernel-boot.js";
+import { bootKernelIfNeeded, classifyManagedKernel, type KernelBootDeps } from "../src/domain/kernel-boot.js";
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import type { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import type { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
@@ -87,14 +87,15 @@ function host(claimed = false) {
     for (const r of rigRepo.listRigs()) for (const id of (await reconciler.reconcile(r.id)).detachedSessionIds) detached.add(id);
     return detached;
   };
-  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>, readProcesses?: () => Promise<ProcessTableRow[]>) => {
+  const daemonStart = async (restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>, readProcesses?: () => Promise<ProcessTableRow[]>,
+    probeRuntimes: KernelBootDeps["probeRuntimes"] = async () => ({ claudeCode: "ok", codex: "ok" })) => {
     const detachedAtStart = await reconcile(readProcesses);
     return bootKernelIfNeeded({
       detachedAtStart,
       rigRepo, sessionRegistry, eventBus,
       bootstrapOrchestrator: bootstrap as unknown as BootstrapOrchestrator,
       specsDir, cwdOverride: specsDir,
-      probeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }),
+      probeRuntimes,
       log: () => {},
       degradedTimeoutMs: 0,
       ...(restoreLostKernel ? { restoreLostKernel } : {}),
@@ -126,6 +127,77 @@ describe("daemon start with an existing kernel rig", () => {
     // An existing kernel comes back where it was created: no new kernel folder, and each seat's directory unchanged.
     expect(h.rigRepo.getRig(h.rig.id)!.nodes.map((node) => node.cwd)).toEqual(["/workspace/stored", "/workspace/stored"]);
     expect(existsSync(join(h.specsDir, "kernel"))).toBe(false);
+  });
+
+  it("restores a kernel a reboot left down when one of its seats is an external CLI that is still attached", async () => {
+    // Reconcile never touches a seat joined with `rig attach` as an external CLI, so its session still reads running
+    // after a reboot. It isn't the daemon's to bring back, and it doesn't make the kernel live.
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await h.daemonStart(restore);
+    expect(h.statuses()).toEqual(["detached", "detached", "running"]);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith(h.rig.id);
+    // The stubbed restore returns at once without launching anything, so the tracker reads its seats: the external one
+    // runs and the two the restore owns aren't back.
+    expect(tracker.getStatus().kernelState).toBe("partial_ready");
+    expect(h.bootstrap.bootstrap).not.toHaveBeenCalled();
+  });
+
+  it("a kernel with only external CLI seats still reports ready", async () => {
+    const h = host();
+    for (const { node, name } of h.nodes) h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: name });
+    h.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    expect((await h.daemonStart(restore)).getStatus().kernelState).toBe("ready");
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("a kernel stopped with `rig down kernel` reads stopped, not live, while its external CLI seat still runs", async () => {
+    const h = host();
+    const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+    h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+    h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+    // A tmux seat with its own seat running stays live whatever the external one does.
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry)).toMatchObject({ kind: "live" });
+    // The tmux seats were stopped on purpose: stopped, not live because the external seat still runs.
+    await h.down();
+    expect(classifyManagedKernel(h.rigRepo, h.sessionRegistry, await h.reconcile())).toEqual({ kind: "stopped" });
+  });
+
+  it("a live external CLI seat alone never brings back tmux seats that were stopped or already down", async () => {
+    const withExternal = () => {
+      const h = host();
+      const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod", cwd: "/workspace/stored" });
+      h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+      h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+      return h;
+    };
+    // Stopped on purpose with `rig down kernel`, then a daemon start: they stay stopped.
+    const stopped = withExternal();
+    await stopped.down();
+    const restoreStopped = vi.fn(async () => ({ errors: [] }));
+    expect((await stopped.daemonStart(restoreStopped)).getStatus().kernelState).not.toBe("booting");
+    expect(restoreStopped).not.toHaveBeenCalled();
+    expect(stopped.statuses().at(-1)).toBe("running");
+
+    // Already down before this start (an earlier --no-kernel start found them gone): this start detaches nothing of the
+    // daemon's, so nothing is restored, whatever the external seat does.
+    const stale = withExternal();
+    stale.reboot();
+    process.env.OPENRIG_NO_KERNEL = "1";
+    await stale.daemonStart();
+    delete process.env.OPENRIG_NO_KERNEL;
+    const restoreStale = vi.fn(async () => ({ errors: [] }));
+    await stale.daemonStart(restoreStale);
+    expect(restoreStale).not.toHaveBeenCalled();
+    expect(classifyManagedKernel(stale.rigRepo, stale.sessionRegistry, await stale.reconcile())).toEqual({ kind: "stale" });
+    expect(stale.statuses()).toEqual(["detached", "detached", "running"]);
+    expect(stale.bootstrap.bootstrap).not.toHaveBeenCalled();
   });
 
   it("doesn't bring back a kernel that was already down before this start, or its old conversations", async () => {
@@ -492,6 +564,27 @@ describe("existing-kernel boundaries", () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
+  it("an unclaimed seat neither hides a running external CLI seat nor keeps a lost seat down", async () => {
+    const withExternal = async (release: number) => {
+      const h = host(true);
+      const node = h.rigRepo.addNode(h.rig.id, "kernel.remote", { runtime: "claude-code", podId: "kernel-pod" });
+      h.sessionRegistry.updateBinding(node.id, { attachmentType: "external_cli", externalSessionName: "kernel-remote@kernel" });
+      h.sessionRegistry.registerClaimedSession(node.id, "kernel-remote@kernel");
+      const { rigLifecycleService } = createTestApp(h.db, { tmux: h.tmux });
+      for (const { name } of h.nodes.slice(0, release)) expect((await rigLifecycleService.unclaimSession(name)).ok).toBe(true);
+      return h;
+    };
+    // Every tmux seat unclaimed: what is left of the kernel is the external seat, and it runs.
+    const external = await withExternal(2);
+    expect(classifyManagedKernel(external.rigRepo, external.sessionRegistry)).toMatchObject({ kind: "live" });
+    // One unclaimed, the other lost to a reboot: the lost one comes back.
+    const lost = await withExternal(1);
+    lost.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    (await lost.daemonStart(restore)).stop();
+    expect(restore).toHaveBeenCalledOnce();
+  });
+
   it("a missing kernel seat does not project full readiness", async () => {
     const h = host();
     h.rigRepo.addNode(h.rig.id, "kernel.queue", { runtime: "claude-code", podId: "kernel-pod" });
@@ -558,5 +651,64 @@ describe("kernel status names an existing-kernel restore", () => {
     const live = await running.daemonStart(vi.fn(async () => ({ errors: [] })));
     expect(await status(live)).not.toHaveProperty("existing_restore");
     live.stop();
+  });
+});
+
+// #5275: a restored kernel's Claude seats resume in new terminals. The restore runs the first boot's Claude sign-in check, so a
+// sign-in it can't confirm (a daemon Claude Code started can't see a token login) is reported as the first boot reports it.
+describe("#5275: a kernel restored after a reboot gets the first boot's Claude sign-in check", () => {
+  const note = "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran.";
+
+  it("reports the sign-in as unconfirmed, with the check's reason, and restores the kernel", async () => {
+    const h = host();
+    h.reboot();
+    let finish!: (result: { errors: string[] }) => void;
+    const restore = vi.fn(() => new Promise<{ errors: string[] }>((resolve) => { finish = resolve; }));
+    const tracker = await h.daemonStart(restore, undefined, async () => ({ claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note }));
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(tracker.getStatus()).toMatchObject({ kernelState: "booting", existingRestore: "in_progress", signInUnconfirmed: note });
+    finish({ errors: [] });
+    await flush();
+    expect(tracker.getStatus()).toMatchObject({ existingRestore: "finished", signInUnconfirmed: note });
+    tracker.stop();
+  });
+
+  it("a confirmed sign-in reports nothing, and a check that fails still restores, with the sign-in unconfirmed", async () => {
+    const confirmed = host();
+    confirmed.reboot();
+    const ok = await confirmed.daemonStart(vi.fn(async () => ({ errors: [] })));
+    expect(ok.getStatus()).not.toHaveProperty("signInUnconfirmed");
+    ok.stop();
+
+    const failing = host();
+    failing.reboot();
+    const restore = vi.fn(async () => ({ errors: [] }));
+    const tracker = await failing.daemonStart(restore, undefined, async () => { throw new Error("probe failed"); });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(tracker.getStatus().signInUnconfirmed).toBe("Claude's sign-in wasn't confirmed.");
+    tracker.stop();
+  });
+
+  it("a kernel with no Claude seat isn't checked", async () => {
+    const h = host();
+    h.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE rig_id = ?").run(h.rig.id);
+    h.reboot();
+    const probe = vi.fn(async () => ({ claudeCode: "unconfirmed" as const, codex: "ok" as const, claudeCodeNote: note }));
+    const tracker = await h.daemonStart(vi.fn(async () => ({ errors: [] })), undefined, probe);
+    expect(probe).not.toHaveBeenCalled();
+    expect(tracker.getStatus()).not.toHaveProperty("signInUnconfirmed");
+    tracker.stop();
+  });
+
+  it("the kernel status carries it as sign_in_unconfirmed", async () => {
+    const h = host();
+    h.reboot();
+    const tracker = await h.daemonStart(vi.fn(() => new Promise<{ errors: string[] }>(() => {})), undefined,
+      async () => ({ claudeCode: "unconfirmed", codex: "unavailable", claudeCodeNote: note }));
+    const app = new Hono();
+    app.use("*", async (c, next) => { c.set("kernelBootTracker" as never, tracker as never); await next(); });
+    app.route("/api/kernel", kernelStatusRoutes);
+    expect(await (await app.request("/api/kernel/status")).json()).toMatchObject({ existing_restore: "in_progress", sign_in_unconfirmed: note });
+    tracker.stop();
   });
 });

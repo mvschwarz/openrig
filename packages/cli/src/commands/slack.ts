@@ -237,6 +237,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
   cmd
     .command("status")
     .description("Show local configuration and bounded daemon socket/recovery observations (no Slack calls)")
+    .option("--url <url>", "Daemon base URL for the status read. OPENRIG_HEADERS_FILE applies only to the origin of OPENRIG_URL.")
     .option("--json", "JSON output")
     .action(async (opts) => {
       const surface = await loadSurface();
@@ -252,7 +253,7 @@ export function slackCommand(deps: SlackDeps = {}): Command {
       try {
         // Default client's identity lookup and request each have a <=900ms bound.
         // The outer deadline also bounds injected/old clients; this read starts no work.
-        const client = deps.clientFactory?.() ?? new DaemonClient(undefined, { timeoutMs: 900 });
+        const client = deps.clientFactory?.() ?? new DaemonClient(opts.url, { timeoutMs: 900 });
         const response = await Promise.race([
           client.get?.<Record<string, unknown>>("/api/gateway/slack/status", { timeoutMs: 900 }),
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2000); }),

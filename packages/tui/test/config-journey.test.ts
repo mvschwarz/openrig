@@ -91,6 +91,14 @@ describe("CONFIG in the normal TUI journey", () => {
     expect(external).not.toHaveBeenCalled();
     expect(JSON.stringify(snap)).not.toContain(secret);
   });
+  it.each(["http://fixture", "http://fixture/prefix"])("targets %s when Slack connection details are unavailable", async target => {
+    const config = await client.configBrowser();
+    client = new DaemonClient({ baseUrl: target + "/", fetchImpl: async url =>
+      String(url) === target + "/api/config?view=browser" ? Response.json(config) : new Response(null, { status: 503 }) });
+    view.dispatch(parseCommand("config slack")); await refresh();
+    expect(draw(120, 40).lines.join("\n")).toContain(`Next: rig slack status --url '${target}'`);
+  });
+
   it.each([[80, 24], [120, 40]])("finds and retrieves the entire long value with normal controls at %ix%i", async (cols, rows) => {
     view.dispatch(parseCommand("config")); await refresh();
     view.dispatch(parseCommand("/workspace.root"));
