@@ -6,7 +6,7 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHos
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
 import { realDeps } from "./daemon.js";
-import { enumArg, positiveIntArg, printCommandError } from "../cli-error.js";
+import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
@@ -24,6 +24,7 @@ import { readStdinText, resolveProseInput, type ProseFlags } from "../prose-inpu
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
 import { queueTransferCommand } from "./queue-transfer.js";
+import { printCommandError } from "../cli-error.js";
 
 /**
  * `rig queue` — coordination primitive L3/inbox/outbox commands (PL-004 Phase A).
