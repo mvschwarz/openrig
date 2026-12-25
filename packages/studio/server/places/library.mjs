@@ -249,6 +249,7 @@ export const NWORDS = Object.freeze({
   bad: "That isn't a correction Studio can send.",
   gone: "That line has changed since the page was drawn. Reload the page and try again.",
   noOperator: "Studio can't find your Operator on this machine, so the correction wasn't sent.",
+  unread: "Studio couldn't check your Operator just now, so the correction wasn't sent. Try again in a moment.",
   refused: "Your Operator didn't take the correction. Try again.",
   folderName: (/** @type {string} */ name) => `This project's folder is named “${name}”, which a correction can't name (only letters, digits, dots, dashes and underscores), so it wasn't sent. Ask your Operator to rename the folder.`,
   unknown: "Studio couldn't confirm the correction was sent. Check the thread's work before sending it again.",
@@ -352,7 +353,10 @@ export function createLibrary({ claudeRoot = claudeProjects, codexRoot = codexSe
     const c = await checkCorrection(cfg?.roots ?? {}, b);
     if (!c.parts) return say(c.status, { ok: false, outcome: "notSent", why: c.why });
     const get = (x) => daemon.get(x);
-    const operator = await operatorOf(get, c.parts.project);
+    // Found only once every rig Core names for the project was read: one that couldn't be read is said as that, never as no Operator.
+    const node = await operatorNodeOf(get, c.parts.project).catch(() => ({ unread: true }));
+    if (node?.unread === true) return say(503, { ok: false, outcome: "notSent", why: NWORDS.unread });
+    const operator = node?.canonicalSessionName ?? null;
     if (!operator) return say(409, { ok: false, outcome: "noOperator", why: NWORDS.noOperator });
     const r = await daemon.post("/api/queue/create", correctionRow({ actor, actedBy, operator, ...c.parts }));
     // A timeout or a 5xx after sending may have been recorded: never "sent".

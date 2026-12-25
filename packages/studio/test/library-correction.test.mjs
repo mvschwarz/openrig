@@ -157,6 +157,17 @@ test("refused without a row: a line that changed, no signed-in actor, no Operato
   assert.deepEqual(ok, { ok: true, outcome: "sent", id: "qitem-20261213120000-aaaaaaaa" }, "sent names the row the Operator's queue took");
 });
 
+test("an Operator Studio couldn't check isn't sent to, and the answer says so, never that there's no Operator", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  // The kernel's node list can't be read just now.
+  c.daemon.get = async (p) => (p === "/api/rigs/r-kernel/nodes" ? { status: 503, body: null } : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.equal(r.code, 503);
+  assert.deepEqual(r.body, { ok: false, outcome: "notSent", why: "Studio couldn't check your Operator just now, so the correction wasn't sent. Try again in a moment." });
+  assert.equal(c.posts.length, 0, "nothing was sent");
+});
+
 test("the host lets a place create the correction row only in its exact shape", async (t) => {
   const creates = [], results = [];
   const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Owner" }, person: "owner1", people: {}, roots: {}, appsRoot: null, dataDir: null };

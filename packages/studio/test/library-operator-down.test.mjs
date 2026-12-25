@@ -123,6 +123,30 @@ test("when Core's catalog, rigs or nodes can't be read, Work shows no reading li
   assert.doesNotMatch(first, /reading your sessions|in a minute/);
 });
 
+test("a catalog answer with no list Studio can read, or a project whose rigs Core couldn't read, is unchecked; a rig late in Core's list is still found", async () => {
+  const cfg = library();
+  for (const catalog of [
+    { status: 200, body: null },   // Core answered with a body Studio couldn't read
+    { status: 200, body: { projects: [{ id: "staff", rigs: null, rigsError: "Catalog rigs must be a list of rig names." }] } },
+  ]) {
+    forgetCatalog(); _forgetMissions();
+    const ms = await read(cfg, "project=staff&missions=1", DOWN, { catalog });
+    assert.equal(ms.ok, true, ms.why);
+    assert.deepEqual(ms.library.status, { read: 12, total: 48, reading: true, line: "12 of 48 sessions read.", operatorUnread: true }, JSON.stringify(catalog));
+  }
+  // Core's rig list isn't capped: the project's rig after 60 others is the one checked.
+  forgetCatalog(); _forgetMissions();
+  const others = Array.from({ length: 60 }, (_, i) => ({ rigId: `r-${i}`, rigName: `a-team-${String(i).padStart(2, "0")}` }));
+  const late = await read(cfg, "project=staff&missions=1", DOWN, { ps: { status: 200, body: [...others, { rigId: "r-kernel", rigName: "kernel" }] } });
+  assert.deepEqual(late.library.status.down, { why: `readiness check: ${REASON}` });
+  // More of the project's own rigs than one read checks: unchecked, never "no Operator".
+  forgetCatalog(); _forgetMissions();
+  const many = Array.from({ length: 51 }, (_, i) => `team-${i}`);
+  const crowded = await read(cfg, "project=staff&missions=1", DOWN, { catalog: { status: 200, body: { projects: [{ id: "staff", rigs: many }] } },
+    ps: { status: 200, body: many.map((name) => ({ rigId: `r-${name}`, rigName: name })) } });
+  assert.equal(crowded.library.status.operatorUnread, true);
+});
+
 test("with no reason recorded, Work still says the Operator is down, and that the reason wasn't recorded", async () => {
   const cfg = library();
   const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: null, startupError: null, latestErrorStage: null });

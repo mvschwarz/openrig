@@ -98,7 +98,7 @@ export function operatorDownText(down: OperatorDown): { summary: string; body: s
 
 export interface OperatorDownDeps {
   db: Database.Database;
-  queue: Pick<QueueRepository, "create" | "getById" | "update">;
+  queue: Pick<QueueRepository, "create" | "getById" | "updateWithinTransaction" | "notifyCommitted">;
   /** The registered people; the person registry under OpenRig's home unless a caller supplies it. */
   registry?: () => LoadResult;
   /** OpenRig's home, for the default person's side file. */
@@ -131,13 +131,15 @@ export async function noticeOperatorDown(deps: OperatorDownDeps, down: OperatorD
       // Changed evidence updates the same open item without another wake. Its words are written only while it's still open and
       // as it was read (the stuck sweep's backlog notice rewrites its words this way), and the change is noted on its history
       // through the queue's own update, as the compaction notices note theirs. Both in one transaction, as the stuck sweep marks
-      // and closes a finding: a note that can't be written leaves the words as they were, and the failure is reported.
+      // and closes a finding: a note that can't be written leaves the words as they were, and the failure is reported. Its
+      // subscribers hear of the change only once that transaction commits, as the missed-duty notice tells them.
       const written = deps.db.transaction(() => {
         const changed = deps.db.prepare("UPDATE queue_items SET summary = ?, body = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
           .run(text.summary, text.body, qitemId, existing.body, existing.summary).changes === 1;
-        if (changed) deps.queue.update({ qitemId, actorSession: OPENRIG_SENDER, expectState: existing.state, transitionNote: `Updated with the newest start's reason: ${down.reason}` });
-        return changed;
+        return changed ? deps.queue.updateWithinTransaction({ qitemId, actorSession: OPENRIG_SENDER, expectState: existing.state,
+          transitionNote: `Updated with the newest start's reason: ${down.reason}` }).persistedEvents : null;
       })();
+      if (written) deps.queue.notifyCommitted(written);
       return written ? { outcome: "updated", qitemId } : { outcome: "already-raised", qitemId };
     }
     const person = personToTell(deps);

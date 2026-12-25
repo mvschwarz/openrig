@@ -180,22 +180,26 @@ export async function projectFolders(base) {
 // Core's project catalog (/api/scopes/projects): each registered project's root, read at most every CATALOG_MS, its last good list kept
 // when a read fails. A Studio with Files roots of its own reads its own Core's; a fleet primary reads paired machines' folders instead.
 export const CATALOG_MS = 30_000, CATALOG_MAX = 200;
-const catalog = { at: 0, roots: /** @type {string[]} */ ([]), entries: /** @type {{ id: string, aliases: string[], rigs: string[] }[]} */ ([]),
-  /** Core has answered a read, so entries is what Core listed rather than nothing yet. */
+const catalog = { at: 0, roots: /** @type {string[]} */ ([]),
+  /** Each project's id, aliases and the rigs Core associates with it; rigsUnread when Core listed the project but couldn't read that
+   *  association (its rigs null, with rigsError). */
+  entries: /** @type {{ id: string, aliases: string[], rigs: string[], rigsUnread?: true }[]} */ ([]),
+  /** Core has answered a read with a project list, so entries is what Core listed rather than nothing yet. */
   read: false, flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
   return (catalog.flight ??= (async () => {
     const r = await Promise.resolve(daemon("/api/scopes/projects")).catch(() => null);
+    // Core answered with its project list: what it listed (or that it listed nothing) is known. A read that failed, or an answer
+    // with no list Studio can read, leaves the Operator unchecked (operatorNodeOf) until a good read.
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
       catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX).map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs) }));
+      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX)
+        .map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs), ...(x.rigs === null || typeof x.rigsError === "string" ? { rigsUnread: /** @type {true} */ (true) } : {}) }));
+      catalog.read = true;
     }
-    // Core answered: what it listed (or that it listed nothing) is known. Only a read that failed before any answer leaves the
-    // Operator unchecked (operatorNodeOf).
-    if (r?.status === 200) catalog.read = true;
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
   })().finally(() => { catalog.flight = null; }));
 }
@@ -209,21 +213,25 @@ export const OPERATOR = "operator.agent";
 const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 /** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
  *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
- *  Core's catalog (with no earlier good copy), its rig list or one of those rigs' node lists couldn't be read, so whether there is one
- *  isn't known. @param {(p: string) => Promise<any>} get @param {string} project */
+ *  Core's catalog (with no earlier good copy), the project's rig association, its rig list or one of those rigs' node lists couldn't be
+ *  read, or the project has more rigs than one read checks, so whether there is one isn't known.
+ *  @param {(p: string) => Promise<any>} get @param {string} project */
 export async function operatorNodeOf(get, project) {
   // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
   await readCatalog(get);
   if (!catalog.read) return { unread: true };
   const list = catalogEntries();
   const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
+  if (entry?.rigsUnread) return { unread: true };
   const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
   if (!rigs.length) return null;
   const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
   if (ps?.status !== 200 || !Array.isArray(ps.body)) return { unread: true };
+  // The project's own rigs from Core's whole list (it isn't capped, and a rig can sit anywhere in it), at most 50 node lists a read.
+  const own = ps.body.filter((r) => r && !r.isArchived && typeof r.rigId === "string" && rigs.includes(r.rigName ?? r.name));
+  if (own.length > 50) return { unread: true };
   const seats = new Map();
-  for (const r of ps.body.slice(0, 50)) {
-    if (!r || r.isArchived || typeof r.rigId !== "string" || !rigs.includes(r.rigName ?? r.name)) continue;
+  for (const r of own) {
     const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
     const nodes = n?.status === 200 && Array.isArray(n.body) ? n.body : n?.status === 200 && Array.isArray(n.body?.nodes) ? n.body.nodes : null;
     if (!nodes) return { unread: true };

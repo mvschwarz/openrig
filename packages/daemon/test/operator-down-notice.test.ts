@@ -218,13 +218,28 @@ describe("the Operator is down: one Needs-you item per episode", () => {
     await start(op, GATE);
     const [before] = notices();
     const transitions = queue.listTransitions(before!.qitem_id).length;
-    const update = vi.spyOn(queue, "update").mockImplementationOnce(() => { throw new Error("synthetic history failure"); });
+    const update = vi.spyOn(queue, "updateWithinTransaction").mockImplementationOnce(() => { throw new Error("synthetic history failure"); });
     await start(relaunch(op), MCP);
 
     expect(update).toHaveBeenCalledTimes(1);
     expect(notices()).toEqual([before]);
     expect(queue.listTransitions(before!.qitem_id)).toHaveLength(transitions);
     expect(outcomes.at(-1)).toMatchObject({ outcome: "failed", qitemId: before!.qitem_id });
+  });
+
+  it("subscribers hear of an update's new words only once they're committed", async () => {
+    const op = seat("kernel", "operator.agent", "operator-agent@kernel");
+    await start(op, GATE);
+    const [notice] = notices();
+    const heard: Array<{ inTransaction: boolean }> = [];
+    const stop = eventBus.subscribe((event) => {
+      if (event.type === "queue.updated" && event.qitemId === notice!.qitem_id) heard.push({ inTransaction: db.inTransaction });
+    });
+    await start(relaunch(op), MCP);
+    stop();
+
+    expect(outcomes.at(-1)).toMatchObject({ outcome: "updated", qitemId: notice!.qitem_id });
+    expect(heard).toEqual([{ inTransaction: false }]);
   });
 
   it("a report that throws doesn't stop the next failed start's item", async () => {
