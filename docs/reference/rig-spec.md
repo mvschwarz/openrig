@@ -385,6 +385,61 @@ If the saved block can't be read, the seat still launches, resumes, forks and ex
 The launch result, `rig seat status`, the fork result and the exported file say the block wasn't
 sent or carried. Set it again with `--auto-mode`, or clear it with `--clear-auto-mode`.
 
+### Per-member Claude denied MCP servers
+
+A Claude member can name MCP servers, and it doesn't load a server with one of these names.
+OpenRig passes the names in the seat's `--settings`, as Claude's own `deniedMcpServers`, so the list
+applies to this seat only. Every other server still loads as usual:
+
+```yaml
+claude_denied_mcp_servers: ["claude.ai Slack", "github"]
+```
+
+The list holds at least one server name. Empty names, leading or trailing whitespace, and C0 control
+characters or DEL are refused. It is also supported on legacy flat
+Claude nodes, and refused on other runtimes. A member with `claude_mcp: none` loads no MCP servers,
+so a list there has nothing to deny and `rig spec validate` says so.
+
+For an existing seat, give the complete replacement list, quoting a name that has spaces:
+
+```sh
+rig seat set-permissions dev-build@team --denied-mcp-servers "claude.ai Slack" github --reason "This seat needs neither"
+rig seat set-permissions dev-build@team --clear-denied-mcp-servers --reason "Back to user settings only"
+```
+
+Each change is audited. It applies at the next managed launch or resume, and it leaves the
+permission mode, running process and history unchanged. Restore and same-seat handover read the
+same record. A fork copies the source's current list. Export writes the current record for Claude
+members only. On another runtime, the list stays dormant and applies again if the seat switches
+back to Claude.
+
+- **Claude Code matches the names, not OpenRig.** Its documentation says a `serverName` entry
+  [matches exactly](https://code.claude.com/docs/en/managed-mcp#how-servername-entries-match), and
+  that a server denied in managed settings, user settings or `--settings`
+  [is blocked](https://code.claude.com/docs/en/managed-mcp#how-a-server-is-evaluated). In our tests
+  on Claude Code 2.1.354 and 2.1.357, matching was case-sensitive and an unknown name was ignored
+  without an error, so check the spelling against the names Claude's `/mcp` shows.
+- **Claude doesn't call it a security control.** Its documentation calls a `serverName` entry "not a
+  security control".
+- **A claude.ai connector is named by its display name,** which can change. Claude's documentation
+  isn't consistent on whether a `--settings` entry blocks connectors. Denying one connector by name
+  worked in our terminal checks on 2.1.331 and 2.1.357; other session types weren't checked.
+- **Clearing only stops the list.** `--clear-denied-mcp-servers` only stops OpenRig passing a list.
+- **The saved record decides.** A relaunch that keeps the conversation reuses the running Claude's
+  settings, but a `deniedMcpServers` added to them by hand is replaced by the saved list, or removed
+  when none is saved. There is one exception. When a relaunch keeps a `--settings` file that isn't
+  OpenRig's own, or that changed since OpenRig wrote it, OpenRig can't replace or remove that file's
+  `deniedMcpServers`. It warns, and `rig seat status` shows the sent list as unknown until the next
+  ordinary launch.
+- **An in-place restart doesn't apply a new list.** `rig seat restart --keep-conversation` reuses
+  the launch-time arguments. `rig seat status` shows the saved list and the list the current
+  occupant's launch sent, so the two differ until the next managed launch or restore.
+
+If the saved list can't be read, the seat still launches, resumes, forks and exports without it.
+The launch result, `rig seat status`, the fork result and the exported file say the list wasn't
+sent or carried. Set it again with `--denied-mcp-servers`, or clear it with
+`--clear-denied-mcp-servers`.
+
 ### Per-member Codex permissions
 
 Codex members can record their own sandbox and approval choice, even when they share a project folder:

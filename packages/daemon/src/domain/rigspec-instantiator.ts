@@ -1,4 +1,5 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { resourceDirectoryPath } from "./resource-directory-name.js";
 import { isLaunchWrapperRuntime, sameLaunchWrapper } from "./launch-wrapper.js";
 import { effectiveProcessLimits } from "./process-limits.js";
@@ -138,6 +139,7 @@ export class RigInstantiator {
             advisor: specNode.advisor,
             claudePermissions: specNode.claudePermissions,
             claudeAutoMode: specNode.claudeAutoMode,
+            claudeDeniedMcpServers: specNode.claudeDeniedMcpServers,
             claudeTokenRef: specNode.claudeTokenRef,
             claudeMcp: specNode.claudeMcp,
             codexPermissions: specNode.codexPermissions,
@@ -1517,7 +1519,7 @@ export class PodRigInstantiator {
     const initialRefusal = eligible();
     if (initialRefusal) return refuse(initialRefusal);
 
-    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
+    const retainedFields = new Set(["id", "label", "agent_ref", "profile", "runtime", "model", "effort", "advisor", "cwd", "role", "codex_config_profile", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_denied_mcp_servers", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "restore_policy", "cold_start", "keep_alive"]);
     if (Object.keys(memberFragment).some(key => !retainedFields.has(key))) return refuse("Retry accepts only retained member fields; topology and startup overrides require a separate change.");
     const rawSpec = { version: "0.2", name: rig.rig.name, pods: [{ id: podRow.namespace, label: podRow.label, members: [memberFragment], edges: [] }], edges: [] };
     const validation = PodRigSpecSchema.validate(rawSpec);
@@ -1534,11 +1536,15 @@ export class PodRigInstantiator {
     // #3253: a stored limit that can't be read is not compared, and the retry never writes over it (not even with `{}`):
     // it stays as stored, and the launch reports it `process_limits_invalid`.
     const limitsReadable = !node.processLimitsError;
+    // The same holds for a saved deny list: one that can't be read is not compared, and the launch reports it.
+    const savedDenied = readClaudeDeniedMcpServersForLaunch(this.db, nodeId);
+    const deniedReadable = savedDenied === undefined || Array.isArray(savedDenied);
     if (`${pod.id}.${member.id}` !== node.logicalId || !same(member.agentRef, node.agentRef) || !same(member.profile, node.profile)
       || !same(member.runtime, node.runtime) || !same(member.role, node.role) || !same(member.label, node.label) || !same(member.codexConfigProfile, node.codexConfigProfile)
       || !same(member.permissionPolicy, node.permissionPolicy) || !same(member.claudeMcp, node.claudeMcp)
       || !same(member.claudeRemoteControl, node.claudeRemoteControl) || !sameLaunchWrapper(member.launchWrapper, node.launchWrapper)
-      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))) return refuse("Member source disagrees with the retained seat identity or policy.");
+      || (limitsReadable && !sameProcessLimits(member.processLimits, node.processLimits))
+      || (deniedReadable && JSON.stringify(member.claudeDeniedMcpServers) !== JSON.stringify(savedDenied))) return refuse("Member source disagrees with the retained seat identity or policy.");
     const resolved = resolveAgentRef(member.agentRef, rigRoot, this.deps.fsOps);
     if (!resolved.ok) return refuse(resolved.code === "validation_failed" ? resolved.errors.join("; ") : resolved.error);
     if (!node.resolvedSpecHash || resolved.resolved.hash !== node.resolvedSpecHash) return refuse("Agent source hash differs from the failed first start.");
@@ -1923,6 +1929,7 @@ export class PodRigInstantiator {
             permissionPolicy: member.permissionPolicy,
             claudePermissions: member.claudePermissions,
             claudeAutoMode: member.claudeAutoMode,
+            claudeDeniedMcpServers: member.claudeDeniedMcpServers,
             claudeTokenRef: member.claudeTokenRef,
             claudeMcp: member.claudeMcp,
             codexPermissions: member.codexPermissions,
@@ -2372,6 +2379,7 @@ export class PodRigInstantiator {
       permissionPolicy: input.member.permissionPolicy,
       claudePermissions: input.member.claudePermissions,
       claudeAutoMode: input.member.claudeAutoMode,
+      claudeDeniedMcpServers: input.member.claudeDeniedMcpServers,
       claudeTokenRef: input.member.claudeTokenRef,
       claudeMcp: input.member.claudeMcp,
       codexPermissions: input.member.codexPermissions,

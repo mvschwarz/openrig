@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import { readClaudeAutoModeForLaunch } from "./claude-auto-mode.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { reserveOperation, type RecordCreated } from "./operation-correlation.js";
 import {
   planSeatPool,
@@ -810,6 +811,8 @@ function addRefusal(
   if (node.runtime === "claude-code") {
     const autoMode = readClaudeAutoModeForLaunch(deps.db, modelNodeId);
     if (autoMode !== undefined && "unreadable" in autoMode) return "add refused: the model's stored claude_auto_mode can't be read";
+    const denied = readClaudeDeniedMcpServersForLaunch(deps.db, modelNodeId);
+    if (denied !== undefined && "unreadable" in denied) return "add refused: the model's stored claude_denied_mcp_servers can't be read";
   }
   if (node.accountHome) return "add refused: the model has an accountHome, which a pool agent does not carry";
   if (node.claudeTokenRef?.kind === "api-key") return "add refused: the model has an api-key token ref, which a pool agent does not carry";

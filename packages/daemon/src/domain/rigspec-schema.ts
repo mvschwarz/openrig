@@ -1,6 +1,7 @@
 import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import { validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { claudeAutoModeAdvisories, validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { validateClaudeDeniedMcpServers } from "./claude-denied-mcp-servers.js";
 import { specClaudeTokenRef } from "./claude-seat-token.js";
 import { validateClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, validateLaunchWrapper } from "./launch-wrapper.js";
@@ -75,7 +76,7 @@ const RIG_KEYS = new Set([
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_denied_mcp_servers", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
   "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
@@ -600,6 +601,13 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_auto_mode: only valid when runtime is "claude-code"`);
     try { advisories.push(...claudeAutoModeAdvisories(validateClaudeAutoMode(member["claude_auto_mode"], `${prefix}.claude_auto_mode`), `${prefix}.claude_auto_mode`)); }
     catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["claude_denied_mcp_servers"] !== undefined) {
+    if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_denied_mcp_servers: only valid when runtime is "claude-code"`);
+    try {
+      validateClaudeDeniedMcpServers(member["claude_denied_mcp_servers"], `${prefix}.claude_denied_mcp_servers`);
+      if (member["claude_mcp"] === "none") advisories.push(`${prefix}.claude_denied_mcp_servers: claude_mcp: none starts no MCP servers, so there is nothing to deny`);
+    } catch (error) { errors.push((error as Error).message); }
   }
   if (member["claude_token"] !== undefined) {
     if (member["runtime"] !== "claude-code") errors.push(`${prefix}.claude_token: only valid when runtime is "claude-code"`);
@@ -1421,6 +1429,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     permissionPolicy: m["permission_policy"] as string | undefined,
     ...(m["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(m["claude_permissions"]) }),
     ...(m["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(m["claude_auto_mode"]) }),
+    ...(m["claude_denied_mcp_servers"] === undefined ? {} : { claudeDeniedMcpServers: validateClaudeDeniedMcpServers(m["claude_denied_mcp_servers"]) }),
     ...(m["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(m["claude_token"], "claude_token") }),
     ...(m["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(m["claude_mcp"]) }),
     ...(m["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(m["codex_permissions"]) }),
@@ -1564,6 +1573,13 @@ export class LegacyRigSpecSchema {
           try { advisories.push(...claudeAutoModeAdvisories(validateClaudeAutoMode(node["claude_auto_mode"], `nodes.${nodeWhere}.claude_auto_mode`), `nodes.${nodeWhere}.claude_auto_mode`)); }
           catch (error) { errors.push((error as Error).message); }
         }
+        if (node["claude_denied_mcp_servers"] !== undefined) {
+          if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_denied_mcp_servers: only valid when runtime is "claude-code"`);
+          try {
+            validateClaudeDeniedMcpServers(node["claude_denied_mcp_servers"], `nodes.${nodeWhere}.claude_denied_mcp_servers`);
+            if (node["claude_mcp"] === "none") advisories.push(`nodes.${nodeWhere}.claude_denied_mcp_servers: claude_mcp: none starts no MCP servers, so there is nothing to deny`);
+          } catch (error) { errors.push((error as Error).message); }
+        }
         if (node["claude_token"] !== undefined) {
           if (node["runtime"] !== "claude-code") errors.push(`nodes.${nodeWhere}.claude_token: only valid when runtime is "claude-code"`);
           try { specClaudeTokenRef(node["claude_token"], `nodes.${nodeWhere}.claude_token`); }
@@ -1660,6 +1676,7 @@ export class LegacyRigSpecSchema {
       advisor: typeof n["advisor"] === "string" && n["advisor"].trim() ? n["advisor"].trim() : undefined,
       ...(n["claude_permissions"] === undefined ? {} : { claudePermissions: validateClaudePermissionRules(n["claude_permissions"]) }),
       ...(n["claude_auto_mode"] === undefined ? {} : { claudeAutoMode: validateClaudeAutoMode(n["claude_auto_mode"]) }),
+      ...(n["claude_denied_mcp_servers"] === undefined ? {} : { claudeDeniedMcpServers: validateClaudeDeniedMcpServers(n["claude_denied_mcp_servers"]) }),
       ...(n["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(n["claude_token"], "claude_token") }),
       ...(n["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(n["claude_mcp"]) }),
       ...(n["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(n["codex_permissions"]) }),

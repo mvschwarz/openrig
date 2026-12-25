@@ -1,5 +1,6 @@
 import { readClaudePermissionRules, type ClaudePermissionRules } from "./claude-permission-rules.js";
 import { readClaudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "./claude-auto-mode.js";
+import { readClaudeDeniedMcpServersForLaunch } from "./claude-denied-mcp-servers.js";
 import { parseStoredCodexMemberPermissions, type CodexMemberPermissions } from "./codex-member-permissions.js";
 import type Database from "better-sqlite3";
 import type { NodeBinding } from "./runtime-adapter.js";
@@ -60,6 +61,7 @@ export interface LaunchOverrideFacts {
   codexPermissions?: CodexMemberPermissions;
   claudePermissions?: ClaudePermissionRules;
   claudeAutoMode?: ClaudeAutoModeChoice;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice;
   launchDefaultMetadata?: LaunchDefaultMetadata | null;
   target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null };
 }
@@ -96,9 +98,10 @@ function resolveLaunchDefaultFromMetadata(
 /** Pure launch-permission decision over already-read facts, shared by NativePermissionStore.launchOverride and batched node inventory. */
 export function resolveLaunchOverrideFromFacts(
   facts: LaunchOverrideFacts,
-): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
+): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "claudeDeniedMcpServers" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
   const ruleBinding = { ...(facts.claudePermissions === undefined ? {} : { claudePermissions: facts.claudePermissions }),
-    ...(facts.claudeAutoMode === undefined ? {} : { claudeAutoMode: facts.claudeAutoMode }) };
+    ...(facts.claudeAutoMode === undefined ? {} : { claudeAutoMode: facts.claudeAutoMode }),
+    ...(facts.claudeDeniedMcpServers === undefined ? {} : { claudeDeniedMcpServers: facts.claudeDeniedMcpServers }) };
   let selection: NativePermissionSelection | null;
   if (facts.target) {
     selection = facts.target.selection;
@@ -206,9 +209,10 @@ export class NativePermissionStore {
    *  `target`: the target runtime's explicit selection (or none, to inherit policy) and its Codex profile, since the
    *  stored ones belong to the runtime being left. A Codex envelope, like Claude rules, stays with the seat and applies
    *  whenever it runs Codex, until an explicit mode replaces it. */
-  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
+  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "claudeDeniedMcpServers" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
     const claudePermissions = runtime === "claude-code" ? readClaudePermissionRules(this.db, nodeId) : undefined;
     const claudeAutoMode = runtime === "claude-code" ? readClaudeAutoModeForLaunch(this.db, nodeId) : undefined;
+    const claudeDeniedMcpServers = runtime === "claude-code" ? readClaudeDeniedMcpServersForLaunch(this.db, nodeId) : undefined;
     let selection: LaunchOverrideSelectionFact;
     if (target) {
       selection = { state: "available", value: target.selection };
@@ -245,6 +249,7 @@ export class NativePermissionStore {
       codexEnvelopeReadError,
       claudePermissions,
       claudeAutoMode,
+      claudeDeniedMcpServers,
       launchDefaultMetadata: this.readLaunchDefaultMetadata(nodeId, runtime),
       target,
     });

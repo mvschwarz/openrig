@@ -96,8 +96,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     also in a pod with `cold_start: true`;
   - it works in the model's folder or, with `cwd_template`, in the template's folder with `{rig}` (the rig's name)
     and `{slot}` (the agent's member id, such as `impl-s1`) filled in; the daemon only creates that folder;
-  - no agent is added, and the notes say why (`add refused: …`), while the model's stored `process_limits` or
-    `claude_auto_mode` can't be read, or while the model has an `accountHome` or an `api-key` token reference, which
+  - no agent is added, and the notes say why (`add refused: …`), while the model's stored `process_limits`,
+    `claude_auto_mode` or `claude_denied_mcp_servers` can't be read, or while the model has an `accountHome` or an `api-key` token reference, which
     a pool agent does not carry, or while the model's declared member `startup` can't be read or its files can't be
     resolved from its launch root;
   - `n` is one more than the highest slot number on record, skipping a logical id the rig already has. An add that

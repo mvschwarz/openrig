@@ -1637,6 +1637,8 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     db.prepare("UPDATE nodes SET claude_permissions_json=? WHERE id=?").run(JSON.stringify(rules), nodeId);
     const claudeAutoMode = { soft_deny: ["$defaults", "Never push to main"] };
     db.prepare("UPDATE nodes SET claude_auto_mode_json=? WHERE id=?").run(JSON.stringify(claudeAutoMode), nodeId);
+    const claudeDeniedMcpServers = ["claude.ai Gmail", "github"];
+    db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json=? WHERE id=?").run(JSON.stringify(claudeDeniedMcpServers), nodeId);
     rigRepo.setNodeClaudeMcp(nodeId, claudeMcp ?? null);
     new NativePermissionStore(db).write(nodeId, { runtime: "codex", mode: "floor" }, "operator", "earlier Codex choice");
     const claude = adapter("claude-code");
@@ -1645,7 +1647,7 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", permissionMode: "acceptEdits", reason: "switch with retained rules" }))
       .toMatchObject({ ok: true, to: "claude-code" });
     expect(claude.launchHarness).toHaveBeenCalledWith(expect.objectContaining({
-      claudePermissions: rules, claudeAutoMode, permissionMode: "acceptEdits", claudeMcp,
+      claudePermissions: rules, claudeAutoMode, claudeDeniedMcpServers, permissionMode: "acceptEdits", claudeMcp,
     }), expect.objectContaining({ name: SEAT }));
   });
 

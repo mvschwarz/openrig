@@ -15,7 +15,7 @@ const CLAUDE_FLOOR_EFFECT = {
   state: "observed",
   value: "acceptEdits",
   reason: "emitted_launch_arguments",
-  claudeAutoMode: null,
+  claudeAutoMode: null, claudeDeniedMcpServers: null,
 } as const;
 
 // A staged launch's script name, and the exact line typed to run it, which the pane shows once its shell reads it.
@@ -525,7 +525,7 @@ describe("ClaudeResumeAdapter", () => {
           getPanePid: async () => 4321 }), { pollMs: 0, maxWaitMs: 0, listProcesses });
         const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
         expect(result).toEqual({ ok: false, code: "attention_required", message, evidence: "  ⎿  Not logged in · Please run /login",
-          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null } });
+          appliedLaunch: { ...observeClaudePermission("--permission-mode acceptEdits"), claudeAutoMode: null, claudeDeniedMcpServers: null } });
         expect(JSON.stringify(result)).not.toContain("hello");
       });
     });

@@ -1,5 +1,6 @@
 import { readClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, readClaudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
+import { claudeDeniedMcpServersForLaunch, readClaudeDeniedMcpServersForLaunch } from "../domain/claude-denied-mcp-servers.js";
 import { readCodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 // Fork Primitive + Starter Agent Images v0 (PL-016) — daemon HTTP
@@ -243,6 +244,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
     // A source block that can't be read is left out of the fork and named in the response.
     const { block: sourceAutoMode, warning: autoModeWarning } = claudeAutoModeForLaunch(
       source.runtime === "claude-code" ? readClaudeAutoModeForLaunch(db, source.nodeId) : undefined);
+    const { names: sourceDeniedMcpServers, warning: deniedMcpServersWarning } = claudeDeniedMcpServersForLaunch(
+      source.runtime === "claude-code" ? readClaudeDeniedMcpServersForLaunch(db, source.nodeId) : undefined);
     let sourceEnvelope: ReturnType<typeof readCodexMemberPermissions>;
     try { sourceEnvelope = source.runtime === "codex" ? readCodexMemberPermissions(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_envelope_unavailable", message: (error as Error).message }, 409); }
@@ -308,6 +311,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.permissionPolicy ? { permission_policy: source.permissionPolicy } : {}),
       ...(sourceRules === undefined ? {} : { claude_permissions: sourceRules }),
       ...(sourceAutoMode === undefined ? {} : { claude_auto_mode: sourceAutoMode }),
+      ...(sourceDeniedMcpServers === undefined ? {} : { claude_denied_mcp_servers: sourceDeniedMcpServers }),
       // The source's current envelope, as an independent copy on the new member.
       ...(sourceEnvelope === undefined ? {} : { codex_permissions: sourceEnvelope }),
       // OPR.0.5.6.23 member (b): every node-carried optional rides the fork.
@@ -363,6 +367,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(carry ? { launchAdditions: carry.status } : {}),
       ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}),
       ...(autoModeWarning ? { claudeAutoModeNote: `claude_auto_mode left out of the fork: ${autoModeWarning}` } : {}),
+      ...(deniedMcpServersWarning ? { claudeDeniedMcpServersNote: `claude_denied_mcp_servers left out of the fork: ${deniedMcpServersWarning}` } : {}),
       ...(launchSettings?.processLimitsError
         ? { processLimitsNote: `process_limits left out of the fork: ${launchSettings.processLimitsError}` } : {}) }, 201);
   });

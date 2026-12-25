@@ -38,6 +38,7 @@ export interface NodeBinding extends Binding {
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
+  claudeDeniedMcpServers?: import("./claude-denied-mcp-servers.js").ClaudeDeniedMcpServersChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */

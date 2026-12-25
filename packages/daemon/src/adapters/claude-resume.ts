@@ -1,6 +1,7 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, sentClaudeDeniedMcpServers, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
+import { claudeDeniedMcpServersForLaunch, type ClaudeDeniedMcpServersChoice } from "../domain/claude-denied-mcp-servers.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, restoreSessionUserHome, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs, teamRosterEditRules, replacedTeamRosterEditRules, withAllowRules } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
@@ -106,6 +107,7 @@ export class ClaudeResumeAdapter {
     /** A seat on Claude's own mode: no permission flag, as on its fresh launch. */
     claudeNativeDefault?: boolean,
     automaticPermissionFallback?: AutomaticPermissionFallback,
+    claudeDeniedMcpServers?: ClaudeDeniedMcpServersChoice,
   ): Promise<ResumeResult> {
     if (!this.canResume(resumeType, resumeToken)) {
       return { ok: false, code: "no_resume", message: "Claude resume not available" };
@@ -149,7 +151,7 @@ export class ClaudeResumeAdapter {
     const requiresApiKey = seatToken?.ref.kind === "api-key";
     const tokenWarnings: string[] = [...defaultWarnings, ...(managed?.warnings ?? seatToken?.warnings ?? [])];
     if (seatToken) tokenWarnings.push(...(await this.options.claudeManagedLaunch?.tokenPrecedenceWarnings?.(nodeId!, seatToken.ref) ?? []));
-    const choice = { claudePermissions, claudeAutoMode, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
+    const choice = { claudePermissions, claudeAutoMode, claudeDeniedMcpServers, kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture, permissionMode: selectedPermissionMode,
       // The version gate reads the Claude this resume runs, not PATH's: the managed launch's selection (which reuses the
       // seat's start path when the caller names none), and a Node-run script rather than its Node.
       hookBridge: nodeId ? (await this.options.hookBridgeLaunch?.(nodeId,
@@ -158,6 +160,8 @@ export class ClaudeResumeAdapter {
     const posture = claudePostureFlag(process.env, resolvedPosture, selectedPermissionMode, claudeNativeDefault);
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
+    const deniedMcpServers = claudeDeniedMcpServersForLaunch(claudeDeniedMcpServers);
+    if (deniedMcpServers.warning) tokenWarnings.push(deniedMcpServers.warning);
     const restorePolicy = this.options.restoreReadPolicy?.() ?? {};
     const userHome = /^~[\\/]/.test(restorePolicy.extraInstructionFile?.trim() ?? "") ? await restoreSessionUserHome(this.tmux, tmuxSessionName) : undefined;
     const settingsSeat = { openrigHome: this.options.openrigHome, session: tmuxSessionName };
@@ -179,7 +183,7 @@ export class ClaudeResumeAdapter {
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? [...managedRestoreReadRules(restoreContext), ...rosterRules] : [],
-      replacedRosterRules);
+      replacedRosterRules, deniedMcpServers.names ?? null);
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     tokenWarnings.push(...continuationChoiceNotes(continuation, posture, model,
@@ -209,7 +213,11 @@ export class ClaudeResumeAdapter {
     // Recorded from the arguments actually sent: captured continuation arguments carry the running process's settings.
     const sentAutoMode = managed || (continuation?.args && executable) ? sentClaudeAutoMode(nativeArgs, settingsSeat) : autoMode.block ?? null;
     if (sentAutoMode === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its auto mode block; status shows the block as unknown.");
-    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}), claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode };
+    const sentDenied = managed || (continuation?.args && executable) ? sentClaudeDeniedMcpServers(nativeArgs, settingsSeat) : deniedMcpServers.names ?? null;
+    if (sentDenied === undefined) tokenWarnings.push("The running Claude's --settings is a file, so this relaunch can't set or check its denied MCP server list; status shows the list as unknown.");
+    const appliedLaunch = { ...observeClaudePermission(posture), ...(statusLineDecision ? { statusLineDecision } : {}),
+      claudeAutoMode: sentAutoMode === undefined ? { unknown: "settings_file" as const } : sentAutoMode,
+      claudeDeniedMcpServers: sentDenied === undefined ? { unknown: "settings_file" as const } : sentDenied };
 
     const assertSelected = beforeNativeDispatch ? () => { if (!beforeNativeDispatch()) throw new Error("Selected history changed before Claude resume input"); } : undefined;
     const beforeManagedInput = beforeNativeDispatch ? () => { assertSelected?.(); managed?.assertCurrent?.(); } : managed?.assertCurrent;

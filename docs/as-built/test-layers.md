@@ -59,7 +59,10 @@ seat's composed `--settings` to the real `claude auto-mode config` with a fixtur
 `CLAUDE_CONFIG_DIR`. It needs no login and uses no credits. Managed settings on the machine can
 add entries. It also runs `seat-launch-dir-native.test.ts`, which launches seats from the checkout on a private tmux
 server and has the real `claude mcp list` start a stdio MCP server that records `OPENRIG_SEAT_LAUNCH_DIR`, for the
-classic and the managed launch. It needs no login and uses no credits either.
+classic and the managed launch. It needs no login and uses no credits either. It also runs
+`claude-denied-mcp-servers-native.test.ts`, which passes a seat's composed `--settings` to the real `claude -p` in a
+logged-out fixture home and checks in the init event that a denied stdio MCP server is absent while another is listed.
+It makes no model call.
 Without tmux, some tmux tests skip and others (such as `transcript-seat-env-native.test.ts`)
 fail. The CLI's release-tag tests skip without local tags unless `CI=true`, so a green local
 run without tags has skipped them. CI installs tmux and fetches full history.

@@ -343,6 +343,11 @@ describe("seat-pool add: a model whose settings a new agent can't take (#3395 Pi
       "add refused: the model's stored claude_auto_mode can't be read",
     ],
     [
+      "A model whose stored `claude_denied_mcp_servers` can't be read also makes the pool add no agent and record why.",
+      (db, id) => { db.prepare("UPDATE nodes SET claude_denied_mcp_servers_json = 'broken' WHERE id = ?").run(id); },
+      "add refused: the model's stored claude_denied_mcp_servers can't be read",
+    ],
+    [
       "A model with an `accountHome` makes the pool add no agent and record why.",
       (db, id) => { db.prepare("UPDATE nodes SET account_home = '/accounts/second' WHERE id = ?").run(id); },
       "add refused: the model has an accountHome, which a pool agent does not carry",

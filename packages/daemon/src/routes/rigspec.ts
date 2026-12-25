@@ -34,6 +34,7 @@ function exportWarnings(exporter: RigSpecExporter, rigId: string, podAware: bool
     ...(podAware ? exporter.memberStartupNotCarried(rigId) : []),
     ...(podAware ? exporter.seatStartupTextNotCarried(rigId).map(logicalId => ({ logicalId, reason: "seat-specific startup text is not carried" })) : []),
     ...exporter.claudeAutoModeNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "claude_auto_mode can't be read; not carried" })),
+    ...exporter.claudeDeniedMcpServersNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "claude_denied_mcp_servers can't be read; not carried" })),
     ...exporter.processLimitsNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "process_limits can't be read; not carried" })),
     // #3395: what an export of a pooled rig drops: an unreadable stored pool block, and an edge that touches a pool agent.
     ...exporter.poolNotCarried(rigId).map((logicalId) => ({ logicalId, reason: "pool can't be read; not carried" })),
@@ -62,6 +63,8 @@ export function handleExportYaml(c: Context): Response {
       .map((seat) => `# Not carried: ${seat}'s claude_mcp: none; add it again if this exported copy is switched back to Claude.\n`));
     notCarried.push(...exporter.claudeAutoModeNotCarried(rigId)
       .map((seat) => `# Not carried: ${seat}'s claude_auto_mode, because the saved block can't be read; set it again with rig seat set-permissions --auto-mode.\n`));
+    notCarried.push(...exporter.claudeDeniedMcpServersNotCarried(rigId)
+      .map((seat) => `# Not carried: ${escapeControlChars(seat)}'s claude_denied_mcp_servers, because the saved list can't be read; set it again with rig seat set-permissions --denied-mcp-servers.\n`));
     notCarried.push(...exporter.processLimitsNotCarried(rigId)
       .map((seat) => `# Not carried: ${seat}'s process_limits, because the saved value can't be read; it stays stored as it is. Fix it by ` +
         "re-applying the spec with process_limits: { tasks_max: <N>, memory_max: <size> }, or clear it with process_limits: {} (an ordinary re-apply: a " +

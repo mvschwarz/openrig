@@ -38,7 +38,7 @@ describe("S03 policy permissions compatibility", () => {
     expect(policy.commands.some(c => c.name() === "work")).toBe(false);
     const select = seatCommand().commands.find(c => c.name() === "set-permissions")!;
     expect(select.description()).toContain("future managed launches");
-    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--clear-auto-mode", "--codex-permissions", "--codex-profile", "--reason", "--operator", "--json"]);
+    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--clear-auto-mode", "--denied-mcp-servers", "--clear-denied-mcp-servers", "--codex-permissions", "--codex-profile", "--reason", "--operator", "--json"]);
   });
   it("posts a Codex envelope from its JSON file, or a profile with time for its native check, one choice at a time", async () => {
     const posts: unknown[][] = [];
@@ -56,6 +56,40 @@ describe("S03 policy permissions compatibility", () => {
     const both = await capture(seatCommand(deps as never), ["seat", "set-permissions", "impl@inert", "--codex-profile", "lease", "--mode", "floor", "--reason", "x"]);
     expect(both.exit).toBe(1); expect(both.errors.join(" ")).toContain("Choose exactly one of");
     expect(posts).toHaveLength(2);
+  });
+  it("describes denied MCP servers in the help without stating how Claude matches them", () => {
+    const command = seatCommand().commands.find(c => c.name() === "set-permissions")!;
+    let help = "";
+    command.configureOutput({ writeOut: text => { help += text; }, getOutHelpWidth: () => 10_000 });
+    command.outputHelp();
+    expect(help).toContain("doesn't load a server with one of these names");
+    expect(help).toContain('--denied-mcp-servers takes server names, each quoted if it has spaces, such as "claude.ai Slack". --clear-denied-mcp-servers stops OpenRig passing a list. In-place restart --keep-conversation keeps the list the running process was launched with.');
+    for (const gone of ["1 to 100", "case-sensitively", "unknown name", "denies in your user", "never connects", "claude.ai Gmail"]) expect(help).not.toContain(gone);
+  });
+  it("posts denied MCP server names, or null to clear them, and refuses a second choice before posting", async () => {
+    const posts: unknown[][] = [];
+    let changed = true, advisories: string[] | undefined = [];
+    const deps = { lifecycleDeps: {
+      readFile: (p: string) => p === STATE_FILE ? JSON.stringify({ pid: 123, port: 7433, db: "inert.sqlite", startedAt: "2026-09-27T00:00:00Z" }) : null,
+      exists: (p: string) => p === STATE_FILE, isProcessAlive: () => true, fetch: async () => ({ ok: true }),
+    }, clientFactory: () => ({ post: async (...a: unknown[]) => { posts.push(a); return { status: 200, data: { ok: true, changed, advisories, effect: "Names match exactly." } }; } }) };
+    const run = (...choice: string[]) => capture(seatCommand(deps as never), ["seat", "set-permissions", "impl@inert", ...choice, "--reason", "team"]);
+    const set = await run("--denied-mcp-servers", "claude.ai Gmail", "github");
+    expect(posts[0]).toEqual(["/api/seat/set-permissions/impl%40inert", { deniedMcpServers: ["claude.ai Gmail", "github"], reason: "team" }, { timeoutMs: 10_000 }]);
+    expect(set.logs.join("\n")).toBe("Claude denied MCP servers recorded and audited.\nNames match exactly.");
+    const cleared = await run("--clear-denied-mcp-servers");
+    expect(posts[1]![1]).toEqual({ deniedMcpServers: null, reason: "team" });
+    expect(cleared.logs.join("\n")).toContain("Claude denied MCP servers cleared and audited.");
+    changed = false; advisories = undefined; // no advisories in the reply prints no warning
+    expect((await run("--clear-denied-mcp-servers")).logs.join("\n")).toBe("Claude denied MCP servers unchanged.\nNames match exactly.");
+    changed = true; advisories = ["impl: the running process keeps its own list."];
+    expect((await run("--denied-mcp-servers", "github")).logs.join("\n")).toBe("Claude denied MCP servers recorded and audited.\nWarning: impl: the running process keeps its own list.\nNames match exactly.");
+    for (const choice of [["--clear-denied-mcp-servers", "--denied-mcp-servers", "github"], ["--denied-mcp-servers", "github", "--mode", "floor"]]) {
+      const both = await run(...choice);
+      expect(both.exit).toBe(1);
+      expect(both.errors.join(" ")).toBe("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --denied-mcp-servers <names...>, --clear-denied-mcp-servers, --codex-permissions <file> or --codex-profile <name>.");
+    }
+    expect(posts).toHaveLength(4);
   });
   it("prints the daemon's warning when a Codex envelope leaves the seat unable to reach rig", async () => {
     const advisory = "impl: network is off in this seat's codex_permissions. The launch continues with the permissions as written.";

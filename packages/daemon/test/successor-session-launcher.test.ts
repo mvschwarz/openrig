@@ -1015,6 +1015,15 @@ describe("SuccessorSessionLauncher", () => {
   // --permission-mode acceptEdits. The switch (and a handover) pass the seat's own-mode default to the launcher; the
   // successor's launch binding has to carry it, or the adapter applies the floor's acceptEdits.
   describe("a Claude seat's own-mode default", () => {
+    it("carries denied MCP names into a successor launch", async () => {
+      const names = ["claude.ai Gmail", "github"];
+      const created = await launcher().createSuccessor({
+        node: { id: "node-1", runtime: "claude-code", cwd: "/w", claudeDeniedMcpServers: names },
+        departingSessionName: "dev-impl@rig",
+      });
+      expect(created.ok).toBe(true);
+      expect(launchHarness.mock.calls[0]?.[0]).toMatchObject({ claudeDeniedMcpServers: names });
+    });
     it("carries it on the binding for createSuccessor and stageSuccessor, so the successor launches with no permission flag", async () => {
       const created = await launcher().createSuccessor({
         node: { id: "node-1", runtime: "claude-code", cwd: "/w", launchPosture: "floor", teamPermissionDefault: true, claudeNativeDefault: true },

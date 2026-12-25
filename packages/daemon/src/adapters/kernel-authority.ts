@@ -1,6 +1,7 @@
 import { literalPath } from "../domain/managed-restore-read-access.js";
 import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
+import { claudeDeniedMcpServersForLaunch, validateClaudeDeniedMcpServers } from "../domain/claude-denied-mcp-servers.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
 import { nonInterruptiveArgs } from "./non-interruptive.js";
 import { isValidThresholdPercent } from "../domain/claude-compaction-enforcer.js";
@@ -16,7 +17,7 @@ import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../../assets/claude-permission-policies.cjs";
 export { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK };
 
-type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault" | "nonInterruptive" | "launchPosture" | "permissionMode" | "claudePermissions" | "claudeAutoMode"> & {
+type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault" | "nonInterruptive" | "launchPosture" | "permissionMode" | "claudePermissions" | "claudeAutoMode" | "claudeDeniedMcpServers"> & {
   /** Whether OpenRig's managed compaction acts on this Claude launch; read from the policy when absent. */
   managedCompaction?: boolean;
   /** Slice 13: the seat opted in to its hook bridge, so this launch adds the bridge's hooks. */
@@ -145,6 +146,11 @@ export function operationalLaunchArgs(runtime: string, choice: LaunchChoice): st
     if (block !== undefined) {
       const autoMode = validateClaudeAutoMode(block);
       args = withSettings(args, settings => ({ ...settings, autoMode }));
+    }
+    const { names } = claudeDeniedMcpServersForLaunch(choice.claudeDeniedMcpServers);
+    if (names !== undefined) {
+      const deniedMcpServers = validateClaudeDeniedMcpServers(names).map(serverName => ({ serverName }));
+      args = withSettings(args, settings => ({ ...settings, deniedMcpServers }));
     }
     return args;
   }
