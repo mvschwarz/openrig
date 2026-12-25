@@ -62,6 +62,8 @@ const CLASSIFIER_FILES = [
   // the review composer, the slice-detail projector, and `rig proof add`, so a
   // byIndex evidence ref names the same promise everywhere (see module header).
   { cli: "packages/cli/src/lib/scope/logical-checkbox.ts", daemon: "packages/daemon/src/domain/scope/logical-checkbox.ts" },
+  // The requirements reader twin: `rig proof add` and the review composer read SPEC.md's R list as Studio's Work does.
+  { cli: "packages/cli/src/lib/scope/requirement-items.ts", daemon: "packages/daemon/src/domain/scope/requirement-items.ts" },
 ];
 
 const SHARED_FIXTURES: Array<{ label: string; input: ScopeAuditInput }> = [

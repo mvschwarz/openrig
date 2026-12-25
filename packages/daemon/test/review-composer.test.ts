@@ -962,4 +962,32 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     expect(r.phase).toBe("intent");
     expect(r.plan.concise.text).toBeNull();
   });
+  it("counts a bold R label, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- **R1**. Book a class. Observable: it appears.") }));
+    expect(r.phase).toBe("spec");
+    expect(r.plan.concise.text).toContain("**R1**. Book a class.");
+  });
+
+  it("leaves an R inside a fenced example unauthored, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("```md\n- R1. Example. Observable: example.\n```") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+
+  it("reads a one-word qualified heading (Key requirements) as the requirements, as Work does", () => {
+    const readme = spec("- R1. Book a class. Observable: it shows.").replace("## Requirements", "## Key requirements");
+    expect(composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme })).phase).toBe("spec");
+  });
+
+  it("its R items are DELIVERED's promises: an artifact naming R1 covers it, and the uncovered R counts as missing proof", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["R1"] })],
+      readme: spec("- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["Book a class.", false], ["Cancel it.", true]]);
+    expect(r.needsYou.items.find((i) => i.derived?.kind === "insufficient-proof")!.derived!.evidence).toContain("1 of 2");
+  });
+
+  it("shows the plan's media from its R list", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- R1. A booking panel like ![mockup](mockups/panel.png). Observable: it shows.") }));
+    expect(r.plan.concise.media.map((m) => m.src)).toEqual(expect.arrayContaining([expect.stringContaining("mockups/panel.png")]));
+  });
 });

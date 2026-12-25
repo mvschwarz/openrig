@@ -288,6 +288,22 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(out).not.toContain("evidences ref 'R3'");
   });
 
+  it("an R named by its exact text: the whole bullet, or the promise as Work shows it (wrapped lines joined)", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.21\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows under My bookings.\n- **R2.** Cancel a booking\n  and free the place. Observable: the place frees.\n",
+    );
+    await run(baseArgs(["--evidences", "Book a class."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    expect(errs.join("\n")).not.toContain("this drop names no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md", "--evidences", "R1. Book a class. Observable: it shows under My bookings."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-three.md", "--evidences", "Cancel a booking and free the place."]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");

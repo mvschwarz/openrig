@@ -39,6 +39,19 @@ function fixture() {
 }
 
 describe("attributed proof judgments and derived readiness", () => {
+  it("a slice in Studio's plan shape (SPEC.md R items, no checkbox contract): its Rs are the judged items, and DELIVERED follows them", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n<!-- For example: - R9. Not a promise. -->\n- R1. Book a class. Observable: it shows under My bookings.\n- **R2.** Cancel it. Observable: the place frees.\n");
+    const before = readSliceReadiness(f.alpha);
+    expect(before.issues).not.toContain("No authored proof contract");
+    expect(before.items.map((i) => [i.id, i.text])).toEqual([["R1", "Book a class."], ["R2", "Cancel it."]]);
+    const r1 = before.items[0]!;
+    f.judge({ scope: "trial/slices/01-alpha", item: "R1", verdict: "accept", reason: "Booked and saw it", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null });
+    const after = readSliceReadiness(f.alpha);
+    expect(after.items.find((i) => i.id === "R1")!.state).toBe("accepted");
+    expect(after.items.find((i) => i.id === "R2")!.state).toBe("pending");
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));

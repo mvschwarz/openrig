@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { parseAddress, resolveAddress } from "../markdown-address.js";
 import { extractProofContractSelected, parseLogicalCheckboxes, proofItemIdentity } from "../review/compose.js";
+import { requirementsSection } from "../scope/requirement-items.js";
 import { validateMissionComposition } from "../lifecycle-manifest.js";
 import type { ScopeFsDeps } from "../scope/scope-view-projection.js";
 import { resolveNodeFileVia } from "../scope/node-file.js";
@@ -130,7 +131,15 @@ export function readProofContract(dir: string, io: ScopeFsDeps) {
   const files = { prd: "IMPLEMENTATION-PRD.md", readme: "README.md", spec: "SPEC.md" };
   const contents = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, io.readFile(path.join(dir, file))]));
   const selected = extractProofContractSelected(contents.prd ?? null, contents.readme ?? null, contents.spec ?? null);
-  if (!selected.source || !selected.items.length) return [];
+  if (!selected.source || !selected.items.length) {
+    // A slice in Studio's plan shape has no checkbox contract: its promises are SPEC.md's R items, judged as <slice>#R1. The same
+    // reader as `rig proof add` and the review composer (requirement-items), so all three name the same promises Work shows.
+    const spec = contents.spec ?? null;
+    if (selected.source || spec === null) return [];
+    const lines = spec.split(/\r?\n/);
+    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, index: index + 1,
+      source: { file: files.spec, line: Math.max(1, lines.findIndex((l) => l.includes(r.text)) + 1) } }));
+  }
   const file = files[selected.source], section = resolveAddress(contents[selected.source]!, ["proof-contract"]);
   const logical = parseLogicalCheckboxes(section.text);
   return selected.items.map((item, index) => {

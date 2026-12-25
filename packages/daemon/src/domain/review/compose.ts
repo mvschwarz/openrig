@@ -60,6 +60,7 @@ import {
   selectProofContractBody,
 } from "../scope/scaffold-placeholder.js";
 import { parseLogicalCheckboxes, type LogicalCheckboxItem } from "../scope/logical-checkbox.js";
+import { requirementsSection } from "../scope/requirement-items.js";
 
 // --- Fixed, visible v1 thresholds (markdown-steered tuning is a named fast-follow) ---
 export const IDLE_WITH_WORK_THRESHOLD_MIN = 30;
@@ -379,6 +380,8 @@ export interface PromisedItem {
    *  render are untouched. */
   rawText: string;
   plannedRef: string | null;
+  /** A SPEC.md R item's number ("R1"), when the promises are Studio's R list: its identity for judgments and evidence refs. */
+  rId?: string;
 }
 
 // KI-5.3-2 — the logical-checkbox grammar (LogicalCheckboxItem +
@@ -518,7 +521,8 @@ export function derivePhase(s: PhaseSignals): ReviewPhase {
 /** An `evidences:` ref matches a promised item by exact text or 1-based index. */
 function refMatches(ref: string, promised: PromisedItem[], index: number): boolean {
   const trimmed = ref.trim();
-  return trimmed === promised[index]!.text || trimmed === String(index + 1);
+  const p = promised[index]!;
+  return trimmed === p.text || trimmed === String(index + 1) || (!!p.rId && (trimmed.toUpperCase() === p.rId || trimmed === p.rawText));
 }
 
 export interface ComposedDelivered {
@@ -575,7 +579,7 @@ export function composeDelivered(promised: PromisedItem[], artifacts: ProofArtif
     const note = noteSource?.selfCheck ?? null;
     if (note) item.note = note;
     if (readiness?.configured) {
-      const current = readiness.items.find(i => i.id === proofItemIdentity(p.rawText).id);
+      const current = readiness.items.find(i => i.id === (p.rId ?? proofItemIdentity(p.rawText).id));
       item.verified = current?.state === "accepted" && !readiness.issues.length ? "verified" : current?.judgment || covering.length ? "unverified" : "missing";
       item.note = current ? `Judgment ${current.state}: ${current.reason}` : `Current judgment unavailable: ${readiness.issues.join("; ")}`;
     } else if (verifiedBy) item.note = `Legacy recorded verification (item revision unbound). ${item.note ?? ""}`.trim();
@@ -1138,14 +1142,12 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   // phase signal below (the single-parse pin, AR-2/S5, preserved).
   const miniSel = extractMiniReqsSelected(inputs.prd, legacyReadme, currentSpec);
   const miniReqs = miniSel.body;
-  const planMedia = dedupMedia([
-    ...sectionMedia(miniReqs, escaping),
-    ...inputs.lockedArtifacts
-      .map((a): ReviewMedia | null => (mediaKind(a.path) ? toReviewMedia(a.path, "") : null))
-      .filter((m): m is ReviewMedia => m !== null),
-  ]);
-
-  const promised = extractProofContractSelected(inputs.prd, legacyReadme, currentSpec).items;
+  // The promises: the checkbox contract when one is authored; else, with no contract source at all, SPEC.md's R items (Studio's plan
+  // shape), read as the judgment catalog reads them, so DELIVERED and its missing-proof count follow the R list too.
+  const contract = extractProofContractSelected(inputs.prd, legacyReadme, currentSpec);
+  const specRequirements = currentSpec === null ? null : requirementsSection(currentSpec);
+  const promised: PromisedItem[] = contract.items.length || contract.source ? contract.items
+    : (specRequirements?.items ?? []).map((r) => ({ text: r.promise, rawText: r.text, plannedRef: null, rId: r.id }));
   const delivered = composeDelivered(promised, inputs.artifacts, inputs.readiness);
   delivered.escapingRefs.forEach((r) => escaping.add(r));
 
@@ -1162,13 +1164,20 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   // move together, never apart.
   const miniReqsAuthored = hasAuthoredMiniReqs(miniReqs);
   // A slice in Studio's plan shape carries `## Requirements` (`- R1. … Observable: …`) in place of the older pair: its R list is the
-  // concise plan and the authored signal, read once here for both. The scaffold's example R sits inside a comment, and an older
-  // bracketed bullet (`- [R1. …]`) is not an R. The R match is Studio's Work's: R1. R1: R1) or R1 -, outside comments (as Work reads
-  // it, so a commented-out R isn't authored).
-  const requirementsBody = miniReqsAuthored ? null : extractSection(currentSpec, "Requirements");
-  const requirementsAuthored = requirementsBody !== null && /^\s{0,3}[-*+]\s+(?:\*{1,2}|_{1,2})?R\d{1,3}\b[.:)\s-]/m.test(requirementsBody.replace(/<!--[\s\S]*?(?:-->|$)/g, ""));
+  // concise plan and the authored signal, read once here for both, by the reader `rig proof add` shares (requirement-items, read as
+  // Studio's Work reads it). So comments and fenced examples aren't authored, a `**R1**` label counts, and "Key requirements" is the
+  // section too; an older bracketed bullet (`- [R1. …]`) is not an R.
+  const requirements = miniReqsAuthored ? null : specRequirements;
+  const requirementsAuthored = (requirements?.items.length ?? 0) > 0;
   const miniReqsIsAuthored = miniReqsAuthored || requirementsAuthored;
-  const conciseText = miniReqsAuthored ? miniReqs : requirementsAuthored ? requirementsBody : null;
+  const conciseText = miniReqsAuthored ? miniReqs : requirementsAuthored ? requirements!.body : null;
+  // The plan's media come from the text the plan shows (an R list's mockup included), then the locked artifacts.
+  const planMedia = dedupMedia([
+    ...sectionMedia(conciseText ?? miniReqs, escaping),
+    ...inputs.lockedArtifacts
+      .map((a): ReviewMedia | null => (mediaKind(a.path) ? toReviewMedia(a.path, "") : null))
+      .filter((m): m is ReviewMedia => m !== null),
+  ]);
   const phase = derivePhase({
     prdAuthored: (currentSpec !== null || inputs.prd !== null) && (promised.length > 0 || miniReqsIsAuthored),
     realProofArtifactsPresent: inputs.artifacts.length > 0,

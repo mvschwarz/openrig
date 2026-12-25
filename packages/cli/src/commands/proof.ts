@@ -38,6 +38,7 @@ function findSliceInCatalog(
 }
 import { selectProofContractBody, isScaffoldPlaceholderText } from "../lib/scope/scaffold-placeholder.js";
 import { parseLogicalCheckboxes } from "../lib/scope/logical-checkbox.js";
+import { parseRequirementItems } from "../lib/scope/requirement-items.js";
 
 /**
  * `rig proof add` — the evidence-capture write path (OPR.0.4.4.19 FR-8 + FR-11;
@@ -131,37 +132,8 @@ export function parseProofContract(prdContent: string): string[] | null {
   return parseLogicalCheckboxes(lines.slice(start + 1, end).join("\n")).map((it) => it.rawText);
 }
 
-/**
- * The R promises of a slice's requirements list, read exactly as Studio's Work reads SPEC.md (planproof.mjs parseSpec), so a drop
- * names an R the person can see: HTML comments and fenced blocks aren't the plan (the scaffold's own example sits in a comment), the
- * first `## Requirements` section counts, also with a one-word qualifier ("Key requirements", never "Non-requirements"), a bullet is
- * indented at most three spaces, a `**R1. …**` label loses its bold, and an R's number is a number (`R01` is R1). Each item is
- * `{ id: "R1", text }`, text being the bullet's first line. A bracketed scaffold bullet (`- [R1. …]`) is not one. Null when the
- * document has no such section.
- */
-export function parseRequirementItems(doc: string): Array<{ id: string; text: string }> | null {
-  let fence: string | null = null, inReq = false, found = false;
-  const items: Array<{ id: string; text: string }> = [];
-  for (const line of doc.replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
-    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) { if (f && f[1]![0] === fence[0] && f[1]!.length >= fence.length && !f[2]!.trim()) fence = null; continue; }
-    if (f) { fence = f[1]!; continue; }
-    const h = /^##\s+(.+?)\s*#*\s*$/.exec(line);
-    if (h) {
-      if (inReq) break;   // Studio reads the first requirements section only
-      inReq = !found && /^(?!non[\s-])(?:[a-z]+[\s-])?requirements\b/i.test(h[1]!);
-      found ||= inReq;
-      continue;
-    }
-    if (!inReq) continue;
-    const b = /^\s{0,3}[-*+]\s+(.*)$/.exec(line);
-    if (!b) continue;
-    const text = b[1]!.trim();
-    const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(text.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
-    if (m) items.push({ id: `R${Number(m[1])}`, text });
-  }
-  return found ? items : null;
-}
+// The R promises of SPEC.md's requirements list, read as Studio's Work reads them (one reader, twinned with the review composer's).
+export { parseRequirementItems } from "../lib/scope/requirement-items.js";
 
 function isVideoFile(filePath: string): boolean {
   return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
@@ -276,7 +248,7 @@ checkboxes do not accept an item under the selected proof policy.
     .option("--body <text>", "Artifact body inline (mutually exclusive with --file)")
     .option("--name <filename>", "Markdown artifact filename in proof/ (defaults to the --file stem plus .md, else <artifact-type>-<verdict>-<UTC>.md)")
     .option("--replace", "Explicitly replace an existing Markdown artifact")
-    .option("--evidences <refs>", "Comma-separated promises this artifact covers: R numbers from SPEC.md's ## Requirements (R1,R2), or older proof-contract items (item text or 1-based index)")
+    .option("--evidences <refs>", "Comma-separated promises this artifact covers: R numbers from SPEC.md's ## Requirements (R1,R2), a 1-based index, or an R's exact text (the whole bullet, or the promise as Work shows it); or older proof-contract items (item text or 1-based index)")
     .option("--self-check <text>", "D2 attestation: the agent's assertion that it LOOKED at the evidence and confirmed it shows the claim")
     .option("--media <refs>", "Corrective §3.4: comma-separated media refs (relative to the slice proof/ dir) this drop stands behind — appended to the artifact body as markdown refs so the composer curates them into delivered.items[].proof")
     .option("--json", "JSON output for agents")
@@ -461,7 +433,7 @@ checkboxes do not accept an item under the selected proof policy.
           for (const ref of evidences ?? []) {
             const match = requirementItems.find((r) => r.id === ref.toUpperCase())
               ?? (/^\d+$/.test(ref) ? requirementItems[Number.parseInt(ref, 10) - 1] : undefined)
-              ?? requirementItems.find((r) => r.text === ref);
+              ?? requirementItems.find((r) => r.text === ref || r.promise === ref);
             if (match) covered.push(match.id);
             else warns.push(`evidences ref '${ref}' matches no R in SPEC.md's ## Requirements (known: ${requirementItems.map((r) => r.id).join(", ")})`);
           }

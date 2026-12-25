@@ -485,6 +485,9 @@ Visitors can book classes; cancelling is next.
   `Change:` block (`kind: what` needs `agreed:`; `kind: how`, an
   implementation choice, needs only `why:`) and `Now: Proven | Not yet`. The
   new wording goes into SPEC.md's R as well.
+- A dropped R is `Verdict: Dropped` with a `Change:` block holding `why:` and
+  `agreed:`; outside the block they aren't read, and Work shows the R as Not
+  known.
 - `Evidence:` lines are relative paths under `proof/`, URLs or work items.
   `rig proof add <slice> … --evidences R1` records an artifact against an R.
 - A new slice's scaffold writes these sections with their guidance and an

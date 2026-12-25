@@ -1,0 +1,61 @@
+// The R promises of a slice's `## Requirements`, read exactly as Studio's Work reads SPEC.md (planproof.mjs parseSpec), so `rig proof
+// add` and the review composer name the same promises the person sees in Work.
+//
+// PARITY CONTRACT: this file is a byte-equivalent twin. It exists identically at
+//   packages/cli/src/lib/scope/requirement-items.ts
+//   packages/daemon/src/domain/scope/requirement-items.ts
+// and scope-audit-parity's CLASSIFIER_FILES checks that in CI. Change both together.
+
+export interface RequirementItem {
+  /** "R1": an R's number is a number, so `R01` is R1. */
+  id: string;
+  /** The bullet's first line as written, label included ("R1. Book a class. Observable: it shows under My bookings."). */
+  text: string;
+  /** The promise as Work shows it: after the label, before "Observable:", wrapped lines joined ("Book a class."). */
+  promise: string;
+}
+
+/**
+ * The first requirements section of a document: its R items and its body (HTML comments and fenced blocks removed, as Work reads
+ * it), or null when there's no such section. HTML comments and fenced blocks aren't the plan (the scaffold's own example sits in a
+ * comment), the heading may carry a one-word qualifier ("Key requirements", never "Non-requirements"), a bullet is indented at most
+ * three spaces, and a `**R1. …**` label loses its bold. A bracketed scaffold bullet (`- [R1. …]`) is not an R.
+ */
+export function requirementsSection(doc: string): { items: RequirementItem[]; body: string } | null {
+  let fence: string | null = null, inReq = false, found = false;
+  const items: RequirementItem[] = [], body: string[] = [];
+  let last: { item: RequirementItem; rest: string } | null = null;
+  const settle = () => { if (last) last.item.promise = last.rest.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i)[0]!.trim(); };
+  for (const line of doc.replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) { if (f && f[1]![0] === fence[0] && f[1]!.length >= fence.length && !f[2]!.trim()) fence = null; continue; }
+    if (f) { fence = f[1]!; continue; }
+    const h = /^##\s+(.+?)\s*#*\s*$/.exec(line);
+    if (h) {
+      if (inReq) break;   // Work reads the first requirements section only
+      inReq = !found && /^(?!non[\s-])(?:[a-z]+[\s-])?requirements\b/i.test(h[1]!);
+      found ||= inReq;
+      continue;
+    }
+    if (!inReq) continue;
+    body.push(line);
+    const b = /^\s{0,3}[-*+]\s+(.*)$/.exec(line);
+    if (!b) {
+      if (last && /^\s{2,}\S/.test(line)) last.rest += " " + line.trim();   // a wrapped bullet
+      continue;
+    }
+    settle(); last = null;
+    const text = b[1]!.trim();
+    const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(text.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
+    if (!m) continue;
+    const item = { id: `R${Number(m[1])}`, text, promise: "" };
+    items.push(item); last = { item, rest: m[2]! };
+  }
+  settle();
+  return found ? { items, body: body.join("\n").trim() } : null;
+}
+
+/** Just the R items, or null when the document has no requirements section. */
+export function parseRequirementItems(doc: string): RequirementItem[] | null {
+  return requirementsSection(doc)?.items ?? null;
+}
