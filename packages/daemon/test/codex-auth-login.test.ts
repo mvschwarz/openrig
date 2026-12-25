@@ -4,7 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { authLogin, resolveCodexHome, type AuthLoginEvent, type AuthLoginOptions } from "../src/domain/codex-auth.js";
+import { authLogin, authSignOut, resolveCodexHome, type AuthLoginEvent, type AuthLoginOptions } from "../src/domain/codex-auth.js";
 
 const SENTINEL = "SENTINEL_TOKEN_LOGIN_e5f6a7b8_DO_NOT_PRINT";
 const URL = "https://auth.example.test/codex/device";
@@ -229,6 +229,41 @@ describe("authLogin", () => {
     expect(fs.readFileSync(profile()).equals(savedBytes)).toBe(true);
     expect(attempts()).toEqual([]);
     expectNoLeak({ first, second });
+  });
+
+  it("a sign-out also removes the copy a login left behind, so the next login doesn't bring the profile back", async () => {
+    // Saved, but its folder couldn't be removed, and its run is over: the state a login that died there leaves.
+    const first = await run("pin");
+    expect(first.result.outcome).toBe("saved");
+    fs.chmodSync(loginDir(), 0o700);
+    const left = first.result.attemptDir!;
+    const record = JSON.parse(fs.readFileSync(path.join(left, "attempt.json"), "utf8")) as object;
+    fs.writeFileSync(path.join(left, "attempt.json"), JSON.stringify({ ...record, pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346 }));
+    expect(fs.existsSync(path.join(left, "auth.json"))).toBe(true);
+    const signedOut = authSignOut(paths, "work");
+    expect(signedOut).toMatchObject({ removedProfiles: ["work"], removedStagedLogins: 1, notRemoved: [] });
+    expect(attempts()).toEqual([]);
+    const next = await run("fail", {}, "other");
+    expect(next.result).toMatchObject({ outcome: "failed", name: "other" });
+    expect(next.result.earlierAttempts).toBeUndefined();
+    expect(fs.existsSync(profile())).toBe(false);
+    expectNoLeak({ signedOut, next });
+    expectTargetUnchanged();
+  });
+
+  it("leaves an attempt with no login yet alone until its deadline, since its PIDs may belong to another host or container", async () => {
+    const attempt = (id: string, deadline: number) => {
+      const dir = path.join(loginDir(), id);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(dir, "attempt.json"), JSON.stringify({ name: "elsewhere", startedAt: new Date().toISOString(),
+        deadline: new Date(deadline).toISOString(), pid: 2 ** 22 + 12345, codexPid: 2 ** 22 + 12346, profileStart: { absent: true } }));
+      return dir;
+    };
+    const waiting = attempt("waiting", Date.now() + 600_000), over = attempt("over", Date.now() - 600_000);
+    const { result } = await run("fail");
+    expect(fs.existsSync(waiting)).toBe(true);
+    expect(fs.existsSync(over)).toBe(false);
+    expect(result.earlierAttempts).toEqual([{ name: "elsewhere", outcome: "failed" }]);
   });
 
   it("leaves an attempt alone, reported unknown, while its codex is alive past the deadline", async () => {

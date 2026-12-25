@@ -527,6 +527,8 @@ export type AuthSignOutResult =
       outcome: "signed_out" | "incomplete" | "absent";
       removedActive: boolean;
       removedProfiles: string[];
+      /** Copies of the login removed from sign-in folders that rig auth login left behind; absent when there were none. */
+      removedStagedLogins?: number;
       /** Copies of the login that couldn't be removed (named by their place in the home). */
       notRemoved: string[];
       /** Saved profiles kept because they hold another login (another person, workspace or API key). */
@@ -540,7 +542,7 @@ export type AuthSignOutResult =
     }
   | { ok: false; reason: "invalid_profile" };
 
-export const SIGN_OUT_NOTE = "Checked locations: auth.json and auth-profiles/*.json in this Codex home. Other locations are not scanned. "
+export const SIGN_OUT_NOTE = "Checked locations: auth.json, auth-profiles/*.json and auth-login/*/auth.json in this Codex home. Other locations are not scanned. "
   + "This local cleanup doesn't revoke the login at OpenAI. "
   + "Native Codex logout, this local cleanup and revocation at the provider are separate operations.";
 
@@ -594,7 +596,8 @@ function tokenAuthClaims(idToken: unknown): { chatgpt_user_id?: unknown; user_id
 }
 
 /** Sign out one login from one Codex home: remove the active auth.json and every saved profile holding the same login,
- *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool). The login
+ *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool), and every
+ *  copy a rig auth login left in its own folder, which the next one would save as a profile again. The login
  *  is the named profile's, or the active auth.json's when none is named. Same login means the same person in the same
  *  ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id, as Codex fills it), so a refreshed copy
  *  counts and a colleague's login in that workspace stays. When a person or workspace needed to tell two logins apart is
@@ -607,7 +610,8 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   if (profile !== undefined && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
   const targetPath = profile === undefined ? paths.activeAuth : path.join(paths.profileDir, `${profile}.json`);
   const result = { ok: true as const, target: (profile === undefined ? "active" : "profile") as "profile" | "active",
-    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[],
+    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[],
+    removedStagedLogins: undefined as number | undefined, notRemoved: [] as string[],
     keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
   const targetLabel = profile === undefined ? "auth.json" : `auth-profiles/${profile}.json`;
   const uncheckedTarget = (label = targetLabel): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete",
@@ -636,7 +640,7 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   if (read === null) return uncheckedTarget();
   const target = read.bytes, id = loginIdentity(target);
   if (id === undefined) { target.fill(0); return uncheckedTarget(); }
-  const candidates: Array<{ file: string; name: string | null; label: string }> = [];
+  const candidates: Array<{ file: string; name: string | null; label: string; attemptDir?: string }> = [];
   if (lstatSafe(paths.activeAuth) !== null) candidates.push({ file: paths.activeAuth, name: null, label: "auth.json" });
   if (!profileDirUnchecked()) try {
     for (const n of fs.readdirSync(paths.profileDir).filter((f) => f.endsWith(".json")).sort()) {
@@ -645,6 +649,21 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.unchecked.push("auth-profiles/");
   }
+  const loginRoot = path.join(paths.codexHome, LOGIN_DIR);
+  // As for the profile folder: a sign-in folder that is a link, or resolves outside the home, is never read through.
+  const attemptSafe = (dir: string): boolean => [loginRoot, dir].every((d) => isDir(d)) && realDirContained(dir, paths.codexHome);
+  if (lstatSafe(loginRoot) !== null) try {
+    if (!attemptSafe(loginRoot)) throw new Error("not a folder in this home");
+    for (const id of fs.readdirSync(loginRoot).sort()) {
+      const attemptDir = path.join(loginRoot, id), file = path.join(attemptDir, "auth.json");
+      if (!isDir(attemptDir)) continue;
+      try { fs.lstatSync(file); } catch (error) {
+        // Any other error may hide a login: it stays a candidate, can't be read, and so is named unchecked.
+        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+      }
+      candidates.push({ file, name: null, label: `${LOGIN_DIR}/${id}/auth.json`, attemptDir });
+    }
+  } catch { result.unchecked.push(`${LOGIN_DIR}/`); }
   // The selected file was already read. Use the listed name that is that same file (another spelling of it on a
   // case-insensitive volume), or keep its identity even if it disappeared from the listing.
   const selected = candidates.find((c) => c.file === targetPath)
@@ -657,7 +676,8 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   try {
     for (const c of candidates) {
       if (c.name !== null && profileDirUnchecked()) continue;
-      const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read : readLoginFile(c.file);
+      const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read
+        : c.attemptDir !== undefined && !attemptSafe(c.attemptDir) ? null : readLoginFile(c.file);
       if (copy === null) { result.unchecked.push(c.label); continue; }
       if (c.name !== null && profileDirUnchecked()) {
         if (copy !== read) copy.bytes.fill(0);
@@ -681,10 +701,16 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
       }
       // Remove the file that was read: one swapped in since (another inode) is left alone and named.
       const now = lstatSafe(c.file);
-      if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino) { result.notRemoved.push(c.label); continue; }
+      if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino
+        || (c.attemptDir !== undefined && !attemptSafe(c.attemptDir))) { result.notRemoved.push(c.label); continue; }
       if (c.name !== null && profileDirUnchecked()) continue;
       try { fs.unlinkSync(c.file); } catch { result.notRemoved.push(c.label); continue; }
-      if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
+      if (c.attemptDir !== undefined) {
+        result.removedStagedLogins = (result.removedStagedLogins ?? 0) + 1;
+        // The rest of the folder holds no login. It stays while its sign-in may still be running.
+        const record = readAttemptRecord(c.attemptDir);
+        if (!pidAlive(record?.pid) && !pidAlive(record?.codexPid)) removeAttemptHome(c.attemptDir);
+      } else if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
     }
   } finally { target.fill(0); }
   if (result.unchecked.length || result.notRemoved.length) result.outcome = "incomplete";
@@ -817,14 +843,20 @@ function sameProfileState(a: ProfileState, b: ProfileState): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.sha256 === b.sha256;
 }
 
-/** <codexHome>/auth-login as a 0700 folder inside the home; null when it is a link, not a folder, or can't be made. */
+/** <codexHome>/auth-login as a 0700 folder inside the home (on Windows, one with the owner-only ACL of the profile folder,
+ *  which every attempt home made in it inherits); null when it is a link, not a folder, or can't be made. */
 function prepareLoginRoot(codexHome: string): string | null {
   const dir = path.join(codexHome, LOGIN_DIR);
   const st = lstatSafe(dir);
   if (st !== null && (st.isSymbolicLink() || !st.isDirectory())) return null;
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
+    if (process.platform === "win32") {
+      fs.mkdirSync(codexHome, { recursive: true });
+      windowsAuthFile("auth-directory", dir);
+    } else {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+    }
   } catch { return null; }
   const now = lstatSafe(dir);
   return now !== null && now.isDirectory() && realDirContained(dir, codexHome) ? dir : null;
@@ -951,6 +983,9 @@ function reconcileLeftovers(paths: CodexAuthPaths, loginRoot: string): Array<Rec
       continue;
     }
     if (attemptMayBeRunning(record)) continue;
+    // No login yet and still time to sign in: its PIDs read as gone here also when it runs on another host or in another
+    // container that shares this home. There's nothing to save, so a run after the deadline clears it up.
+    if (record !== null && !pastDeadline(record) && lstatSafe(path.join(attemptDir, "auth.json")) === null) continue;
     // Its run is gone but its codex is alive past the deadline: an orphan that may still write a login. Kept, not read.
     if (record !== null && pastDeadline(record) && pidAlive(record.codexPid)) {
       results.push({ outcome: "unknown", attemptDir, name });

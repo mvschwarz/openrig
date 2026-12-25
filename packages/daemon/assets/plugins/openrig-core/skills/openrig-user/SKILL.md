@@ -1064,7 +1064,7 @@ rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded)
 rig auth login <profile> [--codex-home <home>] [--host <id>]  # sign in in a fresh home of its own; passes on only the link + code from Codex; saves that login as the profile; activates nothing
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
-rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json and auth-profiles/*.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
+rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json, auth-profiles/*.json and auth-login/*/auth.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
 rig auth seats … --runtime codex         # seat -> profile registry (metadata only; NOT proof of a live account)
 ```
 

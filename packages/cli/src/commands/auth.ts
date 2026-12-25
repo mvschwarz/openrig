@@ -252,16 +252,17 @@ cross the connection.`)
     });
 
   withRuntime(auth.command("sign-out"))
-    .description("Remove one Codex login's matching active and saved login files (auth.json, auth-profiles/*.json) from a Codex home.")
+    .description("Remove one Codex login's matching active, saved and staged login files (auth.json, auth-profiles/*.json, auth-login/*/auth.json) from a Codex home.")
     .option("--profile <profile>", "Sign out the login saved in this profile (default: the active login)")
     .option("--codex-home <dir>", "The Codex home to act on (default: CODEX_HOME, else ~/.codex)")
     .option("--json", "Print the result as JSON (names and counts only)")
     .addHelpText("after", `
 Removes the active auth.json, if it holds that login, and the saved profiles (auth-profiles/*.json) holding the same
 login, whatever saved them: rig auth save, a provider switch's before-switch copy, or another application using that
-profile store. The same login means the same person in the same ChatGPT workspace, so a refreshed copy counts and a
-colleague's login in a shared workspace stays. An API-key login matches only identical copies. Other logins and other
-homes stay, and other locations in the home aren't scanned.
+profile store. A copy that rig auth login left in its own folder (auth-login/*/auth.json) goes too, so a later login
+doesn't save it again. The same login means the same person in the same ChatGPT workspace, so a refreshed copy counts
+and a colleague's login in a shared workspace stays. An API-key login matches only identical copies. Other logins and
+other homes stay, and other locations in the home aren't scanned.
 
 Files it can't check are kept and named: links, unreadable files, files that aren't a login, and logins it can't tell
 apart from this one because a person or workspace is missing. If any are left, or a copy couldn't be removed, it reports
@@ -287,6 +288,7 @@ active auth.json has gone, name one that's still there with --profile.`)
         : `signed_out: ${which}`);
       console.log(`removed_active: ${r.removedActive ? "yes" : "no"}`);
       console.log(`removed_profiles: ${r.removedProfiles.length ? r.removedProfiles.join(", ") : "none"}`);
+      if (r.removedStagedLogins) console.log(`removed_staged_logins: ${r.removedStagedLogins}`);
       if (r.notRemoved.length) console.log(`not_removed: ${r.notRemoved.join(", ")}`);
       if (r.savedProfiles !== undefined) console.log(`saved_profiles: ${r.savedProfiles} (not checked; name one with --profile to sign out the login it holds)`);
       else if (r.target !== "absent") console.log(`kept_profiles: ${r.keptProfiles}`);
