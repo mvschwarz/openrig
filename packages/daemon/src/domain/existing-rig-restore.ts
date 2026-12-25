@@ -19,10 +19,13 @@ import { restorableSeats, type InterruptedKernelRestore } from "./kernel-restore
 import { SessionRegistry } from "./session-registry.js";
 
 /** What to do when an existing rig can't be restored as a whole: the same seats first (rig launch resumes each one's recorded
- *  conversation), and a fresh start only for a seat with none to resume. Words only; nothing parses them (the code does). */
-export function restoreRefusalNext(rig = "<rig>"): string {
-  return `Bring each seat back with: rig launch ${rig} <seat> (or --seats a,b), which resumes its recorded conversation. `
-    + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap --reason \"<why>\"";
+ *  conversation where its restore policy allows), and a fresh start only for a seat with none to resume and saved startup
+ *  context. rig launch needs a usable snapshot too, so with none it says to take one first. Words only; nothing parses them. */
+export function restoreRefusalNext(rig = "<rig>", opts: { noSnapshot?: boolean } = {}): string {
+  return (opts.noSnapshot ? `rig launch needs a usable snapshot too: take one with rig snapshot ${rig}. Then bring` : "Bring")
+    + ` each seat back with: rig launch ${rig} <seat> (or --seats a,b), which resumes its recorded conversation where its restore policy allows. `
+    + "Start a seat fresh only when it has none to resume, and only if it has saved startup context (without it a fresh launch refuses): "
+    + "rig seat launch <seat> --fresh --recap --reason \"<why>\"";
 }
 
 export interface ExistingRigRestoreDeps {
@@ -63,7 +66,7 @@ export function chooseRestoreSnapshot(deps: ExistingRigRestoreDeps, rigId: strin
         ok: false,
         status: 404,
         body: {
-          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext()}`,
+          error: `Rig exists but ${staleSnapshot ? "its selected restore snapshot does not match current occupant state" : "has no restore-usable snapshot"} and current DB state is insufficient for rehydrate. ${restoreRefusalNext(undefined, { noSnapshot: !staleSnapshot })}`,
           code: "no_snapshot",
           blockers: eligibility.blockers,
         },

@@ -1139,11 +1139,15 @@ the lifecycle API without booting a new kernel, then stop the remaining rigs.
 **After a hard kill** (the machine lost power, or every process was killed): bring the seats back on the safe path first.
 
 1. `rig up <rig> --existing`. It restores the rig as a whole from its latest usable snapshot, resuming each seat's
-   conversation.
+   conversation where its restore policy allows: `resume_if_possible`, an agent seat's default. A seat set to
+   `relaunch_fresh` or `checkpoint_only` starts fresh without trying.
 2. For any seat it can't bring back, `rig launch <rig> <seat>` (or `rig launch <rig> --seats a,b`). It resumes that
-   seat's recorded conversation; after a hard kill, the same conversations came back.
+   seat's recorded conversation under the same policy; after a hard kill, the same conversations came back. It needs a
+   usable snapshot too: if the rig has none, take one with `rig snapshot <rig>` first (launch's refusal says the same).
 3. Only for a seat with no conversation to resume: `rig seat launch <seat> --fresh --recap --reason "<why>"`, which starts a new
-   conversation with a recap of the seat's earlier work.
+   conversation. It needs the seat's saved startup context and refuses without it; then the original session has to be
+   restored by hand. `--recap` adds a recap of the seat's earlier session when its record can be read (Claude Code and Codex);
+   when it can't, the seat still starts fresh, with a warning that no recap was sent.
 
 None of these starts a second copy of a seat that's still running. `rig up --existing` refuses a rig with live sessions
 ("has live sessions"), `rig launch` leaves a running seat as it is, and `rig seat launch --fresh` refuses a live seat

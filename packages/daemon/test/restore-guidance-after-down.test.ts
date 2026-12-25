@@ -952,8 +952,14 @@ describe("an older saved selection whose openrig-start.md has no ownerRoot", () 
 
 // The refusal's next step names commands that run as written: the fresh start needs its reason (rig seat launch refuses it without).
 describe("rig up --existing's refusal names commands that run as written", () => {
-  it("names rig launch first, then the fresh start with its --reason", () => {
-    expect(restoreRefusalNext("poc")).toBe("Bring each seat back with: rig launch poc <seat> (or --seats a,b), which resumes its recorded conversation. "
-      + "Start a seat fresh only when it has none to resume: rig seat launch <seat> --fresh --recap --reason \"<why>\"");
+  it("names rig launch first, then the fresh start with its --reason and what it needs", () => {
+    expect(restoreRefusalNext("poc")).toBe("Bring each seat back with: rig launch poc <seat> (or --seats a,b), which resumes its recorded "
+      + "conversation where its restore policy allows. Start a seat fresh only when it has none to resume, and only if it has saved "
+      + "startup context (without it a fresh launch refuses): rig seat launch <seat> --fresh --recap --reason \"<why>\"");
+  });
+  // rig launch needs a usable snapshot too, so with none the refusal says to take one first (launch's own refusal says the same).
+  it("with no usable snapshot, says to take one before rig launch", () => {
+    const text = restoreRefusalNext("poc", { noSnapshot: true });
+    expect(text.startsWith("rig launch needs a usable snapshot too: take one with rig snapshot poc. Then bring each seat back with: rig launch poc <seat>")).toBe(true);
   });
 });
