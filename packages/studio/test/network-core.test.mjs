@@ -1124,3 +1124,16 @@ test("this computer's own seat as the network's default Advisor: ownDefault name
   const yes = { ...TEAM, seats: [entry(LEAD_HUB, "Advisor", { connection: "con_lead", defaultAdvisor: "yes" })] };
   assert.equal((await createCoreNetwork({}, fakeCore({ team: yes }).deps).agents()).ownDefault, undefined, "only a real true");
 });
+
+// Through the host, end to end: the bindings name this computer's own hub seat, the hub's roster says it's the network's default Advisor,
+// and the page's network answer names that seat's local session (ownDefaultAdvisor).
+test("host: this computer's own seat as the network's default Advisor: the page's network answer names its local session", async (t) => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD_HUB ? { ...s, defaultAdvisor: true } : s)) };
+  const core = fakeCore({ team }), get = await serveCore(t, core);
+  const r = await (await get("/api/studio/network")).json();
+  assert.equal(r.ownDefaultAdvisor, LEAD_LOCAL);
+  assert.ok(!r.agents.some((a) => a.address === LEAD_HUB), "its own seat stays this computer's row");
+  // A Core whose bindings name no own seat for it: nothing is named.
+  const none = await (await (await serveCore(t, fakeCore({ team, bindings: [] })))("/api/studio/network")).json();
+  assert.equal(none.ownDefaultAdvisor, undefined);
+});
