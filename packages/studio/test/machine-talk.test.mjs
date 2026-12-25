@@ -332,4 +332,8 @@ test("someone admitted with no person of their own talks too: as the viewed pers
   await w.call("/box2/lead%40team/talk", { viewer: { entityId: "maya", actorEntityId: null, actorSession: null, actorLocal: false, admittedEmail: "visitor@example.com" } });
   assert.equal(w.posts.at(-1)[1].author, "human@host");
   assert.ok(w.posts.at(-1)[1].text.startsWith("From visitor@example.com, through Studio:\n"));
+  // Behind a door with no person and no email: named on the message, never sent as this computer's person with nothing to say who.
+  await w.call("/box2/lead%40team/talk", { viewer: { entityId: "maya", actorEntityId: null, actorSession: null, actorLocal: false } });
+  assert.equal(w.posts.at(-1)[1].author, "human@host");
+  assert.ok(w.posts.at(-1)[1].text.startsWith("From Someone signed in to this Studio, through Studio:\n"), w.posts.at(-1)[1].text);
 });

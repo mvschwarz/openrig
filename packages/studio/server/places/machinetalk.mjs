@@ -24,6 +24,7 @@
 // the page says it replied and where to read it, never the raw tail.
 // A reply is this send's only after this send's own echo: Core's Sent line is to the minute and names no
 // sender, so the echo must also come From this person, carry this message's text, and be newer than what the tail held before the send.
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import machinesDefault from "./machines.mjs";
 import { PROTECTED_CODE } from "./lib/protected-seats.mjs";
 
@@ -50,7 +51,8 @@ const actorOf = (v) => (v?.actorEntityId ? `${v.actorEntityId}@external` : v?.ac
  *  verified email, or on the local route this computer's person (human@host); null when the write already goes as them. */
 export const actedByOf = (/** @type {any} */ v, /** @type {string} */ actor) => {
   if (v?.actorEntityId || v?.actorSession) return null;
-  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : null;
+  // Behind a door, someone with no person and no email is named as that, never left as whoever the write goes as.
+  const who = typeof v?.admittedEmail === "string" && v.admittedEmail ? v.admittedEmail : v?.actorLocal ? "human@host" : v?.actorLocal === false ? DOOR_SOMEONE : null;
   return who && who !== actor ? who : null;
 };
 const older = (r) => r?.status === 403 && r?.body?.error === "read_through_path_not_allowed";

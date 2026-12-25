@@ -9,6 +9,7 @@
 //   POST /<id>/change         { decision, reason?, title?, kind?, viewKey }  → a new record that replaces it; the citing rows are told
 //                             { reach: slice|mission|project, viewKey }      → the same decision, applying more or less widely
 //   POST /<id>/retire         { viewKey }                                     → archived; the citing rows are told
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import { normalize, personOf } from "./lib/context.mjs";
 import { historyOf, citationsOf, sentenceFor, askOf, writeRecord, archive, markRetired, noticeCiters, usedBy, DECISION_ID, cachedAll, cachedCites, invalidateDecisions } from "./lib/decisions.mjs";
 import { oneLine, REACH, reachScope, reachOf, reachesIn, areaKey, covers } from "./lib/decision-record.mjs";
@@ -225,8 +226,7 @@ export async function handle(req, res, args) {
 /** Who decided, as an id: the verified actor's when the host sent the split, else the viewed person's (a Change once recorded the
  *  VIEWED person's id beside the actor's name), else the address it was written as. */
 function actorIdOf(viewer, person, actor) { return viewer?.actorEntityId || (viewer?.actorLocal === false ? null : person?.entityId) || actor; }   // behind a door the view never acts
-/** Someone a door admitted who has no person and no email here. */
-export const DOOR_SOMEONE = "Someone signed in to this Studio";
+export { DOOR_SOMEONE };
 /** Who decided: the verified actor's name when the host sent the split; someone with no person of their own here, by the email they
  *  signed in with; else the viewed person's. */
 function nameOf(viewer, person, actedBy) {

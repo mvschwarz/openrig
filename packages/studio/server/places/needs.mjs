@@ -1,6 +1,7 @@
 // Needs you: the place server (/api/places/needs/*).
 // Core decides what waits on the person (needs-me: /api/attention) and records every answer (mission-control). Studio keeps only the
 // person's Later / Withdrawn and the interim references. Every action re-checks the person here and reports what was observed.
+import { DOOR_SOMEONE } from "./lib/door-someone.mjs";
 import crypto from "node:crypto";
 import { requestContext, normalize, storeFor, agentsOf, personAddress } from "./lib/context.mjs";
 import { allocate, reserve, REF, classify, recordedViaSlack, systemRow, itemKey, idForRef, OPEN, addressIdentity } from "./lib/items.mjs";
@@ -641,7 +642,7 @@ export const actingAs = (/** @type {any} */ viewer, /** @type {any} */ c) => !vi
 /** Who actually acted, for the record, when the write goes as someone else: an admitted person's verified email, or on the local route
  *  this computer's unattributed person (Core's human@host). @param {any} viewer */
 export const actedByOf = (viewer) => (!viewer || !("actorEntityId" in viewer) || viewer.actorEntityId || viewer.actorSession ? null
-  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : null);
+  : typeof viewer.admittedEmail === "string" ? viewer.admittedEmail : viewer.actorLocal ? UNATTRIBUTED : viewer.actorLocal === false ? DOOR_SOMEONE : null);
 /** Who acted, by name, for the records that keep a name (a workstream's createdBy, editedBy and retiredBy; a recovery card's dismissal):
  *  who acted beside the write (actedBy), else the verified actor's own person, by name (else the email they signed in with), else, on
  *  the local route only, the viewed person. Behind a door the view never names who acted. @param {any} viewer @param {any} c */
