@@ -118,7 +118,7 @@ export interface SeatActivityServiceDeps {
   permissionPromptReader?: (sessionName: string, runtime: string) => Promise<boolean | null>;
   /** `verified`: a confirmed prompt was seen on the pane, or the runtime's own request is its prompt (Claude). A Codex request
    *  confirmed only because its pane couldn't be read (permission_request_unverified) is unverified. */
-  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
+  permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean, ended?: "expired") => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
   selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
@@ -349,7 +349,10 @@ export class SeatActivityService {
   /** Records the held prompt's change for the activity record (permissionPromptChanged), and the verification it was recorded with. */
   private recordPermissionPrompt(seat: SeatLadderState, confirmed: boolean, runtime: string): void {
     const verified = this.permissionVerified(seat, runtime);
-    this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    // A clear that only an expiry made (no dialog seen gone, no hook) says so: it isn't the person's answer.
+    if (!confirmed && seat.permissionExpired) this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified, "expired");
+    else this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
+    seat.permissionExpired = false;
     seat.permissionVerifiedRecorded = confirmed ? verified : undefined;
   }
 
@@ -374,7 +377,13 @@ export class SeatActivityService {
       if (seat.retired || seat.sessionName !== sessionName || seat.arbitrated.lastSwap !== occupant) return;
       if (visible === false && seat.permissionRevision !== permissionRevision) return;
       let updated = false;
-      const claudeReportsWaiting = claude && (seat.sources.get(CLAUDE_SELF_REPORT_SOURCE)?.latest.needsInput?.count ?? 0) > 0;
+      // Claude's own report, read again before anything expires on it: the sweep reads it after this poll.
+      let reportRead = false;
+      const claudeReportsWaiting = (): boolean => {
+        if (!reportRead) { reportRead = true; this.consultSelfReport(sessionName, seatNodeId!, seat); }
+        return seat.selfReportWaiting === true;
+      };
+      let expired = false, settled = false;
       for (const [id, request] of snapshot) {
         if (seat.permissions.get(id) !== request) continue;
         // A screen does not identify which Claude actor owns a dialog. With overlapping actors, only a
@@ -385,14 +394,17 @@ export class SeatActivityService {
         // A dialog showing, or a screen that can't be read, holds it, as for every runtime. A Claude request no dialog was
         // ever attributed to holds through a clear screen too, for a bounded time from its notification or the last dialog
         // seen, and for as long as Claude's own newest report says a dialog owns input.
-        request.confirmed = visible !== false || (claude && !request.seen
-          && (this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS || claudeReportsWaiting));
+        const withinLifetime = this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS;
+        request.confirmed = visible !== false || (claude && !request.seen && (withinLifetime || claudeReportsWaiting()));
+        if (claude && !request.confirmed) { if (!request.seen && !withinLifetime) expired = true; else settled = true; }
         request.nextCheckMs = this.now().getTime()
           + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
         if (claude && !request.confirmed) seat.permissions.delete(id);
         updated = true;
       }
       if (!updated) return;
+      // Settled by expiry alone (no dialog seen gone): the record says so, unless something else settled one too.
+      if (expired && !settled && seat.permissions.size === 0) seat.permissionExpired = true;
       seat.permissionReadStartedAt = readStartedAt;
       this.reportPermissionObservation(seatNodeId!, seat, "needs-input-chrome", this.now().toISOString(),
         !claude && visible === null ? "permission_request_unverified" : "permission_prompt");
@@ -671,6 +683,7 @@ export class SeatActivityService {
     this.sessionToSeat.set(evidence.sessionName, evidence.seatNodeId);
     const prior = seat.sources.get(evidence.sourceId);
     if (prior && evidence.seq <= prior.latest.seq) return; // stale/reordered — dropped
+    if (evidence.sourceId === CLAUDE_SELF_REPORT_SOURCE) seat.selfReportWaiting = (evidence.needsInput?.count ?? 0) > 0;
     // Hook posts can arrive out of their own order (the seq above is arrival order): an older boundary arriving later is
     // dropped. That's any post from a durable source, and a working or idle post from any hook source (a declared-hooks
     // preset's included), so a late Stop can't make a seat mid-turn read idle. An attention post (a prompt, a usage limit)
@@ -1387,6 +1400,11 @@ interface SeatLadderState {
   structuralPrompt?: { freshMs: number; startedMs: number; pane?: { id: string; pid: number } };
   /** Sweeps in a row whose self-report read returned nothing. */
   selfReportUnread?: number;
+  /** Whether Claude's last self-report that could be read said a dialog owns input. A report that can't be read since
+   *  leaves it as it was: losing the report isn't news that the wait ended. */
+  selfReportWaiting?: boolean;
+  /** The held permission requests were last settled by their expiry alone (PERMISSION_UNCONFIRMED_LIFETIME_MS). */
+  permissionExpired?: boolean;
   sources: Map<string, { latest: ActivityEvidence; latestActivity: ActivityEvidence | null }>;
   trust: Map<EvidenceRungId, RungTrust>;
   promotion: Map<EvidenceRungId, Map<EvidenceRoute | "untagged", PromotionRun>>;

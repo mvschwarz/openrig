@@ -10,7 +10,7 @@ import { createDaemon } from "../src/startup.js";
 
 const captures = JSON.parse(readFileSync(new URL("./fixtures/claude-permission-2.1.300.json", import.meta.url), "utf8")) as Record<string, string>;
 
-function fixture() {
+function fixture(selfReport?: { status: "waiting" | "idle" | null }) {
   let nowMs = 0;
   let sequence = 0;
   let visible: boolean | null = true;
@@ -19,6 +19,11 @@ function fixture() {
   const service = new SeatActivityService({
     tmux: { readPaneLastActivity: async () => null }, defaultWindowSeconds: 3,
     now: () => new Date(nowMs), permissionPromptReader: reader, permissionPromptChanged: changed,
+    // Claude's pid.json as each sweep reads it: null when it can't be read.
+    ...(selfReport ? { selfReportReader: () => selfReport.status === null ? null : ({
+      seatNodeId: "seat", sessionName: "session", rung: "self-report", sourceId: "claude:pid-json", seq: nowMs, observedAt: new Date(nowMs).toISOString(),
+      sourceFile: "/run/claude/pid.json",
+      ...(selfReport.status === "waiting" ? { needsInput: { count: 1, reason: "dialog owns input" } } : { activity: "idle-at-prompt" }) } as never) } : {}),
   });
   const declare = () => service.declareRungInventory({ seatNodeId: "seat", sessionName: "session" }, CLAUDE_ACTIVITY_RUNG_INVENTORY);
   declare();
@@ -120,7 +125,7 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(subject.count()).toBe(1);
     await subject.tick(61_000);
     expect(subject.count()).toBe(0);
-    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true);
+    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true, "expired");
   });
 
   it("still holds a never-recognized request past 5 minutes when the screen can't be read", async () => {
@@ -170,6 +175,49 @@ describe("Claude permission episodes share the permission poller", () => {
     selfReport(subject, "idle", 1);
     await subject.tick(5 * 60_000 + 1_000);
     expect(subject.count()).toBe(0);
+  });
+
+  // The expiry reads Claude's report as it is now, not the one the last sweep left: idle then, waiting now, still holds.
+  it("reads Claude's current report before an unattributed request expires", async () => {
+    const report = { status: "idle" as "waiting" | "idle" | null };
+    const subject = fixture(report);
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    report.status = "waiting";
+    await subject.tick(5 * 60_000 + 1_000);
+    // The request itself still holds (the count alone would also read Claude's own report): nothing recorded it cleared.
+    expect(subject.changed.mock.calls.some((call) => call[1] === false)).toBe(false);
+    expect(subject.count()).toBe(1);
+  });
+
+  // Losing Claude's report isn't news that the wait ended: after it said waiting and then can't be read, the request holds.
+  it("keeps holding when Claude's last report said waiting and the report then can't be read", async () => {
+    const report = { status: "waiting" as "waiting" | "idle" | null };
+    const subject = fixture(report);
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    report.status = null;
+    for (const step of [60_000, 60_000, 4 * 60_000, 10 * 60_000]) await subject.tick(step);
+    expect(subject.changed.mock.calls.some((call) => call[1] === false)).toBe(false);
+    expect(subject.count()).toBe(1);
+    // A report that can be read again and says idle lets it go.
+    report.status = "idle";
+    await subject.tick(5_000);
+    await subject.tick(5_000);
+    expect(subject.count()).toBe(0);
+  });
+
+  // An expiry isn't the person's answer: it's recorded as expired, so the store doesn't credit an answered wait.
+  it("records an expiry as expired, not as a dialog the person answered", async () => {
+    const subject = fixture();
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    await subject.tick(5 * 60_000 + 1_000);
+    expect(subject.count()).toBe(0);
+    expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true, "expired");
   });
 
   // A dialog recognized on the pane is positive evidence: it holds however long it stays up.
