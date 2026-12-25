@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
-import { LINKED_HOME_TAG, QueueRepository } from "../src/domain/queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, LINKED_HOME_TAG, QueueRepository, humanAnswerId } from "../src/domain/queue-repository.js";
+import { nativeWordsQitemId } from "../src/domain/runner-permissions.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
@@ -302,6 +303,10 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect((await act({ verb: "answer", qitemId: words.qitemId, actorSession: PERSON, decision: "Only in the docs folder", auditNotes: vouch({ operationId: "op-w" }) })).status).toBe(200);
     expect(last(words.qitemId).transition_note).toContain(`${SAID} answered`);
     expect(last(words.qitemId).transition_note).toContain("from their home");
+    // The agent that judges the words reads them as the person's, as the home reported them.
+    const message = repo.getById(nativeWordsQitemId(words.qitemId));
+    expect(message!.summary).toContain(`${SAID} answered`);
+    expect(message!.body).toContain(`${SAID} answered`);
   });
 
   it("an answer kept on its ask (the asker's rig isn't known here) keeps the home's words for its person, and the ask closes as theirs", async () => {
@@ -311,6 +316,33 @@ describe("a linked computer takes its home's forwarded act for a person the home
     const far = await ask("sam@external", { sourceSession: "writer@far-rig" });
     expect((await act({ verb: "answer", qitemId: far.qitemId, actorSession: PERSON, decision: "Ship it", auditNotes: vouch({ operationId: "op-k" }) })).status).toBe(200);
     expect(repo.keptAnswer(far.qitemId)).toMatchObject({ actorSession: PERSON, words: "Ship it", vouchedBy: SAID });
+    expect(repo.getById(far.qitemId)?.state).toBe("done");
+    expect(last(far.qitemId).transition_note).toContain(SAID);
+  });
+
+  it("an ask's committed answer that only carries the tag (no Mission Control record) doesn't close the ask as a vouched person's", async () => {
+    const sams = await ask("sam@external");
+    // The ask's own answer row as an older daemon could have stored it: both tags, from someone who doesn't answer the ask.
+    const old = await repo.create({ qitemId: humanAnswerId(sams.qitemId), sourceSession: "rogue@team", destinationSession: ASKER, body: "Ship it", summary: "old", nudge: false } as never);
+    db.prepare("UPDATE queue_items SET tags = ?, reply_to = ? WHERE qitem_id = ?").run(JSON.stringify(["human-answer", LINKED_HOME_TAG]), sams.qitemId, old.qitemId);
+    const res = await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "sam@external", decision: "Hold it", auditNotes: { operationId: "op-win" } }, null);
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(500);
+    // Closed on that row's words, but never as a vouched person's: a tag alone isn't the home's vouch.
+    expect(last(sams.qitemId).transition_note).not.toContain("a person this computer's home vouched for");
+    expect(last(sams.qitemId).transition_note).toContain("reply from rogue@team");
+  });
+
+  it("an answer kept for the home's person closes as theirs, as the home reported them, when someone else completes the ask", async () => {
+    repo = new QueueRepository(db, bus, { validateRig: (session: string) => !session.endsWith("@far-rig") });
+    contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db), homeHostId: () => linkedTo });
+    mount();
+    const far = await ask("sam@external", { sourceSession: "writer@far-rig" });
+    // The person's answer, kept on the ask before its close (a close that was interrupted), with the home's words for them.
+    (repo as unknown as { transitionLog: { append(t: Record<string, unknown>): void } }).transitionLog.append({ qitemId: far.qitemId, state: "pending", actorSession: "daemon@system",
+      transitionNote: `${ANSWER_NOT_RETURNED_PREFIX} writer@far-rig references an unknown rig, so the answer is kept on ${far.qitemId}\nanswered by: ${PERSON}\t${SAID}\nShip it` });
+    expect(repo.keptAnswer(far.qitemId)).toMatchObject({ actorSession: PERSON, vouchedBy: SAID });
+    // The asked person answers after it: the ask closes on the kept answer, as the home's person's.
+    await act({ verb: "answer", qitemId: far.qitemId, actorSession: "sam@external", decision: "Hold it", auditNotes: { operationId: "op-late" } }, null);
     expect(repo.getById(far.qitemId)?.state).toBe("done");
     expect(last(far.qitemId).transition_note).toContain(SAID);
   });
