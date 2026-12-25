@@ -264,8 +264,8 @@ const TAG_NAME = /^[A-Za-z0-9][\w.-]{0,120}$/;
 const SECTION = { done: "Done", open: "Open", next: "Next" };
 
 /** The library's Operator's seat: the one `operator.agent` seat of the rig Core's workspace catalog associates with the library's project
- *  (the kernel), found as Work finds it (work.mjs operatorNodeOf). null when Core names no rig for it, or not exactly one such seat.
- *  @param {(p: string) => Promise<any>} get @param {string} project */
+ *  (the kernel), found as Work finds it (work.mjs operatorNodeOf). null when Core names no rig for it, not exactly one such seat, or
+ *  Core couldn't be read to tell. @param {(p: string) => Promise<any>} get @param {string} project */
 export async function operatorOf(get, project) {
   return (await operatorNodeOf(get, project))?.canonicalSessionName ?? null;
 }

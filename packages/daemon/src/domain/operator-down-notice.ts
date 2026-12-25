@@ -13,16 +13,24 @@ const OPERATOR_SEAT = "operator.agent";
 
 export const OPERATOR_DOWN_TAG = "operator-down";
 export const OPERATOR_DOWN_SUMMARY = "Your Operator stopped and couldn't start again";
+/** A new Claude Operator whose first start stopped at Claude's sign-in: OpenRig starts it again once it's signed in. */
+export const OPERATOR_SIGN_IN_SUMMARY = "Your Operator is waiting for you to sign in";
 /** Said in place of the reason when the failed start recorded none. */
 export const OPERATOR_DOWN_NO_REASON = "the reason wasn't recorded";
-/** The next step when the start stopped at a sign-in: the person's own terminal has the sign-in the seats need. */
-export const OPERATOR_DOWN_SIGN_IN_STEP = "Run `rig setup` and `rig daemon start` in your own terminal.";
+/** Claude's own refusal says to run /login in that Claude, and the sign-in retry waits for that same seat to be ready. */
+export const OPERATOR_DOWN_CLAUDE_SIGN_IN_STEP = "Open your Operator's terminal and type /login there: `rig terminal open seat:kernel/operator.agent` opens it.";
+/** Codex's sign-in prompt is in the seat's own terminal. */
+export const OPERATOR_DOWN_CODEX_SIGN_IN_STEP = "Open your Operator's terminal and finish Codex's sign-in there: `rig terminal open seat:kernel/operator.agent` opens it.";
+/** Said only when the failed start recorded OpenRig's own retry after sign-in. */
+export const OPERATOR_DOWN_RETRY_STEP = "Once it's signed in, OpenRig starts it again.";
 /** The next step for any other reason: where to look. It doesn't promise a fix. */
 export const OPERATOR_DOWN_LOOK_STEP = "To see its state, run `rig ps --nodes --rig kernel` in your own terminal.";
-/** The readiness and resume codes that mean the runtime needs its sign-in (runtime-adapter.ts, native-resume-probe.ts). */
-const SIGN_IN_CODES = new Set(["login_required", "codex_auth_refusal"]);
+/** A start that ended either way leaves the Operator down. */
+const DOWN_STARTS = new Set(["attention_required", "failed"]);
+const OPEN_STATES = new Set(["pending", "in-progress", "blocked"]);
 
-/** What an Operator start that ended needing attention recorded, read when its `node.startup_failed` event is delivered. */
+/** What an Operator start that failed or ended needing attention recorded, read when its `node.startup_failed` event is
+ *  delivered. */
 export interface OperatorDown {
   /** One per down period: the Operator's node and the seq of its newest `node.startup_ready` before this failure (0 for
    *  none). A repeat of the same failed start, or another failed start before the Operator was ready again, keeps the key;
@@ -30,11 +38,15 @@ export interface OperatorDown {
   episode: string;
   /** `<stage>: <error>` as the failed start recorded them, or OPERATOR_DOWN_NO_REASON. */
   reason: string;
-  signIn: boolean;
+  /** The runtime whose sign-in stopped the start (its readiness or resume code login_required), or null. */
+  signIn: "claude" | "codex" | null;
+  /** The failed start recorded OpenRig's retry once the seat is signed in (`signinContinuation`). */
+  retriesAfterSignIn: boolean;
 }
 
 export type OperatorDownOutcome =
   | { outcome: "raised"; qitemId: string; to: string }
+  | { outcome: "updated"; qitemId: string }
   | { outcome: "already-raised"; qitemId: string }
   | { outcome: "no-person" | "failed"; qitemId: string; why: string };
 
@@ -42,37 +54,45 @@ export type OperatorDownOutcome =
 export const operatorDownNoticeId = (episode: string): string =>
   `qitem-operator-down-${createHash("sha256").update(episode).digest("hex").slice(0, 16)}`;
 
-/** The facts of the kernel Operator's start that ended `attention_required`, or null for any other event, seat or outcome
- *  (a plain `failed` start, or any other seat, raises nothing new). The session's own startup status says which: the
- *  startup orchestrator and restore record it just before the event. */
+/** The facts of the kernel Operator's start that failed or ended `attention_required`, or null for any other event or seat
+ *  (any other seat raises nothing new). The session's own startup status says which: the startup orchestrator and restore
+ *  record it just before the event. */
 export function operatorDownOf(db: Database.Database, event: PersistedEvent): OperatorDown | null {
   if (event.type !== "node.startup_failed" || !event.sessionId) return null;
-  const seat = db.prepare("SELECT n.logical_id AS logicalId, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
-    .get(event.nodeId) as { logicalId: string; rig: string } | undefined;
+  const seat = db.prepare("SELECT n.logical_id AS logicalId, n.runtime AS runtime, r.name AS rig FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.id = ?")
+    .get(event.nodeId) as { logicalId: string; runtime: string | null; rig: string } | undefined;
   if (!seat || seat.rig !== KERNEL_RIG || seat.logicalId !== OPERATOR_SEAT) return null;
   const start = db.prepare("SELECT startup_status AS status FROM sessions WHERE id = ? AND node_id = ?")
     .get(event.sessionId, event.nodeId) as { status: string | null } | undefined;
-  if (start?.status !== "attention_required") return null;
+  if (!DOWN_STARTS.has(start?.status ?? "")) return null;
   const ready = db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = 'node.startup_ready' AND seq < ?")
     .get(event.nodeId, event.seq) as { seq: number | null } | undefined;
   const error = typeof event.error === "string" ? event.error.trim() : "";
   const stage = event.stage ? event.stage.replace(/_/g, " ") : "";
+  const login = event.readinessCode === "login_required" || event.probe?.code === "login_required";
+  const signIn = !login ? null : seat.runtime === "claude-code" ? "claude" : seat.runtime === "codex" ? "codex" : null;
   return {
     episode: `${event.nodeId}:${ready?.seq ?? 0}`,
     reason: error ? (stage ? `${stage}: ${error}` : error) : OPERATOR_DOWN_NO_REASON,
-    signIn: SIGN_IN_CODES.has(event.readinessCode ?? "") || SIGN_IN_CODES.has(event.probe?.code ?? ""),
+    signIn,
+    // The retry Claude's sign-in stop records (startup-orchestrator fail()); a retry that stopped for another reason isn't waiting on a sign-in.
+    retriesAfterSignIn: signIn === "claude" && !!event.signinContinuation,
   };
 }
 
-/** The notice's words: what happened, the recorded reason, and the next step. */
-export function operatorDownBody(down: Pick<OperatorDown, "reason" | "signIn">): string {
+/** The notice's title and words: what happened, the recorded reason, and the next step. A start OpenRig retries after
+ *  sign-in is waiting, not stopped. */
+export function operatorDownText(down: OperatorDown): { summary: string; body: string } {
   const reason = /[.!?…]$/.test(down.reason) ? down.reason : `${down.reason}.`;
-  return `${OPERATOR_DOWN_SUMMARY}: ${reason} ${down.signIn ? OPERATOR_DOWN_SIGN_IN_STEP : OPERATOR_DOWN_LOOK_STEP}`;
+  const summary = down.retriesAfterSignIn ? OPERATOR_SIGN_IN_SUMMARY : OPERATOR_DOWN_SUMMARY;
+  const step = down.signIn === "claude" ? OPERATOR_DOWN_CLAUDE_SIGN_IN_STEP
+    : down.signIn === "codex" ? OPERATOR_DOWN_CODEX_SIGN_IN_STEP : OPERATOR_DOWN_LOOK_STEP;
+  return { summary, body: `${summary}: ${reason} ${step}${down.retriesAfterSignIn ? ` ${OPERATOR_DOWN_RETRY_STEP}` : ""}` };
 }
 
 export interface OperatorDownDeps {
   db: Database.Database;
-  queue: Pick<QueueRepository, "create" | "getById">;
+  queue: Pick<QueueRepository, "create" | "getById" | "update">;
   /** The registered people; the person registry under OpenRig's home unless a caller supplies it. */
   registry?: () => LoadResult;
   /** OpenRig's home, for the default person's side file. */
@@ -91,11 +111,26 @@ function personToTell(deps: OperatorDownDeps): { address: string } | { why: stri
 }
 
 /** Tells the person once per episode, in Needs you, that their Operator is down: an update from OpenRig at their own
- *  address. Nothing here retries the start, stops anything or waits on it. */
+ *  address. A later failed start in the same episode updates that item's words while it's open, with no new item and no
+ *  wake; a closed one (done, or dismissed from Needs you) is left as it is. Nothing here retries the start, stops
+ *  anything or waits on it. */
 export async function noticeOperatorDown(deps: OperatorDownDeps, down: OperatorDown): Promise<OperatorDownOutcome> {
   const qitemId = operatorDownNoticeId(down.episode);
+  const text = operatorDownText(down);
   try {
-    if (deps.queue.getById(qitemId)) return { outcome: "already-raised", qitemId };
+    const existing = deps.queue.getById(qitemId);
+    if (existing) {
+      if (!OPEN_STATES.has(existing.state) || (existing.summary === text.summary && existing.body === text.body)) return { outcome: "already-raised", qitemId };
+      // Changed evidence updates the same open item without another wake. Its words are written only while it's still open and
+      // as it was read (the stuck sweep's backlog notice rewrites its words this way), and the change is noted on its history
+      // through the queue's own update, as the compaction notices note theirs.
+      const written = deps.db.prepare("UPDATE queue_items SET summary = ?, body = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
+        .run(text.summary, text.body, qitemId, existing.body, existing.summary).changes === 1;
+      if (!written) return { outcome: "already-raised", qitemId };
+      try { deps.queue.update({ qitemId, actorSession: OPENRIG_SENDER, expectState: existing.state, transitionNote: `Updated with the newest start's reason: ${down.reason}` }); }
+      catch { /* the words stand; only the note is missing */ }
+      return { outcome: "updated", qitemId };
+    }
     const person = personToTell(deps);
     if (!("address" in person)) return { outcome: "no-person", qitemId, why: person.why };
     await deps.queue.create({
@@ -103,8 +138,8 @@ export async function noticeOperatorDown(deps: OperatorDownDeps, down: OperatorD
       sourceSession: OPENRIG_SENDER,
       destinationSession: person.address,
       humanIntent: "update",
-      summary: OPERATOR_DOWN_SUMMARY,
-      body: operatorDownBody(down),
+      summary: text.summary,
+      body: text.body,
       tags: [OPERATOR_DOWN_TAG],
       wakeTrigger: "openrig",
     });
@@ -120,8 +155,8 @@ export interface OperatorDownWatch {
   settled: () => Promise<void>;
 }
 
-/** Watches for the kernel Operator's start ending `attention_required` and raises its notice. The facts are read as the
- *  event is delivered; the row is written after, never inside the event's delivery. */
+/** Watches for the kernel Operator's start failing or ending `attention_required` and raises its notice. The facts are read
+ *  as the event is delivered; the row is written after, never inside the event's delivery. */
 export function watchOperatorDown(deps: OperatorDownDeps & {
   eventBus: Pick<EventBus, "subscribe">;
   onOutcome?: (outcome: OperatorDownOutcome) => void;

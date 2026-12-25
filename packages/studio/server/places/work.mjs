@@ -204,7 +204,8 @@ export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog
 export const OPERATOR = "operator.agent";
 const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 /** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
- *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat.
+ *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
+ *  Core's rig list or one of those rigs' node lists couldn't be read, so whether there is one isn't known.
  *  @param {(p: string) => Promise<any>} get @param {string} project */
 export async function operatorNodeOf(get, project) {
   // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
@@ -214,12 +215,13 @@ export async function operatorNodeOf(get, project) {
   const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
   if (!rigs.length) return null;
   const ps = await Promise.resolve(get("/api/ps")).catch(() => null);
-  if (ps?.status !== 200 || !Array.isArray(ps.body)) return null;
+  if (ps?.status !== 200 || !Array.isArray(ps.body)) return { unread: true };
   const seats = new Map();
   for (const r of ps.body.slice(0, 50)) {
     if (!r || r.isArchived || typeof r.rigId !== "string" || !rigs.includes(r.rigName ?? r.name)) continue;
     const n = await Promise.resolve(get(`/api/rigs/${encodeURIComponent(r.rigId)}/nodes`)).catch(() => null);
-    const nodes = Array.isArray(n?.body) ? n.body : Array.isArray(n?.body?.nodes) ? n.body.nodes : [];
+    const nodes = n?.status === 200 && Array.isArray(n.body) ? n.body : n?.status === 200 && Array.isArray(n.body?.nodes) ? n.body.nodes : null;
+    if (!nodes) return { unread: true };
     for (const x of nodes) {
       const lid = typeof x?.logicalId === "string" ? x.logicalId : "", seat = x?.canonicalSessionName;
       if (lid === OPERATOR && (!x.nodeKind || x.nodeKind === "agent") && typeof seat === "string" && OPERATOR_SEAT.test(seat) && !seats.has(seat)) seats.set(seat, x);
@@ -238,13 +240,17 @@ function downWhy(node) {
   return why.length > 240 ? `${why.slice(0, 239)}…` : why;
 }
 
-/** A library whose Operator's newest start ended needing attention (Core's recorded startup status) says its Operator is down, with the
- *  recorded reason (status.down), so Work never says it's reading while nothing is. A read that fails, or names no Operator, changes
- *  nothing. @param {any} daemon @param {any} library libraryOf's, or null @param {string} project */
+/** A start that failed or ended needing attention leaves the Operator down. */
+const DOWN_STARTS = new Set(["attention_required", "failed"]);
+/** A library whose Operator's newest start failed or ended needing attention (Core's recorded startup status) says its Operator is down,
+ *  with the recorded reason (status.down), so Work never says it's reading while nothing is. When Core couldn't be read, it says Studio
+ *  couldn't check (status.operatorUnread), never down or reading. A library whose Operator Core doesn't name changes nothing.
+ *  @param {any} daemon @param {any} library libraryOf's, or null @param {string} project */
 export async function withOperatorDown(daemon, library, project) {
   if (!library) return library;
-  const node = await operatorNodeOf(daemon, project).catch(() => null);
-  if ((node?.storedStartupStatus ?? node?.startupStatus) !== "attention_required") return library;
+  const node = await operatorNodeOf(daemon, project).catch(() => ({ unread: true }));
+  if (node?.unread === true) return { ...library, status: { ...library.status, operatorUnread: true } };
+  if (!DOWN_STARTS.has(node?.storedStartupStatus ?? node?.startupStatus)) return library;
   return { ...library, status: { ...library.status, down: { why: downWhy(node) } } };
 }
 
