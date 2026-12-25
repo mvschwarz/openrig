@@ -24,6 +24,10 @@ const CODEX_LAYOUT = /^\d{4}\/\d{2}\/\d{2}\/rollout-[^/]+\.jsonl$/;
 
 // ---- The person's and Claude's words in a session record (the Operator's intake rules, kept the same) ----
 const OPENRIG_SEAT = /OpenRig session identity:|OpenRig-generated identity context|^# Seat rebuild handover/m;
+/** A startup file OpenRig typed after the launch input opens with this line (and the first build's form); only at the very start. */
+const STARTUP_FILE = /^OpenRig startup file(?: \(not a project task\))?: \S/;
+/** OpenRig's own delivery: a message, a notice, a seat's identity or a typed startup file. @param {string} t */
+const openrigDelivery = (t) => /^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t) || STARTUP_FILE.test(t);
 /** The person's own text in a user record: not a tool result, meta, a command or OpenRig's delivery. @param {any} rec */
 export function humanText(rec) {
   if (rec?.type !== "user" || rec.isSidechain === true || rec.isMeta === true) return null;
@@ -32,7 +36,7 @@ export function humanText(rec) {
   if (!text || !text.trim()) return null;
   const t = text.trim();
   if (/^<(command-name|command-message|local-command-stdout|local-command-caveat|system-reminder|pasted_content|task-notification)\b/.test(t)) return null;
-  if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
+  if (openrigDelivery(t)) return null;
   return t;
 }
 /** Claude's own words in an assistant record: its text, never tool calls or thinking. @param {any} rec */
@@ -71,7 +75,7 @@ export function codexHumanText(rec) {
   const text = codexUserText(p);
   if (!text || !text.trim()) return null;
   const t = text.trim();
-  if (/^From: \S+\nTo: /.test(t) || /^\[OpenRig /.test(t) || OPENRIG_SEAT.test(t)) return null;
+  if (openrigDelivery(t)) return null;
   return t;
 }
 /** A Codex user message that's the person's turn but shows no words: an image they sent alone (its blocks, less Codex's labelled context,

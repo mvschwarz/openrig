@@ -99,6 +99,15 @@ export interface ResolvedStartupFile {
   appliesOn: ("fresh_start" | "restore")[];
   /** Optional discriminator; startup artifacts are files only. */
   kind?: "file";
+  /** A line typed ahead of a send_text file's content. The orchestrator sets it on the files it types after the first input, so they
+   *  read as OpenRig's (a conversation view folds them), not as the person's words. */
+  typedHeader?: string;
+}
+
+/** What a send_text startup file types: its header (if any), a blank line, then its content. An empty file types nothing more than
+ *  before: no header-only turn. */
+export function typedStartupText(file: Pick<ResolvedStartupFile, "typedHeader">, content: string): string {
+  return file.typedHeader && content.length ? `${file.typedHeader}\n\n${content}` : content;
 }
 
 // -- Adapter result types --

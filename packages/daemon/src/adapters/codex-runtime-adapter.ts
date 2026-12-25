@@ -25,6 +25,7 @@ import type {
   InstalledResource, ProjectionResult, StartupDeliveryResult, ReadinessResult, ReadinessOptions,
   HarnessLaunchResult,
 } from "../domain/runtime-adapter.js";
+import { typedStartupText } from "../domain/runtime-adapter.js";
 import type { GuidanceChoice } from "../domain/runtime-adapter.js";
 import { recordCodexGuidanceWrite } from "../domain/codex-guidance-budget.js";
 // Type-only — keeps the profile-preflight module's dynamic import lazy for
@@ -1558,7 +1559,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           }
           case "send_text": {
             if (binding.tmuxSession) {
-              const textResult = await this.tmux.sendText(binding.tmuxSession, content);
+              const textResult = await this.tmux.sendText(binding.tmuxSession, typedStartupText(file, content));
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);
               const submitResult = await this.tmux.sendKeys(binding.tmuxSession, ["Enter"]);

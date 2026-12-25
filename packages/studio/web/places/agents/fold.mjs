@@ -15,7 +15,7 @@ const OPENRIG_NOTICE = [/^\s*OpenRig: your [^\n]{1,80} skill has just changed\./
   // Core's watchdog nudge to a parked seat ("You are parked (arbitrated: …) while holding N open obligations…")
   // and its wake notices (a resolved blocker, a fired wake timer), all from OpenRig as the host reads them (its NOTICES, CORE_WAKE), fold too.
   /^\s*You are parked \(arbitrated: [^)\n]{1,80}\) while holding \d+ open obligations?\b/,
-  /^\s*(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation\b/, /^\s*OpenRig: this seat's skills\./, /^\s*OpenRig-generated identity context\b/,
+  /^\s*(?:Blocker qitem-[A-Za-z0-9-]{8,80} resolved; parked qitem qitem-[A-Za-z0-9-]{8,80} is pending|Wake timer fired for parked qitem qitem-[A-Za-z0-9-]{8,80})\. Resume the recorded continuation\b/, /^\s*OpenRig: this seat's skills\./, /^\s*OpenRig-generated identity context\b/, /^\s*OpenRig startup file(?: \(not a project task\))?: \S/,
   /^\s*OpenRig post-compaction turn boundary\./, /^\s*OpenRig (?:automatic compaction preparation|manual compaction)\b/, /^\s*\d+ held messages? (?:was|were) kept for this seat\b/,
   /^\s*OpenRig: new session, with a recap of the earlier one$/];
 /** OpenRig's own checks on stuck work, handed to the agent: Core's stuck sweep and wake escalations.
