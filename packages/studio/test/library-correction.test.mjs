@@ -183,6 +183,16 @@ test("an Operator Studio couldn't check isn't sent to, and the answer says so, n
   assert.equal(c.posts.length, 0, "nothing was sent");
 });
 
+test("a correction for a project after the first 200 in Core's catalog still answers that no Operator was found, as before", async () => {
+  const cfg = library(), c = core(), get = c.daemon.get;
+  const others = Array.from({ length: 200 }, (_, i) => ({ id: `other-${String(i).padStart(3, "0")}`, rigs: [] }));
+  c.daemon.get = async (p) => (p === "/api/scopes/projects" ? { status: 200, body: { projects: [...others, { id: "mine", rigs: ["kernel"] }] } } : get(p));
+  forgetCatalog();
+  const r = await send(cfg, c, { ...LINE, choice: "done" });
+  assert.equal(r.code, 409); assert.equal(r.body.outcome, "noOperator", "trying again wouldn't find it either: never 'try again in a moment'");
+  assert.equal(c.posts.length, 0);
+});
+
 test("the host lets a place create the correction row only in its exact shape", async (t) => {
   const creates = [], results = [];
   const cfg = { port: 0, origins: [], daemon: "http://daemon.invalid", bearer: "", owner: { name: "Owner" }, person: "owner1", people: {}, roots: {}, appsRoot: null, dataDir: null };

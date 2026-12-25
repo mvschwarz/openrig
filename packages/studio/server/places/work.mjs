@@ -185,7 +185,9 @@ const catalog = { at: 0, roots: /** @type {string[]} */ ([]),
    *  association (its rigs null, with rigsError). */
   entries: /** @type {{ id: string, aliases: string[], rigs: string[], rigsUnread?: true }[]} */ ([]),
   /** Core has answered a read with a project list, so entries is what Core listed rather than nothing yet. */
-  read: false, flight: /** @type {Promise<void> | null} */ (null) };
+  read: false,
+  /** Core listed more projects than entries keeps (CATALOG_MAX), so a project missing from entries may still be Core's. */
+  cut: false, flight: /** @type {Promise<void> | null} */ (null) };
 /** @param {any} daemon @param {number} [now] */
 export async function readCatalog(daemon, now = Date.now()) {
   if (now - catalog.at < CATALOG_MS) return;
@@ -196,8 +198,10 @@ export async function readCatalog(daemon, now = Date.now()) {
     if (r?.status === 200 && Array.isArray(r.body?.projects)) {
       catalog.roots = [...new Set(r.body.projects.map((x) => (typeof x?.root === "string" && nodePath.isAbsolute(x.root) && !x.root.includes("\0") ? nodePath.resolve(x.root) : null)).filter(Boolean))].slice(0, CATALOG_MAX);
       const strs = (/** @type {unknown} */ a) => (Array.isArray(a) ? a.filter((v) => typeof v === "string" && v) : []);
-      catalog.entries = r.body.projects.filter((x) => typeof x?.id === "string" && x.id).slice(0, CATALOG_MAX)
+      const listed = r.body.projects.filter((x) => typeof x?.id === "string" && x.id);
+      catalog.entries = listed.slice(0, CATALOG_MAX)
         .map((x) => ({ id: x.id, aliases: strs(x.aliases), rigs: strs(x.rigs), ...(x.rigs === null || typeof x.rigsError === "string" ? { rigsUnread: /** @type {true} */ (true) } : {}) }));
+      catalog.cut = listed.length > CATALOG_MAX;
       catalog.read = true;
     }
     catalog.at = now;   // a failed read waits CATALOG_MS too (its last good list stands), never one retry per Work read
@@ -206,7 +210,7 @@ export async function readCatalog(daemon, now = Date.now()) {
 /** Core's catalog entries as last read (id, aliases, the rigs Core associates with each), for the library's Operator. One read for both. */
 export const catalogEntries = () => catalog.entries;
 /** Tests: forget the catalog. */
-export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.flight = null; };
+export const forgetCatalog = () => { catalog.at = 0; catalog.roots = []; catalog.entries = []; catalog.read = false; catalog.cut = false; catalog.flight = null; };
 
 /** The library's filer: the kernel's Operator (its pod operator, member agent). The person's library lists the kernel under rigs. */
 export const OPERATOR = "operator.agent";
@@ -214,10 +218,11 @@ const OPERATOR_SEAT = /^[^\s@]{1,120}@[^\s@]{1,120}$/;
 /** The library's Operator, as Core's node list gives it: the one `operator.agent` seat of the rig Core's workspace catalog associates
  *  with the library's project (the kernel). null when Core names no rig for it, or not exactly one such seat; `{ unread: true }` when
  *  Core's catalog (with no earlier good copy), the project's rig association, its rig list or one of those rigs' node lists couldn't be
- *  read, or the project has more rigs than one read checks, so whether there is one isn't known.
+ *  read, or the project has more rigs than one read checks, or isn't among the first CATALOG_MAX of a longer catalog, so whether
+ *  there is one isn't known.
  *  `skipUnread` is a correction's lookup, as corrections found the Operator before Work's status did: a rig whose node list can't
  *  be read is passed over, and the one Operator among the rigs that were read is the answer; it's unchecked only when none could
- *  be read. Work's own status never skips one, so it doesn't say down or reading from a partial read.
+ *  be read, and a project past a cut catalog is null. Work's own status never skips one, so it doesn't say down or reading from a partial read.
  *  @param {(p: string) => Promise<any>} get @param {string} project @param {{ skipUnread?: boolean }} [opts] */
 export async function operatorNodeOf(get, project, { skipUnread = false } = {}) {
   // Core's catalog through Work's own read of it (readCatalog: at most every CATALOG_MS, its last good list kept), never a second one.
@@ -225,6 +230,9 @@ export async function operatorNodeOf(get, project, { skipUnread = false } = {}) 
   if (!catalog.read) return { unread: true };
   const list = catalogEntries();
   const entry = list.find((x) => x.id === project) ?? list.find((x) => x.aliases.includes(project));
+  // Work's status: a project missing from a list cut at CATALOG_MAX may be one Core listed further on, so unchecked, never "no Operator".
+  // A correction keeps its earlier answer there (none found), since trying again wouldn't find it either.
+  if (!entry && catalog.cut && !skipUnread) return { unread: true };
   if (entry?.rigsUnread) return { unread: true };
   const rigs = Array.isArray(entry?.rigs) ? entry.rigs.filter((r) => typeof r === "string" && r) : [];
   if (!rigs.length) return null;

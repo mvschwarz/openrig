@@ -147,6 +147,25 @@ test("a catalog answer with no list Studio can read, or a project whose rigs Cor
   assert.equal(crowded.library.status.operatorUnread, true);
 });
 
+test("a project after the first 200 in Core's catalog is unchecked, never \"no Operator\"; missing from a complete catalog, nothing is said", async () => {
+  const cfg = library();
+  const others = (/** @type {number} */ n) => Array.from({ length: n }, (_, i) => ({ id: `other-${String(i).padStart(3, "0")}`, rigs: [] }));
+  const staff = { id: "staff", rigs: ["kernel"] };
+  // Core listed 201 projects and the library's is the 201st: Studio keeps 200, so it can't say this one has no Operator.
+  const cut = await read(cfg, "project=staff&missions=1", DOWN, { catalog: { status: 200, body: { projects: [...others(200), staff] } } });
+  assert.equal(cut.ok, true, cut.why);
+  assert.deepEqual(cut.library.status, { read: 12, total: 48, reading: true, line: "12 of 48 sessions read.", operatorUnread: true });
+  // The 200th is kept and checked.
+  forgetCatalog(); _forgetMissions();
+  const kept = await read(cfg, "project=staff&missions=1", DOWN, { catalog: { status: 200, body: { projects: [...others(199), staff] } } });
+  assert.deepEqual(kept.library.status.down, { why: `readiness check: ${REASON}` });
+  // A complete catalog without the project: Core names no Operator for it, so nothing is said about one.
+  forgetCatalog(); _forgetMissions();
+  const absent = await read(cfg, "project=staff&missions=1", DOWN, { catalog: { status: 200, body: { projects: others(200) } } });
+  assert.equal(absent.ok, true, absent.why);
+  assert.equal("down" in absent.library.status || "operatorUnread" in absent.library.status, false);
+});
+
 test("with no reason recorded, Work still says the Operator is down, and that the reason wasn't recorded", async () => {
   const cfg = library();
   const ms = await read(cfg, "project=staff&missions=1", { startupStatus: "attention_required", storedStartupStatus: "attention_required", latestError: null, startupError: null, latestErrorStage: null });
