@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
-import { ExecRunEvents } from "../src/domain/exec-run-events.js";
+import { EXEC_RUN_MAX_SEQ, ExecRunEvents } from "../src/domain/exec-run-events.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { execRunRoutes } from "../src/routes/exec-runs.js";
@@ -643,6 +643,28 @@ describe("exec run events: one outcome, last, whatever order batches come in", (
     expect(f.db.prepare("SELECT ended_at FROM exec_runs WHERE run_id = 'run-a'").get()).toEqual({ ended_at: null });
   });
 
+  for (const first of ["event", "outcome"] as const) {
+    it(`an event and the outcome with one number, the ${first} first: the outcome is kept, and the run has ended`, async () => {
+      const f = fixture(); await f.claimed("qitem-a");
+      const both = [update(2), outcome(2)];
+      await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), ...(first === "event" ? both : both.reverse())] });
+      expect(await served(f)).toEqual(["1 run.state", "2 completed"]);
+      expect(f.events.outcomeSeq("run-a")).toBe(2);
+    });
+  }
+
+  it("refuses numbers past the ceiling, and a run that reached it still gets its ending from the daemon", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const past = EXEC_RUN_MAX_SEQ + 1;
+    for (const body of [{ events: [update(past)] }, { events: [], lost: [{ fromSeq: 1, toSeq: past }] }, { events: [], lost: [{ fromSeq: 1, toSeq: Number.MAX_SAFE_INTEGER }] }]) {
+      const refused = await f.post("run-a", { qitemId: "qitem-a", ...body });
+      expect([refused.status, await refused.json()]).toMatchObject([400, { code: "invalid_batch" }]);
+    }
+    expect((await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started")], lost: [{ fromSeq: 2, toSeq: EXEC_RUN_MAX_SEQ }] })).status).toBe(200);
+    f.repo.unclaim("qitem-a", SEAT, "test");
+    expect(await served(f)).toEqual(["1 run.state", `gap 2-${past} not-received`, `${past + 1} unknown`]);
+  });
+
   it("answers a retry of the batch that ended the run as taken, and changes nothing", async () => {
     const f = fixture(); await f.claimed("qitem-a");
     const last = { qitemId: "qitem-a", events: [state(1, "started"), outcome(3)], lost: [{ fromSeq: 2, toSeq: 2 }] };
@@ -659,38 +681,66 @@ describe("exec run events: one outcome, last, whatever order batches come in", (
     expect(await served(f)).toEqual(["1 run.state", "gap 2-3 not-received", "4 session.update", "gap 5-5 not-received", "6 unknown"]);
   });
 
-  it("holds in any order of events, outcomes and lost ranges: one outcome, last, every number told once, and no more gaps than kept events and one", async () => {
+  it("holds in any order of events, outcomes and lost ranges: one outcome, last, every number told once and with its reason, and no more gaps than kept events and one", async () => {
     // A small repeatable generator, so a failure names its seed.
     const random = (seed: number) => () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    let endedRuns = 0, sharedNumbers = 0;
     for (let seed = 1; seed <= 60; seed++) {
       const next = random(seed), pick = (n: number) => 1 + Math.floor(next() * n);
       const f = fixture({ maxEvents: 6 }); await f.claimed("qitem-a");
       let ended: number | null = null;
-      for (let batch = 0; batch < 40; batch++) {
-        const seq = pick(60);
-        const kind = next();
-        const events = kind < 0.08 ? [outcome(seq, `o${batch}`)] : kind < 0.8 ? [kind < 0.5 ? update(seq) : state(seq, "running")] : [];
-        const lost = kind >= 0.8 ? [{ fromSeq: seq, toSeq: seq + pick(3) - 1 }] : [];
-        await f.post("run-a", { qitemId: "qitem-a", events, lost });
+      let items: ReturnType<typeof f.events.replay> = [];
+      const range = (item: (typeof items)[number]) => item.kind === "event" ? [item.event.seq, item.event.seq] as const : [item.gap.fromSeq, item.gap.toSeq] as const;
+      // Every number the run ever kept, by this test's own account: what a gap's reason is checked against.
+      const everKept = new Set<number>();
+      for (let batch = 0; batch < 25; batch++) {
+        const seqs = Array.from({ length: pick(4) }, () => pick(8 + batch * 3));
+        const events: Array<{ seq: number; type: string; at: string; data: Record<string, unknown> }> =
+          seqs.map((seq) => next() < 0.5 ? update(seq) : state(seq, "running"));
+        if (next() < 0.15) {
+          // An outcome among them, half the time with the number of one of them.
+          const shared = next() < 0.5;
+          events.splice(pick(events.length + 1) - 1, 0, outcome(shared ? seqs[0]! : Math.max(...seqs) + pick(3), `o${batch}`));
+          if (shared) sharedNumbers += 1;
+        }
+        const from = pick(8 + batch * 3);
+        const lost = next() < 0.2 ? [{ fromSeq: from, toSeq: from + pick(3) - 1 }] : [];
+        const toldBefore = items.map(range);
+        const response = await f.post("run-a", { qitemId: "qitem-a", events, lost });
+        if (response.status === 200 && ended === null) {
+          const end = Math.min(...events.filter((e) => e.type === "run.outcome").map((e) => e.seq));
+          for (const { seq } of events) if (seq <= end && !toldBefore.some(([a, b]) => seq >= a && seq <= b)) everKept.add(seq);
+        }
         const at = f.events.outcomeSeq("run-a");
         if (ended !== null) expect(at, `seed ${seed}`).toBe(ended);
+        else if (at !== null) endedRuns += 1;
         ended = at;
-        const items = f.events.replay("run-a", 0);
+        // Retention counts from here, so it's set with the outcome and never without it.
+        const { ended_at } = f.db.prepare("SELECT ended_at FROM exec_runs WHERE run_id = 'run-a'").get() as { ended_at: string | null };
+        expect(ended_at !== null, `seed ${seed}`).toBe(ended !== null);
+        items = f.events.replay("run-a", 0);
         const outcomes = items.filter((i) => i.kind === "event" && i.event.type === "run.outcome");
-        const gaps = items.filter((i) => i.kind === "gap").length;
+        const gaps = items.flatMap((i) => i.kind === "gap" ? [i.gap] : []);
         expect(outcomes.length, `seed ${seed}`).toBeLessThanOrEqual(1);
-        expect(gaps, `seed ${seed}`).toBeLessThanOrEqual(items.length - gaps + 1);
+        expect(gaps.length, `seed ${seed}`).toBeLessThanOrEqual(items.length - gaps.length + 1);
+        for (const gap of gaps) {
+          const numbers = Array.from({ length: gap.toSeq - gap.fromSeq + 1 }, (_, i) => gap.fromSeq + i);
+          const trimmed = numbers.filter((n) => everKept.has(n)).length;
+          expect(gap.reason, `seed ${seed}, batch ${batch}, ${gap.fromSeq}-${gap.toSeq}`).toBe(trimmed === 0 ? "not-received" : trimmed === numbers.length ? "trimmed" : "mixed");
+        }
         // In order, and no number told twice; once ended, every number up to the outcome is told.
         let told = 0;
-        for (const item of items) {
-          const [from, to] = item.kind === "event" ? [item.event.seq, item.event.seq] : [item.gap.fromSeq, item.gap.toSeq];
-          expect(from, `seed ${seed}`).toBeGreaterThan(told);
-          if (ended !== null) expect(from, `seed ${seed}`).toBe(told + 1);
-          told = to;
+        for (const [first, last] of items.map(range)) {
+          expect(first, `seed ${seed}`).toBeGreaterThan(told);
+          if (ended !== null) expect(first, `seed ${seed}`).toBe(told + 1);
+          told = last;
         }
         if (ended !== null) expect(told, `seed ${seed}`).toBe(ended);
       }
     }
+    // The orders did meet what they're for.
+    expect(endedRuns).toBeGreaterThan(10);
+    expect(sharedNumbers).toBeGreaterThan(10);
   });
 });
 
@@ -709,12 +759,31 @@ describe("exec run events: gap records stay bounded", () => {
     expect(gaps(f)[0]).toEqual({ from_seq: 1, to_seq: 901, reason: "trimmed" });
   });
 
-  it("a trimmed event joins the gap on either side, and one that joins a not-received gap reads trimmed", async () => {
+  it("a trimmed event joins the gap on either side; joined with a lost one it reads mixed, and stays so", async () => {
     const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
     await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(4)], lost: [{ fromSeq: 3, toSeq: 3 }] });
     expect(gaps(f)).toEqual([{ from_seq: 3, to_seq: 3, reason: "not-received" }]);
     await f.post("run-a", { qitemId: "qitem-a", events: [state(5, "running"), state(6, "running")] });
-    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 4, reason: "trimmed" }]);
+    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 4, reason: "mixed" }]);
+    // Over the bound again: 7, then 1, which joins the mixed gap.
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(7), state(8, "running")] });
+    expect(gaps(f)).toEqual([{ from_seq: 1, to_seq: 4, reason: "mixed" }, { from_seq: 7, to_seq: 7, reason: "trimmed" }]);
+  });
+
+  it("numbers never told, between two trimmed events, count as not received", async () => {
+    const f = fixture({ maxEvents: 3 }); await f.claimed("qitem-a");
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(5)] });
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(6, "running"), state(7, "running")] });
+    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 5, reason: "mixed" }]);
+  });
+
+  it("events trimmed together, with trimmed gaps between them, are one trimmed gap: nothing was lost", async () => {
+    const f = fixture({ maxEvents: 5 }); await f.claimed("qitem-a");
+    // 2 and 4 go first, each a gap of its own; then 1, 3 and 5 at once.
+    await f.post("run-a", { qitemId: "qitem-a", events: [ask(1), update(2), ask(3), update(4), ask(5), ask(6), ask(7)] });
+    expect(gaps(f)).toEqual([{ from_seq: 2, to_seq: 2, reason: "trimmed" }, { from_seq: 4, to_seq: 4, reason: "trimmed" }]);
+    await f.post("run-a", { qitemId: "qitem-a", events: [ask(8), ask(9), ask(10)] });
+    expect(gaps(f)).toEqual([{ from_seq: 1, to_seq: 5, reason: "trimmed" }]);
   });
 
   it("lost ranges reported one at a time join, with no kept event between them", async () => {

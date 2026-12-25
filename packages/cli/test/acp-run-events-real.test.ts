@@ -13,7 +13,7 @@ import { ExecRunEvents } from "../../daemon/src/domain/exec-run-events.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
 import { execRunRoutes } from "../../daemon/src/routes/exec-runs.js";
 import { DaemonClient } from "../src/client.js";
-import { daemonAcpQueue } from "../src/commands/acp.js";
+import { daemonAcpQueue, daemonRunEvents } from "../src/commands/acp.js";
 import { runAcpAssignment } from "../src/acp/connector.js";
 import { runOutcome } from "../src/acp/run-events.js";
 
@@ -25,6 +25,9 @@ let repo: QueueRepository;
 let server: any;
 let port = 0;
 let dir = "";
+/** The daemon answers no run report, as one that is restarting. */
+let away = false;
+let turnedAway = 0;
 const url = () => `http://127.0.0.1:${port}`;
 
 beforeAll(async () => {
@@ -33,6 +36,11 @@ beforeAll(async () => {
   repo = new QueueRepository(db, bus, { validateRig: () => true });
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); await next(); });
+  app.use("/api/exec/*", async (c, next) => {
+    if (!away) return next();
+    turnedAway += 1;
+    return c.json({ error: "away" }, 503);
+  });
   app.route("/api/queue", queueRoutes());
   app.route("/api/exec", execRunRoutes({ events: new ExecRunEvents(db, repo) }));
   await new Promise<void>((resolve) => { server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (info: { port: number }) => { port = info.port; resolve(); }); });
@@ -102,4 +110,32 @@ describe("a run's events, from the real connector to the real daemon and back", 
       expect(replayed[7]!.data).toMatchObject({ runId, outcome: "completed", stopReason: "end_turn", at: expect.any(String) });
     } finally { vi.unstubAllEnvs(); }
   });
+
+  it("a loss while the daemon was away stays told once a long run is trimmed around it", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", SEAT);
+    try {
+      const task = "qitem-run-events-loss", runId = `acp-events-loss-${process.pid}`;
+      await repo.create({ qitemId: task, sourceSession: "reviewer@studio", destinationSession: SEAT, body: "a long run", nudge: false });
+      repo.claim({ qitemId: task, destinationSession: SEAT });
+      const events = daemonRunEvents(new DaemonClient(url()), runId, task);
+      const updates = (count: number) => { for (let i = 0; i < count; i++) events.emit("session.update", { sessionId: "s", update: { i } }); };
+      const taken = (seq: number) => expect.poll(() => (db.prepare("SELECT last_seq FROM exec_runs WHERE run_id = ?").get(runId) as { last_seq: number } | undefined)?.last_seq,
+        { timeout: 10_000 }).toBe(seq);
+      const gaps = () => db.prepare("SELECT from_seq, to_seq, reason FROM exec_run_gaps WHERE run_id = ?").all(runId);
+      events.ready();
+      updates(50); await taken(50);
+      // The connector keeps 1,000 while the daemon is away, so the oldest 200 of these are lost.
+      away = true; updates(1_200);
+      await expect.poll(() => turnedAway).toBe(1);
+      away = false;
+      await taken(1_250);
+      expect(gaps()).toEqual([{ from_seq: 51, to_seq: 250, reason: "not-received" }]);
+      // Past 5,000 kept events the oldest go, on both sides of the loss.
+      for (let sent = 1_250; sent < 5_350; sent += 820) { updates(820); await taken(sent + 820); }
+      events.emit("run.outcome", { outcome: "completed" });
+      await events.close();
+      const [first] = await frames(await fetch(`${url()}/api/exec/runs/${runId}/events`), 1);
+      expect(first).toMatchObject({ event: "gap", data: { runId, fromSeq: 1, toSeq: 351, reason: "mixed" } });
+    } finally { away = false; vi.unstubAllEnvs(); }
+  }, 60_000);
 });

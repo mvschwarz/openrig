@@ -227,10 +227,14 @@ server-sent events. An app reads the same stream through its app credential ([Co
   - `trimmed`: dropped by the run's bound (below);
   - `not-received`: they never arrived: the connector's buffer overflowed while the daemon was away, the daemon refused
     them because the run's row was claimed again or released, or the run ended without them;
+  - `mixed`: some were dropped by the run's bound and some never arrived;
   - `erased`: the run's row was erased. A stream open on it ends with this gap, and a new one sends it and ends.
 
-  Between two kept events there's at most one gap: missing numbers next to each other are joined, and a joined gap says
-  `trimmed` if any of it was.
+  Between two kept events there's at most one gap: missing numbers next to each other are joined. A joined gap keeps the
+  reason they share, and says `mixed` when they don't, so a loss never reads as `trimmed` alone.
+
+  A connector never skips a number. If one did, a reader already past it wouldn't hear of it: it's a gap only for those
+  who read from before it, once the run ends or a gap next to it is recorded.
 - The stream ends after `run.outcome`. A plain `EventSource` reconnects after a close, so close it yourself on
   `run.outcome`; a reconnect from there gets nothing and ends again. A run never seen is 404 with no content.
 - **A connector that's gone** (killed, or crashed) reports no outcome. The daemon ends its run once the run's row
@@ -249,14 +253,14 @@ server-sent events. An app reads the same stream through its app credential ([Co
   3. its permission history (`permission.requested`, `permission.answered`).
 
   The `run.outcome` is never removed, and a run has one at most: its last event.
-  - The first one the daemon takes ends the run. Any number before it that never arrived is a `not-received` gap from
-    then on, so nothing more is stored, whatever its number. A batch with a number after it is refused (`run_ended`); in
-    the batch that carries the outcome, anything numbered after it is dropped.
+  - The first one the daemon takes ends the run. Any number before it that never arrived is in a gap from then on, as
+    `not-received`, so nothing more is stored, whatever its number. A batch with a number after it is refused
+    (`run_ended`); in the batch that carries the outcome, anything else with its number or a later one is dropped.
   - An outcome numbered before an event or gap the run already has is refused (`outcome_not_last`), so it can't hide
     what's kept. The run stays open.
 
-  Every removed range is reported in place as a `trimmed` gap. A run never has more gaps than kept events and one, so
-  its gap records stay bounded too.
+  Every removed range is reported in place, in a `trimmed` or `mixed` gap. A run never has more gaps than kept events
+  and one, so its gap records stay bounded too.
 - **By age:** a run's events are removed `retention.exec_run_events_days` days after the run ends, at its `run.outcome`
   (the connector's, or the daemon's for a run whose connector is gone). The default is 30. Set it to `0` to keep them.
   The daily retention sweep removes them. A run that hasn't ended is kept, however quiet, since its row still holds the
@@ -271,8 +275,9 @@ server-sent events. An app reads the same stream through its app credential ([Co
 **How the connector reports:** it sends batches to `POST /api/exec/runs/<runId>/events` with the seat's own client,
 once the run holds its row. The daemon accepts them only from the seat holding the run's row, and only while the claim
 the run started under stands. A seat's runtime switch keeps that claim. While the daemon is away the connector keeps
-up to 1,000 events and tries again; whatever it has to drop is reported as `not-received`, never skipped silently. At
-the run's end it waits a few seconds at most for what's left, so a run never hangs on its report.
+up to 1,000 events and tries again; whatever it has to drop is reported as `not-received`, never skipped silently
+(`mixed`, once events next to it are trimmed). At the run's end it waits a few seconds at most for what's left, so a run
+never hangs on its report. An event's number can be 1,000,000,000 at most.
 
 ## Limits
 
