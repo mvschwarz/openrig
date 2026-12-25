@@ -197,6 +197,10 @@ gives one (your door's name for it, which your tunnel brings to the slot's port)
 the owner's Tailscale Serve address for its port. From one of your `origins` with none of those, Apps says that previews
 open only on the computer that runs them.
 
+A slot passes the app's own request on as it came: `Authorization` and every header it doesn't name reach the dev server.
+So don't put a proxy that adds a credential (a sign-in header, a token) in front of a slot's origin: the preview's app, which
+is your team's code, would receive it.
+
 ### The local socket and the agent port
 
 Agents and scripts running on this computer have no sign-in of their own. Behind a door, two listeners let them reach Studio
