@@ -268,65 +268,67 @@ gets from Codex's own configuration instead; a fork's only workspace folder is
 its working folder. A Codex profile that Codex won't fork with is refused before
 launch in Codex's words; nothing else is refused for being unverifiable.
 
-### ClaudeCodeAdapter (`claude-code-adapter.ts:55`)
+### ClaudeCodeAdapter (`claude-code-adapter.ts:164`)
 
-- `readonly runtime = "claude-code"` (`:56`).
+- `readonly runtime = "claude-code"` (`:165`).
 - **Projects** to `.claude/` targets: guidance managed blocks →
-  `<cwd>/CLAUDE.md` by default (`:194`, `:501`; default at
+  `<cwd>/CLAUDE.md` by default (`:1537–1538`, `:435–436`; default at
   `domain/managed-blocks.ts:17`, and the rig may select `CLAUDE.local.md`
   instead with `managed_blocks: { claude-code: <file> }`,
   `managed-blocks.ts:15`); `skill_install` and skill resources → the seat's
   skill root, `binding.seatSkillsRoot`, which is the `skills/` folder of the
   seat's generated plugin in its own storage
-  (`domain/startup-orchestrator.ts:353–369`), or
-  `<cwd>/.claude/skills/<name>/` for a seat without one (`:215–216`,
-  `:849`); subagents → `.claude/agents`, plugins →
+  (`domain/startup-orchestrator.ts:589–591`), or
+  `<cwd>/.claude/skills/<name>/` for a seat without one (`:444`,
+  `:1657`); subagents → `.claude/agents`, plugins →
   `.claude/plugins/<id>` (only plugins that apply to Claude), runtime
-  resources → `.claude/extensions/<id>` (`:584–586`); settings fragments
-  merged into `.claude/settings.local.json` (`:594`) and MCP fragments into
-  `<cwd>/.mcp.json` (`:597`).
+  resources → `.claude/extensions/<id>` (`:1659–1661`); settings fragments
+  merged into `.claude/settings.local.json` and MCP fragments into
+  `<cwd>/.mcp.json` (`claudeFragmentTarget`, `:2073–2074`).
 - **Launches**: fresh = `claude <posture> --session-id <generatedId> --name
-  <name>` (`:329`); resume = `claude <posture> --resume <token> --name <name>`
-  (`:328`); fork = `claude <posture> --resume <parentId> --fork-session
+  <name>` (`:755`); resume = `claude <posture> --resume <token> --name <name>`
+  (`:754`); fork = `claude <posture> --resume <parentId> --fork-session
   --session-id <generatedId> --name <seat>`, which needs Claude Code 2.0.73 or
   later. `<posture>` is the flag above plus any non-interruptive,
   kernel operational or team default argument. Each command may carry a `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`
-  env prefix (`yolo-mode.ts:101–103`; on by default, off with
+  env prefix (`yolo-mode.ts:118–121`; on by default, off with
   `OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN=0`), a `--model <model>` argument
-  (`:275`) and `--effort <effort>` (`:277`). A fresh launch and a fork both
+  (`:672`) and `--effort <effort>` (`:674`). A fresh launch and a fork both
   return the generated `--session-id` as their `claude_id` token, so a forked
   seat's process names its own conversation and strict proof can verify it.
   Neither reads Claude's session files back.
 - **Managed launch.** When the binding selects a native permission mode, the
   command comes from `ClaudeManagedLaunch.prepare()`
-  (`domain/claude-managed-launch.ts:97`), which resolves `claude` on the
+  (`domain/claude-managed-launch.ts:452`), which resolves `claude` on the
   managed `PATH`, validates the mode against `claude --help` (5-second limit),
-  and launches through `/usr/bin/env -i` with only the seat's environment
-  (`PATH`, `HOME`, an optional `CLAUDE_CONFIG_DIR`, the OpenRig seat identity
-  and forwarded keys).
+  and on POSIX launches through `/usr/bin/env` with every other variable unset
+  (`:594–605`), keeping only the seat's environment (`PATH`, `HOME`, an
+  optional `CLAUDE_CONFIG_DIR`, the OpenRig seat identity and forwarded keys)
+  and the pane's terminal, session and proxy/CA variables.
 - **Managed bootstrap.** Before delivery the adapter marks the seat's working
   directory as trusted and onboarding as completed in Claude's state file,
-  writing only when a flag is missing (`provisionManagedBootstrap`, `:1364`).
+  writing only when a flag is missing (`provisionManagedBootstrap`, `:1758`).
   It writes no permission settings. The Codex adapter also trusts the
   workspace, but not only when a flag is missing: every Codex
-  `deliverStartup` with a working directory (`codex-runtime-adapter.ts:983`,
-  through `ensureManagedBootstrap`, `:1618`) rewrites `config.toml` with
+  `deliverStartup` with a working directory (`codex-runtime-adapter.ts:1522`,
+  through `ensureManagedBootstrap`, `:2616`) rewrites `config.toml` with
   `trust_level = "trusted"` under `[projects."<path>"]` for the workspace
-  path and its real path (`provisionWorkspaceTrust`, `:1908`). An existing
-  `trust_level` there is replaced (`upsertCodexProjectTrust`, `:2307`); a
+  path and its real path (`provisionWorkspaceTrust`, `:2999`). An existing
+  `trust_level` there is replaced (`upsertCodexProjectTrust`, `:3465`); a
   project the file already defines another way (an inline table or dotted
   keys) is left as it is.
-- **Readiness** (`checkReady`, `:356`): verifies tmux session alive (`:361`),
+- **Readiness** (`checkReady`, `:932`): verifies tmux session alive (`:937`),
   captures the pane command and 40 pane lines, and assesses them with
-  `assessNativeResumeProbe` (§3) through `assessManagedProbe` (called `:368`,
-  defined `:386`); ready only when probe `status === "resumed"`. The
-  resume-launch verification loop `verifyResumeLaunch` (`:420`) retries up to
-  **16 attempts** (`:422`), failing loudly with `recovery: "retry_fresh"` on
-  `no_conversation_found` (`:429–434`) and with `recovery:
+  `assessNativeResumeProbe` (§3) through `assessManagedProbe` (called `:952`,
+  defined `:1097`); ready only when probe `status === "resumed"`. The
+  resume-launch verification loop `verifyResumeLaunch` (`:1236`) polls a
+  **16-attempt** quick window (`:1243`), extended to the readiness timeout
+  while a boot is still in progress (`:1382`), failing loudly with `recovery:
+  "retry_fresh"` on `no_conversation_found` (`:1277–1286`) and with `recovery:
   "attention_required"` plus pane evidence on an `attention_required` probe
-  (`:444–450`) — the adapter never relaunches on its own.
-- **Fresh in-place handover readiness.** `assessFreshInPlaceProbe` qualifies an
-  otherwise ready history probe only for the matching fresh launch, binding and
+  (`:1302–1310`) — the adapter never relaunches on its own.
+- **In-place handover readiness.** `assessInPlaceProbe` (`:1052`) qualifies an
+  otherwise ready history probe only for the matching in-place launch (fresh or fork), binding and
   launch generation. The current pane must show a prompt, and `assessManagedProbe`
   must confirm the new launch's exact session token in the same foreground process
   across two observations, with the pane and launch still current. It reuses the
@@ -337,7 +339,7 @@ launch in Codex's words; nothing else is refused for being unverifiable.
   gates keep their specific results. The handover waits within its existing
   readiness budget before sending the context packet.
 
-  The fresh path requires the last `❯` prompt to sit inside Claude's complete
+  The in-place path requires the last `❯` prompt to sit inside Claude's complete
   input frame: its top rule directly above the prompt and a bottom rule below.
   A shell's echoed launch command cannot borrow an earlier header or input
   frame, even when the matching Claude process is already running. A header
@@ -354,31 +356,32 @@ launch in Codex's words; nothing else is refused for being unverifiable.
   clock. Readiness and the later packet-submission receipt remain separate checks;
   these tests do not run a live Claude account.
 
-### CodexRuntimeAdapter (`codex-runtime-adapter.ts:65`)
+### CodexRuntimeAdapter (`codex-runtime-adapter.ts:260`)
 
-- `readonly runtime = "codex"` (`:66`).
-- **Projects** to `.agents/` targets: `guidance_merge` → `<cwd>/AGENTS.md`
-  (`:309`, `:576`); `skill_install` and skill resources → the seat's skill
-  root, `binding.seatSkillsRoot`, which is the `skills/` folder beside the
-  seat's catalog in its own storage
-  (`domain/startup-orchestrator.ts:360–369`), or
-  `<cwd>/.agents/skills/<name>/` for a seat without one (`:563–564`,
-  `:1060`); plugins go to `.codex/plugins/<id>` (`:1063`).
+- `readonly runtime = "codex"` (`:261`).
+- **Projects** to `.agents/` targets: `guidance_merge` → `<cwd>/AGENTS.md`,
+  or into the launch's developer instructions when the launch chose them
+  (`placeGuidance`, `:2801`; called `:2632`, `:1539`); `skill_install` and
+  skill resources → the seat's skill root, `binding.seatSkillsRoot`, which is
+  the `skills/` folder beside the seat's catalog in its own storage
+  (`domain/startup-orchestrator.ts:599–600`), or
+  `<cwd>/.agents/skills/<name>/` for a seat without one (`:1544`,
+  `:2758`); plugins go to `.codex/plugins/<id>` (`:2761`).
 - **Launches/resumes**: fresh = `codex[ --no-daemon]<posture>[<network>] -C
-  <cwd> …` (`:442`), then capture a fresh thread id (`:460`); resume is built
-  by `buildCodexResumeCore` (`:441`) as `codex<daemon><posture> resume
-  [<queueStateDirArg>] <token>` (`native-resume-probe.ts:81`); fork =
-  `codex<posture> fork<queueStateDirArg> <parentId>` (`:411`). `--no-daemon`
-  (`:389`) comes first, and only when `codex --help` lists it
+  <cwd> …` (`:1773`), then capture a fresh thread id (`:1800`); resume is built
+  by `buildCodexResumeCore` (`:2286`) as `codex<daemon><posture> resume
+  <token>[ <queueStateDirArg>] -C <cwd> …` (`native-resume-probe.ts:426`); fork =
+  `codex<daemon><posture> fork<queueStateDirArg> <parentId> -C <cwd> …` (`:1721`). `--no-daemon`
+  (`:2099`) comes first, and only when `codex --help` lists it
   (`domain/codex-daemon-support.ts`; an unreadable answer refuses the launch).
-  `-m <model>` (`:356`) and `-c 'model_reasoning_effort="<effort>"'`
-  (`:358`) are added when selected. With a thread id it returns `{ ok: true,
-  resumeToken: threadId, resumeType: "codex_id" }` (`:428`, `:457`, `:463`); a
+  `-m <model>` (`:1944`) and `-c 'model_reasoning_effort="<effort>"'`
+  (`:1946`) are added when selected. With a thread id it returns `{ ok: true,
+  resumeToken: threadId, resumeType: "codex_id" }` (`:1763`, `:1796`, `:1806`); a
   fresh launch whose thread id is not captured returns `{ ok: true }` with its
-  applied launch but no token (`:466`). Every Codex launch, fresh, fork or resume,
+  applied launch but no token (`:1809`). Every Codex launch, fresh, fork or resume,
   also carries `-c check_for_update_on_startup=false`, so a managed seat leaves Codex
-  upgrades to the operator (`kernel-authority.ts:60`, added to the posture at
-  `codex-runtime-adapter.ts:363`). When a config file Codex loads for the seat (its home's, the
+  upgrades to the operator (`kernel-authority.ts:119`, added to the posture at
+  `codex-runtime-adapter.ts:1997`). When a config file Codex loads for the seat (the system's, its home's, the
   selected profile's, a project's or the managed one) names the person's conversation plugin, the posture also carries
   `-c plugins.openrig@openrig-app.enabled=false` (`conversationPluginOff`; restore's resume
   reaches it through `CodexResumeOptions.conversationPluginOff`), so the seat neither loads it
@@ -388,10 +391,10 @@ launch in Codex's words; nothing else is refused for being unverifiable.
 - **Network default.** On the plain `-s workspace-write` floor,
   `domain/codex-network-default.ts` asks a one-shot `codex app-server` for the
   effective configuration; when it allows it, the launch adds
-  `-c sandbox_workspace_write.network_access=true` (`:19`). Otherwise it adds
+  `-c sandbox_workspace_write.network_access=true` (`:24`). Otherwise it adds
   nothing.
 - Refuses `resumeToken` + `forkSource` together with a clear error
-  (`:350–351`) — honors the mutual-exclusivity contract.
+  (`:1668–1669`) — honors the mutual-exclusivity contract.
 
 ### TerminalAdapter (`terminal-adapter.ts:19`)
 
@@ -401,26 +404,26 @@ launch in Codex's words; nothing else is refused for being unverifiable.
   `launchHarness` (`:34`) that returns `{ ok: true }`, and a `checkReady` that
   returns ready unconditionally (`:47–48`). Used for infrastructure nodes. A
   terminal node cannot fork: `launchHarness` refuses a `forkSource` with a
-  clear error (`:38–42`), as the runtime-adapter docstring requires of
-  adapters without fork (`runtime-adapter.ts:129–130`).
+  clear error (`:38–43`), as the runtime-adapter docstring requires of
+  adapters without fork (`runtime-adapter.ts:273–276`).
 
 ### Pi, Oh My Pi and stub adapters
 
-- `PiRuntimeAdapter` (`pi-runtime-adapter.ts:64`), `runtime` `"pi"` (`:65`).
+- `PiRuntimeAdapter` (`pi-runtime-adapter.ts:89`), `runtime` `"pi"` (`:90`).
 - `OmpRuntimeAdapter` (`omp-runtime-adapter.ts:7`) extends it with
   `runtime = "omp"` (`:8`).
 - `OmpTuiRuntimeAdapter` (`omp-tui-runtime-adapter.ts`) launches the stock OMP terminal UI for members declaring `runtime: omp-tui`.
-- `StubRuntimeAdapter` (`stub-runtime-adapter.ts:69`), `runtime` defaulting to
-  `"stub"` (`:81`).
+- `StubRuntimeAdapter` (`stub-runtime-adapter.ts:73`), `runtime` defaulting to
+  `"stub"` (`:87`).
 
 Pi and stub launch an OpenRig runner inside the seat's tmux pane (header
-comments `pi-runtime-adapter.ts:1–10`, `stub-runtime-adapter.ts:1–14`). Pi
+comments `pi-runtime-adapter.ts:5–14`, `stub-runtime-adapter.ts:1–14`). Pi
 and Oh My Pi support fork and report `pi_session_file` or `omp_session_file`
 resume tokens; the stub refuses fork and reports `stub_session`.
 
-`createDaemon` constructs the adapters (`startup.ts:778`, `:779`, `:782`,
-`:783`, `:788`) and creates the terminal adapter inline in the runtime adapter
-maps (`startup.ts:989`, `:1259`); see `daemon-core.md` §4 "Startup sequence".
+`createDaemon` constructs the adapters (`startup.ts:1438`, `:1440`, `:1459`,
+`:1460`, `:1461`, `:1473`) and creates the terminal adapter inline in the runtime adapter
+maps (`startup.ts:1663`, `:1762`); see `daemon-core.md` §4 "Startup sequence".
 
 ### Terminal providers
 
