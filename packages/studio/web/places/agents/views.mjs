@@ -684,8 +684,9 @@ export function sizeWords(/** @type {number} */ b) {
 const whenWords = (/** @type {string} */ iso) => { const d = new Date(iso); return d.toDateString() === new Date().toDateString() ? hhmm(iso) : dayMonth(d); };
 const tile = (/** @type {string} */ label, /** @type {any} */ value, /** @type {any} */ sub = nothing, /** @type {any} */ extra = nothing, /** @type {string} */ span = VWORDS.live) =>
   html`<div class="or-metric plain" data-metric=${label}><div class="or-metric-head">${label}<span class="or-metric-span">${span}</span></div><div class="or-metric-figure"><span class="or-metric-value">${value}</span>${sub === nothing ? nothing : html`<span class="or-metric-sub">${sub}</span>`}</div>${extra}</div>`;
-const noFigure = (/** @type {string} */ label, /** @type {string} */ words, /** @type {string} */ span = VWORDS.live) =>
-  html`<div class="or-metric unreported" data-metric=${label} data-reported="false"><div class="or-metric-head">${label}<span class="or-metric-span">${span}</span></div><div class="or-metric-figure"><span class="or-metric-none">${words}</span></div></div>`;
+// No figure, so nothing is live: no "live" over "Not reported" (a kept read, a machine that didn't answer, one still reading).
+const noFigure = (/** @type {string} */ label, /** @type {string} */ words, /** @type {string} */ span = "") =>
+  html`<div class="or-metric unreported" data-metric=${label} data-reported="false"><div class="or-metric-head">${label}${span ? html`<span class="or-metric-span">${span}</span>` : nothing}</div><div class="or-metric-figure"><span class="or-metric-none">${words}</span></div></div>`;
 /**
  * The three tiles for a machine location, from the page's read (undefined: reading; { ok: false }: it didn't answer; { ok, resources }).
  * Null is never shown as 0. samples: the CPU percents Studio kept while this page was open (the sparkline, only with two or more).
