@@ -45,3 +45,7 @@ test("two people: the configured person is the viewer; with none chosen, nobody 
 test("no one registered: this machine's one person is every person request's", async (t) => {
   assert.deepEqual((await liveOpen(t, { humans: [] })).viewer, { known: true, everyone: true });
 });
+
+test("a configured person nobody registered: still this machine's one person", async (t) => {
+  assert.deepEqual((await liveOpen(t, { humans: [], person: "pat" })).viewer, { known: true, everyone: true });
+});

@@ -115,7 +115,7 @@ test("waiting on you is the viewer's own: another person's request reads by name
   const asRosa = worthALook({ requests }, NOW, null, [], { who: rosa });
   assert.equal(asRosa[0].id, "a"); assert.equal(asRosa[0].you, true); assert.match(text(asRosa[0]), /^maker needs you: “Which logo\?” · /);
   const maya = asRosa.find((l) => l.id === "b");
-  assert.ok(maya && !maya.you, "Maya's request still shows: shared team work"); assert.match(text(maya), /^lead needs Maya: “Pick a date” · /);
+  assert.ok(maya && !maya.you, "Maya's request still shows: shared team work"); assert.equal(maya.answer, true, "and any teammate can answer it"); assert.match(text(maya), /^lead needs Maya: “Pick a date” · /);
   assert.deepEqual(waitingCount(requests, rosa), { open: 3, n: 1, words: "waiting on you" });
   // Maya looking at the same requests: the other way round, the same items.
   const asMaya = worthALook({ requests }, NOW, null, [], { who: liveWho({ known: true, address: "maya@external" }, people) });
@@ -143,4 +143,24 @@ test("the page without a viewer says waiting on a person, never you", async () =
     await liveMain(el, { api, href: () => "/" }, ac.signal, { win: {}, now: () => NOW });
     assert.match(el.innerHTML, /1 open · 1 waiting on a person/); assert.doesNotMatch(el.innerHTML, /needs you/);
   } finally { ac.abort(); }
+});
+
+// A TUI or terminal answer is recorded as Core's unattributed person (human@host): never "human answered", and "you" only where this
+// machine has no one registered.
+test("an answer typed at the terminal: someone at the terminal, or you on a machine with no one registered", async () => {
+  const { liveWho, feedNames } = await import("../web/places/work/live.mjs");
+  const say = (who, by) => toHtml(sentence({ k: "answer", by }, { title: "Pick a date" }, false, feedNames([[{ from: "lead@ops" }, null]], who)).text).replace(/<[^>]*>/g, "");
+  const people = { "rosa@external": "Rosa", "maya@external": "Maya" };
+  assert.match(say(liveWho({ known: true, address: "rosa@external" }, people), "human@host"), /^Someone at the terminal answered /);
+  assert.match(say(liveWho({ known: false }, people), "human-sam@kernel"), /^Someone at the terminal answered /);
+  assert.match(say(liveWho({ known: true, everyone: true }, {}), "human@host"), /^You answered /);
+  assert.match(say(null, "human@host"), /^You answered /, "no viewer read at all: the old single-person words");
+  assert.match(say(liveWho({ known: true, address: "rosa@external" }, people), "human@ops"), /^Human answered /, "an agent named human is still an agent");
+  // The name that opens a sentence: a person's words take a capital, an agent's name keeps its case.
+  const line = (s, who) => toHtml(sentence(s, { title: "Pick a date", to: "rosa@external" }, false, feedNames([[s, null]], who)).text).replace(/<[^>]*>/g, "");
+  const rosa = liveWho({ known: true, address: "rosa@external" }, people);
+  assert.match(line({ k: "done", how: "done", by: "human@host" }, rosa), /^Someone at the terminal finished /);
+  assert.match(line({ k: "ask", from: "human@host", to: "lead@ops" }, rosa), /^Someone at the terminal asked lead: /);
+  assert.match(line({ k: "ask", from: "rosa@external", to: "lead@ops" }, rosa), /^You asked lead: /);
+  assert.match(line({ k: "claim", to: "dev-build@ops" }, rosa), /^dev-build claimed /);
 });

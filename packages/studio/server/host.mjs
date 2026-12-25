@@ -1896,7 +1896,8 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     let list = null, id = null;
     try { list = await humans(); id = await personId(req); } catch { return { viewer: { known: false }, people: {} }; }
     const people = Object.fromEntries((list ?? []).map((h) => [`${h.id}@external`, h.name || h.id]));
-    if (Array.isArray(list) && list.length === 0 && !id) return { viewer: { known: true, everyone: true }, people };
+    // No one registered (a configured person who isn't registered included): the machine's one person.
+    if (Array.isArray(list) && list.length === 0) return { viewer: { known: true, everyone: true }, people };
     const me = id && list?.some((h) => h.id === id) ? `${id}@external` : null;
     return { viewer: me ? { known: true, address: me, name: people[me] ?? null } : { known: false }, people };
   };

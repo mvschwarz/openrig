@@ -17,6 +17,7 @@ import { coverage } from "./live-cover.mjs";
 
 export const WINDOW_MS = 12 * 3_600_000, HOUR_MS = 3_600_000, FOLD_MS = 4_000, TICK_MS = 15_000, PAGE_LIMIT = 500, PAGES_MAX = 10;
 const isPerson = (a) => typeof a === "string" && a.endsWith("@external");
+const isTerminal = (/** @type {unknown} */ a) => typeof a === "string" && /^human(?:-[A-Za-z0-9._-]+)?@(kernel|host)$/.test(a);
 /** An agent as a person reads it: the part of its address before the first "@"; a person is "you". */
 export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0] || "someone");
 /**
@@ -29,15 +30,18 @@ export const nameOf = (a) => (isPerson(a) ? "you" : String(a ?? "").split("@")[0
 export function liveWho(viewer, people = null) {
   const known = !!viewer?.known, me = typeof viewer?.address === "string" ? viewer.address : null;
   const you = (/** @type {unknown} */ a) => isPerson(a) && known && (viewer.everyone === true || a === me);
-  const person = (/** @type {unknown} */ a) => (you(a) ? "you" : String(people?.[String(a)] ?? "").trim() || (known ? String(a).split("@")[0] : "a person"));
+  // Core's unattributed person at the terminal (human@host, human-<x>@kernel|host; a TUI answer is recorded so): "you" only where this
+  // machine has no one registered; otherwise nobody can say who it was.
+  const person = (/** @type {unknown} */ a) => (isTerminal(a) ? (known && viewer.everyone === true ? "you" : "someone at the terminal")
+    : you(a) ? "you" : String(people?.[String(a)] ?? "").trim() || (known ? String(a).split("@")[0] : "a person"));
   return { you, person, known };
 }
 /** The names for one feed's lines: a person is "you" (only the viewer, given who), another by name; two agents who share a short name read
  *  apart by their team (namesOf, the drawer's rule). @param {any[]} lines [step, request] pairs @param {any} [who] liveWho's
  *  @returns {(a: unknown) => string} */
 export function feedNames(lines, who = null) {
-  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a)));
-  return (a) => (isPerson(a) ? (who ? who.person(a) : "you") : names(a));
+  const names = namesOf(lines.flatMap(([s, r]) => [s?.from, s?.to, s?.by, r?.from, r?.to]).filter((a) => a && !isPerson(a) && !isTerminal(a)));
+  return (a) => (isPerson(a) || isTerminal(a) ? (who ? who.person(a) : "you") : names(a));
 }
 export const dur = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m < 1 ? "just now" : m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`; };
 const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -58,13 +62,14 @@ export function usualOf(r, usual) {
 export function worthALook(state, now, usual, recent, { live = true, whole = true, stuck = null, who = null } = {}) {
   const out = [], open = [...state.requests.values()].filter((r) => r.st !== "done");
   const nm = feedNames(open.map((r) => [null, r]), who);   // two agents with one short name read apart, as the feed and the drawer name them
-  // Only the viewer's own get the "waiting on you" boost; another person's stays team work, named, ranked below what's stuck.
+  // Only the viewer's own get the "waiting on you" boost; another person's stays team work, named, ranked below what's stuck, and still
+  // answerable by anyone here (Answer, as network Live offers it).
   const mine = (r) => (who ? who.you(r.to) : true);
   const usually = (r, words) => { const u = usual?.truncated ? null : usualOf(r, usual); return u ? `, usually ${words} ${dur(u)}` : ""; };
   for (const r of open) {
     const t = titled(r), st = stuckNowOf(stuck, r), at = Date.parse(String(st?.since ?? "")), since = Number.isFinite(at) ? at : r.since;
     if (r.need && mine(r)) out.push({ id: r.id, you: true, w: 9, text: html`<b>${nm(r.from)} needs you</b>: ${t} · ${dur(now - r.since)}` });
-    else if (r.need) out.push({ id: r.id, w: 4, text: html`${nm(r.from)} needs ${nm(r.to)}: ${t} · ${dur(now - r.since)}` });
+    else if (r.need) out.push({ id: r.id, answer: true, w: 4, text: html`${nm(r.from)} needs ${nm(r.to)}: ${t} · ${dur(now - r.since)}` });
     else if (st?.kind === "stalled") out.push({ id: r.id, w: 7, text: html`${nm(r.to)} has gone quiet on ${t}: claimed ${dur(now - since)} ago, no sign of work since${usually(r, "done in")}.` });
     else if (st?.kind === "unclaimed") out.push({ id: r.id, w: 6, text: html`${t} has waited ${dur(now - since)} for ${nm(r.to)}; nobody has picked it up${usually(r, "picked up in")}.` });
     else if (r.backs > 2) out.push({ id: r.id, w: 5, text: html`${t} has gone back and forth ${r.backs} times with ${nm(r.to)}.` });
@@ -98,17 +103,19 @@ const titled = (r) => (String(r?.title ?? "").trim() ? `“${String(r.title).tri
 /** @param {any} s @param {any} r @param {boolean} [named] the request's title is already written beside it: say "it" */
 export function sentence(s, r, named = false, nm = nameOf) {
   const t = named ? "it" : titled(r), A = (a) => html`<b>${nm(a)}</b>`;
+  // The name that opens a sentence: a person's words ("you", "someone at the terminal") start with a capital; an agent keeps its own case.
+  const F = (a) => html`<b>${isPerson(a) || isTerminal(a) ? capital(nm(a)) : nm(a)}</b>`;
   switch (s.k) {
-    case "ask": return { cls: "r lv-ask", text: named ? html`${A(s.from)} asked ${A(s.to)}.` : html`${A(s.from)} asked ${A(s.to)}: ${t}.` };
-    case "need": return { cls: "need", text: named ? html`${A(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>.` : html`${A(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>: ${t}.` };
-    case "claim": return { cls: "r claim", text: html`${A(s.to ?? r?.to)} claimed ${t}.` };
+    case "ask": return { cls: "r lv-ask", text: named ? html`${F(s.from)} asked ${A(s.to)}.` : html`${F(s.from)} asked ${A(s.to)}: ${t}.` };
+    case "need": return { cls: "need", text: named ? html`${F(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>.` : html`${F(s.from)} <b class="t">needs ${nm(s.to ?? r?.to)}</b>: ${t}.` };
+    case "claim": return { cls: "r claim", text: html`${F(s.to ?? r?.to)} claimed ${t}.` };
     case "back": return { cls: "back", text: html`${named ? "It" : t} <b class="t">went back</b> to waiting${r?.to ? html` for ${A(r.to)}` : nothing}.` };
-    case "pass": return { cls: "back", text: html`${A(s.from)} handed ${t} on to ${A(s.to)}.` };
+    case "pass": return { cls: "back", text: html`${F(s.from)} handed ${t} on to ${A(s.to)}.` };
     // Whoever answered is named (answer attribution stays with them); "You" only for the viewer, or where the page knows no viewer at all.
     case "answer": return { cls: "answer", text: html`<b class="t">${capital(s.by ? nm(s.by) : "you")} answered</b> ${t}.` };
     case "file": return { cls: "done", text: html`${named ? "It" : t} <b class="t">was filed</b> in ${s.mission ?? r?.mission ?? "its mission"}${s.slice ? html` › ${s.slice}` : nothing}.` };
-    case "done": return { cls: "done", text: html`${A(s.by ?? r?.to)} <b class="t">${s.how === "done" ? "finished" : s.how}</b> ${t}.` };
-    case "message": return { cls: "r message", text: html`${A(s.from)} shared a message with the team.` };
+    case "done": return { cls: "done", text: html`${F(s.by ?? r?.to)} <b class="t">${s.how === "done" ? "finished" : s.how}</b> ${t}.` };
+    case "message": return { cls: "r message", text: html`${F(s.from)} shared a message with the team.` };
     default: return null;
   }
 }
@@ -178,7 +185,7 @@ export async function liveMain(el, ctx, signal, { win = globalThis, now = () => 
       <div class="lv-top"><div><h1>Live</h1><p class="q">${statusWords}</p></div>
         <button class="lv-btn" aria-pressed=${paused ? "true" : "false"} @click=${() => { paused = !paused; if (!paused && held.length) { const h = held; held = []; steps = mergeSteps(steps, h); for (const s of h) if (s.id) changed.add(s.id); } draw(); }}>${paused ? (held.length ? `Play ${held.length} new` : "Play") : "Pause"}</button></div>
       ${cover.incomplete() ? html`<p class="q" role="status">Some history could not be shown. The view may be incomplete.</p>` : nothing}
-      ${look.length ? html`<ul class="lv-look" aria-live="polite" aria-label="Worth a look">${look.map((l) => html`<li class=${l.you ? "you" : ""}><p>${l.text}</p>${l.id ? html`<a class="lv-btn" href="${ctx.href({ item: l.id })}">${l.you ? "Answer" : "Follow it"}</a>` : nothing}</li>`)}</ul>` : nothing}
+      ${look.length ? html`<ul class="lv-look" aria-live="polite" aria-label="Worth a look">${look.map((l) => html`<li class=${l.you ? "you" : ""}><p>${l.text}</p>${l.id ? html`<a class="lv-btn" href="${ctx.href({ item: l.id })}">${l.you || l.answer ? "Answer" : "Follow it"}</a>` : nothing}</li>`)}</ul>` : nothing}
       ${feedTpl(t, reqs)}
     </div>`;
   }
