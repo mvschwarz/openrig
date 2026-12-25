@@ -366,8 +366,11 @@ describe("current parked-owner reminders", () => {
     }
     const attempt = s.tick();
     if (holder) {
-      await Promise.race([waitingSend, attempt.then(() => { throw new Error("send did not reach the lease barrier"); })]);
-      release(); await holder;
+      try {
+        await Promise.race([waitingSend, attempt.then(() => { throw new Error("send did not reach the lease barrier"); })]);
+      } finally {
+        release(); await holder;
+      }
     }
     const first = await attempt;
     expect(await sending.mock.results[0]!.value).toMatchObject({ reason: "guard_target_unknown", sent: false });

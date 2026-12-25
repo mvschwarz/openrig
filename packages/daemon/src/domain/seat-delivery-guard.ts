@@ -829,6 +829,10 @@ export function resolveExternalCliOccupant(db: Database.Database, name: string):
   return resolveExternalCliNode(db, name)?.occupant ?? null;
 }
 
+export function watchdogTargetNameCarried(db: Database.Database, sessions: Pick<SessionRegistry, "carriesSessionName">, name: string): boolean {
+  return sessions.carriesSessionName(name) || resolveAddressedNode(db, name) !== null;
+}
+
 /** Generation of the addressed seat, shared by watchdog selection and dispatch. Lookup errors remain errors. */
 export function resolveAddressedOccupantGeneration(db: Database.Database, sessions: Pick<SessionRegistry, "currentOccupantTenure">, name: string): string | null {
   const target = resolveAddressedNode(db, name);

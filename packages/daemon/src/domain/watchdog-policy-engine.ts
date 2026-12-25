@@ -213,7 +213,7 @@ interface WatchdogPolicyEngineDeps {
   resolveTargetGeneration?: (sessionName: string) => string | null;
   /** Historical mismatch evidence for generation-bound jobs when current identity is unknown; never occupant credit. */
   resolveLastRecordedTargetGeneration?: (sessionName: string) => string | null;
-  /** Whether an unarchived node still carries this name, even without a recorded tenure. When resolveTargetGeneration is
+  /** Whether an unarchived node carries this name or the generation resolver selects a node, archived included. When resolveTargetGeneration is
    *  unknown, a carried name is unresolved (a context watch skips and measures again); one carried by
    *  nothing is a seat that's gone (the watch ends). Absent → gone, as before. */
   targetNameCarried?: (sessionName: string) => boolean;
@@ -753,7 +753,8 @@ export class WatchdogPolicyEngine {
       // whether to record + emit.
       this.jobsRepo.recordEvaluation(job.jobId, evaluatedAt, false);
       this.jobsRepo.setActionable(job.jobId, false, evaluatedAt);
-      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason);
+      const isQuiet = QUIET_SKIP_REASONS.has(outcome.reason) || (outcome.reason === "occupant_generation_unresolved"
+        && this.historyLog.listForJob(job.jobId, 1)[0]?.skipReason === outcome.reason);
       if (isQuiet) {
         this.countQuiet(job.jobId, outcome.reason);
         return {
