@@ -57,6 +57,9 @@ export function cachedCites(daemon, entry, d) {
   return entry.cites.get(d.id);
 }
 
+/** Who wrote each derived decision (the stream item's sender), kept beside the api object rather than on it, so it never reaches a page. */
+const writers = new WeakMap();
+
 /** Each record with its status and its place in its chain. Returns a Map id → api object (status, replacedBy, history ids). */
 export function derive(items) {
   const byId = new Map(items.map((x) => [x.rec.id, x]));
@@ -66,7 +69,9 @@ export function derive(items) {
   for (const x of items) {
     const next = replacedBy.get(x.rec.id) ?? null;
     const status = next ? "changed" : x.archivedAt ? "retired" : "active";
-    out.set(x.rec.id, { ...toApi(x.rec), status, ...(next ? { replacedBy: next } : {}), ...(status === "retired" ? { retiredAt: x.archivedAt } : {}) });
+    const api = { ...toApi(x.rec), status, ...(next ? { replacedBy: next } : {}), ...(status === "retired" ? { retiredAt: x.archivedAt } : {}) };
+    if (x.by) writers.set(api, x.by);
+    out.set(x.rec.id, api);
   }
   return out;
 }
@@ -84,7 +89,11 @@ export const RETIRED_BY = "Retired by ";
 export async function citationsOf(daemon, d) {
   const r = await daemon(`/api/stream/${encodeURIComponent(d.id)}/actions`);
   if (r.status !== 200 || !Array.isArray(r.body?.history)) return { ok: false, list: [], retired: null };
-  const list = r.body.history.filter((a) => a?.action === "act" && a.workQitemId && !(d.source?.qitemId && a.workQitemId === d.source.qitemId && /@external$/.test(a.readerSession ?? "")))
+  // The writer links the source row as the person who decided (`reader: actor`): on a local Studio that's the configured person's seat
+  // or human@host, elsewhere an @external address. That link isn't an agent citing it.
+  const writer = writers.get(d) ?? null;
+  const own = (a) => !!d.source?.qitemId && a.workQitemId === d.source.qitemId && (a.readerSession === writer || /@external$/.test(a.readerSession ?? ""));
+  const list = r.body.history.filter((a) => a?.action === "act" && a.workQitemId && !own(a))
     .map((a) => ({ agent: a.readerSession, at: a.actedAt, qitemId: a.workQitemId }));
   const ret = r.body.history.filter((a) => a?.action === "decline" && typeof a.reason === "string" && a.reason.startsWith(RETIRED_BY)).at(-1);
   return { ok: true, list, retired: ret ? { name: ret.reason.slice(RETIRED_BY.length).trim(), at: ret.actedAt } : null };

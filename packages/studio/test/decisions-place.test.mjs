@@ -709,3 +709,35 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
+
+// On a local Studio the person who decides is the configured person's seat, or human@host when none is registered. The writer's own link
+// to the ask row is theirs, not an agent citing it, so Cited in and the count leave it out.
+for (const person of ["owner@shop", "human@host"]) {
+  test(`cited in: the person's own link to the ask row isn't a citation (decided as ${person})`, async () => {
+    const core = fakeCore(), cfg = cfgOf();
+    const w = await writeRecord(core.d, { title: "Pages: one file", decision: "One file.", kind: "one-time", "decided-by": "Maya", at: "2026-11-23T04:40:00Z", source: ASK, project: "importer" }, person);
+    assert.equal(w.ok, true);
+    assert.deepEqual(core.actions.map((a) => a.readerSession), [person], "the writer linked the ask row");
+    core.cite(w.id, "dev-build@greystone", BUILD);
+    const one = await call(decisions, core.d, cfg, { p: `/${w.id}` });
+    assert.deepEqual(one.body.decision.citedIn.map((c) => c.agent), ["dev-build@greystone"]);
+    assert.equal(one.body.decision.cited, 1);
+  });
+}
+
+// Opening a decision reads each citation's row for its sentence; opening it again (or its drawer) within the cache window doesn't.
+test("cited in: reopening the detail reads no citation's row again", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  core.cite(id, "dev-build@greystone", BUILD);
+  let rowReads = 0;
+  const counted = Object.assign(async (p, ...rest) => { if (p.startsWith("/api/queue/") && (p.includes(REVIEW) || p.includes(BUILD))) rowReads++; return core.d(p, ...rest); }, core.d);
+  const first = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.equal(first.body.decision.citedIn.length, 2);
+  const afterFirst = rowReads;
+  assert.ok(afterFirst >= 2, String(afterFirst));
+  const again = await call(decisions, counted, cfg, { p: `/${id}` });
+  assert.deepEqual(again.body.decision.citedIn.map((c) => c.sentence), first.body.decision.citedIn.map((c) => c.sentence));
+  assert.equal(rowReads, afterFirst, "the second open reads no row");
+});

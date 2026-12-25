@@ -134,7 +134,15 @@ export async function handle(req, res, args) {
     const latest = new Map(c.list.map((x) => [`${x.agent}\n${x.qitemId}`, x]));
     const once = c.list.filter((x) => latest.get(`${x.agent}\n${x.qitemId}`) === x);
     const shown = once.slice(-CITES_MAX);
-    const [citedIn, ask] = await Promise.all([pool(shown, 6, async (x) => ({ ...x, sentence: await sentenceFor(daemon, x, d) })), askOf(daemon, d)]);
+    // Each citation's sentence is read once per cache entry (CACHE_MS, dropped on any write here), so reopening the detail or its drawer
+    // doesn't read every row again.
+    entry.sentences ??= new Map();
+    const sentenceOf = (x) => {
+      const k = `${d.id}\n${x.agent}\n${x.qitemId}`;
+      if (!entry.sentences.has(k)) entry.sentences.set(k, sentenceFor(daemon, x, d).catch(() => { entry.sentences.delete(k); return null; }));
+      return entry.sentences.get(k);
+    };
+    const [citedIn, ask] = await Promise.all([pool(shown, 6, async (x) => ({ ...x, sentence: await sentenceOf(x) })), askOf(daemon, d)]);
     return json(res, 200, { ok: true, decision: { ...d, ...ask, ...(await reachFor(cfg?.roots, d)), cited: c.ok ? c.list.length : null, history: historyOf(all.map, id), citedIn,
       ...(once.length > shown.length ? { citedMore: once.length - shown.length } : {}), ...(c.ok ? {} : { citedUnknown: true }),
       ...(d.status === "retired" && c.retired ? { retiredBy: c.retired.name, retiredAt: c.retired.at } : {}) } });
