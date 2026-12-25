@@ -272,9 +272,19 @@ describe("the prompt for one new MCP server: structure and history boundaries", 
     expect(classifyPaneActivity(single, { runtime: "claude-code" }).reason).toBe("selection_prompt");
   });
 
+  it("an OMP seat's or a community harness's pane that prints the prompt is its output too, so a send isn't held by it", () => {
+    for (const runtime of ["omp", "omp-tui", "a-community-harness"]) {
+      expect(classifyPaneActivity(single, { runtime }).reason).not.toBe("selection_prompt");
+      expect(classifyPaneActivity(single, { runtime, currentClaudeDialogueOnly: true }).reason).not.toBe("selection_prompt");
+    }
+    // A plain terminal may be running Claude itself, so its prompt there is still read as one.
+    expect(classifyPaneActivity(single, { runtime: "terminal" }).reason).toBe("selection_prompt");
+  });
+
   it("the structural poller, which reads most seats without their runtime, reads the prompt only on a Claude seat", async () => {
     const poller = new SeatStructuralActivityService({ capturePaneContent: async () => single } as never);
     expect(await poller.pollSeat("worker@test", null, "claude-code")).toMatchObject({ state: "attention", reason: "selection_prompt" });
-    for (const runtime of ["codex", "pi"]) expect((await poller.pollSeat("worker@test", null, runtime))?.reason).not.toBe("selection_prompt");
+    for (const runtime of ["codex", "pi", "omp", "omp-tui"]) expect((await poller.pollSeat("worker@test", null, runtime))?.reason).not.toBe("selection_prompt");
+    expect((await poller.pollSeat("worker@test", null, "a-community-harness", "a-community-harness"))?.reason).not.toBe("selection_prompt");
   });
 });

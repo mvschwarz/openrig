@@ -172,11 +172,11 @@ export class SeatStructuralActivityService {
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
     // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification,
-    // and Claude's MCP approval prompt on a Codex or Pi seat, which is that agent's output, as `rig send` reads it.
+    // and Claude's MCP approval prompt on a Codex, Pi or OMP seat, which is that agent's output, as `rig send` reads it.
     const c = communityHarnessPaneActivity(classifyPaneActivity(content,
       communityHarness ? { runtime: communityHarness }
         : (runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null))
-          || ((runtime === "codex" || runtime === "pi") && currentClaudeMcpMenu(content) !== null)
+          || ((runtime === "codex" || runtime === "pi" || runtime === "omp" || runtime === "omp-tui") && currentClaudeMcpMenu(content) !== null)
           ? { runtime } : {}), communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.
     // Keep positive work and attention visible; native hooks are resolved separately by the activity fold.
