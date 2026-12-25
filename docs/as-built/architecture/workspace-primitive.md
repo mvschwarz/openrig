@@ -60,13 +60,13 @@ Workspace initialization no longer seeds a getting-started mission (§3).
 `RigSpec.workspace` is an **optional** typed block. Rigs without it stay valid;
 `whoami` / node-inventory return a null workspace block in that case.
 
-> Source: `domain/types.ts:1163–1170` (`WorkspaceSpec`), `:1153–1159`
-> (`WorkspaceRepoSpec`), `:1188` (`RigSpec.workspace?`).
+> Source: `domain/types.ts:1688–1695` (`WorkspaceSpec`), `:1678–1684`
+> (`WorkspaceRepoSpec`), `:1722` (`RigSpec.workspace?`).
 
 | Field | Shape | Notes |
 |---|---|---|
 | `workspaceRoot` | string | Verbatim from spec |
-| `repos[]` | `{ name, path, kind }[]` | `path` resolved to absolute at parse time (`domain/rigspec-schema.ts:361–363`); authors may declare it relative to `workspaceRoot` in YAML |
+| `repos[]` | `{ name, path, kind }[]` | `path` resolved to absolute at parse time (`domain/rigspec-schema.ts:410–412`); authors may declare it relative to `workspaceRoot` in YAML |
 | `defaultRepo?` | string | active repo when no env override / cwd match |
 | `knowledgeRoot?` | string | treated as `kind=knowledge` when surfaced |
 
@@ -74,15 +74,16 @@ Workspace initialization no longer seeds a getting-started mission (§3).
 (`grep '^export const WORKSPACE_KINDS' packages/daemon/src/domain/types.ts | grep -o '"[a-z]*"' | wc -l`):
 `user`, `project`, `knowledge`, `lab`, `delivery`.
 
-> Source: `domain/types.ts:1149–1150` (`WORKSPACE_KINDS` / `WorkspaceKind`).
+> Source: `domain/types.ts:1674–1675` (`WORKSPACE_KINDS` / `WorkspaceKind`).
 
 In YAML the block is spelled `workspace: { workspace_root, repos: [{ name,
 path, kind }], default_repo?, knowledge_root? }`. Validation requires a
 non-empty `workspace_root`, a `repos` array whose names are unique and whose
-`kind` is one of the five kinds, a `default_repo` that names a declared repo,
-and a non-empty `knowledge_root` when present.
+`kind` is one of the five kinds, a non-empty `default_repo` that names a
+declared repo (checked only when at least one repo has a valid name), and a
+non-empty `knowledge_root` when present.
 
-> Source: `domain/rigspec-schema.ts:288–347`.
+> Source: `domain/rigspec-schema.ts:337–396`.
 
 ### 1.1 Persistence — migration 038 + RigRepository
 
@@ -101,9 +102,9 @@ are **defensive no-ops** when the column is absent (`hasRigColumn` probe) —
 older test fixtures that bypass the canonical migration list don't have the
 column; the setter's contract is "best-effort persistence".
 
-> Source: `domain/rig-repository.ts:184–189` (setter; column probe `:185`),
-> `:192–202` (getter; probe `:193`; parse failure → null `:199–201`);
-> `hasRigColumn` `:347`.
+> Source: `domain/rig-repository.ts:460–465` (setter; column probe `:461`),
+> `:468–478` (getter; probe `:469`; parse failure → null `:475–477`);
+> `hasRigColumn` `:727`.
 
 The block is written only when declared. **3** call sites write it
 (`git grep -n 'setRigWorkspace(' -- packages/daemon/src | grep -v 'rig-repository.ts' | wc -l`):
@@ -113,11 +114,11 @@ workspace-only import route `POST /api/rigs/import/workspace`
 (`rig import --workspace-only --target-rig <rigId>`), which validates and
 normalizes the block and writes it only when it differs from the stored one.
 
-> Source: `domain/rigspec-instantiator.ts:619` (`materializeValidatedSpec`),
-> `:655–657`; `:1260` (`instantiateOnce`), `:1349–1351`;
-> `routes/rigspec.ts:134–173` (validation `:158`; compare-and-write
-> `:168–170`), mounted `server.ts:734`; CLI
-> `packages/cli/src/commands/import.ts:82`.
+> Source: `domain/rigspec-instantiator.ts:735` (`materializeValidatedSpec`),
+> `:782–784`; `:1647` (`instantiateOnce`), `:1747–1749`;
+> `routes/rigspec.ts:198–237` (validation `:222`; compare-and-write
+> `:232–234`), mounted `server.ts:996`; CLI
+> `packages/cli/src/commands/import.ts:75`.
 
 ### 1.2 Runtime resolution — workspace-resolver
 
@@ -143,10 +144,10 @@ that follows cwd.
 `OPENRIG_TARGET_REPO` as `?targetRepo=`, which the route passes on as
 `targetRepoOverride`.
 
-> Source: `domain/whoami-service.ts:333–338` (`getRigWorkspace` +
-> `resolveWorkspaceContext`, env fallback `:337`); `whoami` returns
-> `workspace` in its payload `:350`; `routes/whoami.ts:29`;
-> `packages/cli/src/commands/whoami.ts:281–282`.
+> Source: `domain/whoami-service.ts:387–392` (`getRigWorkspace` +
+> `resolveWorkspaceContext`, env fallback `:391`); `whoami` returns
+> `workspace` in its payload `:407`; `routes/whoami.ts:29`;
+> `packages/cli/src/commands/whoami.ts:359–360`.
 
 `resolveNodeWorkspace({ spec, cwd })` (consumed by `node-inventory`) derives a
 per-node `NodeWorkspaceInfo` by picking the **longest declared repo path that
@@ -159,10 +160,10 @@ so `/foo/bar` does not match `/foo/bar-other`. Node-inventory reads
 
 > Source: `domain/workspace/workspace-resolver.ts:57–95` (longest match
 > `:67–73`; knowledge fallback `:77–79`; default-repo fallback `:82–88`),
-> `isInside` `:97–103`; `domain/node-inventory.ts:705`
-> (`workspace: resolveNodeWorkspace(...)`), readers `:790–799`
-> (`readRigWorkspaceJson`) and `:716–726` (`readAllRigWorkspaceJson`,
-> batched); `NodeWorkspaceInfo` `domain/types.ts:795–799`.
+> `isInside` `:97–103`; `domain/node-inventory.ts:1391`
+> (`workspace: resolveNodeWorkspace(...)`), readers `:1553–1562`
+> (`readRigWorkspaceJson`) and `:1469–1479` (`readAllRigWorkspaceJson`,
+> batched); `NodeWorkspaceInfo` `domain/types.ts:1215–1219`.
 
 ### 1.3 Per-item repo scope — migration 039 + queue validation
 
@@ -173,12 +174,12 @@ is NULL when the item is unambiguous against the rig's `default_repo` or no
 workspace is declared, and Mission Control views surface the field for
 cross-rig handoff clarity. At M nothing in the daemon's Mission Control code
 reads it; the UI shows it as "Target repo" in the queue item viewer's full
-detail (`packages/ui/src/components/drawer-viewers/QueueItemViewer.tsx:157`).
+detail (`packages/ui/src/components/drawer-viewers/QueueItemViewer.tsx:165`).
 
 > Source: `db/migrations/039_queue_target_repo.ts:16–22`
 > (`ALTER TABLE queue_items ADD COLUMN target_repo TEXT` at `:19`;
 > `CREATE INDEX … idx_queue_items_target_repo` at `039_queue_target_repo.ts:20`); doc comment
-> `:3–15`; CLI flag `packages/cli/src/commands/queue.ts:461`.
+> `:3–15`; CLI flag `packages/cli/src/commands/queue.ts:1858`.
 
 `validateTargetRepo` checks an explicit `targetRepo` against the **source
 rig's** `RigSpec.workspace.repos[]`: it parses the source session with
@@ -188,14 +189,14 @@ list. It **fails open** (`{ ok: true }`) when there is no rigRepo, the session
 is not a canonical `<member>@<rig>` name, the rig is unknown, or no workspace
 is declared — validation only bites when a workspace actively declares repos.
 
-It runs on **3** routes (`grep -c 'validateTargetRepo(c,' packages/daemon/src/routes/queue.ts`):
-`POST /create` (through the shared `createInputRefusal` check, which also
-requires `destinationSession` and `body`), `POST /:qitemId/handoff` and
+It has **3** call sites (`grep -c 'validateTargetRepo(c,' packages/daemon/src/routes/queue.ts`):
+the shared `createInputRefusal` check (which also requires `destinationSession`
+and `body`), used by `POST /create`, then `POST /:qitemId/handoff` and
 `POST /:qitemId/handoff-and-complete`, each before any cross-host forwarding,
 because the source rig's workspace lives on the source host.
-`createInputRefusal` also runs in the in-process create that finishes a
-handoff an earlier self-forward started (a `hostId` equal to this daemon's own
-id). A handoff that inherits the source row's `targetRepo` without an override
+`createInputRefusal` also runs in `POST /pull/accept` and in the in-process
+create that finishes a handoff an earlier self-forward started (a `hostId`
+equal to this daemon's own id). A handoff that inherits the source row's `targetRepo` without an override
 is not re-validated.
 
 `--target-repo` is accepted by `rig queue create`, `handoff` and
@@ -203,15 +204,16 @@ is not re-validated.
 (`GET /api/queue/list?targetRepo=`) filters rows by exact `target_repo`
 match; the filter is skipped when the column is absent.
 
-> Source: `routes/queue.ts:96–123` (fail-open guards `:102`, `:106`, `:109`,
-> `:112`; `getRigWorkspace` `:111`; `unknown_target_repo` + `knownRepos`
-> `:114–120`); `createInputRefusal` `:128–141` (call `:136`), used by
-> `/create` `:490` and the self-forward create `:436`; handoff calls `:679`,
-> `:758` in handlers `:650`, `:732` (`/create` handler `:450`); ordering note
-> `:482–489`; inherited value `:676–677`, `domain/queue-repository.ts:1691`,
-> `:1868`; list filter `routes/queue.ts:906`,
-> `domain/queue-repository.ts:3236–3238`, CLI
-> `packages/cli/src/commands/queue.ts:1143`; mounted `server.ts:784`.
+> Source: `routes/queue.ts:536–568` (fail-open guards `:542`, `:546`, `:554`,
+> `:557`; `getRigWorkspace` `:556`; `unknown_target_repo` + `knownRepos`
+> `:559–566`); `createInputRefusal` `:573–599` (call `:595`), used by
+> `/create` `:1588`, the self-forward create `:1454` and `/pull/accept`
+> `:2344` (handler `:2238`); handoff calls `:2786`, `:2899` in handlers
+> `:2752`, `:2868` (`/create` handler `:1499`); ordering note `:1580–1587`;
+> inherited value `:2783–2784`, `domain/queue-repository.ts:5023`,
+> `:5216`; list filter `routes/queue.ts:3357`,
+> `domain/queue-repository.ts:8275–8277`, CLI
+> `packages/cli/src/commands/queue.ts:3340`; mounted `server.ts:1058`.
 
 ## 2. Workspace HTTP route — frontmatter validator and doctor
 
