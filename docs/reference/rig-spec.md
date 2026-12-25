@@ -392,7 +392,7 @@ Codex members can record their own sandbox and approval choice, even when they s
 ```yaml
 codex_permissions:
   sandbox: workspace-write        # workspace-write or read-only
-  approval: never                 # never, on-request or untrusted
+  approval: never                 # never, on-request or untrusted (untrusted: Codex before 0.149.0)
   network_access: false           # workspace-write only
   writable_roots: ["/abs/lease"]  # workspace-write only; absolute paths
   exclude_tmpdir_env_var: false   # workspace-write only
@@ -414,6 +414,12 @@ that Codex enforces them, so check the seat's actual behaviour before relying on
 envelope. An OpenRig older than 0.7.3 doesn't read a recorded envelope, so after a downgrade
 the seat launches without it. The field is also supported on legacy flat Codex nodes; other
 runtimes reject it.
+
+Codex 0.149.0 retired the `untrusted` approval: it refuses `-a untrusted` and the same choice in
+its configuration. On those versions OpenRig doesn't start a seat whose approval is `untrusted`;
+the launch says why and names `on-request` and `never` instead. With `on-request`, OpenRig also
+names you as the seat's approvals reviewer, as on the plain floor (see the
+[agent startup guide](agent-startup-guide.md)).
 
 A seat in a narrower sandbox still has to run `rig` and reach the OpenRig daemon, which `rig`
 talks to over 127.0.0.1: `rig up`, `rig up --plan`, a seat's first `rig launch` and

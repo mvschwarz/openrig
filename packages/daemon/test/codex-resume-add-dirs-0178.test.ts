@@ -2676,6 +2676,7 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
   // Loaded inside the tests that use them, so the rest of this file still runs against a build without them.
   const notesApi = () => import("../src/domain/native-resume-probe.js");
   const UPDATE_OFF = "'-c' 'check_for_update_on_startup=false'";
+  const REVIEWER = "-c 'approvals_reviewer=\"user\"'";
   const NETWORK_ON = "-c 'sandbox_workspace_write.network_access=true'";
   const tableOf = (command: string) => shellWordsOf(command).filter((word) => word.startsWith("sandbox_workspace_write."));
 
@@ -2741,15 +2742,15 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
       .toMatchObject({ value: "workspace-write", networkOverride: true, codexVersion: "0.178.0" });
 
     const floor = (recordedLaunch: AppliedLaunchObservation) => ({ resolvedPosture: "floor" as const, recordedLaunch });
-    expect(buildCodexResumeDisplay("tok-on", floor(on.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${NETWORK_ON} resume 'tok-on'`);
+    expect(buildCodexResumeDisplay("tok-on", floor(on.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} ${NETWORK_ON} resume 'tok-on'`);
     expect(codexResumeDisplayNotes(floor(on.facts))).toEqual([]);
     // A recorded decision against it is kept too: the command leaves network access to Codex's configuration, as the launch
     // did, with no note.
-    expect(buildCodexResumeDisplay("tok-off", floor(off.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-off'`);
+    expect(buildCodexResumeDisplay("tok-off", floor(off.facts)).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-off'`);
     expect(codexResumeDisplayNotes(floor(off.facts))).toEqual([]);
     // No recorded decision (a launch recorded before decisions were kept): the command doesn't guess, and the note says so.
     const unrecorded = floor(observeCodexSandbox("-s workspace-write"));
-    expect(buildCodexResumeDisplay("tok-unrecorded", unrecorded).command).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'tok-unrecorded'`);
+    expect(buildCodexResumeDisplay("tok-unrecorded", unrecorded).command).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'tok-unrecorded'`);
     expect(codexResumeDisplayNotes(unrecorded)).toEqual([CODEX_NETWORK_CHOICE_NOT_RECORDED]);
     expect(codexResumeDisplayNotes({ resolvedPosture: "floor" })).toEqual([CODEX_NETWORK_CHOICE_NOT_RECORDED]);
     // Full access and a named profile aren't the plain floor: neither the argument nor the note.
@@ -2811,19 +2812,19 @@ describe("mvschwarz/openrig#5016: the printed recovery command repeats the seat'
 
       const on = printed({ ...plainFloor, networkOverride: true, codexVersion: "0.178.0" });
       expect(on.stored).toMatchObject({ networkOverride: true, codexVersion: "0.178.0" });
-      expect(on.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${NETWORK_ON} resume 'sess-456'`);
+      expect(on.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} ${NETWORK_ON} resume 'sess-456'`);
       expect(on.guidance.commands[0]).toBe(on.resumeCommand);
       expect(on.guidance.notes).not.toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
 
       const off = printed({ ...plainFloor, networkOverride: false });
       expect(off.stored).toMatchObject({ networkOverride: false });
       expect(off.stored).not.toHaveProperty("codexVersion");
-      expect(off.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-456'`);
+      expect(off.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-456'`);
       expect(off.guidance.notes).not.toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
 
       const unrecorded = printed(plainFloor);
       expect(unrecorded.stored).not.toHaveProperty("networkOverride");
-      expect(unrecorded.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} resume 'sess-456'`);
+      expect(unrecorded.resumeCommand).toBe(`codex -s workspace-write ${UPDATE_OFF} ${REVIEWER} resume 'sess-456'`);
       expect(unrecorded.guidance.notes).toContain(CODEX_NETWORK_CHOICE_NOT_RECORDED);
     } finally {
       db.close();

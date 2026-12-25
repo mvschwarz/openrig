@@ -586,6 +586,18 @@ export class DaemonClient {
     return this.requestText(path, { method: "GET" }, options);
   }
 
+  /** A GET whose answer is bytes, such as a shared file's /api/files/asset: the body as it came, with its headers. */
+  async getBytes(path: string, options?: DaemonRequestOptions): Promise<DaemonResponse<Uint8Array>> {
+    let data = new Uint8Array();
+    let headers: Headers | undefined;
+    const res = await this.fetch(path, { method: "GET" }, options, async (response) => {
+      headers = response.headers;
+      data = new Uint8Array(await response.arrayBuffer());
+    });
+    this.redirected(res.status, headers);
+    return { status: res.status, data, headers };
+  }
+
   async post<T = unknown>(path: string, body?: unknown, options?: DaemonRequestOptions): Promise<DaemonResponse<T>> {
     return this.requestJson<T>(path, {
       method: "POST",

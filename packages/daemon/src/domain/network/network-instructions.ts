@@ -228,7 +228,7 @@ export function networkInstructionsText(input: { id: string; address: string; ne
       "3. Check who's on this rig (rig whoami --json lists your teammates). Give the work to the teammates whose roles fit it, for example one to make it and one to check it. If you're the only agent here, do it yourself.",
       "4. Wait until everyone you asked is done. If someone is blocked, keep the request open and add a note saying what's blocking; a note isn't the answer.",
       "5. Then close the request once, with your answer as its resolution: the request says the command. Start with one plain sentence saying what was done. If other agents helped, add what each did and where to look.",
-      "The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub. Don't put keys, passwords or private file contents in your answer.",
+      "The requester gets back only the request's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. On a hub that takes files, the one image your close names with --evidence-ref (PNG, JPEG, GIF or WebP, up to 2 MB) goes with it. The connector does not copy other notes, unrelated items or other files to the hub. Don't put keys, passwords or private file contents in your answer.",
       "",
       input.guidance,
       "",

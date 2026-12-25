@@ -15,9 +15,13 @@
 import type Database from "better-sqlite3";
 import { runNetworkProviderRemovalPass } from "./network-provider-removal.js";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { QueueRepositoryError, type QueueItem, type QueueRepository } from "../queue-repository.js";
 import { isNetworkAddress, NetworkBindingError, readNetworkCredential, type NetworkBinding, type NetworkBindingStore } from "./network-bindings.js";
-import { connectMcpHub, HubError, teamYou, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { connectMcpHub, HubError, teamYou, type HubCloseResult, type HubConnect, type HubItem, type HubSession } from "./hub-client.js";
+import { defaultReadLocalImage } from "../gateway/slack/slack-delivery.js";
+import { imageTypeOf } from "../files/image-type.js";
+import type { AllowlistRoot } from "../files/path-safety.js";
 import { networkRequestContinuation, noteEndedBindingRequests, reconcileNetworkRequests } from "./network-requests.js";
 import { resolveSessionNodeId } from "../queue-owner.js";
 import { awaitingReconnectWords, networkLocalOf, type NetworkInstallationStore } from "./network-installations.js";
@@ -54,6 +58,10 @@ const INBOUND_CHECK_TIMEOUT_MS = 8_000;
 const INBOUND_CHECK_LIMIT = 5;
 /** How many signalled hub ids a binding's looks remember, newest kept: ten looks' worth. */
 const INBOUND_SEEN_LIMIT = 50;
+/** The file an answer may carry to a hub: the hub's own cap, and the kinds it keeps (images, which it types again by their
+ *  first bytes). */
+const ANSWER_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const ANSWER_FILE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 
 /** The local item for a new hub item, by what it is: the seat's node, the participant's connection and the hub item. A
  *  retry, a restart, a new binding for the same seat and connection, a rename, a location fix or a new front URL lands on
@@ -100,6 +108,8 @@ export interface NetworkConnectorDeps {
   /** The account enrollments, whose identities go to the account again when the connector starts, and for a seat renamed
    *  since its enrollment's last list (resync). */
   installations?: Pick<NetworkInstallationStore, "resync">;
+  /** The daemon's shared roots (files.allowlist): the only places an answer's file is read from. None, no file goes. */
+  filesAllowlist?: () => AllowlistRoot[];
 }
 
 export interface NetworkPassResult {
@@ -289,10 +299,13 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     // be read (anything but a refused credential) takes no work this pass, still reads the answers, and is reported.
     let inbound = false;
     let requesterQuestions = false;
+    // Whether the hub keeps a file with an answer (rig_queue_update declares attachments): new work then says how to send one.
+    let takesFiles = false;
     let discovery: HubError | null = null;
     try {
       inbound = await hub.offers("rig_queue_list");
       if (inbound) requesterQuestions = await hub.offers("rig_queue_create", "requesterOf");
+      if (inbound) takesFiles = await hub.offers("rig_queue_update", "attachments");
     } catch (error) {
       if (!(error instanceof HubError) || error.kind === "revoked" || deadline.signal.aborted) throw error;
       discovery = error;
@@ -348,7 +361,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
           if (!taking()) break;
           if (!own(held)) continue;
           if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions)) result.taken++;
+          else if (await ensureLocal(deps, binding, hub, held, destination, now, live, instructions, takesFiles)) result.taken++;
         }
       }
       // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
@@ -365,7 +378,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
             throw error;
           }
           if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions)) result.taken++;
+          else if (await ensureLocal(deps, binding, hub, item, destination, now, live, instructions, takesFiles)) result.taken++;
         }
         if (pending.length < PAGE) break;
       }
@@ -458,7 +471,7 @@ function takeReceipt(db: Database.Database, binding: NetworkBinding, localId: st
 
 /** The local item for a hub item this participant holds: created once, or found again. Returns true when it was new. */
 async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem, destination: string,
-  now: () => Date, live: () => boolean, instructions: string | null): Promise<boolean> {
+  now: () => Date, live: () => boolean, instructions: string | null, takesFiles = false): Promise<boolean> {
   const localId = heldLocalId(deps.db, binding, item.qitemId);
   if (takeReceipt(deps.db, binding, localId)) return false;
   const full = item.body == null ? await hub.show(item.qitemId) : item;
@@ -479,12 +492,16 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
         full.body ?? "",
         "",
         "---",
-        // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords).
-        "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+        // What leaves this install is what reportBack sends: the queued and pickup notes, then the result (closingWords),
+        // and on a hub that takes files, the one file the close itself names (answerFile).
+        takesFiles
+          ? "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known), your answer (the resolution you close it with, or without one, your own note on the close) and the one file your close names, if it names one (if it can't go, the requester reads its name and why). The connector does not copy other notes, unrelated items or other files to the hub."
+          : "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
         // The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), by their id.
         instructions ? `Put in your answer only what this network's standing instructions allow: rig queue show ${instructions} reads them.`
           : "Put in your answer only what this seat's sharing instructions allow.",
         `Answer by closing this item with your result: rig queue update ${localId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
+        ...(takesFiles ? [`To send an image with your answer (PNG, JPEG, GIF or WebP, up to 2 MiB), add --evidence-ref <its absolute path> to that close. The file must be inside one of this OpenRig's shared roots (rig config get files.allowlist); copy it into one first if it isn't. OpenRig sends only a file the close itself names: evidence you set earlier (on a wait for your person, say) doesn't go unless you name it again on the close. It notes on this item whether the file went; when it doesn't, the requester reads why, with the file's name only.`] : []),
         `This request comes from inside your network: your own team asked for it. Do it as you would a request from your own person, within ${instructions ? "those standing instructions" : "this seat's sharing instructions"}.`,
         `If you need a decision or an OK before you act (a commit, a change outside what was asked, anything you'd ask your person about), ask the requester: rig network request --requester-of ${localId} --id <question-id> --body-file <question-file>. Its person answers there; on a supporting hub this keeps this same work blocked on the question receipt. Never ask only in your own pane or a private note: nobody on the network sees those. An unsupported hub writes no question or wait; keep the work open and report that limit. Never substitute your own answer for the person's decision.`,
         "OpenRig returns the resolution to the hub item.",
@@ -572,10 +589,19 @@ function finalItem(repo: QueueRepository, start: QueueItem): QueueItem | null {
 
 /** The active bindings whose unsent result an item's close just made ready: the item's own receipt, or the receipt of the
  *  item it was handed on from, up the same chain `finalItem` follows down. Only a final state is a result; a handoff isn't.
+ *  A claim of a receipt's own item whose pickup isn't reported yet makes its binding ready too.
  *  A binding that has ended keeps its receipts, but no pass runs for it, so its close makes nothing due. */
 export function networkBindingsReadyAfter(db: Database.Database, qitemId: string): string[] {
-  const item = db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
-  if (!item || !FINAL.has(item.state)) return [];
+  const item = db.prepare("SELECT state, claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string; claimed_at: string | null } | undefined;
+  if (!item) return [];
+  // A pickup not yet reported is ready too: the pass that sends it ("Picked up by the local seat") runs at the claim, not
+  // on the binding's next poll, so the hub hears of the pickup at once. Only the receipt's own item.
+  if (!FINAL.has(item.state)) {
+    if (!item.claimed_at) return [];
+    return (db.prepare(`SELECT DISTINCT r.binding_id FROM network_receipts r JOIN network_bindings b ON b.id = r.binding_id
+        WHERE r.local_qitem_id = ? AND r.settled_at IS NULL AND r.pickup_sent_at IS NULL AND b.state = 'active'`)
+      .all(qitemId) as Array<{ binding_id: string }>).map((row) => row.binding_id);
+  }
   return (db.prepare(`WITH RECURSIVE up(id, hop) AS (
       SELECT ?, 0
       UNION ALL
@@ -600,6 +626,111 @@ function closingWords(repo: QueueRepository, item: QueueItem): string {
   const queueWrote = close?.closureReason === "handed_off_to" && (note === `handoff-and-complete to ${close.closureTarget}`
     || note === crossHost || !!note?.startsWith(`${crossHost} (this overrode `));
   return note && !queueWrote && close.actorSession === item.destinationSession ? note : "Closed without a stated result.";
+}
+
+/** The file the item's close selected, read now, or why it can't go: `skipped` for the seat, and `reader`, one line for
+ *  the requester naming the file only, or null when the reference isn't a file on this machine (a link, say). */
+type AnswerFile = { name: string; data: string; sha256: string } | { name: string; skipped: string; reader: string | null };
+
+/** The file the close itself selected (--evidence-ref on the closing update, kept as closeEvidenceRef), never the item's
+ *  evidenceRef: evidence an earlier update left (a wait on the seat's person, say) goes only if the close names it again,
+ *  and a later evidence update never substitutes another. It's read inside the daemon's shared roots by the same contained
+ *  reader Slack uses for an item's evidence (one open, no link followed out of a root, the size checked before the read). A
+ *  writer whose evidence roots were recorded (a scoped grant) attaches only from those. Its bytes are typed as
+ *  rig_artifact_read types them (imageTypeOf), so a file named .png that isn't an image is kept back here, with its reason,
+ *  rather than sent for the hub to refuse. Null when the close named none, including a row closed before the close's own
+ *  selection was kept. Nothing else is read. */
+function answerFile(deps: NetworkConnectorDeps, end: QueueItem, where: string): AnswerFile | null {
+  // The reference as the close stored it, as Slack's read of an item's evidence takes it: trimmed, "chart.png " would name another
+  // file. Only an empty one names none.
+  const ref = end.closeEvidenceRef;
+  if (!ref?.trim()) return null;
+  const name = path.basename(ref) || ref;
+  if (!path.isAbsolute(ref)) return { name, skipped: "it isn't an absolute path to a file on this machine", reader: null };
+  // The requester's line is one line, so the name is said on one: a file's name can hold a line break.
+  const said = oneLine(name);
+  if (!ANSWER_FILE_EXT.has(path.extname(ref).toLowerCase())) {
+    return { name, skipped: "only a PNG, JPEG, GIF or WebP image can go with an answer", reader: didntGo(said, "only PNG, JPEG, GIF and WebP images can travel with an answer") };
+  }
+  const unreadable = didntGo(said, `it couldn't be read on ${where}`);
+  const shared = deps.filesAllowlist?.() ?? [];
+  const written = end.closeEvidenceRefRoots;
+  const read = defaultReadLocalImage(ref, { roots: Array.isArray(written) ? shared.filter((root) => written.includes(root.name)) : shared }, ANSWER_FILE_MAX_BYTES);
+  if (!read) return { name, skipped: "it isn't a file that can go with an answer", reader: unreadable };
+  if ("skipped" in read) {
+    const outside = read.skipped.startsWith("outside the shared roots");
+    // The reader's size skip reads "<n> bytes is over the <cap>-byte attachment cap" (slack-delivery.ts); the requester
+    // hears the size in MB, rounded up so it never reads as within the cap.
+    const size = /^(\d+) bytes is over /.exec(read.skipped)?.[1];
+    return { name, skipped: outside ? "it isn't inside one of this OpenRig's shared roots (rig config get files.allowlist lists them)"
+      : read.skipped === "missing or unreadable" ? "it's missing or can't be read" : read.skipped,
+      reader: outside ? didntGo(said, `it isn't in a folder shared on ${where}`)
+        : size ? didntGo(said, `it's ${(Math.ceil(Number(size) / 104857.6) / 10).toFixed(1)} MB, and a file can travel with an answer up to 2 MB`)
+        : unreadable };
+  }
+  const bytes = Buffer.from(read.bytes);
+  if (!imageTypeOf(bytes)) {
+    return { name, skipped: "its contents aren't a PNG, JPEG, GIF or WebP image (an image is told by its first bytes, not its name)",
+      reader: didntGo(said, "it's named like an image, but it isn't a PNG, JPEG, GIF or WebP image") };
+  }
+  return { name: read.filename, data: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+/** What the seat hears about the file its close named, from the hub's own readback: kept (matched by sha256), or why
+ *  not. `takesFiles` null: the hub's tool list couldn't be read. Null on a hub that doesn't take files, for a reference
+ *  that couldn't go anyway (a link, a document): that seat was never told a file could go. */
+function answerFileNote(file: AnswerFile, takesFiles: boolean | null, shown: HubItem, refused: HubCloseResult["attachmentsRefused"]): string | null {
+  // The hub's own copy decides first: a retry after a lost answer that can't read the tool list now still finds, by its bytes, the
+  // file the first close sent.
+  const sha = "data" in file ? file.sha256 : null;
+  const kept = sha ? shown.attachments?.find((attachment) => attachment.sha256 === sha) : undefined;
+  if (kept) return `${file.name} went with the answer (${kept.mimeType}, ${kept.size} bytes, ${kept.id}).`;
+  // A retry after a lost answer can find the file gone or changed (unreadable, no longer an image, or other bytes) while the hub
+  // kept what the first close sent. Those bytes can't be matched now, so the seat hears what the hub lists under that name and
+  // that it wasn't checked, never that the file didn't go: whatever the hub's tool list reads on the retry.
+  const listed = shown.attachments?.find((attachment) => attachment.name === file.name);
+  const unchecked = (why: string) => `The hub lists ${file.name} with the answer (${listed!.mimeType}, ${listed!.size} bytes, ${listed!.id}), but this OpenRig couldn't check that it's the file it sent: ${why}.`;
+  if (listed && takesFiles !== true) return unchecked("skipped" in file ? file.skipped : `${file.name} here now has different bytes`);
+  if (takesFiles === null && "data" in file) return `The answer went without ${file.name}: this OpenRig couldn't read the hub's tool list, so it couldn't tell whether the hub keeps files.`;
+  if (takesFiles === false) return "data" in file ? `The answer went without ${file.name}: this network's hub doesn't take files with answers.` : null;
+  if ("skipped" in file) return listed ? unchecked(file.skipped) : `The answer went without ${file.name}: ${file.skipped}.`;
+  // The hub's own words already end "The answer went without it." Cut at 500 characters, as other hub text here is.
+  const why = refused.find((entry) => entry.name === file.name) ?? refused[0];
+  if (why?.message) return why.message.slice(0, 500);
+  return listed ? unchecked(`${file.name} here now has different bytes`) : `The answer went without ${file.name}: the hub's copy of the answer doesn't list it.`;
+}
+
+/** The line the requester reads at the end of the answer when the file the close named won't go, naming the file only.
+ *  It's known before the close; a file the hub itself refuses is the hub's to explain. Null when the file goes or there's
+ *  nothing to say. On a hub that doesn't take files there's never a line: the seat there was told files don't go, so its
+ *  answer stays its own words (the seat's note still says what became of an image it named). When the tool list can't be
+ *  read at the close, the line goes, even for a seat that was given that hub's old words at import: what the hub offered
+ *  then isn't kept per item. */
+function answerFileReaderLine(file: AnswerFile, takesFiles: boolean | null, where: string): string | null {
+  if (takesFiles === false) return null;
+  if ("skipped" in file) return file.reader;
+  return takesFiles === null ? didntGo(oneLine(file.name), `${where} couldn't check whether this network takes files with answers`) : null;
+}
+
+/** The requester's line in the hub's own pattern, so a file that didn't go reads the same whichever side kept it back. */
+function didntGo(name: string, reason: string): string {
+  return `${name} didn't go: ${reason}. The answer went without it.`;
+}
+
+/** A file's name on one line, for the requester's line about it. */
+function oneLine(name: string): string {
+  return name.replace(/\s+/g, " ");
+}
+
+/** Whether the hub item's resolution is the answer this OpenRig sent: exactly this pass's own, or its words alone or, when the
+ *  close named a file, followed by one line of ours about that file ("<name> didn't go: … The answer went without it."). That
+ *  line can differ between a close whose answer was lost and its retry (the hub's tool list read on one pass and not the other),
+ *  and the close is still ours. Any other line after the words is someone else's answer. */
+function sentResolution(shown: string | null | undefined, words: string, sent: string, fileName: string | null): boolean {
+  if (shown === sent || shown === words) return true;
+  if (!fileName || !shown?.startsWith(`${words}\n\n`)) return false;
+  const line = shown.slice(words.length + 2);
+  return !line.includes("\n") && line.startsWith(`${oneLine(fileName)} didn't go: `) && line.endsWith(" The answer went without it.");
 }
 
 /** The hub items a binding's result never reached because someone else closed them first, for status. */
@@ -717,12 +848,42 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       // The close carries its own note, so an earlier stage note ("Not picked up yet") isn't the item's last word. A pickup
       // that wasn't reported before the item ended is said here, in the same call.
       const pickedUp = !receipt.pickup_sent_at && local.claimedAt ? ` It was picked up at ${local.claimedAt}.` : "";
+      // The file the close itself named goes with the answer to a hub that keeps files, the same selection on every retry.
+      // The hub lands the answer whatever becomes of the file, and the seat hears which it was once the result is settled.
+      // The computer the requester's line names: the network's name for this one, the place in the participant's address
+      // (`pod-seat@rig@place`). A folder is shared on a computer, so no agent's address goes in that line.
+      const machine = binding.hubSeat.split("@").at(-1) || binding.hubSeat;
+      // The close this pass reads, taken before its file is: a reopen and a new close, even with the same words and path, is a
+      // later close, whose file may have changed. A note added after the close isn't one.
+      const closedBy = deps.queueRepo.closingTransition(end.qitemId, end.state)?.transitionId ?? null;
+      const file = answerFile(deps, end, machine);
+      // Whether the hub keeps files: null when its tool list couldn't be read. Capability discovery can fail while show
+      // and update still work, so the answer then goes without the file; it never stops this or any other result.
+      let takesFiles: boolean | null = false;
+      if (file) {
+        try { takesFiles = await hub.offers("rig_queue_update", "attachments"); } catch (error) {
+          if (!(error instanceof HubError) || error.kind === "revoked" || !live()) throw error;
+          takesFiles = null;
+        }
+      }
+      // When the named file won't go, the requester reads why at the end of the answer itself: a chat client's read of a
+      // closed request shows its resolution, not the close's notes.
+      const readerLine = file ? answerFileReaderLine(file, takesFiles, machine) : null;
+      const resolution = readerLine ? `${words}\n\n${readerLine}` : words;
+      let refused: HubCloseResult["attachmentsRefused"] = [];
       // A final check before the close: a hub item already closed, by our own close whose answer was lost or by someone
       // else, gets no write, so another actor's failure or cancel never becomes our done.
       let shown = await hub.show(receipt.hub_qitem_id);
       if (!HUB_CLOSED.has(shown.state)) {
+        // The local close may have been reopened or changed while this pass waited on the hub: only the close as it stands now is
+        // sent, with its own file, at the next pass.
+        const current = deps.queueRepo.getById(end.qitemId);
+        if (!current || current.state !== end.state || closingWords(deps.queueRepo, current) !== words || current.closeEvidenceRef !== end.closeEvidenceRef
+          || (deps.queueRepo.closingTransition(current.qitemId, current.state)?.transitionId ?? null) !== closedBy) continue;
         try {
-          await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution: words, note: `Closed on the connected OpenRig.${pickedUp}` });
+          const closed = await hub.close(receipt.hub_qitem_id, { state, closureReason, resolution, note: `Closed on the connected OpenRig.${pickedUp}`,
+            ...(takesFiles && file && "data" in file ? { attachments: [{ name: file.name, data: file.data }] } : {}) });
+          if (closed) refused = closed.attachmentsRefused;
         } catch (error) {
           // Refused: closed by someone else between the check and the close. The readback says how.
           if (!(error instanceof HubError) || error.kind !== "refused") throw error;
@@ -735,13 +896,22 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
       }
       // It counts as our result only when the hub item shows our state, closure reason and resolution. Otherwise the
       // local result stays here, and status shows the hub item as closed elsewhere.
-      if (shown.state !== state || shown.resolution !== words || (shown.closureReason ?? null) !== closureReason) {
+      if (shown.state !== state || !sentResolution(shown.resolution, words, resolution, file ? file.name : null) || (shown.closureReason ?? null) !== closureReason) {
         mark("settled_at", receipt, "closed_on_hub", `The hub item was closed elsewhere (${shown.state}${shown.closureReason ? `, ${shown.closureReason}` : ""}) before this result reached it. The result stays on ${local.qitemId}.`);
         deps.log?.(`network ${binding.id}: hub item ${receipt.hub_qitem_id} was closed elsewhere; its local result stays on ${local.qitemId}`);
         continue;
       }
       mark("settled_at", receipt, end.state);
       result.resultsSent++;
+      const fileNote = file ? answerFileNote(file, takesFiles, shown, refused) : null;
+      if (fileNote) {
+        try {
+          deps.queueRepo.update({ qitemId: end.qitemId, actorSession: LOCAL_SOURCE, transitionNote: fileNote });
+        } catch (error) {
+          // The result is settled; a note that can't be written here is only logged.
+          deps.log?.(`network ${binding.id}: couldn't note on ${end.qitemId} what became of its file: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     } catch (error) {
       if (!(error instanceof HubError) || error.kind !== "refused") throw error;
       deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run(error.message.slice(0, 500), receipt.local_qitem_id);
