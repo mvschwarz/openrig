@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { printCommandError } from "../cli-error.js";
 import { Command } from "commander";
 import { readOwnHostName, resolveEffectiveHost } from "../host-selection.js";
 import { execSync } from "node:child_process";
@@ -333,8 +334,7 @@ left out. --all-peers lists every one (today's compact output).`)
 
       const source = resolveIdentitySource(opts);
       if (!source) {
-        console.error("Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.");
-        process.exitCode = 1;
+        printCommandError("Cannot determine identity. Run inside an OpenRig-managed session, or use --session or --node-id.", "identity_unknown", opts.json);
         return;
       }
       const status = await getDaemonStatus(deps.lifecycleDeps);
