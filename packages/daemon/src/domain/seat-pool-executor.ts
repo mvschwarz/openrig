@@ -14,6 +14,7 @@ import {
   type SeatPoolPendingRow,
   type SeatPoolPhase,
   type SeatPoolPlanState,
+  type SeatReminder,
 } from "./policies/seat-pool.js";
 import type { PolicyEvaluation, PolicyJob } from "./policies/types.js";
 import type { QueueRepository } from "./queue-repository.js";
@@ -538,7 +539,9 @@ export type SeatPoolDispatchWindowReads = SeatPoolStateReads & {
  * now, when it is one of the model's canonical names that no other seat holds or held; a name another node holds now is
  * not the model seat.
  */
-export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
+export function readSeatPoolDispatchWindow(
+  deps: SeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[], lastReminder: () => SeatReminder | null = () => null,
+): Set<string> {
   const inWindow = new Set<string>();
   const asked = new Set(qitemIds);
   if (asked.size === 0) return inWindow;
@@ -558,8 +561,8 @@ export function readSeatPoolDispatchWindow(deps: SeatPoolDispatchWindowReads, se
     }
     // A pool with a live agent owns its tagged rows to the model whatever its capacity: it moves them once an agent frees
     // up or it can add one. Past the window, a row goes back once an agent has been free for a whole evaluation, or after
-    // SEAT_POOL_OWNED_EVALUATIONS more evaluations (or one cooldown).
-    for (const qitemId of seatPoolOwnedRows(block.spec, read, cadence, deps.now().getTime())) {
+    // SEAT_POOL_OWNED_EVALUATIONS more evaluations (or one cooldown). A row the last reminder named isn't owned again.
+    for (const qitemId of seatPoolOwnedRows(block.spec, read, cadence, deps.now().getTime(), lastReminder())) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
   }

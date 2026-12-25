@@ -1,0 +1,69 @@
+# The model seat's parked-owner reminder leaves out a row its pool owns, and names it once the pool's hold on it ends.
+# Three rows wait for the model of a pool of one that takes only rows tagged `pool`: two tagged and one untagged
+# (fixture-level `env.queue` setup, applied right after `up`). The pool adds work-worker-s1 and moves it one tagged row,
+# which keeps that agent busy, so the other tagged row stays with the model and is the pool's by its tag. The reminder
+# comes once the idle model has waited out its 5-minute grace, inside the pool's 10-minute hold, and names one row.
+# One occupant gets at most one reminder an hour, so `down` and `up` put a new occupant in the seat. Its first reminder
+# comes after the hold ended, with the pool's agent running and still busy, and names both rows.
+# Only shipped reads assert: `rig queue list`, `rig ps` and `rig transcript` (the reminder as typed into the seat). The
+# transcript breaks lines at the pane's 80 columns, so each needle, and the short id `own`, ends before that break.
+# What this does NOT prove: that a seat reads the reminder (the stub has no input behaviour), or the other ways a row
+# goes back (an agent free for a whole evaluation, a drain); `seat-pool-dispatch.test.ts` has those.
+# Negative control: without `seatPoolOwnedRows` in `readSeatPoolDispatchWindow`, the first reminder already names both
+# rows, and the "1 open obligation" assertion is expected to fail (step 2, 0-based).
+# It runs on real timers, about 13 minutes, so it is for the local runner and isn't in CI's list.
+scenario: pool-owned-row-returns-to-the-reminder
+topology: ./pool-tagged-stub.yaml
+env:
+  queue:
+    - id: pool-row-1
+      source: harness@pool-tagged-stub
+      destination: work-worker@pool-tagged-stub
+      summary: "pool — taken by the pool's agent"
+      tags: [pool]
+    - id: pool-row-2
+      source: harness@pool-tagged-stub
+      destination: work-worker@pool-tagged-stub
+      summary: "pool — waits for the busy agent"
+      tags: [pool]
+    - id: own
+      source: harness@pool-tagged-stub
+      destination: work-worker@pool-tagged-stub
+      summary: "the model's own work"
+steps:
+  - up: {}
+  - expect:
+      surface: queue
+      within: 300s
+      match:
+        - qitemId: pool-row-1
+          destinationSession: work-worker-s1@pool-tagged-stub
+  - expect:
+      surface: transcript
+      seat: work-worker@pool-tagged-stub
+      within: 540s
+      contains: "holding 1 open obligation: own"
+  - down: {}
+  - up: {}
+  - expect:
+      surface: ps
+      within: 150s
+      match:
+        - name: pool-tagged-stub
+          status: running
+          runningCount: 2
+  - expect:
+      surface: transcript
+      seat: work-worker@pool-tagged-stub
+      within: 600s
+      contains: "holding 2 open obligations: "
+  - expect:
+      surface: queue
+      within: 0ms
+      match:
+        - qitemId: pool-row-2
+          state: pending
+          destinationSession: work-worker@pool-tagged-stub
+        - qitemId: pool-row-1
+          destinationSession: work-worker-s1@pool-tagged-stub
+  - down: {}

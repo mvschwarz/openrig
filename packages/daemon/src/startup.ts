@@ -193,7 +193,7 @@ import { resolveWorkflowHumanDestination } from "./domain/workflow-human-destina
 import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
-import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, type SeatReminder } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { missedDutyNoticeRetry, recordMissedDuty } from "./domain/watchdog-missed-duty.js";
@@ -3116,11 +3116,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
             recoveryOwnedAmong: (qitemIds) =>
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
             // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window, or while the
-            // pool has a live agent within max and owns the row by its tag, for a bounded time past the window
-            // (seatPoolOwnedRows). An unarmed pool's job moves nothing, so it has neither.
+            // pool has a live agent within max and owns the row by its tag, for a bounded time past the window and not again
+            // once the last reminder named it (seatPoolOwnedRows). An unarmed pool's job moves nothing, so it has neither.
             ...(seatPoolArmed.armed
-              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
-                { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }
+              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) =>
+                readSeatPoolDispatchWindow({ ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance },
+                  sessionName, qitemIds, lastReminder) }
               : {}),
             listTransitions: (qitemId: string) =>
               queueRepoInstance

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type Database from "better-sqlite3";
+import { ulid } from "ulid";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
@@ -13,7 +14,7 @@ import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { SeatPoolSlotsRepository, type SeatPoolSlotPhase } from "../src/domain/seat-pool-slots.js";
 import type { SeatPoolSpec } from "../src/domain/seat-pool-spec.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { WatchdogHistoryLog, type WatchdogHistoryEntry } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, planSeatPool, SEAT_POOL_OWNED_EVALUATIONS, seatPoolOwnedRows, type SeatPoolAgentFacts, type SeatPoolPendingRow } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, resolveSeatPoolModel, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
@@ -901,8 +902,10 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
   type World = ReturnType<typeof poolWorld>;
 
   /** The parked-owner consumer as the daemon composes it, the model seat parked holding its open rows, with the pool's
-   *  dispatch window read from this world. */
-  const remind = async (w: World, m: Model, seat = m.session) => {
+   *  dispatch window read from this world. `past.sent` is the last reminder typed and sent to `gen-1`, and `past.told`
+   *  collects the rows each escalation names. */
+  const remind = async (w: World, m: Model, seat = m.session,
+    past: { sent?: WatchdogHistoryEntry; told?: string[][]; generation?: string } = {}) => {
     const open = () => w.queue.listOpenObligations(seat, 100);
     const policy = makeParkedOwnerConsumerPolicy({
       diagnoseRig: () => ({ seats: [{
@@ -911,22 +914,29 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
         activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
         obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
       }] }),
-      history: { listForJob: () => [], countForJob: () => 0 },
+      history: {
+        listForJob: () => (past.sent ? [past.sent] : []), countForJob: () => 0,
+        latestAcceptedSendTo: (_job, target, generation) => past.sent?.deliveryTargetSession === target
+          && past.sent.evaluationNotes?.["occupantGeneration"] === generation ? past.sent : null,
+      },
       rows: {
         listTransitions: (qitemId) => w.queue.listTransitions(qitemId).map((t) => ({
           ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId,
         })),
         appendNote: (qitemId, note) => {
           w.queue.update({ qitemId, actorSession: "watchdog@system", transitionNote: note });
+          // on this world's clock: the escalation is timed from the delivered note
+          w.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = ?").run(w.clock.now.toISOString(), qitemId, note);
           return { ok: true };
         },
         recordNudgeResult: () => {},
         listOpenIds: () => open().map((r) => r.qitemId),
-        inPoolDispatchWindow: (sessionName, qitemIds) =>
-          poolExecutor.readSeatPoolDispatchWindow({ ...w.deps, jobsRepo: w.jobsRepo }, sessionName, qitemIds),
+        inPoolDispatchWindow: (...asked) =>
+          poolExecutor.readSeatPoolDispatchWindow({ ...w.deps, jobsRepo: w.jobsRepo }, ...asked),
       },
-      occupantGeneration: () => "gen-1",
+      occupantGeneration: () => past.generation ?? "gen-1",
       now: () => w.clock.now.getTime(),
+      escalateUnclaimed: async ({ qitemIds }) => { past.told?.push([...qitemIds].sort()); return ["lead@pool-rig"]; },
     } as Parameters<typeof makeParkedOwnerConsumerPolicy>[0]);
     const job = {
       jobId: "job-parked-owner", policy: PARKED_OWNER_POLICY_NAME, target: { session: makeRigAnchor(m.rigName) }, intervalSeconds: 120,
@@ -938,9 +948,16 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       action: result.action,
       named: result.action === "send" ? (result.notes as { obligations?: string[] }).obligations : undefined,
       skipped: (result as { notes?: { skippedSeats?: unknown } }).notes?.skippedSeats,
+      notes: result.action === "send" ? result.notes : undefined,
     };
   };
   const LEFT_OUT = (m: Model, seat = m.session) => ({ action: "skip", named: undefined, skipped: [{ seat, why: "pool-dispatch-window" }] });
+  /** The reminder `result` as the engine records it once typed and sent, now, to `gen-1`. */
+  const sentNow = (w: World, m: Model, result: Awaited<ReturnType<typeof remind>>): WatchdogHistoryEntry => ({
+    historyId: ulid(w.clock.now.getTime()), jobId: "job-parked-owner", evaluatedAt: w.clock.now.toISOString(), outcome: "sent",
+    skipReason: null, deliveryTargetSession: m.session, deliveryStatus: "ok", deliveryMessage: "wake",
+    evaluationNotes: { ...result.notes, deliveryFact: "accepted" },
+  });
   /** The world's clock `seconds` after the row was created. */
   const at = (w: World, qitemId: string, seconds: number) => {
     w.clock.now = new Date(Date.parse(w.queue.getById(qitemId)!.tsCreated) + seconds * 1000);
@@ -1453,6 +1470,80 @@ describe("seat-pool dispatch window and the parked-owner reminder (#4502)", () =
       expect(await remind(w, m)).toEqual(LEFT_OUT(m));
       at(w, q, ownedFor);
       expect(await remind(w, m)).toMatchObject({ action: "send", named: [q] });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  // A pool whose cooldown is longer than the reminder's 15 min escalation bound. An agent free for a whole evaluation gives
+  // the row back to the reminder, and then goes to work before the pool's hold on the row would have ended.
+  const givenBack = async (w: World) => {
+    const m = w.model({ ...SPEC, max: 1, cooldownSeconds: 3600, dispatchTag: "pool" });
+    const s1 = w.agent(m, 1, "live");
+    w.idle(s1);
+    const job = w.jobFor(m);
+    const q = await w.row(m.session, ["pool"]);
+    const windowEnd = SPEC.dispatchAfterSeconds + (job.scanIntervalSeconds ?? job.intervalSeconds);
+    at(w, q, windowEnd);
+    return { m, s1, q, windowEnd };
+  };
+
+  // Alone, the reminder's rows are unchanged since it was delivered. Beside another row, a later one keeps the owner waiting
+  // out its interval: the reminder's other escalation path.
+  it.each(["alone", "beside another row"] as const)("A row given back to the reminder and named in it stays there when the free agent goes to work: unclaimed past the bound, it is escalated on time (%s).", async (rows) => {
+    const w = poolWorld();
+    try {
+      const { m, s1, q, windowEnd } = await givenBack(w);
+      const named = [q, ...(rows === "alone" ? [] : [await w.row(m.session)])].sort();
+      const first = await remind(w, m);
+      expect({ action: first.action, named: [...(first.named ?? [])].sort() }).toEqual({ action: "send", named });
+      const sent = sentNow(w, m, first);
+      if (rows === "beside another row") await w.row(m.session);
+      w.working(s1);
+
+      const told: string[][] = [];
+      const why = rows === "alone" ? "unchanged-since-last-wake" : "owner-min-interval";
+      for (let minutes = 2; minutes <= 20; minutes += 2) {
+        at(w, q, windowEnd + minutes * 60);
+        expect((await remind(w, m, m.session, { sent, told })).skipped, `${minutes} min`).toMatchObject([{ why }]);
+        if (minutes === 14) expect(told).toEqual([]);
+      }
+      // every row the reminder named, once, 15 min after it
+      expect(told).toEqual([named]);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("Only the rows the last reminder named to this occupant stay the model's, and only for that wait: a row it left out, a successor's rows and a row back from the pool are the pool's.", async () => {
+    const w = poolWorld();
+    try {
+      const { m, s1, q, windowEnd } = await givenBack(w);
+      const since = (qitemId: string, atMs: number) => w.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?")
+        .run(new Date(atMs).toISOString(), qitemId);
+      // a second row, still inside its window when the reminder goes, so the reminder leaves it out
+      const young = await w.row(m.session, ["pool"]);
+      since(young, w.clock.now.getTime() - 30_000);
+      const first = await remind(w, m);
+      expect(first).toMatchObject({ action: "send", named: [q] });
+      const sent = sentNow(w, m, first);
+      const told: string[][] = [];
+
+      w.working(s1);
+      for (const minutes of [2, 18]) {
+        at(w, q, windowEnd + minutes * 60);
+        expect((await remind(w, m, m.session, { sent, told })).skipped).toMatchObject([{ why: "unchanged-since-last-wake" }]);
+      }
+      expect(told).toEqual([[q]]);
+      // a successor in the model seat got no reminder
+      expect(await remind(w, m, m.session, { sent, generation: "gen-2" })).toEqual(LEFT_OUT(m));
+
+      // the pool moves the row to its agent and it comes back to the model: its wait starts again
+      w.queue.routeToFallback(q, s1.session, "test: moved", { expectState: "pending" });
+      w.queue.routeToFallback(q, m.session, "test: moved back", { expectState: "pending" });
+      w.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND actor_session = ?").run(w.clock.now.toISOString(), q, FALLBACK_ACTOR);
+      w.clock.now = new Date(w.clock.now.getTime() + 30_000);
+      expect(await remind(w, m, m.session, { sent })).toEqual(LEFT_OUT(m));
     } finally {
       w.db.close();
     }
