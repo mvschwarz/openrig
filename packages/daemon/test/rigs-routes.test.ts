@@ -485,6 +485,63 @@ describe("Rig CRUD routes", () => {
     expect(body.nodes[0].data.status).toBeNull();
   });
 
+  // #5314: `status` is the stored session status; these two fields say why a seat isn't running.
+  describe("GET /api/rigs/:id/graph tells a stopped seat from a lost one", () => {
+    const seedRunningSeat = () => {
+      const rig = repo.createRig("r01");
+      const node = repo.addNode(rig.id, "dev.impl", { runtime: "claude-code" });
+      const session = sessionRegistry.registerSession(node.id, "dev-impl@r01");
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateBinding(node.id, {
+        tmuxSession: session.sessionName, tmuxPane: "%1", attachmentType: "tmux",
+      });
+      return { rig, node, session };
+    };
+    const readSeat = async (rigId: string) => {
+      const graph = await (await app.request(`/api/rigs/${rigId}/graph`)).json();
+      const [inventory] = await (await app.request(`/api/rigs/${rigId}/nodes`)).json();
+      return { graph: graph.nodes[0].data, inventory };
+    };
+
+    it("a running seat reads running and not stopped", async () => {
+      const { rig } = seedRunningSeat();
+
+      const { graph } = await readSeat(rig.id);
+      expect(graph).toMatchObject({ status: "running", sessionStatus: "running", intentionallyStopped: false });
+    });
+
+    it("a seat stopped with rig down reads intentionallyStopped", async () => {
+      const { rig } = seedRunningSeat();
+      const down = await app.request("/api/down", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rigId: rig.id }),
+      });
+      expect(down.status).toBe(200);
+
+      const { graph, inventory } = await readSeat(rig.id);
+      expect(graph).toMatchObject({ status: "exited", sessionStatus: "exited", intentionallyStopped: true });
+      expect(inventory).toMatchObject({ sessionStatus: "exited", intentionallyStopped: true });
+    });
+
+    it("a seat whose tmux session is missing reads detached while its stored status stays running", async () => {
+      const { rig, node, session } = seedRunningSeat();
+      new SeatIdentityStore(db).upsert({
+        nodeId: node.id,
+        sessionName: session.sessionName,
+        verdict: "pane_missing",
+        evidenceSource: "tmux_session",
+        reason: "session_missing",
+        evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+        observedAt: new Date(Date.now() + 1).toISOString(),
+      });
+
+      const { graph, inventory } = await readSeat(rig.id);
+      expect(graph).toMatchObject({ status: "running", sessionStatus: "detached", intentionallyStopped: false });
+      expect(inventory).toMatchObject({ sessionStatus: "detached", intentionallyStopped: false });
+    });
+  });
+
   it("GET /api/rigs/:id/graph with nonexistent id -> 404", async () => {
     const res = await app.request("/api/rigs/nonexistent/graph");
     expect(res.status).toBe(404);
