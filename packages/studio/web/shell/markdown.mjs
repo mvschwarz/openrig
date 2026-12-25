@@ -64,6 +64,14 @@ export const withPaths = (text, found) => String(text ?? "").split(/(```[\s\S]*?
  */
 export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href({ file: f }), signal, cache = new Map(), breaks = false, studioLinks = false, studioFallback = false, appLinks = true, back = null, quiet = false, seat = null, pathLinks = false, localFiles = true, resolveMs = RESOLVE_MS } = {}) {
   const parser = new M.Marked({ gfm: true, breaks });
+  // Only ~~text~~ strikes through. GFM in marked also takes a single ~ pair, and agents write home paths (~/proj) all the time: an
+  // answer naming two of them came out crossed out between them. A lone run of ~ that doesn't open ~~text~~ is just text.
+  parser.use({ tokenizer: { del(src) {
+    const m = /^~~(?=[^\s~])([\s\S]*?[^\s~])~~(?=[^~]|$)/.exec(src);
+    if (m) return { type: "del", raw: m[0], text: m[1], tokens: this.lexer.inlineTokens(m[1]) };
+    const run = /^~+/.exec(src);
+    return run ? { type: "text", raw: run[0], text: run[0] } : false;
+  } } });
   // A SPEC's front matter rendered as a giant heading (its closing '---' made the YAML a
   // setext heading). In a file, it's a quiet metadata block above the document instead.
   const fm = file ? frontMatter(src) : { meta: null, body: String(src ?? "") };
