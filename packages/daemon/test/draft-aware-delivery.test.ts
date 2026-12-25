@@ -1342,6 +1342,30 @@ describe("supported seat and queue integration", () => {
     expect(typedInto(f, "a")).toEqual([]);
   });
 
+  it("#5196: a folded hold-mode wake woken again since tells the owner and the sender what the newest wake did, not that nothing was typed", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.guard.set("a", { mode: "hold" }, "human@test", "manual terminal");
+    f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id='b'").run();
+    const first = await f.repo.create({ sourceSession: "sibling@test", destinationSession: "worker@test", body: "first work" });
+    await vi.waitFor(() => expect(f.repo.getById(first.qitemId)!.lastNudgeResult).toBe("retained:typing_guard"));
+    const second = await f.repo.create({ sourceSession: "sibling@test", destinationSession: "worker@test", body: "second work" });
+    await vi.waitFor(() => expect(f.repo.getById(second.qitemId)!.lastNudgeResult).toBe("retained:typing_guard"));
+    // The first is woken again at the seat, and a restart left that wake unconfirmed without rewriting the row's held result.
+    f.db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'sibling@test', 'worker@test', 'wake again', ?, 'indeterminate', ?)`)
+      .run(`wake-intent-${first.qitemId}-again`, first.qitemId, new Date(Date.now() + 1000).toISOString());
+    f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run(new Date(Date.now() - 45 * 60_000).toISOString(), first.qitemId);
+    const tick = await heldLadder(f, 30);
+    await tick(); await tick();
+    const newest = `the newest wake for ${first.qitemId} at worker@test may have been delivered, so its hold isn't confirmed`;
+    const reason = notes(f, first.qitemId, "escalation-rung:")[0]!;
+    expect(reason).toContain(`min ago, and it isn't retried; ${newest}`);
+    expect(reason).not.toContain("nothing was typed");
+    const told = f.submissions.filter(s => s.includes(`Your queue row ${first.qitemId} to worker@test is still waiting, not lost`));
+    expect(told).toHaveLength(1);
+    expect(told[0]).toContain(`worker@test's typing guard held its wake earlier; ${newest}`);
+    expect(told[0]).not.toContain("nothing was typed");
+  });
+
   it("tells the owner and the sender once when a draft left in the box gives no idle report, once the window passes", async () => {
     const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
     f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id='b'").run();

@@ -18,7 +18,7 @@ import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHand
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
-import { HELD_SENDER_NOTICE_PREFIX, rowWakeAtSeat, unheldWakeWords } from "./outbox-handler.js";
+import { HELD_SENDER_NOTICE_PREFIX, rowWakeAtSeat, unheldWakeWords, type RowWakeAtSeat } from "./outbox-handler.js";
 import { readWakeOutcome } from "./connection-contract.js";
 import { recordSlowSyncSite, runSyncSite } from "./sync-site-wrap.js";
 // S01 (OPR.0.5.5.1) — WAKE OR ESCALATE ON BATONS. A handoff whose wake fails must never
@@ -489,9 +489,12 @@ function idleRetriedDraftHold(row: HeldRowFacts & { destinationSession: string }
 }
 
 /** #5196: what became of a held row's wake when its seat no longer confirms the hold (folded into a later held message from
- *  the same sender, retired, followed by a newer wake, not on record, or unreadable); null while a wake of it is held there. */
-function heldWords(db: Database.Database, row: { qitemId: string; destinationSession: string }): string | null {
-  return unheldWakeWords(rowWakeAtSeat(db, row.qitemId, row.destinationSession), row.qitemId, row.destinationSession);
+ *  the same sender, retired, followed by a newer wake, not on record, or unreadable), and that state; null while a wake of it
+ *  is held there. A `newest` wake may have been typed since the hold, so the messages around these words don't say nothing was. */
+function heldWords(db: Database.Database, row: { qitemId: string; destinationSession: string }): { state: RowWakeAtSeat["state"]; words: string } | null {
+  const at = rowWakeAtSeat(db, row.qitemId, row.destinationSession);
+  const words = unheldWakeWords(at, row.qitemId, row.destinationSession);
+  return words === null ? null : { state: at.state, words };
 }
 
 function heldCreatedRow(row: HeldRowFacts): boolean {
@@ -670,7 +673,7 @@ export function readWakeLadderBackstop(db: Database.Database, qitemId: string, a
       // #5196: `held` says the guard holds the wake now (queue-waiting.ts), so a wake no longer confirmed held there isn't
       // marked held; the words say it was held earlier. Nothing is replayed either way.
       : mode === "held" ? (unheld
-        ? { note: `Held earlier by ${row.destinationSession}'s typing guard: nothing was typed, and it isn't retried; ${unheld}. One notice goes out if it's still waiting then.` }
+        ? { note: `Held earlier by ${row.destinationSession}'s typing guard${unheld.state === "newest" ? "" : ": nothing was typed"}, and it isn't retried; ${unheld.words}. One notice goes out if it's still waiting then.` }
         : { held: true, note: `Held by ${row.destinationSession}'s typing guard: nothing was typed, and it isn't retried. Read it with rig seat held-messages ${row.destinationSession}; one notice goes out if it's still waiting then.` })
         : { note: "Earliest eligibility; the next scheduler pass rechecks provider state, custody and the shared destination budget." }),
   };
@@ -714,7 +717,7 @@ function stageHeldSenderNotice(deps: WakeLadderDeps, m: { row: QueueItem; view: 
   try { if (deps.queueRepo.isHumanDestination(sender)) return null; } catch { return null; }
   const unheld = heldWords(deps.db, row);
   const body = held.heldBy === "typing-guard" && unheld
-    ? `Your queue row ${row.qitemId} to ${dest} is still waiting, not lost: ${dest}'s typing guard held its wake, so nothing was typed there, and ${unheld}. A recovery row went to ${owner}.`
+    ? `Your queue row ${row.qitemId} to ${dest} is still waiting, not lost: ${dest}'s typing guard held its wake${unheld.state === "newest" ? " earlier;" : ", so nothing was typed there, and"} ${unheld.words}. A recovery row went to ${owner}.`
     : held.heldBy === "typing-guard"
     ? `Your queue row ${row.qitemId} to ${dest} is held, not lost: ${dest}'s typing guard holds its wakes, so nothing was typed there. It's readable with rig seat held-messages ${dest}, and a recovery row went to ${owner}.`
     : `Your queue row ${row.qitemId} to ${dest} is still held after ${minutesSince(row.tsCreated, now)} min (${m.view.attempts} retries): ${dest}'s draft-aware guard stopped each try before typing anything (a draft, a prompt, a seat that wasn't ready, or input it couldn't read or reach). The row stays pending, not lost, and a recovery row went to ${owner}.`;
@@ -1128,7 +1131,7 @@ export async function runWakeLadderTick(deps: WakeLadderDeps): Promise<WakeLadde
           ? `wake failed ${view.attempts} times over ${minutesSince(view.firstMarkerTs ?? row.tsCreated, now)} min`
           : mode === "held"
             ? unheld
-              ? `held earlier by ${row.destinationSession}'s typing guard, ${minutesSince(row.tsCreated, now)} min ago: nothing was typed, and it isn't retried; ${unheld}`
+              ? `held earlier by ${row.destinationSession}'s typing guard, ${minutesSince(row.tsCreated, now)} min ago${unheld.state === "newest" ? "" : ": nothing was typed"}, and it isn't retried; ${unheld.words}`
               : `held by ${row.destinationSession}'s typing guard for ${minutesSince(row.tsCreated, now)} min: nothing was typed, and it isn't retried; read it with rig seat held-messages ${row.destinationSession}`
             : readWakeOutcome(row.lastNudgeResult)?.route === null
               ? `wake outcome unknown (unrecognised result "${row.lastNudgeResult!.slice(0, 80)}") with no pickup evidence over ${minutesSince(row.tsCreated, now)} min`

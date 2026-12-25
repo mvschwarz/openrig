@@ -3528,6 +3528,9 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(ladder.note).toMatch(/^Held earlier by worker@r's typing guard/);
     expect(ladder.note).toContain(`the newest wake for ${handed} at worker@r was delivered, so its hold isn't confirmed`);
     expect(ladder.note).not.toMatch(/folded/);
+    // The newer wake may have been typed, so the lead doesn't say nothing was.
+    expect(ladder.note).toBe(`Held earlier by worker@r's typing guard, and it isn't retried; the newest wake for ${handed} at worker@r was delivered, `
+      + `so its hold isn't confirmed and it's treated as unclaimed work (rig queue show ${handed}). One notice goes out if it's still waiting then.`);
     await sweep();
     expect(await unclaimedFinding(delivered)).toHaveLength(1);
     expect(await unclaimedFinding(last)).toEqual([]);
