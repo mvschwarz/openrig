@@ -67,8 +67,10 @@ export function checkClaudeAuth(deps: ProviderAuthDeps, installed: boolean): Pro
         // token too, so the words say to stop it first (rig daemon start refuses a running one). Nothing reads or asks for the token.
         fix: (deps.env ?? process.env).CLAUDECODE === "1"
           ? "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
-            + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set (if the daemon is already running, stop it first "
-            + "with `rig daemon stop`; the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
+            + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
+            + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
+            + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
+            + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
             + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
             + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
             + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "

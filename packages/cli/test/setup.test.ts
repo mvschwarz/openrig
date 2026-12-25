@@ -514,7 +514,7 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean; otherWriter?: boolean }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean; brokenLink?: boolean; otherWriter?: boolean; savedBetween?: boolean; cutMidChar?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const links = new Set(opts.brokenLink ? ["/home/ada/.profile"] : []);
       const said: string[] = [], asked: string[] = [];
@@ -524,11 +524,14 @@ describe("rig setup", () => {
           // A write that gets part of the line in before it fails (EFBIG under a file-size limit, say).
           // Another writer's line lands first (an editor saving the profile meanwhile).
           if (opts.otherWriter) files[p] = (files[p] ?? "") + "export EDITOR=vim\n";
+          // A write that stops inside a multibyte character: the read-back ends with one U+FFFD.
+          if (opts.cutMidChar) { files[p] = (files[p] ?? "") + c.slice(0, c.indexOf("\u00e9")) + "\ufffd"; throw new Error("EFBIG: file too large"); }
           if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
           if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c;
         },
         // What was at the path before the append, without following a link: a broken link is there, though nothing reads.
-        sizeBefore: (p) => opts.brokenLink ? "unknown" : p in files ? Buffer.byteLength(files[p]!) : "absent",
+        // An editor saving the profile after setup read it and before it measured it: the size is the saved file's.
+        sizeBefore: (p) => opts.brokenLink ? "unknown" : opts.savedBetween ? Buffer.byteLength(files[p] ?? "") - 6 : p in files ? Buffer.byteLength(files[p]!) : "absent",
         restore: (p, before) => {
           if (opts.restoreFails) throw new Error("EROFS");
           // As the daemon's own restore does: nothing there before (null, as an earlier restore was told) unlinks the path.
@@ -586,6 +589,25 @@ describe("rig setup", () => {
       expect(files["/home/ada/.profile"]).toBe(`# mine\nexport EDITOR=vim\n${LINE.slice(0, 8)}`);
       expect(said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and something else changed it meanwhile, so setup left it as it is. Its last line may be part of this one, starting "export PATH=": check the end of the file and remove it. To add it yourself, put this line in it:`, `  ${LINE}`]);
     });
+    // The rollback's offset must describe the same file the own-bytes check compared: a size measured after another save is
+    // a different file, so it isn't cut.
+    it("doesn't cut a profile whose measured size isn't the one setup read", async () => {
+      const { files, said } = await run({ answer: true, partial: true, savedBetween: true, files: { "/home/ada/.profile": "# mine and more\n" } });
+      expect(files["/home/ada/.profile"]).toBe(`# mine and more\n${LINE.slice(0, 8)}`);
+      expect(said[0]).toContain("so setup left it as it is");
+    });
+    // A write cut inside a multibyte character of the folder is still setup's own: it's rolled back.
+    it("rolls back a write cut inside a multibyte character", async () => {
+      const said: string[] = [];
+      const files: Record<string, string> = { "/home/ada/.profile": "# mine\n" };
+      const bin = "/home/ada/caf\u00e9/bin";
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: bin, readFile: (p) => files[p] ?? null, exists: (p) => p in files,
+        appendFile: (p, c) => { files[p] = (files[p] ?? "") + c.slice(0, c.indexOf("\u00e9")) + "\ufffd"; throw new Error("EFBIG: file too large"); },
+        sizeBefore: (p) => Buffer.byteLength(files[p] ?? ""), restore: (p, before) => { if (typeof before === "number") files[p] = Buffer.from(files[p]!).subarray(0, before).toString(); },
+        say: (l) => said.push(l), ask: async () => true });
+      expect(files["/home/ada/.profile"]).toBe("# mine\n");
+      expect(said[0]).toContain("so it wasn't changed");
+    });
     // The words never quote the profile's own text (it can hold a secret), and a file the write created says so.
     it("a partial write's words quote none of the profile, and name a file the write created", async () => {
       const secret = `export API_KEY="${"s".repeat(40)}"`;
@@ -628,13 +650,21 @@ describe("rig setup", () => {
     });
     // The line setup writes escapes $, `, " and \ in the folder: it's recognized as already there, as is a plain quoted spelling.
     it("recognizes the escaped folder spelling it writes, and a plain quoted one", async () => {
-      for (const profile of ['export PATH="/home/ada/a\\$b/bin:$PATH"\n', "PATH='/home/ada/a$b/bin':$PATH\n", 'PATH="/a b:/home/ada/a\\$b/bin:$PATH"\n']) {
+      for (const profile of ['export PATH="/home/ada/a\\$b/bin:$PATH"\n', "PATH='/home/ada/a$b/bin':$PATH\n", 'PATH="/a b:/home/ada/a\\$b/bin:$PATH"\n',
+        "PATH=/home/ada/a\\$b/bin:$PATH\n"]) {
         const said: string[] = [], asked: string[] = [];
         await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: "/home/ada/a$b/bin", readFile: () => profile, appendFile: () => { throw new Error("no write"); },
           exists: () => true, say: (l) => said.push(l), ask: async (q) => { asked.push(q); return false; } });
         expect(asked, profile).toEqual([]);
         expect(said[0], profile).toContain("already puts /home/ada/a$b/bin on PATH");
       }
+    });
+    // Inside single quotes bash keeps a backslash, so the escaped spelling there names another folder: the offer stays.
+    it("doesn't count an escaped spelling inside single quotes", async () => {
+      const asked: string[] = [];
+      await offerLoginPath({ shell: "bash", home: "/home/ada", binDir: "/home/ada/a$b/bin", readFile: () => "PATH='/home/ada/a\\$b/bin':$PATH\n",
+        appendFile: () => {}, exists: () => true, say: () => {}, ask: async (q) => { asked.push(q); return false; } });
+      expect(asked).toHaveLength(1);
     });
     it.each([[`PATH="${BIN}:$PATH"\n`], [`export PATH=${BIN}:$PATH\n`], [`  export PATH="$HOME/x:${BIN}" # mine\n`], [`PATH+=":${BIN}"\n`]])(
       "counts an active PATH assignment naming it: %j", async (profile) => {

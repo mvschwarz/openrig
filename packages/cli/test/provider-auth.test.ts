@@ -54,8 +54,10 @@ describe("selectCodexProviderAuth", () => {
 describe("claude_auth inside Claude Code's tool", () => {
   const notSignedIn = { exec: () => { throw new Error("not logged in"); } };
   const TOKEN_WORDS = "If you signed in with a token, it isn't visible to commands Claude Code runs (Claude Code doesn't pass that token to them): "
-    + "run `rig setup` and `rig daemon start` in your own terminal, where your token is set (if the daemon is already running, stop it first "
-    + "with `rig daemon stop`; the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
+    + "run `rig setup` in your own terminal, where your token is set, with the options you used here (such as --providers or --no-herdr), so it "
+    + "checks and installs only what you chose. Then restart the daemon the way it's started, keeping its listener and bearer settings: through "
+    + "its service if systemd or launchd runs it, with the token in that service's environment, or with `rig daemon stop` and `rig daemon start` "
+    + "from that terminal (the team's agents keep running). Seats get the token when your shell's startup files export it; if you set it "
     + "only in that terminal, also add CLAUDE_CODE_OAUTH_TOKEN to the daemon's `recovery.provider_auth_env_allowlist` before starting it, so it "
     + "passes the token to every seat. It's a comma list: keep the names already there. If OPENRIG_RECOVERY_PROVIDER_AUTH_ENV_ALLOWLIST is set "
     + "where the daemon starts, that list wins, so add the name there; otherwise `rig config get recovery.provider_auth_env_allowlist` shows the "
@@ -71,9 +73,10 @@ describe("claude_auth inside Claude Code's tool", () => {
   });
   // The agent may already have started the daemon without the token: then rig daemon start refuses, and the running daemon still
   // lacks it. The words cover that case with a stop first, as doctor's own fix does.
-  it("covers a daemon the agent already started: stop it first, and the agents keep running", () => {
-    expect(checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true).fix)
-      .toContain("(if the daemon is already running, stop it first with `rig daemon stop`; the team's agents keep running)");
+  it("covers a daemon already running: restarted the way it's started, its service or the terminal, and the agents keep running", () => {
+    const fix = checkClaudeAuth(deps({ ...notSignedIn, env: { CLAUDECODE: "1" } }), true).fix;
+    expect(fix).toContain("restart the daemon the way it's started, keeping its listener and bearer settings");
+    expect(fix).toContain("with `rig daemon stop` and `rig daemon start` from that terminal (the team's agents keep running)");
   });
   it("in a terminal with no sign-in: claude auth login, as before", () => {
     expect(checkClaudeAuth(deps({ ...notSignedIn, env: {} }), true).fix).toBe("Run `claude auth login` or open `claude` once to complete authentication, then rerun `rig setup`.");

@@ -933,6 +933,26 @@ export function pathAssignmentValue(line: string): string | null {
   return line.slice(m[0].length, i);
 }
 
+/** A shell word's value as bash reads it, without expansion: single quotes keep everything, double quotes keep everything but
+ *  a backslash before $, `, " or \, and outside quotes a backslash keeps the next character. `$PATH` stays as written. */
+export function shellWordValue(word: string): string {
+  let out = "", quote: string | null = null;
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i]!;
+    if (quote === "'") { if (c === "'") quote = null; else out += c; continue; }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < word.length && '$`"\\'.includes(word[i + 1]!)) out += word[++i]!;
+      else out += c;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "\\" && i + 1 < word.length) out += word[++i]!;
+    else out += c;
+  }
+  return out;
+}
+
 /** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
  *  rig's folder to the login profile, and append it only on the person's yes; with no yes, or no way to ask, print the line to
  *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
@@ -963,10 +983,9 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
   const current = read ?? "";
   // Only a PATH assignment naming exactly this folder counts: not a comment, another variable, a comment after a PATH line, nor
   // a folder that only starts with its name.
-  // The folder as written plainly, or as setup's own line writes it (its $, `, " and \ escaped).
-  const spelled = (dir: string) => new RegExp(`(^|[:="'\\s])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[:"'\\s])`);
-  const folders = [spelled(input.binDir), spelled(input.binDir.replace(/[\\$`"]/g, "\\$&"))];
-  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && folders.some((f) => f.test(value)); })) {
+  // The PATH value as bash reads it (quotes and escapes), split into its folders: one of them must be this folder exactly.
+  const dir = input.binDir.replace(/\/+$/, "");
+  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && shellWordValue(value).split(":").some((entry) => entry.replace(/\/+$/, "") === dir); })) {
     // Doctor warned anyway (that's why this runs): the folder is there, so something else is missing.
     input.say(`${profile} already puts ${input.binDir} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`);
     return;
@@ -991,7 +1010,12 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
       const was = latest ?? "";
       let now: string | null = null;
       try { now = input.readFile(profile); } catch { now = null; }
-      const ours = now === null ? latest === null : now.startsWith(was) && added.startsWith(now.slice(was.length));
+      // A write cut inside a multibyte character reads back with one U+FFFD at its end: still setup's own. The rollback's
+      // offset is the size measured before the write, so it must be the size of the text compared here, or it's another
+      // file (saved in between) and isn't cut.
+      const tail = now === null ? "" : now.slice(was.length).replace(/\uFFFD$/, "");
+      const sameFile = typeof before !== "number" || before === Buffer.byteLength(was, "utf-8");
+      const ours = now === null ? latest === null : sameFile && now.startsWith(was) && added.startsWith(tail);
       if (ours && now !== null && now !== was) try { input.restore?.(profile, before); } catch { /* checked below */ }
       if (ours) {
         try { now = input.readFile(profile); } catch { now = null; }
