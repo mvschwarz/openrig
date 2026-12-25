@@ -1034,7 +1034,7 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
       docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS),   // The project list (dir) never shows them
       // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names, and what its agents finished
       // in the last day. A paired machine's Core holds its own jobs (this read doesn't relay watchdog reads), so its page names that machine.
-      ...(dir ? {} : { handled: handledOf(svcItems), ...(onMachine ? { scheduleOn: onMachine } : await dutiesOf(mspec.text, daemon).then((d) => ({ duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
+      ...(dir ? {} : { handled: handledOf(svcItems), ...(onMachine ? { scheduleOn: machineNames.get(onMachine) ?? onMachine } : await dutiesOf(mspec.text, daemon).then((d) => ({ duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
   }
   // Each slice as OpenRig projects it (Core's scopes view: stage, status, proof-contract pairing), and who's on it from the queue (owner,
   // next step and who it waits on, last movement, "No one on this"). Work's mission table, overview and sidebar read these.

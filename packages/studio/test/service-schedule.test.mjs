@@ -33,6 +33,11 @@ test("the duties are the Standing duties list lines, in their own words, a line 
   assert.deepEqual([dutyLines(many).duties.length, dutyLines(many).more], [MAX_DUTIES, 20 - MAX_DUTIES]);
 });
 
+test("a duty in the template's pipe form (duty | trigger | its reminder's id | output) is named by its first field", () => {
+  const spec = `## Standing duties\n- Daily digest | trigger: 9:00 Europe/Lisbon, skipped Saturday and Sunday | watchdog id: ${ID1} | output: a queue row to the lead\n- Weekly report | trigger: Monday | the script reports.sh | output: a post\n`;
+  assert.deepEqual(dutyLines(spec), { duties: [{ words: "Daily digest", jobId: ID1 }, { words: "Weekly report", jobId: null }], more: 0 });
+});
+
 test("how often, in words", () => {
   assert.deepEqual([86_400, 604_800, 172_800, 3_600, 21_600, 1_800, 0].map(everyWords), ["Daily", "Weekly", "Every 2 days", "Hourly", "Every 6 hours", "Every 30 minutes", "Repeating"]);
 });

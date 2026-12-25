@@ -20,8 +20,10 @@ export function dutyLines(spec) {
     if (!/^\s*(?:[-*]|\d+\.)\s+\S/.test(l)) continue;   // a duty is a list line; prose around the list isn't one
     if (duties.length >= MAX_DUTIES) { more++; continue; }
     const m = ULID.exec(l);
-    // The duty's own words: the line without its list mark, the id and what only pointed at it ("watchdog", "reminder", "id").
-    const words = (m ? l.replace(m[0], "") : l).replace(/^\s*(?:[-*]|\d+\.)\s+/, "").replace(/[`*_]/g, "")
+    // The duty's own words: in the template's pipe form (duty | trigger | its reminder's id | where its output goes) its first field;
+    // else the line without its list mark, the id and what only pointed at it ("watchdog", "reminder", "id").
+    const bare = l.replace(/^\s*(?:[-*]|\d+\.)\s+/, ""), first = bare.split(/\s+\|\s+/)[0];
+    const words = (m ? first.replace(m[0], "") : first).replace(/[`*_]/g, "")
       .replace(/\(\s*(?:watchdog|reminder)?\s*(?:id)?\s*:?\s*\)/gi, "").replace(/\b(?:watchdog|reminder)\s*(?:id)?\s*:?\s*$/i, "")
       .replace(/[\s:;,—–-]+$/, "").trim();
     duties.push({ words: words.slice(0, 160) || "A standing duty", jobId: m ? m[0] : null });
