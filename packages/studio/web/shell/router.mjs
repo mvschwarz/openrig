@@ -42,5 +42,11 @@ export function makeRouter(places, origin = "http://studio.local") {
     else if (target?.kind && target.kind !== "file" && peekPlace(target.kind) && typeof target.ref === "string" && target.ref) u.searchParams.set("peek", `${target.kind}:${target.ref}`);
     return u.pathname + u.search;
   }
-  return { parse, href, withPeek, placeOf, peekPlace };
+  /** Whether an address is a place's front (what its tab opens: Agents' list, Needs you's cards), not a page inside it (an agent, a card, a
+   *  filter). An open drawer doesn't count. @param {string} at @param {string} id */
+  function atFront(at, id) {
+    const a = parse(at), b = parse(`/${id}`);
+    return a.place.id === id && JSON.stringify(a.route) === JSON.stringify(b.route);
+  }
+  return { parse, href, withPeek, placeOf, peekPlace, atFront };
 }
