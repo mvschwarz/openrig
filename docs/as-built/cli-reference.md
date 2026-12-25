@@ -645,7 +645,7 @@ rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
 | `rig queue inbox-deny <inboxId>` | — | `--receiver <session>` **required**<br>`--reason <text>` **required**<br>`--json` |
 | `rig queue inbox-pending <destinationSession>` | — | `--json` |
 | `rig queue outbox-record` | — | `--sender <session>`<br>`--destination <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--tags <tags>`<br>`--urgency <urgency>`<br>`--audit <pointer>`<br>`--id <outboxId>`<br>`--json` |
-| `rig queue outbox-list <senderSession>` | — | `--limit <n>`<br>`--json` |
+| `rig queue outbox-list [senderSession]` | — | `--rig <rig>` (instead of a seat)<br>`--limit <n>` (`-1` for all)<br>`--json` |
 | `rig queue erase` | — | `--members <file>`<br>`--rig <id>`<br>`--ids <file>`<br>`--action <action>` (`delete`, `scrub`)<br>`--routine`<br>`--apply`<br>`--actor <session>`<br>`--json` |
 | `rig queue export` | — | `--whole-host`<br>`--rig <name...>`<br>`--mission <id...>`<br>`--slice <id...>`<br>`--qitems <id...>`<br>`--out <file>`<br>`--preview`<br>`--max-bytes <n>` |
 | `rig queue import <file>` | — | `--dry-run`<br>`--max-bytes <n>` |
@@ -1414,7 +1414,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 |---|---|---|
 | `rig network` | — | — |
 | `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--share-inventory`<br>`--json` |
-| `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
+| `rig network connect <seat>` | — | `--as <address>` (with `--hub` only)<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
 | `rig network unenroll <network>` | — | `--json` |
 | `rig network status` | — | `--json` |
 | `rig network sharing <network> [choice]` | — | `--json` |

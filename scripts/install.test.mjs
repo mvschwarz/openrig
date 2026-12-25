@@ -392,6 +392,16 @@ else {
   assert.match(r.stderr, /user-owned Node\/npm/);
 });
 
+test("the piped installer previews providers under the system shell", t => {
+  const f = fixture(t);
+  const preview = spawnSync("/bin/sh", ["-s", "--", "--dry-run", "--providers", "claude, codex"], {
+    input: source, env: f.env, encoding: "utf8", timeout: 10000,
+  });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /rig setup --providers 'claude, codex'/);
+  assert.deepEqual(f.calls(), []);
+});
+
 for (const provider of ["claude, codex", "claude,'codex"]) {
   test("provider preview is a copyable command with one provider argument: " + provider, t => {
     const f = fixture(t); f.env.PATH = path.join(f.dir, "absent");

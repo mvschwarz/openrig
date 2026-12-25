@@ -102,7 +102,8 @@ describe("stuck sweep: a task at a conversation address OpenRig issued", () => {
     expect(task.lastNudgeResult).toMatch(new RegExp(`^unroutable: '${stray}' has no terminal transport on this daemon and names no registered human`));
     await sweep();
     expect(read(findings())).toEqual([{ to: SEAT, why: expect.stringContaining(`why: wake failed (unroutable: '${stray}' has no terminal transport`) }]);
-    expect(findings()[0]!.body).toContain("Fix the address, or register the human");
+    expect(findings()[0]!.body).toContain("If it's meant for a person, `rig gateway human list --json`");
+    expect(findings()[0]!.body).toContain("Otherwise fix the address");
   });
 
   it("an address recorded only as a route the caller named, or carried from another host, isn't one OpenRig issued here", async () => {

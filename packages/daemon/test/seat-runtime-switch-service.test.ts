@@ -1825,6 +1825,18 @@ ${summary !== undefined ? `summary: ${JSON.stringify(summary)}\n` : ""}profiles:
     expect(handover).toMatch(new RegExp(`rig seat set-runtime dev-impl@seat-rig --confirm ${openSwitch()!.id} --note`));
   });
 
+  it("waits for the departing process recap before preparing a runtime-switch packet", async () => {
+    const svc = service({ predecessorRecapResolver: async () => {
+      await Promise.resolve();
+      return { recap: [{ role: "assistant", content: "verified departing record" }], recordPath: "/fixture/departing.jsonl" };
+    } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "better fit" })).toMatchObject({ ok: true });
+    const packet = typed.find(t => t.target.startsWith("openrig-switch-"))!.text;
+    expect(packet).toContain("verified departing record");
+    expect(packet).toContain("/fixture/departing.jsonl");
+  });
+
   it("resolves the authored recap from the bound session folder when the logical ID is dotted (#2579)", async () => {
     const { resolveAuthoredRecapPointer } = await import("../src/domain/context-packs/seat-recap-store.js");
     const topologyRoot = path.join(home, "topology");

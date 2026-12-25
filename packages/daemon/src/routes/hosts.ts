@@ -444,8 +444,9 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return typeof name === "string" && name.trim() ? name.trim() : null;
   }
 
-  /** The id that machine gives itself (its own GET /healthz `selfHostId`), or null when it doesn't answer or say. Read only to join a
-   *  known machine to the network's directory, beside its name; `?host=` resolves exactly as before. */
+  /** The id that machine gives itself (its own GET /healthz `selfHostId`), or null when it doesn't answer or say. Read to join a known
+   *  machine to the network's directory, beside its name, and to mark an entry that is this machine (`self: true`); `?host=` resolves
+   *  exactly as before. */
   async function remoteSelfId(host: HostEntry, timeoutMs = 1500, fetchImpl?: typeof fetch): Promise<string | null> {
     if (host.transport !== "http") return null;
     const res = await remoteJsonRequest(host, "/healthz", { method: "GET", timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) });
@@ -463,11 +464,19 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     return kept && kept.at === at ? kept.machineId : null;
   }
 
+  /** A directory name for a machine that gives no name of its own: the one name every network listing it agrees on. When the
+   *  networks name it differently, nothing here says which network the reader means, so it's null rather than whichever
+   *  network happens to be listed first. Each network's own name stays in `directory`. */
+  function directoryName(found: HostDirectoryRecord[]): string | null {
+    return new Set(found.map((r) => r.displayName)).size === 1 ? found[0]!.displayName : null;
+  }
+
   /** The networks' machine directories on this list (machine-directory.ts; nothing when this daemon holds none, so an older
    *  reader sees today's list):
    *  - every row carries `machineId`, the machine's own id as the directory names it (`machines[].id`), or null when unknown: a
    *    declared hostId, else a learned binding queue routing trusts, else the id the machine reports. It joins; it never routes;
-   *  - a known machine gets `directory`, one record per network, and the first network's name; `id` stays its `?host=` alias;
+   *  - a known machine gets `directory`, one record per network, and keeps the name it gives itself; only a machine that gives
+   *    none takes a name from the directory (directoryName); `id` stays its `?host=` alias;
    *  - this machine's own records go under `self`;
    *  - a listed machine with no entry here is `unrouted`, with `id` `directory:<machineId>`. No alias can be that, and resolving it
    *    says the machine has no route from here yet: a directory entry isn't a route or an authority. */
@@ -480,7 +489,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
       const found = h.machineId ? folded.machines.get(h.machineId) : undefined;
       if (!found) return h;
       claimed.add(h.machineId!);
-      return { ...h, name: found[0]!.displayName, directory: found };
+      return { ...h, name: h.name || directoryName(found), directory: found };
     });
     let selfMachine: string | null = null;
     const selfRecords: HostDirectoryRecord[] = [];
@@ -491,7 +500,7 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         continue;
       }
       if (claimed.has(id)) continue;
-      listed.push({ id: `${DIRECTORY_HOST_PREFIX}${id}`, machineId: id, name: found[0]!.displayName, transport: null, status: "unrouted", terminal: false, directory: found });
+      listed.push({ id: `${DIRECTORY_HOST_PREFIX}${id}`, machineId: id, name: directoryName(found), transport: null, status: "unrouted", terminal: false, directory: found });
     }
     return { hosts: listed, extra: { networks: folded.networks, ...(selfMachine ? { self: { id: selfMachine, machineId: selfMachine, directory: selfRecords } } : {}) } };
   }
@@ -515,14 +524,21 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     // machine rejected the credential, or this daemon's entry or credential for it can't be used. With no usable answer (a
     // server error, a timeout, no connection) the relay still makes the real attempt, so it stays true; terminalReason says why
     // the check didn't confirm whenever it didn't.
-    // With a directory to join, each machine's own id is read beside its name (remoteSelfId).
+    // Each machine's own id is read beside its name (remoteSelfId): with a directory, to join it; with this daemon's own id known,
+    // to tell an entry that is this daemon itself (`self: true`, below).
     const joining = networks.length > 0;
+    const self = getSelfHostId();
     const [statuses, terminals, names, selfIds] = await Promise.all([
       Promise.all(loaded.registry.hosts.map((h) => probeHost(h))),
       Promise.all(loaded.registry.hosts.map((h) => remoteTerminalReach(h.id, TERMINAL_CHECK_SESSION, { loadRegistry: () => loaded, timeoutMs: 1500 }))),
       Promise.all(loaded.registry.hosts.map((h) => remoteMachineName(h).catch(() => null))),
-      joining ? Promise.all(loaded.registry.hosts.map((h) => remoteSelfId(h).catch(() => null))) : Promise.resolve([] as Array<string | null>),
+      joining || self !== null ? Promise.all(loaded.registry.hosts.map((h) => remoteSelfId(h).catch(() => null))) : Promise.resolve([] as Array<string | null>),
     ]);
+    // An entry that names this daemon (its id or declared hostId is this machine's own id, or the daemon at its address answers with
+    // it): a host registered before it was known to be this machine, or left behind by a move. It stays listed, as the registry
+    // holds it, marked `self: true`, so a client that lists this machine already doesn't list it a second time.
+    const isSelf = (id: string, hostId: string | undefined, reported: string | null) =>
+      self !== null && (resolvesToLocalHost(id, self) || hostId === self || reported === self);
     // Machines that dial in (transport: reverse): never called, so never probed. Their status is the channel's, and their name is
     // read over it while it's up. Without a hub (OPENRIG_REVERSE_CHANNEL off), they're listed as unavailable here.
     const hub = opts?.reverseHub ?? null;
@@ -535,13 +551,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
         ? await Promise.all([remoteMachineName(over, 1500, hub.fetchVia(undefined)).catch(() => null),
           joining ? remoteSelfId(over, 1500, hub.fetchVia(undefined)).catch(() => null) : Promise.resolve(null)])
         : [null, null];
-      const row = { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r) };
+      const row = { ...r, name, selected: r.id === selected, status: link.state === "connected" ? "reachable" : "unreachable", link, terminal: link.state === "connected", ...typingOffReadBack(r),
+        ...(isSelf(r.id, r.hostId, null) ? { self: true } : {}) };
       return joining ? { ...row, machineId: r.hostId ?? reportedId(`reverse:${r.id}`, r.id, selfIdRead) } : row;
     }));
     const learned = joining ? eligibleQueueBindings(loaded.registry, loadLearnedHostBindings()) : {};
     const known = [...loaded.registry.hosts.map((h, i) => {
       const terminal = terminals[i]!;
-      const row = { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h) };
+      const row = { ...h, name: names[i] ?? null, selected: h.id === selected, status: statuses[i], terminal: terminal.ok || Boolean(terminal.open), ...(terminal.ok ? {} : { terminalReason: terminal.why }), ...typingOffReadBack(h),
+        ...(isSelf(h.id, h.hostId, selfIds[i] ?? null) ? { self: true } : {}) };
       if (!joining) return row;
       const at = h.transport === "http" ? h.url : h.target;
       return { ...row, machineId: h.hostId ?? (h.transport === "http" ? learned[h.id]?.hostId : undefined) ?? reportedId(`${h.transport}:${h.id}`, at, selfIds[i] ?? null) };

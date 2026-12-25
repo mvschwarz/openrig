@@ -71,6 +71,7 @@ import type { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { upRoutes } from "./routes/up.js";
 import { infoRoutes } from "./routes/info.js";
 import { downRoutes } from "./routes/down.js";
+import { routingDependenciesRoutes } from "./routes/routing-dependencies.js";
 import { kernelStatusRoutes } from "./routes/kernel-status.js";
 import { startupRoutes } from "./routes/startup.js";
 import type { TranscriptStore } from "./domain/transcript-store.js";
@@ -99,6 +100,7 @@ import type { SkillLibraryDiscoveryService } from "./domain/skill-library-discov
 import { configRoutes } from "./routes/config.js";
 import { hostsRoutes } from "./routes/hosts.js";
 import { networkRoutes } from "./routes/network.js";
+import { networkMessagesRoutes } from "./routes/network-messages.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
 import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
@@ -1010,6 +1012,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/up", upRoutes);
   app.route("/api/info", infoRoutes());
   app.route("/api/down", downRoutes);
+  app.route("/api/routing-dependencies", routingDependenciesRoutes);
   app.route("/api/kernel", kernelStatusRoutes);
   app.route("/api/startup", startupRoutes);
   app.route("/api/transcripts", transcriptRoutes());
@@ -1085,6 +1088,8 @@ export function createApp(deps: AppDeps): Hono {
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
+  // One network agent's direct messages, read through an enrolled account for Studio's view of that agent.
+  app.route("/api/network/messages", networkMessagesRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/network", networkRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   // Slice Story View v0 — slice indexer + per-tab payload routes.
   app.route("/api/slices", slicesRoutes());

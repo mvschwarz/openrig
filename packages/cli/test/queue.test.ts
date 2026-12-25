@@ -3030,7 +3030,8 @@ describe("rig queue CLI", () => {
     });
 
     it("previewCutMarker quotes the row id for the shell", () => {
-      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show 'qitem-it'\\''s' --full]`);
+      const id = process.platform === "win32" ? "'qitem-it''s'" : "'qitem-it'\\''s'";
+      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show ${id} --full]`);
     });
 
     it("show --full --json: byte-identical COMPLETE item body (compatibility contract — no preview fields)", async () => {

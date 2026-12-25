@@ -158,6 +158,7 @@ describe("RestoreOrchestrator", () => {
     freshLaunchAvailable?: RestoreOrchestratorDeps["freshLaunchAvailable"];
     harnessNotStartedNotice?: RestoreOrchestratorDeps["harnessNotStartedNotice"];
     armContinuity?: RestoreOrchestratorDeps["armContinuity"];
+    transcriptStore?: RestoreOrchestratorDeps["transcriptStore"];
   }) {
     const tmux = opts?.tmux ?? mockTmux();
     const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
@@ -175,6 +176,7 @@ describe("RestoreOrchestrator", () => {
       resolveClaudeFragments: opts?.resolveClaudeFragments,
       harnessNotStartedNotice: opts?.harnessNotStartedNotice,
       armContinuity: opts?.armContinuity,
+      transcriptStore: opts?.transcriptStore,
     });
   }
 
@@ -2269,6 +2271,18 @@ describe("RestoreOrchestrator", () => {
       { nodeId: "a", logicalId: "a", status: "resumed" },
       { nodeId: "b", logicalId: "b", status: "left_attached" },
     ])).toBe("partially_restored");
+    // Nor does it make a restore whose every launched seat failed a partial one. One seat that came back does, and so does
+    // a rig with only external seats, where nothing was launched and nothing failed.
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+    ])).toBe("failed");
+    expect(rollupRestoreRigResult([
+      { nodeId: "a", logicalId: "a", status: "failed" },
+      { nodeId: "b", logicalId: "b", status: "left_attached" },
+      { nodeId: "c", logicalId: "c", status: "resumed" },
+    ])).toBe("partially_restored");
+    expect(rollupRestoreRigResult([{ nodeId: "b", logicalId: "b", status: "left_attached" }])).toBe("partially_restored");
     expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
@@ -6075,6 +6089,75 @@ describe("RestoreOrchestrator", () => {
     }
   });
 
+  describe("#5224: a tokenless Pi occupant whose own launch named a session file Pi wrote", () => {
+    // Pi wrote its file while the daemon couldn't take the runner's identity, and the runner stopped before announcing
+    // it again: the sessions row has no token, but the seat's runner sidecar names its launch and the written file.
+    function piSeat(opts: { grantSession?: "own" | "other" | "none"; written?: boolean; runtime?: string } = {}) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-written-"));
+      const file = path.join(dir, "2026-12-21T00-00-00-000Z_0197.jsonl");
+      if (opts.written !== false) fs.writeFileSync(file, "first message\n");
+      const rig = rigRepo.createRig("pi-rig");
+      db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-pi", rig.id, "Dev");
+      const node = rigRepo.addNode(rig.id, "dev.pi", { runtime: opts.runtime ?? "pi", podId: "pod-pi" });
+      const earlier = sessionRegistry.registerSession(node.id, "dev-pi@pi-rig");
+      const session = sessionRegistry.registerSession(node.id, "dev-pi@pi-rig");
+      sessionRegistry.updateStatus(earlier.id, "superseded");
+      sessionRegistry.updateStatus(session.id, "running");
+      const generation = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      if ((opts.grantSession ?? "own") !== "none") {
+        db.prepare(`INSERT INTO activity_grants (grant_id, node_id, generation, token_sha256, issued_by, issued_at, run_id, session_id)
+          VALUES ('agrant-pi', ?, ?, 'sha', 'runner-launch', '2026-12-21T00:00:00Z', 'launch-own', ?)`)
+          .run(node.id, generation, opts.grantSession === "other" ? earlier.id : session.id);
+      }
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)").run(node.id, "[]", "[]", "[]", opts.runtime ?? "pi");
+      const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+      sessionRegistry.updateStatus(session.id, "exited");
+      db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+      const launchHarness = vi.fn(async () => ({ ok: true as const, resumeToken: file, resumeType: "pi_session_file" }));
+      const readRunnerSidecar = vi.fn(() => ({ state: { launchId: "launch-own", sessionFile: file } }));
+      const adapter = {
+        runtime: opts.runtime ?? "pi",
+        listInstalled: vi.fn(async () => []),
+        project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+        deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+        checkReady: vi.fn(async () => ({ ready: true })),
+        launchHarness,
+        readRunnerSidecar,
+      };
+      return { dir, file, snap, adapter, launchHarness, readRunnerSidecar, session };
+    }
+
+    it("resumes the written file, though no token was stored", async () => {
+      const s = piSeat();
+      try {
+        const warnings: string[] = [];
+        const result = await createOrchestrator().restore(s.snap.id, { adapters: { pi: s.adapter } });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        warnings.push(...result.result.warnings);
+        expect(result.result.nodes[0]).toMatchObject({ status: "resumed" });
+        expect(s.launchHarness).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ resumeToken: s.file }));
+        expect(warnings.join("\n")).toContain("no resume token was recorded, but the session file Pi wrote for this occupant is on disk");
+      } finally { fs.rmSync(s.dir, { recursive: true, force: true }); }
+    });
+
+    it.each([
+      ["the sidecar's launch was granted for another session (a replaced occupant)", { grantSession: "other" as const }],
+      ["no run grant ties the sidecar to the session", { grantSession: "none" as const }],
+      ["the named file isn't on disk", { written: false }],
+      ["the seat runs OMP", { runtime: "omp" }],
+    ])("keeps today's stop when %s", async (_why, opts) => {
+      const s = piSeat(opts);
+      try {
+        const result = await createOrchestrator().restore(s.snap.id, { adapters: { [opts.runtime ?? "pi"]: s.adapter } });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.result.nodes[0]).toMatchObject({ status: "awaiting-decision", error: expect.stringContaining("no resume token was captured") });
+        expect(s.launchHarness).not.toHaveBeenCalled();
+      } finally { fs.rmSync(s.dir, { recursive: true, force: true }); }
+    });
+  });
+
   it("fresh-primed restore replays snapshot text without a later live override", async () => {
     const rig = rigRepo.createRig("test-rig");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-snapshot", rig.id, "Dev");
@@ -8617,6 +8700,7 @@ describe("RestoreOrchestrator", () => {
       podAware?: boolean;
       boundName?: string | null; // string → bind that name; null/undefined → no binding row
       bindEmpty?: boolean;       // create a binding row WITHOUT a tmux_session
+      sessionName?: string;      // the session row's own name (a launch records the name it binds); default "seed@r99-init"
     }): { rigId: string; nodeId: string; snapId: string } {
       const rig = rigRepo.createRig("r99");
       if (opts.podAware) {
@@ -8627,7 +8711,7 @@ describe("RestoreOrchestrator", () => {
         role: "worker", runtime: "claude-code", cwd: "/tmp",
         ...(opts.podAware ? { podId: `pod-${rig.id}` } : {}),
       });
-      const sess = sessionRegistry.registerSession(node.id, "seed@r99-init");
+      const sess = sessionRegistry.registerSession(node.id, opts.sessionName ?? "seed@r99-init");
       db.prepare("UPDATE sessions SET resume_type = ?, resume_token = ?, restore_policy = ? WHERE id = ?")
         .run("claude_id", "tok-abc", "resume_if_possible", sess.id);
       // A1 premise: occupancy is STATED — capture records the exactly-one-running row.
@@ -8675,8 +8759,11 @@ describe("RestoreOrchestrator", () => {
       expect(names).not.toContain("dev-driver@r99");
     });
 
-    it.each(["restore", "subset"] as const)("clean down then %s derives the same name without a missing-binding warning", async door => {
-      const { rigId, nodeId } = seedSeat({ logicalId: "worker-a", boundName: "r99-worker-a" });
+    // rig down removes the binding and keeps the stopped session's row, so the seat comes back under that row's name (its
+    // newest launched session's, see the chosen-name tests below). The row carries the name it was bound to, as a launch
+    // records it; before, this fixture's row had a placeholder name and the seat derived r99-worker-a.
+    it.each(["restore", "subset"] as const)("clean down then %s keeps the same name without a missing-binding warning", async door => {
+      const { rigId, nodeId } = seedSeat({ logicalId: "worker-a", boundName: "r99-worker-a", sessionName: "r99-worker-a" });
       const tmux = mockTmux();
       const down = await new RigTeardownOrchestrator({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, snapshotCapture }).teardown(rigId);
       expect(down.errors).toEqual([]);
@@ -8696,19 +8783,34 @@ describe("RestoreOrchestrator", () => {
       expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(0, 3)).toEqual(["r99-worker-a", "claude_id", "tok-abc"]);
     });
 
+    // The newest session here is an adopted one released with `rig unclaim` (it keeps running under its name as its owner's),
+    // so the seat has no launched name to keep and derives. (Before the seat kept its newest launched session's name, this
+    // test's newest session was the seed session still recorded running; that session's name is now kept, see below.)
     it("an older intentional stop does not hide a newer missing-binding warning", async () => {
-      const { snapId, nodeId } = seedSeat({ logicalId: "worker-a", boundName: null });
+      const { snapId, nodeId, rigId } = seedSeat({ logicalId: "worker-a", boundName: null });
+      const seed = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === nodeId)!;
+      db.prepare("UPDATE sessions SET created_at = '2001-01-01' WHERE id = ?").run(seed.id);
       const old = sessionRegistry.registerSession(nodeId, "old@r99");
       sessionRegistry.markIntentionallyStopped(old.id);
       db.prepare("UPDATE sessions SET created_at = '2000-01-01' WHERE id = ?").run(old.id);
+      const released = sessionRegistry.registerClaimedSession(nodeId, "adopted@r99");
+      sessionRegistry.markDetached(released.id);
       const tmux = mockTmux();
       const result = await createOrchestrator({ tmux }).restore(snapId);
       expect(result.ok).toBe(true);
       expect(result.result.warnings.some(w => w.includes("FR-5") && w.includes("no durably-bound"))).toBe(true);
       expect(createdSessionNames(tmux)).toContain("r99-worker-a");
+      expect(createdSessionNames(tmux)).not.toContain("adopted@r99");
+      expect(createdSessionNames(tmux)).not.toContain("old@r99");
     });
 
-    it.each(["running", "exited"])("no binding row after an unintentional %s: falls back to the derived name, observably", async status => {
+    // Deliberate change (this test used to expect the derived name and the FR-5 warning for "running" and "exited"): with
+    // no binding row, the seat's newest session OpenRig launched names the address it last ran under, whatever that session's
+    // recorded state. "exited" with no binding is exactly what `rig seat clean` leaves; "detached" is what clean leaves for a
+    // session a daemon restart already marked detached; "running" is unclean or partial state, whose row still records the
+    // name the session was launched under. Nothing falls back, so nothing warns. A seat with no launched session to read
+    // still derives (see "a seat with no saved name to keep" below, and the empty-binding test after it).
+    it.each(["running", "detached", "exited"])("no binding row while its newest session is recorded %s: the seat keeps that session's name, with no fallback warning", async status => {
       const { snapId, nodeId, rigId } = seedSeat({ logicalId: "worker-a", boundName: null });
       const session = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === nodeId)!;
       sessionRegistry.updateStatus(session.id, status);
@@ -8717,8 +8819,149 @@ describe("RestoreOrchestrator", () => {
 
       const result = await orch.restore(snapId);
       expect(result.ok).toBe(true);
-      expect(createdSessionNames(tmux)).toContain("r99-worker-a"); // derived fallback
-      expect(result.result.warnings.some((w) => w.includes("FR-5") && w.includes("no durably-bound"))).toBe(true);
+      expect(createdSessionNames(tmux)).toEqual(["seed@r99-init"]); // the session row's own name, not the derived r99-worker-a
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("seed@r99-init");
+      expect(result.result.warnings.some((w) => w.includes("FR-5"))).toBe(false);
+    });
+
+    // A pod seat whose address the person chose: it runs as legal-reader@r99, not legal-sme@r99, the {pod}-{member}@{rig}
+    // name restore derives. Seen after `rig seat clean` and the `rig launch … --snapshot-id …` a provider switch prints: a pod
+    // seat named by its person came back under the derived name.
+    function seedChosenNameSeat(opts: { adopted?: boolean } = {}) {
+      const rig = rigRepo.createRig("r99");
+      db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES (?, ?, ?, ?)").run(`pod-${rig.id}`, rig.id, "legal", "Legal");
+      const node = rigRepo.addNode(rig.id, "legal.sme", { role: "worker", runtime: "claude-code", cwd: "/tmp", podId: `pod-${rig.id}` });
+      const session = opts.adopted
+        ? sessionRegistry.registerClaimedSession(node.id, "legal-reader@r99")
+        : sessionRegistry.registerSession(node.id, "legal-reader@r99");
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateResumeToken(session.id, "claude_id", "tok-legal");
+      sessionRegistry.updateBinding(node.id, { tmuxSession: "legal-reader@r99", tmuxPane: "%1" });
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')")
+        .run(node.id);
+      const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+      return { rigId: rig.id, nodeId: node.id, sessionId: session.id, snapId: snap.id };
+    }
+
+    function podResumeAdapter() {
+      return {
+        runtime: "claude-code",
+        listInstalled: vi.fn(async () => []),
+        project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+        deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+        checkReady: vi.fn(async () => ({ ready: true })),
+        launchHarness: vi.fn(async (_binding: { tmuxSession?: string | null }, _opts: { name?: string; resumeToken?: string }) =>
+          ({ ok: true as const, resumeToken: "tok-legal", resumeType: "claude_id" })),
+      };
+    }
+
+    async function launchFromSnapshot(rigId: string, snapId: string, extra: { transcriptStore?: RestoreOrchestratorDeps["transcriptStore"] } = {}) {
+      const tmux = mockTmux();
+      const adapter = podResumeAdapter();
+      const result = await createOrchestrator({ tmux, listProcesses: nativeLineage("claude-code", "tok-legal"), ...extra })
+        .launchSingleNode(rigId, "legal.sme", { snapshotId: snapId, adapters: { "claude-code": adapter as unknown as RuntimeAdapter } });
+      const created = vi.mocked(tmux.createSession).mock.calls as unknown as Array<[string, string | undefined, Record<string, string> | undefined]>;
+      return { result, adapter, created };
+    }
+
+    it.each(["clean", "stop"] as const)("a seat's chosen name survives `rig seat %s` then `rig launch --snapshot-id`: its session, --name and OPENRIG_SESSION_NAME keep it", async (command) => {
+      const { rigId, nodeId, snapId } = seedChosenNameSeat();
+      // The supported command, through the service its CLI reaches: clean finds the session gone, stop ends a live one.
+      // Either way the session row is exited and the binding row is deleted.
+      const seatTmux = mockTmux();
+      Object.assign(seatTmux, { probeSession: vi.fn(async () => ({ state: command === "stop" ? "present" : "absent" })) });
+      const seats = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: seatTmux });
+      const done = command === "clean"
+        ? await seats.cleanSeat({ seatRef: "legal.sme@r99", reason: "provider switch" })
+        : await seats.stopSeat({ seatRef: "legal.sme@r99", reason: "provider switch" });
+      expect(done).toMatchObject({ ok: true });
+      expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+      expect(db.prepare("SELECT session_name, status, intentionally_stopped FROM sessions WHERE node_id = ?").all(nodeId))
+        .toEqual([{ session_name: "legal-reader@r99", status: "exited", intentionally_stopped: command === "stop" ? 1 : 0 }]);
+
+      const { result, adapter, created } = await launchFromSnapshot(rigId, snapId);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      // The terminal, its native environment, the resumed conversation's --name and the new binding all keep the chosen
+      // address; the derived legal-sme@r99 is never created.
+      expect(created.map((call) => call[0])).toEqual(["legal-reader@r99"]);
+      expect(created[0]![2]?.OPENRIG_SESSION_NAME).toBe("legal-reader@r99");
+      expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+      expect(adapter.launchHarness.mock.calls[0]![0]).toMatchObject({ tmuxSession: "legal-reader@r99" });
+      expect(adapter.launchHarness.mock.calls[0]![1]).toMatchObject({ name: "legal-reader@r99", resumeToken: "tok-legal" });
+      expect(sessionRegistry.getBindingForNode(nodeId)?.tmuxSession).toBe("legal-reader@r99");
+      // Nothing fell back to a derived name, so nothing says it did.
+      expect((result.warnings ?? []).filter((w) => w.includes("FR-5"))).toEqual([]);
+    });
+
+    // The fallback stays for a seat with no launched name to keep: its newest session is an adopted one released with
+    // `rig unclaim`, which keeps running under its name as its owner's; or its binding row names no tmux session (FR-5's
+    // incomplete binding, which keeps deriving as before).
+    it.each(["released with rig unclaim", "bound with no tmux session"] as const)("a seat with no saved name to keep (%s) still derives {pod}-{member}@{rig}", async (state) => {
+      const { rigId, nodeId, sessionId, snapId } = seedChosenNameSeat({ adopted: state === "released with rig unclaim" });
+      sessionRegistry.clearBinding(nodeId);
+      if (state === "released with rig unclaim") sessionRegistry.markDetached(sessionId); // what rig unclaim records
+      else sessionRegistry.updateBinding(nodeId, { cmuxSurface: "s1" });
+
+      const { result, created } = await launchFromSnapshot(rigId, snapId);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(created.map((call) => call[0])).toEqual(["legal-sme@r99"]);
+      expect(created[0]![2]?.OPENRIG_SESSION_NAME).toBe("legal-sme@r99");
+      expect(created.map((call) => call[0])).not.toContain("legal-reader@r99");
+      expect(result.warnings?.some((w) => w.includes("FR-5") && w.includes("no durably-bound"))).toBe(true);
+    });
+
+    // A name given after the snapshot was taken wins over the one the snapshot recorded: the seat's newest launched session
+    // is read, not the snapshot's. A move back to the derived name is kept too.
+    it.each(["legal-advisor@r99", "legal-sme@r99"])("a name the seat was given after its snapshot (%s) wins over the snapshot's older chosen name", async (renamed) => {
+      const { rigId, nodeId, sessionId, snapId } = seedChosenNameSeat();
+      // The seat ran again under the new name after the snapshot, and was then stopped (`rig seat stop`'s records).
+      sessionRegistry.updateStatus(sessionId, "exited");
+      db.prepare("UPDATE sessions SET created_at = '2000-01-01' WHERE id = ?").run(sessionId);
+      sessionRegistry.clearBinding(nodeId);
+      const later = sessionRegistry.registerSession(nodeId, renamed);
+      sessionRegistry.updateStatus(later.id, "running");
+      sessionRegistry.updateBinding(nodeId, { tmuxSession: renamed, tmuxPane: "%1" });
+      sessionRegistry.markIntentionallyStopped(later.id);
+      sessionRegistry.clearBinding(nodeId);
+
+      const { result, adapter, created } = await launchFromSnapshot(rigId, snapId);
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(created.map((call) => call[0])).toEqual([renamed]);
+      expect(created[0]![2]?.OPENRIG_SESSION_NAME).toBe(renamed);
+      // The snapshot's conversation is the one resumed, at the seat's current address.
+      expect(adapter.launchHarness.mock.calls[0]![1]).toMatchObject({ name: renamed, resumeToken: "tok-legal" });
+    });
+
+    // The kept name is taken by another seat by the time this one launches again: the launch refuses with the existing
+    // address check, as a bound name already does, and never moves this seat to the derived name, where its peers' messages
+    // for legal-reader@r99 would reach the other seat.
+    it("a kept name another seat now holds: the launch refuses with address_conflict and creates no derived session", async () => {
+      const { rigId, nodeId, sessionId, snapId } = seedChosenNameSeat();
+      sessionRegistry.updateStatus(sessionId, "exited");
+      sessionRegistry.clearBinding(nodeId);
+      // Another seat of the rig now runs as legal-reader@r99. The registry allows that, because a stopped seat's earlier session
+      // names don't hold an address: this is how the case arises in real use.
+      const other = rigRepo.addNode(rigId, "desk.helper", { role: "worker", runtime: "claude-code", cwd: "/tmp" });
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, origin) VALUES ('other-session', ?, 'legal-reader@r99', 'running', 'launched')").run(other.id);
+      db.prepare("INSERT INTO bindings (id, node_id, tmux_session, tmux_pane) VALUES ('other-binding', ?, 'legal-reader@r99', '%9')").run(other.id);
+
+      // With transcripts on, the attempt writes no boundary line into the other seat's transcript, which that name now keys.
+      // Red before: "restore attempt from snapshot …" was appended to legal-reader@r99's transcript before the launch refused.
+      const { TranscriptStore } = await import("../src/domain/transcript-store.js");
+      const transcripts = fs.mkdtempSync(path.join(os.tmpdir(), "restore-kept-name-held-"));
+      try {
+        const { result, created } = await launchFromSnapshot(rigId, snapId, { transcriptStore: new TranscriptStore({ transcriptsRoot: transcripts, enabled: true }) });
+        expect(JSON.stringify(result)).toContain("conflicts with another member");
+        expect(created).toEqual([]);
+        expect(sessionRegistry.getBindingForNode(nodeId)).toBeNull();
+        expect(db.prepare("SELECT 1 FROM sessions WHERE session_name = 'legal-sme@r99'").get()).toBeUndefined();
+        const written = fs.existsSync(path.join(transcripts, "r99"))
+          ? fs.readdirSync(path.join(transcripts, "r99")).map((file) => fs.readFileSync(path.join(transcripts, "r99", file), "utf-8")).join("\n") : "";
+        expect(written).not.toContain(`restore attempt from snapshot ${snapId}`);
+      } finally {
+        fs.rmSync(transcripts, { recursive: true, force: true });
+      }
     });
 
     it.each([false, true])("binding row with empty tmux_session still warns after intentional stop %s", async stopped => {
@@ -8792,7 +9035,9 @@ describe("RestoreOrchestrator", () => {
     });
 
     it("subset launch surfaces the FR-5 fallback warning (not discarded) — API result + restore.subset_completed event", async () => {
-      const { rigId } = seedSeat({ logicalId: "worker-a", boundName: null }); // no binding → FR-5 fallback
+      // A binding row without a tmux session → FR-5 fallback. (No binding row at all no longer falls back: the seat keeps its
+      // newest launched session's name.)
+      const { rigId } = seedSeat({ logicalId: "worker-a", bindEmpty: true });
       const tmux = mockTmux();
       const orch = createOrchestrator({ tmux });
       const subsetEvents: Array<{ result?: { warnings?: string[] } }> = [];

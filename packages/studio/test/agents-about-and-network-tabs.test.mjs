@@ -6,7 +6,7 @@ import http from "node:http";
 import fs from "node:fs";
 import { createHost } from "../server/host.mjs";
 import { tabsFor, NET_TABS, localAboutRows, networkAboutRows, sentStatus, workState, threadItem as threadItemTpl, splitRosterName, netName, netWhose, clipTitle, netWorkTitle as netWorkTitleTpl, raceTimeout, aboutOf, aboutBar as aboutBarTpl, netHeaderLine } from "../web/places/agents/index.mjs";
-import { ownHubSeats, leadNetworkOf } from "../server/host.mjs";
+import { ownHubSeats, ownHubConnections, leadNetworkOf } from "../server/host.mjs";
 // The Agents place draws through lit-html, so these return templates; the checks read them as the HTML lit-html draws
 // (test/browser/agents.mjs checks that reading against a real render). What needs a page (main(), the Network group) is checked there.
 import { toHtml } from "./browser/tpl-string.mjs";
@@ -58,7 +58,7 @@ test("local About: missing facts read \"Not known\"; the role is the member and 
 
   const lead = "lead@team";
   const full = { logicalId: "dev.impl", rigName: "team", runtime: "codex", model: "gpt-5", modelObservation: { model: "gpt-5", source: "transcript", at: "2026-11-15T20:00:00Z" }, lastActivity: "2026-11-15T20:01:00Z", activity: null, hostSelfId: "host-1", thisMachine: true, networkAlias: null };
-  const r = localAboutRows({ id: "dev-impl@team", name: "dev-impl", app: "codex", rig: "team", pod: "dev", state: "running", about: full }, { lead, leadAlias: "northwind-lead@northwind-team", workspace: "Northwind" });
+  const r = localAboutRows({ id: "dev-impl@team", name: "dev-impl", app: "codex", rig: "team", pod: "dev", state: "running", about: full }, { lead, leadAlias: "lead@team@host-1", workspace: "Northwind" });
   assert.equal(row(r, "Role"), "impl in the dev pod");
   assert.equal(row(r, "Team"), "Northwind · lead lead", "the team is the workspace's name, not the rig's");
   assert.equal(row(r, "Harness"), "Codex");
@@ -66,7 +66,7 @@ test("local About: missing facts read \"Not known\"; the role is the member and 
   assert.match(row(r, "State"), /^Running · last active \S/);
   assert.equal(row(r, "Runs on"), "This machine");
   assert.equal(row(r, "On a network"), "Not on its own; it's reached through lead.");
-  const l = localAboutRows({ id: lead, name: "lead", app: "claude-code", rig: "team", pod: "lead", state: "idle", about: { ...full, logicalId: "lead.orch", networkAlias: "northwind-lead@northwind-team" } }, { lead });
+  const l = localAboutRows({ id: lead, name: "lead", app: "claude-code", rig: "team", pod: "lead", state: "idle", about: { ...full, logicalId: "lead.orch", networkAlias: "lead@team@host-1" } }, { lead });
   assert.equal(row(l, "On a network"), "On a network", "a binding but no network words: never the hub address");
   const unbound = localAboutRows({ id: "dev-impl@team", name: "dev-impl", rig: "team", state: "running", about: full }, { lead, leadAlias: null });
   assert.equal(row(unbound, "On a network"), "Not on a network", "reached through the lead only when the lead's own binding is known");
@@ -139,11 +139,11 @@ const NULLS = { rigName: null, runtime: null, model: null, modelObservation: nul
 
 test("GET /api/studio/agents adds `about` from Core's nodes (GET /api/ps, then the rig's nodes) and the lead's alias from its binding", async (t) => {
   const d = daemon({ "/api/ps": [200, [{ rigId: "rig-1", name: "team" }, { rigId: "rig-2", name: "elsewhere" }]], "/api/rigs/rig-1/nodes": [200, [NODE]],
-    "/api/network/bindings": [200, { bindings: [{ id: "b1", localSession: "lead@team", hubSeat: "northwind-lead@northwind-team", state: "active" }, { id: "b2", localSession: "dev-qa@team", hubSeat: "qa@northwind-team" }] }] });
+    "/api/network/bindings": [200, { bindings: [{ id: "b1", localSession: "lead@team", hubSeat: "lead@team@host-abc", networkId: "net7f3a9c", state: "active" }, { id: "b2", localSession: "dev-qa@team", hubSeat: "dev-qa@team@host-abc", networkId: "net7f3a9c" }] }] });
   const get = await serve(t, { fetchImpl: d.fetchImpl });
   const { agents } = await get("/api/studio/agents");
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.conversation, a.state]), [["lead@team", true, "running"], ["dev-qa@team", false, "stopped"]], "the existing shape is kept");
-  assert.deepEqual(agents[0].about, { logicalId: "lead.orch", rigName: "team", runtime: "claude-code", model: "claude-opus-4-1", modelObservation: { model: "claude-opus-4-1", source: "transcript", at: "2026-11-15T20:00:00Z" }, lastActivity: "2026-11-15T20:01:00Z", activity: null, needsInput: null, promptCommand: null, promptProgram: null, folder: null, workdir: null, startedAt: null, rigId: "rig-1", signinNeeded: null, signinLost: false, hostSelfId: "host-abc", thisMachine: true, networkAlias: "northwind-lead@northwind-team" });
+  assert.deepEqual(agents[0].about, { logicalId: "lead.orch", rigName: "team", runtime: "claude-code", model: "claude-opus-4-1", modelObservation: { model: "claude-opus-4-1", source: "transcript", at: "2026-11-15T20:00:00Z" }, lastActivity: "2026-11-15T20:01:00Z", activity: null, needsInput: null, promptCommand: null, promptProgram: null, folder: null, workdir: null, startedAt: null, rigId: "rig-1", signinNeeded: null, signinLost: false, hostSelfId: "host-abc", thisMachine: true, networkAlias: "lead@team@host-abc" });
   assert.deepEqual(agents[1].about, { logicalId: "build.qa", ...NULLS, networkAlias: null }, "a node Core doesn't list: Not known; only the LEAD gets an alias");
   assert.ok(!d.seen.includes("/api/rigs/rig-2/nodes"), "only the agents' own rigs are read");
   assert.ok(!JSON.stringify(agents).includes("nodeKind"));
@@ -171,15 +171,23 @@ const network = { agents: async () => ({ network: { name: "Northwind team" }, ag
 
 test("own agents are folded INSIDE the network module by their explicit bindings (ownSeats), never by name", async (t) => {
   // The seats: each Path A binding whose localSession is one of THIS workspace's seats; another workspace's or a bad entry never counts.
-  const B = [{ id: "b1", localSession: "lead@team", hubSeat: "northwind-lead@northwind-team" }, { id: "b2", localSession: "someone@else", hubSeat: "x@northwind-team" }, { localSession: "dev-qa@team" }, null];
-  assert.deepEqual(ownHubSeats(B, ["lead@team", "dev-qa@team"]), ["northwind-lead@northwind-team"]);
-  assert.deepEqual(ownHubSeats({ bindings: B }, ["lead@team"]), ["northwind-lead@northwind-team"], "the wrapped shape too");
+  const B = [{ id: "b1", localSession: "lead@team", hubSeat: "lead@team@host-abc" }, { id: "b2", localSession: "someone@else", hubSeat: "someone@else@host-def" }, { localSession: "dev-qa@team" }, null];
+  assert.deepEqual(ownHubSeats(B, ["lead@team", "dev-qa@team"]), ["lead@team@host-abc"]);
+  assert.deepEqual(ownHubSeats({ bindings: B }, ["lead@team"]), ["lead@team@host-abc"], "the wrapped shape too");
   for (const bad of [null, {}, "x", { bindings: "x" }]) assert.deepEqual(ownHubSeats(bad, ["lead@team"]), [], String(bad));
+  // And their connections (Core's connectionId, what a binding's work is matched by): an address the binding doesn't hold is still its own.
+  const C = [{ localSession: "lead@team", hubSeat: "lead@team@host-abc", connectionId: "con_lead" }, { localSession: "someone@else", connectionId: "con_else" }, { localSession: "dev-qa@team", connectionId: null }];
+  assert.deepEqual(ownHubConnections(C, ["lead@team", "dev-qa@team"]), ["con_lead"]);
+  assert.deepEqual(ownHubConnections({ bindings: C }, ["lead@team"]), ["con_lead"]);
+  for (const bad of [null, {}, "x"]) assert.deepEqual(ownHubConnections(bad, ["lead@team"]), [], String(bad));
+  // About's "as <listed name>": by the binding's address, else by its connection when the network lists the lead under a moved address.
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: { "lead@team@north-box": "Team lead" }, ownConnectionNames: { con_lead: "Team lead" } }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: "Team lead" });
+  assert.deepEqual(leadNetworkOf({ network: { name: "Bench" }, ownNames: {} }, ["lead@team@host-abc"], ["con_lead"]), { name: "Bench", as: null }, "nothing listed: no name");
   // The host hands the module its function, and no longer filters by any session itself (the module never sends one to the host).
   const host = fs.readFileSync(new URL("../server/host.mjs", import.meta.url), "utf8");
-  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache \}\)/);
+  assert.match(host, /default\(cfg, \{ binding: cfg\.network\.binding, ownSeats: \(\) => ownSeatsCache, ownConnections: \(\) => ownConnectionsCache \}\)/);
   assert.doesNotMatch(host, /a\.session/);
-  const l = await (await serve(t, { fetchImpl: daemon({ "/api/network/bindings": [200, [{ id: "b1", localSession: "lead@team", hubSeat: "northwind-lead@northwind-team" }]] }).fetchImpl, network }))("/api/studio/network");
+  const l = await (await serve(t, { fetchImpl: daemon({ "/api/network/bindings": [200, [{ id: "b1", localSession: "lead@team", hubSeat: "lead@team@host-abc" }]] }).fetchImpl, network }))("/api/studio/network");
   assert.deepEqual(l.agents.map((a) => a.id), ["leadnet", "samenam", "sam1", "sam2"], "an injected module's list is passed through whole: the fold is the module's");
   assert.ok(!JSON.stringify(l).includes("@northwind-team"), "no hub session reaches the page");
 });
@@ -267,7 +275,7 @@ test("network About: Picks up work is the one approved line for an OpenRig team 
 });
 
 test("local About: the lead's network reads '<network>, as <listed name>', with fallbacks, and never the hub address", () => {
-  const lead = "workshop-lead@bakery", hub = "cus-example0000001-northwind-lead@n-cus-example0000001";
+  const lead = "workshop-lead@bakery", hub = `${lead}@host-1a2b3c4d`;
   const base = { logicalId: "workshop.lead", rigName: "bakery", runtime: "codex", model: null, modelObservation: null, lastActivity: null, activity: null, hostSelfId: null, thisMachine: true, networkAlias: hub };
   const at = (about) => localAboutRows({ id: lead, name: "workshop-lead", app: "codex", rig: "bakery", pod: "workshop", state: "running", about }, { lead, workspace: "Northwind" });
   const cases = [[{ ...base, network: { name: "Northwind", as: "northwind-lead" } }, "Northwind, as northwind-lead"], [{ ...base, network: { name: "Northwind", as: null } }, "Northwind"],
@@ -275,7 +283,7 @@ test("local About: the lead's network reads '<network>, as <listed name>', with 
   for (const [about, want] of cases) {
     const r = at(about);
     assert.equal(row(r, "On a network"), want);
-    assert.doesNotMatch(text(r), /@n-cus|cus-/, want);
+    assert.ok(!text(r).includes(hub) && !text(r).includes("@host-"), want);
   }
   const r = at(cases[0][0]);
   assert.equal(row(r, "Team"), "NorthwindLead of this team", "the workspace's name, then the sub-line");
@@ -309,7 +317,7 @@ test("the sidebar's Network group never stays on Loading: a slow read says so wi
 });
 
 test("GET /api/studio/agents: the lead's about.network is the module's network name and its listed name (ownNames), never the hub address", async (t) => {
-  const hub = "cus-abc123-northwind-lead@n-cus-abc123";
+  const hub = "lead@team@host-1a2b3c4d";
   const routes = { "/api/network/bindings": [200, { bindings: [{ id: "b1", localSession: "lead@team", hubSeat: hub }] }] };
   let calls = 0;
   const mod = (extra) => ({ agents: async () => { calls++; return { network: { name: "Northwind" }, agents: [], ...extra }; }, requests: async () => ({ requests: [] }) });
@@ -327,7 +335,7 @@ test("GET /api/studio/agents: the lead's about.network is the module's network n
   assert.deepEqual(r1.agents[0].about.network, { name: "Northwind", as: "northwind-lead" });
   assert.equal(r1.agents[1].about.network, undefined, "only the lead");
   const rows = localAboutRows(r1.agents[0], { lead: "lead@team", workspace: r1.workspace });
-  assert.equal(row(rows, "On a network"), "Northwind, as northwind-lead"); assert.doesNotMatch(text(rows), /@n-cus|cus-/);
+  assert.equal(row(rows, "On a network"), "Northwind, as northwind-lead"); assert.ok(!text(rows).includes(hub));
   const r2 = await warmed(mod({}));
   assert.deepEqual(r2.agents[0].about.network, { name: "Northwind", as: null }, "no ownNames yet: the network's name alone");
   const broken = { agents: async () => { throw new Error("down"); } };

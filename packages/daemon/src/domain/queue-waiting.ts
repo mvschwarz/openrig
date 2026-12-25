@@ -10,6 +10,7 @@ import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
 import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
@@ -251,6 +252,11 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     if (isRosterReadyNotice(row)) {
       view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
         mechanism: "none (OpenRig's team notice: information only, with nothing to claim or do; no timed sweep)" };
+    }
+    // OpenRig's standing instructions for a network are information to read, too: the sweep files no finding for them.
+    if (isNetworkInstructionsNotice(row)) {
+      view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
+        mechanism: "none (OpenRig's standing instructions for a network: information to read, not work; no timed sweep)" };
     }
   }
   if (row.state === "blocked") {

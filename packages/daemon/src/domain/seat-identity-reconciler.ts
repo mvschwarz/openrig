@@ -837,7 +837,9 @@ export class SeatIdentityReconciler {
     if (this.timer) return;
     this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => {
-      void this.reconcileAll();
+      void this.reconcileAll().catch((error) => {
+        console.error("[seat-identity] reconciliation failed", error);
+      });
     }, intervalMs);
     if (this.timer && typeof this.timer === "object" && "unref" in this.timer) {
       (this.timer as NodeJS.Timeout).unref();
