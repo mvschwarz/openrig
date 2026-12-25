@@ -5,11 +5,10 @@
 // by a fixed cost per getById (the row's own work).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep, STUCK_SWEEP_YIELD_AFTER_MS, STUCK_SWEEP_YIELD_EVERY_ROWS } from "../src/domain/queue-stuck-sweep.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database;
 let repo: QueueRepository;
@@ -67,7 +66,7 @@ function instrument(buildMs: number, rowMs = 0) {
 }
 
 beforeEach(() => {
-  db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
 });
 afterEach(() => { vi.restoreAllMocks(); db.close(); });

@@ -6,14 +6,12 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, QueueRepositoryError, type QueueUpdateInput } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const DESTINATION = "dev-x@rig";
 const CLOSER = "orch@rig";
@@ -26,8 +24,7 @@ describe("queue update with an expected state", () => {
   let notified: unknown[];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true });
     repo.attachWatchdogJobsRepository(new WatchdogJobsRepository(db));

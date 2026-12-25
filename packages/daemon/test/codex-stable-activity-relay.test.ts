@@ -47,8 +47,9 @@ describe("Codex activity relay across Node installation moves", () => {
     if (format === "json") fs.writeFileSync(hooks, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo user-hook" }] }] } }));
     // Start from the previously shipped install-bound command and a native disable choice.
     f.adapter(path.join(f.first, "activity-relay.cjs")).ensureCodexActivityHooks();
+    // The resolved spelling is written in every build; a linked temporary folder (macOS /var) changes it.
     const { key } = computeCodexHookTrust("Stop", {
-      keySource: format === "json" ? hooks : config, command: `node "${path.join(f.first, "activity-relay.cjs")}"`,
+      keySource: fs.realpathSync.native(format === "json" ? hooks : config), command: `node "${path.join(f.first, "activity-relay.cjs")}"`,
       timeoutSec: 5, groupIndex: format === "json" ? 1 : 0,
     });
     const header = `[hooks.state.${JSON.stringify(key)}]`;
@@ -106,11 +107,12 @@ describe("Codex activity relay across Node installation moves", () => {
     const priorAsset = fs.readFileSync(target);
     fs.appendFileSync(path.join(f.second, name), "\n// changed daemon asset\n");
     const stagingError = Object.assign(new Error("fixture staging denied"), { code: "EACCES" });
-    const createStaging = fs.mkdtempSync;
-    vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
-      if (String(prefix).startsWith(`${target}.tmp-`)) throw stagingError;
-      return createStaging(prefix, options);
-    });
+    // Staging is an exclusive sibling directory whose name no longer carries the target name, so fail the copy into it.
+    const copyFile = fs.copyFileSync;
+    vi.spyOn(fs, "copyFileSync").mockImplementation(((source: fs.PathLike, destination: fs.PathLike, mode?: number) => {
+      if (String(source) === path.join(f.second, name)) throw stagingError;
+      return copyFile(source, destination, mode);
+    }) as typeof fs.copyFileSync);
     expect(() => stageCodexActivityRelay({ stateDir: f.stateDir, sourceDir: f.second })).toThrow(stagingError);
     expect(fs.readFileSync(relay)).toEqual(priorRelay);
     expect(fs.readFileSync(target)).toEqual(priorAsset);

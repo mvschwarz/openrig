@@ -78,25 +78,32 @@ describe("forwarded queue response outcomes reach the CLI", () => {
     const id = requests[0]!.body.qitemId;
     expect(typeof id).toBe("string");
     expect(requests[0]).toMatchObject({ method: "POST", path: "/api/queue/create", body: { nudge: false } });
-    expect(stderr).toContain(`Queue create request ID: ${id}`);
-    expect(stderr).toContain("not proof of persistence");
-    expect(stderr).toContain("destination host 'edge'");
-    expect(stderr).toContain(`OPENRIG_URL='<destination-daemon-url>' rig queue show '${id}' --full --json`);
-    expect(stderr).not.toContain("--full --json on destination host");
+    expect(stderr.split("\n")[0]).toBe(
+      `Queue create request ID: ${id} (not proof of persistence). Check the result before retrying with this ID.`,
+    );
     if (mode === "interrupted") {
       expect(response).toMatchObject({ error: "remote_queue_write_failed", hostId: "edge", remoteStatus: 201, outcome: "indeterminate" });
       expect(response.qitemId).toBe(id);
       expect(response.recovery).toContain(`--id '${id}'`);
+      expect(response.recovery).toContain("destination host 'edge'");
+      expect(response.recovery).toContain(`OPENRIG_URL='<destination-daemon-url>' rig queue show '${id}' --full --json`);
+      expect(stderr).not.toContain("OPENRIG_URL='<destination-daemon-url>'");
+      expect(stderr).toContain("check that host first");
+      expect(response.recovery).toContain(`check that host first, then retry with the same --id '${id}' only if it isn't there`);
       expect(stderr).toContain("INDETERMINATE");
       expect(stderr).toContain("reconcile by ID before any retry");
       expect(process.exitCode).toBe(2);
     } else if (mode === "success") {
       expect(response).toEqual({ qitemId: id });
+      expect(stderr).not.toContain("OPENRIG_URL='<destination-daemon-url>'");
       expect(stderr).not.toContain("INDETERMINATE");
       expect(process.exitCode).toBeUndefined();
     } else {
       expect(response).toMatchObject({ failureClass: "remote-error", remoteStatus: 409, detail: "qitem_id_reuse" });
       expect(response.outcome).toBeUndefined();
+      expect(stderr).toContain("No row was created: host 'edge' refused to reuse the item ID.");
+      expect(stderr).not.toContain("retrying, repeat the same create");
+      expect(stderr).not.toContain("Queue create outcome is unknown");
       expect(stderr).not.toContain("INDETERMINATE");
       expect(process.exitCode).toBe(2);
     }

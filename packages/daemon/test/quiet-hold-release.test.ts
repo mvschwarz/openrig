@@ -7,9 +7,6 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
@@ -26,6 +23,7 @@ import { decideDelivery, type DeliveryDecisionInput } from "../src/domain/gatewa
 import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-flush.js";
 import { formatQuietHoldNote, parseQuietHoldNote, QUIET_RELEASE_POLICY, runQuietRelease } from "../src/domain/policies/quiet-release.js";
 import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const HUMAN = "human-founder";
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
@@ -101,8 +99,7 @@ describe("holding and releasing through the gateway", () => {
   const posts: Array<Record<string, unknown>> = [];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     prefs = { deliveryClass: "B", availability: "available" };
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => registryWith(prefs) });
     home = mkdtempSync(join(tmpdir(), "quiet-hold-"));
@@ -372,8 +369,7 @@ describe("after QA: changed circumstances and a second person", () => {
   const registry = () => registryOk ? { ok: true as const, entities: order.map(person) } : { ok: false as const, error: "registry unavailable (test)" };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     order = ["person", "other"];
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: registry as never });
     home = mkdtempSync(join(tmpdir(), "quiet-qa-"));
@@ -1292,8 +1288,7 @@ describe("Capability 3 — relay-bound human reuses quiet hold/release, digest, 
   }
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     home = mkdtempSync(join(tmpdir(), "quiet-relay-"));
     const secretsFile = join(home, "relay.env");
     writeFileSync(

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
+import { CONNECTOR_MARKER, findRunProcesses } from "../src/acp/run-processes.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { processStart } from "../src/commands/acp.js";
-import { claimRow, HARNESSES, resolveHarness, rowRun, type ExecRun } from "../src/commands/exec.js";
+import { claimRow, HARNESSES, readRun, resolveHarness, rowRun, settleRun, type ExecRun } from "../src/commands/exec.js";
 import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 
 // `rig exec` end to end: each `rig exec …` is its own process that exits as the CLI does, the connector it starts is
@@ -14,6 +15,7 @@ import { readRows, writeRows } from "./fixtures/exec-file-queue.js";
 const FAKE_AGENT = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
 const RUNNER = fileURLToPath(new URL("./fixtures/exec-cli-runner.ts", import.meta.url));
 const CONNECTOR_ENTRY = fileURLToPath(new URL("./fixtures/exec-connector-entry.ts", import.meta.url));
+const PRIVATE_CONSOLE = fileURLToPath(new URL("./fixtures/exec-private-console.py", import.meta.url));
 const SEAT = "builder@studio";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0)) fn(); });
@@ -21,18 +23,20 @@ afterEach(() => { for (const fn of cleanup.splice(0)) fn(); });
 function install(root: string, pkg: string, version: string, bin?: string, extra: Record<string, unknown> = {}) {
   const dir = join(root, "node_modules", pkg);
   mkdirSync(join(dir, "dist"), { recursive: true });
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...extra }));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version, ...(bin ? { bin: { [bin]: "dist/index.mjs" } } : {}), ...extra }));
   if (!bin) return;
   const program = join(dir, "dist", "index.mjs");
   writeFileSync(program, `#!/usr/bin/env node\nawait import(${JSON.stringify(pathToFileURL(FAKE_AGENT).href)});\n`);
   chmodSync(program, 0o755);
   mkdirSync(join(root, "node_modules", ".bin"), { recursive: true });
-  symlinkSync(program, join(root, "node_modules", ".bin", bin));
+  if (process.platform === "win32") {
+    writeFileSync(join(root, "node_modules", ".bin", bin + ".cmd"), `@echo off\r\n@set "dp0=%~dp0"\r\n@set "_prog=node"\r\n"%_prog%" "%dp0%\\..\\${pkg.replaceAll("/", "\\")}\\dist\\index.mjs" %*\r\n`);
+  } else symlinkSync(program, join(root, "node_modules", ".bin", bin));
 }
 
 /** An OpenRig home with both adapters installed and one row owned by this seat, whose body picks the agent's scenario. */
-function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
-  const home = mkdtempSync(join(tmpdir(), "rig-exec-"));
+function setup(body = "scenario:reply PONG", env: Record<string, string> = {}, parent = tmpdir()) {
+  const home = mkdtempSync(join(parent, "rig-exec-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   install(home, "@agentclientprotocol/claude-agent-acp", "0.101.0", "claude-agent-acp");
   install(home, "@anthropic-ai/claude-agent-sdk", "0.3.318", undefined, { claudeCodeVersion: "2.1.318" });
@@ -44,19 +48,30 @@ function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
     ...process.env, OPENRIG_HOME: home, OPENRIG_SESSION_NAME: SEAT, EXEC_QUEUE_FILE: queueFile,
     PATH: [join(home, "node_modules", ".bin"), dirname(process.execPath), process.env.PATH].join(delimiter), ...env,
   };
-  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
+  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_EXISTING_SESSION", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
   return { home, env: runEnv, queueFile };
 }
 type Home = ReturnType<typeof setup>;
 
 function start(h: Home, args: string[], options: { group?: boolean } = {}) {
-  const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", RUNNER, ...args], { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
+  const privateConsole = options.group && process.platform === "win32";
+  const command = [process.execPath, "--import", "tsx", RUNNER, ...args];
+  const child: ChildProcess = privateConsole
+    ? spawn("python", [PRIVATE_CONSOLE, ...command], { env: h.env, windowsHide: true })
+    : spawn(command[0]!, command.slice(1), { env: h.env, stdio: ["ignore", "pipe", "pipe"], detached: options.group });
   let out = "";
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
-  const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
-  cleanup.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
-  return { child, exited, out: () => out };
+  const exited = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
+  cleanup.push(() => {
+    if (privateConsole) child.stdin!.end();
+    else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  function interrupt() {
+    if (privateConsole) child.stdin!.end("interrupt\n");
+    else process.kill(-child.pid!, "SIGINT");
+  }
+  return { exited, interrupt, out: () => out };
 }
 async function rig(h: Home, args: string[]) {
   const run = start(h, args);
@@ -72,7 +87,14 @@ async function until<T>(check: () => T | undefined, timeoutMs = 20_000): Promise
   throw new Error("timed out");
 }
 const runFile = (h: Home, runId: string) => JSON.parse(readFileSync(join(h.home, "acp", "runs", `${runId}.json`), "utf8")) as ExecRun;
-const ended = (h: Home, runId: string) => until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+const ended = async (h: Home, runId: string) => {
+  try {
+    return await until(() => { const run = runFile(h, runId); return run.endedAt ? run : undefined; });
+  } catch (error) {
+    const run = runFile(h, runId);
+    throw new Error(`Waiting for ${runId} in state ${run.state}:\n${readFileSync(run.connectorLog, "utf8")}`, { cause: error });
+  }
+};
 const notes = (h: Home) => readRows(h.queueFile)["qitem-task"]!.notes;
 const runIds = (h: Home) => readdirSync(join(h.home, "acp", "runs")).filter((f) => /^exec-[^.]+\.json$/.test(f)).map((f) => f.slice(0, -5));
 const startedId = (out: string) => /\[rig exec\] (exec-\S+) for qitem-task/.exec(out)?.[1];
@@ -95,11 +117,44 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it("keeps the adapter from a relative PATH entry when the run changes directory", async () => {
+    const h = setup(undefined, {}, process.cwd());
+    const cwd = join(h.home, "work");
+    mkdirSync(cwd);
+    const bin = join(h.home, "node_modules", ".bin");
+    h.env.PATH = [relative(process.cwd(), bin), dirname(process.execPath), process.env.PATH].join(delimiter);
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude", "--cwd", cwd, "--wait"]);
+    expect(result.code).toBe(0);
+    const run = runFile(h, startedId(result.out)!);
+    expect(run).toMatchObject({ cwd, outcome: "completed" });
+    expect(run.agent).toEqual([join(bin, "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : ""))]);
+  }, 40_000);
+
+  it.skipIf(process.platform !== "win32")("keeps the starting connector discoverable without marking its agent", async () => {
+    const h = setup("scenario:slow", { EXEC_TEST_HOOK: "scan-before-start" });
+    const result = await rig(h, ["run", "qitem-task", "--harness", "claude"]);
+    const runId = startedId(result.out)!;
+    expect(runFile(h, runId).state).toBe("started");
+    await until(() => (notes(h).some((note) => note.includes("executor")) ? true : undefined));
+    expect(await findRunProcesses(runId, CONNECTOR_MARKER)).toEqual([{ pid: runFile(h, runId).pid }]);
+    expect((await rig(h, ["cancel", runId])).code).toBe(0);
+    expect(await ended(h, runId)).toMatchObject({ outcome: "cancelled" });
+  }, 40_000);
+
+  it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
+    const h = setup();
+    writeFileSync(join(h.home, "claude-agent-acp"), "", { mode: 0o644 });
+    h.env.PATH = [h.home, h.env.PATH].join(delimiter);
+    const plan = await rig(h, ["run", "qitem-task", "--harness", "claude", "--plan"]);
+    expect(plan.code).toBe(0);
+    expect(plan.out).toContain(`0.101.0 at ${join(h.home, "node_modules", ".bin", "claude-agent-acp")}`);
+  });
+
   it("finds each harness's adapter and native versions, and names the install when it's missing", () => {
     const h = setup();
     const claude = resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH });
     expect(claude).toMatchObject({ adapterVersion: "0.101.0", native: "Claude Code 2.1.318, from @anthropic-ai/claude-agent-sdk 0.3.318" });
-    expect(claude.command).toBe(join(h.home, "node_modules", ".bin", "claude-agent-acp"));
+    expect(claude.command).toBe(join(h.home, "node_modules", ".bin", "claude-agent-acp" + (process.platform === "win32" ? ".CMD" : "")));
     expect(resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH, CLAUDE_CODE_EXECUTABLE: "/opt/claude" }).native)
       .toBe("the Claude Code at /opt/claude (CLAUDE_CODE_EXECUTABLE; its version isn't read here), not Claude Code 2.1.318, from @anthropic-ai/claude-agent-sdk 0.3.318");
     expect(resolveHarness(HARNESSES.codex!, { PATH: h.env.PATH })).toMatchObject({ adapterVersion: "2.5.0", native: "Codex 0.165.0 (@openai/codex)" });
@@ -163,27 +218,41 @@ describe("rig exec", () => {
     expect(status.out).toContain("Usage as the agent reported it: tokens unknown");
   }, 40_000);
 
-  it("leaving --wait, even by a Ctrl-C to its whole process group, stops only the wait", async () => {
+  it("waits for the existing run selected by queue row and prints one final JSON record", async () => {
     const h = setup("scenario:slow");
-    const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
-    await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // what a terminal's Ctrl-C sends: the connector is in its own session
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
-    const run = await ended(h, startedId(waiter.out())!);
-    expect(run.outcome).toBe("completed");
-    expect(notes(h).join("\n")).not.toContain("cancel requested");
+    const detached = await rig(h, ["run", "qitem-task", "--", process.execPath, FAKE_AGENT]);
+    expect(detached.code, detached.out).toBe(0);
+    const runId = startedId(detached.out);
+    expect(runId).toBeDefined();
+
+    const waited = await rig(h, ["status", "qitem-task", "--wait", "--json"]);
+    expect(waited.code).toBe(0);
+    expect(JSON.parse(waited.out)).toMatchObject({ runId, state: "finished", outcome: "completed" });
+    expect(runIds(h)).toEqual([runId]);
   }, 40_000);
 
-  it("a Ctrl-C that lands just after the run is announced, while the CLI is stalled there, still stops only the wait", async () => {
-    const h = withEnv(setup("scenario:slow"), { EXEC_TEST_STALL_MS: "1500" });
+  it.each([
+    { when: "while polling", stall: "0" },
+    { when: "while stalled just after announcing the run", stall: "1500" },
+  ])("Ctrl-C $when stops only the wait", async ({ stall }) => {
+    const h = setup(undefined, { EXEC_TEST_STALL_MS: stall });
+    const release = join(h.home, "release-agent");
+    const rows = readRows(h.queueFile);
+    rows["qitem-task"]!.body = `scenario:wait-file ${release}`;
+    writeRows(h.queueFile, rows);
     const waiter = start(h, ["run", "qitem-task", "--harness", "codex", "--wait"], { group: true });
     await until(() => (/for qitem-task on codex: started/.test(waiter.out()) ? true : undefined));
-    process.kill(-waiter.child.pid!, "SIGINT"); // arrives during the stall, before the CLI's next step
-    expect(await waiter.exited).toBe(3);
-    expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+    try {
+      waiter.interrupt();
+      expect(await waiter.exited, waiter.out()).toBe(3);
+      expect(waiter.out()).toMatch(/stopped waiting; exec-\S+ keeps running/);
+      expect(runFile(h, startedId(waiter.out())!).endedAt).toBeUndefined();
+    } finally {
+      writeFileSync(release, "");
+    }
     expect((await ended(h, startedId(waiter.out())!)).outcome).toBe("completed");
-  }, 40_000);
+    expect(notes(h).join("\n")).not.toContain("cancel requested");
+  }, 55_000);
 
   it("starts a row's task once: a second start or a retry returns the same run, and --again starts another after it ends", async () => {
     const h = setup();
@@ -412,4 +481,270 @@ describe("rig exec", () => {
     expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
   }, 40_000);
+
+  it("reports a missing recorded session on --from-run without creating a fresh session", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
+    const source = "exec-20261106000000-12345678";
+    record(h, source, {
+      state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "sess-gone", harness: "codex",
+      agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
+    });
+    const runId = startedId((await rig(h, ["run", "qitem-task", "--from-run", source])).out)!;
+    const run = await ended(h, runId);
+    expect(run.outcome).toBe("missing");
+    expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
+    expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
+  }, 40_000);
+
+  it("prints a run as it's recorded, without the connector id its lookup keeps for itself", async () => {
+    const h = setup();
+    const runId = "exec-20261106000000-12345678";
+    const recorded = JSON.parse(record(h, runId, { state: "finished", outcome: "completed", summary: "the agent ended its turn (end_turn)", endedAt: "2026-11-06T00:00:09Z" }));
+    expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([recorded]);
+    const status = JSON.parse((await rig(h, ["status", runId, "--json"])).out);
+    expect(status).not.toHaveProperty("connectorId");
+    expect(status).toMatchObject(recorded);
+  }, 40_000);
+
+  it("lists only this rig's exec runs and resumes a recorded session on the same row", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "fake-session-1" });
+    expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([]);
+    const firstId = startedId((await rig(h, ["run", "qitem-task", "--harness", "codex"])).out)!;
+    const first = await ended(h, firstId);
+    expect(first.sessionId).toBe("fake-session-1");
+    record(h, "exec-20261106000000-12345678", { self: "builder@elsewhere" });
+    record(h, "acp-20261106000000-12345678", {});
+    const resumed = await rig(h, ["run", "qitem-task", "--from-run", firstId, "--wait"]);
+    expect(resumed.code).toBe(0);
+    const runs: ExecRun[] = JSON.parse((await rig(h, ["history", "--json"])).out);
+    expect(runs.map((run) => run.runId)).toEqual([startedId(resumed.out), firstId]);
+    expect(runs[0]).toMatchObject({ resumedFrom: firstId, loadSession: first.sessionId, sessionId: first.sessionId, outcome: "completed", native: "unknown" });
+    expect(runs[0]?.cwd).toBe(first.cwd);
+    expect(runs[0]?.adapterVersion).toBeUndefined();
+    expect(readFileSync(runs[0]!.transcript, "utf8")).not.toContain("session/new");
+    expect(runs[1]).toEqual(first);
+  }, 40_000);
+
+  it("lists the named rig from a plain terminal", async () => {
+    const h = setup();
+    delete h.env.OPENRIG_SESSION_NAME;
+    delete h.env.RIGGED_SESSION_NAME;
+    const local = "exec-20261106000000-12345678";
+    record(h, local, {});
+    record(h, "exec-20261106000000-87654321", { self: "builder@elsewhere" });
+    record(h, "acp-20261106000000-12345678", {});
+    const missing = await rig(h, ["history"]);
+    expect(missing.code).toBe(1);
+    expect(missing.out).toContain("rig exec history --rig <name>");
+    const result = await rig(h, ["history", "--rig", "studio", "--json"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).map((run: ExecRun) => run.runId)).toEqual([local]);
+  });
+
+  it.each([
+    { qitemId: "qitem-other" },
+    { self: "builder@elsewhere" },
+    { state: "started", endedAt: undefined },
+  ] satisfies Partial<ExecRun>[])("refuses a source run outside the permitted scope: %j", async (fields) => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "known", ...fields });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source]);
+    expect(result.code).toBe(1);
+    expect(runIds(h)).toEqual([source]);
+  });
+
+  it("resumes under the current owner after the row changes seats within the rig", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "prior-session" });
+    const source = "exec-20261106000000-12345678";
+    record(h, source, {
+      self: "previous-owner@studio", state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "prior-session",
+      harness: "codex", agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
+    });
+    const moved = join(h.home, "moved");
+    mkdirSync(moved);
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source, "--cwd", moved, "--wait"]);
+    expect(result.code).toBe(0);
+    expect(await ended(h, startedId(result.out)!)).toMatchObject({
+      self: SEAT, resumedFrom: source, cwd: moved, sessionId: "prior-session", outcome: "completed",
+    });
+  }, 40_000);
+
+  it("quietly accepts matching selectors and names conflicting selectors without using them", async () => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    const agent = ["recorded-agent", "acp"];
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "recorded-session", agent });
+    const args = ["run", "qitem-task", "--from-run", source, "--plan"];
+
+    const same = await rig(h, [...args, "--harness", "claude", "--load-session", "recorded-session", "--", ...agent]);
+    expect(same.code).toBe(0);
+    expect(same.out).not.toContain("Not used");
+    expect(same.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${h.home}, continuing session recorded-session`);
+
+    const moved = join(h.home, "moved");
+    const conflict = await rig(h, [
+      ...args, "--harness", "different-harness", "--load-session", "another-session", "--cwd", moved, "--", "other-agent",
+    ]);
+    expect(conflict.code).toBe(0);
+    expect(conflict.out).toContain("Not used: --harness, explicit agent command, --load-session.");
+    expect(conflict.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${moved}, continuing session recorded-session`);
+    expect(conflict.out).not.toContain("another-session");
+    expect(conflict.out).not.toContain("other-agent");
+    expect(runIds(h)).toEqual([source]);
+  }, 40_000);
+
+  it("does not claim another turn when the source run has no native session", async () => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z" });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source]);
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("recorded native session");
+    expect(runIds(h)).toEqual([source]);
+  }, 40_000);
+});
+
+describe("rig exec run lookup", () => {
+  const lookupHome = () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-exec-lookup-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    return home;
+  };
+  const writeRecord = (home: string, runId: string, fields: Record<string, unknown> = {}) => {
+    const runs = join(home, "acp", "runs");
+    mkdirSync(runs, { recursive: true });
+    writeFileSync(join(runs, `${runId}.json`), JSON.stringify({
+      runId, qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "started", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(runs, `${runId}.jsonl`), connectorLog: join(runs, `${runId}.connector.log`), ...fields,
+    }));
+  };
+  const inHome = async <T>(home: string, fn: () => T | Promise<T>): Promise<T> => {
+    const previous = process.env.OPENRIG_HOME;
+    process.env.OPENRIG_HOME = home;
+    try { return await fn(); } finally { if (previous === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = previous; }
+  };
+  const settledEnd = { state: "interrupted" as const, outcome: "unknown" as const, summary: "planted record", endedAt: "2026-11-06T00:01:00Z" };
+
+  it("uses the selected filename for the run's paths and keeps the record's own id as the connector marker", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { runId: "../escaped", state: "requested" });
+    const run = await inHome(home, () => readRun("safe"));
+    expect(run?.runId).toBe("safe");
+    expect(run?.connectorId).toBe("../escaped");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "safe.start.json"))).toBe(true);
+    expect(existsSync(join(home, "acp", "escaped.start.json"))).toBe(false);
+  });
+
+  it("ignores a runId planted in a slot's ended record, so the merged identity stays the filename", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    writeFileSync(join(home, "acp", "runs", "safe.end.json"), JSON.stringify({ by: "settled", ended: { runId: "other", state: "interrupted" } }));
+    const run = await inHome(home, () => readRun("safe"));
+    expect(run?.runId).toBe("safe");
+    expect(existsSync(join(home, "acp", "runs", "other.json"))).toBe(false);
+  });
+
+  it("keeps a ./ and a ../ spelling on the record each selects, slots beside it and none in runs", async () => {
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    writeFileSync(join(home, "acp", "escaped.json"), JSON.stringify({
+      runId: "escaped", qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "requested", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(home, "acp", "escaped.jsonl"), connectorLog: join(home, "acp", "escaped.connector.log"),
+    }));
+    expect((await inHome(home, () => readRun("./safe")))?.runId).toBe("safe");
+    const escaped = await inHome(home, () => readRun("../escaped"));
+    expect(escaped?.runId).toBe("../escaped");
+    expect(escaped?.connectorId).toBe("escaped");
+    const settled = await inHome(home, () => settleRun(escaped!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "escaped.start.json"))).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "escaped.start.json"))).toBe(false);
+  });
+
+  it("settles the run a ./-prefixed spelling selects, under the record's own filename", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "requested" });
+    const run = await inHome(home, () => readRun("./exec-ab"));
+    expect(run?.runId).toBe("exec-ab");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(home, "acp", "runs", "exec-ab.start.json"))).toBe(true);
+    expect(readdirSync(join(home, "acp", "runs")).filter((name) => name.includes("./"))).toEqual([]);
+  });
+
+  it("uses the record's on-disk case as the identity on a case-insensitive filesystem", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "started" });
+    const runs = join(home, "acp", "runs");
+    const caseInsensitive = existsSync(join(runs, "EXEC-AB.json"));
+    const run = await inHome(home, () => readRun("EXEC-AB"));
+    if (caseInsensitive) {
+      expect(run?.runId).toBe("exec-ab");
+      expect(run?.connectorId).toBe("exec-ab");
+    } else {
+      expect(run).toBeUndefined();
+    }
+  });
+
+  it("resolves a leading / inside runs and keeps that record", async () => {
+    const home = lookupHome();
+    writeRecord(home, "exec-ab", { state: "started" });
+    const run = await inHome(home, () => readRun("/exec-ab"));
+    expect(run?.runId).toBe("exec-ab");
+    expect(run?.connectorId).toBe("exec-ab");
+  });
+
+  it("keeps a linked lookup as the same run, with its slots beside the record", async () => {
+    const home = lookupHome();
+    const runs = join(home, "acp", "runs");
+    const outside = join(home, "outside");
+    mkdirSync(runs, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "victim.json"), JSON.stringify({
+      runId: "victim", qitemId: "qitem-task", harness: "claude", agent: ["claude-agent-acp"], cwd: home, self: SEAT, pollMs: 1000, native: "x",
+      state: "requested", pid: 1, requestedAt: "2026-11-06T00:00:00Z", transcript: join(outside, "victim.jsonl"), connectorLog: join(outside, "victim.connector.log"),
+    }));
+    try { symlinkSync(outside, join(runs, "link"), "dir"); } catch { return; } // Windows without symlink privilege
+    const run = await inHome(home, () => readRun("link/victim"));
+    expect(run?.runId).toBe("link/victim");
+    expect(run?.connectorId).toBe("victim");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    expect(existsSync(join(outside, "victim.start.json"))).toBe(true);
+    expect(existsSync(join(runs, "victim.start.json"))).toBe(false);
+  });
+
+  it("settles a run looked up through a second name for its record file under the record's own id, and keeps the link", async () => {
+    const home = lookupHome();
+    writeRecord(home, "x", { state: "requested" });
+    const runs = join(home, "acp", "runs");
+    try { symlinkSync(join(runs, "x.json"), join(runs, "alias.json"), "file"); } catch { return; } // Windows without symlink privilege
+    const run = await inHome(home, () => readRun("alias"));
+    expect(run?.runId).toBe("x");
+    expect(run?.connectorId).toBe("x");
+    const settled = await inHome(home, () => settleRun(run!, settledEnd));
+    expect(settled.won).toBe(true);
+    // The slot a connector running as `x` checks, beside its record; none under the alias.
+    expect(existsSync(join(runs, "x.start.json"))).toBe(true);
+    expect(existsSync(join(runs, "alias.start.json"))).toBe(false);
+    expect(existsSync(join(runs, "alias.end.json"))).toBe(false);
+    // The record `x` is settled, and the alias is still a link to it.
+    expect(JSON.parse(readFileSync(join(runs, "x.json"), "utf8")).state).toBe("interrupted");
+    expect(lstatSync(join(runs, "alias.json")).isSymbolicLink()).toBe(true);
+    expect((await inHome(home, () => readRun("x")))?.state).toBe("interrupted");
+  });
+
+  it("writes the settled run record owner-only, with no temporary file left behind", async () => {
+    if (process.platform === "win32") return;
+    const home = lookupHome();
+    writeRecord(home, "safe", { state: "started" });
+    const run = (await inHome(home, () => readRun("safe")))!;
+    await inHome(home, () => settleRun(run, settledEnd));
+    const runs = join(home, "acp", "runs");
+    expect(statSync(join(runs, "safe.json")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(runs).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
 });

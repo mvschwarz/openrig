@@ -677,3 +677,18 @@ describe("runRemoteHttpOp — anonymous (URL-only) host omits Authorization", ()
     expect(client._calls.length).toBe(0);
   });
 });
+
+describe("a machine that dials in: the relay's dropped-in-flight answer", () => {
+  it("reads 202 unconfirmed (the daemon's convention: ok false, outcome unconfirmed) as unconfirmed, never success; a plain 202 stays success", async () => {
+    const hosts = mockRegistry([{ id: "mini", transport: "http", url: "http://127.0.0.1:7433/api/hosts/mini/via" }]);
+    const dropped = mockClient({ "/api/queue/create": { status: 202, data: { ok: false, outcome: "unconfirmed", error: "dropped in flight" } } });
+    const r = await runRemoteHttpOp("mini", "POST", "/api/queue/create", { x: 1 }, { clientFactory: () => dropped, hostRegistryLoader: hosts }, {});
+    expect(r).toMatchObject({ ok: false, outcomeUnknown: true, failedStep: "remote-outcome-unknown", error: "dropped in flight" });
+    const accepted = mockClient({ "/api/queue/create": { status: 202, data: { ok: true, queued: true } } });
+    expect(await runRemoteHttpOp("mini", "POST", "/api/queue/create", { x: 1 }, { clientFactory: () => accepted, hostRegistryLoader: hosts }, {})).toMatchObject({ ok: true });
+    const gateway = mockClient({ "/api/queue/create": { status: 504, data: { error: "gateway_timeout" } } });
+    const g = await runRemoteHttpOp("mini", "POST", "/api/queue/create", { x: 1 }, { clientFactory: () => gateway, hostRegistryLoader: hosts }, {});
+    expect(g).toMatchObject({ ok: false, error: "HTTP 504" });
+    expect((g as { outcomeUnknown?: true }).outcomeUnknown).toBeUndefined();
+  });
+});

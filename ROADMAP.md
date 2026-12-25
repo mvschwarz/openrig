@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.27
+## Released in 0.8.1
 
-[0.7.27 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.27): OpenRig 0.7.27 is a patch aimed at three things, building on 0.7.26: a person's first team getting to a useful result in their own Claude Code or Codex conversation, a busy daemon that keeps answering, and stalled work reaching an owner who can act on it first. Known issues says what can still fall short. Seat pools now run: if you gave any rig member a `pool` block, read "Before you upgrade" first. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.8.1 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.8.1): OpenRig 0.8.1 is a patch that finishes what 0.8.0 started. Herdr in the browser stays available on macOS, Studio opens Codex sessions, Home becomes ready on the page you already have open, and you can answer more permission requests in your own words from Needs you. See its release notes for what shipped, known limits and upgrade instructions.
 
 ## How to help
 

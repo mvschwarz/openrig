@@ -19,11 +19,12 @@ import { configRoutes } from "../src/routes/config.js";
 
 function clearEnv(): () => void {
   const keys = [
-    "OPENRIG_PORT", "OPENRIG_FILES_ALLOWLIST", "OPENRIG_PROGRESS_SCAN_ROOTS",
+    "OPENRIG_PORT", "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS", "OPENRIG_FILES_ALLOWLIST", "OPENRIG_PROGRESS_SCAN_ROOTS",
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_DOGFOOD_EVIDENCE_ROOT",
     "OPENRIG_WORKSPACE_PROJECTS_ROOT", "OPENRIG_WORKSPACE_CATALOG_PATH",
     "OPENRIG_CONTEXT_ROOT", "OPENRIG_CONTEXT_PACKS_ROOT",
-    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER",
+    "OPENRIG_LAUNCH_NON_INTERRUPTIVE", "OPENRIG_TMUX_SERVER", "OPENRIG_RETENTION_RECAPS_KEEP",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_BUNDLE_SERVICES_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -33,6 +34,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
   ];
   const saved: Record<string, string | undefined> = {};
   for (const k of keys) {
@@ -108,7 +110,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 OPR.0.5.9.5 (context.system_world)
     // + 2 OPR.0.5.10.7 context-pressure policy thresholds → 68 total.
     // + 1 S07 local-time preference.
-    // + 1 ui.enabled (web UI and its terminal WebSocket; default off).
+    // + 1 ui.enabled (web UI and its terminal WebSocket; default off; default on since the Studio ships on).
     // + 1 launch.non_interruptive (new-rig launch default; default off).
     // + 1 queue.wake_human_rung (#811; default "always").
     // + 1 output.compact (slice 15 compact command-output switch; default off).
@@ -141,15 +143,28 @@ describe("config routes (User Settings v0)", () => {
     // + 1 launch.codex_login_shell (defer to Codex's own login-shell setting; default off).
     // + 1 transport.draft_delivery (whether ordinary sends reach a seat whose prompt holds a draft; default deliver).
     // + 1 acp.to (the ACP agent's receiver; default empty).
-    // + 1 daemon.seat_poll_interval_ms (#2687 the seat pollers' cadence; startup-only, default 1000).
+    // + 1 daemon.seat_poll_interval_ms (#2687 the seat pollers' cadence; applied live, default 1000).
     // + 1 retention.events_days (the history-only event types of events; default 0 = keep).
+    // + 1 retention.recaps_keep (count retention of superseded seat recaps; default 0 = keep all).
     // + 2 retention.closed_content_days, retention.closed_metadata_days (closed-work erasure; default 0 = keep).
     // + 1 retention.erasure_ledger (queue erasure's replay ledger; default empty = none).
     // + 1 ui.topology_remote_seats (read a remote rig's seats in the TUI topology; default off).
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
-    // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; startup-only, default 5000).
+    // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; applied live, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
-    expect(Object.keys(body.settings).length).toBe(118); // main's final count + 6 policies.seat_scale keys
+    // + 1 studio.environment_file (a sign-in door's settings file; set, Studio stays off; default unset).
+    // + 2 daemon.allowed_hosts, daemon.allowed_origins (the browser boundary's saved allowlists; default empty).
+    // + 1 queue.stuck_sweep_max_rows_per_pass (#3635 max candidates per stuck-sweep pass; default 200, 0 = unlimited).
+    // + 1 daemon.queue_wait_max_seconds (#4456 queue reads; default 50).
+    // + 1 skills.core_leave_out (openrig-core skills this machine leaves out of its plugin copy; default none).
+    // + 1 retention.recaps_keep (#4690).
+    // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
+    // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
+    // + 1 retention.send_log_text_days (a completed send-log message's text; default 90, 0 = keep).
+    expect(Object.keys(body.settings).length).toBe(128); // + studio.environment_file + skills.core_leave_out + retention.recaps_keep + main's #4839 delay + files.studio_socket + retention.send_log_text_days
+    expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
+    expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
+    expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });
     expect(body.settings["daemon.identity_poll_interval_ms"]).toMatchObject({ value: 5000, source: "default", defaultValue: 5000 });
     expect(body.settings["output.rebuild_recaps"]).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
     expect(body.settings["launch.codex_login_shell"]).toMatchObject({ value: false, source: "default", defaultValue: false });
@@ -158,6 +173,7 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings["retention.events_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["retention.closed_content_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["retention.closed_metadata_days"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
+    expect(body.settings["retention.send_log_text_days"]).toMatchObject({ value: 90, source: "default", defaultValue: 90 });
     expect(body.settings["retention.erasure_ledger"]).toMatchObject({ value: "", source: "default", defaultValue: "" });
     expect(body.settings["specs.builtins_visible"]).toMatchObject({ value: true, source: "default", defaultValue: true });
     expect(body.settings["stream.intake"]).toMatchObject({ value: "queue.worker", source: "default", defaultValue: "queue.worker" });
@@ -169,7 +185,7 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings).not.toHaveProperty("provider.subscription_moves");
     expect(body.settings["launch.non_interruptive"]).toMatchObject({ value: false, source: "default" });
     expect(body.settings["runtime.readiness_timeout_seconds"]).toMatchObject({ value: 30, source: "default" });
-    expect(body.settings["ui.enabled"]).toMatchObject({ value: false, source: "default" });
+    expect(body.settings["ui.enabled"]).toMatchObject({ value: true, source: "default" });
     expect(body.settings["ui.timezone"]).toMatchObject({ value: "America/Los_Angeles", source: "default" });
     expect(body.settings["daemon.port"]?.source).toBe("default");
     expect(body.settings["health.context_pressure.warning_percent"]).toMatchObject({

@@ -43,7 +43,7 @@ function stoppedClaude(): ClaudeSeatRelaunch {
     tokenRef: (nodeId) => readClaudeSeatTokenRef(db, nodeId),
     setTokenRef: (nodeId, ref) => repo.setNodeClaudeTokenRef(nodeId, ref),
     snapshot: () => { throw new Error("a stopped seat takes no snapshot"); },
-    nextLaunch: () => ({ snapshotId: "snap-1", resumes: true, automatic: false, conversation: "conv-1" }),
+    nextLaunch: () => ({ snapshotId: "snap-1", resumes: true, via: "snapshot", conversation: "conv-1" }),
     exclusive: async (_nodeId, fn) => fn(),
     relaunchInPane: async () => { throw new Error("a stopped seat isn't relaunched"); },
   };

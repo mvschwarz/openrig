@@ -28,7 +28,7 @@ function flatSpec(name: string) {
   return { schemaVersion: 1, name, version: "1.0.0", nodes: [{ id: "solo", runtime: "claude-code" as const, role: "worker", cwd: "/" }], edges: [] };
 }
 
-const renamed = (session: string) => `would create it as "${session}"`;
+const renamed = (session: string) => `tmux 3.6 and earlier create it as "${session}" and tmux 3.7 refuses it`;
 
 describe("tmuxRenamedSessionError", () => {
   it("names the session tmux would create, and accepts names tmux keeps", () => {

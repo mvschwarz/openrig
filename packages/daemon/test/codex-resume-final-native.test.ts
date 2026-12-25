@@ -26,7 +26,7 @@ async function finalObservation(output: string) {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\n` +
     `const fs = require("node:fs");\n` +
-    `if (process.argv.slice(2).join(" ") !== ${JSON.stringify(`-s workspace-write -c check_for_update_on_startup=false -c allow_login_shell=false resume fixture-id -C ${home}`)}) process.exit(2);\n` +
+    `if (process.argv.slice(2).join(" ") !== ${JSON.stringify(`-s workspace-write -c check_for_update_on_startup=false -c approvals_reviewer="user" -c allow_login_shell=false resume fixture-id -C ${home}`)}) process.exit(2);\n` +
     `process.stdout.write("\\n".repeat(36) + "fixture waiting for final observation\\n");\n` +
     `const tick = setInterval(() => { if (fs.existsSync(${JSON.stringify(gate)})) {\n` +
     `process.stdout.write(fs.readFileSync(${JSON.stringify(gate)}, "utf8") + "\\n"); clearInterval(tick);\n` +
@@ -46,10 +46,12 @@ async function finalObservation(output: string) {
     const nativeCapture = adapter.capturePaneContent.bind(adapter);
     const sleep = vi.fn(async () => {});
     let captures = 0;
-    const capture = vi.spyOn(adapter, "capturePaneContent").mockImplementation(async (target, lines) => {
+    adapter.capturePaneContent = async (...args) => {
+      // The launch reads the prompt before pasting. Only observations after Enter can see the fixture's output.
+      if (!adapter.stagedLaunchTypedLine(args[0])) return nativeCapture(...args);
       captures++;
       if (captures === 1) {
-        await expect.poll(() => nativeCapture(target, lines), {
+        await expect.poll(() => nativeCapture(...args), {
           timeout: fixtureWaitMs, message: "waiting for the native fixture to start",
         }).toContain("fixture waiting for final observation");
       }
@@ -60,12 +62,12 @@ async function finalObservation(output: string) {
         const stagedGate = `${gate}.part`;
         fs.writeFileSync(stagedGate, output);
         fs.renameSync(stagedGate, gate);
-        await expect.poll(() => nativeCapture(target, lines), {
+        await expect.poll(() => nativeCapture(...args), {
           timeout: fixtureWaitMs, message: "waiting for fixture output before the final resume observation",
         }).toContain(output);
       }
-      return nativeCapture(target, lines);
-    });
+      return nativeCapture(...args);
+    };
     const resume = new CodexResumeAdapter(adapter, {
       launchPath: `${bin}:/usr/bin:/bin`, codexHome: path.join(home, "private-codex"),
       // Default-budget arithmetic is covered in codex-resume-final-budget.test.ts.
@@ -73,7 +75,7 @@ async function finalObservation(output: string) {
       pollMs: 200, maxWaitMs: 200, sleep,
     });
     const result = await resume.resume("fixture", "codex_id", "fixture-id", home);
-    expect(capture).toHaveBeenCalledTimes(3);
+    expect(captures).toBe(3);
     expect(sleep).toHaveBeenCalledExactlyOnceWith(200);
     return result;
   } finally {
@@ -103,12 +105,12 @@ describe.skipIf(process.platform === "win32")("native terminal final Codex resum
     expect(await finalObservation("OpenAI Codex (v0.0.0)\n› Ask Codex to do anything")).toMatchObject({ ok: true });
   }, nativeTestTimeoutMs);
 
-  it("keeps the launch for attention while the staging wrapper holds the foreground, never claiming readiness", async () => {
-    // The production launch stages this fixture via /bin/sh, so native tmux labels the pane with that wrapper while
-    // Codex runs under it. The wrapper isn't an idle shell, so the launch is kept rather than retried fresh.
+  it("keeps the launch for attention while the Codex in the foreground hasn't confirmed the resume, never claiming readiness", async () => {
+    // The production launch stages this fixture and execs it (#4731), so the fixture is the pane's foreground, not a
+    // staging shell. Its output never confirms the resume: unconfirmed isn't failed, so the launch is kept for attention.
     expect(await finalObservation("fixture output remains inconclusive")).toMatchObject({
       ok: false, code: "attention_required",
-      message: "Codex resume could not be verified; launch retained: the pane shows a shell that isn't a proven idle shell, so a launch script may still be starting Codex.",
+      message: "Codex resume could not be verified; launch retained: the pane's foreground isn't a shell, and Codex hasn't shown its interactive screen, so it may still be starting.",
     });
   }, nativeTestTimeoutMs);
 });

@@ -7,10 +7,26 @@ fleet can pick them up.
 
 ## What you do
 
-- Inspect new stream items with `rig stream list --json`. When stream items carry `--hint-destination`, route by that hinted destination seat. Hint-destination
-  filtering is exact, so `?` does not mean unassigned. Read missing hints and
-  existing classifications before choosing a destination.
-- For each: decide the destination seat (which rig + which member),
+- Start with your `stream-subscription` queue rows. Claim a pending row with
+  `rig queue claim <qitem-id>` first. Then read the first observation reference
+  with `rig queue show <qitem-id> --full` and the references added before claim
+  with `rig queue transitions <qitem-id> --full`.
+- Use `rig stream show <full-id> --json` only when classification needs the
+  body and reading it is within your authorized scope. If a reference shows
+  an ID shortened with `...`, ask the emitter for the full ID. If the operator
+  authorizes a lookup, narrow `rig stream list --json` by `--source` and
+  an emission time window (`--since` and `--until`) where known. The list returns
+  bodies. Add `--include-archived` if the authorized lookup covers archived
+  observations. If filtering by destination, `--hint-destination` matches the
+  exact hint. With the same filters, page through the authorized window until a
+  page is empty, passing the last item's `streamSortKey` to `--after` each time.
+  Use the full `streamItemId` only if exactly one item across all pages matches
+  the visible ID prefix and any other known fields.
+- Use existing classifications to avoid duplicate work. When routing an
+  observation with a destination hint, route it to the hinted seat if it exists.
+  If the hinted seat doesn't exist, escalate to `advisor.lead`. For an observation
+  without a destination hint, choose the destination seat
+  (which rig + which member). For each item, decide
   the priority (`routine` / `urgent` / `critical`, as exposed by queue help),
   any tier selected by the actual configured SLA policy, and the task tags.
   Do not infer private mode rules or create a new tier system. If policy is
@@ -58,7 +74,9 @@ Exercise this power with judgment, guided by your instructions and the autonomy
 the person expresses as trust grows; the kernel culture describes that responsibility.
 
 Kernel launch defaults permit routine operations without adding approval steps.
-Claude launches in `acceptEdits` with launch-only allowances for `rig`, `tmux`,
+A new seat on Claude starts in Claude's own mode (Auto where it's available,
+unless the person's settings choose another); one created before keeps
+`acceptEdits`. Either way it has launch-only allowances for `rig`, `tmux`,
 operational command families, Skill and file tools. The file-tool grants are not
 limited to the workspace: Claude can write anywhere the OS user can, and read
 under the user's home, without prompts; a read elsewhere may still ask.

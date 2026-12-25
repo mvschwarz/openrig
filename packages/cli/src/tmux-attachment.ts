@@ -4,11 +4,30 @@ import { hostname, networkInterfaces } from "node:os";
 import path from "node:path";
 import type { DaemonClient } from "./client.js";
 import { tmuxServerStartCommand } from "@openrig/daemon/tmux-server-start";
+import { bindNativeSessionName, isPsmuxSessionAbsence, resolveNativeSessionName, NATIVE_LOGICAL_SESSION_OPTION } from "@openrig/daemon/windows-launch";
 
 export interface TmuxAttachment {
   session: string;
   serverArgs: string[];
   readOnly?: boolean;
+  command?: string[];
+  physicalSession?: string;
+}
+
+export function readTmuxAttachCommand(value: unknown): string[] {
+  if (value === undefined) return ["tmux"];
+  if (!Array.isArray(value) || !value.length || typeof value[0] !== "string" || !value[0]
+    || value.some(word => typeof word !== "string" || word.includes("\0"))) {
+    throw new Error("The daemon returned invalid tmux executable metadata.");
+  }
+  return [...value] as string[];
+}
+
+/** An exact tmux target for a session name: `=name:`, as the daemon's exactTarget writes it. The `=` stops a prefix
+ *  match; the final `:` stops tmux splitting the name at a `.` (tmux 3.7a and later keep one in a session name), so
+ *  `=a.b` would look up session `a`. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
+export function exactSessionTarget(session: string): string {
+  return `=${session}:`;
 }
 
 /** The daemon supplies server options as data; clients never parse a shell command. */
@@ -30,7 +49,12 @@ export function readRecordedTmuxServerArgs(home: string): string[] {
   catch (error) { readError = error; }
   const pinned = record?.mode === "isolated" || record?.pinned === true;
   let matchesHome = false;
-  try { matchesHome = record?.home === realpathSync(home); } catch { /* A missing/unreadable home is not a valid record. */ }
+  try {
+    matchesHome = typeof record?.home === "string" && path.isAbsolute(record.home)
+      && (process.platform === "win32"
+        ? realpathSync.native(record.home) === realpathSync.native(home)
+        : record.home === realpathSync(home));
+  } catch { /* A missing/unreadable home is not a valid record. */ }
   const valid = record?.version === 1 && matchesHome
     && (record.mode === "inherit" || record.mode === "isolated")
     && (record.pinned === undefined || typeof record.pinned === "boolean")
@@ -80,15 +104,48 @@ export async function assertLocalTmux(
   if (mode === "isolated" && !await client.isLocalInstance()) throw new Error(message);
 }
 
-/** Attach only; creating or retargeting somebody else's tmux client is not part of this operation. */
-export function attachTmux(target: TmuxAttachment): Promise<number> {
+/** The attach client's argv for one session; the caller runs it in a terminal. */
+export function tmuxAttachArgv(target: TmuxAttachment, platform: NodeJS.Platform = process.platform): string[] {
   const server = readTmuxServerArgs(target.serverArgs);
-  return new Promise((resolve, reject) => {
+  const command = readTmuxAttachCommand(target.command);
+  // psmux holds a session whose name Windows can't use under its bound physical name (native-session-name.ts).
+  const session = platform === "win32" ? target.physicalSession ?? bindNativeSessionName(target.session).physical : target.session;
+  return [...command, ...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", exactSessionTarget(session)];
+}
+
+/** Use the same marker and legacy checks as the daemon before attaching to a mapped name. */
+export async function resolveNativeAttachment(target: TmuxAttachment, exec: (file: string, args: string[]) => Promise<string>): Promise<TmuxAttachment> {
+  const command = readTmuxAttachCommand(target.command);
+  const server = readTmuxServerArgs(target.serverArgs);
+  const run = (args: string[]) => exec(command[0]!, [...command.slice(1), ...server, ...args]);
+  const physicalSession = await resolveNativeSessionName(target.session, {
+    exists: async name => {
+      try { await run(["has-session", "-t", `=${name}`]); return true; }
+      catch (error) {
+        if (isPsmuxSessionAbsence(error)) return false;
+        throw error;
+      }
+    },
+    marker: async name => (await run(["show-options", "-qv", "-t", `=${name}:`, NATIVE_LOGICAL_SESSION_OPTION])).trim(),
+  });
+  return { ...target, physicalSession };
+}
+
+/** Attach only; creating or retargeting somebody else's tmux client is not part of this operation. */
+export async function attachTmux(target: TmuxAttachment): Promise<number> {
     const env = { ...process.env };
-    delete env.TMUX;
-    delete env.TMUX_PANE;
-    const command = tmuxServerStartCommand("tmux", [...server, "attach-session", ...(target.readOnly ? ["-r"] : []), "-t", `=${target.session}`]);
-    const child = spawn(command.file, command.args,
+    for (const key of Object.keys(env)) {
+      if (["TMUX", "TMUX_PANE"].includes(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key];
+    }
+    if (process.platform === "win32") {
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      target = await resolveNativeAttachment(target, async (file, args) => (await promisify(execFile)(file, args, { env, encoding: "utf8", timeout: 10000 })).stdout);
+    }
+    const argv = tmuxAttachArgv(target);
+    return new Promise((resolve, reject) => {
+    const start = process.platform === "win32" ? { file: argv[0]!, args: argv.slice(1) } : tmuxServerStartCommand(argv[0]!, argv.slice(1));
+    const child = spawn(start.file, start.args,
       { stdio: "inherit", env, windowsHide: true });
     child.once("error", reject);
     child.once("exit", code => resolve(code ?? 1));

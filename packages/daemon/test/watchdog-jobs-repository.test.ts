@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { parse as parseYaml } from "yaml";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
@@ -15,6 +17,7 @@ import {
   PHASE_C_POLICIES,
   WatchdogJobsError,
   WatchdogJobsRepository,
+  sameSpecApartFromRecipient,
 } from "../src/domain/watchdog-jobs-repository.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
@@ -376,6 +379,67 @@ describe("WatchdogJobsRepository — target-generation stamp (i-c, opt-in)", () 
     expect(repo.getById(genBound.jobId)!.targetGeneration).toBe("gen-9");
   });
 
+  it("retargets only the spec target with the expected old target and spec hash, preserving job schedule and history", () => {
+    const specYaml = "policy: periodic-reminder\ntarget:\n  session: a@rig\nmessage: keep me\ncontext:\n  watched_file: /tmp/keep\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 73, targetGenerationUuid: "gen-old" }));
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:01:00.000Z", false);
+    repo.recordEvaluation(job.jobId, "2026-01-01T00:02:00.000Z", true);
+    db.prepare(`INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome, delivery_status)
+      VALUES ('history-retarget', ?, '2026-01-01T00:02:00.000Z', 'sent', 'ok')`).run(job.jobId);
+    const historyBefore = db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId) as { n: number };
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "wrong@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: "stale", destinationSession: "b@rig" })).toBe(false);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = repo.getByIdOrThrow(job.jobId);
+    expect(moved).toMatchObject({ jobId: job.jobId, policy: "periodic-reminder", targetSession: "b@rig", intervalSeconds: 73,
+      lastEvaluationAt: "2026-01-01T00:02:00.000Z", lastFireAt: "2026-01-01T00:02:00.000Z", targetGeneration: null,
+      registeredBySession: job.registeredBySession });
+    expect(moved.specYaml).toContain("session: b@rig");
+    expect(moved.specYaml).toContain("message: keep me");
+    expect(moved.specYaml).toContain("watched_file: /tmp/keep");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM watchdog_history WHERE job_id = ?").get(job.jobId)).toEqual(historyBefore);
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "c@rig" })).toBe(false);
+    expect(repo.getByIdOrThrow(job.jobId).targetSession).toBe("b@rig");
+  });
+
+  it("keeps a move retarget in-flight but treats an explicit recipient-only schedule edit as a reschedule", () => {
+    const specYaml = "policy: periodic-reminder\ntarget: { session: a@rig }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml, targetSession: "a@rig", intervalSeconds: 600, lastEvaluationAt: "2026-01-01T00:00:00.000Z" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(true);
+
+    const current = repo.getByIdOrThrow(job.jobId);
+    repo.updateSchedule(job.jobId, current.specYaml.replace("b@rig", "c@rig"), current.intervalSeconds, current.lastEvaluationAt);
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not mistake a non-session target edit for a recipient-only retarget", () => {
+    const original = "policy: periodic-reminder\ntarget: { session: a@rig, transport: tmux }\nmessage: keep me\n";
+    const job = repo.register(input({ specYaml: original, targetSession: "a@rig" }));
+    const snapshot = repo.deliverySchedule(job.jobId);
+    db.prepare("UPDATE watchdog_jobs SET spec_yaml = ? WHERE job_id = ?")
+      .run("policy: periodic-reminder\ntarget: { session: b@rig, transport: native }\nmessage: keep me\n", job.jobId);
+
+    expect(repo.scheduleUnchanged(repo.getByIdOrThrow(job.jobId), snapshot)).toBe(false);
+  });
+
+  it("does not rewrite an artifact pool path that aliases the recipient scalar", () => {
+    const specYaml = "policy: artifact-pool-ready\ntarget:\n  session: &recipient a@rig\ncontext:\n  pools:\n    - path: *recipient\n";
+    const job = repo.register(input({ policy: "artifact-pool-ready", targetSession: "a@rig", specYaml }));
+    const hash = createHash("sha256").update(specYaml).digest("hex");
+
+    expect(repo.retargetForMove({ jobId: job.jobId, expectedTargetSession: "a@rig", expectedSpecHash: hash, destinationSession: "b@rig" })).toBe(true);
+
+    const moved = parseYaml(repo.getByIdOrThrow(job.jobId).specYaml) as { target: { session: string }; context: { pools: Array<{ path: string }> } };
+    expect(moved.target.session).toBe("b@rig");
+    expect(moved.context.pools[0]!.path).toBe("a@rig");
+  });
+
   it("pre-066 db (no target-gen column) degrades: register succeeds, targetGeneration NULL", () => {
     const bareDb = createDb();
     migrate(bareDb, [coreSchema, eventsSchema, watchdogJobsSchema, watchdogHistorySchema]); // NO 066
@@ -711,5 +775,44 @@ describe("WatchdogJobsRepository — duplicate auto-registration rows (#3437)", 
     const warnings: string[] = [];
     expect(repo.ensureAutoRegistrationResolvingDuplicates(job("daemon@kernel"), (m) => warnings.push(m)).jobId).toBe(first.jobId);
     expect(warnings).toEqual([]);
+  });
+});
+
+// The maintainer, on the #4420 follow-up: a canonical comparison, so key order alone doesn't make otherwise equal
+// schedules differ; it reads the stored YAML and writes nothing back.
+describe("sameSpecApartFromRecipient", () => {
+  const spec = "target:\n  session: a@rig\nmessage: check CI\ncontext:\n  steps: !!set { build, test }\n  tries: 3\n";
+  // Five sets, each holding the next one and the one after it.
+  const setRing = "&a0 !!set { &a1 !!set { &a2 !!set { &a3 !!set { &a4 !!set { *a0, *a1 }, *a0 }, *a4 }, *a3 }, *a2, mark }";
+  it.each([
+    { name: "the same spec", other: spec, same: true },
+    { name: "only the recipient changed", other: spec.replace("a@rig", "b@rig"), same: true },
+    { name: "a target name in place of a target mapping", other: spec.replace("target:\n  session: a@rig\n", "target: b@rig\n"), same: true },
+    { name: "the same keys in another order", other: "context:\n  tries: 3\n  steps: !!set { build, test }\nmessage: check CI\ntarget:\n  session: b@rig\n", same: true },
+    { name: "another message", other: spec.replace("check CI", "check the release"), same: false },
+    { name: "a set with other members", other: spec.replace("{ build, test }", "{ build, lint }"), same: false },
+    { name: "a set with the same members in another order", other: spec.replace("{ build, test }", "{ test, build }"), same: true },
+    { name: "a set whose members match the other's only one way", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [lint], [build] }"), same: false },
+    { name: "a set that holds one value twice", first: spec.replace("{ build, test }", "{ [build], [build] }"),
+      other: spec.replace("{ build, test }", "{ [build] }"), same: true },
+    // `&s [*s, 1]` matches no member of the first set; a failed try against `&p [*p]` must leave nothing that a later
+    // try against `[*p, 1]` reads as equal.
+    { name: "a recursive set member that matches none of the other's", first: spec.replace("{ build, test }", "{ &p [*p], [*p, 1] }"),
+      other: spec.replace("{ build, test }", "{ &r [*r], &s [*s, 1], [*r, 1] }"), same: false },
+    // `*x` and `*y` read as equal only while `m1` against `o1` is taken as equal; that try fails on `b`, so what it took
+    // as equal inside must not count when `*y` is matched later (`*y` matches nothing; `*x` matches `*x2`).
+    { name: "a set member that equals another only through a failed try", first: spec.replace("{ build, test }",
+      "{ &m1 { a: &x { back: *m1 }, b: 1 }, *x, &n1 { a: { back: *n1 }, b: 2 } }"), other: spec.replace("{ build, test }",
+      "{ &m2 { a: &x2 { back: *m2 }, b: 1 }, *x2, &o1 { a: &y { back: *o1 }, b: 2 }, *y }"), same: false },
+    { name: "a number written as a string", other: spec.replace("tries: 3", "tries: \"3\""), same: false },
+    { name: "another target fact beside the session", other: spec.replace("  session: a@rig\n", "  session: a@rig\n  pane: \"%2\"\n"), same: false },
+    { name: "the same recursive alias written in another shape", first: `${spec}loop: &a { next: *a }\n`,
+      other: `${spec.replace("a@rig", "b@rig")}loop: &a { next: &b { next: *a } }\n`, same: true },
+    { name: "a ring of sets that hold each other", first: `${spec}ring: ${setRing}\n`,
+      other: `${spec.replace("a@rig", "b@rig")}ring: ${setRing}\n`, same: true },
+  ])("compares two specs apart from the recipient: $name", ({ first = spec, other, same }) => {
+    expect(sameSpecApartFromRecipient(first, other)).toBe(same);
+    expect(sameSpecApartFromRecipient(other, first)).toBe(same);
   });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExpectedConversation } from "./expected-conversation.js";
+import type { ExpectedActivity, ExpectedConversation } from "./expected-conversation.js";
 import type Database from "better-sqlite3";
 
 /**
@@ -91,6 +91,8 @@ export interface OutboxEntry {
   retiredAt?: string | null;
   retiredBy?: string | null;
   retirementReason?: string | null;
+  /** When the send log's retention removed this message's text (retention.send_log_text_days); null while it's kept. */
+  textScrubbedAt?: string | null;
 }
 
 interface OutboxEntryRow {
@@ -107,6 +109,7 @@ interface OutboxEntryRow {
   guard_binding?: string | null;
   retired_at?: string | null;
   retired_by?: string | null;
+  text_scrubbed_at?: string | null;
   retirement_reason?: string | null;
 }
 
@@ -186,6 +189,7 @@ export class OutboxHandler {
   private readonly hasIdentityProvenanceColumn: boolean;
   private readonly hasIdentityPrincipalColumn: boolean;
   private readonly hasGuardDeliveryColumn: boolean;
+  private readonly hasTextScrubbedColumn: boolean;
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -193,30 +197,56 @@ export class OutboxHandler {
     this.hasIdentityProvenanceColumn = columns.includes("identity_provenance");
     this.hasIdentityPrincipalColumn = columns.includes("identity_principal");
     this.hasGuardDeliveryColumn = columns.includes("guard_delivery");
+    this.hasTextScrubbedColumn = columns.includes("text_scrubbed_at");
   }
 
   /** The optional original-conversation constraint shares the existing durable delivery receipt. */
   expectedIdentity(outboxId: string): ExpectedConversation | undefined {
-    if (!this.hasGuardDeliveryColumn) return undefined;
-    const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(outboxId) as { guard_delivery: string | null } | undefined;
-    return row?.guard_delivery ? JSON.parse(row.guard_delivery).expectedIdentity : undefined;
+    return this.expectedInput(outboxId)?.expectedIdentity;
   }
 
-  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string }, expected: ExpectedConversation): void {
+  expectedInput(outboxId: string): { expectedIdentity?: ExpectedConversation; expectedActivity?: unknown } | undefined {
+    if (!this.hasGuardDeliveryColumn) return undefined;
+    const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(outboxId) as { guard_delivery: string | null } | undefined;
+    return row?.guard_delivery ? JSON.parse(row.guard_delivery) : undefined;
+  }
+
+  /** `identityText` is the message a relayed send wraps in its envelope: a retry's re-stamped envelope around the same message
+   *  is the same input. The input's digest (that message, or a plain send's text) is kept from the first bind, so a retry
+   *  still matches after the send log has removed the stored text, and changed text still conflicts. */
+  bindExpectedIdentity(input: OutboxRecordInput & { outboxId: string; identityText?: string }, expected: ExpectedConversation, activity?: ExpectedActivity): void {
     if (!this.hasGuardDeliveryColumn) throw new OutboxHandlerError("expected_identity_unavailable", "The durable conditional-delivery schema is unavailable.");
     this.db.transaction(() => {
       const prior = this.getById(input.outboxId), bound = this.expectedIdentity(input.outboxId);
       if (this.runnerReceipt(input.outboxId) && !bound)
         throw new OutboxHandlerError("delivery_identity_conflict", "This native ID already selects a different original-conversation constraint.");
-      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || prior.body !== input.body)
+      const digest = createHash("sha256").update(input.identityText ?? input.body).digest("hex");
+      const kept = prior ? this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null } : null;
+      const keptDigest = kept?.guard_delivery ? (JSON.parse(kept.guard_delivery) as { inputDigest?: string }).inputDigest : undefined;
+      // Once the send log removed the stored text, its empty body names nothing: only the kept digest says what was sent.
+      const sameInput = !prior || (prior.textScrubbedAt == null && prior.body === input.body) || keptDigest === digest;
+      if (prior && (prior.senderSession !== input.senderSession || prior.destinationSession !== input.destinationSession || !sameInput)
         || bound && ["nodeId", "sessionName", "runtime", "nativeId"].some(key => bound[key as keyof ExpectedConversation] !== expected[key as keyof ExpectedConversation]))
         throw new OutboxHandlerError("delivery_identity_conflict", "This delivery ID already selects different input or an original conversation.");
       if (!prior) this.record(input);
+      // A retry after a positive no-input result, or of a held send, types the envelope it carries now; the record keeps that,
+      // and a failed send whose text the send log removed has it again.
+      else if (prior.body !== input.body) this.db.prepare(`UPDATE outbox_entries SET body=?${this.hasTextScrubbedColumn ? ", text_scrubbed_at=NULL" : ""}
+        WHERE outbox_id=? AND delivery_state IN ('failed','retained')`).run(input.body, input.outboxId);
       const row = this.db.prepare("SELECT guard_delivery FROM outbox_entries WHERE outbox_id=?").get(input.outboxId) as { guard_delivery: string | null };
       const receipt = row.guard_delivery ? JSON.parse(row.guard_delivery) : { ids: [input.outboxId] };
       this.db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id=?")
-        .run(JSON.stringify({ ...receipt, expectedIdentity: expected }), input.outboxId);
+        .run(JSON.stringify({ ...receipt, expectedIdentity: expected, ...(activity ? { expectedActivity: activity } : {}),
+          ...(!prior ? { inputDigest: digest } : {}) }), input.outboxId);
     })();
+  }
+
+  /** Once an activity-bound request may have written input, this ID never starts another attempt. */
+  claimExpectedActivityDelivery(outboxId: string): boolean {
+    return this.db.prepare(`UPDATE outbox_entries SET delivery_state='sending' WHERE outbox_id=?
+      AND delivery_state IN ('pending','retained','failed')
+      AND json_extract(guard_delivery,'$.runner') IS NULL AND json_extract(guard_delivery,'$.nativeRequestId') IS NULL`)
+      .run(outboxId).changes === 1;
   }
 
   inputRoute(id: string): "typed" | "native" | null {
@@ -624,10 +654,10 @@ export class OutboxHandler {
   }
 
   /** #2430: a draft-aware attempt that settled as held takes its sender's place, as any other held message does. */
-  coalesceSettled(outboxId: string, sameSend: readonly string[] = []): void {
+  coalesceSettled(outboxId: string, sameSend: readonly string[] = [], apart: readonly string[] = []): void {
     const entry = this.getById(outboxId);
     if (entry?.deliveryState !== "retained" || !entry.guardBinding || !coalescibleSender(entry.senderSession)) return;
-    this.coalesceSender(entry.senderSession, entry.guardBinding.nodeId, [outboxId, ...sameSend]);
+    this.coalesceSender(entry.senderSession, entry.guardBinding.nodeId, [outboxId, ...sameSend], apart);
   }
 
   /** #2430: retire the sender's held messages at this seat into the newest one, oldest first by dispatch time, so a
@@ -637,8 +667,9 @@ export class OutboxHandler {
    *  replaced that send. The ones already coalesced are repointed, so the newest names every message it stands for.
    *  An urgent message's marking carries forward to the newest. Links are keyed on the mechanism (retired by
    *  outbox@system, same sender, same seat), so a hand retirement whose reason reads the same is never touched. */
-  private coalesceSender(senderSession: string, nodeId: string, group: readonly string[]): void {
-    const held = this.heldFrom(senderSession, nodeId);
+  private coalesceSender(senderSession: string, nodeId: string, group: readonly string[], apart: readonly string[] = []): void {
+    // `apart`: held messages that take no part in this folding, neither folded nor chosen as the newest (a wake left held for its own settlement).
+    const held = this.heldFrom(senderSession, nodeId).filter(id => !apart.includes(id));
     if (held.length < 2) return;
     const newestId = held[held.length - 1]!;
     const older = group.includes(newestId)
@@ -686,10 +717,12 @@ export class OutboxHandler {
 
   /** The sender's held messages at this seat, oldest first. */
   private heldFrom(senderSession: string, nodeId: string): string[] {
-    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place.
+    // A draft-held message keeps its own outcome: it never takes another's place, and none takes its place. A handoff's notice that a scrub
+    // blanked is the same: the queue writes it again from its record, so no send folds it or is folded into it (#4419).
     return (this.db.prepare(`SELECT outbox_id FROM outbox_entries
       WHERE delivery_state='retained' AND sender_session=? AND json_extract(guard_binding,'$.nodeId')=?
         AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(outbox_entries.tags,'[]')) WHERE value=?)
+        AND NOT (outbox_id LIKE 'wake-intent-claim-overridden-%' AND body='')
       ORDER BY ts_dispatched,rowid`)
       .all(senderSession, nodeId, DRAFT_HELD_ELIGIBLE_TAG) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
   }
@@ -1036,6 +1069,7 @@ export class OutboxHandler {
         retiredBy: row.retired_by ?? null,
         retirementReason: row.retirement_reason ?? null,
       } : {}),
+      ...(row.text_scrubbed_at !== undefined ? { textScrubbedAt: row.text_scrubbed_at } : {}),
     };
   }
 }

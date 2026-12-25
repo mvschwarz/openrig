@@ -522,10 +522,9 @@ function nowIso() {
 
 function writeOutputs(summary, outRoot, staging) {
   const stamp = nowIso().replace(/[:.]/g, "-");
-  const base = path.join(outRoot, `${summary.sessionId ?? "unknown-session"}-${stamp}`);
   // Owner-only: a packet holds an extract of the conversation.
   fs.mkdirSync(outRoot, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  const base = fs.mkdtempSync(path.join(outRoot, `${summary.sessionId ?? "unknown-session"}-${stamp}-`));
 
   const outputPaths = {
     dir: base,
@@ -575,7 +574,8 @@ async function main() {
   const size = Number.isInteger(args.untilByte) && args.untilByte >= 0 ? args.untilByte : fs.statSync(jsonlPath).size;
   const start = args.tailBytes && args.tailBytes < size ? size - args.tailBytes : 0;
   try {
-    summary = await analyze(jsonlPath, cwd, staging, start, start ? size : args.untilByte);
+    // Bound whole-file builds too: a transcript may grow while the writer runs. This is the prefix this build consumes.
+    summary = { ...await analyze(jsonlPath, cwd, staging, start, size), untilByte: size };
     outputPaths = writeOutputs(summary, outRoot, staging);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
@@ -583,6 +583,7 @@ async function main() {
   const result = {
     ok: true,
     jsonlPath,
+    untilByte: summary.untilByte,
     outputDir: outputPaths.dir,
     transcript: outputPaths.transcript,
     narrative: outputPaths.narrative,

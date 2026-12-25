@@ -74,6 +74,15 @@ const attn = (over: Partial<QueueRead>): QueueRead => ({
 });
 
 describe("PULSE view increment 2 — Exceptions strip LIVE", () => {
+  it("reads SQLite times as UTC for age and ordering against ISO timestamps", () => {
+    const sqlite = attn({ summary: "first", tsUpdated: "2026-08-06 11:38:00" });
+    const later = attn({ summary: "second", tsUpdated: "2026-08-06T11:50:00Z" });
+    const ambiguous = attn({ tsUpdated: "2026-08-06T11:38:00" });
+    const model = buildPulseModel(liveSnap({ attention: [sqlite, ambiguous], recentlyFinished: [sqlite, later] }), NOW);
+    expect(model.exceptions[0]!.rows.map(row => row.meta)).toEqual([" · 22m", ""]);
+    expect(model.lanes[1].rows.map(row => row.label)).toEqual(["second", "first"]);
+  });
+
   it("▲ NEEDS YOU: rows built from the attention read (subject from summary, age from claimedAt)", () => {
     const snap = liveSnap({
       attention: [
@@ -326,6 +335,13 @@ describe("PULSE view increment 3 — Lanes LIVE (NOW / JUST FINISHED / UP NEXT +
     expect(jf.rows.map((r) => r.time)).toEqual(["11:44", "11:20", "10:58"]);
     expect(jf.rows.every((r) => r.glyph === "✓")).toBe(true);
     expect(jf.count).toBe(3);
+  });
+
+  it("keeps the newest finish in the five-row window across an unreadable timestamp", () => {
+    const recentlyFinished = [20, 30, 40, 50, null, 1].map((minutes, i) =>
+      attn({ qitemId: String(i), state: "done", summary: String(minutes), tsUpdated: minutes === null ? "unknown" : ago(minutes * 60_000) }));
+    const lane = buildPulseModel(liveSnap({ recentlyFinished }), NOW).lanes[1];
+    expect(lane.rows.map(row => row.label)).toEqual(["1", "20", "30", "40", "50"]);
   });
 
   it("JUST FINISHED: clocks read in the TUI's time zone, and an unreadable stamp shows none", () => {

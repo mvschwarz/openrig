@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
 import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
@@ -25,10 +24,10 @@ import { transportRoutes } from "../src/routes/transport.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { createFullTestDb } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { RunnerChannel } from "../src/domain/runner-channel.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -62,10 +61,11 @@ function mockTmux(overrides?: Partial<{
   } as unknown as TmuxAdapter;
 }
 
-function createApp(deps: { sessionTransport: SessionTransport; outboxHandler?: OutboxHandler }): Hono {
+function createApp(deps: { sessionTransport: SessionTransport; outboxHandler?: OutboxHandler; db?: Database.Database }): Hono {
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("sessionTransport" as never, deps.sessionTransport);
+    if (deps.db) c.set("db" as never, deps.db);
     if (deps.outboxHandler) c.set("outboxHandler" as never, deps.outboxHandler);
     await next();
   });
@@ -91,7 +91,7 @@ describe("transport routes", () => {
   it.each(["claude-code", "codex", "cursor", "hermes", "openclaw", "openclaw-gateway", "pi-tui", "terminal", "stub", "agy"])(
     "%s stays typed by default and cannot acquire native operations without an actual capable run", async runtime => {
       // The curated transport fixture excludes native outbox migrations; exercise the production schema here.
-      db.close(); db = createDb(); migrate(db, ALL_MIGRATIONS);
+      db.close(); db = createAllMigrationsTestDb();
       rigRepo = new RigRepository(db); sessionRegistry = new SessionRegistry(db);
       const rig = rigRepo.createRig("matrix"), node = rigRepo.addNode(rig.id, "worker", { runtime });
       sessionRegistry.registerSession(node.id, "worker@matrix");
@@ -169,7 +169,7 @@ describe("transport routes", () => {
   function outboxRows(): Array<Record<string, unknown>> {
     return db.prepare("SELECT * FROM outbox_entries ORDER BY rowid").all() as Array<Record<string, unknown>>;
   }
-  function sendApp() {
+  function sendApp(withDb = false) {
     // createFullTestDb excludes 027 (outbox is not on the shared core edge — P24); migrate it inline,
     // plus the 067 identity_provenance column (outbox part), so the auto-record can stamp the era.
     migrate(db, [outboxEntriesSchema]);
@@ -177,7 +177,14 @@ describe("transport routes", () => {
       .some((c) => c.name === "identity_provenance");
     if (!hasProv) db.exec("ALTER TABLE outbox_entries ADD COLUMN identity_provenance TEXT");
     const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: mockTmux() });
-    return createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db) });
+    return createApp({ sessionTransport: transport, outboxHandler: new OutboxHandler(db), ...(withDb ? { db } : {}) });
+  }
+  /** An active network binding for dev-impl@my-rig on `network`: this machine is on that network. */
+  function onNetwork(network: string) {
+    const node = (db.prepare("SELECT id FROM nodes WHERE logical_id = 'dev.impl'").get() as { id: string }).id;
+    const at = new Date().toISOString();
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, network_id)
+      VALUES ('netb-19', ?, 'dev-impl@my-rig', 'https://hub.example/mcp', 'dev-impl@my-rig@host-self-19', 'active', ?, ?, ?)`).run(node, at, at, network);
   }
 
   it("A3 — a DERIVED send auto-records exactly ONE outbox row (sender=derived actor, provenance=transport:v1)", async () => {
@@ -255,6 +262,52 @@ describe("transport routes", () => {
       });
       expect(res.status).toBe(200);
       expect(outboxRows()[0]!["sender_session"]).toBe("orch@my-rig");
+    } finally { setSelfHostId(prior); }
+  });
+
+  // A seat at this machine's own location is this machine's. A sender that hasn't learned this
+  // machine's id sends the address whole (rig send --host). Red before: "No local rig my-rig@host-self-19", recorded, not
+  // delivered. Another location keeps today's outcome.
+  it("#19 — a send to a seat at THIS daemon's own location, with or without its network, is delivered here; another location or network isn't", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const app = sendApp(true);
+      onNetwork("net-19");
+      const send = (session: string) => app.request("/api/transport/send", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@my-rig" },
+        body: JSON.stringify({ session, text: "from a machine that hasn't learned this one's id" }) });
+      expect((await send("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      // With this machine's network after it, the same seat.
+      expect((await send("dev-impl@my-rig@host-self-19@net-19")).status).toBe(200);
+      expect(outboxRows()).toEqual([expect.objectContaining({ destination_session: "dev-impl@my-rig", delivery_state: "delivered" }),
+        expect.objectContaining({ destination_session: "dev-impl@my-rig", delivery_state: "delivered" })]);
+      // Another location, or a network this machine isn't on, keeps today's outcome.
+      for (const session of ["dev-impl@my-rig@host-other", "dev-impl@my-rig@host-self-19@net-other", "dev-impl@my-rig@host-other@net-19"]) {
+        const elsewhere = await (await send(session)).json() as { sent?: boolean };
+        expect(elsewhere.sent).not.toBe(true);
+      }
+      expect(outboxRows().filter((r) => r["delivery_state"] === "delivered")).toHaveLength(2);
+    } finally { setSelfHostId(prior); }
+  });
+
+  it("#19 — a capture of a seat at THIS daemon's own location, with or without its network, reads it here; another location or network isn't found", async () => {
+    seedRig();
+    const prior = getSelfHostId();
+    setSelfHostId("host-self-19");
+    try {
+      const transport = new SessionTransport({ db, rigRepo, sessionRegistry,
+        tmuxAdapter: mockTmux({ hasSession: async (name: string) => name === "dev-impl@my-rig" }) });
+      const app = createApp({ sessionTransport: transport, db });
+      onNetwork("net-19");
+      const capture = (session: string) => app.request("/api/transport/capture", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session }) });
+      // Red before: 404, "Session 'dev-impl@my-rig@host-self-19' not found".
+      expect((await capture("dev-impl@my-rig@host-self-19")).status).toBe(200);
+      expect((await capture("dev-impl@my-rig@host-self-19@net-19")).status).toBe(200);
+      expect((await capture("dev-impl@my-rig@host-other")).status).toBe(404);
+      expect((await capture("dev-impl@my-rig@host-self-19@net-other")).status).toBe(404);
     } finally { setSelfHostId(prior); }
   });
 

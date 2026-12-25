@@ -51,6 +51,25 @@ describe("SeatStatusService", () => {
     } });
   });
 
+  it("projects activity only for the selected node on direct status reads", () => {
+    const rig = rigRepo.createRig("direct-status");
+    const nodes = ["selected", "other"].map((name) => {
+      const node = rigRepo.addNode(rig.id, name, { runtime: "pi" });
+      const session = sessionRegistry.registerSession(node.id, `${name}@direct-status`);
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateBinding(node.id, { tmuxSession: session.sessionName });
+      return node;
+    });
+    const oracle = new SeatActivityService({ tmux: { readPaneLastActivity: async () => { throw new Error("no pane reads"); } } });
+    const observed: string[] = [];
+    oracle.getSeatActivity = (session) => { observed.push(session); return null; };
+    const service = new SeatStatusService({ rigRepo, seatActivity: oracle });
+    const byName = service.getStatus("selected@direct-status");
+    expect(byName).toMatchObject({ ok: true, status: { logical_id: "selected" } });
+    expect(service.getStatusByNodeId(nodes[0]!.id)).toEqual(byName);
+    expect(observed).toEqual(["selected@direct-status", "selected@direct-status"]);
+  });
+
   it("reports a recorded standby only for the stopped session that owns the pane", () => {
     const rig = rigRepo.createRig("standby-status");
     const node = rigRepo.addNode(rig.id, "worker", { runtime: "pi" });
@@ -288,6 +307,49 @@ describe("SeatStatusService", () => {
     expect(status("dev-plain@home-rig").runtime_home).toEqual({ variable: "CLAUDE_CONFIG_DIR", home: "/users/op/.claude", source: "native_default" });
     expect(status("dev-pi@home-rig").runtime_home).toEqual({ variable: "PI_CODING_AGENT_DIR", home: null, source: "native_default" });
     expect(status("dev-term@home-rig")).not.toHaveProperty("runtime_home");
+  });
+
+  it("#4546: keeps a wrapped seat's configured runtime home while marking the wrapper override as unverified", () => {
+    const rig = rigRepo.createRig("wrapped-home-rig");
+    const daemonWrapped = rigRepo.addNode(rig.id, "dev.daemon", { runtime: "claude-code" });
+    const accountWrapped = rigRepo.addNode(rig.id, "dev.account", { runtime: "claude-code" });
+    const unwrapped = rigRepo.addNode(rig.id, "dev.unwrapped", { runtime: "claude-code" });
+    sessionRegistry.registerSession(daemonWrapped.id, "dev-daemon@wrapped-home-rig");
+    sessionRegistry.registerSession(accountWrapped.id, "dev-account@wrapped-home-rig");
+    sessionRegistry.registerSession(unwrapped.id, "dev-unwrapped@wrapped-home-rig");
+    const wrapper = ["/path/to/claude-profile", "--flag"];
+    rigRepo.setNodeLaunchWrapper(daemonWrapped.id, wrapper);
+    rigRepo.setNodeLaunchWrapper(accountWrapped.id, wrapper);
+    const accountDir = path.resolve(tmpdir(), "openrig-account-claude");
+    db.prepare("UPDATE nodes SET account_home = ? WHERE id = ?").run(accountDir, accountWrapped.id);
+
+    const daemonDir = path.resolve(tmpdir(), "openrig-daemon-claude");
+    const svc = new SeatStatusService({ rigRepo, env: { HOME: path.resolve(tmpdir(), "users-op"), CLAUDE_CONFIG_DIR: daemonDir } });
+    const status = (ref: string) => {
+      const result = svc.getStatus(ref);
+      if (!result.ok) throw new Error(result.code);
+      return result.status;
+    };
+
+    expect(status("dev-daemon@wrapped-home-rig").runtime_home).toEqual({
+      variable: "CLAUDE_CONFIG_DIR",
+      home: daemonDir,
+      source: "daemon",
+      launchWrapper: wrapper,
+      effectiveHome: "unverified",
+    });
+    expect(status("dev-account@wrapped-home-rig").runtime_home).toEqual({
+      variable: "CLAUDE_CONFIG_DIR",
+      home: accountDir,
+      source: "account-switch",
+      launchWrapper: wrapper,
+      effectiveHome: "unverified",
+    });
+    expect(status("dev-unwrapped@wrapped-home-rig").runtime_home).toEqual({
+      variable: "CLAUDE_CONFIG_DIR",
+      home: daemonDir,
+      source: "daemon",
+    });
   });
 
   it("shows what OpenRig's own refocus hook recorded for a Claude or Codex seat, from that hook's state in OPENRIG_HOME", () => {

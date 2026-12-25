@@ -34,6 +34,7 @@ function mockTmux() {
 function realFsOps() {
   return {
     readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+    readBytes: (p: string) => fs.readFileSync(p),
     writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
     exists: (p: string) => fs.existsSync(p),
     mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); },

@@ -32,6 +32,7 @@ import { EmptyState } from "../ui/empty-state.js";
 import { MarkdownViewer } from "../markdown/MarkdownViewer.js";
 import { cn } from "../../lib/utils.js";
 import { VELLUM_CARD } from "./vellum.js";
+import { appPath } from "@/lib/app-path";
 
 const LANES = ["INTENT", "PLAN", "BUILD", "REVIEW", "LOCKED"] as const;
 const COLLAPSE_THRESHOLD = 12;
@@ -208,7 +209,7 @@ function Board({ review }: { review: ComposedMissionReview }) {
                           scope, as a sibling control so the row expansion
                           button keeps valid interactive markup. */}
                       <a
-                        href="/agents"
+                        href={appPath("/agents")}
                         data-testid={`board-agents-zoom-${slot.slice}`}
                         className="font-mono text-[10px] text-on-surface-variant underline-offset-2 hover:underline"
                         title="Zoom to the AGENTS altitude (rig scope)"

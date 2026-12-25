@@ -9,6 +9,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { escalationDedupTag, runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Both SQL writers are supported by QueueRepository's generation-column detection.
 describe.each(["current", "without generation stamps"])("claim park exit (%s schema)", (schema) => {
@@ -18,8 +19,11 @@ describe.each(["current", "without generation stamps"])("claim park exit (%s sch
   let app: Hono;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, schema === "current" ? ALL_MIGRATIONS : ALL_MIGRATIONS.filter((m) => m.name !== "063_occupant_generation_stamps.sql"));
+    if (schema === "current") db = createAllMigrationsTestDb();
+    else {
+      db = createDb();
+      migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== "063_occupant_generation_stamps.sql"));
+    }
     const bus = new EventBus(db);
     repo = new QueueRepository(db, bus, { validateRig: () => true, resolveOccupantGeneration: () => "owned-generation" });
     jobs = new WatchdogJobsRepository(db);

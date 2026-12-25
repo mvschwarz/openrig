@@ -73,8 +73,8 @@ export function isEpisodeRelay(row: { qitemId: string; sourceSession: string; ta
 export const RETURN_ROUTE_OWN_ADDRESS = "return_route_own_address";
 export function ownAddressRouteMessage(own: string, personRoute: string): string {
   return `${own} is your own address: this work's questions and its seat's prompts come to you, not to ${personRoute}, the `
-    + "person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without --return-route: it keeps "
-    + `${personRoute}, and its result still comes back to you when its seat hands it back.`;
+    + "person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement with "
+    + `--return-route ${personRoute}: it keeps that route, and its result still comes back to you when its seat hands it back.`;
 }
 
 /** Said on a cross-host create or handoff whose return route couldn't go with it: the work goes, without the route. */
@@ -127,17 +127,34 @@ export type RouteResolution =
   | { kind: "conflict"; routes: string[]; anchors: string[] }
   | { kind: "none" };
 
-/** The route for work a seat creates without naming one: the route of the routed work it holds (open, addressed to it), so
- *  a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
- *  goal on. With work from several conversations, it's the route of the work in the seat's hands, its in-progress rows, when
- *  those are one conversation's: in-progress first, as runner-permissions.ts `seatReturnRoute`; unlike it, no newest-row
- *  guess, since this route is stored on the new row. Otherwise it's none, never a guess between conversations. As there, a
- *  route that is the seat's own address is never one (work it routed to itself and got back), except when the holder is a
- *  person's conversation (`holderIsConversation`, the caller's reading from QueueRepository: an issued address, or a
- *  self-routed conversation that is no seat), whose own address is the person's route. A row addressed to the route itself
- *  (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming
- *  another host is kept as stored, even when its address matches a local one. */
+/** All work in progress must name the same usable route. Unrouted and own-address rows count too: dropping them would
+ *  attach another task's conversation to work whose context is unknown. This is not a relatedness test for a new create.
+ *  Keep every supporting row for attribution, rather than choosing a newest task. */
+export function currentWorkReturnRoute(db: Database.Database, holder: string): { route: string; rows: string[] } | null {
+  try {
+    const rows = db.prepare(`SELECT qitem_id, return_route FROM queue_items WHERE destination_session = ? AND state = 'in-progress'`)
+      .all(holder) as Array<{ qitem_id: string; return_route: string | null }>;
+    const route = rows[0]?.return_route;
+    if (!route || !isRouteAddress(route) || routeOnThisHost(route) === holder
+      || rows.some((row) => row.return_route !== route)) return null;
+    return { route, rows: rows.map((row) => row.qitem_id) };
+  } catch { return null; }
+}
+
+/** Ordinary seats inherit only from unambiguous work in progress. Conversations keep their distinct open-work reading:
+ *  they need not claim the work returned to them, and their own address is the person's route. A task addressed to its
+ *  local route gets none, so an escalation cannot loop back to itself. Foreign host qualification stays intact. */
 export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string, holderIsConversation: boolean): string | null {
+  if (holderIsConversation) return heldWorkReturnRoute(db, holder, destination, true);
+  const route = currentWorkReturnRoute(db, holder)?.route;
+  if (!route) return null;
+  const local = routeOnThisHost(route);
+  return local !== null && local === (routeOnThisHost(destination) ?? destination) ? null : route;
+}
+
+/** The existing open-work reading for conversations and the advisory own-address note only. A note can point out a
+ *  parked goal's route without making that goal the source of implicit inheritance for an ordinary seat. */
+export function heldWorkReturnRoute(db: Database.Database, holder: string, destination: string, holderIsConversation: boolean): string | null {
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
     const open = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
@@ -167,18 +184,29 @@ export function isHandedOnRow(row: { state: string; closureReason?: string | nul
  *  in its hands, so work it has claimed since, with a route or without, takes over. The native ask and the prompt alert's
  *  relay both read it. */
 export function handedOnRoutedRow(db: Database.Database, seat: string, nowMs = Date.now()): { qitemId: string; route: string; minutes: number } | null {
+  // Delivery's reading: a read error is no route, as it always was. The routing report uses the strict reading below.
   try {
-    if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
-        OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
-    const row = db.prepare(`SELECT qitem_id, return_route, ts_updated FROM queue_items WHERE destination_session = ?
-        AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
-      { qitem_id: string; return_route: string; ts_updated: string } | undefined;
-    if (!row || routeOnThisHost(row.return_route) === seat) return null;
-    // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
-    const elapsedMs = nowMs - Date.parse(row.ts_updated);
-    return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
-      ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000) } : null;
+    const row = handedOnRoutedRowStrict(db, seat, nowMs);
+    return row ? { qitemId: row.qitemId, route: row.route, minutes: row.minutes } : null;
   } catch { return null; }
+}
+
+/** handedOnRoutedRow's reading with the same eligibility, for a report that must tell "no route" from "couldn't read":
+ *  either read's error is thrown, never returned as null. It also carries the selected row's update time and rowid, so
+ *  rows from several seats can be ordered newest first. */
+export function handedOnRoutedRowStrict(db: Database.Database, seat: string, nowMs = Date.now()):
+{ qitemId: string; route: string; minutes: number; tsUpdated: string; rowid: number } | null {
+  if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
+      OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
+  const row = db.prepare(`SELECT qitem_id, return_route, ts_updated, rowid FROM queue_items WHERE destination_session = ?
+      AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
+    { qitem_id: string; return_route: string; ts_updated: string; rowid: number } | undefined;
+  if (!row || routeOnThisHost(row.return_route) === seat) return null;
+  // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
+  const elapsedMs = nowMs - Date.parse(row.ts_updated);
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
+    ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000), tsUpdated: row.ts_updated, rowid: row.rowid }
+    : null;
 }
 
 /** The open rows blocked on one row that carry a route: the work that waits on it. */

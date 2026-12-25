@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
@@ -10,10 +13,16 @@ import { activityRoutes } from "../src/routes/activity.js";
 
 // F1: real runner -> route -> registry with only in-memory persistence and
 // injected runner effects. The independent review first reproduced these four
-// preservation failures; no daemon, native process, filesystem or network here.
+// preservation failures; no daemon, native process or network here. Pi's
+// session files are real files in a temporary folder: the route keeps only a
+// file Pi has written (#5224).
 const NODE = "pi-node", NAME = "worker@pi-test", CURRENT = "pi-current";
 const databases: Database.Database[] = [];
-afterEach(() => { for (const db of databases.splice(0)) db.close(); });
+const roots: string[] = [];
+afterEach(() => {
+  for (const db of databases.splice(0)) db.close();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
 
 function fixture() {
   const db = new Database(":memory:");
@@ -37,6 +46,11 @@ function fixture() {
   const eventBus = { emit(event: RigEvent) { events.push(event); return event; } } as EventBus;
   const registry = new SessionRegistry(db);
   const store = new AgentActivityStore({ db, eventBus });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-identity-"));
+  roots.push(root);
+  const file = (label: string) => path.join(root, `${label}.jsonl`);
+  // Pi writes its session file at the first user message.
+  const written = (label: string) => { fs.writeFileSync(file(label), "first message\n"); return file(label); };
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("agentActivityStore" as never, store as never);
@@ -49,7 +63,7 @@ function fixture() {
   const post = (payload: Record<string, unknown>) => app.request("/api/activity/hooks", {
     method: "POST", headers: { "content-type": "application/json", authorization: "Bearer fixture-token" },
     body: JSON.stringify({ eventFamily: "session_identity", runtime: "pi", nodeId: NODE,
-      sessionName: NAME, sessionId: "native-current", sessionFile: "/fixture/current.jsonl",
+      sessionName: NAME, sessionId: "native-current", sessionFile: file("current"),
       generation: CURRENT, ...payload }),
   });
   const pending: Promise<Response>[] = [];
@@ -57,16 +71,17 @@ function fixture() {
     sendRpc() {}, mirrorLine() {}, mirrorAppend() {}, writeSidecar() {},
     now: () => "2026-09-27T16:20:00.000Z",
     postActivity(payload) { pending.push(Promise.resolve(post(payload))); },
+    sessionFileExists: (sessionFile) => fs.existsSync(sessionFile),
   }, { nodeId: NODE, sessionName: NAME, generation });
   const identity = async (core: RunnerCore, label: string) => {
     core.handlePiLine(JSON.stringify({ type: "response", id: "pi-runner-get-state",
-      data: { sessionId: label, sessionFile: `/fixture/${label}.jsonl` } }));
+      data: { sessionId: label, sessionFile: written(label) } }));
     const responses = await Promise.all(pending.splice(0));
     expect(responses).toHaveLength(1);
     return responses[0]!;
   };
   const token = () => db.prepare("SELECT * FROM sessions ORDER BY id DESC LIMIT 1").get();
-  return { db, registry, events, post, runner, identity, token };
+  return { db, registry, events, post, runner, identity, token, file, written, pending };
 }
 
 describe("Pi SessionStart occupant binding", () => {
@@ -75,7 +90,7 @@ describe("Pi SessionStart occupant binding", () => {
     const response = await f.identity(f.runner(), "current");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ tokenPersisted: true, provenance: "rpc" });
-    expect(f.token()).toMatchObject({ resume_type: "pi_session_file", resume_token: "/fixture/current.jsonl" });
+    expect(f.token()).toMatchObject({ resume_type: "pi_session_file", resume_token: f.file("current") });
     expect(f.events).toEqual([expect.objectContaining({ type: "agent.session_identity", sessionId: "current", nodeId: NODE })]);
   });
 
@@ -119,6 +134,43 @@ describe("Pi SessionStart occupant binding", () => {
     expect(await response.json()).toMatchObject({ ok: false, code, tokenPersisted: false });
     expect(f.token()).toEqual(before);
     expect(f.events).toEqual(events);
+  });
+
+  it("keeps a Pi identity token only once its session file exists, and answers with the stored state (#5224)", async () => {
+    const f = fixture();
+    const sessionFile = f.file("lazy");
+    const body = { sessionId: "lazy", sessionFile };
+    // Pi reports the path at ready and writes the file at its first user message.
+    const before = await f.post(body);
+    expect(before.status).toBe(200);
+    expect(await before.json()).toMatchObject({ tokenPersisted: false });
+    expect(f.token()).toMatchObject({ resume_type: null, resume_token: null });
+    f.written("lazy");
+    const after = await f.post(body);
+    expect(await after.json()).toMatchObject({ tokenPersisted: true });
+    expect(f.token()).toMatchObject({ resume_type: "pi_session_file", resume_token: sessionFile, resume_provenance: "hook" });
+    // A different operator token stays protected and unacknowledged; an already matching one needs no retry.
+    f.registry.updateResumeToken("1", "pi_session_file", f.written("operator"), "operator");
+    expect(await (await f.post(body)).json()).toMatchObject({ tokenPersisted: false });
+    expect(f.token()).toMatchObject({ resume_token: f.file("operator") });
+    f.registry.updateResumeToken("1", "pi_session_file", sessionFile, "operator");
+    expect(await (await f.post(body)).json()).toMatchObject({ tokenPersisted: true });
+    expect(f.token()).toMatchObject({ resume_token: sessionFile, resume_provenance: "operator" });
+  });
+
+  it("a runner whose first prompt Pi refused posts nothing, then stores its token at the first written message (#5224)", async () => {
+    const f = fixture(), core = f.runner();
+    core.handlePiLine(JSON.stringify({ type: "response", id: "pi-runner-get-state", data: { sessionId: "lazy", sessionFile: f.file("lazy") } }));
+    core.handlePiLine(JSON.stringify({ type: "response", command: "prompt", success: false, error: "No API key found for the selected model." }));
+    core.retrySessionIdentity();
+    expect(f.pending).toHaveLength(0);
+    expect(f.token()).toMatchObject({ resume_token: null });
+    // A later prompt Pi accepts: its user message is written, and the runner announces the file it names.
+    f.written("lazy");
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "hello" } }));
+    const bodies = await Promise.all((await Promise.all(f.pending.splice(0))).map(response => response.json()));
+    expect(bodies.filter(body => body.provenance === "rpc")).toEqual([expect.objectContaining({ sessionId: "lazy", tokenPersisted: true })]);
+    expect(f.token()).toMatchObject({ resume_type: "pi_session_file", resume_token: f.file("lazy") });
   });
 
   it("retains Pi path validation and higher-provenance resume tokens", async () => {
@@ -394,7 +446,9 @@ describe("a protocol: pi-rpc fork's identity and attention", () => {
     core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "401 unauthorized" } }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
     await f.settle();
-    expect(f.posts.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    // The runner's turn-result report for its ended turn follows the Notification; the newest HOOK post is
+    // what this pins.
+    expect(f.posts.filter((p) => p.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     expect(f.latest()).toMatchObject({ state: "needs_input", rawSubtype: "runtime_error", stale: false });
   });
 
@@ -460,7 +514,7 @@ describe("a protocol: pi-rpc fork's identity and attention", () => {
     core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "fresh failure" } }));
     core.handlePiLine(JSON.stringify({ type: "agent_end" }));
     await f.settle();
-    expect(f.posts.at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
+    expect(f.posts.filter((p) => p.hookEvent).at(-1)).toMatchObject({ hookEvent: "Notification", subtype: "runtime_error" });
     expect(f.latest()).toMatchObject({ state: "needs_input", rawSubtype: "runtime_error" });
   });
 

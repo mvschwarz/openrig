@@ -15,6 +15,7 @@ import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "../src/domain/seat-launch-environment.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 
 // #3870: the tmux session's stored copy of the seat-folder variables (OPENRIG_SEAT_LAUNCH_DIR, OPENRIG_SEAT_PROJECT_DIR)
 // follows the seat's latest launch. A launch that respawns a pane gives the new process its values with `-e`, which tmux
@@ -46,11 +47,14 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
   let counter = 0;
   /** Prints "launch dir|project dir|pwd" as the process running it saw them, into its one argument. */
   const record = join(root, "record.sh");
+  /** Prints OPENRIG_PERMISSION_POLICY (or "absent") as the process running it saw it, into its one argument. */
+  const policyRecord = join(root, "policy-record.sh");
 
   beforeAll(async () => {
     for (const dir of [bin, state, home, join(vendored, ".claude-plugin")]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(vendored, ".claude-plugin", "plugin.json"), "{}");
     writeFileSync(record, `printf '%s|%s|%s' "\${${SEAT_LAUNCH_DIR_ENV}-absent}" "\${${SEAT_PROJECT_DIR_ENV}-absent}" "$(pwd)" > "$1.part" && mv "$1.part" "$1"\n`);
+    writeFileSync(policyRecord, `printf '%s' "\${OPENRIG_PERMISSION_POLICY-absent}" > "$1.part" && mv "$1.part" "$1"\n`);
     if (available) await tmux(["new-session", "-d", "-s", "anchor", "sleep 600"]);
   });
   afterEach(() => { vi.restoreAllMocks(); for (const db of dbs.splice(0)) db.close(); });
@@ -179,7 +183,7 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     await seat.handover(b);
     // The Codex hooks run only with both; a project dir without the interpreter would leave them silently off.
     expect(await sessionValue(seat.session, SEAT_PROJECT_DIR_ENV)).toBe(`${SEAT_PROJECT_DIR_ENV}=${b}`);
-    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBe(process.execPath);
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBe(durableNodeExecutable());
   }, 60_000);
 
   it.runIf(available)("spec 2: with inherit_tmux_environment on, a handover with no saved folder takes both out of the session", async () => {
@@ -261,6 +265,75 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     expect(relaunched).toMatchObject({ ok: false, code: "db_error", message: "fixture registration failed",
       warnings: [expect.stringContaining(`Could not update ${SEAT_PROJECT_DIR_ENV}`)] });
   }, 60_000);
+
+  // PR #4800 / CodeRabbit finding: a keep-pane relaunch gives the replacement pane the new
+  // OPENRIG_PERMISSION_POLICY via respawn-pane's `-e` (session-independent), but
+  // recordSeatFolderEnvInSession only ever syncs SEAT_FOLDER_ENV_NAMES into the tmux session's
+  // own stored environment - never OPENRIG_PERMISSION_POLICY. So the SESSION keeps the old
+  // policy, and a later bare new pane in that session (which inherits the session's env, not the
+  // replaced pane's) starts with the stale, more permissive value.
+  it.runIf(available)("a kept-pane launch with a changed permission policy updates a later new pane in the session too", async () => {
+    const a = seatFolder("policy A");
+    const seat = await codexSeat(a);
+    expect(seat.rigRepo.getRig(seat.rigId)!.nodes[0]!.permissionPolicy).toBeNull();
+    seat.rigRepo.setNodePermissionPolicy(seat.node.id, "builtin:yolo");
+    await seat.graceful();
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl",
+      { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched.ok, JSON.stringify(relaunched)).toBe(true);
+    expect(await sessionValue(seat.session, "OPENRIG_PERMISSION_POLICY")).toBe("OPENRIG_PERMISSION_POLICY=builtin:yolo");
+
+    seat.rigRepo.setNodePermissionPolicy(seat.node.id, "builtin:locked");
+    await seat.graceful();
+    const relockedPane = (await tmux(["list-panes", "-t", `=${seat.session}:`, "-F", "#{pane_id}"])).trim();
+    const relocked = await seat.launcher.launchNode(seat.rigId, "dev.impl",
+      { sessionName: seat.session, keepPane: relockedPane, pluginPaths: [vendored] });
+    expect(relocked.ok, JSON.stringify(relocked)).toBe(true);
+
+    // The relaunched pane itself does get the new value (its own `-e`, independent of the session).
+    const paneValue = (await shellExec(`tmux show-environment -t ${shellQuote(relockedPane)} OPENRIG_PERMISSION_POLICY`)).trim();
+    expect(paneValue).toBe("OPENRIG_PERMISSION_POLICY=builtin:locked");
+
+    // A brand-new pane in the SAME session inherits the session's own copy, which should also now
+    // be builtin:locked - currently fails: the session still holds the stale builtin:yolo.
+    const splitOut = join(root, `seat-folder-${counter}-policy-split.txt`);
+    await tmux(["split-window", "-d", "-t", `=${seat.session}:`, `/bin/sh ${shellQuote(policyRecord)} ${shellQuote(splitOut)}`]);
+    for (let i = 0; i < 100 && !existsSync(splitOut); i++) await sleep(50);
+    expect(readFileSync(splitOut, "utf8")).toBe("builtin:locked");
+  }, 60_000);
+
+  // repo-owner follow-up on the same PR (mvschwarz, 2026-12-13): the changed-override case above
+  // isn't the only one - a REMOVED override (the member drops its own permission_policy entirely,
+  // back to having none) must also clear the session's stale copy, not just a changed one.
+  it.runIf(available)("a kept-pane launch whose permission-policy override is removed clears the session's copy too", async () => {
+    const a = seatFolder("policy removed A");
+    const seat = await codexSeat(a);
+    seat.rigRepo.setNodePermissionPolicy(seat.node.id, "builtin:yolo");
+    await seat.graceful();
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl",
+      { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched.ok, JSON.stringify(relaunched)).toBe(true);
+    expect(await sessionValue(seat.session, "OPENRIG_PERMISSION_POLICY")).toBe("OPENRIG_PERMISSION_POLICY=builtin:yolo");
+
+    // The member's own override is removed entirely (not changed to another value) - back to none,
+    // as dropping the override from the member's spec and re-applying it would do.
+    seat.db.prepare("UPDATE nodes SET permission_policy = NULL WHERE id = ?").run(seat.node.id);
+    expect(seat.rigRepo.getRig(seat.rigId)!.nodes[0]!.permissionPolicy).toBeNull();
+    await seat.graceful();
+    const unoverriddenPane = (await tmux(["list-panes", "-t", `=${seat.session}:`, "-F", "#{pane_id}"])).trim();
+    const relaunchedAgain = await seat.launcher.launchNode(seat.rigId, "dev.impl",
+      { sessionName: seat.session, keepPane: unoverriddenPane, pluginPaths: [vendored] });
+    expect(relaunchedAgain.ok, JSON.stringify(relaunchedAgain)).toBe(true);
+
+    // The session's own copy is gone (unset, not left at the stale builtin:yolo).
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, "OPENRIG_PERMISSION_POLICY")).toBeUndefined();
+
+    // A brand-new pane in that session sees it as absent too, not the stale builtin:yolo.
+    const splitOut = join(root, `seat-folder-${counter}-policy-removed-split.txt`);
+    await tmux(["split-window", "-d", "-t", `=${seat.session}:`, `/bin/sh ${shellQuote(policyRecord)} ${shellQuote(splitOut)}`]);
+    for (let i = 0; i < 100 && !existsSync(splitOut); i++) await sleep(50);
+    expect(readFileSync(splitOut, "utf8")).toBe("absent");
+  }, 60_000);
 });
 
 describe("recordSeatFolderEnvInSession", () => {
@@ -274,13 +347,41 @@ describe("recordSeatFolderEnvInSession", () => {
       async unsetSessionEnv(session: string, name: string) { calls.push(`unset ${session} ${name}`); },
     };
     expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/b", OTHER: "x" })).toEqual([]);
-    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/b`, `unset s ${SEAT_PROJECT_DIR_ENV}`, `unset s ${SEAT_NODE_ENV}`]);
+    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/b`, `unset s ${SEAT_PROJECT_DIR_ENV}`, `unset s ${SEAT_NODE_ENV}`, "unset s OPENRIG_PERMISSION_POLICY"]);
     calls.length = 0;
-    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b", [SEAT_NODE_ENV]: "/node" })).toEqual([SEAT_LAUNCH_DIR_ENV]);
-    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_PROJECT_DIR_ENV}=/b`, `set s ${SEAT_NODE_ENV}=/node`]);
+    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b", [SEAT_NODE_ENV]: "/node" }, { sleep: async () => {} }))
+      .toEqual([SEAT_LAUNCH_DIR_ENV]);
+    // The failing name is retried once before giving up; the others are tried once each, in order.
+    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_LAUNCH_DIR_ENV}=/fail`,
+      `set s ${SEAT_PROJECT_DIR_ENV}=/b`, `set s ${SEAT_NODE_ENV}=/node`, "unset s OPENRIG_PERMISSION_POLICY"]);
     expect(seatFolderEnvWarning("s", [])).toBeUndefined();
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV])).toContain(SEAT_LAUNCH_DIR_ENV);
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV, "/secret/value"])).not.toContain("=");
+  });
+
+  // A failed session update used to be reported as a warning with nothing retrying it, so a
+  // transient failure (the tmux server momentarily busy, say) permanently left the session on a
+  // stale value until the next launch. A bounded retry absorbs that without needing a durable record.
+  it("retries a transient session-update failure once before giving up, and reports no failure for it", async () => {
+    let attempts = 0;
+    const tmux = {
+      async setSessionEnv() { attempts++; if (attempts === 1) throw new Error("transient"); },
+      async unsetSessionEnv() {},
+    };
+    const result = await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_PROJECT_DIR_ENV]: "/b" }, { sleep: async () => {} });
+    expect(result).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  it("still reports failure, after retrying, when the update keeps failing", async () => {
+    let attempts = 0;
+    const tmux = {
+      async setSessionEnv() { attempts++; throw new Error("persistent"); },
+      async unsetSessionEnv() {},
+    };
+    const result = await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/b" }, { sleep: async () => {} });
+    expect(result).toEqual([SEAT_LAUNCH_DIR_ENV]);
+    expect(attempts).toBe(2);
   });
 
   it("seatFolderEnvWarningIn finds the warning inside a longer message, and nothing in one without it", () => {

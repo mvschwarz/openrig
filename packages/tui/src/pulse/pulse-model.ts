@@ -1,4 +1,4 @@
-import { DEFAULT_TIME_ZONE, displayClock } from "../time.js";
+import { DEFAULT_TIME_ZONE, displayClock, timestampMs } from "../time.js";
 import { isHumanSeatSessionRef } from "@openrig/daemon/attention";
 // PULSE view data model (5.2 Wave B). A reusable, view-local model so the pulse
 // row/section renderers (pulse/render-pulse.ts) can be shared — crash-cart rides
@@ -145,7 +145,7 @@ export function isHumanSeatSession(value: string | null | undefined): boolean {
  * as "" (honest-unknown — never a fabricated age). */
 function ageLabel(iso: string | null | undefined, nowMs: number): string {
   if (!iso) return "";
-  const t = Date.parse(iso);
+  const t = timestampMs(iso);
   if (Number.isNaN(t)) return "";
   const sec = Math.max(0, Math.floor((nowMs - t) / 1000));
   if (sec < 60) return `${sec}s`;
@@ -310,8 +310,12 @@ function nowRows(seatActivity: SeatActivitySummary[], inProgress: QueueRead[], s
  * DESC (the finish time) and cap to a recent window (count == rendered — this is
  * inherently a WINDOW, not a total). Time = the transition's tsUpdated (HH:MM). */
 function finishedRows(recent: QueueRead[], cap: number, snap: FleetSnapshot, timeZone: string): PulseLaneRow[] {
+  const finishTime = (row: QueueRead) => {
+    const ms = timestampMs(row.tsUpdated);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
   return [...recent]
-    .sort((a, b) => Date.parse(b.tsUpdated) - Date.parse(a.tsUpdated))
+    .sort((a, b) => finishTime(b) - finishTime(a))
     .slice(0, cap)
     .map((q) => {
       const label = q.summary ?? bodyHead(q.body);

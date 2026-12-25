@@ -27,6 +27,7 @@ import { runDeliveryDigestFlush } from "../src/domain/policies/delivery-digest-f
 import { buildDeferralFirePayload } from "../src/domain/gateway/operator-delivery-engine.js";
 import { postOpenAsks, rePresentDecisionId } from "../src/domain/gateway/slack/open-asks.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const HUMAN = "human-alex";
 
@@ -56,8 +57,7 @@ describe("rig slack post-open-asks through the gateway", () => {
   const stops: Array<() => void> = [];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     registry = registryWith({ deliveryClass: "B", availability: "available" });
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => registry });
     home = mkdtempSync(join(tmpdir(), "post-open-asks-"));

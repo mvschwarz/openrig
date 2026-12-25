@@ -1,17 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { transportRoutes } from "../src/routes/transport.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("send destination status preserves the message without forwarding", () => {
   const databases: ReturnType<typeof createDb>[] = [];
   afterEach(() => { vi.restoreAllMocks(); for (const db of databases.splice(0)) db.close(); });
 
   function fixture(status: "missing" | "archived" | "hosted" | "unknown", available: boolean) {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS); databases.push(db);
+    const db = createAllMigrationsTestDb(); databases.push(db);
     const outbox = new OutboxHandler(db);
     const destination = "reader@status-target";
     const send = vi.fn(async () => ({ ok: true, sessionName: destination, outcome: "delivered", sent: true }));

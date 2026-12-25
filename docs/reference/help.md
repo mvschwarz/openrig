@@ -37,11 +37,11 @@ help.
 
 The reference documents beside this file describe the version they were installed with. GitHub's default branch can
 contain changes that haven't reached your user's version. After an upgrade, start with the short note on what changed
-in the installed version: `rig context get reference/whats-new.md`. For full release notes and known limitations, open
-`https://github.com/mvschwarz/openrig/blob/v<version>/docs/releases/v<version>.md`, using the version number from
-`rig --version` (without the commit it may show in parentheses). When that file doesn't exist, use the version's
-section of `https://github.com/mvschwarz/openrig/blob/v<version>/CHANGELOG.md`. If neither is available, say so
-rather than treating a newer command as installed.
+in the installed version: `rig context get reference/whats-new.md`. For full release notes and known issues, open
+the version's GitHub Release, `https://github.com/mvschwarz/openrig/releases/tag/v<version>`, using the version number
+from `rig --version` (without the commit it may show in parentheses). For an older version without one, use the
+version's section of `https://github.com/mvschwarz/openrig/blob/v<version>/CHANGELOG.md`. If neither is available,
+say so rather than treating a newer command as installed.
 
 ## Find your next step
 
@@ -50,10 +50,10 @@ rather than treating a newer command as installed.
 Supported platforms are macOS and Linux, and WSL2 on Windows; native Windows isn't supported. OpenRig's automated tests
 don't run on WSL2 yet; one user's [reported working setup](getting-started.md#wsl2-a-reported-working-setup) lists what
 mattered. OpenRig needs
-Node.js 22 or 24 and tmux. A Linux distribution's own Node.js can be older; check `node --version`. With npm 11 or
-later, an `npm warn install-scripts` line for `@openrig/cli` means only the postinstall Node.js and SQLite check was
-skipped; `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"` runs it. A WSL error needs its actual versions,
-commands and error text; don't assume a Windows-related pull request fixes it.
+Node.js 22 (22.14.0 or later) or 24, and tmux. A Linux distribution's own Node.js can be older; check
+`node --version`. With npm 11 or later, an `npm warn install-scripts` line for `@openrig/cli` means only the
+postinstall Node.js and SQLite check was skipped; `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"` runs it.
+A WSL error needs its actual versions, commands and error text; don't assume a Windows-related pull request fixes it.
 
 The one-command install ([getting-started](getting-started.md#install-and-sign-in)) prints its plan with
 `--dry-run` and changes nothing. When a step fails it prints `FAILED [n/4] <command or check> (exit <code>)` and
@@ -123,6 +123,14 @@ specific prompt or sandbox restriction. Work within the user's chosen permission
 to unrestricted access to clear one prompt.
 For a `403` naming `untrusted_host` or `browser_origin_refused`, see [Browser access and allowed addresses](browser-access.md).
 
+A line such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.` means the CLI is sending a request again
+because it never reached the daemon (as when the daemon is restarting), or because a read's network route to the daemon
+was unreachable. It keeps trying within the call's own time limit; when the attempts or the time run out, a line such as
+`[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes before the error. A write that may have
+reached the daemon is never sent again. Attempts and waits share that one time limit: once it runs out, the call stops
+instead of starting a new retry window. The limits, and how to turn it off, are in
+[Run the daemon under a supervisor](getting-started.md#run-the-daemon-under-a-supervisor).
+
 Inside Claude Code's Bash sandbox, CLI daemon requests use the supplied HTTP(S) proxy for the configured daemon
 endpoint, including when the sandbox's loopback `NO_PROXY` would select a direct connection. The proxy's host and
 port permissions still apply. OpenRig does not change `NO_PROXY`, the endpoint or sandbox settings, and a refused
@@ -134,6 +142,23 @@ tunnel; HTTPS daemon headers are protected by the daemon's TLS connection. A non
 proxy connection error, not a daemon reply. A refused or unreachable proxy leaves daemon status unverified.
 The route covers `DaemonClient` (including identity and long requests), lifecycle health/kernel probes and
 `rig chatroom watch`. The separate SSE paths for `rig stream` and workflow following retain their existing routing.
+
+### `rig` commands fail with a config error while the daemon is running
+
+Since 0.7.28 the CLI reads its config file, `config.json` in the OpenRig home, each time it sends the daemon a request,
+so one of these errors makes a `rig` command fail at that request, even while the daemon is running:
+
+- `Config file at <path> is malformed. Fix the JSON or reset with: rig config reset`, with the file's path: the file
+  isn't valid JSON. Fix it by hand, or run `rig config reset`, which deletes the file so every setting in it returns
+  to its default.
+- `Config file contains removed key "context.packs_root" (context.packsRoot); replace it with "context.root" (context.root).`:
+  in the file, change the `packsRoot` key inside `context` to `root`. Edit the file yourself: `rig config set` reads
+  it first, so it refuses too.
+- `OPENRIG_CONTEXT_PACKS_ROOT was removed; use OPENRIG_CONTEXT_ROOT (config key context.root).`: rename the variable to
+  `OPENRIG_CONTEXT_ROOT` where it's set for the command. `rig config reset` doesn't unset an environment variable.
+
+Back up the file before editing it. [Instance layout](instance-layout.md#context-library-setting) describes the
+`context.root` setting.
 
 ### A seat shows attention, waiting or a failed restore
 

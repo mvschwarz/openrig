@@ -385,7 +385,8 @@ export class StreamIntakeCoordinator {
 
       if (promoted) {
         try {
-          await this.queueRepo.maybeNudge(existing.qitemId, destination, true, "daemon@kernel", undefined, "openrig");
+          // The row's own address, not the setting's spelling: list() also finds a row by the seat's other address, and the wake is checked against the row (#4419).
+          await this.queueRepo.maybeNudge(existing.qitemId, existing.destinationSession, true, "daemon@kernel", undefined, "openrig");
         } catch (err) {
           console.error("[stream-intake] failed to re-wake destination after urgent promotion:", err);
         }

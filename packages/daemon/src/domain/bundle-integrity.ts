@@ -3,6 +3,7 @@ import nodePath from "node:path";
 // TODO: AS-T12 — migrate to pod-aware bundle types
 import type { LegacyBundleManifest as BundleManifest, BundleIntegrity } from "./bundle-types.js";
 import { parseLegacyBundleManifest as parseBundleManifest, normalizeLegacyBundleManifest as normalizeBundleManifest, serializeLegacyBundleManifest as serializeBundleManifest, normalizeIncludedLoginFiles } from "./bundle-types.js";
+import { isPathInsideRoot } from "./cwd-resolution.js";
 
 export interface IntegrityFsOps {
   readFile: (path: string) => string;
@@ -28,6 +29,9 @@ const SENSITIVE_PATTERNS = [
   /\.pem$/,
   /\.key$/,
   /\.p12$/,
+  // A machine's link token (home-dialer.ts linkTokenFile), in a carried folder that holds an OpenRig home. Any case: on a
+  // case-insensitive volume, a home with an existing Secrets folder gets its token there.
+  /(?:^|[\\/])secrets[\\/]link-token$/i,
   /^\.git\//,
   /^node_modules\//,
 ];
@@ -141,9 +145,17 @@ export function verifyIntegrity(dir: string, manifest: BundleManifest, fsOps: In
     }
   }
 
-  // Check expected files
+  // Check expected files. A key is manifest data, not an archive member, so contain the resolved path inside the
+  // extraction directory before reading it: a key such as `../outside.txt` or `/etc/passwd` would otherwise read a host
+  // file (and report whether it exists through `missing` versus `mismatches`) and read it whole. Containment, not a
+  // spell-check of the string, is the invariant: it holds for either separator and for drive-absolute keys too.
   for (const [relPath, expectedHash] of Object.entries(expectedFiles)) {
-    const fullPath = nodePath.join(dir, relPath);
+    const fullPath = nodePath.resolve(dir, relPath);
+    if (!isPathInsideRoot(fullPath, dir)) {
+      result.passed = false;
+      result.errors.push(`integrity.files key resolves outside the bundle: '${relPath}'`);
+      continue;
+    }
     if (!fsOps.exists(fullPath)) {
       result.missing.push(relPath);
       result.passed = false;

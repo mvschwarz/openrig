@@ -4,18 +4,11 @@ import { tmpdir } from "node:os";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { join, relative } from "node:path";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import {
-  PRUNABLE_EVENT_TYPES,
-  RETENTION_DEFAULTS,
-  eventsCutoffSql,
-  pruneEvents,
-  runQueueRetentionSweep,
-} from "../src/domain/queue-retention.js";
+import { PRUNABLE_EVENT_TYPES, RETENTION_DEFAULTS, eventsCutoffSql, pruneEvents, runQueueRetentionSweep } from "../src/domain/queue-retention.js";
 import { readTelemetryPage } from "../src/domain/finite-telemetry.js";
 import { startQueueRetentionScheduler } from "../src/index.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The events pass of the queue-retention sweep: an allowlist of history-only event types, a cutoff in
 // SQLite's own timestamp format, one bounded seq window per statement, and a persisted low-water mark.
@@ -30,8 +23,7 @@ afterEach(() => {
 });
 
 function makeDb(): Database.Database {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   open.push(db);
   return db;
 }
@@ -336,6 +328,28 @@ describe("events retention — the sweep and the scheduler", () => {
     expect(summary.eventsDeleted).toBe(2);
     expect(summary.eventsBatches).toBe(1);
     expect(summary.eventsLowWater).toBe(twoDays - 1);
+  });
+
+  // #5282: a window longer than JavaScript's date range used to throw out of the pass, and end the sweep there.
+  it.each([1e9, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE])("a window of %s days keeps every row its pass covers, and the other passes still run", async (huge) => {
+    const seed = () => {
+      const db = makeDb();
+      db.prepare("INSERT INTO watchdog_jobs (job_id, policy, spec_yaml, target_session, interval_seconds, state, registered_by_session, registered_at) VALUES ('j', 'periodic-reminder', '', 's@r', 60, 'active', 's@r', ?)").run(NOW);
+      db.prepare("INSERT INTO watchdog_history (history_id, job_id, evaluated_at, outcome) VALUES ('h', 'j', '2026-01-01T00:00:00.000Z', 'sent')").run();
+      insert(db, "queue.claimed", ago(400));
+      insert(db, "queue.claimed", ago(1));
+      return db;
+    };
+    const short = { nowIso: NOW, ...noPause, watchdogKeepPerJob: 0 };
+
+    const first = await runQueueRetentionSweep(seed(), { ...short, transitionsRetentionDays: huge });
+    expect(first).toMatchObject({ watchdogDeleted: 1, eventsDeleted: 1 });
+    const watchdog = await runQueueRetentionSweep(seed(), { ...short, watchdogRetentionDays: huge });
+    expect(watchdog).toMatchObject({ watchdogDeleted: 0, eventsDeleted: 1 });
+    const others = await runQueueRetentionSweep(seed(), { ...short, usageSamplesRetentionDays: huge, streamRetentionDays: huge, closedContentDays: huge, closedMetadataDays: huge });
+    expect(others).toMatchObject({ watchdogDeleted: 1, eventsDeleted: 1, closedError: null });
+    const events = await runQueueRetentionSweep(seed(), { ...short, eventsRetentionDays: huge });
+    expect(events).toMatchObject({ watchdogDeleted: 1, eventsDeleted: 0 });
   });
 
   it("the default keeps every event: pruning is opt-in", async () => {

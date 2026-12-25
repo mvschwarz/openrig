@@ -33,7 +33,9 @@ function fixture(runtime = "claude-code", bulk = true) {
   const path = join(dir, `${id}.jsonl`);
   const claudeRecord = (timestamp: string | undefined = stamp, model = "response-model") => JSON.stringify({ timestamp, type: "assistant", message: { role: "assistant", model, content: "PRIVATE_MARKER_NOT_A_MODEL" } }) + "\n";
   const rpc = runtime === "pi" || runtime === "omp";
+  // OMP writes a title record before the session header; Pi starts with the header.
   const rpcRecord = (model: string) => [
+    ...(runtime === "omp" ? [{ type: "title", v: 1, title: "", updatedAt: new Date(boot).toISOString() }] : []),
     { type: "session", version: 3, id: "pi-session", timestamp: new Date(boot).toISOString(), cwd: dir },
     { type: "message", id: "own-message", timestamp: stamp, message: { role: "assistant", provider: "example", model, stopReason: "stop", content: [] } },
   ].map(r => JSON.stringify(r)).join("\n") + "\n";
@@ -91,6 +93,14 @@ it.each([["observe", "revoke"], ["observeInventory", "revoke"], ["observe", "rep
   const completed = await pending;
   expect(Array.isArray(completed) ? completed[0] : completed).toMatchObject({ status: "unknown", model: null });
   expect(await f.reader.observe(f.input)).toMatchObject(change === "revoke" ? { status: "unknown", model: null } : { status: "observed", model: "replacement/model" });
+});
+
+it("reads an inventory from a process listing the caller already made, without another census", async () => {
+  const f = fixture("claude-code");
+  const given = vi.fn(async () => f.processRows);
+  expect(await f.reader.observeInventory([f.input], given)).toMatchObject([{ status: "observed", model: "response-model" }]);
+  expect(given).toHaveBeenCalled();
+  expect(f.list).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -239,6 +249,18 @@ it("serves the same observation through the actual inventory route with configur
   const [node] = await response.json();
   expect(node.model).toBe("configured-model");
   expect(node.modelObservation).toMatchObject({ model: "response-model", source: "claude-assistant-response", observedAt: f.stamp });
+  expect(node).toHaveProperty("hostSelfId");
+});
+
+it("skips the model observation on ?model=false, for a reader that discards it (CodeRabbit on #4394)", async () => {
+  const f = fixture(); const observe = vi.spyOn(f.reader, "observeInventory");
+  const { app } = createTestApp(f.db, { appDeps: { currentModelReader: f.reader } });
+  const response = await app.request(`/api/rigs/${f.rig.id}/nodes?model=false`);
+  expect(response.status).toBe(200);
+  const [node] = await response.json();
+  expect(observe).not.toHaveBeenCalled();
+  expect(node.modelObservation).toMatchObject({ status: "unknown", reason: "not-requested" });
+  expect(node.model).toBe("configured-model");
   expect(node).toHaveProperty("hostSelfId");
 });
 

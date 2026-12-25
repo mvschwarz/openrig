@@ -35,10 +35,12 @@ export interface TmuxOptionDefaultsDeps {
  * applied ONLY to the just-created session name passed in — never a
  * pre-existing/discovered session — so the never-retro-flip rail (BR-1)
  * holds and a `terminal.status_bar` flip affects future launches only.
- * SERVER-scope options (`set-clipboard`, `copy-command`) are asserted ONCE
+ * POSIX SERVER-scope options (`set-clipboard`, `copy-command`) are asserted ONCE
  * per daemon lifetime via the shared memo on this single instance; a daemon
  * RESTART re-asserts (a fresh applier). Callers MUST only invoke this after
- * a successful `createSession` on a freshly-created session.
+ * a successful `createSession` on a freshly-created session. Native psmux has
+ * one server per session: clipboard is applied to that exact fresh target,
+ * never through the unscoped POSIX server API or its once-per-daemon memo.
  */
 export class TmuxOptionDefaultsApplier {
   private tmuxAdapter: TmuxAdapter;
@@ -68,6 +70,16 @@ export class TmuxOptionDefaultsApplier {
    * over a cosmetic option).
    */
   async applyToFreshSession(sessionName: string): Promise<string[]> {
+    const { session, server } = await this.applyToFreshSessionByScope(sessionName);
+    return [...session, ...server];
+  }
+
+  /**
+   * #4372: the same apply, with its warnings split by what they are about: `session` for the options set on
+   * `sessionName` alone, `server` for the server-scope defaults, which outlive that session. A launch that then
+   * removes the session keeps the `server` ones: the memo means a later launch won't report them again.
+   */
+  async applyToFreshSessionByScope(sessionName: string): Promise<{ session: string[]; server: string[] }> {
     const warnings: string[] = [];
 
     const mouse = await this.tmuxAdapter.setSessionOption(sessionName, "mouse", "on");
@@ -92,8 +104,15 @@ export class TmuxOptionDefaultsApplier {
       warnings.push(`tmux "detach-on-destroy" option not set for ${sessionName}: ${detach.message}`);
     }
 
-    await this.ensureServerDefaults(warnings);
-    return warnings;
+    if (this.platform === "win32") {
+      // Set through `sessionName` on every launch (no memo), so a later launch reports it again: session scope.
+      const clip = await this.tmuxAdapter.setNativeServerOption!(sessionName, "set-clipboard", "on");
+      if (!clip.ok) warnings.push(`psmux "set-clipboard" server option not set for ${sessionName}: ${clip.message}`);
+      return { session: warnings, server: [] };
+    }
+    const server: string[] = [];
+    await this.ensureServerDefaults(server);
+    return { session: warnings, server };
   }
 
   /**

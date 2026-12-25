@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
@@ -250,6 +250,92 @@ describe("RestoreCheckService", () => {
     it("does not hide a live drained agent's missing identity", () => {
       const f = fixture(); f.pool.canonicalSessionName = null; f.pool.sessionStatus = "running";
       expect(f.seatCheck(f.check(), "readiness")).toMatchObject({ status: "red", evidence: "Missing canonical session identity" });
+    });
+  });
+  describe("seats stopped before their first start, beside drained pool agents", () => {
+    function fixture() {
+      const ordinary = claudeNode();
+      const pool = claudeNode({ nodeId: "pool-node", logicalId: "pool.s1", canonicalSessionName: "pool-s1@test-rig",
+        sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "pool-token" });
+      // A seat whose only launch ended before it was ready, then a person stopped it.
+      const stopped = claudeNode({ nodeId: "new-node", logicalId: "dev.new", canonicalSessionName: "dev-new@test-rig",
+        sessionStatus: "exited", startupStatus: "failed", tmuxAttachCommand: null, resumeType: null, resumeToken: null });
+      const nodes = [ordinary, pool, stopped];
+      const deps = mockDeps({ getNodeInventory: () => nodes,
+        getStartupContext: id => id === ordinary.nodeId ? startupContextProbe()
+          : startupContextProbe({ status: "missing", evidence: "No startup context saved" }) });
+      const inputs = deps.getRestoreInputs;
+      const kept = {
+        poolState: { drainedByLogicalId: new Map([[pool.logicalId, pool.nodeId!]]), warnings: [] as string[] },
+        stoppedBeforeStart: new Set([stopped.nodeId!]),
+      };
+      deps.getRestoreInputs = rigId => ({ ...inputs(rigId), ...kept });
+      const check = () => new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+      const seatCheck = (result: any, node: NodeInventoryEntry, kind: string) => result.checks.find((entry: CheckEntry) =>
+        entry.check === `seat.${node.canonicalSessionName ?? node.logicalId}.${kind}`);
+      return { ordinary, pool, stopped, deps, kept, check, seatCheck };
+    }
+
+    it("demands no restore for either kept seat, and names each one's own reason", () => {
+      const f = fixture(); const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.verdict).not.toBe("not_restorable");
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 3, runningReadyNodes: 1 });
+      const readiness = f.seatCheck(result, f.stopped, "readiness");
+      expect(readiness).toMatchObject({ status: "yellow", remediation: "" });
+      expect(readiness.evidence).toContain("stopped before its first start, not started. Start it with: rig launch test-rig dev.new");
+      expect(readiness.evidence).not.toContain("pool");
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+      // Its missing startup context is a caveat for a seat restore doesn't start, with no repair.
+      for (const kind of ["startup-context", "resume-path"]) {
+        expect(f.seatCheck(result, f.stopped, kind)).toMatchObject({ status: "yellow", remediation: "",
+          evidence: expect.stringContaining("stopped before its first start, not started") });
+      }
+      expect(JSON.stringify(result.repairPacket ?? [])).not.toContain("dev.new");
+    });
+
+    it("still recommends recovery for an ordinary stopped resumable seat beside them", () => {
+      const f = fixture();
+      Object.assign(f.ordinary, { sessionStatus: "detached", tmuxAttachCommand: null, resumeType: "claude-session", resumeToken: "saved-token" });
+      const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "actionable",
+        actions: [expect.objectContaining({ blocking: true, command: expect.stringContaining("rig up --existing") })] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 3, runningReadyNodes: 0 });
+      expect(f.seatCheck(result, f.stopped, "readiness").evidence).toContain("stopped before its first start, not started");
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+    });
+
+    it.each(["unavailable", "no usable snapshot"])("keeps both kept seats when restore's inputs are %s", kind => {
+      const f = fixture();
+      f.deps.getRestoreInputs = () => kind === "unavailable"
+        ? { unavailable: "snapshot selection failed", ...f.kept }
+        : { currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", ...f.kept };
+      const result = f.check();
+      expect(result.recovery.actions).toEqual([]);
+      expect(result.recovery.status).toBe(kind === "unavailable" ? "unknown" : "not_needed");
+      expect(f.seatCheck(result, f.stopped, "readiness")).toMatchObject({ status: "yellow",
+        evidence: expect.stringContaining("stopped before its first start, not started") });
+      expect(f.seatCheck(result, f.pool, "readiness").evidence).toContain("drained pool agent, not started");
+      expect(f.seatCheck(result, f.stopped, "startup-context").status).toBe("yellow");
+    });
+
+    it("gives the pool's reason to a seat in both sets", () => {
+      const f = fixture(); f.kept.stoppedBeforeStart.add(f.pool.nodeId!);
+      const evidence = f.seatCheck(f.check(), f.pool, "readiness").evidence;
+      expect(evidence).toContain("drained pool agent, not started");
+      expect(evidence).not.toContain("stopped before its first start");
+    });
+
+    it.each(["drained", "stopped"])("keeps a running, ready %s seat's own startup-context and resume-path checks", kind => {
+      const f = fixture(); const node = kind === "drained" ? f.pool : f.stopped;
+      Object.assign(node, { sessionStatus: "running", startupStatus: "ready" });
+      f.deps.getStartupContext = () => startupContextProbe();
+      const result = f.check();
+      expect(f.seatCheck(result, node, "startup-context")).toMatchObject({ status: "green" });
+      const resumePath = f.seatCheck(result, node, "resume-path");
+      expect(resumePath.evidence).toBe("No attach command available");
+      expect(resumePath.evidence).not.toContain("not started");
     });
   });
 
@@ -1379,6 +1465,45 @@ describe("RestoreCheckService", () => {
     const readiness = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness");
     expect(readiness).toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
     expect(result.verdict).toBe("not_restorable");
+  });
+
+  it("forecasts a tokenless Pi seat whose own launch named a written session file as restore resumes it (#5224)", () => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
+    const written = vi.fn(() => true);
+    const resumed = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: written }))
+      .check({ noQueue: true, noHooks: true }) as any;
+    expect(resumed.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
+      .toMatchObject({ status: "yellow", evidence: expect.stringContaining("restore resumes the session file Pi wrote") });
+    expect(written).toHaveBeenCalledWith(expect.objectContaining({ runtime: "pi" }));
+    // No such evidence: restore's own stop, red as before.
+    const stopped = new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat], writtenPiConversation: () => false }))
+      .check({ noQueue: true, noHooks: true }) as any;
+    expect(stopped.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.readiness"))
+      .toMatchObject({ status: "red", evidence: expect.not.stringContaining("brings it back") });
+  });
+
+  it("reads that seat's missing startup context as restore does, resuming the written file with no saved plan (#5224)", () => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null });
+    const startupCheck = (written: boolean) => (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+      writtenPiConversation: () => written })).check({ noQueue: true, noHooks: true }) as any)
+      .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(startupCheck(true)).toMatchObject({ status: "yellow",
+      evidence: expect.stringContaining("Restore resumes the session file Pi wrote for dev-impl@test-rig, though no resume token was recorded, without replaying a saved startup plan") });
+    // No written file (or one another launch named): restore's own stop, as before.
+    expect(startupCheck(false).status).toBe("red");
+  });
+
+  it.each(["relaunch_fresh", "checkpoint_only"])("doesn't read a %s seat's missing startup context as resuming its written file: restore resumes it only under the resume policy (#5224)", policy => {
+    const seat = claudeNode({ runtime: "pi", sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null, restorePolicy: policy });
+    const written = vi.fn(() => true);
+    const check = (new RestoreCheckService(mockDeps({ getNodeInventory: () => [seat],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+      writtenPiConversation: written })).check({ noQueue: true, noHooks: true }) as any)
+      .checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.evidence).not.toContain("resumes the session file Pi wrote");
+    expect(check.status).toBe("red");
+    expect(written).not.toHaveBeenCalled();
   });
 
   it("preserves independent red and unknown causes alongside a stale selection", () => {

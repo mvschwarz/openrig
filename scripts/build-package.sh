@@ -5,7 +5,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI_DIR="$REPO_ROOT/packages/cli"
 DAEMON_DIR="$REPO_ROOT/packages/daemon"
 UI_DIR="$REPO_ROOT/packages/ui"
+STUDIO_DIR="$REPO_ROOT/packages/studio"
 TUI_DIR="$REPO_ROOT/packages/tui"
+WORK_RULES_DIR="$REPO_ROOT/packages/work-rules"
 SUBSTANCE_SURFACE_ROOTS=()
 
 echo "=== OpenRig Package Build ==="
@@ -14,15 +16,17 @@ echo ""
 
 # 1. Clean previous build artifacts
 echo "[1/6] Cleaning previous artifacts..."
-rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui"
+rm -rf "$CLI_DIR/daemon" "$CLI_DIR/ui" "$CLI_DIR/tui" "$CLI_DIR/work-rules" "$CLI_DIR/studio"
 
 # 2. Build daemon
-echo "[2/6] Building daemon..."
+echo "[2/6] Building work rules and daemon..."
+(cd "$WORK_RULES_DIR" && npm run build)
 (cd "$DAEMON_DIR" && npm run build)
 
 # 3. Build UI
-echo "[3/6] Building UI..."
+echo "[3/6] Building UI and Studio..."
 (cd "$UI_DIR" && npm run build)
+(cd "$STUDIO_DIR" && npm run build)
 
 # 4. Build TUI
 echo "[4/6] Building TUI..."
@@ -40,7 +44,7 @@ echo "[6/6] Assembling package..."
 # build-info module into EACH package's dist (per-package generated modules;
 # the committed src/build-info.ts files stay the honest dev stubs). No
 # runtime cross-package import.
-STAMP_SEMVER="$(node -p "require('$CLI_DIR/package.json').version")"
+STAMP_SEMVER="$(cd "$CLI_DIR" && node -p "require('./package.json').version")"
 STAMP_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 # DIRTY = the BUILD INPUTS differ from the commit, not "the working dir has scratch in it".
 # Bare `git status --porcelain` counts UNTRACKED files repo-wide, so ordinary scratch
@@ -99,6 +103,24 @@ fi
 # Codex installs the openrig plugin from its own root, made here from the shared folder (the script says why, and when
 # the root goes away).
 node "$REPO_ROOT/scripts/build-codex-plugin.mjs" "$DAEMON_DIR/assets/plugins/openrig" "$CLI_DIR/daemon/assets/plugins/openrig-codex"
+
+# Studio: its UI (packages/studio, without its tests) at studio/, with this build's commit in server/ui-commit.txt, and its
+# release folder at daemon/assets/studio, generated from the exact-pinned public @openrig/studio and @openrig/studio-apps
+# packages. Core finds the UI, the SDK and the release through daemon/assets/studio/payload.json.
+node --input-type=module -e '
+  import { cp } from "node:fs/promises";
+  import { relative, sep } from "node:path";
+  const [from, to] = process.argv.slice(1);
+  const left = new Set(["test", "e2e", "node_modules"]);
+  await cp(from, to, {
+    recursive: true,
+    verbatimSymlinks: true,
+    filter: (source) => !left.has(relative(from, source).split(sep)[0]),
+  });
+' "$STUDIO_DIR" "$CLI_DIR/studio"
+printf '%s\n' "$STAMP_COMMIT" > "$CLI_DIR/studio/server/ui-commit.txt"
+node "$REPO_ROOT/scripts/build-studio-release.mjs" --out "$CLI_DIR/daemon/assets/studio" --core-version "$STAMP_SEMVER"
+SUBSTANCE_SURFACE_ROOTS+=("studio")
 
 if [ -d "$DAEMON_DIR/specs" ]; then
   # OPR.0.5.6.12 LP-7 — the specs tree is copied wholesale into the npm
@@ -159,6 +181,10 @@ cp -r "$UI_DIR/dist/"* "$CLI_DIR/ui/dist/"
 mkdir -p "$CLI_DIR/tui/dist"
 cp -r "$TUI_DIR/dist/"* "$CLI_DIR/tui/dist/"
 
+# Work rules: dist. The daemon imports them as @openrig/work-rules/<subpath>, an unpublished package like the daemon.
+mkdir -p "$CLI_DIR/work-rules/dist"
+cp -r "$WORK_RULES_DIR/dist/"* "$CLI_DIR/work-rules/dist/"
+
 # The CLI and TUI import daemon code as @openrig/daemon/<subpath>. That package is not published, so
 # rewrite those specifiers in the staged JS to the daemon/dist copy shipped above (#66). Fails the
 # build on an unmapped or unstaged subpath and on any daemon import left afterwards.
@@ -174,6 +200,7 @@ echo "Daemon specs:    $(find "$CLI_DIR/daemon/specs" -type f 2>/dev/null | wc -
 echo "Daemon policies: $(find "$CLI_DIR/daemon/policies" -type f 2>/dev/null | wc -l | tr -d ' ') files"
 echo "Daemon docs:     $(find "$CLI_DIR/daemon/docs" -type f 2>/dev/null | wc -l | tr -d ' ') files"
 echo "UI dist:         $(find "$CLI_DIR/ui/dist" -type f | wc -l | tr -d ' ') files"
+echo "Studio UI:       $(find "$CLI_DIR/studio" -type f | wc -l | tr -d ' ') files"
 echo "TUI dist:        $(find "$CLI_DIR/tui/dist" -type f | wc -l | tr -d ' ') files"
 echo ""
 echo "Next: npm run pack:release -- <directory> packs the CLI and the ACP launcher at one version, with their hashes."

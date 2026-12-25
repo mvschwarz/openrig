@@ -1,5 +1,6 @@
-import { fieldLine, sectionRule, sliceWhole, wrapDetailLines, type ContentLine } from "../detail.js";
+import { fieldLine, sectionRule, wrapDetailLines, type ContentLine } from "../detail.js";
 import type { FleetSnapshot, ViewState } from "../types.js";
+import { columns, columnIndex } from "../visual-layout.js";
 import { pairingLines } from "./pairing.js";
 
 export interface ConfigEntry {
@@ -62,7 +63,7 @@ const LABELS: Record<string, string> = {
   "queue.stuck_sweep_unclaimed_age_minutes": "Unclaimed age", "policies.idle_gate_qitem.auto_register": "Auto-registration",
   "snapshots.periodic.enabled": "Periodic snapshots", "snapshots.periodic.interval_seconds": "Snapshot interval",
   "snapshots.periodic.retention_keep": "Snapshots to retain", "ui.terminal.max_live_terminals": "Legacy web terminal limit",
-  "retention.usage_samples_days": "Usage sample retention", "retention.events_days": "Event history retention (days)", "retention.closed_content_days": "Closed work content retention (days)", "retention.closed_metadata_days": "Closed work row retention (days)", "retention.erasure_ledger": "Erasure ledger file",
+  "retention.usage_samples_days": "Usage sample retention", "retention.events_days": "Event history retention (days)", "retention.closed_content_days": "Closed work content retention (days)", "retention.closed_metadata_days": "Closed work row retention (days)", "retention.send_log_text_days": "Sent message text retention (days)", "retention.erasure_ledger": "Erasure ledger file",
   "retention.stream_days": "Stream retention (days)", "retention.stream_max_items": "Stream items kept",
   "transcripts.poll_interval_seconds": "Transcript refresh", "transcripts.lines": "Transcript lines",
   "ui.preview.refresh_interval_seconds": "Preview refresh", "ui.preview.max_pins": "Preview pins",
@@ -130,7 +131,11 @@ export function configValue(entry: ConfigEntry, defaultValue = false): string {
   return String(v);
 }
 function clip(text: string, width: number): string {
-  return text.length <= width ? text : sliceWhole(text, Math.max(0, width - 1)) + "…";
+  return columns(text) <= width ? text : text.slice(0, columnIndex(text, width - 1)) + "…";
+}
+function cell(text: string, width: number): string {
+  const value = clip(text, width);
+  return value + " ".repeat(width - columns(value));
 }
 export function configListLines(entries: ConfigEntry[], width: number, selectedKey?: string): ContentLine[] {
   const room = Math.max(20, width);
@@ -138,8 +143,8 @@ export function configListLines(entries: ConfigEntry[], width: number, selectedK
   const valueWidth = Math.max(5, room - labelWidth - 16);
   return entries.map((e) => {
     const segs: NonNullable<ContentLine["segs"]> = [
-      { text: (e.key === selectedKey ? "> " : "  ") + clip(configLabel(e), labelWidth).padEnd(labelWidth) + " ", token: "bright" },
-      { text: clip(configValue(e), valueWidth).padEnd(valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
+      { text: (e.key === selectedKey ? "> " : "  ") + cell(configLabel(e), labelWidth) + " ", token: "bright" },
+      { text: cell(configValue(e), valueWidth), token: e.visibility === "shown" ? "accentBright" : "dim", bold: true },
       { text: " " + clip(e.source, 11), token: "dim" },
     ];
     return { text: segs.map(s => s.text).join(""), segs };
@@ -188,6 +193,11 @@ export function configLines(state: ViewState, snap: FleetSnapshot, width: number
   });
 }
 
+function slackStatusHint(target: string | undefined): string {
+  if (!target || target === "unreported") return "rig slack status";
+  return `rig slack status --url '${target.replace(/'/g, `'"'"'`)}'`;
+}
+
 function configContentLines(state: ViewState, snap: FleetSnapshot, width: number): ContentLine[] {
   const read = snap.config ?? null;
   const category = state.configCategory;
@@ -230,7 +240,7 @@ function configContentLines(state: ViewState, snap: FleetSnapshot, width: number
     { text: `Slack: ${snap.connections?.state ?? "unavailable"} · external reach unverified` },
     { text: `Source: ${read.sources.find((s) => s.id === "slack")?.state ?? "unavailable"}` },
     { text: `Gateway: ${snap.connections?.running.state ?? "unreported"}; configuration ${snap.connections?.running.applied ?? "unreported"}` },
-    { text: `Next: ${snap.connections?.nextAction ?? "rig gateway status"}` },
+    { text: `Next: ${snap.connections?.nextAction ?? slackStatusHint(snap.daemonTarget)}` },
     { text: "Guidance only; verification contacts Slack explicitly." },
   ], width));
   // A pairing request is decided directly here (the Feed's pairing item opens this page on it).

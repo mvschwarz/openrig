@@ -67,6 +67,7 @@ describe("startup-proof — issue + verify", () => {
     expect(challenge.promptBlock).toContain("rig startup-proof submit");
     expect(challenge.promptBlock).toContain(`--challenge-id ${challenge.challengeId}`);
     expect(challenge.promptBlock).toContain(`--answer ${challenge.expectedAnswer}`);
+    expect(challenge.promptBlock).toContain("call rig_startup_proof_submit with challengeId and answer");
   });
 
   it("a new lean launch retires proof without deleting history or accepting late answers", () => {

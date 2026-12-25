@@ -425,22 +425,46 @@ the newest `output.rebuild_recaps` paths (default 3) and their shared
 `recap-superseded/` folder when that pointer covers the complete history. Other
 layouts retain the full list. Set `rig config set output.rebuild_recaps 0` to
 always list every path; `OPENRIG_OUTPUT_REBUILD_RECAPS` overrides the setting.
-This changes only the briefing: the handover result still records every resolved
-artifact, and no recap file is removed.
+This changes only the briefing. The handover result still records every resolved artifact.
+
+To bound the files kept on disk, set `rig config set retention.recaps_keep 20`
+for this OpenRig installation. The same limit applies separately to each seat
+after a successful `rig context recap-write`. The default `0` keeps all history.
+The current `RECAP.md` stays outside the limit. Removed history cannot be recovered.
+With retention enabled, a rebuild takes a separate snapshot of its selected
+history in `.recap-rebuilds/<generation>/`. Recap writes can then prune the live
+history while the successor reads its copy. With retention off, rebuilds use
+the stable live history without copying it. During a handover, physical replacement removes only
+the departed generation's copy, after its process has been proved gone.
+Prompt submission alone does not retire a copy. Copies whose readers cannot
+be shown finished remain outside the live history limit; cleanup failures are
+reported and keep the copy.
+If the recap reservation remains busy after 30 seconds, the new recap is still
+published atomically, preserving the previous current recap in the archive and
+warning that history cleanup was deferred. That save does not prune any history
+or remove or take over the holder's reservation. A holder that finishes later
+can replace the current recap with its own write; publication order determines
+the current version. A later normal save resumes retention cleanup. Cleanup failures after publication also
+leave the save successful and report the extra retained history.
 
 For Codex rebuilds, OpenRig also carries a complete supported native permission policy read from the live
 predecessor's own conversation and process, without adding fresh-launch grants. A later recorded seat permission
 or policy choice, or a differing declared successor profile, takes precedence. Missing, stale or unsupported observations keep the existing launch
 behaviour and are reported as unverified in the handover result; requested modes and profiles alone don't prove
 preservation. The result reports what was emitted, not native successor equivalence.
+Permission carry also requires proof of the predecessor's running Codex home. If that proof is unavailable,
+OpenRig does not fall back to a matching thread in the daemon's home or another declared home: a copied thread
+can carry a different policy. The rebuild can still proceed with existing launch behaviour, explicitly unverified;
+it does not guarantee that the successor's permissions equal the predecessor's.
 
 **Adopt it promptly.** The saved directory doesn't move the running process, but background work can use it before
 adoption. Saved configuration isn't the live process's directory, and these examples aren't the only consumers. For a
 running Claude seat:
 - **Claude context collection** stays with a managed session's launch settings while polling reads the samples it
   produces. For an adopted session, OpenRig configures the collector in the saved directory's
-  `.claude/settings.local.json` and preserves a custom status line. Both use the instance's
-  `$OPENRIG_HOME/state/claude-context-collector/context-collector.cjs`.
+  `.claude/settings.local.json` and preserves a custom status line. For a custom wrapper, use
+  `rig claude-context-collector "$OPENRIG_HOME/state/context-usage" "$OPENRIG_HOME/state/provider-usage"`;
+  see the [status line guide](claude-status-line.md#feed-both-commands-the-same-input).
 - **Managed compaction,** manual (`POST /api/compaction/trigger`) or automatic, asks the seat to write its restore map
   under it. That may be outside the seat's current workspace, so a seat without bypass permissions may meet a write
   prompt.
@@ -498,6 +522,7 @@ running seat only through the action in the last column.
 | Model | `rig seat set-model` | `rig ps --nodes` shows the configured model beside the last observed one, or `UNKNOWN (<reason>)` | The next managed resume or successor launch |
 | Reasoning effort | `rig seat set-effort` | `rig seat effort <seat>`: requested, saved, sent at launch, and what the session recorded, which is not verified until it takes a turn | Its next managed continuation; nothing restarts |
 | Permissions | `rig seat set-permissions` (`--mode`, `--rules`, or for Codex `--codex-permissions` or `--codex-profile`), shown by `rig seat status` | What it launched with; a status read doesn't prove the running process enforces the selection | Its next managed launch or resume ([per-seat permission mode](getting-started.md#per-seat-permission-mode)) |
+| Launch environment (`env:`) | `rig seat set-env <seat> KEY=VALUE` (`--unset KEY` removes the seat's declaration). The result includes rig defaults and any selected account home. A runtime can override individual values. | The environment it started with | Its next managed launch, restore or handover ([details](rig-spec.md#launch-environment)) |
 | Working directory | `rig seat set-cwd`, shown by `rig seat status` as **Working directory for future launches** | The directory it started in | `rig seat launch --fresh --stop` (a blank conversation) or `rig handover --source rebuild` (durable context); [details](#change-an-existing-seats-working-directory) |
 | Runtime home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) of an existing seat | `rig seat record-runtime-home`, shown by `rig seat runtime-home` | The home it started with; whether a running process uses the recorded one isn't checked | Its next resume, restore or launch; [details](#record-where-an-existing-seats-conversation-lives) |
 | Launch wrapper (`launch_wrapper`) | Member `launch_wrapper` in `rig.yaml` (`pi`, `codex` and `claude-code` only; `launch_wrapper: []` clears, omitting retains on existing-seat apply; surfaced as `launchWrapper` in `rig ps --nodes --json` when set; no live `rig seat` edit verb) | The literal wrapper argv that prefixes the resolved Codex entry or Claude executable (preserving TTY stdio) or the resolved Pi child executable inside OpenRig's host runner (preserving RPC pipes and runner lifecycle) when that session launched; a configured prefix is not proof of isolation, tooling, memory or governance | Supported spec create/recreate/apply flow, then the seat's next managed launch, resume, restore or handover (fails closed when wrapper support is unavailable; never falls back to bare child launch; [details](rig-spec.md#launch-wrapper-runtime-pi-and-codex)) |
@@ -604,7 +629,7 @@ name breaks those reads until the next resume puts the session name back.
 | `send_text` delivery after ready | **Supported** | Reliable. Requires harness to be ready. |
 | Hooks | **Through plugins, limited** | `resources.hooks` is refused. OpenRig loads the shipped `openrig-core` plugin's hooks into a Claude seat that selects it (Claude Code v2.1.280 or later); a plugin you declare under `resources.plugins[]` is projected, but its hooks are not loaded. |
 | Runtime resource projection | **Supported for recognized fragments** | `claude_settings_fragment`, `claude_mcp_fragment`, and `codex_config_fragment` are applied to provider config. Unknown types are copied to runtime extension directories. |
-| Permission configuration | **Native settings plus managed launch flags** | OpenRig launches Claude with `acceptEdits` and Codex with `workspace-write` unless an explicit supported selection changes them; a seat with no policy, selection or named Codex profile also gets the per-launch [team default](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
+| Permission configuration | **Native settings plus managed launch flags** | OpenRig records native Auto for new Claude teams without a declared policy, native rules or saved choice; existing teams retain their settings. Codex keeps `workspace-write` unless explicitly changed. See [team defaults and choosing Manual](rig-spec.md#team-launch-defaults), and the `kernel` rig's seats get a wider operational default ([rig spec, "At launch"](rig-spec.md)). Neither is written to a settings file. Use [the first-user permission guide](getting-started.md#opt-in-permissive-operation) for opt-in and custom choices. |
 | MCP installation | **Supported for Claude fragments** | A selected `claude_mcp_fragment` is merged into the project's `.mcp.json`. Claude asks to approve new servers found there; that prompt stops startup as `mcp_gate` until someone answers it and runs `rig seat continue`. Otherwise use `/mcp` or `claude mcp add`, or describe the servers in startup files for the agent to configure. |
 | System dependency installation | **Not deterministic** | Describe in startup files; agent handles via shell commands. |
 | Recurring tasks / wake timers | **Runtime-dependent** | Claude Code supports recurring tasks via the `/loop` command. Codex does not have a confirmed equivalent. Orchestrators should include `/loop` instructions in startup for Claude Code agents. |
@@ -710,6 +735,7 @@ record command with those values. It works for Claude Code and Codex seats.
   same id with a different request applies nothing.
 - **What changes.** Only the seat's home and an audit record (`seat.runtime_home_recorded`). No running process,
   pane, login, credential, conversation, model, effort or cwd changes; nothing is copied, switched or launched.
+
 - **Where it's stored, and credentials.** In the place that decides the seat's home today, so credential handling
   stays as it is. A seat on a home chosen by an account switch keeps that, with provider credentials still unset at
   launch, and gets the new path. Any other seat gets its own `env:` value for the home variable, as a seat that declares
@@ -745,6 +771,12 @@ record command with those values. It works for Claude Code and Codex seats.
   A recording made after the review, even to the same home, changes the review's revision, so a resume reviewed before
   it doesn't run. Review again and decide.
 
+A fresh Codex handover reads the predecessor recap from its verified running home,
+using the departing conversation's recorded thread. The next-launch home can hold
+an older copy of that thread without selecting it for the recap. If the running
+home cannot be verified, the packet names the missing recap instead of searching
+another home.
+
 ### Codex guidance at launch
 
 On a fresh launch of Codex 0.164.0 or later, OpenRig passes a seat's managed guidance (OpenRig's start file and the
@@ -773,6 +805,14 @@ The guidance still goes to the repository `AGENTS.md`, as before, when:
   first puts the seat's missing blocks back in the repository `AGENTS.md` from its saved startup context;
 - Codex is older than 0.164.0, or its version is unknown.
 
+When a launch writes `AGENTS.md`, OpenRig checks how much of the project instruction budget remains for that file. It
+reuses the launch's configuration response when available. Otherwise it requests one `config/read` before starting
+Codex, with the existing four-second response deadline and bounded process cleanup. The native reader cannot establish
+settings for a launch that selects a named Codex profile or uses a launch wrapper. A warning in the launch result or
+restore receipt names the file and the earlier files that consume the budget, or names a same-directory override. When
+OpenRig cannot establish the settings, the launch proceeds and the warning appears only if the file alone or the total
+under default discovery exceeds 32 KiB.
+
 A resume of the seat's own conversation, on a snapshot restore or `rig up --existing`, chooses as a fresh launch
 does: on Codex 0.164.0 or later with none configured, the guidance blocks the repository `AGENTS.md` doesn't hold go
 with the resume as `-c developer_instructions=…` instead of being put back in that file, and the guidance file its
@@ -788,12 +828,19 @@ A seat's role still arrives as startup text, and the seat-skills line, after the
 
 A launch that carries developer instructions writes no new blocks to the repository `AGENTS.md`. But blocks an earlier
 handover or resume left there are refreshed from their sources, by the same rule as every other managed block. That
-matters because the launch text asks Codex to follow `AGENTS.md` where the two differ.
+matters because the launch text asks Codex to follow `AGENTS.md` where the two differ. A block that file holds as its
+source reads once the startup's refreshes are done isn't sent with the launch as well, so Codex gets it once. The launch
+still carries it when the copy differs (an edit is kept), when the seat launches through a launch wrapper (which can
+change the Codex home), when the folder has an `AGENTS.override.md`, when a Codex
+config layer OpenRig reads sets `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or
+when the block ends past Codex's default 32 KiB of project `AGENTS.md` text, counted from the repository root.
 
 **If your shell sets `CODEX_HOME`.** When neither the seat nor the daemon declares a `CODEX_HOME`, a seat's pane keeps
 its own, and OpenRig reads `~/.codex`. A `CODEX_HOME` that only your shell startup sets (in `~/.zshrc`, for example),
 with the daemon started without it, isn't seen. A `developer_instructions` set in that home is then replaced by the
-launch value for the session. To have it checked, declare that same absolute path as `CODEX_HOME` in the member's or
+launch value for the session. Its `project_doc_max_bytes`, `project_root_markers` and `project_doc_fallback_filenames`
+aren't seen either, so a fresh launch can leave out a block that the seat's `AGENTS.md` holds but Codex, under those
+settings, doesn't read. To have it checked, declare that same absolute path as `CODEX_HOME` in the member's or
 rig's `env:` (see [Launch environment](rig-spec.md#launch-environment), "A seat's own account"). OpenRig then reads
 that home at the seat's next fresh launch, and a `developer_instructions` set there keeps the repository `AGENTS.md`.
 The seat keeps the same home and login.
@@ -833,6 +880,29 @@ Codex 0.164.0 alone, on fresh launches without tools.
   `CODEX_HOME`, read its login and fetch managed policy, as a Codex start does.
 - Managed launches pass `-c check_for_update_on_startup=false`, so Codex skips its startup update check; your Codex
   config is not changed.
+- On that plain `-s workspace-write` launch, and on a launch whose `codex_permissions` approval is `on-request` (fresh,
+  resume, fork, restore and an in-place restart), managed launches also pass `-c approvals_reviewer="user"`, so approval
+  requests come to you. Codex 0.180.0 otherwise hands them to automatic review, where a model approves or denies them,
+  for an OpenAI session with Codex's `guardian_approval` feature on, approval `on-request` and the workspace-write
+  sandbox, and a conversation started that way keeps it when resumed. When the system config, the seat's Codex home
+  `config.toml` (at its top level or in the selected profile's `[profiles.<name>]` table), the selected profile's
+  `<name>.config.toml`, the managed config, or the `.codex/config.toml` in the seat's own folder (top level only, once
+  that folder is trusted in the seat's Codex config, which OpenRig sets up at launch) sets `approvals_reviewer`, that
+  choice stands and the flag isn't passed. A `.codex/config.toml` in any other folder doesn't count: Codex loads one only
+  from the project root (the nearest folder with `.git`, else the seat's folder) down to the seat's folder, and only in a
+  folder it trusts, and OpenRig checks that trust for the seat's own folder alone. So a reviewer set only above the
+  project root, or in a folder Codex doesn't trust, doesn't stop the flag; and where Codex would load a reviewer from a
+  trusted folder between the project root and the seat's folder, the flag overrides it. The resume command OpenRig
+  prints for a stopped seat carries the flag too; it goes by the seat's settings alone, so remove the flag there to keep
+  a reviewer your config names. Codex 0.180.0 lists this `-c` key as deprecated and shows a notice about it at startup.
+- When a config file Codex loads for the seat (system, user, the selected profile's file, a project `.codex/config.toml`
+  or the managed config) names your conversation plugin `openrig@openrig-app`, managed launches (fresh, fork, resume and
+  an in-place restart) also pass `-c plugins.openrig@openrig-app.enabled=false`, so the seat doesn't load it or stop at
+  its hook review. The flag writes nothing: your plugin entry, plugin cache and own conversation stay as they are. Codex
+  older than 0.151.0 ignores the flag, and a managed config (`managed_config.toml`) that turns the plugin on outranks it;
+  the launch, restart or restore result says so then. It also says so when it can't read the seat's Codex version, or a
+  config file that could turn the plugin on where the flag doesn't reach (any file when no file it read names the
+  plugin; otherwise the managed config).
 - Can self-install dependencies from instructions but timer/recurring behavior is not reliably available
 
 **Pi and OMP:**

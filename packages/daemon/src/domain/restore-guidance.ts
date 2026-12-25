@@ -20,13 +20,14 @@ import {
   DEFAULT_CLAUDE_MANAGED_BLOCK_FILE,
   findManagedBlocks,
   mergeManagedBlock,
+  trackGuidanceWrites,
   stripManagedBlocks,
   type ManagedBlockMergeFsOps,
   isPerSeatRoleGuidance,
   isPerSeatRoleStartupFile,
 } from "./managed-blocks.js";
 import { decideManagedBlock, pruneKeptManagedBlock, recordManagedBlockWrite, type ManagedBlockRecords } from "./managed-block-records.js";
-import { resolveConcreteHint } from "./runtime-adapter.js";
+import { resolveConcreteHint, type NodeBinding, type RuntimeAdapter } from "./runtime-adapter.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import type { NodeStartupSnapshot } from "./types.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "./seat-skill-storage.js";
@@ -65,6 +66,13 @@ export function seatGuidanceFile(
   return fileName ? nodePath.join(cwd, fileName) : null;
 }
 
+/** #4547: the guidance file a Claude startup context records: the destination its launch selected, or null (follow the rig
+ *  setting) when the rig setting names that same file at the write. A start and a seat move both record it this way. */
+export function claudeContextGuidanceFile(cwd: string, selected: string | undefined, rigSetting: string | null): string | null {
+  const file = seatGuidanceFile("claude-code", cwd, selected)!;
+  return file === seatGuidanceFile("claude-code", cwd, rigSetting) ? null : file;
+}
+
 export type LinkInfo = (path: string) => { link: boolean; nlink: number } | null;
 
 /** An lstat of a path: whether it's a symlink and its hard-link count, or null when it doesn't exist. */
@@ -97,6 +105,26 @@ export function recordedGuidanceFile(db: Pick<Database.Database, "prepare">, nod
  *  legacy form, read as the writer reads it (`findManagedBlocks`). For reporting an installed file. */
 export function hasCompleteGuidanceBlock(content: string, blockId: string): boolean {
   return findManagedBlocks(content, blockId).blocks.length > 0;
+}
+
+/** An OMP seat's managed guidance is its own agent folder's AGENTS.md, and which folder follows the seat's storage
+ *  (omp-seat-location.ts): a switch's successor writes into its staging folder, and a later restore's new tenure runs in
+ *  the canonical one. The saved choice is reconciled with the folder the restored launch runs in, by the adapter's own
+ *  answer for its binding once that tenure is registered, so the repair before a resume, the startup replay and the check
+ *  after the launch use the file the process reads. An answer of no file is the repository's AGENTS.md (the folder or its
+ *  AGENTS.md is a link), so the saved staging file is dropped. Another runtime, a saved repository choice, or a failed
+ *  answer keeps the saved choice; while the successor is still current the answer is its staging file, which its teardown
+ *  uses. */
+export async function locatedGuidanceContext(ctx: NodeStartupSnapshot | null, adapter: Pick<RuntimeAdapter, "guidanceFileFor"> | undefined,
+  binding: NodeBinding | undefined): Promise<NodeStartupSnapshot | null> {
+  if (!ctx?.guidanceFile || ctx.runtime !== "omp-tui" || !binding || !adapter?.guidanceFileFor) return ctx;
+  let file: string | null;
+  try { file = (await adapter.guidanceFileFor(binding)).file; } catch { return ctx; }
+  if (file === ctx.guidanceFile) return ctx;
+  if (file) return { ...ctx, guidanceFile: file };
+  const repository: NodeStartupSnapshot = { ...ctx };
+  delete repository.guidanceFile;
+  return repository;
 }
 
 /** The guidance file a seat's managed blocks live in, and the blocks it should hold on restore. */
@@ -263,7 +291,13 @@ export function appendIsCleanupSafe(content: string, blocks: Array<{ blockId: st
  *  OpenRig's own copies beside an edited one, and rewrapped markers go back to OpenRig's form (`pruneKeptManagedBlock`). Any other text in the file is left exactly as it is,
  *  and nothing is written unless cleanup would later remove exactly what was written. Never throws: a failure becomes a
  *  reported gap. */
-export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
+export function restoreMissingGuidance(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair & { writtenBytes?: number } {
+  const writes = trackGuidanceWrites(fs);
+  const repair = repairGuidanceBlocks(guidance, writes.files, records);
+  return { ...repair, writtenBytes: writes.bytes };
+}
+
+function repairGuidanceBlocks(guidance: SeatGuidance, fs: ManagedBlockMergeFsOps, records?: ManagedBlockRecords): GuidanceRepair {
   const repair: GuidanceRepair = { restored: [], gaps: [], refreshed: [], kept: [] };
   let states: Map<string, BlockState>;
   let existing: string | null;
@@ -371,7 +405,7 @@ export function putBackSeatGuidance(input: {
   fs: ManagedBlockMergeFsOps;
   linkInfo: LinkInfo;
   records?: ManagedBlockRecords;
-}): { notes: string[]; startedWithoutRequired: string[] } {
+}): { notes: string[]; startedWithoutRequired: string[]; codexGuidanceBytes?: number } {
   let guidance: SeatGuidance | null;
   try {
     guidance = seatGuidance(input.startupCtx, input.cwd, input.claudeManagedBlockFile, input.fs.exists, input.fs.readFile);
@@ -398,5 +432,7 @@ export function putBackSeatGuidance(input: {
   const repair = restoreMissingGuidance(guidance, input.fs, input.records);
   if (repair.restored.length > 0) notes.push(`put back missing blocks ${repair.restored.join(", ")} in ${guidance.targetPath} from their current source files`);
   if (repair.refreshed.length > 0) notes.push(`refreshed blocks ${repair.refreshed.join(", ")} in ${guidance.targetPath} from their current source files`);
-  return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired() };
+  return { notes: [...notes, ...repair.kept, ...repair.gaps], startedWithoutRequired: withoutRequired(),
+    ...(input.startupCtx?.runtime === "codex" && input.cwd && nodePath.resolve(guidance.targetPath) === nodePath.resolve(input.cwd, "AGENTS.md")
+      ? { codexGuidanceBytes: repair.writtenBytes } : {}) };
 }

@@ -82,7 +82,10 @@ describe("stub compaction behavior fires the real precompact seam", () => {
       });
       const marker = JSON.parse(readFileSync(result.markerPath, "utf8"));
       expect(dirname(marker.outputDir)).toBe(join(dir, "packets"));
-      const out = { createdAt: marker.createdAt, outStamp: String(marker.outputDir).split("/").pop() };
+      const packetName = String(marker.outputDir).split("/").pop() ?? "";
+      expect(packetName).toMatch(/^fixture-sess-2021-06-06T06-06-06-000Z-.+$/);
+      // Exclusive packet allocation has an opaque suffix; only its timestamp is clock-derived.
+      const out = { createdAt: marker.createdAt, outStamp: packetName.slice(0, packetName.lastIndexOf("-")) };
       rmSync(dir, { recursive: true, force: true });
       return out;
     };

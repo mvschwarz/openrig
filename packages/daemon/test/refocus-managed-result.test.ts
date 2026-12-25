@@ -207,7 +207,6 @@ describe("managed refocus and trace results", () => {
     vi.stubEnv("OPENRIG_HOME", f.root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
     vi.spyOn(os, "homedir").mockReturnValue(f.root);
-    vi.spyOn(PluginVendorService.prototype, "attemptAutoFetch").mockResolvedValue();
     if (failRouterSeed) {
       const original = PluginVendorService.prototype.ensureSkillGlobally;
       vi.spyOn(PluginVendorService.prototype, "ensureSkillGlobally").mockImplementation(function (this: PluginVendorService, ...args) {

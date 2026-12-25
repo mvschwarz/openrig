@@ -15,6 +15,7 @@ import type { RecoveryVerificationInput } from "../domain/runtime-recovery.js";
 
 import nodePath from "node:path";
 import { randomUUID } from "node:crypto";
+import { sameSessionFile } from "./same-session-file.js";
 import type { TmuxAdapter } from "./tmux.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { piTrust, yoloEnabled } from "./yolo-mode.js";
@@ -32,12 +33,13 @@ import { guidanceFileSharedByLink } from "../domain/restore-guidance.js";
 import { observePiResourceTrust, observeOmpApprovalMode } from "../domain/permission-drift.js";
 import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import {
-  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildPendingRunnerState, type PiRunnerLaunchOpts,
+  piSeatPaths, parsePiRunnerState, buildPiRunnerCommand, buildWindowsPiRunnerCommand, buildWindowsPiRunnerLaunch, buildPendingRunnerState, type PiRunnerLaunchOpts,
   PI_RUNNER_READY_MARKER, PI_RUNNER_ERROR_MARKER, PI_RUNNER_EXIT_MARKER,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
 
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
+const WINDOWS_SHELL_COMMANDS = new Set(["cmd", "powershell", "pwsh"]);
 
 export interface PiAdapterFsOps {
   readFile(path: string): string;
@@ -176,9 +178,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         : { ok: false, reason: "missing_sidecar" };
     }
     if (!state.sessionFile) return { ok: false, reason: "missing_sidecar" };
-    // OMP announces a future path before its first persisted turn. A path
-    // that does not exist cannot be used as a resume token.
-    if (this.runtime === "omp" && !this.fs.exists(state.sessionFile)) return { ok: false, reason: "missing_sidecar" };
+    // OMP and Pi announce a future path before their first persisted turn. A
+    // path that does not exist cannot be used as a resume token.
+    if ((this.runtime === "omp" || this.runtime === "pi") && !this.fs.exists(state.sessionFile)) return { ok: false, reason: "missing_sidecar" };
     return { ok: true, sessionFile: state.sessionFile };
   }
 
@@ -411,15 +413,22 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         openRouterCharge: this.runtime === "pi" && this.openRouterChargeEnabled(),
         ...(resolvedWrapper ? { launchWrapper: resolvedWrapper } : {}),
       };
-      const cmd = buildPiRunnerCommand({ ...runnerOpts, launchPath: this.launchPath });
-      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
-      // keeps the pane's own lookup, as before.
-      const fallback = buildPiRunnerCommand(runnerOpts);
+      // A native Windows pane runs PowerShell, which starts the daemon's own Node directly. OMP takes no seat launch
+      // environment, so its command is complete here; Pi's and a pi-rpc harness's name the same Node for that environment to render.
+      const native = this.tmux.isNativeWindows;
+      const seatEnvironment = this.runtime !== "omp" ? this.seatLaunchEnvironment : undefined;
+      const launchOpts = { ...runnerOpts, launchPath: this.launchPath };
+      const cmd = !native ? buildPiRunnerCommand(launchOpts)
+        : seatEnvironment ? buildWindowsPiRunnerCommand(launchOpts, process.execPath)
+        : buildWindowsPiRunnerLaunch(launchOpts, process.execPath);
       // Every Pi-protocol runtime (Pi and its pi-rpc forks) takes the seat launch environment; OMP unchanged.
-      let command = this.runtime !== "omp" && this.seatLaunchEnvironment
-        ? await this.seatLaunchEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome })
+      let command = seatEnvironment
+        ? await seatEnvironment.command(sessionName, cmd, { nodeId: binding.nodeId, generation: authority?.generation ?? binding.launchGeneration, runtime: this.runtime, accountHome, ...(native ? { runnerLaunch: true as const } : {}) })
         : cmd;
       const originalCommand = command;
+      // The last resort, for a staging path too long to use, must stay short: it leaves out the daemon PATH and
+      // keeps the pane's own lookup, as before. A native launch is staged by its file path, not its length.
+      const fallback = native ? originalCommand : buildPiRunnerCommand(runnerOpts);
       if (authority) command = authority.wrap(command);
       if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Runner launch selection changed before dispatch." };
       // Stage long commands without leaving a shell above the live runner.
@@ -453,13 +462,13 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       if (!sessionFile) {
         return { ok: false, error: `${this.runtime} launch: the runner became ready but reported no session file` };
       }
-      if (opts.resumeToken && sessionFile !== opts.resumeToken) {
+      if (opts.resumeToken && !sameSessionFile(sessionFile, opts.resumeToken)) {
         // An exact resume must continue the requested history; a runner
         // that came up on any other file started a different session. Same
         // contract as the separate resume adapter's verifyResume.
         return { ok: false, error: `${this.runtime} resume: the runner is ready but does not report the requested session file` };
       }
-      if (forkRef && sessionFile === forkRef) {
+      if (forkRef && sameSessionFile(sessionFile, forkRef)) {
         // The adapter contract requires the NEW post-fork token, never the
         // parent's (runtime-adapter.ts fork rule).
         return { ok: false, error: `${this.runtime} fork: the runner reported the parent session file instead of the post-fork child` };
@@ -469,13 +478,14 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
         return { ok: false, error: `${this.runtime} launch: the runner reported a malformed session file (${validation.error})` };
       }
 
-      // OMP lazily creates its JSONL on the first persisted turn. Readiness
-      // is real, but until then there is no history to resume after a reboot.
+      // OMP lazily creates its JSONL on the first persisted turn, and Pi at its
+      // first user message. Readiness is real, but until then there is no
+      // history to resume after a reboot.
       authorizedLaunchSucceeded = true;
       const warnings = authorityUnavailable ? [dispatchedWithoutAuthority
         ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
         : "Run-bound reporting unavailable; using existing unbound install-token reporting."] : undefined;
-      if (this.runtime === "omp" && !this.fs.exists(validation.token)) return { ok: true, appliedLaunch,
+      if ((this.runtime === "omp" || this.runtime === "pi") && !this.fs.exists(validation.token)) return { ok: true, appliedLaunch,
         ...(authority ? { activityGrantId: authority.grantId } : {}), ...(warnings ? { warnings } : {}) };
       return { ok: true, resumeToken: validation.token, resumeType: this.resumeType, appliedLaunch,
         ...(authority ? { activityGrantId: authority.grantId } : {}), ...(warnings ? { warnings } : {}) };
@@ -509,7 +519,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     // pane at the shell; READY scrollback and a stale ready sidecar do not
     // make a stopped seat ready).
     const paneCommand = (await this.tmux.getPaneCommand(binding.tmuxSession)) ?? "";
-    const atShell = SHELL_COMMANDS.has(paneCommand);
+    // psmux reports the PowerShell pane again after its native runner exits.
+    const atShell = SHELL_COMMANDS.has(paneCommand) || (this.tmux.isNativeWindows
+      && WINDOWS_SHELL_COMMANDS.has(nodePath.win32.basename(paneCommand).toLowerCase().replace(/\.exe$/, "")));
     const state = this.readRunnerState(this.runnerLocation(binding).sessionName, this.runnerLocation(binding).stateRoot);
     if (state?.exited) {
       return { ready: false, reason: `${this.runtime}-runner exited (code ${state.exited.code ?? "unknown"})`, code: "runner_exited" };
@@ -656,11 +668,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           this.preserveMode(nodePath.join(entry.absolutePath, file), dest);
         }
       } else {
-        this.fs.writeFile(
-          nodePath.join(targetDir, nodePath.basename(entry.absolutePath)),
-          this.fs.readFile(entry.absolutePath),
-        );
-        this.preserveMode(entry.absolutePath, nodePath.join(targetDir, nodePath.basename(entry.absolutePath)));
+        const destFile = nodePath.join(targetDir, entry.fileName ?? nodePath.basename(entry.absolutePath));
+        this.fs.writeFile(destFile, this.fs.readFile(entry.absolutePath));
+        this.preserveMode(entry.absolutePath, destFile);
       }
       return true;
     }

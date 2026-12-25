@@ -1,7 +1,9 @@
-import { readFileSync, mkdirSync, unlinkSync, existsSync } from "node:fs";
+import { readFileSync, mkdirSync, unlinkSync, existsSync, realpathSync } from "node:fs";
+import { isIP } from "node:net";
 import { writeTextAtomically } from "./atomic-text-write.js";
-import { join, dirname, resolve, isAbsolute } from "node:path";
+import { join, dirname, resolve, isAbsolute, normalize } from "node:path";
 import { homedir } from "node:os";
+import { DEFAULT_QUEUE_WAIT_MAX_SECONDS, QUEUE_WAIT_MAX_SECONDS_KEY, validateQueueWaitCeiling } from "@openrig/daemon/queue-wait-settings";
 import {
   getDefaultOpenRigPath,
   readOpenRigEnv,
@@ -22,7 +24,7 @@ function seatScaleRigListConstraint(raw: string): void {
 export interface RiggedConfig {
   specs: { builtinsVisible: boolean };
   launch: { nonInterruptive: boolean; codexLoginShell: boolean };
-  daemon: { port: number; host: string; dbConflict?: "warn" | "stop"; seatPollIntervalMs?: number; identityPollIntervalMs?: number; startReadinessWaitSeconds?: number };
+  daemon: { port: number; host: string; dbConflict?: "warn" | "stop"; seatPollIntervalMs?: number; identityPollIntervalMs?: number; startReadinessWaitSeconds?: number; queueWaitMaxSeconds?: number; allowedHosts?: string; allowedOrigins?: string };
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer.
   // OPR.0.4.6.MH1 FR-4 — the own-host display name (default "localhost").
   host: { selected: string; name: string };
@@ -62,6 +64,8 @@ export interface RiggedConfig {
     root: string;
     // OPR.0.7.0.13 (router): the person's recorded yes to the one-line seat-skills bootstrap.
     routerLine: { enabled: boolean };
+    // openrig-core skills this machine leaves out of its vendored plugin copy (comma-separated ids).
+    coreLeaveOut: string;
   };
   onboarding: {
     defaultPack: {
@@ -81,6 +85,8 @@ export interface RiggedConfig {
   // arrays.
   files: {
     allowlist: string;
+    /** The local Studio Files service's unix socket: the roots it serves are saved and versioned through it. "" = none. */
+    studioSocket: string;
   };
   progress: {
     scanRoots: string;
@@ -156,6 +162,7 @@ export interface RiggedConfig {
       messageInline: string;
       messageFilePath: string;
       postRestoreAuditInstruction: string;
+      liveConversationMaxDelayMinutes: number;
     };
     idleGateQitem: {
       scanIntervalSeconds: number;
@@ -233,6 +240,7 @@ export interface RiggedConfig {
   // settings-store): enabled + the four bounded numeric tunables.
   retention: {
     enabled: boolean;
+    recapsKeep: number;
     transitionsDays: number;
     watchdogDays: number;
     usageSamplesDays: number;
@@ -242,6 +250,7 @@ export interface RiggedConfig {
     eventsDays: number;
     closedContentDays: number;
     closedMetadataDays: number;
+    sendLogTextDays: number;
     erasureLedger: string;
     batchSize: number;
   };
@@ -251,6 +260,7 @@ export interface RiggedConfig {
     pickupStallThresholdMinutes: number;
     stuckSweepIntervalSeconds: number;
     stuckSweepUnclaimedAgeMinutes: number;
+    stuckSweepMaxRowsPerPass: number;
     wakeRetryIntervalSeconds: number;
     wakeRetryCap: number;
     wakeUnconfirmedWindowMinutes: number;
@@ -295,7 +305,7 @@ const DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_FILE_PATH = getDefaultOpenRigP
 
 const DEFAULTS = {
   launch: { nonInterruptive: false, codexLoginShell: false },
-  daemon: { port: 7433, host: "127.0.0.1", dbConflict: "warn", seatPollIntervalMs: 1000, identityPollIntervalMs: 5000, startReadinessWaitSeconds: 180 },
+  daemon: { port: 7433, host: "127.0.0.1", dbConflict: "warn", seatPollIntervalMs: 1000, identityPollIntervalMs: 5000, startReadinessWaitSeconds: 180, queueWaitMaxSeconds: DEFAULT_QUEUE_WAIT_MAX_SECONDS, allowedHosts: "", allowedOrigins: "" },
   // OPR.0.4.6.MH1 FR-1 — "local" ≡ no remote selection (LOCAL_HOST_ID).
   // FR-4 — own-host display name; default "localhost" (PRD-named).
   host: { selected: "local", name: "localhost" },
@@ -316,13 +326,14 @@ const DEFAULTS = {
   // OPR.0.5.9.5 Wave B — canonical addressable context library.
   context: { root: getDefaultOpenRigPath("context"), systemWorld: "default" },
   specs: { builtinsVisible: true },
-  skills: { root: getDefaultOpenRigPath("skills"), routerLine: { enabled: false } },
+  skills: { root: getDefaultOpenRigPath("skills"), routerLine: { enabled: false }, coreLeaveOut: "" },
   onboarding: { defaultPack: { enabled: true } },
   health: { contextPressure: { warningPercent: 95, criticalPercent: 99 } },
-  files: { allowlist: "" },
+  files: { allowlist: "", studioSocket: "" },
   progress: { scanRoots: "" },
+  studio: { environmentFile: "" },
   ui: {
-    enabled: false,
+    enabled: true,
     topologyRemoteSeats: false,
     timezone: "America/Los_Angeles",
     // The daemon store leaves its own resolver value unset for this key and the web
@@ -378,6 +389,7 @@ const DEFAULTS = {
       messageInline: DEFAULT_CLAUDE_COMPACTION_RESTORE_INSTRUCTION,
       messageFilePath: DEFAULT_CLAUDE_COMPACTION_EXTRA_INSTRUCTION_FILE_PATH,
       postRestoreAuditInstruction: DEFAULT_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION,
+      liveConversationMaxDelayMinutes: 0,
     },
     idleGateQitem: {
       scanIntervalSeconds: 60,
@@ -443,6 +455,7 @@ const DEFAULTS = {
   // OPR.0.4.6.FS-1 W2 — retention defaults (twin of daemon getDefaultValue).
   retention: {
     enabled: true,
+    recapsKeep: 0,
     transitionsDays: 30,
     watchdogDays: 14,
     // Usage samples age out after this many days; the daemon's own default.
@@ -453,6 +466,7 @@ const DEFAULTS = {
     eventsDays: 0,
     closedContentDays: 0,
     closedMetadataDays: 0,
+    sendLogTextDays: 90,
     erasureLedger: "",
     batchSize: 500,
   },
@@ -461,6 +475,7 @@ const DEFAULTS = {
     pickupStallThresholdMinutes: 3,
     stuckSweepIntervalSeconds: 300,
     stuckSweepUnclaimedAgeMinutes: 60,
+    stuckSweepMaxRowsPerPass: 200,
     wakeRetryIntervalSeconds: 300,
     wakeRetryCap: 3,
     wakeUnconfirmedWindowMinutes: 30,
@@ -480,6 +495,12 @@ export const VALID_KEYS = [
   // #3637: how long a start waits for its child's readiness (rig daemon start, rig start, rig up, the TUI); read by
   // each start, not by the running daemon. Twin of the daemon key.
   "daemon.start_readiness_wait_seconds",
+  QUEUE_WAIT_MAX_SECONDS_KEY,
+  // The browser boundary's two allowlists, saved: the extra target names the daemon answers to and the extra browser origins it
+  // accepts (a name your HTTPS entrance serves it under). Read once when the daemon starts; OPENRIG_ALLOWED_HOSTS /
+  // OPENRIG_ALLOWED_ORIGINS win whenever they are set, even to "". Twins of the daemon keys.
+  "daemon.allowed_hosts",
+  "daemon.allowed_origins",
   // OPR.0.4.6.MH1 FR-1 — the persisted host-selection pointer (the
   // kubectl current-context shape). ONE static key, lockstep with the
   // daemon settings-store twin (parity test pins both). Registry-
@@ -523,18 +544,24 @@ export const VALID_KEYS = [
   "skills.root",
   // OPR.0.7.0.13 (router): the person's recorded yes to OpenRig's one-line seat-skills bootstrap in AGENTS.md / CLAUDE.md.
   "skills.router_line.enabled",
+  "skills.core_leave_out",
   "onboarding.default_pack.enabled",
   "launch.non_interruptive",
   "launch.codex_login_shell",
   "health.context_pressure.warning_percent",
   "health.context_pressure.critical_percent",
   "files.allowlist",
+  // The daemon's Studio Files socket (read at daemon start). Lockstep with the daemon twin.
+  "files.studio_socket",
   "progress.scan_roots",
   "ui.preview.refresh_interval_seconds",
   "ui.preview.max_pins",
   "ui.preview.default_lines",
   "ui.timezone",
   "ui.enabled",
+  // A sign-in door's settings file for the managed Studio. This release has no sign-in door, so a set value keeps Studio off (with the
+  // reason) rather than run without the sign-in it asks for; read at every Studio start. Default unset: the local owner's Studio.
+  "studio.environment_file",
   "ui.topology_remote_seats",
   // The legacy web client's cap on simultaneously-live terminals. The daemon store
   // resolves it (SETTINGS_VALID_KEYS), so `rig config` must accept it too.
@@ -565,6 +592,7 @@ export const VALID_KEYS = [
   "policies.claude_compaction.message_inline",
   "policies.claude_compaction.message_file_path",
   "policies.claude_compaction.post_restore_audit_instruction",
+  "policies.claude_compaction.live_conversation_max_delay_minutes",
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on; twin of
@@ -617,6 +645,7 @@ export const VALID_KEYS = [
   // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs; CLI-settable twin,
   // lockstep with the daemon settings-store SETTINGS_VALID_KEYS.
   "retention.enabled",
+  "retention.recaps_keep",
   "retention.transitions_days",
   "retention.watchdog_days",
   // How long the daemon keeps usage samples; lockstep with the daemon twin.
@@ -631,6 +660,8 @@ export const VALID_KEYS = [
   // lockstep with the daemon twin.
   "retention.closed_content_days",
   "retention.closed_metadata_days",
+  // A completed send-log message's text goes N days after it was sent; 90 (default), 0 keeps it; lockstep with the daemon twin.
+  "retention.send_log_text_days",
   // Queue erasure's ledger file (JSON lines of erased ids and actions); empty keeps none; lockstep with the daemon twin.
   "retention.erasure_ledger",
   "stream.intake",
@@ -640,6 +671,7 @@ export const VALID_KEYS = [
   // S02 — standing-stuck-sweep cadence + unclaimed-obligation age; same lockstep.
   "queue.stuck_sweep_interval_seconds",
   "queue.stuck_sweep_unclaimed_age_minutes",
+  "queue.stuck_sweep_max_rows_per_pass",
   // S01 — wake-or-escalate ladder: retry cadence + cap, F1 window, F2 swap grace.
   "queue.wake_retry_interval_seconds",
   "queue.wake_retry_cap",
@@ -667,6 +699,9 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "daemon.seat_poll_interval_ms": { primary: "OPENRIG_SEAT_POLL_INTERVAL_MS" },
   "daemon.identity_poll_interval_ms": { primary: "OPENRIG_IDENTITY_POLL_INTERVAL_MS" },
   "daemon.start_readiness_wait_seconds": { primary: "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS" },
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: { primary: "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS" },
+  "daemon.allowed_hosts": { primary: "OPENRIG_ALLOWED_HOSTS" },
+  "daemon.allowed_origins": { primary: "OPENRIG_ALLOWED_ORIGINS" },
   "db.path": { primary: "OPENRIG_DB", legacy: "RIGGED_DB" },
   "transcripts.enabled": { primary: "OPENRIG_TRANSCRIPTS_ENABLED", legacy: "RIGGED_TRANSCRIPTS_ENABLED" },
   "transcripts.path": { primary: "OPENRIG_TRANSCRIPTS_PATH", legacy: "RIGGED_TRANSCRIPTS_PATH" },
@@ -684,6 +719,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "specs.builtins_visible": { primary: "OPENRIG_SPECS_BUILTINS_VISIBLE" },
   "skills.root": { primary: "OPENRIG_SKILLS_ROOT" },
   "skills.router_line.enabled": { primary: "OPENRIG_SKILLS_ROUTER_LINE_ENABLED" },
+  "skills.core_leave_out": { primary: "OPENRIG_SKILLS_CORE_LEAVE_OUT" },
   "onboarding.default_pack.enabled": { primary: "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED" },
   "launch.non_interruptive": { primary: "OPENRIG_LAUNCH_NON_INTERRUPTIVE" },
   "launch.codex_login_shell": { primary: "OPENRIG_LAUNCH_CODEX_LOGIN_SHELL" },
@@ -693,11 +729,13 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   // OPENRIG_PROGRESS_SCAN_ROOTS become the env override for the new
   // typed keys (no breaking change).
   "files.allowlist": { primary: "OPENRIG_FILES_ALLOWLIST" },
+  "files.studio_socket": { primary: "OPENRIG_FILES_STUDIO_SOCKET" },
   "progress.scan_roots": { primary: "OPENRIG_PROGRESS_SCAN_ROOTS" },
   "ui.preview.refresh_interval_seconds": { primary: "OPENRIG_UI_PREVIEW_REFRESH_INTERVAL_SECONDS" },
   "ui.preview.max_pins": { primary: "OPENRIG_UI_PREVIEW_MAX_PINS" },
   "ui.timezone": { primary: "OPENRIG_UI_TIMEZONE" },
   "ui.enabled": { primary: "OPENRIG_UI_ENABLED" },
+  "studio.environment_file": { primary: "OPENRIG_STUDIO_ENVIRONMENT_FILE" },
   "ui.topology_remote_seats": { primary: "OPENRIG_UI_TOPOLOGY_REMOTE_SEATS" },
   "ui.terminal.max_live_terminals": { primary: "OPENRIG_UI_TERMINAL_MAX_LIVE_TERMINALS" },
   "ui.preview.default_lines": { primary: "OPENRIG_UI_PREVIEW_DEFAULT_LINES" },
@@ -725,6 +763,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.claude_compaction.message_inline": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE" },
   "policies.claude_compaction.message_file_path": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH" },
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -765,6 +804,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "acp.to": { primary: "OPENRIG_ACP_TO" },
   // OPR.0.4.6.FS-1 W2 — retention knobs; net-new keys, OPENRIG_* primary only.
   "retention.enabled": { primary: "OPENRIG_RETENTION_ENABLED" },
+  "retention.recaps_keep": { primary: "OPENRIG_RETENTION_RECAPS_KEEP" },
   "retention.transitions_days": { primary: "OPENRIG_RETENTION_TRANSITIONS_DAYS" },
   "retention.watchdog_days": { primary: "OPENRIG_RETENTION_WATCHDOG_DAYS" },
   "retention.usage_samples_days": { primary: "OPENRIG_RETENTION_USAGE_SAMPLES_DAYS" },
@@ -774,12 +814,14 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "retention.events_days": { primary: "OPENRIG_RETENTION_EVENTS_DAYS" },
   "retention.closed_content_days": { primary: "OPENRIG_RETENTION_CLOSED_CONTENT_DAYS" },
   "retention.closed_metadata_days": { primary: "OPENRIG_RETENTION_CLOSED_METADATA_DAYS" },
+  "retention.send_log_text_days": { primary: "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS" },
   "retention.erasure_ledger": { primary: "OPENRIG_RETENTION_ERASURE_LEDGER" },
   "stream.intake": { primary: "OPENRIG_STREAM_INTAKE" },
   "retention.batch_size": { primary: "OPENRIG_RETENTION_BATCH_SIZE" },
   "queue.pickup_stall_threshold_minutes": { primary: "OPENRIG_QUEUE_PICKUP_STALL_THRESHOLD_MINUTES" },
   "queue.stuck_sweep_interval_seconds": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_INTERVAL_SECONDS" },
   "queue.stuck_sweep_unclaimed_age_minutes": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES" },
+  "queue.stuck_sweep_max_rows_per_pass": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_MAX_ROWS_PER_PASS" },
   "queue.wake_retry_interval_seconds": { primary: "OPENRIG_QUEUE_WAKE_RETRY_INTERVAL_SECONDS" },
   "queue.wake_retry_cap": { primary: "OPENRIG_QUEUE_WAKE_RETRY_CAP" },
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
@@ -801,6 +843,9 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "daemon.seat_poll_interval_ms": ["daemon", "seatPollIntervalMs"],
   "daemon.identity_poll_interval_ms": ["daemon", "identityPollIntervalMs"],
   "daemon.start_readiness_wait_seconds": ["daemon", "startReadinessWaitSeconds"],
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: ["daemon", "queueWaitMaxSeconds"],
+  "daemon.allowed_hosts": ["daemon", "allowedHosts"],
+  "daemon.allowed_origins": ["daemon", "allowedOrigins"],
   "db.path": ["db", "path"],
   "transcripts.enabled": ["transcripts", "enabled"],
   "transcripts.path": ["transcripts", "path"],
@@ -818,17 +863,20 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "specs.builtins_visible": ["specs", "builtinsVisible"],
   "skills.root": ["skills", "root"],
   "skills.router_line.enabled": ["skills", "routerLine", "enabled"],
+  "skills.core_leave_out": ["skills", "coreLeaveOut"],
   "onboarding.default_pack.enabled": ["onboarding", "defaultPack", "enabled"],
   "launch.non_interruptive": ["launch", "nonInterruptive"],
   "launch.codex_login_shell": ["launch", "codexLoginShell"],
   "health.context_pressure.warning_percent": ["health", "contextPressure", "warningPercent"],
   "health.context_pressure.critical_percent": ["health", "contextPressure", "criticalPercent"],
   "files.allowlist": ["files", "allowlist"],
+  "files.studio_socket": ["files", "studioSocket"],
   "progress.scan_roots": ["progress", "scanRoots"],
   "ui.preview.refresh_interval_seconds": ["ui", "preview", "refreshIntervalSeconds"],
   "ui.preview.max_pins": ["ui", "preview", "maxPins"],
   "ui.timezone": ["ui", "timezone"],
   "ui.enabled": ["ui", "enabled"],
+  "studio.environment_file": ["studio", "environmentFile"],
   "ui.topology_remote_seats": ["ui", "topologyRemoteSeats"],
   "ui.terminal.max_live_terminals": ["ui", "terminal", "maxLiveTerminals"],
   "ui.preview.default_lines": ["ui", "preview", "defaultLines"],
@@ -852,6 +900,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.claude_compaction.message_inline": ["policies", "claudeCompaction", "messageInline"],
   "policies.claude_compaction.message_file_path": ["policies", "claudeCompaction", "messageFilePath"],
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
+  "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -890,6 +939,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "decisions.template_dir": ["decisions", "templateDir"],
   "acp.to": ["acp", "to"],
   "retention.enabled": ["retention", "enabled"],
+  "retention.recaps_keep": ["retention", "recapsKeep"],
   "retention.transitions_days": ["retention", "transitionsDays"],
   "retention.watchdog_days": ["retention", "watchdogDays"],
   "retention.usage_samples_days": ["retention", "usageSamplesDays"],
@@ -899,12 +949,14 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "retention.events_days": ["retention", "eventsDays"],
   "retention.closed_content_days": ["retention", "closedContentDays"],
   "retention.closed_metadata_days": ["retention", "closedMetadataDays"],
+  "retention.send_log_text_days": ["retention", "sendLogTextDays"],
   "retention.erasure_ledger": ["retention", "erasureLedger"],
   "stream.intake": ["stream", "intake"],
   "retention.batch_size": ["retention", "batchSize"],
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
   "queue.stuck_sweep_interval_seconds": ["queue", "stuckSweepIntervalSeconds"],
   "queue.stuck_sweep_unclaimed_age_minutes": ["queue", "stuckSweepUnclaimedAgeMinutes"],
+  "queue.stuck_sweep_max_rows_per_pass": ["queue", "stuckSweepMaxRowsPerPass"],
   "queue.wake_retry_interval_seconds": ["queue", "wakeRetryIntervalSeconds"],
   "queue.wake_retry_cap": ["queue", "wakeRetryCap"],
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
@@ -1040,6 +1092,14 @@ function deriveLegacyWorkspaceDefault(key: ValidKey, workspaceRoot: string): str
   }
 }
 
+function matchesLegacyWorkspaceDefault(value: unknown, expected: string): boolean {
+  if (value === expected) return true;
+  if (process.platform !== "win32" || typeof value !== "string") return false;
+  if (normalize(value) === normalize(expected)) return true;
+  try { return realpathSync.native(value) === realpathSync.native(expected); }
+  catch { return false; }
+}
+
 const WORKSPACE_DERIVED_KEYS: ReadonlySet<ValidKey> = new Set([
   "workspace.slices_root",
   "workspace.steering_path",
@@ -1056,6 +1116,48 @@ function getDefaultValue(key: ValidKey, workspaceRoot: string): string | number 
     return deriveWorkspaceDefault(key, workspaceRoot);
   }
   return getNestedValue(DEFAULTS as unknown as Record<string, unknown>, KEY_TO_PATH[key]) as string | number | boolean;
+}
+
+const ALLOWED_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?$/;
+/**
+ * The daemon's two allowlists (twin of the daemon store's): comma lists in the daemon's own format. Its parsers drop an entry they
+ * can't use (a host with a port, an origin with a path), so a saved value names that entry instead. "" clears the list.
+ * daemon.allowed_hosts: host names or IP addresses, no port. daemon.allowed_origins: http(s)://host[:port] with no path, a bare host
+ * name (any scheme and port), or another scheme's exact origin. Returns the problem, or null.
+ */
+export function allowedListProblem(key: "daemon.allowed_hosts" | "daemon.allowed_origins", raw: string): string | null {
+  for (const item of raw.split(",")) {
+    const e = item.trim().toLowerCase();
+    if (!e) continue;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f\s]/.test(e)) return `Invalid value for ${key}: "${item.trim()}" has a space or a control character`;
+    const bare = (h: string) => ALLOWED_NAME.test(h) || isIP(h.replace(/^\[|\]$/g, "")) !== 0;
+    if (key === "daemon.allowed_hosts") {
+      if (!bare(e)) return `Invalid value for ${key}: "${item.trim()}" isn't a host name (give the name alone, with no port or scheme)`;
+      continue;
+    }
+    if (/^https?:\/\//.test(e)) {
+      let u: URL;
+      try { u = new URL(e); } catch { return `Invalid value for ${key}: "${item.trim()}" isn't an origin`; }
+      if (u.username || u.password || u.search || u.hash || (u.pathname !== "/" && u.pathname !== "")) return `Invalid value for ${key}: "${item.trim()}" must be an origin alone (no path, query or user)`;
+      if (!bare(u.hostname)) return `Invalid value for ${key}: "${item.trim()}" has no usable host name`;
+    } else if (!e.includes("://") && !bare(e)) {
+      return `Invalid value for ${key}: "${item.trim()}" isn't a host name or an origin`;
+    }
+  }
+  return null;
+}
+
+/**
+ * What a saved daemon.allowed_origins value holds that the browser boundary will ignore (twin of the daemon store's). The boundary
+ * reads an http(s) entry as written (scheme://host[:port], an optional trailing slash), not as URL parsing repairs it, so an entry
+ * such as "https:///me.ts.net" saves but never matches. Said at save, never refused or rewritten: it's a likely typo, not a
+ * reason to stop the save, since the list's other entries still apply and OPENRIG_ALLOWED_ORIGINS can replace the setting.
+ */
+export function ignoredOriginEntries(raw: string): string[] {
+  return raw.split(",").map((item) => item.trim())
+    .filter((item) => /^https?:\/\//i.test(item) && !/^https?:\/\/[^/?#]+\/?$/i.test(item))
+    .map((item) => `daemon.allowed_origins entry "${item}" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`);
 }
 
 function coerceValue(key: ValidKey, raw: string, workspaceRoot: string): string | number | boolean {
@@ -1088,6 +1190,14 @@ function positiveIntegerConstraint(key: string) {
   };
 }
 
+function nonNegativeIntegerConstraint(key: string) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for ${key}: must be a non-negative integer, got "${raw}"`);
+    }
+  };
+}
+
 function wakeHumanRungConstraint(raw: string): void {
   if (raw !== "always" && raw !== "explicit-only") {
     throw new Error(`Invalid value for queue.wake_human_rung: must be "always" or "explicit-only", got "${raw}"`);
@@ -1115,6 +1225,20 @@ function retryInteger(max: number) {
 }
 
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
+  "studio.environment_file": (raw) => {
+    // Require sign-in: the managed Studio's door settings. An absolute path, or "" for none (the ordinary local Studio).
+    if (raw.trim() && !isAbsolute(raw.trim())) throw new Error(`Invalid value for studio.environment_file: an absolute path, or "" for none, got "${raw}"`);
+  },
+  "skills.core_leave_out": (raw) => {
+    // Skill folder names, because the daemon moves those folders out of its vendored openrig-core copy.
+    const bad = raw.split(",").map((id) => id.trim()).filter((id) => id && !/^[a-z0-9][a-z0-9-]*$/.test(id));
+    if (bad.length) throw new Error(`Invalid value for skills.core_leave_out: comma-separated openrig-core skill names (e.g. digests), or "" for none; not a skill name: ${bad.join(", ")}`);
+  },
+  "retention.recaps_keep": (raw, value) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`Invalid value for retention.recaps_keep: must be an integer >= 0, got "${raw}"`);
+    }
+  },
   "transport.retry_base_ms": retryInteger(120_000),
   "transport.retry_cap_ms": retryInteger(120_000),
   "transport.retry_attempts": retryInteger(20),
@@ -1161,6 +1285,9 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for daemon.start_readiness_wait_seconds: must be a whole number of seconds in [1, 2147464], got "${raw}"`);
     }
   },
+  [QUEUE_WAIT_MAX_SECONDS_KEY]: validateQueueWaitCeiling,
+  "daemon.allowed_hosts": (raw) => { const p = allowedListProblem("daemon.allowed_hosts", raw); if (p) throw new Error(p); },
+  "daemon.allowed_origins": (raw) => { const p = allowedListProblem("daemon.allowed_origins", raw); if (p) throw new Error(p); },
   "runtime.readiness_timeout_seconds": (raw, coerced) => {
     if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 1 || coerced > 600) {
       throw new Error(`Invalid value for runtime.readiness_timeout_seconds: must be an integer in [1, 600], got "${raw}"`);
@@ -1259,6 +1386,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       );
     }
   },
+  "policies.claude_compaction.live_conversation_max_delay_minutes": (raw, coerced) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0 || coerced > 60) {
+      throw new Error(`Invalid value for policies.claude_compaction.live_conversation_max_delay_minutes: must be an integer in [0, 60] (0 is off), got "${raw}"`);
+    }
+  },
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim())) {
       throw new Error(
@@ -1351,6 +1483,14 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
       throw new Error(`Invalid value for retention.closed_metadata_days: must be an integer >= 0 (0 keeps the rows), got "${raw}"`);
     }
   },
+  "retention.send_log_text_days": (raw, coerced) => {
+    // A saved 1000000000000000000000 reads back from the file as the number 1e21, written "1e+21": the same whole number,
+    // so it's kept, never swapped for the 90-day default that would remove text this setting keeps.
+    const r = (raw ?? "").trim();
+    if (!(/^-?\d+$/.test(r) || r === String(coerced)) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for retention.send_log_text_days: must be an integer >= 0 (0 keeps the text), got "${raw}"`);
+    }
+  },
   // Empty (the default) keeps no erasure ledger; otherwise an absolute file path, kept outside the backed-up data.
   "retention.erasure_ledger": (raw) => {
     const value = (raw ?? "").trim();
@@ -1366,6 +1506,7 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "queue.pickup_stall_threshold_minutes": positiveIntegerConstraint("queue.pickup_stall_threshold_minutes"),
   "queue.stuck_sweep_interval_seconds": positiveIntegerConstraint("queue.stuck_sweep_interval_seconds"),
   "queue.stuck_sweep_unclaimed_age_minutes": positiveIntegerConstraint("queue.stuck_sweep_unclaimed_age_minutes"),
+  "queue.stuck_sweep_max_rows_per_pass": nonNegativeIntegerConstraint("queue.stuck_sweep_max_rows_per_pass"),
   // S01 — wake-or-escalate ladder knobs (same positive-integer contract).
   "queue.wake_retry_interval_seconds": positiveIntegerConstraint("queue.wake_retry_interval_seconds"),
   "queue.wake_retry_cap": positiveIntegerConstraint("queue.wake_retry_cap"),
@@ -1376,6 +1517,11 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "decisions.template_dir": (_raw, value) => {
     if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
       throw new Error("Invalid decisions.template_dir: use an absolute path, or an empty string for the shipped templates only");
+    }
+  },
+  "files.studio_socket": (_raw, value) => {
+    if (typeof value !== "string" || (value !== "" && (!isAbsolute(value) || value.includes("\0")))) {
+      throw new Error("Invalid files.studio_socket: use the absolute path of the Studio Files service's socket, or an empty string for none");
     }
   },
   // rig acp serve's receiver when --to isn't given: a team seat, member@rig, or empty for none.
@@ -1489,6 +1635,9 @@ export class ConfigStore {
         seatPollIntervalMs: v("daemon.seat_poll_interval_ms") as number,
         identityPollIntervalMs: v("daemon.identity_poll_interval_ms") as number,
         startReadinessWaitSeconds: v("daemon.start_readiness_wait_seconds") as number,
+        queueWaitMaxSeconds: Number(v(QUEUE_WAIT_MAX_SECONDS_KEY)),
+        allowedHosts: v("daemon.allowed_hosts") as string,
+        allowedOrigins: v("daemon.allowed_origins") as string,
       },
       host: {
         selected: v("host.selected") as string,
@@ -1523,6 +1672,7 @@ export class ConfigStore {
       skills: {
         root: v("skills.root") as string,
         routerLine: { enabled: v("skills.router_line.enabled") as boolean },
+        coreLeaveOut: v("skills.core_leave_out") as string,
       },
       onboarding: {
         defaultPack: {
@@ -1537,6 +1687,7 @@ export class ConfigStore {
       },
       files: {
         allowlist: v("files.allowlist") as string,
+        studioSocket: v("files.studio_socket") as string,
       },
       progress: {
         scanRoots: v("progress.scan_roots") as string,
@@ -1586,6 +1737,7 @@ export class ConfigStore {
           messageInline: v("policies.claude_compaction.message_inline") as string,
           messageFilePath: v("policies.claude_compaction.message_file_path") as string,
           postRestoreAuditInstruction: v("policies.claude_compaction.post_restore_audit_instruction") as string,
+          liveConversationMaxDelayMinutes: v("policies.claude_compaction.live_conversation_max_delay_minutes") as number,
         },
         seatScale: {
           enabled: v("policies.seat_scale.enabled") === true,
@@ -1639,6 +1791,7 @@ export class ConfigStore {
       acp: { to: v("acp.to") as string },
       retention: {
         enabled: v("retention.enabled") as boolean,
+        recapsKeep: Number(v("retention.recaps_keep")),
         transitionsDays: v("retention.transitions_days") as number,
         watchdogDays: v("retention.watchdog_days") as number,
         usageSamplesDays: v("retention.usage_samples_days") as number,
@@ -1648,6 +1801,7 @@ export class ConfigStore {
         eventsDays: v("retention.events_days") as number,
         closedContentDays: v("retention.closed_content_days") as number,
         closedMetadataDays: v("retention.closed_metadata_days") as number,
+        sendLogTextDays: v("retention.send_log_text_days") as number,
         erasureLedger: v("retention.erasure_ledger") as string,
         batchSize: v("retention.batch_size") as number,
       },
@@ -1655,6 +1809,7 @@ export class ConfigStore {
         pickupStallThresholdMinutes: v("queue.pickup_stall_threshold_minutes") as number,
         stuckSweepIntervalSeconds: v("queue.stuck_sweep_interval_seconds") as number,
         stuckSweepUnclaimedAgeMinutes: v("queue.stuck_sweep_unclaimed_age_minutes") as number,
+        stuckSweepMaxRowsPerPass: v("queue.stuck_sweep_max_rows_per_pass") as number,
         wakeRetryIntervalSeconds: v("queue.wake_retry_interval_seconds") as number,
         wakeRetryCap: v("queue.wake_retry_cap") as number,
         wakeUnconfirmedWindowMinutes: v("queue.wake_unconfirmed_window_minutes") as number,
@@ -1704,6 +1859,31 @@ export class ConfigStore {
     const fileConfig = this.readConfigFile();
     const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
     return this.resolveOne(key, fileConfig, workspaceRoot);
+  }
+
+  /**
+   * Read a validated file declaration without environment overrides or default
+   * substitution (#5009: resolveWithSource reports only the winning layer, so an
+   * env value can hide whether the file declared anything). Same file-branch
+   * validation as the resolver; paired-key cross-validation (context pressure)
+   * remains resolveWithSource's job.
+   */
+  resolveFileValue(key: string): string | number | boolean | undefined {
+    const removedMessage = removedContextSettingMessage(key);
+    if (removedMessage) throw new Error(removedMessage);
+    const feedHost = parseFeedHostSubscriptionKey(key);
+    if (feedHost) {
+      const fileVal = getNestedValue(this.readConfigFile(), ["feed", "subscriptions", feedHost.hostId, "enabled"]);
+      return typeof fileVal === "boolean" ? fileVal : undefined;
+    }
+    if (!isValidKey(key)) {
+      throw new Error(`Unknown config key "${key}". Valid keys: ${VALID_KEYS.join(", ")}`);
+    }
+    const fileConfig = this.readConfigFile();
+    // Same workspace-root derivation as resolveWithSource, so legacy-default
+    // detection in the file branch answers identically on both paths.
+    const workspaceRoot = this.resolveOne("workspace.root", fileConfig, DEFAULT_WORKSPACE_ROOT).value as string;
+    return this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
   }
 
   /** Resolve all valid keys with sources. Convenience for the UI. */
@@ -1773,6 +1953,10 @@ export class ConfigStore {
 
   private resolveOneUnpaired(key: ValidKey, fileConfig: Record<string, unknown>, workspaceRoot: string): ResolvedSetting {
     const defaultValue = getDefaultValue(key, workspaceRoot);
+    // These lists use environment presence at boot, including an empty value that clears the saved list.
+    const allowedListEnv = key === "daemon.allowed_hosts" || key === "daemon.allowed_origins"
+      ? process.env[ENV_MAP[key].primary] : undefined;
+    if (allowedListEnv !== undefined) return { value: allowedListEnv, source: "env", defaultValue };
     // 1. Environment variable — validate. On invalid env, drop the
     //    override and fall through to file/default (safer-failure than
     //    crashing or accepting a bad value). Warn so the operator sees
@@ -1789,18 +1973,29 @@ export class ConfigStore {
       }
     }
     // 2. Config file
+    const fileVal = this.resolveFileValueFromConfig(key, fileConfig, workspaceRoot);
+    if (fileVal !== undefined) return { value: fileVal, source: "file", defaultValue };
+    // 3. Default
+    return { value: defaultValue, source: "default", defaultValue };
+  }
+
+  private resolveFileValueFromConfig(
+    key: ValidKey,
+    fileConfig: Record<string, unknown>,
+    workspaceRoot: string,
+  ): string | number | boolean | undefined {
     const fileVal = getNestedValue(fileConfig, KEY_TO_PATH[key]);
     if (fileVal !== undefined && fileVal !== null && fileVal !== "") {
       const legacyDefault = deriveLegacyWorkspaceDefault(key, workspaceRoot);
-      if (legacyDefault !== null && fileVal === legacyDefault) {
-        return { value: defaultValue, source: "default", defaultValue };
+      if (legacyDefault !== null && matchesLegacyWorkspaceDefault(fileVal, legacyDefault)) {
+        return undefined;
       }
       // Validate the file-source value too. Hand-edited config.json with
       // a bad threshold (e.g. thresholdPercent: 0 or "80abc") falls back
       // to default rather than poisoning the trigger contract.
       try {
         validateTypedFileValue(key, fileVal as string | number | boolean);
-        return { value: fileVal as string | number | boolean, source: "file", defaultValue };
+        return fileVal as string | number | boolean;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         process.stderr.write(
@@ -1808,8 +2003,7 @@ export class ConfigStore {
         );
       }
     }
-    // 3. Default
-    return { value: defaultValue, source: "default", defaultValue };
+    return undefined;
   }
 
   get(key: string): string | number | boolean {

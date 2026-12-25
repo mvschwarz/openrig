@@ -4,12 +4,14 @@ import { physicalSessionName } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
 import os from "node:os";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
-import { declaredRuntimeHomes } from "./seat-runtime-home.js";
+import { seatRuntimeHomeBySession, type CodexObservationHome } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import type { ObservationPass } from "./process-observation-pass.js";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
+import { contextSampleOwnership } from "./context-sample-ownership.js";
 import {
   contextUsageDirectory,
   legacyContextUsageDirectory,
@@ -25,12 +27,11 @@ export interface ContextUsageStoreOpts {
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
-  // GHOST-STAGE (c-id): resolve the LIVE occupant's boot time (atom-B tenure) for a node, so a
-  // reading sampled BEFORE the current occupant booted (a prior generation) is rejected instead of
-  // driving the threshold. null = UNKNOWN → the gate is inert (note-2).
+  /** The running process's observed Codex home, separately from its next-launch selection. */
+  resolveCodexObservationHome?: (sessionName: string, pass?: ObservationPass) => Promise<CodexObservationHome>;
+  /** Legacy option retained for callers; ownership no longer follows timestamps. */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
-  /** #3044 C3: the LIVE occupant's generation for a node. A reading that recorded it is that occupant's own, whatever
-   *  its time: a recovered successor sampled before the commit registered it. null = UNKNOWN → the time gate decides. */
+  /** Resolve the current writer generation; defaults to the session registry. */
   resolveOccupantGeneration?: (nodeId: string) => string | null;
 }
 
@@ -43,6 +44,8 @@ interface SidecarRaw {
     total_output_tokens?: number;
     current_usage?: unknown;
   };
+  /** The Claude Code version the status line reported; absent on samples from older collectors. */
+  claude_version?: string | null;
   configured_budget_tokens?: number | null;
   session_id?: string;
   session_name?: string;
@@ -71,6 +74,7 @@ interface ContextUsageRow {
   total_output_tokens: number | null;
   current_usage: string | null;
   configured_budget_tokens: number | null;
+  compaction_used_percentage: number | null;
   transcript_path: string | null;
   sampled_at: string | null;
   occupant_generation?: string | null;
@@ -100,45 +104,52 @@ interface CodexTokenCountEvent {
   };
 }
 
+/** Minimum interval between sweeps of idle Codex state readers. */
+const CODEX_STATE_PATHS_TTL_MS = 5_000;
+/** A kept connection nobody has read for this long is closed by a later thread lookup, even when its selected home
+ *  has no database left. The sweep runs at most once per CODEX_STATE_PATHS_TTL_MS. With no later lookup, unused
+ *  connections stay open until the process exits. Running seats retain readers; stopped-seat observations use
+ *  short-lived reads and release the seat's earlier claims. */
+const CODEX_STATE_READER_IDLE_MS = 120_000;
+interface CodexStateReader {
+  dev: number;
+  ino: number;
+  db: Database.Database;
+  select: Database.Statement;
+  used: number;
+  sessions: Set<string>;
+}
+type CodexReaderUse = { kind: "cached"; session?: string } | { kind: "short-lived" };
+
 export class ContextUsageStore {
   readonly db: Database.Database;
   private stateDir: string;
   private codexHomeDir: string | null;
   private codexHome?: string;
+  private readonly resolveCodexObservationHome?: ContextUsageStoreOpts["resolveCodexObservationHome"];
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
-  private readonly resolveOccupantBootAt?: (nodeId: string) => string | null;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
+  /** Readonly connections to Codex state databases, kept across reads. The context monitor looks up every Codex
+   *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
+   *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
+  private readonly codexStateReaders = new Map<string, CodexStateReader>();
+  /** When idle kept connections were last looked for (at most once per CODEX_STATE_PATHS_TTL_MS). */
+  private codexStateSweptAt = 0;
   constructor(db: Database.Database, opts: ContextUsageStoreOpts) {
     this.db = db;
     this.runnerObservations = opts.runnerObservations;
     this.stateDir = opts.stateDir;
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
-    this.resolveOccupantBootAt = opts.resolveOccupantBootAt;
+    this.resolveCodexObservationHome = opts.resolveCodexObservationHome;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
   }
 
-  /**
-   * GHOST-STAGE (c-id): is this reading from a generation PRIOR to the node's live occupant?
-   * A reading sampled strictly before the current occupant booted belongs to a retired tenure
-   * (the frozen-88% specimen in the mixed-gen window after handover, where the name is reused so
-   * session_mismatch cannot catch it). Returns false when boot time is UNKNOWN or the reading has
-   * no sampled_at — the gate is inert (note-2: never treat unknown as stale), leaving
-   * session_mismatch + freshness as the remaining guards. boot_at is SQLite datetime('now') (UTC,
-   * no zone marker), so it is parsed as UTC; a bare Date.parse would read it as local time.
-   * #3044 C3: a reading recorded with the live occupant's generation is its own, so the time doesn't apply.
-   */
-  private isPriorGenerationReading(nodeId: string, row: ContextUsageRow): boolean {
-    if (row.occupant_generation && row.occupant_generation === this.resolveOccupantGeneration?.(nodeId)) return false;
-    const sampledAt = row.sampled_at;
-    if (!sampledAt) return false;
-    const bootAt = this.resolveOccupantBootAt?.(nodeId) ?? null;
-    if (!bootAt) return false;
-    const sampled = Date.parse(sampledAt);
-    const boot = parseSqliteUtcMs(bootAt);
-    if (Number.isNaN(sampled) || Number.isNaN(boot)) return false;
-    return sampled < boot;
+  private ownershipReason(nodeId: string, identity: { sessionId?: string | null; sessionName?: string | null; occupantGeneration?: string | null }): ContextUnknownReason | null {
+    const owner = contextSampleOwnership(this.db, nodeId, identity, undefined, this.resolveOccupantGeneration);
+    return owner === "current" ? null : owner === "foreign_generation" ? "stale_generation"
+      : owner === "foreign_session" ? "session_mismatch" : "ownership_unknown";
   }
 
   /** Get the sidecar file path for a session. */
@@ -201,10 +212,14 @@ export class ContextUsageStore {
 
   /** Read the latest Codex token_count event for a thread and normalize it. */
   readCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }): ContextUsage {
+    return this.readCodexInHome(input, seatRuntimeHomeBySession(this.db, input.sessionName, "codex"));
+  }
+
+  private readCodexInHome(input: { threadId: string | null | undefined; sessionName: string }, home?: string,
+    use: CodexReaderUse = { kind: "cached", session: input.sessionName }): ContextUsage {
     const threadId = input.threadId?.trim();
     if (!threadId) return this.unknownUsage("no_data");
-
-    const thread = this.readCodexThread(threadId);
+    const thread = this.readCodexThread(threadId, home, use);
     if (!thread?.rollout_path) return this.unknownUsage("no_data");
 
     const tokenEvent = this.readLatestCodexTokenCount(thread.rollout_path);
@@ -216,6 +231,27 @@ export class ContextUsageStore {
       threadId,
       transcriptPath: thread.rollout_path,
     });
+  }
+
+  /** Live callers resolve the running home before reading; explicit/historical reads stay synchronous. */
+  async readObservedCodexAndNormalize(input: { threadId: string | null | undefined; sessionName: string }, pass?: ObservationPass): Promise<ContextUsage> {
+    this.sweepCodexStateReaders();
+    if (!input.threadId?.trim()) return this.unknownUsage("no_data");
+    if (!this.resolveCodexObservationHome) return this.readCodexAndNormalize(input);
+    const selected = await this.resolveCodexObservationHome(input.sessionName, pass);
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(input.sessionName);
+    return selected.kind === "unknown" ? this.unknownUsage("no_data") : this.readCodexInHome(input, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: input.sessionName });
+  }
+
+  async readObservedCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): Promise<string | null> {
+    this.sweepCodexStateReaders();
+    if (!threadId) return null;
+    if (!this.resolveCodexObservationHome) return this.readCodexTranscriptPathForSession(threadId, sessionName);
+    const selected = await this.resolveCodexObservationHome(sessionName);
+    if (selected.kind !== "home") this.releaseCodexSessionReaders(sessionName);
+    return selected.kind === "unknown" ? null : this.readCodexThread(threadId, selected.home,
+      selected.kind === "stopped" ? { kind: "short-lived" } : { kind: "cached", session: sessionName })?.rollout_path ?? null;
   }
 
   /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
@@ -273,6 +309,13 @@ export class ContextUsageStore {
     return this.readCodexThread(threadId, codexHome)?.rollout_path ?? null;
   }
 
+  /** Read the recorded seat's transcript in its effective home, even before its first token count.
+   *  A copied thread UUID in another seat's home is not evidence for this session. */
+  readCodexTranscriptPathForSession(threadId: string | null | undefined, sessionName: string): string | null {
+    if (!threadId) return null;
+    return this.readCodexThread(threadId, seatRuntimeHomeBySession(this.db, sessionName, "codex"), { kind: "cached", session: sessionName })?.rollout_path ?? null;
+  }
+
   /** Normalize raw sidecar data into a ContextUsage record. */
   normalizeSample(raw: SidecarRaw | null): ContextUsage {
     if (!raw) {
@@ -280,6 +323,12 @@ export class ContextUsageStore {
     }
 
     const cw = raw.context_window;
+    // OMP's extension writes this sidecar from its own accounting; its percentage is not Claude's.
+    const compactionRelative = raw.source !== "omp_extension" && countsAgainstCompactWindow(raw.claude_version);
+    // `usedPercentage` is always of the full model window. Where Claude's own figure is not, derive it from the tokens;
+    // without them only that value is unknown, never the compaction figure under the wrong name. The sample stays
+    // known, so compaction and context states still have Claude's figure.
+    const fullWindow = compactionRelative ? fullWindowPercentage(cw?.total_input_tokens, cw?.context_window_size) : null;
     if (!cw || typeof cw.used_percentage !== "number") {
       // Still unknown, but the conversation the sidecar names is kept: the first sample after a /clear can carry no
       // percentage yet, and a held compaction for the previous conversation must see that it changed (#2682). The
@@ -290,6 +339,9 @@ export class ContextUsageStore {
         ...this.unknownUsage("parse_error"),
         sessionId,
         sessionName: sessionId !== null && typeof raw.session_name === "string" ? raw.session_name : null,
+        occupantGeneration: typeof raw.occupant_generation === "string" ? raw.occupant_generation : null,
+        transcriptPath: typeof raw.transcript_path === "string" ? raw.transcript_path : null,
+        sampledAt: typeof raw.sampled_at === "string" ? raw.sampled_at : null,
       };
     }
 
@@ -301,8 +353,9 @@ export class ContextUsageStore {
       reason: null,
       // An OMP seat's extension writes this same sidecar from OMP's own context accounting, and says so.
       source: raw.source === "omp_extension" ? "omp_extension_json" : "claude_statusline_json",
-      usedPercentage: cw.used_percentage ?? null,
-      remainingPercentage: cw.remaining_percentage ?? null,
+      usedPercentage: compactionRelative ? fullWindow : cw.used_percentage,
+      remainingPercentage: !compactionRelative ? cw.remaining_percentage ?? null : fullWindow !== null ? 100 - fullWindow : null,
+      compactionUsedPercentage: compactionRelative ? cw.used_percentage : null,
       contextWindowSize: cw.context_window_size ?? null,
       totalInputTokens: cw.total_input_tokens ?? null,
       totalOutputTokens: cw.total_output_tokens ?? null,
@@ -363,15 +416,31 @@ export class ContextUsageStore {
     };
   }
 
-  /** Persist a context usage record for a node. Upserts. */
-  persist(nodeId: string, usage: ContextUsage): void {
+  /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895).
+   * Returns the input object when accepted, a fallback object when rejected; only accepted observations belong in history. */
+  persist(nodeId: string, usage: ContextUsage): ContextUsage {
+    // Historical compaction readings keep their own generation pairing, even for a retired writer.
+    settleClaudeCompactionAfter(this.db, nodeId, usage);
+    if (usage.availability === "known" || usage.sessionId || usage.occupantGeneration) {
+      const reason = this.ownershipReason(nodeId, usage);
+      if (reason) {
+        // A leftover writer must not erase the last owned sample, high or low. Consumers of this poll
+        // receive that same accepted observation instead of continuing with the rejected raw reading.
+        const current = this.db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY rowid DESC LIMIT 1")
+          .get(nodeId) as { session_name: string } | undefined;
+        const previous = this.getForNode(nodeId, current?.session_name ?? null);
+        if (previous.availability === "known" || previous.sessionId || previous.occupantGeneration) return previous;
+        // Unknown current state must not carry the rejected conversation into pending compaction or resume reads.
+        usage = { ...this.unknownUsage(reason), source: usage.source };
+      }
+    }
     this.db.prepare(`
       INSERT INTO context_usage (
         node_id, session_id, session_name, availability, reason, source,
         used_percentage, remaining_percentage, context_window_size,
         total_input_tokens, total_output_tokens, current_usage,
-        transcript_path, sampled_at, occupant_generation, configured_budget_tokens, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        transcript_path, sampled_at, occupant_generation, configured_budget_tokens, compaction_used_percentage, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(node_id) DO UPDATE SET
         session_id = excluded.session_id,
         session_name = excluded.session_name,
@@ -388,7 +457,26 @@ export class ContextUsageStore {
         sampled_at = excluded.sampled_at,
         occupant_generation = excluded.occupant_generation,
         configured_budget_tokens = excluded.configured_budget_tokens,
+        compaction_used_percentage = excluded.compaction_used_percentage,
         updated_at = datetime('now')
+      -- #3895: a reading identical to the stored one changes no row, so the poll appends nothing to the WAL from the
+      -- event loop. Only updated_at would have moved, and nothing reads it (sampled_at is the reading's own time).
+      WHERE NOT (
+          context_usage.session_id IS excluded.session_id AND
+          context_usage.session_name IS excluded.session_name AND
+          context_usage.availability IS excluded.availability AND
+          context_usage.reason IS excluded.reason AND
+          context_usage.source IS excluded.source AND
+          context_usage.used_percentage IS excluded.used_percentage AND
+          context_usage.remaining_percentage IS excluded.remaining_percentage AND
+          context_usage.context_window_size IS excluded.context_window_size AND
+          context_usage.total_input_tokens IS excluded.total_input_tokens AND
+          context_usage.total_output_tokens IS excluded.total_output_tokens AND
+          context_usage.current_usage IS excluded.current_usage AND
+          context_usage.transcript_path IS excluded.transcript_path AND
+          context_usage.sampled_at IS excluded.sampled_at AND
+          context_usage.occupant_generation IS excluded.occupant_generation AND
+          context_usage.configured_budget_tokens IS excluded.configured_budget_tokens)
     `).run(
       nodeId,
       usage.sessionId,
@@ -406,9 +494,9 @@ export class ContextUsageStore {
       usage.sampledAt,
       usage.occupantGeneration ?? null,
       usage.configuredBudget?.tokens ?? null,
+      usage.compactionUsedPercentage ?? null,
     );
-    // #4219: the first context reading after an observed compaction settles its `tokens_after`.
-    settleClaudeCompactionAfter(this.db, nodeId, usage);
+    return usage;
   }
 
   /** Accepted runner events own current facts. The context table cannot revive a prior run or omitted component. */
@@ -453,11 +541,10 @@ export class ContextUsageStore {
       return this.unknownUsage("session_mismatch");
     }
 
-    // GHOST-STAGE (c-id): generation guard. Under handover the name is REUSED, so session_mismatch
-    // passes while the table still holds the retiree's pre-boot reading (the mixed-gen window).
-    // Reject readings from before the live occupant booted → insufficient-data, evaluate current-gen only.
-    if (this.isPriorGenerationReading(nodeId, row)) {
-      return this.unknownUsage("stale_generation");
+    if (row.availability === "known" || row.session_id || row.occupant_generation) {
+      const reason = this.ownershipReason(nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+        occupantGeneration: row.occupant_generation });
+      if (reason) return this.unknownUsage(reason);
     }
 
     return this.rowToUsage(row);
@@ -497,10 +584,10 @@ export class ContextUsageStore {
         continue;
       }
 
-      // GHOST-STAGE (c-id): generation guard — see getForNode. Reject pre-boot (prior-gen) readings.
-      if (this.isPriorGenerationReading(entry.nodeId, row)) {
-        result.set(entry.nodeId, this.unknownUsage("stale_generation"));
-        continue;
+      if (row.availability === "known" || row.session_id || row.occupant_generation) {
+        const reason = this.ownershipReason(entry.nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+          occupantGeneration: row.occupant_generation });
+        if (reason) { result.set(entry.nodeId, this.unknownUsage(reason)); continue; }
       }
 
       result.set(entry.nodeId, this.rowToUsage(row));
@@ -554,8 +641,10 @@ export class ContextUsageStore {
       currentUsage: row.current_usage,
       configuredBudget: row.source === "claude_statusline_json"
         ? configuredBudget(row.configured_budget_tokens, row.context_window_size, row.current_usage) : null,
+      compactionUsedPercentage: row.compaction_used_percentage,
       transcriptPath: row.transcript_path,
       sessionId: row.session_id,
+      occupantGeneration: row.occupant_generation ?? null,
       sessionName: row.session_name,
       sampledAt: row.sampled_at,
       fresh,
@@ -572,81 +661,222 @@ export class ContextUsageStore {
     }
   }
 
-  private readCodexThread(threadId: string, codexHome?: string): CodexThreadRow | null {
-    // A qualified seat read is confined to the same home as its PID/start-time evidence.
-    // Unqualified telemetry readers keep their existing multi-home discovery.
-    const paths = codexHome ? resolveCodexDbPaths("", "state", undefined, codexHome) : this.resolveCodexStateDbPaths();
+  private readCodexThread(threadId: string, codexHome?: string, use: CodexReaderUse = { kind: "cached" }): CodexThreadRow | null {
+    // A known seat supplies its own home. Without seat evidence, only the daemon's default is searched;
+    // unrelated declarations (including stopped seats) must not open and keep private databases.
+    const selected = codexHome ?? this.codexHome;
+    const paths = selected || this.codexHomeDir
+      ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, selected)
+      : [];
+    if (use.kind === "cached" && use.session) this.releaseCodexSessionReaders(use.session, new Set(paths));
+    return this.findCodexThread(threadId, paths, use);
+  }
+
+  private findCodexThread(threadId: string, paths: string[], use: CodexReaderUse): CodexThreadRow | null {
+    this.sweepCodexStateReaders();
     for (const dbPath of paths) {
-      try {
-        const codexDb = new Database(dbPath, { readonly: true });
+      if (use.kind === "short-lived") {
+        let db: Database.Database | undefined;
         try {
-          const row = codexDb.prepare(
-            "SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1",
-          ).get(threadId) as CodexThreadRow | undefined;
+          db = new Database(dbPath, { readonly: true });
+          const row = db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1").get(threadId) as CodexThreadRow | undefined;
           if (row?.rollout_path) return row;
-        } finally {
-          codexDb.close();
-        }
-      } catch {
+        } catch { /* A missing or unreadable historical database is no reading. */ }
+        finally { db?.close(); }
         continue;
+      }
+      const reader = this.codexStateReader(dbPath, use.session);
+      if (!reader) continue;
+      try {
+        const row = reader.select.get(threadId) as CodexThreadRow | undefined;
+        if (row?.rollout_path) return row;
+      } catch {
+        this.dropCodexStateReader(dbPath);
       }
     }
     return null;
   }
 
-  private resolveCodexStateDbPaths(): string[] {
-    const daemon = this.codexHome || this.codexHomeDir ? resolveCodexDbPaths(this.codexHomeDir ?? "", "state", undefined, this.codexHome) : [];
-    // Unqualified telemetry discovery searches declared homes after the daemon's.
-    // Qualified native-identity reads supply one explicit home instead (copies may share a UUID).
-    const seats = declaredRuntimeHomes(this.db, "codex").flatMap(home => resolveCodexDbPaths("", "state", undefined, home));
-    return [...new Set([...daemon, ...seats])];
+  /** A stopped/unknown seat releases its claim without evicting readers another running seat still uses. */
+  private releaseCodexSessionReaders(session: string, keep = new Set<string>()): void {
+    for (const [path, reader] of this.codexStateReaders) {
+      if (!keep.has(path) && reader.sessions.delete(session) && reader.sessions.size === 0) this.dropCodexStateReader(path);
+    }
   }
 
-  private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
-    let content: string;
+  private sweepCodexStateReaders(): void {
+    const now = Date.now();
+    if (now - this.codexStateSweptAt >= CODEX_STATE_PATHS_TTL_MS || now < this.codexStateSweptAt) {
+      this.codexStateSweptAt = now;
+      for (const [path, kept] of this.codexStateReaders) if (now - kept.used > CODEX_STATE_READER_IDLE_MS) this.dropCodexStateReader(path);
+    }
+  }
+
+  private codexStateReader(dbPath: string, session?: string): CodexStateReader | null {
+    const now = Date.now();
+    let file: { dev: number; ino: number };
     try {
-      content = this.readTail(rolloutPath, 4_000_000);
+      file = statSync(dbPath);
+    } catch {
+      this.dropCodexStateReader(dbPath);
+      return null;
+    }
+    const kept = this.codexStateReaders.get(dbPath);
+    if (kept && kept.dev === file.dev && kept.ino === file.ino) {
+      kept.used = now;
+      if (session) kept.sessions.add(session);
+      return kept;
+    }
+    this.dropCodexStateReader(dbPath);
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const reader = { dev: file.dev, ino: file.ino, db, select: db.prepare("SELECT id, rollout_path FROM threads WHERE id = ? LIMIT 1"), used: now,
+          sessions: new Set(session ? [session] : []) };
+        this.codexStateReaders.set(dbPath, reader);
+        return reader;
+      } catch {
+        db.close();
+        return null;
+      }
     } catch {
       return null;
     }
-
-    const lines = content.trimEnd().split("\n").reverse();
-    for (const line of lines) {
-      if (!line.includes("\"token_count\"")) continue;
-      try {
-        const parsed = JSON.parse(line) as CodexTokenCountEvent;
-        if (parsed.payload?.type === "token_count") {
-          // Native Codex also writes quota-only updates under token_count.
-          // They carry no context measurement and must not replace its timestamp.
-          if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
-          return parsed;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    return null;
   }
 
-  private readTail(filePath: string, maxBytes: number): string {
-    const stat = statSync(filePath);
-    const start = Math.max(0, stat.size - maxBytes);
-    const length = stat.size - start;
-    const fd = openSync(filePath, "r");
+  private dropCodexStateReader(dbPath: string): void {
+    const kept = this.codexStateReaders.get(dbPath);
+    if (!kept) return;
+    this.codexStateReaders.delete(dbPath);
+    try { kept.db.close(); } catch { /* Already closed. */ }
+  }
+
+  /** The newest token_count with a context measurement in the rollout's last CODEX_TOKEN_TAIL_BYTES. The context
+   *  monitor reads it for every Codex seat on every poll, synchronously, and it is nearly always among the last lines:
+   *  the read starts with a short tail and widens it fourfold until it finds one or covers the whole tail, so a seat
+   *  costs a short read instead of decoding megabytes. Each window's answer is the whole tail's: every line after the
+   *  one found lies inside the window, and a narrower window's first line, which may be cut, is never used. */
+  private readLatestCodexTokenCount(rolloutPath: string): CodexTokenCountEvent | null {
+    // Any failure to open, read or close the rollout is no reading (null), as it was when the tail was read in one call:
+    // the close is inside this catch, so a close that fails after a good read still gives null.
     try {
-      const buffer = Buffer.alloc(length);
-      readSync(fd, buffer, 0, length, start);
-      return buffer.toString("utf-8");
-    } finally {
-      closeSync(fd);
+      const fd = openSync(rolloutPath, "r");
+      try {
+        const size = fstatSync(fd).size;
+        for (let window = Math.min(CODEX_TOKEN_FIRST_WINDOW_BYTES, CODEX_TOKEN_TAIL_BYTES); ; window = Math.min(CODEX_TOKEN_TAIL_BYTES, window * 4)) {
+          const start = Math.max(0, size - window);
+          const buffer = Buffer.alloc(size - start);
+          readSync(fd, buffer, 0, buffer.length, start);
+          const whole = start === 0 || window >= CODEX_TOKEN_TAIL_BYTES;
+          // The whole tail keeps its first line, as this read always did.
+          const found = latestCodexTokenCountIn(buffer, !whole);
+          if (found || whole) return found;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return null;
     }
   }
+}
+
+/** The tail a Codex token read covers, and the first, short window it tries. */
+const CODEX_TOKEN_TAIL_BYTES = 4_000_000;
+const CODEX_TOKEN_FIRST_WINDOW_BYTES = 64 * 1024;
+
+const TOKEN_COUNT_MARKER = Buffer.from("\"token_count\"");
+
+/** latestCodexTokenCount over a rollout window's bytes, decoding only the lines that name token_count: a window is mostly
+ *  other events (tool output, messages), and decoding all of it on every poll is the cost. Lines end at a newline byte,
+ *  which UTF-8 never uses inside a character, so each line decodes as it would from the whole window. `skipFirst` drops
+ *  the window's first line, which a read that starts inside the file may have cut. */
+function latestCodexTokenCountIn(buffer: Buffer, skipFirst: boolean): CodexTokenCountEvent | null {
+  const firstEnd = skipFirst ? buffer.indexOf(0x0a) : -1;
+  if (skipFirst && firstEnd < 0) return null;
+  let newest = true;
+  for (let at = buffer.lastIndexOf(TOKEN_COUNT_MARKER); at >= 0;) {
+    const lineStart = buffer.lastIndexOf(0x0a, at) + 1;
+    if (skipFirst && lineStart <= firstEnd) break;
+    const newline = buffer.indexOf(0x0a, at);
+    let line = buffer.toString("utf-8", lineStart, newline < 0 ? buffer.length : newline);
+    // The whole-window read trimmed the window's end (trimEnd: every Unicode space and line end) before splitting it, so
+    // the last line with any content lost its trailing spaces. Only the newest marked line can be that line.
+    if (newest && onlySpacesAfter(buffer, newline)) line = line.trimEnd();
+    newest = false;
+    const found = latestCodexTokenCount([line]);
+    if (found) return found;
+    if (lineStart === 0) break;
+    at = buffer.lastIndexOf(TOKEN_COUNT_MARKER, lineStart - 1);
+  }
+  return null;
+}
+
+/** Whether everything after `newline` (a line end's index, or -1 for none) is what String.prototype.trim removes. Bytes
+ *  are checked first: any ASCII byte other than a space or control space ends the check without decoding. */
+function onlySpacesAfter(buffer: Buffer, newline: number): boolean {
+  if (newline < 0) return true;
+  let ascii = true;
+  for (let i = newline + 1; i < buffer.length; i++) {
+    const byte = buffer[i]!;
+    if (byte === 0x20 || (byte >= 0x09 && byte <= 0x0d)) continue;
+    if (byte < 0x80) return false;
+    ascii = false;
+  }
+  return ascii || buffer.toString("utf-8", newline + 1).trim() === "";
+}
+
+/** The newest token_count line, of these rollout lines in file order, that carries a context measurement. */
+function latestCodexTokenCount(lines: string[]): CodexTokenCountEvent | null {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!;
+    if (!line.includes("\"token_count\"")) continue;
+    try {
+      const parsed = JSON.parse(line) as CodexTokenCountEvent;
+      if (parsed.payload?.type === "token_count") {
+        // Native Codex also writes quota-only updates under token_count.
+        // They carry no context measurement and must not replace its timestamp.
+        if (parsed.payload.info == null && parsed.payload.rate_limits != null) continue;
+        return parsed;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 function clampPercentage(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, value));
+}
+
+/** The percentage that predicts losing context, for compaction and context states: Claude's own compaction figure
+ *  where the sample carries one, else the full-window one. */
+export function compactionBasisPercentage(usage: Pick<ContextUsage, "usedPercentage" | "compactionUsedPercentage">): number | null {
+  return usage.compactionUsedPercentage ?? usage.usedPercentage;
+}
+
+/** Whether a sample can be read as a full-window measurement. A known sample carrying only Claude's compaction figure
+ *  cannot, so it neither raises nor clears a full-window finding. */
+export function hasFullWindowReading(usage: Pick<ContextUsage, "availability" | "usedPercentage" | "compactionUsedPercentage">): boolean {
+  return usage.availability === "known" && (usage.usedPercentage !== null || usage.compactionUsedPercentage == null);
+}
+
+/** From Claude Code 2.1.336 the status line's `used_percentage` counts against the auto-compact window (the full
+ *  window when auto-compact is off); before that, and when the version is unreadable, against the full window. */
+function countsAgainstCompactWindow(version: string | null | undefined): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof version === "string" ? version : "");
+  if (!match) return false;
+  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 336)));
+}
+
+/** `total_input_tokens` as a whole percentage of the model's full window; null when either is unreadable. */
+function fullWindowPercentage(tokens: number | undefined, window: number | undefined): number | null {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0
+    || typeof window !== "number" || !Number.isFinite(window) || window <= 0) return null;
+  return clampPercentage(Math.round((tokens / window) * 100));
 }
 
 function safeHomeDir(): string | null {

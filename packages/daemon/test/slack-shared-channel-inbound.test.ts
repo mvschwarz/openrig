@@ -1,10 +1,10 @@
 // Test-only: the real inbound router, sender admission, queue ports, reply resolver and write contract over migrated
 // SQLite, with a real gateway home (person fragments plus the participant file). Slack itself isn't involved.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -37,7 +37,7 @@ async function fixture({ person = true } = {}) {
   expect(setSharedChannel("acme-customers", { displayName: "Acme customers", organization: "acme", groups: ["support"], policy: "Customers of Acme.",
     channel: { connector: "slack", connectorRef: "primary", secretsRef: "vault://slack/bot", channelId: "CACME" } }, {}, home).ok).toBe(true);
 
-  const db = new Database(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
+  const db = createDb(join(home, "queue.sqlite")); migrate(db, ALL_MIGRATIONS); const bus = new EventBus(db);
   const registry = () => loadHumanRegistry(home);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: registry, sharedChannels: () => sharedChannelAddresses(home),
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });

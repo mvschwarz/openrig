@@ -26,14 +26,24 @@ import type { BootstrapOrchestrator } from "./bootstrap-orchestrator.js";
 import type { EventBus } from "./event-bus.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { KernelBootTracker } from "./kernel-boot-tracker.js";
+import { probeInterruptedKernelRestore, restorableSeats, type InterruptedKernelRestore } from "./kernel-restore-recovery.js";
+import type { SessionProbe } from "../adapters/tmux.js";
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
+import { readPlatformEnv } from "./platform-env.js";
+import { resolveWindowsProviderCommand } from "./windows-provider-command.js";
+import { prepareWindowsJobProcess } from "./windows-job-process.js";
+import { startedFromClaudeCode } from "./parent-session-env.js";
 
-export type RuntimeAuthStatus = "ok" | "unavailable";
+/** "unconfirmed": the sign-in check couldn't decide, so the runtime still starts and its sign-in is reported as not
+ *  confirmed. Only "unavailable" (not installed, or a signed-out answer that can be trusted) keeps it out. */
+export type RuntimeAuthStatus = "ok" | "unconfirmed" | "unavailable";
 
 export interface RuntimeProbeResult {
   claudeCode: RuntimeAuthStatus;
   codex: RuntimeAuthStatus;
+  /** Why Claude's sign-in is unconfirmed, when it is. */
+  claudeCodeNote?: string;
 }
 
 export interface KernelBootDeps {
@@ -64,7 +74,8 @@ export interface KernelBootDeps {
   /** Restore the existing kernel rig the way `rig up kernel --existing` does. Called only for a
    *  kernel a reboot or crash left down (see `classifyManagedKernel`); resolves to the errors that
    *  kept it from restoring, if any. Without it, an existing kernel is skipped as before. */
-  restoreLostKernel?: (rigId: string) => Promise<{ errors: string[] }>;
+  restoreLostKernel?: (rigId: string, interrupted?: InterruptedKernelRestore) => Promise<{ errors: string[] }>;
+  probeKernelSession?: (name: string) => Promise<SessionProbe>;
   /** The sessions this start's reconcile marked detached. Only a kernel it found down is restored; one already detached
    *  before this start stays down. */
   detachedAtStart?: ReadonlySet<string>;
@@ -111,30 +122,60 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
   // the builtin path stays out of the way.
   if (kernelAlreadyManaged(deps.rigRepo)) {
     const managed = classifyManagedKernel(deps.rigRepo, deps.sessionRegistry, deps.detachedAtStart);
+    let interruptedDetail: string | undefined;
     if (managed.kind === "lost" && deps.restoreLostKernel) {
       // Startup reconcile found none of its seats running and marked them detached: a reboot or
       // crash took it down, not `rig down` (which marks them exited). Bring it back as it was.
       log("info", "kernel-boot: kernel rig was lost (all seats detached); restoring it");
-      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true });
+      const signInUnconfirmed = await restoredClaudeSignIn(deps, managed.rigId, log);
+      tracker.startBooting(recordedVariant, deps.restoreLostKernel(managed.rigId), managed.seats, { existingRestore: true, signInUnconfirmed });
       return tracker;
     }
-    log("info", `kernel-boot: kernel rig already managed (${managed.kind}); skipping builtin boot`);
+    if ((managed.kind === "unknown" || managed.kind === "stale" || managed.kind === "live") && kernels.length === 1
+      && deps.restoreLostKernel && deps.probeKernelSession) {
+      const rigId = kernels[0]!.id;
+      const interrupted = await probeInterruptedKernelRestore(deps.eventBus.db, deps.rigRepo, deps.sessionRegistry,
+        rigId, deps.probeKernelSession);
+      if (interrupted.kind === "ready" && managed.kind !== "live") {
+        const seats = deps.rigRepo.getRig(rigId)?.nodes.map(node => node.logicalId) ?? [];
+        log("info", `kernel-boot: continuing interrupted automatic restore ${interrupted.attempt.attemptId}`);
+        const signInUnconfirmed = await restoredClaudeSignIn(deps, rigId, log);
+        tracker.startBooting(recordedVariant, deps.restoreLostKernel(rigId, interrupted.attempt), seats,
+          { existingRestore: true, signInUnconfirmed });
+        return tracker;
+      }
+      if (interrupted.kind !== "none") {
+        const reason = interrupted.kind === "ready" ? "startup found a kernel seat still running" : {
+          progress_changed: "the recorded restore progress changed",
+          seats_changed: "the recorded seats or occupants changed",
+          terminal_present: "a recorded tmux session still exists",
+          terminal_unconfirmed: "tmux could not confirm session absence",
+        }[interrupted.reason];
+        const next = managed.kind === "live" || (interrupted.kind === "blocked" && interrupted.reason === "terminal_present")
+          ? "To recover one stopped seat while others run, start with: rig launch kernel <logical id> --plan"
+          : "Check the current seats with: rig ps --nodes -A";
+        const attemptId = interrupted.kind === "ready" ? interrupted.attempt.attemptId : interrupted.attemptId;
+        interruptedDetail = `Interrupted kernel restore ${attemptId} could not continue because ${reason}. ${next}`;
+      }
+    }
+    log("info", `kernel-boot: ${interruptedDetail ?? `kernel rig already managed (${managed.kind}); skipping builtin boot`}`);
     // A stale kernel stays down on purpose; say why and how to bring it back (`rig start` prints it).
-    tracker.setSkipped(managed.kind === "stale"
+    tracker.setSkipped(interruptedDetail ?? (managed.kind === "stale"
       ? "kernel rig already managed; it was already down before this daemon start, so it was not restored. Bring it back with: rig up kernel --existing"
-      : "kernel rig already managed", recordedVariant);
+      : "kernel rig already managed"), recordedVariant);
     // A kernel whose seats are known (running, stopped with `rig down`, or already down before this start)
     // is reported from those seats once they are up, including after `rig up kernel --existing`. One this
     // start can't classify (`unknown`, such as a restore already launching) keeps the skip as before.
     if (managed.kind === "live" || managed.kind === "stopped" || managed.kind === "stale") {
-      tracker.observeManagedKernel("kernel rig already managed");
+      tracker.observeManagedKernel("kernel rig already managed", managed.kind === "live" ? interruptedDetail : undefined);
     }
     return tracker;
   }
 
   // 3. Probe runtime auth state to pick a variant. A provider the person didn't choose at setup counts as unavailable.
   const selected = (deps.selectedProviders ?? readSelectedProviders)();
-  const probe = chosenRuntimes(await (deps.probeRuntimes ?? defaultProbeRuntimes)(), selected);
+  const probed = await (deps.probeRuntimes ?? defaultProbeRuntimes)();
+  const probe = chosenRuntimes(probed, selected);
 
   if (probe.claudeCode === "unavailable" && probe.codex === "unavailable") {
     const msg = authBlockMessage(selected);
@@ -154,6 +195,9 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
 
   // 4. Cold boot via the in-process bootstrap pipeline — FIRED, not awaited.
   log("info", `kernel-boot: booting kernel rig from ${variant}`);
+  // A check that couldn't decide doesn't keep Claude out: its seats start and show their own sign-in state.
+  const signInUnconfirmed = signInNote(probe, probed);
+  if (signInUnconfirmed) log("warn", `kernel-boot: ${signInUnconfirmed}`);
   const bootstrapPromise = deps.bootstrapOrchestrator.bootstrap({
     mode: "apply",
     sourceRef: specPath,
@@ -161,8 +205,26 @@ export async function bootKernelIfNeeded(deps: KernelBootDeps): Promise<KernelBo
     autoApprove: true,
     cwdOverride: prepareNewKernelCwd(deps.cwdOverride, log),
   });
-  tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath));
+  tracker.startBooting(variant, bootstrapPromise, expectedKernelSeats(specPath), { signInUnconfirmed });
   return tracker;
+}
+
+/** Why the kernel's Claude sign-in wasn't confirmed, from the check (`probed`) and the providers chosen at setup (`probe`); null when
+ *  it was confirmed or Claude isn't used. */
+function signInNote(probe: RuntimeProbeResult, probed: RuntimeProbeResult): string | null {
+  return probe.claudeCode === "unconfirmed" ? (probed.claudeCodeNote ?? "Claude's sign-in wasn't confirmed.") : null;
+}
+
+/** #5275: a restored kernel's Claude sign-in, checked as the first boot checks it. Its seats resume in new terminals, so one that
+ *  can't sign in there is offered the first boot's recovery. Only a kernel with a Claude seat is checked. The restore goes ahead
+ *  whatever the answer, and a check that fails leaves the sign-in unconfirmed. */
+async function restoredClaudeSignIn(deps: KernelBootDeps, rigId: string, log: typeof defaultLog): Promise<string | null> {
+  if (!deps.rigRepo.getRig(rigId)?.nodes.some((node) => node.runtime === "claude-code")) return null;
+  const probed = await (deps.probeRuntimes ?? defaultProbeRuntimes)()
+    .catch((): RuntimeProbeResult => ({ claudeCode: "unconfirmed", codex: "unconfirmed" }));
+  const note = signInNote(chosenRuntimes(probed, (deps.selectedProviders ?? readSelectedProviders)()), probed);
+  if (note) log("warn", `kernel-boot: ${note}`);
+  return note;
 }
 
 /** The seats the selected kernel spec declares, as `pod.member` logical IDs, so a boot failure is treated as
@@ -199,7 +261,9 @@ export type ManagedKernel =
  *  - stopped: some seat was stopped on purpose (`rig down kernel` or a seat stop marks it exited);
  *  - unknown: anything else, including more than one current kernel rig or a seat with no session.
  *  Only `lost` is restored, so a deliberate stop survives daemon restarts and a long-gone kernel
- *  doesn't come back with its old conversations. */
+ *  doesn't come back with its old conversations. Two kinds of seat are left out: one attached as an external
+ *  CLI, whose process OpenRig neither runs nor checks, so its session still reads running after a reboot; and
+ *  an unclaimed one, which the restore leaves alone. A kernel with only such seats is read from them. */
 export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: SessionRegistry,
   detachedAtStart: ReadonlySet<string> = new Set()): ManagedKernel {
   try {
@@ -215,18 +279,20 @@ export function classifyManagedKernel(rigRepo: RigRepository, sessionRegistry: S
         latest.set(session.nodeId, session);
       }
     }
-    const statuses = nodes.map((node) => latest.get(node.id)?.status ?? null);
     const seats = nodes.map((node) => node.logicalId);
+    const restorable = restorableSeats(rigRepo.db, sessionRegistry, nodes);
+    const read = restorable.length > 0 ? restorable : nodes;
+    const statuses = read.map((node) => latest.get(node.id)?.status ?? null);
     if (statuses.some((status) => status === "running")) return { kind: "live", rigId, seats };
     // Reconcile leaves a lost seat's binding in place; unclaiming a seat (which also marks it
     // detached) clears it and releases ownership. Only seats still bound to their newest session are
     // the daemon's to bring back.
-    const stillBound = nodes.every((node) => {
+    const stillBound = read.every((node) => {
       const session = latest.get(node.id);
       return !!session && sessionRegistry.getBindingForNode(node.id)?.tmuxSession === session.sessionName;
     });
     if (statuses.every((status) => status === "detached") && stillBound) {
-      return nodes.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
+      return read.some((node) => detachedAtStart.has(latest.get(node.id)!.id)) ? { kind: "lost", rigId, seats } : { kind: "stale" };
     }
     if (statuses.some((status) => status === "exited")) return { kind: "stopped" };
     return { kind: "unknown" };
@@ -274,41 +340,102 @@ export function chosenRuntimes(probe: RuntimeProbeResult, selected: string): Run
   };
 }
 
-/** Choose a rig variant from the auth probe. */
+/** Choose a rig variant from the auth probe. An unconfirmed sign-in counts: that runtime's seats start and show it. */
 export function selectVariant(probe: RuntimeProbeResult): string {
-  if (probe.claudeCode === "ok" && probe.codex === "ok") return "rig.yaml";
-  if (probe.claudeCode === "ok") return "rig-claude-only.yaml";
-  if (probe.codex === "ok") return "rig-codex-only.yaml";
+  const claude = probe.claudeCode !== "unavailable", codex = probe.codex !== "unavailable";
+  if (claude && codex) return "rig.yaml";
+  if (claude) return "rig-claude-only.yaml";
+  if (codex) return "rig-codex-only.yaml";
   // Caller is expected to short-circuit before reaching here on the
   // both-unavailable path; defensive default keeps the type narrow.
   return "rig.yaml";
 }
 
+/** How one probe command ended: its exit code (null when it didn't exit by itself), output, and whether it ran out of
+ *  time or wasn't found. */
+export interface ProbeOutcome {
+  exitCode: number | null;
+  signal?: string | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  notFound: boolean;
+}
+
+const LOGGED_OUT_PHRASES = ["not logged", "not authenticated", "login required"];
+
+/** What `claude auth status` says about Claude for the kernel. On Claude Code 2.1.330 it answers in JSON: exit 0 with
+ *  `loggedIn: true` when signed in (a stored login, or `CLAUDE_CODE_OAUTH_TOKEN`), exit 1 with `loggedIn: false` when not.
+ *  - Signed in: ok.
+ *  - Signed out: unavailable, except when this daemon was started by a command Claude Code ran. Claude Code doesn't pass
+ *    `CLAUDE_CODE_OAUTH_TOKEN` to the commands it runs (nor its other credentials under
+ *    `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), so a signed-out answer there doesn't show what the person's terminals, where
+ *    the kernel's seats run, are signed in with. That answer is unconfirmed.
+ *  - No `claude` on the daemon's PATH: unavailable.
+ *  - Anything else (no answer in time, another exit or signal): unconfirmed.
+ *  An unconfirmed Claude still starts, and a seat that isn't signed in shows it. */
+export function claudeAuthProbeStatus(outcome: ProbeOutcome, startedFromClaudeCode: boolean): { status: RuntimeAuthStatus; note?: string } {
+  if (outcome.notFound) return { status: "unavailable" };
+  let loggedIn: unknown;
+  try { loggedIn = (JSON.parse(outcome.stdout) as { loggedIn?: unknown } | null)?.loggedIn; } catch { /* a text answer */ }
+  const text = `${outcome.stdout}\n${outcome.stderr}`.toLowerCase();
+  const signedOut = (outcome.exitCode === 0 || outcome.exitCode === 1)
+    && (loggedIn === false || LOGGED_OUT_PHRASES.some((phrase) => text.includes(phrase)));
+  const unconfirmed = (why: string) => ({ status: "unconfirmed" as const,
+    note: `Claude's sign-in wasn't confirmed: ${why}. The kernel starts Claude anyway. Its seats open in new terminals, which need a Claude login of their own: a stored login, or CLAUDE_CODE_OAUTH_TOKEN exported in your shell's startup files. \`rig status\` shows, for each seat, a sign-in failure, a finished turn, or that OpenRig can't tell yet, as a seat still on its first turn reads, and gives the way to recover a seat whose sign-in failed.` });
+  if (signedOut) {
+    return startedFromClaudeCode
+      ? unconfirmed("this daemon was started by a command Claude Code ran, and Claude Code doesn't pass CLAUDE_CODE_OAUTH_TOKEN to those, so `claude auth status` here can't see a token login")
+      : { status: "unavailable" };
+  }
+  if (outcome.exitCode === 0) return { status: "ok" };
+  return unconfirmed(outcome.timedOut ? "`claude auth status` didn't answer within 5 s"
+    : `\`claude auth status\` ended with ${outcome.signal ? `signal ${outcome.signal}` : `exit ${outcome.exitCode ?? "?"}`}`);
+}
+
 /** Default auth probe — shells out to the runtime CLIs. */
-export async function defaultProbeRuntimes(): Promise<RuntimeProbeResult> {
-  const { exec } = await import("node:child_process");
+export async function defaultProbeRuntimes(opts: { startedFromClaudeCode?: boolean } = {}): Promise<RuntimeProbeResult> {
+  const { exec, execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const execAsync = promisify(exec);
+  const execFileAsync = promisify(execFile);
 
-  async function tryProbe(cmd: string): Promise<RuntimeAuthStatus> {
+  async function runProbe(cmd: string): Promise<ProbeOutcome> {
     try {
-      const { stdout, stderr } = await execAsync(cmd, { timeout: 5000 });
-      const out = `${stdout}\n${stderr}`.toLowerCase();
-      // Conservative parse: any indicator the CLI considers itself
-      // unauthenticated marks the runtime unavailable. Tighter parsing
-      // can land in a follow-up.
-      if (out.includes("not logged") || out.includes("not authenticated") || out.includes("login required")) {
-        return "unavailable";
-      }
-      return "ok";
-    } catch {
-      return "unavailable";
+      const run = async () => {
+        if (process.platform !== "win32") return execAsync(cmd, { timeout: 5000 });
+        // These are the three fixed probe commands below. Native npm entries
+        // run without cmd, inside the same owned Job as other temporary probes.
+        const [name, ...args] = cmd.split(" ");
+        const selected = resolveWindowsProviderCommand(name as "claude" | "codex", process.env);
+        const launch = prepareWindowsJobProcess(selected.command, [...selected.prefix, ...args], { env: process.env });
+        try {
+          return await execFileAsync(launch.file, launch.args, { ...launch.options,
+            timeout: 5000, killSignal: "SIGKILL", encoding: "utf8" });
+        } finally { launch.dispose(); }
+      };
+      const { stdout, stderr } = await run();
+      return { exitCode: 0, stdout: String(stdout), stderr: String(stderr), timedOut: false, notFound: false };
+    } catch (error) {
+      const e = error as { code?: number | string; killed?: boolean; signal?: string | null; stdout?: unknown; stderr?: unknown };
+      // exec reports the exit code as a number; a spawn that failed reports an errno string. 127 is the shell's "not found".
+      const exitCode = typeof e.code === "number" ? e.code : null;
+      return { exitCode, signal: e.signal ?? null, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? ""),
+        timedOut: e.killed === true, notFound: e.code === "ENOENT" || exitCode === 127 };
     }
   }
 
+  // Codex's reading is unchanged: any logged-out phrase, failure or timeout keeps it out.
+  async function tryProbe(cmd: string): Promise<RuntimeAuthStatus> {
+    const outcome = await runProbe(cmd);
+    if (outcome.exitCode !== 0) return "unavailable";
+    const out = `${outcome.stdout}\n${outcome.stderr}`.toLowerCase();
+    return LOGGED_OUT_PHRASES.some((phrase) => out.includes(phrase)) ? "unavailable" : "ok";
+  }
+
   const codexHome = process.env.CODEX_HOME || nodePath.join(os.homedir(), ".codex");
-  const [claudeCode, codex] = await Promise.all([
-    tryProbe("claude auth status"),
+  const [claude, codex] = await Promise.all([
+    runProbe("claude auth status").then((outcome) => claudeAuthProbeStatus(outcome, opts.startedFromClaudeCode ?? startedFromClaudeCode())),
     probeCodexReadiness({
       run: tryProbe,
       readConfig: () => {
@@ -318,7 +445,7 @@ export async function defaultProbeRuntimes(): Promise<RuntimeProbeResult> {
     }),
   ]);
 
-  return { claudeCode, codex };
+  return { claudeCode: claude.status, codex, ...(claude.note ? { claudeCodeNote: claude.note } : {}) };
 }
 
 /** Issue #194 — how the Codex provider selected in `$CODEX_HOME/config.toml`
@@ -368,7 +495,7 @@ export async function probeCodexReadiness(deps: {
 }): Promise<RuntimeAuthStatus> {
   const auth = selectCodexProviderAuth(deps.readConfig());
   if (auth.kind === "openai-login") return deps.run("codex login status");
-  if (!deps.env[auth.envKey]?.trim()) return "unavailable";
+  if (!readPlatformEnv(deps.env, auth.envKey)?.trim()) return "unavailable";
   return deps.run("codex --version");
 }
 

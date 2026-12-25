@@ -1,0 +1,22 @@
+# Scenario — a seat whose agent spec wraps a stock spec (#4314).
+#
+# PROVES, in one real host-mode run:
+#   W1  the staged topology resolves the wrapper (`wraps: local:../stock-worker`) and the stock spec used directly beside
+#       it: the launch cannot succeed if the wrapper's own refs did not resolve after staging;
+#   W2  the wrapped seat and the plain seat both come up and answer: the stock declaration a wrapper keeps whole launches
+#       as the stock spec alone does.
+scenario: wrapped-agent-spec
+topology: ./topo-stub-wrapped.yaml
+steps:
+  - up: {}
+  - expect:
+      surface: pane
+      seat: dev-wrapped@scn-wrapped
+      within: 30s
+      contains: "[stub]"
+  - expect:
+      surface: pane
+      seat: dev-plain@scn-wrapped
+      within: 30s
+      contains: "[stub]"
+  - down: {}

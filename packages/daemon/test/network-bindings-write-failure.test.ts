@@ -1,5 +1,6 @@
 // A bind whose credential write fails partway leaves neither a credential nor a binding behind.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const failWrite = { on: false };
 vi.mock("node:fs", async (importOriginal) => {
@@ -29,8 +30,7 @@ const { NetworkBindingStore, networkCredentialFile } = await import("../src/doma
 let db: InstanceType<typeof Database>;
 let home: string;
 beforeEach(() => {
-  db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+  db = cloneAllMigrationsTestDb();
   const rigs = new RigRepository(db);
   const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
   db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'a@lab', 'running')").run(node.id);
@@ -42,10 +42,10 @@ it("removes the partly written credential and its folder, and records no binding
   const id = "netb-00000000000000000003";
   const store = new NetworkBindingStore(db, home, () => new Date(), () => id);
   failWrite.on = true;
-  expect(() => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "tok" })).toThrow(/ENOSPC/);
+  expect(() => store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "tok" })).toThrow(/ENOSPC/);
   expect(existsSync(networkCredentialFile(home, id))).toBe(false);
   expect(existsSync(join(networkCredentialFile(home, id), ".."))).toBe(false);
   expect(store.list()).toHaveLength(0);
   failWrite.on = false;
-  expect(store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "tok" }).state).toBe("active");
+  expect(store.create({ session: "a@lab", hubUrl: "https://hub.example/mcp", hubSeat: "dev-a@lab@host-1a2b3c4d", token: "tok" }).state).toBe("active");
 });

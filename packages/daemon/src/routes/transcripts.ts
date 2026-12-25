@@ -1,4 +1,5 @@
 import { savedSessionName } from "../domain/session-registry.js";
+import { localSeatAddress } from "./require-sender-identity.js";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "../domain/rig-repository.js";
@@ -161,7 +162,8 @@ export function transcriptRoutes(): Hono {
     const db = c.get("db" as never) as Database.Database;
     const rigRepo = c.get("rigRepo" as never) as RigRepository;
     const tmuxAdapter = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
-    let sessionName = c.req.param("session");
+    // A seat at this machine's own location is this machine's, as for a send.
+    let sessionName = localSeatAddress(c.req.param("session"), db);
     const rawLines = parseInt(c.req.query("lines") ?? "50", 10);
     const lines = isNaN(rawLines) || rawLines < 1 ? 50 : rawLines;
 
@@ -202,7 +204,7 @@ export function transcriptRoutes(): Hono {
       );
     }
 
-    return c.json({ session: sessionName, lines, content, ingestHealth });
+    return c.json({ session: sessionName, lines, content: redactTranscriptContent(content), ingestHealth });
   });
 
   router.get("/:session/grep", async (c) => {
@@ -210,10 +212,10 @@ export function transcriptRoutes(): Hono {
     const db = c.get("db" as never) as Database.Database;
     const rigRepo = c.get("rigRepo" as never) as RigRepository;
     const tmuxAdapter = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
-    let sessionName = c.req.param("session");
+    let sessionName = localSeatAddress(c.req.param("session"), db);
     const pattern = c.req.query("pattern");
 
-    if (!pattern) {
+    if (pattern === undefined) {
       return c.json({ error: "Missing required query parameter: pattern" }, 400);
     }
 
@@ -270,7 +272,7 @@ export function transcriptRoutes(): Hono {
       return c.json({ error: transcriptIngestError(sessionName, ingestHealth), ingestHealth }, 503);
     }
 
-    return c.json({ session: sessionName, pattern, matches, ingestHealth });
+    return c.json({ session: sessionName, pattern, matches: matches.map(redactTranscriptContent), ingestHealth });
   });
 
   // GET /:session/full — return the full transcript content for a session.
@@ -291,7 +293,7 @@ export function transcriptRoutes(): Hono {
     const db = c.get("db" as never) as Database.Database;
     const rigRepo = c.get("rigRepo" as never) as RigRepository;
     const tmuxAdapter = c.get("tmuxAdapter" as never) as TmuxAdapter | undefined;
-    let sessionName = c.req.param("session");
+    let sessionName = localSeatAddress(c.req.param("session"), db);
 
     if (!transcriptStore?.enabled) {
       return c.json(

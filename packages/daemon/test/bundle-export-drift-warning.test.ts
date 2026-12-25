@@ -7,11 +7,9 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { describeSpecLiveDrift } from "../src/routes/bundles.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SPEC = {
   name: "drift-rig",
@@ -23,8 +21,7 @@ describe("bundle export — spec-vs-live drift warning", () => {
   let repo: RigRepository;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new RigRepository(db);
   });
   afterEach(() => db.close());

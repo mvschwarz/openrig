@@ -97,15 +97,15 @@ describe("M2 restore-packet schema-validator", () => {
     delete (summary as Record<string, unknown>)["source_session_id"];
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /source_session_id|required/.test(e.field) || /source_session_id|required/i.test(e.rule))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "source_session_id", value: "<undefined>" }));
   });
 
   it("rejects when source_runtime is not one of the enum values", () => {
     const summary = validSummary();
-    summary["source_runtime"] = "bash";
+    summary["source_runtime"] = "ba\nsh";
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /source_runtime/.test(e.field))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "source_runtime", value: "ba\\nsh" }));
   });
 
   it("rejects when source_cwd is not absolute", () => {
@@ -162,7 +162,7 @@ describe("M2 restore-packet schema-validator", () => {
     (summary as Record<string, unknown>)["new_field"] = "leaked";
     const result = validateRestoreSummary(summary);
     expect(result.valid).toBe(false);
-    expect(result.errors.some((e) => /new_field|additional/.test(e.field) || /additional/i.test(e.rule))).toBe(true);
+    expect(result.errors).toContainEqual(expect.objectContaining({ field: "new_field", value: "leaked" }));
   });
 
   it("accepts a summary with optional full_transcript present", () => {
@@ -497,6 +497,13 @@ describe("M2b runtime-detect", () => {
   ])("skips non-object JSONL before detecting %s", (type, runtime) => {
     const content = ["null", "false", "7", '"text"', "[]", JSON.stringify({ type })].join("\n");
     expect(detectRuntime(content)).toBe(runtime);
+  });
+
+  it("keeps the first record in transcripts saved with a UTF-8 BOM", () => {
+    const codex = '{"type":"session_meta","payload":{"cwd":"/work","id":"session-1"}}';
+    const claude = '{"type":"user","message":{"role":"user","content":"first question"}}';
+    expect(parseCodexJsonl("\uFEFF" + codex)).toEqual(parseCodexJsonl(codex));
+    expect(parseClaudeTranscript("\uFEFF" + claude)).toEqual(parseClaudeTranscript(claude));
   });
 
   it("returns null when JSONL contains only non-object records", () => {
@@ -1412,6 +1419,33 @@ describe("M2c-CLI R2 --source-jsonl provenance from parsed session_meta", () => 
     expect(fs.existsSync(path.join(target, "transcript.md"))).toBe(true);
   });
 
+  it("rejects an unknown target runtime without writing a packet", async () => {
+    const { restorePacketCommand } = await import("../src/commands/restore-packet.js");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const src = path.join(tmpRoot, "source.jsonl");
+    const target = path.join(tmpRoot, "packet");
+    fs.writeFileSync(src, jsonlWithSessionMeta(), "utf8");
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await restorePacketCommand().parseAsync([
+        "write",
+        "--source-jsonl", src,
+        "--target", target,
+        "--target-runtime", "Codex",
+      ], { from: "user" });
+      expect(fs.existsSync(target)).toBe(false);
+      expect(process.exitCode).toBe(2);
+      expect(stderr).toHaveBeenCalledWith(
+        "rig restore-packet write: --target-runtime must be 'codex' or 'claude-code'; got 'Codex'.",
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+      stderr.mockRestore();
+    }
+  });
+
   it("without --target-rig or --role-pointer, restores the seat to its own rig and points at its notes", async () => {
     const { createProgram } = await import("../src/index.js");
     const fs = await import("node:fs");
@@ -1436,6 +1470,7 @@ describe("M2c-CLI R2 --source-jsonl provenance from parsed session_meta", () => 
     const summary = JSON.parse(fs.readFileSync(path.join(target, "restore-summary.json"), "utf-8"));
     expect(validateRestoreSummary(summary).valid).toBe(true);
     expect(summary.target_rig).toBe("starter");
+    expect(summary.target_runtime).toBe("claude-code");
     expect(summary.role_pointer).toBe("rigs/starter/seats/dev-build/LEARNED.md");
   });
 

@@ -1,9 +1,13 @@
-import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
+import { claudeMcpPromptServer, currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { claudePostureFlag, codexPostureArg } from "../adapters/yolo-mode.js";
 import { operationalLaunchArg } from "../adapters/kernel-authority.js";
 import { claudeMcpArgs, type ClaudeMcp } from "./claude-mcp.js";
-import { codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexMemberEnvelope, codexMemberLaunch, type CodexMemberPermissions } from "./codex-member-permissions.js";
+import { codexResumeEnvelopeArgs } from "./codex-rebuild-permissions.js";
+import { codexReviewerArg } from "./codex-approvals.js";
+import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultApplies } from "./codex-network-default.js";
+import { codexResumeKeepsSavedRoots } from "./codex-version.js";
 import {
   observeCodexSandbox,
   type AppliedLaunchObservation,
@@ -106,7 +110,9 @@ const CODEX_MODEL_FIELD = /^[A-Za-z][A-Za-z0-9._:/@-]*[._:/@-]\d[A-Za-z0-9._:/@-
 // chatwidget/status_surfaces.rs): an optional capitalized display word after the id, one of its effort labels
 // (status_controls.rs; ReasoningEffort::as_str), then an optional tier, as in "GPT-6.1 Sol medium fast". Only that
 // shape takes more than one word, so short prose after a model id ("GPT-6.1 is not ready") is not a footer.
-const CODEX_RENDERED_SUFFIX = "(?: [A-Z][A-Za-z0-9]*)? (?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent)(?: [A-Za-z][\\w-]*)?";
+const CODEX_EFFORT = "(?:default|none|minimal|low|medium|high|xhigh|max|ultra|persistent)";
+const CODEX_DAYBREAK_FIELD = new RegExp(`^Daybreak Blue ${CODEX_EFFORT}$`);
+const CODEX_RENDERED_SUFFIX = `(?: [A-Z][A-Za-z0-9]*)? ${CODEX_EFFORT}(?: [A-Za-z][\\w-]*)?`;
 const CODEX_RENDERED_GPT_FIELD = new RegExp(`^[Gg][Pp][Tt]-\\d[\\w.-]*${CODEX_RENDERED_SUFFIX}$`);
 const CODEX_RENDERED_MODEL_FIELD = new RegExp(`^[A-Za-z][A-Za-z0-9._:/@-]*[._:/@-]\\d[A-Za-z0-9._:/@-]*${CODEX_RENDERED_SUFFIX}(?:\\s+⚠ \\d+ warnings?)?$`);
 
@@ -154,7 +160,27 @@ export function buildCodexResumeDisplay(
   const choice = permissions ? codexMemberLaunch(permissions) : undefined;
   // Derive displayed flags from the same three inputs adapters/codex-resume.ts uses (the member's permission choice,
   // envelope or filesystem; resolved posture with an empty env so ambient OPENRIG_YOLO never leaks; and operationalLaunchArg).
-  const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, {}, effectivePosture);
+  // A workspace-write envelope prints the resume form of the Codex version the seat's last managed launch recorded, as the
+  // managed resume picks its form from its own version (#5016). On Codex 0.178.0 and later an envelope with no writable
+  // roots of its own leaves writable_roots out, as the managed resume does, so running the printed command keeps the
+  // conversation's saved folders instead of replacing them; an older Codex gets writable_roots=[], so it doesn't take that
+  // key from its configuration. With no recorded version the 0.178.0-and-later form is printed, and the recovery notes say
+  // so (codexResumeDisplayNotes).
+  const recordedVersion = input.recordedLaunch?.codexVersion;
+  const keepsSavedRoots = recordedVersion === undefined || codexResumeKeepsSavedRoots(recordedVersion);
+  const envelopeArgs = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write" && keepsSavedRoots
+    ? codexResumeEnvelopeArgs(codexMemberEnvelope(permissions)) : choice?.args;
+  const posture = choice ? profileArg + envelopeArgs : codexPostureArg(profileArg, {}, effectivePosture);
+  // The plain floor's network choice is made at launch from Codex's own configuration (codexNetworkDefaultArg), so the
+  // printed command repeats the choice the seat's last managed launch recorded, including a decision against it. With
+  // none recorded it adds nothing, and the recovery notes say so.
+  const networkArg = !choice && input.recordedLaunch?.networkOverride === true && codexNetworkDefaultApplies(observeCodexSandbox(posture))
+    ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "";
+  // The managed resume names the person as the approvals reviewer on the floor and on-request, so the printed command does
+  // too. It goes by the seat's settings alone: it can't read the seat's Codex config, where a reviewer the config names
+  // makes the managed resume leave the flag out.
+  const reviewerArg = codexReviewerArg(permissions ? permissions.approval
+    : codexNetworkDefaultApplies(observeCodexSandbox(posture)) ? "floor" : undefined, []);
   const postureArg = posture + operationalLaunchArg(
     "codex",
     choice
@@ -165,7 +191,7 @@ export function buildCodexResumeDisplay(
           nonInterruptive: input.nonInterruptive,
           launchPosture: effectivePosture,
         },
-  );
+  ) + reviewerArg + networkArg;
   const daemonOptOut = (input.codexDaemonOptOut ?? input.recordedLaunch?.daemonOptOut) === true;
   const command = buildCodexResumeCore(
     resumeToken,
@@ -284,6 +310,32 @@ export function buildCodexResumeDisplay(
   };
 }
 
+export const CODEX_NETWORK_CHOICE_NOT_RECORDED = "Not recorded whether this seat's last managed launch added "
+  + "-c sandbox_workspace_write.network_access=true, so this command leaves network access to Codex's configuration, which "
+  + "may keep it off; without it, rig in the seat can't reach the OpenRig daemon. The managed launch adds it only when "
+  + "Codex's configuration sets no network choice and no managed requirement could restrict it; then add it right after "
+  + "-s workspace-write, as the managed launch does.";
+
+export const CODEX_RESUME_VERSION_NOT_RECORDED = "Not recorded which Codex version this seat last launched with, so this "
+  + "command has the form Codex 0.178.0 and later take: it leaves writable_roots out, so Codex restores the folders the "
+  + "conversation saved. With an older Codex, add -c 'sandbox_workspace_write.writable_roots=[]', as the managed resume "
+  + "does there; without it, that Codex takes writable_roots from its configuration.";
+
+/** What the printed Codex resume command can't repeat because the seat's last managed launch didn't record it (#5016),
+ *  for the notes beside the command: the plain floor's network choice, and the Codex version that decides the
+ *  writable_roots form of a workspace-write envelope with no writable roots of its own. A recorded fact gives no note. */
+export function codexResumeDisplayNotes(input: CodexResumeDisplayInput = {}): string[] {
+  const permissions = input.codexPermissions;
+  if (!permissions) {
+    const profileArg = input.codexConfigProfile ? ` -p ${shellQuote(input.codexConfigProfile)}` : "";
+    const plainFloor = codexNetworkDefaultApplies(observeCodexSandbox(codexPostureArg(profileArg, {}, input.resolvedPosture ?? "floor")));
+    return plainFloor && input.recordedLaunch?.networkOverride === undefined ? [CODEX_NETWORK_CHOICE_NOT_RECORDED] : [];
+  }
+  const rootsFormDiffers = !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
+    && !permissions.writable_roots?.length;
+  return rootsFormDiffers && input.recordedLaunch?.codexVersion === undefined ? [CODEX_RESUME_VERSION_NOT_RECORDED] : [];
+}
+
 export function buildNativeResumeDisplay(
   runtime: string | null,
   resumeToken: string | null,
@@ -395,16 +447,34 @@ export function noConversationFoundOwner(paneContent: string, launch: { typedLin
   { owner: "this" } | { owner: "earlier"; since?: string } | { owner: "unknown" } {
   if (launch.unread) return { owner: "earlier" };
   if (!launch.typedLine?.trim()) return { owner: "this" };
+  const since = outputAfterStagedLaunch(paneContent, launch.typedLine);
+  if (since === null) return { owner: "unknown" };
+  return since.includes("No conversation found") ? { owner: "this" } : { owner: "earlier", since };
+}
+
+/** Return only output below a unique staged launch line, including in a narrow terminal that wrapped it. */
+export function outputAfterStagedLaunch(paneContent: string, typedLine: string): string | null {
   const rows = paneContent.split("\n");
   const rowEnds: number[] = [];
   let joined = "";
   for (const row of rows) rowEnds.push((joined += row).length);
-  const line = new RegExp(launch.typedLine.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "g");
+  const line = new RegExp(typedLine.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "g");
   let lineEnd = -1;
   for (const match of joined.matchAll(line)) lineEnd = match.index + match[0].length;
-  if (lineEnd < 0) return { owner: "unknown" };
-  const since = rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
-  return since.includes("No conversation found") ? { owner: "this" } : { owner: "earlier", since };
+  if (lineEnd < 0) return null;
+  return rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
+}
+
+/** A fork verdict only uses output attributed to the exact launch and session. */
+export function claudeForkRejection(paneContent: string, typedLine: string | undefined,
+  unread: boolean, nativeId: string): boolean {
+  if (unread || !typedLine?.trim()) return false;
+  const output = outputAfterStagedLaunch(paneContent, typedLine);
+  if (!output || hasClaudeDrawnInput(output)) return false;
+  return output.split("\n").some(row => {
+    const report = /^(?:Error: )?No conversation found with session ID: (\S+)$/.exec(row.trim());
+    return report?.[1] === nativeId;
+  });
 }
 
 export function assessNativeResumeProbe(
@@ -461,11 +531,17 @@ export function assessNativeResumeProbe(
         detail: "Claude is waiting for workspace trust approval before the session can become interactive.",
       };
     }
-    if (currentClaudeMcpMenu(paneContent) || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+    // Whether a project's MCP server runs is the person's choice: OpenRig never answers this prompt. The prompt for one
+    // server names it, so the reason does too.
+    const mcpPrompt = currentClaudeMcpMenu(paneContent);
+    if (mcpPrompt || looksLikeClaudeMcpApprovalPrompt(paneContent)) {
+      const server = mcpPrompt ? claudeMcpPromptServer(mcpPrompt) : null;
       return {
         status: "inconclusive",
         code: "mcp_gate",
-        detail: "Claude is waiting for project MCP server approval before the session can become interactive.",
+        detail: server
+          ? `Claude is asking whether to use the project's MCP server "${server}"; answer in the seat's terminal. OpenRig doesn't answer it for you.`
+          : "Claude is waiting for project MCP server approval before the session can become interactive.",
       };
     }
     const loginRefusal = currentClaudeLoginRefusal(paneContent);
@@ -580,7 +656,8 @@ export function assessNativeResumeProbe(
     const currentTrustPrompt = looksLikeCurrentCodexTrustPrompt(paneContent);
     const legacyTrustPrompt = looksLikeCodexTrustPrompt(paneContent);
     const dismissedLegacyTrustPrompt = paneContent.includes("OpenAI Codex (v")
-      || input.codexProcessVerified === true && hasCodexCustomModelFooterAfterComposer(paneContent);
+      || legacyTrustPrompt && input.codexProcessVerified === true
+        && hasCodexCustomModelFooterAfterComposer(paneContent.slice(lastLegacyTrustOptionRow(paneContent)));
     if (!currentTrustPrompt && (!legacyTrustPrompt || dismissedLegacyTrustPrompt)
       && looksLikeCodexTui(paneContent, input.codexProcessVerified === true)) {
       return {
@@ -1038,8 +1115,11 @@ function looksLikeCodexTui(paneContent: string, codexProcessVerified: boolean): 
   // not a model mentioned somewhere in conversation prose.
   // A custom row must not make an unresolved trust/update panel disappear.
   const verifiedCustomModelFooter = codexProcessVerified && hasCodexCustomModelFooterAfterComposer(recentLines);
+  // A narrow pane can cut the footer to its model field. That needs the same process proof and, unlike a full
+  // custom row above, never dismisses a trust panel.
+  const verifiedTruncatedModelFooter = codexProcessVerified && hasCodexTruncatedModelFooterAfterComposer(recentLines);
   const activeLegacyTrustPrompt = looksLikeCodexTrustPrompt(current) && !verifiedCustomModelFooter;
-  const hasCustomModelFooter = (hasDelimitedModelFooter || verifiedCustomModelFooter)
+  const hasCustomModelFooter = (hasDelimitedModelFooter || verifiedCustomModelFooter || verifiedTruncatedModelFooter)
     && !activeLegacyTrustPrompt
     && !hasCodexUpdateHeader(current) && !current.includes("Updating Codex");
   return hasPromptLine && (current.includes("OpenAI Codex (v") || hasDefaultModelFooter || hasCustomModelFooter);
@@ -1176,12 +1256,30 @@ function looksLikeCodexTrustPrompt(paneContent: string): boolean {
     && paneContent.includes("Yes, continue");
 }
 
+/** Where the last legacy trust option row (`› 1. Yes, continue`) starts, or 0 when none is drawn. A draft that merely
+ *  repeats the option text is not the option row, so the composer marker above it stays in view. */
+function lastLegacyTrustOptionRow(paneContent: string): number {
+  const rows = [...paneContent.matchAll(/^[ \t]*(?:[›»][ \t]*)?(?:\d+\.[ \t]+)?Yes, continue\b/gm)];
+  return rows.at(-1)?.index ?? 0;
+}
+
 function isCodexModelFooterLine(line: string): boolean {
   // Preserve the existing default-footer shape, including multiple modifiers.
   if (/^\s{2,}gpt-[^\n]+ · [^\n]+$/.test(line)) return true;
   const fields = line.trim().split(" · ");
-  return /^[ \t]{2,}\S/.test(line) && fields.length > 1
-    && fields.some((field) => CODEX_MODEL_FIELD.test(field) || CODEX_RENDERED_MODEL_FIELD.test(field));
+  return /^[ \t]{2,}\S/.test(line) && fields.length > 1 && fields.some(isCodexModelField);
+}
+
+function isCodexModelField(field: string): boolean {
+  return CODEX_MODEL_FIELD.test(field) || CODEX_RENDERED_MODEL_FIELD.test(field) || CODEX_DAYBREAK_FIELD.test(field);
+}
+
+// At narrow widths Codex cuts the status row and ends it with "…", which can drop every " · " separator
+// ("  GPT-6.2-Sol medium …" in a 22-column pane, #4895). Such a row counts only when the text before the cut is one
+// whole model field.
+function isCodexTruncatedModelFooterLine(line: string): boolean {
+  const cut = /^[ \t]{2,}(\S.*?)(?:\s*·)?\s*…[ \t]*$/.exec(line);
+  return cut !== null && isCodexModelField(cut[1]!);
 }
 
 function isCodexGptModelFooterLine(line: string): boolean {
@@ -1196,14 +1294,22 @@ function hasCodexGptModelFooter(paneContent: string): boolean {
     || paneContent.split("\n").some(isCodexGptModelFooterLine);
 }
 
-function hasCodexCustomModelFooterAfterComposer(paneContent: string): boolean {
+function linesAfterLastComposer(paneContent: string): string[] {
   const lines = paneContent.split("\n");
   let lastComposer = -1;
   for (let index = 0; index < lines.length; index += 1) {
     if (hasCodexComposer(lines[index]!)) lastComposer = index;
   }
-  return lastComposer >= 0 && lines.slice(lastComposer + 1).some((line) =>
+  return lastComposer >= 0 ? lines.slice(lastComposer + 1) : [];
+}
+
+function hasCodexCustomModelFooterAfterComposer(paneContent: string): boolean {
+  return linesAfterLastComposer(paneContent).some((line) =>
     isCodexModelFooterLine(line) && !isCodexGptModelFooterLine(line));
+}
+
+function hasCodexTruncatedModelFooterAfterComposer(paneContent: string): boolean {
+  return linesAfterLastComposer(paneContent).some(isCodexTruncatedModelFooterLine);
 }
 
 function looksLikeCurrentCodexTrustPrompt(paneContent: string): boolean {

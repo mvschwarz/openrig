@@ -1,8 +1,9 @@
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
-import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress } from "./session-registry.js";
+import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress, type SessionRegistry } from "./session-registry.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import { reusedStatement } from "../db/reused-statement.js";
 import { COMPOSER_COLLAPSED_PASTE_PATTERN, composerPasteUncertainty, composerContainsOwnedText, ownCollapsedPaste, type ComposerInput, type ComposerOwnership } from "./composer-prompts.js";
 
 /** A binding is captured before waiting. Never rebind an old operation to a new occupant. */
@@ -24,11 +25,12 @@ interface Lease {
   humanEpoch: number;
   inputFrame?: string;
   /** `pastedAt`: when notePasted saw the paste go in (epoch ms). */
-  staged?: { text: string; collapsedPaste: string | null; pastedAt?: number };
+  staged?: { text: string; collapsedPaste: string | null; pastedAt?: number; noAutomaticResubmit?: boolean };
   /** #2429: the delivery's own check found the paste this guard left unsubmitted, then the adapter submitted it. */
   ownLeftover?: "recognized" | "submitted";
   /** A lifecycle lease at queue-only: each write is checked as draft-aware, without draft-aware's lifecycle refusal. */
   queueOnlyLifecycle?: boolean;
+  deliverNowOrNotAtAll?: boolean;
 }
 
 export class DeliveryGuardError extends Error {
@@ -153,6 +155,8 @@ export class SeatDeliveryGuard {
   private readonly humanEpochs = new Map<string, number>();
   /** A paste this guard kept from being submitted because it couldn't read the input, per node (#2429). */
   private readonly leftovers = new Map<string, { target: GuardTarget; humanEpoch: number; text: string; collapsedPaste: string | null }>();
+
+  forgetLeftover(nodeId: string): void { this.leftovers.delete(nodeId); }
   private inspectInput?: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>;
   /** When a writable tmux client of the seat last had activity (epoch ms, whole seconds); null when no writable client
    *  is attached; a rejection when that can't be known. */
@@ -339,19 +343,22 @@ export class SeatDeliveryGuard {
 
   /** fn must include lifecycle preflight, effects and last write. Retention callbacks
    * execute under this same lease, before any pane capture/paste/submit branch. */
-  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput): Promise<T> {
-    return this.leased(name, fn, held, input, false);
+  operation<T>(name: string, fn: () => Promise<T>, held?: (target: GuardTarget) => Promise<T>, input?: AdmissionInput,
+    opts?: { deliverNowOrNotAtAll?: boolean }): Promise<T> {
+    return this.leased(name, fn, held, input, false, opts?.deliverNowOrNotAtAll);
   }
 
   /** `lifecycle`: the lease is lifecycle()'s own, for a writing lifecycle operation. */
   private async leased<T>(name: string, fn: () => Promise<T>, held: ((target: GuardTarget) => Promise<T>) | undefined,
-    input: AdmissionInput | undefined, lifecycle: boolean): Promise<T> {
+    input: AdmissionInput | undefined, lifecycle: boolean, deliverNowOrNotAtAll = false): Promise<T> {
     const bound = this.target(name);
     const inherited = this.scope.getStore()?.get(bound.nodeId);
     if (inherited?.active && inherited.target.nodeId === bound.nodeId) {
       this.checkInput(name);
       return fn();
     }
+    if (deliverNowOrNotAtAll && this.tails.has(bound.nodeId))
+      throw new DeliveryGuardError("delivery_in_progress", "Another operation holds this seat's input lease. This send would have to wait; no input was written or retained.");
     return this.serial(bound.nodeId, async () => {
       const current = this.target(name);
       if (!this.same(bound, current)) throw new DeliveryGuardError("guard_target_changed", "Input target changed while waiting; no input written.");
@@ -369,6 +376,7 @@ export class SeatDeliveryGuard {
       const queueOnlyLifecycle = lifecycle && !input && (config.desired.level === "queue-only" || config.effective.level === "queue-only")
         && config.desired.mode !== "draft-aware" && config.effective.mode !== "draft-aware";
       const lease: Lease = { target: bound, active: true, origin: "automatic", humanEpoch: this.humanEpochs.get(bound.nodeId) ?? 0,
+        deliverNowOrNotAtAll,
         // Explicit interaction keeps serialization/binding checks; its own last-paste reader replaces automatic draft retention.
         config: input?.override ? DEFAULT_GUARD : admittedByLevel || queueOnlyLifecycle ? { mode: "draft-aware", revision: config.desired.revision }
           : config.desired.mode === "draft-aware" ? config.desired : config.effective,
@@ -572,12 +580,13 @@ export class SeatDeliveryGuard {
     // Claude may still be redrawing this lease's own paste, or showing its paste hint: bounded re-reads before refusing
     // its Enter. Each read checks this lease again, so input from a person through OpenRig still ends the wait.
     let rereads = 0;
-    for (let waited = 0; submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
+    for (let waited = 0; !lease.deliverNowOrNotAtAll && submit && lease.staged && (!input || input.state === "unknown") && waited < OWN_PASTE_REREAD_LIMIT_MS; waited += OWN_INPUT_REREAD_MS) {
       await this.sleep(OWN_INPUT_REREAD_MS); input = await read(); rereads++;
     }
     if (!input || input.state === "unknown") {
       // No Enter was sent, so the paste stays there unsubmitted, and the next delivery may recognize it as OpenRig's.
-      if (submit && lease.staged) this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
+      if (submit && lease.staged && !lease.staged.noAutomaticResubmit)
+        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged });
       throw unknown(input);
     }
     if (leftover === "recognize" && !submit && this.ownsLeftover(target, input)) { lease.ownLeftover = "recognized"; return; }
@@ -615,7 +624,8 @@ export class SeatDeliveryGuard {
       // terminal where no OpenRig input shows it. It's ours only if no writable client was active since our paste;
       // otherwise the paste stays, recorded as a leftover, with no Enter.
       if (collapsed && rereads > 1 && await this.clientActiveSince(target, lease.staged!.pastedAt)) {
-        this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
+        if (!lease.staged!.noAutomaticResubmit)
+          this.leftovers.set(target.nodeId, { target: lease.target, humanEpoch: lease.humanEpoch, ...lease.staged! });
         throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't confirm the collapsed paste is still its own: a terminal client was active since it was pasted. Automatic delivery is held.",
           inputReadDiagnostic("draft-aware", input, "client_activity_since_paste"));
       }
@@ -690,24 +700,33 @@ export class SeatDeliveryGuard {
       && (composerContainsOwnedText(input, left.text) || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste);
   }
 
+  /** The preflight recognized our withheld-Enter paste. Transport must let it reach the adapter's existing recovery
+   * check instead of treating it as a person's draft. This is not permission to press Enter: the adapter rechecks
+   * ownership and this delivery's checks immediately before that key. */
+  recognizedOwnLeftover(name: string): boolean {
+    if (!this.needsInputCheck(name)) return false;
+    const target = this.target(name);
+    return this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "recognized";
+  }
+
   /** Whether this delivery submitted a paste the guard had left unsubmitted, so its result can say so. */
   submittedOwnLeftover(name: string): boolean {
     const target = this.maybeTarget(name);
     return !!target && this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "submitted";
   }
 
-  expectStagedInput(name: string, text: string): void {
+  expectStagedInput(name: string, text: string, noAutomaticResubmit?: boolean): void {
     if (!this.needsInputCheck(name)) return;
     const target = this.target(name);
-    this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null };
+    this.scope.getStore()!.get(target.nodeId)!.staged = { text, collapsedPaste: null, noAutomaticResubmit };
   }
 
-  async notePasted(name: string, text: string): Promise<void> {
+  async notePasted(name: string, text: string, noAutomaticResubmit?: boolean): Promise<void> {
     try {
       if (!this.needsInputCheck(name)) return;
       const target = this.target(name);
       const lease = this.scope.getStore()!.get(target.nodeId)!;
-      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now() };
+      lease.staged = { text, collapsedPaste: null, pastedAt: Date.now(), noAutomaticResubmit };
       const input = await this.inspectInput?.(target, lease.inputFrame ? { text, frame: lease.inputFrame } : undefined).catch(() => null) ?? null;
       if (input) lease.staged.collapsedPaste = ownCollapsedPaste(input, text);
     } catch { /* Observation cannot turn a completed paste into a claimed no-write failure. */ }
@@ -764,7 +783,8 @@ export class SeatDeliveryGuard {
  * seat, so unarchived matches win; archived ones count only when nothing else
  * matches. Exactly one match is still required. */
 export function resolveGuardTarget(db: Database.Database, name: string): GuardTarget | null {
-  const rows = db.prepare(`SELECT n.id AS nodeId,
+  // Reuse the plan, not its rows: each input check must still see a changed binding or occupant.
+  const rows = reusedStatement(db, `SELECT n.id AS nodeId,
       coalesce(b.tmux_session, replace(n.logical_id,'.','-') || '@' || r.name) AS session,
       b.tmux_pane AS pane,
       (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=n.id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant,
@@ -795,11 +815,36 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
   return target;
 }
 
-/** An external-CLI seat's newest occupant generation by its external session name, which resolveGuardTarget's address
- *  rules don't match: the one unarchived external_cli binding with that name, else null (none or several). */
-export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
-  const rows = db.prepare(`SELECT (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
+/** An external-CLI seat by its external session name, which resolveGuardTarget's address rules don't match: the one
+ *  unarchived external_cli binding with that name (its node and newest occupant generation), else null (none or several). */
+export function resolveExternalCliNode(db: Database.Database, name: string): { nodeId: string; occupant: string | null } | null {
+  const rows = db.prepare(`SELECT b.node_id AS nodeId, (SELECT generation_uuid FROM occupant_tenures t WHERE t.node_id=b.node_id ORDER BY generation_ordinal DESC LIMIT 1) AS occupant
     FROM bindings b JOIN nodes n ON n.id=b.node_id JOIN rigs r ON r.id=n.rig_id
-    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ occupant: string | null }>;
-  return rows.length === 1 ? rows[0]!.occupant : null;
+    WHERE b.attachment_type='external_cli' AND b.external_session_name=? AND r.archived_at IS NULL`).all(name) as Array<{ nodeId: string; occupant: string | null }>;
+  return rows.length === 1 ? rows[0]! : null;
+}
+
+/** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
+export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
+  return resolveExternalCliNode(db, name)?.occupant ?? null;
+}
+
+export function watchdogTargetNameCarried(db: Database.Database, sessions: Pick<SessionRegistry, "carriesSessionName">, name: string): boolean {
+  return sessions.carriesSessionName(name) || resolveAddressedNode(db, name) !== null;
+}
+
+/** Generation of the addressed seat, shared by watchdog selection and dispatch. Lookup errors remain errors. */
+export function resolveAddressedOccupantGeneration(db: Database.Database, sessions: Pick<SessionRegistry, "currentOccupantTenure">, name: string): string | null {
+  const target = resolveAddressedNode(db, name);
+  // Preserve address selection, but read the tenure and newest session's unknown mark in one snapshot.
+  return target ? sessions.currentOccupantTenure(target.nodeId)?.generationUuid ?? null : null;
+}
+
+/** The ledger's last generation can disprove an older job's target, but cannot identify an unknown occupant. */
+export function resolveAddressedLastRecordedGeneration(db: Database.Database, name: string): string | null {
+  return resolveAddressedNode(db, name)?.occupant ?? null;
+}
+
+function resolveAddressedNode(db: Database.Database, name: string) {
+  return resolveGuardTarget(db, name) ?? resolveExternalCliNode(db, name);
 }

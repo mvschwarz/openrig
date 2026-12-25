@@ -55,7 +55,11 @@ function fixture(generation: string | null = GENERATION) {
     postActivity(payload) {
       payloads.push(payload);
       if (!payload.eventFamily) pending.push(post(payload));
+      // The daemon keeps a written session file's identity and says so.
+      return payload.eventFamily === "session_identity" ? Promise.resolve({ ok: true, tokenPersisted: true }) : undefined;
     },
+    // Pi has written its session file.
+    sessionFileExists: () => true,
   };
   const core = new RunnerCore(io, { sessionName: SESSION, nodeId: NODE, generation: generation ?? undefined, launchId: "launch-not-generation" });
   return { core, payloads, post, store,
@@ -75,7 +79,7 @@ describe("Pi occupant-bound activity (#29)", () => {
     }
     f.core.handlePiExit(0);
     const responses = await f.flush();
-    expect(f.payloads).toHaveLength(8); // the run's accepted turn, its five events' hooks, the identity post and the exit
+    expect(f.payloads).toHaveLength(9); // the run's accepted turn, its five events' hooks, the identity post, the exit, and the turn-result report for the runner's own ended turn
     for (const payload of f.payloads) expect(payload).toMatchObject({
       nodeId: NODE, sessionName: SESSION, runtime: "pi", generation: GENERATION,
     });

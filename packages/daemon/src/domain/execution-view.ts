@@ -76,6 +76,9 @@ export interface ExecutionViewDeps {
     } | null;
   };
   pickupCompaction?: PickupCompactionReader;
+  /** The owner's answered permission-prompt waits (AgentActivityStore.endedPersonWaits), the reader the queue's own pickup
+   *  reading uses, so a row reads the same here as through the queue. Absent, the wait counts as none. */
+  personWait?: (session: string, sinceMs: number, untilMs: number) => { waitedMs: number; lastEndedAt: string } | null;
   now?: () => Date;
   buildInfo?: BuildInfo;
   /** Injectable for tests; synchronous fakes are also accepted. */
@@ -968,6 +971,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       activity: arbitrated?.activity, needsInput: arbitrated?.needsInput.count, needsInputReason: arbitrated?.needsInput.reason,
       backgroundWork: arbitrated?.backgroundWork ?? null, compaction: readPickupCompaction(deps.pickupCompaction, r.destination_session),
       inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
+      personWait: (sinceMs, untilMs) => deps.personWait?.(r.destination_session, sinceMs, untilMs) ?? null,
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,
       postClaimMotionCount: Number(r.post_claim_motion ?? 0),
@@ -1199,7 +1203,15 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   // Keep Git children serial and bounded per call; caches belong to this read,
   // so mutable refs (HEAD/main) are observed again on the next request.
   const q4: Record<string, unknown>[] = [];
-  for (const s of slices) q4.push(await ladderFor(s));
+  let sliceLoopStart = performance.now();
+  for (const s of slices) {
+    if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
+      sliceLoopStart = performance.now();
+    }
+    q4.push(await ladderFor(s));
+  }
   // #2761: say once what the mission records for the ladder, so missing records never read as missing work.
   const withCandidate = q4.filter((l) => (l["built"] as { candidate_sha?: unknown }).candidate_sha !== INDETERMINATE).length;
   const withMergeReport = q4.filter((l) => !!(l["folded"] as { merge_report?: unknown }).merge_report).length;
@@ -1217,7 +1229,13 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
 
   // ---- Q2 sequencing ----
   const q2 = [];
+  sliceLoopStart = performance.now();
   for (const s of slices) {
+    if (performance.now() - sliceLoopStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      opts?.signal?.throwIfAborted();
+      sliceLoopStart = performance.now();
+    }
     const fm = s.frontmatter;
     const arranged = typeof s.id === "string" ? arrangementSlice(s.id, s.dir) : null;
     const dependsOn = arranged?.dependsOn ?? parseArrayField(fm["depends_on"]);
@@ -1335,6 +1353,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
       backgroundWork: activity?.backgroundWork ?? null, compaction: readPickupCompaction(deps.pickupCompaction, r.destination_session),
       inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
+      personWait: (sinceMs, untilMs) => deps.personWait?.(r.destination_session, sinceMs, untilMs) ?? null,
       state: r.state,
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,
@@ -1348,7 +1367,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
             WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
           ${boundary}
         ORDER BY w.transition_id DESC LIMIT 1`)
-      .get(r.qitem_id)) as { wake_ref: string; phase: string } | undefined;
+      .get(r.qitem_id), deps.db) as { wake_ref: string; phase: string } | undefined;
     // park_kind is a CLOSED enum from the DESIGN: deliberate-with-wake |
     // stalled | indeterminate. Nothing else may leak in (the live artifact
     // once emitted 'working' here), and the enum member is lowercase.

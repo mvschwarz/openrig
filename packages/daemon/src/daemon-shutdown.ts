@@ -1,4 +1,6 @@
 import { writeFileSync, renameSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+export { requestWindowsDaemonStop, startWindowsDaemonControl } from "./windows-daemon-control.js";
 
 export const DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 export const DAEMON_STOP_WAIT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS + 2_000;
@@ -41,11 +43,54 @@ export interface DaemonShutdownReceipt {
   outcome: "clean" | "failed" | "timed-out";
   phase: string;
   failures: Array<{ phase: string; error: string }>;
+  requestId?: string;
+  /** Diagnostic additions (compatible with v1 readers). Each phase that began: its start and elapsed time in ms from the
+   *  callback's start; elapsedMs is null and result "pending" for the phase the budget ended in. */
+  phases?: ShutdownPhaseTiming[];
+  /** Only on a timed-out shutdown: the connection-close operations still unsettled when the budget ended, each HTTP
+   *  listener and the managed WebSocket close separately. Empty when none was in flight. A pending operation says what
+   *  was still open, not why. */
+  pendingCloses?: ShutdownPendingClose[];
 }
+
+export interface ShutdownPhaseTiming { name: string; startMs: number; elapsedMs: number | null; result: "ok" | "failed" | "pending" }
+
+/** The most requests one pending HTTP close lists; the counts cover all of them. */
+export const SHUTDOWN_PENDING_REQUESTS_LISTED = 20;
+const SHUTDOWN_PATH_CHARS = 200;
+
+export type ShutdownPendingClose =
+  | { kind: "http"; listener: string | null; closeAgeMs: number; activeRequests: number; admittedAfterCloseBegan: number;
+      openSockets: number | null; requests: Array<{ method: string; path: string; ageMs: number; afterCloseBegan: boolean; eventStream: boolean }> }
+  | { kind: "websocket"; closeAgeMs: number; serverClosed: boolean; terminateSent: boolean; openClients: number | null }
+  | { kind: "unknown"; error: string };
+
+// Close operations in flight, described only if the whole-shutdown budget ends while they are. Each removes itself when it settles.
+const pendingCloses = new Set<() => ShutdownPendingClose>();
+function describePendingCloses(): ShutdownPendingClose[] {
+  return [...pendingCloses].map((describe) => {
+    try { return describe(); } catch (error) { return { kind: "unknown" as const, error: String(error).slice(0, SHUTDOWN_PATH_CHARS) }; }
+  });
+}
+/** Method and bare path only: no scheme, authority (user info, host), query string, fragment, headers or body. */
+function requestLine(request: unknown): { method: string; path: string } {
+  const { method, url } = (request ?? {}) as { method?: unknown; url?: unknown };
+  return { method: String(method ?? "").slice(0, 16), path: barePath(String(url ?? "")) };
+}
+export function barePath(target: string): string {
+  // An absolute-form target (http://user:pass@host/p) keeps only its path; any other form that isn't a path ("*",
+  // host:port) is reported as that kind, never as text.
+  const absolute = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i.exec(target);
+  const rest = absolute ? target.slice(absolute[0].length) || "/" : target;
+  if (!rest.startsWith("/")) return rest === "*" ? "*" : "(non-path target)";
+  return rest.split(/[?#]/, 1)[0]!.slice(0, SHUTDOWN_PATH_CHARS);
+}
+const elapsed = (sinceMs: number) => Math.round(performance.now() - sinceMs);
 
 interface ServerShutdownHandle {
   close(callback: (error?: Error) => void): unknown;
   closeIdleConnections?: () => void;
+  address?: () => unknown;
 }
 
 interface StreamResponse {
@@ -55,22 +100,41 @@ interface StreamResponse {
   once(event: "close" | "finish", listener: () => void): unknown;
 }
 
+interface TrackedResponse {
+  response: StreamResponse; contentType?: string;
+  method: string; path: string; admittedMs: number; afterCloseBegan: boolean;
+}
 const activeResponses = new WeakMap<object, {
-  responses: Set<{ response: StreamResponse; contentType?: string }>;
+  responses: Set<TrackedResponse>;
   endLateStream?: (response: StreamResponse) => void;
+  /** Diagnostics only. */
+  closeBeganMs?: number;
+  admittedAfterCloseBegan: number;
+  openSockets?: number;
 }>();
 
 /** Register before requests arrive so shutdown can end SSE without cutting ordinary requests. */
 export function trackHttpServerResponses(server: {
-  prependListener(event: "request", listener: (request: unknown, response: StreamResponse) => void): unknown;
+  // Method syntax: a server typed for the "request" event alone still fits; "connection" is registered best-effort.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  prependListener(event: "request" | "connection", listener: (...args: any[]) => void): unknown;
 }, observeRequest?: (request: unknown, response: unknown) => void): void {
   if (activeResponses.has(server)) return;
-  const responses = new Set<{ response: StreamResponse; contentType?: string }>();
-  const state: NonNullable<ReturnType<typeof activeResponses.get>> = { responses };
+  const responses = new Set<TrackedResponse>();
+  const state: NonNullable<ReturnType<typeof activeResponses.get>> = { responses, admittedAfterCloseBegan: 0 };
   activeResponses.set(server, state);
-  server.prependListener("request", (_request, response) => {
+  // Diagnostics only: the sockets this listener holds, upgraded ones included, for a timed-out shutdown's receipt.
+  try {
+    server.prependListener("connection", (socket: { once(event: "close", listener: () => void): unknown }) => {
+      state.openSockets = (state.openSockets ?? 0) + 1;
+      socket.once("close", () => { state.openSockets = (state.openSockets ?? 1) - 1; });
+    });
+  } catch { /* The count stays unknown. */ }
+  server.prependListener("request", (_request: unknown, response: StreamResponse) => {
     try { observeRequest?.(_request, response); } catch { /* Observation cannot change HTTP/shutdown. */ }
-    const tracked: { response: StreamResponse; contentType?: string } = { response };
+    const afterCloseBegan = state.closeBeganMs !== undefined;
+    if (afterCloseBegan) state.admittedAfterCloseBegan++;
+    const tracked: TrackedResponse = { response, ...requestLine(_request), admittedMs: performance.now(), afterCloseBegan };
     responses.add(tracked);
     const writeHead = response.writeHead;
     response.writeHead = function (statusCode, ...args) {
@@ -110,9 +174,26 @@ export function closeHttpServer(server: ServerShutdownHandle, graceMs = DAEMON_H
         server.closeIdleConnections?.();
       } catch (error) { finish(error as Error); }
     }, graceMs);
+    const closeBeganMs = performance.now();
+    // Read before server.close(): a closed server's address() is null.
+    const listener = listenerLabel(server);
+    const tracking = activeResponses.get(server);
+    if (tracking && tracking.closeBeganMs === undefined) tracking.closeBeganMs = closeBeganMs;
+    const describe = (): ShutdownPendingClose => {
+      const requests: Extract<ShutdownPendingClose, { kind: "http" }>["requests"] = [];
+      for (const tracked of tracking?.responses ?? []) {
+        if (requests.length >= SHUTDOWN_PENDING_REQUESTS_LISTED) break;
+        requests.push({ method: tracked.method, path: tracked.path, ageMs: elapsed(tracked.admittedMs), afterCloseBegan: tracked.afterCloseBegan,
+          eventStream: String(tracked.contentType ?? "").split(";")[0]!.trim().toLowerCase() === "text/event-stream" });
+      }
+      return { kind: "http", listener, closeAgeMs: elapsed(closeBeganMs), activeRequests: tracking?.responses.size ?? 0,
+        admittedAfterCloseBegan: tracking?.admittedAfterCloseBegan ?? 0, openSockets: tracking?.openSockets ?? null, requests };
+    };
+    pendingCloses.add(describe);
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
+      pendingCloses.delete(describe);
       clearTimeout(forceCloseTimer);
       if (error) reject(error);
       else resolve();
@@ -129,6 +210,64 @@ export function closeHttpServer(server: ServerShutdownHandle, graceMs = DAEMON_H
   });
 }
 
+function listenerLabel(server: ServerShutdownHandle): string | null {
+  try {
+    const address = server.address?.();
+    if (typeof address === "string") return address.slice(0, SHUTDOWN_PATH_CHARS);
+    if (address && typeof address === "object") {
+      const { address: host, port } = address as { address?: unknown; port?: unknown };
+      return `${String(host)}:${String(port)}`;
+    }
+  } catch { /* unknown */ }
+  return null;
+}
+
+interface WebSocketServerShutdownHandle {
+  clients: Iterable<{ close(code?: number, reason?: string): void; terminate(): void }> & { size?: number };
+  close(callback: (error?: Error) => void): unknown;
+}
+
+/** Stop accepting WebSocket upgrades and give every connected client a normal going-away close (1001); terminate the
+ *  clients still open after the grace period. Settles once every client is gone. An upgraded socket isn't one of the
+ *  HTTP server's idle connections, so without this an open terminal holds the connections phase until the budget ends. */
+export function closeWebSocketServer(server: WebSocketServerShutdownHandle, graceMs = DAEMON_HTTP_CONNECTION_GRACE_MS): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const closeBeganMs = performance.now();
+    let terminateSent = false;
+    let serverClosed = false;
+    const describe = (): ShutdownPendingClose => {
+      // The client set's size, read without visiting a client; a collection without one counts as unknown.
+      let openClients: number | null = null;
+      try { if (typeof server.clients.size === "number") openClients = server.clients.size; } catch { /* unknown */ }
+      return { kind: "websocket", closeAgeMs: elapsed(closeBeganMs), serverClosed, terminateSent, openClients };
+    };
+    pendingCloses.add(describe);
+    const settle = () => { pendingCloses.delete(describe); };
+    const terminateTimer = setTimeout(() => {
+      terminateSent = true;
+      for (const client of server.clients) {
+        try { client.terminate(); } catch { /* already gone */ }
+      }
+    }, graceMs);
+    try {
+      server.close((error) => {
+        serverClosed = true;
+        settle();
+        clearTimeout(terminateTimer);
+        if (error) reject(error);
+        else resolve();
+      });
+      for (const client of server.clients) {
+        try { client.close(1001, "daemon shutting down"); } catch { /* already closing */ }
+      }
+    } catch (error) {
+      settle();
+      clearTimeout(terminateTimer);
+      reject(error as Error);
+    }
+  });
+}
+
 /** One budget for the existing sequential cleanup, including its first await.
  * ponytail: this bounds asynchronous shutdown only; a synchronous event-loop
  * wedge still needs identity-checked operator recovery, not another supervisor. */
@@ -139,15 +278,17 @@ export function createDaemonShutdown(options: {
   timeoutMs?: number;
   exit?: (code: number) => void;
   log?: (message: string) => void;
-}): (signal: string) => void {
+}): (signal: string, requestId?: string) => void {
   let started = false;
-  return (signal) => {
+  return (signal, requestId) => {
     if (started) return;
     started = true;
     markDaemonStopping();
     let finished = false;
     let phase = "starting";
     const startedAt = new Date().toISOString();
+    const startedMs = performance.now();
+    const phases: ShutdownPhaseTiming[] = [];
     const failures: DaemonShutdownReceipt["failures"] = [];
     const timeoutMs = options.timeoutMs ?? DAEMON_SHUTDOWN_TIMEOUT_MS;
     const log = options.log ?? console.error;
@@ -165,6 +306,9 @@ export function createDaemonShutdown(options: {
         schema: "openrig.daemon-shutdown/v1", pid: process.pid, startedAt,
         completedAt: new Date().toISOString(), outcome,
         phase: outcome === "clean" ? "complete" : phase, failures,
+        ...(requestId ? { requestId } : {}),
+        phases,
+        ...(outcome === "timed-out" ? { pendingCloses: describePendingCloses() } : {}),
       };
       try {
         const temp = `${options.receiptPath}.${process.pid}.tmp`;
@@ -189,7 +333,11 @@ export function createDaemonShutdown(options: {
       for (const [name, run] of options.phases) {
         if (finished) return;
         phase = name;
-        try { await run(); } catch (error) { if (!finished) fail(error); }
+        const timing: ShutdownPhaseTiming = { name, startMs: elapsed(startedMs), elapsedMs: null, result: "pending" };
+        phases.push(timing);
+        const phaseStartMs = performance.now();
+        try { await run(); if (!finished) timing.result = "ok"; } catch (error) { if (!finished) { fail(error); timing.result = "failed"; } }
+        if (!finished) timing.elapsedMs = elapsed(phaseStartMs);
       }
       if (finished) return;
       if (failures.length === 0) {

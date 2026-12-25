@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { promisify } from "node:util";
-import Database from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
 import { isStagedSendScriptPath, noticeLine, notAppliedNotice, type SeatProcessLimitsNotice, type TmuxAdapter } from "../adapters/tmux.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
@@ -15,18 +14,23 @@ import {
   codexProcessArgv, codexProcessResumeToken, listNativeProcesses, processArgv, verifyCodexPaneProcess,
   type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
-import { CodexThreadIdResolver, resolveCodexDbPaths, type CodexThreadEvidence } from "./codex-thread-id.js";
+import { CodexThreadIdResolver, type CodexThreadEvidence } from "./codex-thread-id.js";
+import { findCodexRollout } from "./codex-thread-roots.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import type { RunningCodexLaunch } from "../adapters/codex-runtime-adapter.js";
 import { emittedEffortFromArgv } from "./seat-effort.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
+import { CODEX_CONVERSATION_PLUGIN_OFF } from "./codex-core-plugin-install.js";
+import { CODEX_REVIEWER_PERSON_OVERRIDE } from "./codex-approvals.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { shellWords } from "../adapters/shell-quote.js";
 import { codexCredentialStore } from "./codex-auth.js";
+import { AppliedLaunchObservationStore } from "./applied-launch-observation-store.js";
+import type { AppliedLaunchObservation } from "./permission-drift.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -51,14 +55,18 @@ export type InPlaceRestartTmux = Pick<TmuxAdapter,
 
 /** The Codex runtime adapter's resume surface this operation reuses. */
 export interface InPlaceCodexLauncher {
-  /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. */
+  /** `preview` builds the same command without bringing the Codex config to OpenRig's managed state. `appliedLaunch` is
+   *  the launch facts of the command it built, which a dispatched replacement records for the seat. */
   buildResumeCommand(binding: NodeBinding, opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string; preview?: boolean }):
-    Promise<{ ok: true; command: string; core: string } | { ok: false; error: string }>;
+    Promise<{ ok: true; command: string; core: string; appliedLaunch?: AppliedLaunchObservation; omittedDefaultWritableRoots?: boolean; envelopeRootsEmpty?: boolean; warnings?: string[] } | { ok: false; error: string }>;
   /** `nodeId` lets the resume proof read the seat's own CODEX_HOME when it declares one; `home`, the one the running
    *  Codex was read using, wins over both that and the daemon's. */
   verifyResumeInPane(tmuxSession: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
   /** Types a built command into the pane's shell and verifies the resume, preparing nothing again. */
   sendResumeCommand(tmuxSession: string, command: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
+  /** A built command this operation ran itself (the direct-native respawn) was dispatched, so what its build deferred
+   *  until dispatch is committed, as sendResumeCommand does for a typed one. */
+  resumeCommandDispatched?(command: string): void;
   /** #3385: with the seat's old Codex stopped, complete an openrig-core upgrade waiting in `home` before its Codex starts
    *  again. Returns why it still waits, if it does. */
   upgradeCorePluginForResume?(nodeId: string, home: string): Promise<string | undefined>;
@@ -171,7 +179,7 @@ export interface InPlaceRestartReport {
   /** A restart of this seat that started under an earlier daemon run and never recorded a result. */
   staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
   /** The seat's latest recorded in-place restart result, if any. */
-  lastRestart?: { outcome: string; finishedAt: string };
+  lastRestart?: LastRestart;
   remainingStep?: string;
   recoveryCommand?: string;
   couldNotSee?: string[];
@@ -218,7 +226,7 @@ const NOT_VERIFIED = [
 
 interface Observed {
   ok: true; report: InPlaceRestartReport; codexPid: number; codexStartedAt: string | null; panePid: number;
-  relaunch: { command: string; core: string }; priorRemainOnExit: string | null;
+  relaunch: { command: string; core: string; appliedLaunch?: AppliedLaunchObservation }; priorRemainOnExit: string | null;
   cwd: string; oldExe: string | null;
 }
 
@@ -260,37 +268,38 @@ export class CodexInPlaceRestart {
     if (!observed.ok) return observed;
     const { report } = observed;
     const { sessionName, seat } = target;
-    this.persist({
-      type: RESTART_STARTED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
-      pane: report.pane, paneShape: report.paneShape, oldPid: observed.codexPid, oldStartedAt: observed.codexStartedAt,
-      codexHome: report.codexHome, reason: input.reason.trim(), operator: input.operator,
+    return whileRestartInFlight(seat.nodeId, async () => {
+      this.persist({
+        type: RESTART_STARTED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+        pane: report.pane, paneShape: report.paneShape, oldPid: observed.codexPid, oldStartedAt: observed.codexStartedAt,
+        codexHome: report.codexHome, reason: input.reason.trim(), operator: input.operator,
+      });
+      // From here every exit attempts to record a result, including a throw.
+      const progress: RestartProgress = { stage: "stop", paneHeld: undefined };
+      let result: InPlaceRestartReport;
+      try {
+        result = await this.restart(target, observed, progress);
+      } catch (error) {
+        result = {
+          ...report, outcome: "native_unknown", recoveryCommand: observed.relaunch.core,
+          ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
+          couldNotSee: [`what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
+          message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards.`,
+        };
+      }
+      // Where the pane's text stood when the restart finished: an anchor at the end of its history, and the
+      // Account lines after it. --verify counts only lines beyond these, so text that was there before is never
+      // evidence, however much older history tmux has trimmed since.
+      const accountTextAtRestart = result.outcome === "restarted_account_unverified"
+        ? accountTextMark(await this.deps.tmux.capturePaneHistoryParts(result.pane).catch(() => null))
+        : null;
+      this.persist({
+        type: RESTART_FINISHED, sessionId: target.sessionId, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+        outcome: result.outcome!, newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
+        codexHome: result.codexHome, paneHeld: result.paneHeld ? true : false, accountTextAtRestart, finishedAt: this.now().toISOString(),
+      });
+      return result;
     });
-    // From here every exit records a result, including a throw: a started restart with no result would
-    // otherwise refuse every later restart and preview of this seat.
-    const progress: RestartProgress = { stage: "stop", paneHeld: undefined };
-    let result: InPlaceRestartReport;
-    try {
-      result = await this.restart(target, observed, progress);
-    } catch (error) {
-      result = {
-        ...report, outcome: "native_unknown", recoveryCommand: observed.relaunch.core,
-        ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
-        couldNotSee: [`what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
-        message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards.`,
-      };
-    }
-    // Where the pane's text stood when the restart finished: an anchor at the end of its history, and the
-    // Account lines after it. --verify counts only lines beyond these, so text that was there before is never
-    // evidence, however much older history tmux has trimmed since.
-    const accountTextAtRestart = result.outcome === "restarted_account_unverified"
-      ? accountTextMark(await this.deps.tmux.capturePaneHistoryParts(result.pane).catch(() => null))
-      : null;
-    this.persist({
-      type: RESTART_FINISHED, rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
-      outcome: result.outcome!, newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
-      codexHome: result.codexHome, paneHeld: result.paneHeld ? true : false, accountTextAtRestart, finishedAt: this.now().toISOString(),
-    });
-    return result;
   }
 
   /** #3253: the restart's structured warning, on the report (and every result built from it). It is logged only once
@@ -332,6 +341,7 @@ export class CodexInPlaceRestart {
       progress.stage = "resume";
       // The relaunch runs in the home the running Codex used (anything else refused as drift), so the proof reads that one.
       launch = await this.deps.codex.sendResumeCommand(sessionName, relaunch.command, report.conversationId, target.seat.nodeId, report.codexHome);
+      this.recordReplacementLaunch(target, relaunch, launch);
       if (!launch.ok) return this.incomplete(report, launch, recoveryCommand);
       this.logProcessLimits(report);
       progress.stage = "identity check";
@@ -376,6 +386,7 @@ export class CodexInPlaceRestart {
     if (!respawned.ok) {
       return this.afterFailedStop(target, report, observed, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
     }
+    this.deps.codex.resumeCommandDispatched?.(relaunch.command);
     // The respawn returns its process-limits notice both as processLimits and as a warning line; the report keeps it
     // once, as processLimits, which the CLI prints as its own line.
     const limitsLine = respawned.processLimits ? noticeLine(respawned.processLimits) : undefined;
@@ -385,6 +396,7 @@ export class CodexInPlaceRestart {
     else this.logProcessLimits(report);
     progress.stage = "resume";
     launch = await this.deps.codex.verifyResumeInPane(sessionName, report.conversationId, target.seat.nodeId, report.codexHome);
+    this.recordReplacementLaunch(target, relaunch, launch);
     if (!launch.ok) return this.incomplete(report, launch, recoveryCommand, held);
     progress.stage = "identity check";
     const verified = await this.verifyReplacement(target, report, oldExe);
@@ -396,6 +408,18 @@ export class CodexInPlaceRestart {
     }
     progress.paneHeld = undefined;
     return verified;
+  }
+
+  /** #5016: a replacement the restart dispatched was started with the relaunch's arguments, so the relaunch's launch facts
+   *  replace the prior launch's in the seat's current observation, as a Claude in-place restart's do. The printed recovery command reads them:
+   *  the Codex version that decides a resume's writable_roots form, and the plain floor's network choice where the relaunch
+   *  made one. A version the relaunch didn't read clears the prior one, so the command says it isn't recorded instead of
+   *  repeating an older Codex's form. Planning, and a restart that dispatched nothing, keep the prior facts. */
+  private recordReplacementLaunch(target: InPlaceRestartTarget, relaunch: Observed["relaunch"], launched: HarnessLaunchResult): void {
+    const generation = target.binding.launchGeneration;
+    if (!generation || !relaunch.appliedLaunch || !(launched.ok || launched.recovery === "attention_required")) return;
+    new AppliedLaunchObservationStore(this.deps.db).updateCurrentPermissionObservation(target.seat.nodeId, generation,
+      { ...relaunch.appliedLaunch, codexVersion: relaunch.appliedLaunch.codexVersion });
   }
 
   /** #3385: between the old Codex's stop and the new one's start, the one moment this seat runs no Codex, complete an
@@ -606,9 +630,28 @@ export class CodexInPlaceRestart {
     // a manual resume can carry a person's override too. This restart doesn't rebuild startup guidance or preserve that
     // override. Let the restart proceed, and name the change in its plan/result instead of claiming ownership or retention.
     const changedSettings = settingsDrift(effective, relaunched);
+    // #5016: on Codex 0.178.0 or later a resume leaves out an envelope's empty writable_roots (stored [] or never set), so
+    // Codex restores the conversation's saved folders instead of replacing them; older Codex gets writable_roots=[]. For
+    // that envelope, a running Codex and its relaunch that each use one of those two forms aren't drift, whichever way the
+    // restart crosses 0.178.0 (an upgrade, or a rollback); any other list on either side still is.
+    const defaultRootsForm = (config: readonly string[]) => {
+      const entries = config.filter((entry) => entry.startsWith("sandbox_workspace_write.writable_roots="));
+      return entries.length === 0 || (entries.length === 1 && entries[0] === "sandbox_workspace_write.writable_roots=[]");
+    };
+    const dropLegacyDefaultWritableRoots = Boolean(relaunch.envelopeRootsEmpty ?? relaunch.omittedDefaultWritableRoots)
+      && defaultRootsForm(effective.config) && defaultRootsForm(relaunched.config);
+    // The two forms can give different folders: left out, Codex uses the conversation's saved writable roots; [] on older
+    // Codex replaces them. So when the form changes, the plan says which way, and that the folders weren't compared.
+    const sendsEmptyRoots = (config: readonly string[]) => config.includes("sandbox_workspace_write.writable_roots=[]");
+    const rootsFormChange = !dropLegacyDefaultWritableRoots || sendsEmptyRoots(effective.config) === sendsEmptyRoots(relaunched.config) ? ""
+      : sendsEmptyRoots(effective.config)
+        ? " Writable roots are the exception: the running Codex sends writable_roots=[], and the relaunch leaves it out, so Codex uses the conversation's saved writable roots. Those can differ from the running ones; OpenRig didn't compare them."
+        : " Writable roots are the exception: the running Codex leaves writable_roots out, so it uses the conversation's saved writable roots, and the relaunch sends writable_roots=[] in their place. The folders it can write can differ from the running ones; OpenRig didn't compare them.";
     const guidanceChanges = changedSettings.includes(DEVELOPER_INSTRUCTIONS_DRIFT);
     const drift = [
-      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice) && key !== DEVELOPER_INSTRUCTIONS_DRIFT),
+      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice)
+        && key !== DEVELOPER_INSTRUCTIONS_DRIFT
+        && (!dropLegacyDefaultWritableRoots || key !== "config sandbox_workspace_write.writable_roots")),
       ...(facts.cwd && facts.cwd !== cwd ? ["cwd"] : []),
       ...(relaunchHome !== codexHome ? ["codex home"] : []),
     ];
@@ -636,6 +679,7 @@ export class CodexInPlaceRestart {
         note: (applyChoice
           ? `The restart keeps the settings the running Codex uses (effective), except effort: it sends the seat's saved effort choice ${effort.relaunch} in place of ${effort.running ?? "no flag"}. Other saved choices are shown, not applied.`
           : "The restart keeps the settings the running Codex uses (effective), effort included. Saved choices for the next managed launch are shown, not applied.")
+          + rootsFormChange
           + (guidanceChanges ? " The observed developer_instructions command-line override changes on restart; it is not preserved. This in-place restart does not rebuild startup guidance. Use rig down, then rig up --existing for the normal restore path." : "") },
       codexHome,
       codexNoDaemonFlag: running.daemonOptOut
@@ -647,7 +691,8 @@ export class CodexInPlaceRestart {
       peers: await this.peers(seat.nodeId, codexHome),
       oldProcess: { pid: process.pid, startedAt },
       ...history,
-      warnings: [],
+      // The relaunch's own notes, such as what it can't establish about leaving the conversation plugin out.
+      warnings: [...(relaunch.warnings ?? [])],
     };
     return { ok: true, report, codexPid: top.pid, codexStartedAt: top.startedAt ?? null, panePid, relaunch, priorRemainOnExit, cwd, oldExe: facts.exe };
   }
@@ -816,7 +861,7 @@ export class CodexInPlaceRestart {
     return {
       verdict: "unverified",
       credentialStore: store === undefined
-        ? { value: null, state: "unreadable", detail: "config.toml could not be read; the credential backend in effect is unknown." }
+        ? { value: null, state: "unreadable", detail: "config.toml could not be read or parsed; the credential backend in effect is unknown." }
         : store === null
           ? { value: null, state: "unset", detail: "config.toml sets no cli_auth_credentials_store; Codex's default applies. Administrator requirements were not read." }
           : { value: store, state: "read", detail: store === "file" ? "File-backed: a switched auth.json is what Codex reads." : `Backend "${store}": a copied auth.json may not change the account in use.` },
@@ -1121,15 +1166,22 @@ export function parseEffectiveSettings(argv: string[]): EffectiveSettings {
 /** The one command-line override exempted from drift refusal; its ownership is not inferred from its key. */
 const DEVELOPER_INSTRUCTIONS_DRIFT = "config developer_instructions";
 
-/** Which settings differ. Config overrides are named by key only; their values may be paths. */
+/** Which settings differ. Config overrides are named by key only; their values may be paths. OpenRig's own exact
+ *  override that leaves the person's conversation plugin out of a seat is no drift, and so is the one naming the person as
+ *  approvals reviewer when the relaunch passes it: a seat started before OpenRig passed them gains them on restart. The
+ *  reviewer override on the running Codex that the relaunch drops (a config now names a reviewer) differs, so who answers
+ *  approvals doesn't change without the person knowing. Any other value of those keys still differs. */
 function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings): string[] {
   const differs: string[] = [];
   for (const key of ["model", "profile", "sandbox", "approval"] as const) if (running[key] !== relaunch[key]) differs.push(key);
   if (running.bypass !== relaunch.bypass) differs.push("approval/sandbox bypass");
   const configKey = (entry: string) => entry.split("=")[0]!;
-  const a = new Set(running.config);
-  const b = new Set(relaunch.config);
-  const keys = new Set([...running.config.filter((entry) => !b.has(entry)), ...relaunch.config.filter((entry) => !a.has(entry))].map(configKey));
+  const reviewerKept = relaunch.config.includes(CODEX_REVIEWER_PERSON_OVERRIDE);
+  const owned = (entries: string[]) => entries.filter((entry) => entry !== CODEX_CONVERSATION_PLUGIN_OFF
+    && !(reviewerKept && entry === CODEX_REVIEWER_PERSON_OVERRIDE));
+  const a = new Set(owned(running.config));
+  const b = new Set(owned(relaunch.config));
+  const keys = new Set([...owned(running.config).filter((entry) => !b.has(entry)), ...owned(relaunch.config).filter((entry) => !a.has(entry))].map(configKey));
   for (const key of [...keys].sort()) differs.push(key === "model_reasoning_effort" ? "effort" : `config ${key}`);
   return differs;
 }
@@ -1298,16 +1350,7 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
       try { return { mtimeMs: fs.statSync(nodePath.join(codexHome, "auth.json")).mtimeMs }; } catch { return null; }
     },
     findRollout(codexHome, conversationId) {
-      for (const dbPath of resolveCodexDbPaths("", "state", undefined, codexHome)) {
-        try {
-          const db = new Database(dbPath, { readonly: true });
-          try {
-            const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(conversationId) as { rollout_path: string | null } | undefined;
-            if (row?.rollout_path) return row.rollout_path;
-          } finally { db.close(); }
-        } catch { /* no native state in this file */ }
-      }
-      return null;
+      return findCodexRollout(codexHome, conversationId).path ?? null;
     },
     readRolloutTail(path) {
       const maxBytes = 4 * 1024 * 1024;
@@ -1336,19 +1379,33 @@ export function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: stri
   return row?.seq ?? 0;
 }
 
-/** #3766, shared by both in-place restarters: refuses while a restart of this seat is in flight under THIS daemon, or ran
- *  while the request waited. A started restart from before this daemon started can't still be running: it is reported,
- *  not refused. */
+/** A seat's last recorded in-place restart; `fleetRun` names the fleet run it was part of (#3766), when it was. */
+export interface LastRestart { outcome: string; finishedAt: string; fleetRun?: string }
+
+/** #4628, shared by both in-place restarters: the seats whose in-place restart is running in this daemon process, held
+ *  from just before its started event is written until its execute ends, however it ends. */
+const restartsInFlight = new Set<string>();
+
+/** Runs one seat's in-place restart, from its started event on, with the seat held as in flight (#4628). */
+export async function whileRestartInFlight<T>(nodeId: string, restart: () => Promise<T>): Promise<T> {
+  restartsInFlight.add(nodeId);
+  try { return await restart(); } finally { restartsInFlight.delete(nodeId); }
+}
+
+/** #3766, shared by both in-place restarters: refuses while a restart of this seat is running in this daemon (#4628), or
+ *  ran while the request waited. Any other started restart with no result can't still be running: one from before this
+ *  daemon started, or one under it whose result wasn't recorded. It is reported, not refused. */
 export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenStartedSeq: number | null, daemonStartedAt: Date):
-  | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: { outcome: string; finishedAt: string } }
+  | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: LastRestart }
   | { ok: false; code: "restart_in_progress"; message: string } {
-  const rows = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
-    .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
-  const latest = rows[0];
-  const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
+  const latest = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_STARTED, RESTART_FINISHED) as { seq: number; type: string; payload: string; created_at: string } | undefined;
+  // Read apart from the latest event: starts with no result can follow the last recorded result, which still shows.
+  const lastFinished = db.prepare("SELECT payload FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
+    .get(nodeId, RESTART_FINISHED) as { payload: string } | undefined;
   const lastRestart = lastFinished ? (() => {
-    const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
-    return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
+    const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string; fleetRun?: string };
+    return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt, ...(payload.fleetRun ? { fleetRun: payload.fleetRun } : {}) } };
   })() : {};
   if (seenStartedSeq !== null && latestRestartStartedSeq(db, nodeId) > seenStartedSeq) {
     return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };
@@ -1356,12 +1413,14 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
   if (latest?.type !== RESTART_STARTED) return lastRestart;
   const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
   const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
-  if (!(startedAt.getTime() < daemonStartedAt.getTime())) {
-    return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
+  if (restartsInFlight.has(nodeId)) {
+    return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} and is still running in this daemon. --plan shows its result once it finishes.` };
   }
   return { ...lastRestart, staleRestart: {
     startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
-    detail: `Started before this daemon did (${daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`,
+    detail: startedAt.getTime() < daemonStartedAt.getTime()
+      ? `Started before this daemon did (${daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`
+      : "Started under this daemon and never recorded a result, and no restart of this seat is running in it now: its result wasn't written. The seat's state above is observed now.",
   } };
 }
 

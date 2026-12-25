@@ -1,8 +1,7 @@
 import { mockShellCommand } from "./shell-command-mock.js";
 import { vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../../src/db/connection.js";
-import { migrate } from "../../src/db/migrate.js";
+import { createMigratedTestDb } from "./test-db-template.js";
 import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 // PL-019: GET /api/rigs/:id/graph + GET /api/rigs/:rigId/nodes/:logicalId
 // now perform a read-side join over queue_items (in-progress qitem
@@ -40,6 +39,8 @@ import { SnapshotRepository } from "../../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../../src/domain/snapshot-capture.js";
 import { RestoreOrchestrator } from "../../src/domain/restore-orchestrator.js";
+import { ServiceOrchestrator } from "../../src/domain/service-orchestrator.js";
+import { ComposeServicesAdapter } from "../../src/adapters/compose-services-adapter.js";
 import { RigSpecExporter } from "../../src/domain/rigspec-exporter.js";
 import { RigSpecPreflight } from "../../src/domain/rigspec-preflight.js";
 import { RigInstantiator, PodRigInstantiator } from "../../src/domain/rigspec-instantiator.js";
@@ -82,6 +83,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "156_queue_erasure_link_indexes.sql": "indexes outbox_entries, inbox_entries and the stream tables (all excluded from the core edge) for queue erasure's lookups; erasure tests migrate the canonical full schema.",
   "082_archive_identity_provenance.sql": "archive extension; 054 is excluded from this core fixture. Archive identity regressions use ALL_MIGRATIONS.",
   "205_queue_transition_writer_runtime.sql": "extends the archive omitted here (054). Writer runtime and archive tests use ALL_MIGRATIONS.",
+  "208_queue_pull_unresolved_replies_waits.sql": "reads the archive omitted here (054) for tags added to a row later; pull tests use ALL_MIGRATIONS.",
   "026_inbox_entries.sql": "inbox subsystem table — not on the shared core edge (inbox suites migrate it inline).",
   "027_outbox_entries.sql": "outbox subsystem table — not on the shared core edge (outbox suites migrate it inline).",
   "028_project_classifications.sql": "project-classification subsystem table — classifier suites migrate it inline.",
@@ -90,6 +92,10 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "087_seat_delivery_guard.sql": "extends outbox_entries (027 is excluded); delivery-guard suites use ALL_MIGRATIONS. Revisit if a core-fixture consumer uses retained delivery.",
   "100_typing_guard_modes.sql": "extends outbox_entries and its typing guard (027 and 087 are excluded); guard-mode and retry suites use ALL_MIGRATIONS.",
   "148_outbox_dispatched_index.sql": "indexes outbox_entries (027 is excluded); outbox suites migrate it inline.",
+  "239_queue_transitions_slack_owner_notice_index.sql": "indexes queue_transitions and queue_transitions_archive (the archive is excluded here); posted-ask reads give the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
+  "240_outbox_open_wake_intent_indexes.sql": "indexes outbox_entries' open wake intents (027 is excluded); the wake drain falls back to its unindexed reads without them, and its plan test migrates ALL_MIGRATIONS.",
+  "226_outbox_owed_held_sender_notice_index.sql": "indexes outbox_entries' owed held-sender notices (027 is excluded); the owed-notice read falls back to the same unindexed query without it, and its plan test migrates ALL_MIGRATIONS.",
+  "235_outbox_retained_audit_index.sql": "indexes outbox_entries' held entries (027 is excluded); the held-reminder retire reads the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
   "203_outbox_runner_receipts_index.sql": "indexes outbox_entries' runner receipts (027 and 100 are excluded); runner and outbox suites migrate ALL_MIGRATIONS.",
   "089_classification_identity_provenance.sql": "extends project_classifications (028 is excluded); classifier fixtures migrate it inline.",
   "129_stream_dispositions.sql": "companion of project_classifications (028 is excluded); stream-disposition suites migrate it inline.",
@@ -106,6 +112,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "039_queue_target_repo.sql": "queue-spine EXTENSION beyond core items+transitions — suites needing target_repo (queue-routes, queue-target-repo) migrate it inline.",
   "040_workflow_specs_diagnostic.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "044_queue_item_summary.sql": "queue-spine EXTENSION column — suites needing the summary column migrate it inline.",
+  "215_pi_usage_entries_node_kind_index.sql": "index on pi_usage_entries (107/108, excluded here); the Pi compaction reader's plan test migrates it inline.",
   "047_events_node_type_index.sql": "events perf index — index/perf suites add it inline; the core edge uses the base events table.",
   "048_queue_item_evidence_ref.sql": "queue-spine EXTENSION column — suites needing evidence_ref migrate it inline.",
   "196_queue_item_evidence_ref_roots.sql": "queue-spine EXTENSION column beside evidence_ref (048) — suites needing evidence_ref migrate both inline.",
@@ -132,12 +139,15 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "140_identity_principal.sql": "the MCP adapter's principal beside 067's stamp (itself excluded); it ALTERs inbox_entries, outbox_entries and queue_transitions_archive (all excluded from the core edge) alongside queue_transitions/stream_items — suites asserting the principal migrate ALL_MIGRATIONS.",
   "068_enforcer_decisions.sql": "W4 compaction-enforcement decision table — the suite was unbuilt and 071 drops the table forward; 068 stays as applied history. No consumer reads it, and 071 is IF EXISTS so it is a no-op on this fixture.",
   "071_drop_enforcer_decisions.sql": "The forward drop of 068, excluded above — this fixture never creates enforcer_decisions, so applying its drop would be a no-op (the DROP is IF EXISTS). Re-check together with 068: if 068 is ever added to the core edge, add this one too or the fixture keeps a table the shipped schema has dropped.",
+  "236_watchdog_history_sent_ok_index.sql": "indexes watchdog_history (032 is excluded); the latest-accepted-send read returns the same row without it, and its plan test migrates ALL_MIGRATIONS.",
   "074_context_usage_watchdog.sql": "watchdog extension migrated inline by context-usage watchdog suites.",
   "075_context_usage_watchdog_generation.sql": "context watchdog generation-binding extension migrated inline by context-usage watchdog suites.",
   "076_owner_notification_levels.sql": "owner-notification columns extend queue transitions plus the archive table (054 is excluded); focused S14 suites use the canonical full migration list.",
   "078_idle_gate_fired_condition.sql": "idle-gate watchdog extension migrated inline by the idle-gate policy suite.",
   "124_context_usage_watchdog_units.sql": "context watchdog token and percent units, extending 074 and 075 (excluded here); migrated inline by the context-usage watchdog units suite.",
   "079_workflow_lifecycle_parallel.sql": "workflow lifecycle identity, frontier, and failure tables — workflow suites migrate the canonical workflow schema inline; the shared core fixture does not read them.",
+  "238_outbox_owed_wake_intent_index.sql": "indexes outbox_entries' owed wake intents (027 is excluded); the group-claim peers read returns the same rows without it, and its plan test migrates ALL_MIGRATIONS.",
+  "239_outbox_text_scrubbed.sql": "extends outbox_entries (027 is excluded) with the send log's text-scrubbed time and its index; send-log retention suites use ALL_MIGRATIONS.",
 };
 
 /** Seam B R6: the full-fixture migration list, exported so file-backed DB-reopen tests migrate IDENTICALLY to
@@ -145,9 +155,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
 export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
 
 export function createFullTestDb(): Database.Database {
-  const db = createDb();
-  migrate(db, migrationsForFullTestDb);
-  return db;
+  return createMigratedTestDb(migrationsForFullTestDb);
 }
 
 export function mockTmuxAdapter(): TmuxAdapter {
@@ -223,6 +231,8 @@ export function createTestApp(
   opts?: {
     cmux?: CmuxAdapter;
     tmux?: TmuxAdapter;
+    /** Opt in to the real service gate with a synthetic Compose executor. */
+    serviceExec?: ExecFn;
     adapters?: Partial<Record<string, RuntimeAdapter>>;
     activityHookToken?: string;
     activityFreshnessMs?: number;
@@ -301,6 +311,9 @@ export function createTestApp(
   const restoreOrchestrator = new RestoreOrchestrator({
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
     checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume, codexResume,
+    ...(opts?.serviceExec ? { serviceOrchestrator: new ServiceOrchestrator({
+      rigRepo, composeAdapter: new ComposeServicesAdapter(opts.serviceExec),
+    }) } : {}),
     ...(opts?.listProcesses ? { listProcesses: opts.listProcesses } : {}),
     ...(opts?.freshLaunch ? { freshLaunch: opts.freshLaunch } : {}),
     ...(opts?.freshLaunchAvailable ? { freshLaunchAvailable: opts.freshLaunchAvailable } : {}),
@@ -477,5 +490,7 @@ export function createTestApp(
     podInstantiator, podBundleSourceResolver, db, tmuxAdapter: tmux,
     agentActivityStore,
     startupOrchestrator,
+    /** The deps object createApp was given, with what createApp itself set on it (index.ts reads those). */
+    deps: testAppDeps,
   };
 }

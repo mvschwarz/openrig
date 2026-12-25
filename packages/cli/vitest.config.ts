@@ -2,6 +2,9 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    // Vitest 5 defaults clearMocks to true. Keep Vitest 4's behavior: mock-call history made at module scope, in a
+    // setup file or in a beforeAll survives into each test, so a "never called" assertion still sees those calls.
+    clearMocks: false,
     include: ["test/**/*.test.ts"],
     // P11 base-health (createProgram-wired flap): a handful of tests build the FULL CLI
     // command tree via createProgram() and drive it through parseAsync — legitimately ~2s

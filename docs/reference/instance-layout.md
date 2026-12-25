@@ -58,6 +58,21 @@ The removed `context.packs_root`, `context.packsRoot`, and
 `context.root`; they are not compatibility aliases. Bundle installation and
 `rig context add` both resolve the same configured landing root.
 
+Since 0.7.28 the CLI reads `config.json` each time it sends the daemon a
+request, so a removed spelling in `config.json` or the environment, or a
+`config.json` that isn't valid JSON, makes a command fail at that request, even
+while the daemon is running:
+
+- `Config file contains removed key "context.packs_root" (context.packsRoot); replace it with "context.root" (context.root).`
+  In `config.json`, change the `packsRoot` key inside `context` to `root`. Edit
+  the file yourself: `rig config set` reads it first, so it refuses too.
+- `OPENRIG_CONTEXT_PACKS_ROOT was removed; use OPENRIG_CONTEXT_ROOT (config key context.root).`
+  Rename the variable to `OPENRIG_CONTEXT_ROOT` where it's set. `rig config reset`
+  deletes `config.json` but doesn't unset an environment variable.
+- `Config file at <path> is malformed. Fix the JSON or reset with: rig config reset`,
+  with the file's path. Fix the JSON by hand, or run `rig config reset`, which
+  deletes the file so every setting in it returns to its default.
+
 ## System World
 
 The System World is the instance-wide baseline selected before topology/role

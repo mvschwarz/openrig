@@ -13,7 +13,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectAllowlistedProviderAuthEnv, createDaemon } from "../src/startup.js";
+import { collectAllowlistedProviderAuthEnv, createDaemon, providerAuthCredentialNames } from "../src/startup.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { StreamStore } from "../src/domain/stream-store.js";
@@ -202,7 +202,9 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_seat, command) => {
         const [key, token] = [...privateEnv][0]!;
         expect(command).not.toContain(token);
-        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], env: {
+        // Its own process group, as a pane's shell has: the runner the command starts, and the runner's agent, join it, so the
+        // test's end stops them all, not only this shell.
+        const child = spawn("/bin/sh", ["-c", command], { cwd: root, stdio: ["pipe", "pipe", "pipe"], detached: true, env: {
           PATH: `${bin}:${process.env.PATH}`, HOME: root, OPENRIG_HOME, OPENRIG_URL: url, OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: seat,
           OPENRIG_RUNTIME: runtime, ANTHROPIC_API_KEY: "fixture-omp-provider", OPENROUTER_API_KEY: "fixture-rpc-provider", FIXTURE_KEY: key, FIXTURE_GRANT: token } });
         child.stdout!.on("data", chunk => { output += String(chunk); }); child.stderr!.on("data", chunk => { output += String(chunk); }); children.push(child);
@@ -238,8 +240,11 @@ busy=true;send({type:'agent_start'});setTimeout(()=>{busy=false;send({type:'agen
       const observedOutput = output + fs.readFileSync(log, "utf8");
       for (const token of issuedTokens) expect(observedOutput.includes(token)).toBe(false);
     } finally {
-      for (const child of children) if (child.exitCode === null && child.signalCode === null) {
-        await new Promise(resolve => { child.once("exit", resolve); child.kill("SIGKILL"); });
+      // The whole group, whether or not the shell is still running: a runner it started outlives it otherwise.
+      for (const child of children) {
+        const exited = child.exitCode === null && child.signalCode === null ? new Promise(resolve => child.once("exit", resolve)) : null;
+        try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+        await exited;
       }
       server?.closeAllConnections(); server?.close(); daemon?.eventLoopMonitor.stop(); daemon?.contextMonitor.stop(); daemon?.deps.seatActivityService?.stop(); daemon?.db.close();
       if (savedUrl === undefined) delete process.env.OPENRIG_URL; else process.env.OPENRIG_URL = savedUrl;
@@ -402,6 +407,62 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       expect(observed?.home).toBe(configured ?? null);
       expect(fs.existsSync(path.join(configured === undefined ? home : path.resolve(cwd, configured), ".claude.json"))).toBe(true);
     } finally { daemon?.db.close(); homedir.mockRestore(); restoreEnv(saved); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  // A survey choice OpenRig itself was started with (CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY in the daemon's environment) reaches
+  // each Claude seat that names none, through the composed launches: a fresh launch, a fork (a successor's form) and the
+  // restore orchestrator's resume. Without one they get 1. The launched (stand-in) claude prints the value it received.
+  it.each([
+    { daemonValue: undefined, expected: "1" },
+    { daemonValue: "0", expected: "0" },
+  ])("the assembled Claude launches give the survey variable $expected when the daemon's value is $daemonValue", async ({ daemonValue, expected }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "startup-survey-")));
+    const home = path.join(root, "home"), cwd = path.join(root, "work"), bin = path.join(root, "bin");
+    for (const dir of [home, cwd, bin]) fs.mkdirSync(dir);
+    const saved = saveEnv("HOME", "PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY");
+    process.env.HOME = home; process.env.PATH = `${bin}:/usr/bin:/bin`; delete process.env.CODEX_HOME; delete process.env.CLAUDE_CONFIG_DIR;
+    if (daemonValue === undefined) delete process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY;
+    else process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = daemonValue;
+    const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+    fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh
+printf '%s' "\${CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY-absent}"
+`, { mode: 0o700 });
+    let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined;
+    try {
+      daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+      const { deps } = daemon;
+      // The daemon started; the seat's own terminal has no value of its own (the pane env below has none).
+      delete process.env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY;
+      const rig = deps.rigRepo.createRig("survey-default");
+      const node = deps.rigRepo.addNode(rig.id, "worker", { runtime: "claude-code", cwd });
+      const session = "worker@survey-default";
+      const identity: Record<string, string> = { OPENRIG_NODE_ID: node.id, OPENRIG_SESSION_NAME: session };
+      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
+      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => identity[key]);
+      const seen: string[] = [];
+      const run = (command: string) => {
+        seen.push(execFileSync("/bin/sh", ["-c", command], { encoding: "utf8", cwd, env: { PATH: process.env.PATH, HOME: home } }));
+        return { ok: true as const };
+      };
+      vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => run(command));
+      vi.spyOn(deps.tmuxAdapter, "sendText").mockImplementation(async (_session, command) => run(command));
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const binding = { nodeId: node.id, cwd, tmuxSession: session, tmuxPane: "%1" };
+
+      expect((await adapter.launchHarness(binding as never, { name: "worker" })).ok).toBe(true);
+      expect(seen.at(-1)).toBe(expected);
+
+      expect((await adapter.launchHarness(binding as never, { name: "worker", forkSource: { kind: "native_id", value: "parent" } })).ok).toBe(true);
+      expect(seen.at(-1)).toBe(expected);
+
+      const restore = (deps.restoreOrchestrator as unknown as { claudeResume: { options: Record<string, unknown>;
+        resume: (...args: unknown[]) => Promise<unknown> } }).claudeResume;
+      Object.assign(restore.options, { pollMs: 0, maxWaitMs: 0, sleep: async () => {} });
+      const before = seen.length;
+      await restore.resume(session, "claude_name", "previous", cwd, undefined, undefined, undefined, node.id);
+      expect(seen.length).toBe(before + 1);
+      expect(seen.at(-1)).toBe(expected);
+    } finally { daemon?.eventLoopMonitor.stop(); daemon?.db.close(); homedir.mockRestore(); restoreEnv(saved); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("calls cmuxAdapter.connect() during startup", async () => {
@@ -585,7 +646,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
       const migrate = () => {
         const warnings: string[] = [];
-        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings, newer.sessionName);
+        adapter.prepareLegacyLaunchSettingsCleanup(cwd, node.id, warnings, newer.sessionName)?.apply();
         expect(warnings).toEqual([]);
         return JSON.parse(fs.readFileSync(settings, "utf8"));
       };
@@ -1064,7 +1125,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         "product-member.dot@membership-target", "flat@membership-target", "adopted-alias@membership-target"]) {
         const response = await create(destination);
         expect(response.status, destination).toBe(201);
-        expect((await response.json()).advisories, destination).toBeUndefined();
+        // No missing-seat advisory. A seat with no running pane may carry the create's reachability fact (nothing can hear
+        // the work now), which is about whether it's listening, not whether the seat exists.
+        const advisories = ((await response.json()).advisories ?? []) as Array<{ code: string }>;
+        expect(advisories.filter((advisory) => advisory.code !== "destination_reachability"), destination).toEqual([]);
       }
       const membershipReads = vi.spyOn(db, "prepare");
       for (const destination of ["product-ba@membership-target", "product-stopped@membership-target",
@@ -1079,7 +1143,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         .run("advisory-unrelated-snapshot", target.id, "manual", "complete", JSON.stringify({ sessions: { unexpected: true } }));
       const withSnapshot = await create("product-ba@membership-target");
       expect(withSnapshot.status).toBe(201);
-      expect((await withSnapshot.json()).advisories).toBeUndefined();
+      expect(((await withSnapshot.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const dotted = "product.ba@membership-target";
       expect(resolveGuardTarget(db, dotted)).toBeNull();
       expect(resolveGuardTarget(db, "product-ba@membership-target")).not.toBeNull();
@@ -1094,7 +1158,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       deps.sessionRegistry.registerSession(dottedAlias.id, "adopted.dot@membership-target");
       const aliasResponse = await create("adopted.dot@membership-target");
       expect(aliasResponse.status).toBe(201);
-      expect((await aliasResponse.json()).advisories).toBeUndefined();
+      expect(((await aliasResponse.json()).advisories ?? []).filter((a: { code: string }) => a.code !== "destination_reachability")).toEqual([]);
       const typo = "prodcut-ba@membership-target";
       const response = await create(typo);
       expect(response.status).toBe(201);
@@ -1421,6 +1485,21 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     expect(collectAllowlistedProviderAuthEnv("ANTHROPIC_API_KEY", env)).toEqual({
       ANTHROPIC_API_KEY: "gateway-test-key",
     });
+  });
+
+  it("providerAuthCredentialNames names only the credentials generic seats receive, never their values", () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "fake-token", ANTHROPIC_BASE_URL: "http://127.0.0.1:11434", CODEX_API_KEY: "fake-codex-token" };
+    const names = providerAuthCredentialNames(collectAllowlistedProviderAuthEnv(
+      "CLAUDE_CODE_OAUTH_TOKEN,ANTHROPIC_BASE_URL,OPENAI_API_KEY,NOT_KNOWN,CODEX_API_KEY", env));
+    // Base URL excluded, unset excluded, unknown excluded.
+    expect(names).toEqual(["CLAUDE_CODE_OAUTH_TOKEN"]);
+    expect(JSON.stringify(names)).not.toContain("fake-");
+    // Known-list order, whatever the allowlist's; org/project ids aren't credentials; OMP-only extras stay out.
+    expect(providerAuthCredentialNames(collectAllowlistedProviderAuthEnv(
+      "OPENAI_PROJECT_ID,OPENAI_API_KEY,OPENAI_ORG_ID,ANTHROPIC_API_KEY,LITELLM_API_KEY",
+      { OPENAI_PROJECT_ID: "p", OPENAI_API_KEY: "fake-openai", OPENAI_ORG_ID: "o", ANTHROPIC_API_KEY: "fake-anthropic", LITELLM_API_KEY: "fake-litellm" },
+    ))).toEqual(["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]);
+    expect(providerAuthCredentialNames({})).toEqual([]);
   });
 
   it("createDaemon wires node cmux service for POST /api/rigs/:rigId/nodes/:logicalId/open-cmux", async () => {

@@ -1,11 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { ExternalInstallExecutor, type TaggedAction } from "../src/domain/external-install-executor.js";
 import type { ExternalInstallAction } from "../src/domain/external-install-planner.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function makeAction(overrides: Partial<ExternalInstallAction> & { requirementName: string }): ExternalInstallAction {
@@ -28,8 +26,7 @@ describe("ExternalInstallExecutor", () => {
   let db: Database.Database;
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
   });
 
   afterEach(() => {

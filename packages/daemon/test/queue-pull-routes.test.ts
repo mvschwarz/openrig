@@ -5,14 +5,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes, CROSS_HOST_TAG } from "../src/routes/queue.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { pullPayloadDigest, QUEUE_PULL_PROTOCOL, type StagedPullPayload } from "../src/domain/queue-pull.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 
@@ -28,14 +27,16 @@ const LAPTOP_REGISTRY: HostRegistry = {
   hosts: [
     { id: "dell", hostId: "host-sender", transport: "ssh", target: "dell.local", queue_pull: true },
     { id: "plain", transport: "ssh", target: "plain.local" },
+    // A paired machine's home: pulled over http with the home's operator token.
+    { id: "home", hostId: "host-home", transport: "http", url: "http://home.example:7433", bearer_env: "HOME_TOKEN", queue_pull: true },
+    { id: "pushes", transport: "http", url: "http://pushes.example:7433" },
   ],
 };
 
 interface Side { db: Database.Database; repo: QueueRepository; app: Hono; fetchSpy: ReturnType<typeof vi.fn> }
 
-function makeSide(registry: HostRegistry): Side {
-  const db = new Database(":memory:");
-  migrate(db, ALL_MIGRATIONS);
+function makeSide(registry: HostRegistry, operatorToken?: string | null): Side {
+  const db = cloneAllMigrationsTestDb();
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
   const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ qitemId: "qitem-remote", state: "pending" }), {
@@ -50,7 +51,7 @@ function makeSide(registry: HostRegistry): Side {
     set("remoteFetchImpl", fetchSpy);
     await next();
   });
-  app.route("/api/queue", queueRoutes());
+  app.route("/api/queue", queueRoutes(operatorToken === undefined ? undefined : { operatorToken }));
   return { db, repo, app, fetchSpy };
 }
 
@@ -160,6 +161,47 @@ describe("pull routes take a local client only", () => {
   });
 });
 
+describe("a paired machine lists and acknowledges its rows with this daemon's operator token", () => {
+  const TOKEN = "operator-fixture-token";
+  const REMOTE = { incoming: { socket: { remoteAddress: "203.0.113.9" } } };
+  const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  it("with the operator token, a remote peer lists the receiver's rows and acknowledges them; nothing else is opened", async () => {
+    const paired = makeSide(SENDER_REGISTRY, TOKEN);
+    try {
+      const mine = await (await as("host-sender", () => create(paired, { ...BASE, hostId: "laptop" }))).json() as { qitemId: string };
+      const listing = await as("host-sender", () => staged(paired, "?for=laptop", bearer(TOKEN), REMOTE));
+      expect(listing.status).toBe(200);
+      const listed = (await listing.json() as { items: ListedItem[] }).items;
+      expect(listed.map((item) => item.qitemId)).toEqual([mine.qitemId]);
+      const ack = await as("host-sender", () => pullPost(paired, "v2/ack", { for: "laptop", expectedSenderHostId: "host-sender",
+        acks: [{ qitemId: mine.qitemId, digest: listed[0]!.digest, localQitemId: "qitem-on-laptop" }] }, bearer(TOKEN), REMOTE));
+      expect(ack.status).toBe(200);
+      expect(count(paired.db, "SELECT COUNT(*) c FROM queue_pull_staged WHERE accepted_at IS NULL")).toBe(0);
+      // Accepting into this daemon and pushing its staged rows stay with a client on this machine.
+      expect((await pullPost(paired, "accept", { entry: "dell", item: {} }, bearer(TOKEN), REMOTE)).status).toBe(403);
+      expect((await pullPost(paired, "staged/push", { for: "laptop" }, bearer(TOKEN), REMOTE)).status).toBe(403);
+    } finally {
+      paired.db.close();
+    }
+  });
+
+  it("a wrong token, no token, or a daemon with no operator token configured keeps the routes local-only", async () => {
+    const paired = makeSide(SENDER_REGISTRY, TOKEN);
+    try {
+      for (const headers of [bearer("not-the-token"), {}]) {
+        const res = await as("host-sender", () => staged(paired, "?for=laptop", headers, REMOTE));
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: "pull_local_client_required" });
+      }
+    } finally {
+      paired.db.close();
+    }
+    const unconfigured = await as("host-sender", () => staged(sender, "?for=laptop", bearer(TOKEN), REMOTE));
+    expect(unconfigured.status).toBe(403);
+  });
+});
+
 describe("GET /pull/staged and POST /pull/v2/ack (sender)", () => {
   it("the acknowledgement without the sender check (POST /pull/ack) doesn't exist: 404, nothing cleared", async () => {
     const mine = await (await as("host-sender", () => create(sender, { ...BASE, hostId: "laptop" }))).json() as { qitemId: string };
@@ -250,8 +292,16 @@ describe("POST /pull/accept (receiver)", () => {
     "SELECT identity_provenance p FROM queue_transitions WHERE qitem_id = ? AND transition_note = 'created'",
   ).get(qitemId) as { p: string | null }).p;
 
-  it("an entry that is not an ssh entry with queue_pull is refused (400) and nothing is written", async () => {
-    for (const entry of ["plain", "nobody"]) {
+  it("an http entry with queue_pull is accepted from: the source is re-hosted to that entry", async () => {
+    const res = await accept(remotePayload({ sourceSession: "orch@rig-a@host-home" }), { entry: "home", senderHostId: "host-home" });
+    expect(res.status).toBe(200);
+    const json = await res.json() as { outcome: string; localQitemId: string };
+    expect(json.outcome).toBe("accepted");
+    expect(laptop.repo.getById(json.localQitemId)).toMatchObject({ sourceSession: "orch@rig-a@home", destinationSession: "dev@rig-b" });
+  });
+
+  it("an entry that is not an ssh or http entry with queue_pull is refused (400) and nothing is written", async () => {
+    for (const entry of ["plain", "pushes", "nobody"]) {
       const res = await accept(remotePayload(), { entry });
       expect(res.status).toBe(400);
       expect(await res.json()).toMatchObject({ error: "pull_entry_not_opted_in" });
@@ -317,6 +367,51 @@ describe("POST /pull/accept (receiver)", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ outcome: "conflict", localQitemId: first.localQitemId });
     expect(queueRows(laptop.db)).toBe(1);
+  });
+
+  // #4345 item 14: the pull names the home its start check found; this daemon compares it with its own stored identity.
+  describe("the home the pull checked at its start", () => {
+    const storeHome = (hostId: string) => laptop.db.prepare(
+      "INSERT INTO self_host_identity (singleton, host_id, minted_at, reconciled_at) VALUES (1, ?, 'x', 'x')").run(hostId);
+
+    it("an accept that names this home is accepted, and the answer says the home matched", async () => {
+      storeHome("home-laptop");
+      const res = await accept(remotePayload(), { checkedHostId: "home-laptop" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ outcome: "accepted", checkedHostMatched: true });
+      expect(queueRows(laptop.db)).toBe(1);
+    });
+
+    it("an accept that names another home is refused (409) before any other check, and nothing is written", async () => {
+      storeHome("home-laptop");
+      for (const entry of ["dell", "nobody"]) {
+        const res = await accept(remotePayload(), { entry, checkedHostId: "home-other" });
+        expect(res.status).toBe(409);
+        const json = await res.json() as { error: string; message: string };
+        expect(json.error).toBe("pull_home_changed");
+        expect(json.message).toContain("this daemon is home 'home-laptop', not 'home-other'");
+        expect(json.message).toContain("stays staged on the sender");
+      }
+      expect(queueRows(laptop.db)).toBe(0);
+      expect(count(laptop.db, "SELECT COUNT(*) c FROM queue_pull_receipts")).toBe(0);
+    });
+
+    it("an accept that names no home, or reaches a daemon with no stored identity, is accepted as before, unchecked", async () => {
+      const unstored = await (await accept(remotePayload(), { checkedHostId: "home-other" })).json() as Record<string, unknown>;
+      expect(unstored).toMatchObject({ outcome: "accepted" });
+      expect(unstored).not.toHaveProperty("checkedHostMatched");
+
+      storeHome("home-laptop");
+      const unnamed = await (await accept(remotePayload({ qitemId: "qitem-remote-2" }), {}, { qitemId: "qitem-remote-2" })).json() as Record<string, unknown>;
+      expect(unnamed).toMatchObject({ outcome: "accepted" });
+      expect(unnamed).not.toHaveProperty("checkedHostMatched");
+
+      // Only text names a home: any other value is read as no home named.
+      const other = await (await accept(remotePayload({ qitemId: "qitem-remote-3" }), { checkedHostId: 42 }, { qitemId: "qitem-remote-3" })).json() as Record<string, unknown>;
+      expect(other).toMatchObject({ outcome: "accepted" });
+      expect(other).not.toHaveProperty("checkedHostMatched");
+      expect(queueRows(laptop.db)).toBe(3);
+    });
   });
 });
 

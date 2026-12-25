@@ -67,6 +67,11 @@ describe("validateHostRegistry: queue delivery by pull", () => {
     expect(r.ok && r.registry.hosts[0]).toEqual({ id: "s", transport: "ssh", target: "s" });
   });
 
+  it("an http entry may pull too (over its url, with its bearer): queue_pull and queue_pull_as are kept", () => {
+    const r = validateHostRegistry({ hosts: [{ id: "h", transport: "http", url: "http://h", bearer_env: "H_TOKEN", queue_pull: true, queue_pull_as: "me" }] }, SRC);
+    expect(r.ok && r.registry.hosts[0]).toEqual({ id: "h", transport: "http", url: "http://h", bearer_env: "H_TOKEN", queue_pull: true, queue_pull_as: "me" });
+  });
+
   const REFUSALS: Array<{ label: string; entry: Record<string, unknown>; error: string }> = [
     ...["target", "url", "user", "bearer_env", "bearer_file"].map((key) => ({
       label: `pull receiver with an address field (${key})`,
@@ -74,11 +79,9 @@ describe("validateHostRegistry: queue delivery by pull", () => {
       error: `hosts[0].${key}: a pull receiver (queue_delivery: pull, no transport) has no address, because it is never called. An address belongs on an ssh or http entry.`,
     })),
     { label: "queue_pull on a pull receiver", entry: { id: "laptop", queue_delivery: "pull", queue_pull: true },
-      error: "hosts[0].queue_pull: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
+      error: "hosts[0].queue_pull: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)" },
     { label: "queue_pull_as on a pull receiver", entry: { id: "laptop", queue_delivery: "pull", queue_pull_as: "me" },
-      error: "hosts[0].queue_pull_as: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
-    { label: "queue_pull on an http entry", entry: { id: "h", transport: "http", url: "http://h", queue_pull: true },
-      error: "hosts[0].queue_pull: only an ssh entry can pull queue rows from its host (the pull runs over ssh)" },
+      error: "hosts[0].queue_pull_as: only an ssh or http entry can pull queue rows from its host (the pull runs over ssh, or over http with the entry's bearer)" },
     { label: "queue_pull_as without queue_pull", entry: { id: "s", transport: "ssh", target: "s", queue_pull_as: "me" },
       error: "hosts[0].queue_pull_as: needs queue_pull: true (it names this host on that host for the pull)" },
     { label: "queue_pull_as with queue_pull: false", entry: { id: "s", transport: "ssh", target: "s", queue_pull: false, queue_pull_as: "me" },
@@ -228,7 +231,7 @@ describe("registry writers keep pull receivers", () => {
     expect(fileEntries()).toEqual([{ id: "vm-a", transport: "ssh", target: "a" }]);
   });
 
-  it("edit on a pull receiver changes notes only; queue_delivery and transport stay", () => {
+  it("edit on a pull receiver changes configuration and keeps queue_delivery and transport fixed", () => {
     expect(addHostEntry({ id: "laptop", queue_delivery: "pull" }, regPath).ok).toBe(true);
     const ok = updateHostEntry("laptop", { notes: "home" }, regPath);
     expect(ok.ok).toBe(true);
@@ -237,7 +240,7 @@ describe("registry writers keep pull receivers", () => {
     const before = fs.readFileSync(regPath, "utf8");
     const cleared = updateHostEntry("laptop", { queue_delivery: "" }, regPath);
     expect(cleared.ok).toBe(false);
-    if (!cleared.ok) expect(cleared.error).toBe("field 'queue_delivery' is not editable on a pull receiver (editable fields: notes)");
+    if (!cleared.ok) expect(cleared.error).toBe("field 'queue_delivery' is not editable on a pull receiver (editable fields: hostId, notes)");
     const address = updateHostEntry("laptop", { target: "laptop.local" }, regPath);
     expect(address.ok).toBe(false);
     const transport = updateHostEntry("laptop", { transport: "ssh" }, regPath);
@@ -261,14 +264,14 @@ describe("registry writers keep pull receivers", () => {
     const cleared = updateHostEntry("sender", { queue_pull: "", queue_pull_as: "", queue_delivery: "" }, regPath);
     expect(cleared.ok && cleared.entry).toEqual({ id: "sender", transport: "ssh", target: "s" });
 
+    // An http entry may pull too: over its url, with its bearer (a paired machine's operator token).
     const httpPull = updateHostEntry("vps", { queue_pull: true }, regPath);
-    expect(httpPull.ok).toBe(false);
-    if (!httpPull.ok) expect(httpPull.error).toBe("field 'queue_pull' is not editable on an http host (editable fields: url, notes, queue_delivery)");
+    expect(httpPull.ok).toBe(true);
 
     const loaded = loadHostRegistry(regPath);
     expect(loaded.ok && loaded.registry.hosts).toEqual([
       { id: "sender", transport: "ssh", target: "s" },
-      { id: "vps", transport: "http", url: "http://vps", queue_delivery: "pull" },
+      { id: "vps", transport: "http", url: "http://vps", queue_delivery: "pull", queue_pull: true },
     ]);
   });
 });
@@ -328,6 +331,44 @@ describe("rig host add / edit / remove / ls with queue delivery by pull", () => 
     expect(out.join("\n")).toContain("Added pull receiver 'laptop'");
     const loaded = loadHostRegistry(registryFile());
     expect(loaded.ok && loaded.registry).toEqual({ hosts: [], pullReceivers: [{ id: "laptop", queue_delivery: "pull", notes: "home" }] });
+  });
+
+  it("sets, validates and clears a pull receiver's declared host id through the CLI", async () => {
+    const added = await capture(["add", "--id", "laptop", "--queue-delivery", "pull", "--host-id", "host-laptop"]);
+    expect(added.exitCode).toBeUndefined();
+    let loaded = loadHostRegistry(registryFile());
+    expect(loaded.ok && resolvePullReceiver(loaded.registry, "host-laptop")?.id).toBe("laptop");
+
+    const before = fs.readFileSync(registryFile(), "utf8");
+    const invalid = await capture(["edit", "laptop", "--host-id", "local"]);
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.err.join("\n")).toContain(".hostId: 'local' is a reserved host id");
+    expect(fs.readFileSync(registryFile(), "utf8")).toBe(before);
+
+    const edited = await capture(["edit", "laptop", "--host-id", "host-next"]);
+    expect(edited.exitCode).toBeUndefined();
+    loaded = loadHostRegistry(registryFile());
+    expect(loaded.ok && resolvePullReceiver(loaded.registry, "host-next")?.id).toBe("laptop");
+    expect(loaded.ok && resolvePullReceiver(loaded.registry, "host-laptop")).toBeNull();
+
+    const cleared = await capture(["edit", "laptop", "--host-id", ""]);
+    expect(cleared.exitCode).toBeUndefined();
+    loaded = loadHostRegistry(registryFile());
+    expect(loaded.ok && loaded.registry.pullReceivers).toEqual([{ id: "laptop", queue_delivery: "pull" }]);
+  });
+
+  it("add rejects a reserved pull receiver host id without writing a registry", async () => {
+    const added = await capture(["add", "--id", "laptop", "--queue-delivery", "pull", "--host-id", "local"]);
+    expect(added.exitCode).toBe(1);
+    expect(added.err.join("\n")).toContain(".hostId: 'local' is a reserved host id");
+    expect(fs.existsSync(registryFile())).toBe(false);
+  });
+
+  it("add refuses --host-id for a transport entry without writing a registry", async () => {
+    const added = await capture(["add", "--id", "sender", "--transport", "ssh", "--target", "sender.local", "--host-id", "host-sender"]);
+    expect(added.exitCode).toBe(1);
+    expect(added.err.join("\n")).toContain("--host-id is for a pull receiver");
+    expect(fs.existsSync(registryFile())).toBe(false);
   });
 
   it("add without --transport and without --queue-delivery pull fails and writes nothing", async () => {

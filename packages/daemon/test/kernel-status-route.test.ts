@@ -107,6 +107,18 @@ describe("GET /api/kernel/status", () => {
     tracker.stop();
   });
 
+  it("carries why a started runtime's sign-in wasn't confirmed, and nothing when it was", async () => {
+    const note = "Claude's sign-in wasn't confirmed: test.";
+    const unconfirmed = makeTracker();
+    unconfirmed.startBooting("rig-claude-only.yaml", new Promise(() => {}), null, { signInUnconfirmed: note });
+    expect((await (await mountWithTracker(unconfirmed).request("/api/kernel/status")).json()).sign_in_unconfirmed).toBe(note);
+    unconfirmed.stop();
+    const confirmed = makeTracker();
+    confirmed.startBooting("rig-claude-only.yaml", new Promise(() => {}), null);
+    expect(await (await mountWithTracker(confirmed).request("/api/kernel/status")).json()).not.toHaveProperty("sign_in_unconfirmed");
+    confirmed.stop();
+  });
+
   it("reports ready with last_boot_failure once a failed boot's expected seats are all ready (#1042)", async () => {
     const rigId = "rig-kernel-route-recovered";
     const sessions = [

@@ -13,6 +13,8 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
+import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
@@ -156,7 +158,10 @@ function getStartupContext(db: Database.Database, nodeId: string): StartupContex
 export function createRestoreCheckService(
   rigRepo: RigRepository,
   snapshotRepo: SnapshotRepository,
+  /** The daemon's runtime adapters: the Pi one reads a seat's runner sidecar (#5224). */
+  runtimeAdapters?: Record<string, unknown>,
 ): RestoreCheckService {
+  const written = piWrittenConversationForecast(rigRepo.db, runtimeAdapters);
   const serviceDeps: RestoreCheckDeps = {
     stateDir: OPENRIG_HOME,
     substrateRoot: dirname(resolveLegacyTopologyRigsRoot()),
@@ -197,9 +202,7 @@ export function createRestoreCheckService(
     // The roster a current-state restore uses: the latest recorded one, read as snapshot capture reads it (a malformed
     // one throws, and restore-check reports the restore inputs as unknown).
     getMaterializedRoster: (rigId: string) => readMaterializedRoster(rigRepo.db, rigId),
-    hasSnapshot: (rigId: string) => {
-      return snapshotRepo.listSnapshots(rigId).length > 0;
-    },
+    hasSnapshot: (rigId: string) => snapshotRepo.hasSnapshot(rigId),
     getLatestSnapshot: (rigId: string) => {
       const snapshot = snapshotRepo.getLatestSnapshot(rigId);
       return snapshot ? { id: snapshot.id, kind: snapshot.kind } : null;
@@ -208,6 +211,9 @@ export function createRestoreCheckService(
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
       const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
+      // Restore keeps these seats down as it does drained pool agents. Read beside the pool state, so a failed input read
+      // below keeps them.
+      const stoppedBeforeStart = seatsStoppedBeforeStart(rigRepo.db, rig.nodes.map((node) => node.id));
       try {
         const selected = snapshotRepo.selectRestoreUsable(rigId);
         if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
@@ -219,16 +225,17 @@ export function createRestoreCheckService(
             if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
           } catch { notRestoredNodeIds = undefined; }
           return {
-            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig, written),
             poolState,
+            stoppedBeforeStart,
             reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
             ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
           };
         }
         return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
-          poolState };
+          poolState, stoppedBeforeStart };
       } catch (err) {
-        return { unavailable: err instanceof Error ? err.message : String(err), poolState };
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState, stoppedBeforeStart };
       }
     },
     probeDaemonHealth: () => {
@@ -239,6 +246,11 @@ export function createRestoreCheckService(
       try { return existsSync(path); } catch { return false; }
     },
     readFile: (path: string) => readFileSync(path, "utf-8"),
+    writtenPiConversation: (node) => {
+      if (!node.nodeId) return false;
+      const latest = rigRepo.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(node.nodeId) as { id: string } | undefined;
+      return !!latest && written({ id: latest.id, resumeToken: node.resumeToken ?? null }, node.runtime);
+    },
   };
   return new RestoreCheckService(serviceDeps);
 }
@@ -254,7 +266,7 @@ restoreCheckRoutes.get("/", (c) => {
   const includeReady = c.req.query("ready") === "1";
 
   try {
-    const service = createRestoreCheckService(deps.rigRepo, deps.snapshotRepo);
+    const service = createRestoreCheckService(deps.rigRepo, deps.snapshotRepo, c.get("runtimeAdapters" as never) as Record<string, unknown> | undefined);
     const result = service.check({ rig: rigFilter, noQueue, noHooks, compact, includeReady });
 
     if (compact) {

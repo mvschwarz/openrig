@@ -1,4 +1,6 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
+import { reconcilePendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -17,7 +19,8 @@ import type { EventBus } from "../domain/event-bus.js";
 import type { StreamStore } from "../domain/stream-store.js";
 import { verifyStartupProof } from "../domain/startup-proof.js";
 import { ActivityGrantStore, grantGeneration, type ActivityGrant } from "../domain/activity-grants.js";
-import { RunnerPermissions, parseRunnerPermissionRequest, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
+import { RunnerPermissions, parseRunnerPermissionRequest, stagedSuccessorGeneration, type RunnerPermissionSeat } from "../domain/runner-permissions.js";
+import { RUNNER_PERMISSION_POLICY_ENV } from "../domain/runner-permission-policy.js";
 import { daemonStopping } from "../daemon-shutdown.js";
 import { RigRepository } from "../domain/rig-repository.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
@@ -28,7 +31,7 @@ import { nodeExecutorConfirmedStopped } from "../domain/node-inventory.js";
 import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
-import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { claudeHookFromLaunchedProcess, codexHookFromResumedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -192,6 +195,13 @@ function nextHookSeq(key: string): number {
   return next;
 }
 
+// A Claude identity report can wait on a process read before its write (the launched process, and on a fenced seat the
+// hook's nearest Claude), so an older report can finish after a newer one from the same seat. Each report takes the next
+// number here when it arrives, before any wait; the newest accepted write per session row is kept, per database's
+// registry. A report older than that writes nothing. The relay sends each report once and never again.
+let claudeIdentityReports = 0;
+const acceptedClaudeIdentity = new WeakMap<SessionRegistry, Map<string, number>>();
+
 export const activityRoutes = new Hono();
 
 function channelService(c: Context): RunnerChannel {
@@ -280,7 +290,7 @@ activityRoutes.get("/runner-channel", c => {
 /** A seat activity grant's post, bound to the grant. A post that names another seat, or claims a generation the grant
  *  wasn't issued for, is refused; so is a grant whose occupant was replaced (stale) or hasn't registered yet (pending).
  *  A refusal records nothing, so a missing event stays unknown. Otherwise the seat and generation come from the grant. */
-export function bindToGrant(c: Context, store: AgentActivityStore, grant: ActivityGrant, body: Record<string, unknown>, permissionRoute = false):
+export function bindToGrant(c: Context, store: AgentActivityStore, grant: ActivityGrant, body: Record<string, unknown>, permissionRoute = false, pendingRetry?: { retryAfterMs: number; onPending?: () => void }):
   { body: Record<string, unknown> } | { refused: Response } {
   const refuse = (status: 401 | 403 | 409 | 503, code: string, error: string) => ({ refused: c.json({ ok: false, code, error }, status) });
   // Read the grant again: it may have been revoked or reissued while the body arrived. Nothing is awaited from here to the
@@ -307,7 +317,7 @@ export function bindToGrant(c: Context, store: AgentActivityStore, grant: Activi
   if (claimedGeneration && claimedGeneration !== grant.generation) {
     return refuse(409, "activity_grant_stale", "This post claims a launch generation its grant wasn't issued for; nothing was recorded.");
   }
-  const standing = grantStandingRefusal(c, store, grant, "nothing was recorded.", revoked);
+  const standing = grantStandingRefusal(c, store, grant, "nothing was recorded.", revoked, pendingRetry);
   if (standing) return { refused: standing };
   const sessionName = claimedSession ?? store.resolveSession({ nodeId: grant.nodeId })?.sessionName ?? null;
   return { body: { ...body, nodeId: grant.nodeId, generation: grant.generation, ...(sessionName ? { sessionName } : {}) } };
@@ -316,7 +326,7 @@ export function bindToGrant(c: Context, store: AgentActivityStore, grant: Activi
 /** A grant speaks only while its launch generation occupies the seat: refused when its occupant was replaced (stale) or
  *  hasn't registered yet (pending). A `revoked` grant whose occupant wasn't replaced reads revoked: it was reissued for
  *  the same launch. `outcome` says what the refusal left undone. */
-function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: ActivityGrant, outcome: string, revoked = false): Response | null {
+function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: ActivityGrant, outcome: string, revoked = false, pendingRetry?: { retryAfterMs: number; onPending?: () => void }): Response | null {
   if (grant.runId) {
     let standing: ReturnType<ActivityGrantStore["standing"]> = "unverified";
     try { standing = new ActivityGrantStore(store.db).standing(grant.grantId); } catch { /* Unreadable authority is not a revoked run. */ }
@@ -337,13 +347,18 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   } catch {
     return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
   }
+  // A registered occupant while the current generation is unknown: not known to be replaced, so not stale.
+  if (standing === "unknown") {
+    return c.json({ ok: false, code: "generation_resolver_error", error: `Occupant generation is unavailable; ${outcome}` }, 503);
+  }
   if (standing === "stale") {
     return c.json({ ok: false, code: "activity_grant_stale", error: `This activity grant's launch generation no longer occupies the seat; ${outcome}` }, 409);
   }
   // Revoked, while its own generation still occupies the seat or hasn't registered yet: reissued after a lost response.
   if (revoked) return c.json({ ok: false, code: "activity_grant_revoked", error: `This activity grant was revoked; ${outcome}` }, 401);
   if (standing === "pending") {
-    return c.json({ ok: false, code: "activity_grant_pending", error: `This activity grant's launch hasn't registered its occupant yet; ${outcome}` }, 409);
+    pendingRetry?.onPending?.();
+    return c.json({ ok: false, code: "activity_grant_pending", ...(pendingRetry ? { retryAfterMs: pendingRetry.retryAfterMs } : {}), error: `This activity grant's launch hasn't registered its occupant yet; ${outcome}` }, 409);
   }
   return null;
 }
@@ -415,6 +430,17 @@ activityRoutes.post("/pi-usage", async (c) => {
   recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
     compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
+  // Usage-only failures have no live turn report to carry their notice; the same reconciliation
+  // the live-report path and the queue sweep run records them here from the merged projection.
+  const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+  if (queue) {
+    try {
+      await reconcilePendingTurnFailureNotices(queue, req.seat);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      console.warn(`[turn-results] could not record failure notice for ${req.seat.nodeId}`);
+    }
+  }
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });
@@ -700,7 +726,15 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       const sessionFile = stringOrNull(body.sessionFile);
       const validation = isPi ? validateResumeToken("pi", sessionFile) : validateSessionFileFormat(sessionFile, resolved.runtime ?? "community");
       const resumeType = isPi ? "pi_session_file" : `community:${resolved.runtime}`;
-      if (validation.ok) {
+      // Pi reports its session file's path before it writes the file at the first user message. As for OMP above,
+      // persist only materialized history and answer with the stored state, so the runner re-announces until it's kept.
+      // A pi-rpc community harness keeps its format-checked write: its write timing isn't checked.
+      let tokenPersisted: boolean = validation.ok;
+      if (validation.ok && isPi) {
+        tokenPersisted = existsSync(validation.token)
+          && (sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook")
+            || sessionRegistry.resumeTokenMatches(resolved.sessionId, resumeType, validation.token));
+      } else if (validation.ok) {
         sessionRegistry.updateResumeToken(resolved.sessionId, resumeType, validation.token, "hook");
       }
       eventBus.emit({
@@ -712,7 +746,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         sessionId,
         provenance: "rpc",
       });
-      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted: validation.ok });
+      return c.json({ ok: true, sessionId, provenance: "rpc", tokenPersisted });
     }
 
     // The resume-type label derives from the RUNTIME, never a fixed default: this line used to stamp
@@ -723,6 +757,8 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     // tokenPersisted reports the stored state, not format validity: a higher-provenance token
     // (operator) refuses the hook write, which only counts as persisted when it already matches.
     const validation = validateResumeToken(runtime, sessionId);
+    // This report's place among the seat's Claude identity reports, taken before anything below waits.
+    const report = runtime === "claude-code" ? ++claudeIdentityReports : 0;
     // A Claude hook also says how the session began. That only counts as evidence about this
     // seat's launch when the post carries the node's current occupant generation (#1077).
     const generation = stringOrNull(body.generation);
@@ -740,13 +776,41 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
     const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
-    if (armed && armed === resumeLaunch?.trim() && hookPid && tmux) {
+    // After that first hook: a hook that moves the conversation (`/clear`, an in-process `/resume`) may come from the
+    // process the launch recorded, whose argv still names the launch's token. Read only when the conversation changes.
+    const later = !armed && runtime === "claude-code" && currentGeneration && validation.ok
+      && !sessionRegistry.armedResumeLaunch(resolved.sessionId)
+      && !sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token)
+      ? sessionRegistry.launchedConversation(resolved.sessionId) : null;
+    const launchToken = armed && armed === resumeLaunch?.trim() ? armed : later;
+    if (launchToken && hookPid && tmux) {
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
       const target = binding?.tmuxPane ?? binding?.tmuxSession;
       if (target) {
-        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken: armed, hookPid,
+        launchedProcess = await claudeHookFromLaunchedProcess({ target, tmux, launchToken, hookPid,
           listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
       }
+    }
+    // #3484: a Codex hook of the current occupant that reports a different conversation than the stored one is read against
+    // the process table, which the daemon reads itself. A rotation is recorded only when its own process is the one the
+    // resume launch proved on the stored conversation (the anchor, recorded by the launch path); the registry checks
+    // at the write that nothing moved meanwhile. Only the first move away from that conversation counts: reports of
+    // two later `/clear` can arrive in either order and nothing here tells which is newer. A hook never mints or
+    // replaces that anchor. Anything else (no anchor, a fresh launch, a Codex started inside the seat, another process)
+    // records nothing and the send guard keeps today's refusal.
+    let codexFrom: { token: string; process: ClaudeLaunchedProcess; storedToken: string } | null = null;
+    if (runtime === "codex" && currentGeneration && validation.ok && hookPid && tmux
+      && !(body.transcriptPathPresent === true && body.transcriptPath === null) && !reportedByAnotherRuntime(body)) {
+      try {
+        const stored = sessionRegistry.codexResumeState(resolved.sessionId);
+        if (stored.token && stored.token !== validation.token) {
+          const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+          const target = binding?.tmuxPane ?? binding?.tmuxSession;
+          const observed = target ? await codexHookFromResumedProcess({ target, tmux, storedToken: stored.token,
+            hookPid, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined }) : null;
+          if (observed) codexFrom = { ...observed, storedToken: stored.token };
+        }
+      } catch { /* an unreadable record or process table is no evidence */ }
     }
     // Everything from here to the identity write is synchronous: nothing is awaited between its checks and the write.
     const finish = (): Response => {
@@ -757,14 +821,18 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #1524 (a) for Codex, #2768 for Claude, synchronous with the write below (no await between them): a known earlier
       // occupant's hook (its generation is registered for this node and isn't the current one) neither writes nor
-      // publishes. An absent or unregistered generation, no current tenure, or an unreadable ledger keep today's write.
+      // publishes. An absent or unregistered generation, a node with no tenure, or an unreadable ledger keep today's write;
+      // an UNKNOWN current generation (a failed mint) still refuses a generation the ledger shows was replaced.
       // A no-launch adoption (reconcile, bind, self-attach) registers the live process again without replacing it, so
       // an occupant followed only by adoptions is still current; a launch after it is what makes it earlier.
       if (runtime === "codex" || runtime === "claude-code") {
         let generationMismatch = false;
         try {
+          // An UNKNOWN current generation (null: a failed mint) is no proof either way, so it neither skips this check
+          // nor decides it. What proves a report earlier is the ledger: its generation is registered and a launch was
+          // registered after it. A node with no tenure has nothing registered, so it keeps today's write.
           const current = sessionRegistry.currentOccupantTenure(resolved.nodeId);
-          generationMismatch = !!generation && !!current && current.generationUuid !== generation
+          generationMismatch = !!generation && (current === null || current.generationUuid !== generation)
             && sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation)
             && !sessionRegistry.isOccupantContinuedByAdoption(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence of a mismatch */ }
@@ -796,11 +864,14 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       }
       // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
       // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
-      // occupant's conversation. An absent generation, no current tenure or an unreadable ledger keep today's write.
+      // occupant's conversation. An absent generation, a node with no tenure or an unreadable ledger keep today's write.
+      // An UNKNOWN current generation (a failed mint) is not "no tenure": the seat has registered occupants, so an
+      // unregistered generation still doesn't move the resume target, as when the previous generation read as current.
       if (runtime === "claude-code" && generation && !currentGeneration) {
         let uncommitted = false;
         try {
-          uncommitted = !!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+          uncommitted = (!!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+              || sessionRegistry.isOccupantGenerationUnknown(resolved.nodeId))
             && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
         } catch { /* an unreadable ledger is no evidence */ }
         if (uncommitted) {
@@ -810,10 +881,31 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
           });
         }
       }
+      // A newer report from this seat was written while this one waited: this older one writes neither its conversation nor
+      // a rotation, and doesn't count as persisted because the stored token happens to match. One that finishes first is
+      // written, and a newer one still writes after it.
+      const accepted = report ? acceptedClaudeIdentity.get(sessionRegistry) ?? new Map<string, number>() : null;
+      if (accepted && report < (accepted.get(resolved.sessionId) ?? 0)) {
+        return c.json({
+          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "identity_superseded",
+          detail: "A newer report of this seat's Claude conversation was recorded while this one waited, so this older one was not.",
+        });
+      }
       const persistHook = (type: string, token: string): boolean => {
+        if (runtime === "codex") {
+          // The process was read while the generation was current; an adoption during that read ends that (the token is still written).
+          let strict = false;
+          try { strict = !!generation && sessionRegistry.currentOccupantTenure(resolved.nodeId)?.generationUuid === generation; } catch { /* no evidence */ }
+          return sessionRegistry.recordCodexHookSessionIdentity(resolved.sessionId, type, token, strict ? codexFrom : null);
+        }
         if (runtime !== "claude-code") return sessionRegistry.updateResumeToken(resolved.sessionId, type, token, "hook");
-        return sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
+        const written = sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
           { source, currentGeneration, resumeLaunch, launchedProcess });
+        if (written && accepted) {
+          accepted.set(resolved.sessionId, report);
+          acceptedClaudeIdentity.set(sessionRegistry, accepted);
+        }
+        return written;
       };
       const tokenPersisted = validation.ok
         && (persistHook(validation.resumeType, validation.token)
@@ -890,6 +982,32 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
 
   // #2702: a turn, stop or notification from another runtime started inside the seat is that harness's, not the seat's.
   if (reportedByAnotherRuntime(body)) return c.json({ ok: true, ignored: "transcript_not_this_session" });
+  if (body.eventFamily === "turn_result") {
+    const runtime = stringOrNull(body.runtime);
+    const sessionName = stringOrNull(body.sessionName);
+    const nodeId = stringOrNull(body.nodeId);
+    const seat = store.resolveSession({ sessionName, nodeId });
+    const source = runtime === "omp-tui" ? "omp-extension" : runtime === "omp" ? "omp-rpc"
+      : runtime === "pi" || (runtime && seat && recordedRunner(
+        (store.db.prepare(`SELECT ${sessionCommunityRunnerSelect(store.db)} AS runner FROM sessions s WHERE s.id = ?`)
+          .get(seat.sessionId) as { runner: number | null } | undefined)?.runner)) ? "pi-rpc" : null;
+    const report = source ? parseTurnResult(body, source) : null;
+    if (!report || !seat || seat.runtime !== runtime || !sessionName || seat.sessionName !== sessionName
+      || (nodeId && nodeId !== seat.nodeId) || !continuesCurrentOccupant(c, store, seat.nodeId)(report.generation)) {
+      return c.json({ ok: false, code: "turn_result_unattributed" }, 409);
+    }
+    recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+    if (queue) {
+      try {
+        await reconcilePendingTurnFailureNotices(queue, seat);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        console.warn(`[turn-results] could not record failure notice for ${seat.nodeId}`);
+      }
+    }
+    return c.json({ ok: true });
+  }
   // #3513: take reports before the permission and PostToolBatch branches return. The fixed PermissionRequest
   // diagnostic carries no conversation or Remote Control fields.
   observeRemoteControl(c, store, body);
@@ -1026,6 +1144,7 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
         && body.livenessSeconds > 0 && body.livenessSeconds <= 3600 ? body.livenessSeconds : null,
     resetsAt: limitResetsAt(body),
     sessionId: stringOrNull(body.sessionId),
+    permissionMode: stringOrNull(body.permissionMode),
   });
 
   if (!result.ok) {
@@ -1165,7 +1284,9 @@ function permissionContext(c: Context, installTokenAccepted: boolean): Permissio
     ownerOf: (nodeId) => rigRepo.getNodePermissionsTo(nodeId),
     currentGeneration: (nodeId) => registry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     stream: c.get("streamStore" as never) as StreamStore | undefined,
-    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping });
+    policyOf: (nodeId) => rigRepo.getEffectiveSeatEnv(nodeId)[RUNNER_PERMISSION_POLICY_ENV],
+    stopping: (c.get("daemonStopping" as never) as Promise<void> | undefined) ?? daemonStopping,
+    studioUrl: c.get("studioUrl" as never) as (() => string | undefined) | undefined });
   return { store, grant: principal.grant, registry, permissions };
 }
 
@@ -1198,13 +1319,18 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
     const resolved = ctx.store.resolveSession({ sessionName: stringOrNull(body.sessionName), nodeId: stringOrNull(body.nodeId) });
     if (!resolved) return c.json({ ok: false, code: "session_not_found", error: "No seat matches this request's sessionName or nodeId." }, 404);
     let current: string | null;
+    const generation = stringOrNull(body.generation);
     try {
       current = ctx.registry.currentOccupantTenure(resolved.nodeId)?.generationUuid ?? null;
+      // A registered occupant while the current generation is unknown isn't known to be replaced: not stale.
+      if (current === null && generation && ctx.registry.isOccupantGenerationRegistered(resolved.nodeId, generation)) {
+        return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable; nothing was asked." }, 503);
+      }
     } catch {
       return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
     }
-    const generation = stringOrNull(body.generation);
-    if (!generation || generation !== current) {
+    // A runtime switch's staged successor asks the seat's person too, as the occupant does, until the switch commits or ends.
+    if (!generation || (generation !== current && stagedSuccessorGeneration(ctx.store.db, resolved.nodeId) !== generation)) {
       return c.json({ ok: false, code: "stale_generation", error: "This request isn't from the seat's current occupant; nothing was asked." }, 409);
     }
     seat = { nodeId: resolved.nodeId, sessionName: resolved.sessionName, generation };
@@ -1230,7 +1356,8 @@ async function submitPermission(c: Context, installTokenAccepted: boolean): Prom
   // Claimed tags remain deny-only withdrawal hints, never positive native-turn authority.
   const correlation = correlationUnverified ? { correlation: "unverified", warning: "Native turn correlation is unavailable; this ask is uncorrelated." } : {};
   const result = await ctx.permissions.submit(seat, parsed.request);
-  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
+  if (!result.ok) return c.json({ ok: false, code: result.code, error: result.message,
+    ...("refusalSource" in result ? { refusalSource: result.refusalSource } : {}) }, PERMISSION_REFUSAL_STATUS[result.code] ?? 409);
   // No one to ask: permitted at once with the agent's own allow. Nothing waits on a person, so nothing reads needs input.
   if ("state" in result) return c.json({ ...result, ...correlation });
   // A native ask's seat is at the harness's own prompt, whose own notification records it (Claude's permission_prompt): the

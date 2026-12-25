@@ -147,6 +147,12 @@ clarifying question or run the reproduction; a maintainer makes the merge decisi
 - **Using a coding agent?** Claude Code and Codex load the repository's `developing-openrig` skill
   when they work in this checkout (`.claude/skills/` and `.agents/skills/`). It points at the maps
   above and at what to run before you push.
+- **Want a team of agents on it?** [Workshop](https://github.com/mvschwarz/openrig-world/tree/main/rigs/workshop)
+  is a four-seat OpenRig team that works in a clone of this repository: a lead that scopes your goal and
+  hands it on, a builder, a QA seat and a reviewer, on Claude Code and Codex by default. In an OpenRig
+  clone its seats also load the `developing-openrig` skill. Its README says what you need first, how to
+  keep OpenRig's local setup files out of your commits, and how to install it ("Run it"). Its seats run with
+  permission prompts off, so read its "Permissions" section before you start.
 - Repository reference: `docs/reference/`; user documentation: [openrig.dev/docs](https://openrig.dev/docs).
 - Skills: `packages/daemon/specs/agents/shared/skills/`, plugin skills under
   `packages/daemon/assets/plugins/`, and `skills/_canonical/`; static context-pack sources:

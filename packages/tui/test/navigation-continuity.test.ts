@@ -38,6 +38,21 @@ it.each([[140, 42], [80, 24]])("first-visit navigation keeps scope-labelled prio
   expect(screen.hitMap.some(hit => hit.action.type === "act")).toBe(false);
 });
 
+it("shows the receiver alias in the previous page label while the next page loads", () => {
+  const snap = demoSnapshot();
+  snap.hosts.push({ id: "laptop", name: "pull:laptop", pullReceiver: true, reachable: null, rigs: [] });
+  const view = createViewState({ instanceId: "continuity", getSnapshot: () => snap });
+  view.dispatch({ type: "drill", resource: "host", name: "pull:laptop" });
+  const previous = view.get();
+  expect(previous.drill).toEqual([{ kind: "host", name: "pull:laptop" }]);
+  view.dispatch({ type: "jump", section: "terminals" });
+
+  const screen = renderScreen(view.get(), snap, {
+    cols: 140, rows: 42, load: { inFlight: true, settled: false }, previousPage: { state: previous, snapshot: snap },
+  });
+  expect(screen.lines.join("\n")).toContain("Previous: topology · laptop");
+});
+
 it("a 24-rig landing fetches names only; a selected rig never reads unrelated inventory, missions or reviews", async () => {
   const calls: string[] = [];
   const rigs = Array.from({ length: 24 }, (_, n) => ({ id: `r${n}`, name: `rig${n}`, lifecycleState: "running" }));

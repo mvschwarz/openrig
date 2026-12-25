@@ -116,6 +116,8 @@ describe("S03 production managed capability selection", () => {
       resolvedActivityHookUrl: "http://127.0.0.1:1", resolvedActivityHookToken: "synthetic-only",
       terminalBearerToken: bearers.terminal ?? null, opts: bearers.auth === undefined ? undefined : { bearerToken: bearers.auth },
       providerAuthEnv: {}, daemonHome: f.env.HOME, codexHome: path.join(f.root, "codex"), seatDbPath: path.join(f.root, "instance.sqlite"),
+      // Studio off: no Studio UI paths (studioSeatEnvironment's own tests cover them).
+      studioSeatEnv: {},
     });
     for (const key of Object.keys(f.env)) delete f.env[key];
     Object.assign(f.env, sessionEnv);
@@ -544,7 +546,7 @@ describe("S03 bound launch across existing paths", () => {
   it("production startup supplies one helper to both adapters without calling startup", () => {
     const startup = readFileSync(new URL("../src/startup.ts", import.meta.url), "utf8");
     expect(startup).toContain("new ClaudeManagedLaunch(db, { ...launchSessionEnv, CLAUDE_CONFIG_DIR: configuredClaudeHome },");
-    expect(startup).toContain("new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,\n    hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),\n    launchTelemetry: claudeLaunchTelemetry })");
+    expect(startup).toContain("new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,\n    hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),\n    remoteControlLaunch: (nodeId) => rigRepo.getNodeClaudeRemoteControl(nodeId),\n    launchTelemetry: claudeLaunchTelemetry })");
     expect(startup).toContain("new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch,");
   });
   it("does not submit after a context change following a valid paste; preserves partial-input semantics", async () => {

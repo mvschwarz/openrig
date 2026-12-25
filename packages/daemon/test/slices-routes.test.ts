@@ -148,6 +148,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function buildApp(opts: { indexer: SliceIndexer; projector: SliceDetailProjector; workspaceRoot?: string; guardBrowser?: boolean }): Hono {
   const app = new Hono();
@@ -1731,8 +1732,7 @@ describe("GET /api/slices observed queue counts", () => {
     realpathSyncFault.hits = 0;
     root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "slice-counts-")));
     docs = new Map();
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     catalog();
     for (const project of ["alpha", "beta"]) {
       write(path.join(root, project, "SPEC.md"), `---\nid: ${project}\n---\n# Project\n`);

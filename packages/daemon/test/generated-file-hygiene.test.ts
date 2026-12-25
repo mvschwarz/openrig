@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as codexConfig from "../src/domain/codex-network-default.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { mergeManagedBlock } from "../src/domain/managed-blocks.js";
@@ -16,6 +17,7 @@ function walk(dir: string): string[] {
     ? walk(path.join(dir, e.name)).map(p => path.join(e.name, p)) : [e.name]);
 }
 const fsOps = {
+  readBytes: (p: string) => fs.readFileSync(p),
   exists: fs.existsSync, readFile: (p: string) => fs.readFileSync(p, "utf8"),
   writeFile: (p: string, s: string) => fs.writeFileSync(p, s),
   mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); },
@@ -27,6 +29,10 @@ describe("generated file Git hygiene", () => {
   let root: string;
   let repo: string;
   beforeEach(() => {
+    // This suite tests Git hygiene, not the installed Codex configuration or app-server.
+    vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
+      ok: true, configRead: { config: { project_doc_max_bytes: 65_536 } }, requirementsRead: { requirements: null },
+    });
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "generated-file-hygiene-")));
     repo = path.join(root, "repo"); fs.mkdirSync(repo);
     git(repo, "init", "-q");
@@ -49,6 +55,14 @@ describe("generated file Git hygiene", () => {
     expect(result.failed).toEqual([]);
     return result;
   }
+
+  it.skipIf(process.platform === "win32")("excludes generated files in a checkout whose name ends with a space", () => {
+    fs.renameSync(repo, repo + " ");
+    repo += " ";
+    const file = write(".codex/plugins/openrig-core/payload.txt");
+    expect(excludeNewGeneratedFiles(repo, [file])).toEqual([]);
+    expect(git(repo, "check-ignore", "--", file).trimEnd()).toBe(file);
+  });
 
   function legacyGit(status = 129) {
     const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();

@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { InboxHandler } from "../src/domain/inbox-handler.js";
@@ -20,6 +17,7 @@ import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const NOW = "2026-11-09T12:00:00.000Z";
 const ago = (days: number) => new Date(Date.parse(NOW) - days * 86_400_000).toISOString();
@@ -37,8 +35,7 @@ function open(handle: Database.Database) {
   log = new QueueTransitionLog(db);
 }
 beforeEach(() => {
-  const handle = createDb();
-  migrate(handle, ALL_MIGRATIONS);
+  const handle = createAllMigrationsTestDb();
   open(handle);
 });
 afterEach(() => db.close());
@@ -49,7 +46,8 @@ async function row(id: string, source: string, destination: string, history: Arr
   wakeTrigger?: "openrig") {
   const secret = `secret-${id}`;
   await repo.create({ qitemId: id, sourceSession: source, destinationSession: destination, body: `${secret} body`, summary: `${secret} summary`,
-    tags: [`${secret}-tag`], wakeTrigger });
+    // Place and gate tags too: queue.created copies them onto its event (Live), so the scrub must take those copies with the tags.
+    tags: [`${secret}-tag`, `project:${secret}-project`, `mission:${secret}-mission`, `slice:${secret}-slice`, "gate:review"], wakeTrigger });
   db.prepare("UPDATE queue_transitions SET ts = ?, transition_note = ? WHERE qitem_id = ?").run(ago(400), `${secret} created`, id);
   for (const step of history) {
     const { transitionId } = log.append({ qitemId: id, state: step.state, actorSession: destination, transitionNote: `${secret} note` });
@@ -67,13 +65,13 @@ async function row(id: string, source: string, destination: string, history: Arr
     VALUES (?, 'approve', ?, ?, ?, ?)`).run(`mc-${id}`, id, destination, NOW, `${secret} reason`);
 }
 
-it("scrubbing evidence also scrubs its recorded root names", async () => {
+it("scrubbing evidence also scrubs its recorded root names and the close's own selection", async () => {
   await row("roots-scrub", A, B);
-  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
-    .run("/fixture/chart.png", '["private-fixture-root"]', "roots-scrub");
+  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ?, close_evidence_ref = ?, close_evidence_ref_roots = ? WHERE qitem_id = ?")
+    .run("/fixture/chart.png", '["private-fixture-root"]', "/fixture/answer.png", '["private-fixture-root"]', "roots-scrub");
   await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "roots-scrub", action: "scrub" }] }, apply: true, nowIso: NOW });
-  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
-    .toEqual({ evidence_ref: null, evidence_ref_roots: null });
+  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots, close_evidence_ref, close_evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
+    .toEqual({ evidence_ref: null, evidence_ref_roots: null, close_evidence_ref: null, close_evidence_ref_roots: null });
 });
 
 /** Every value in every table, so a check can say no copy of a secret is left anywhere. */
@@ -116,7 +114,7 @@ describe("account deletion (members scope)", () => {
     for (const id of ["q-done", "q-open"]) {
       expect(exists(id)).toBe(false);
       expect(all).not.toContain(`secret-${id}`);
-      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion", origin_host_id: null });
+      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion", origin_host_id: null, record_kind: "queue-row" });
     }
     expect(all).not.toContain("secret-loose");
     // The mixed row and its copies stay, and so does the cross-account entry; nothing else was touched.
@@ -187,9 +185,20 @@ describe("routine closed-work retention", () => {
     expect(repo.getById("r-old-done")).not.toHaveProperty("relayedAnswers");
     const event = db.prepare("SELECT payload FROM events WHERE json_extract(payload, '$.qitemId') = 'r-old-done'").get() as { payload: string };
     expect(JSON.parse(event.payload)).toMatchObject({ type: "queue.created", qitemId: "r-old-done", contentErased: true });
+    // The event's copies of the row's tags go with them: no place, no filing source, no gates (an erased event reads as unknown).
+    for (const key of ["project", "mission", "slice", "missions", "filedFrom", "gates"]) expect(JSON.parse(event.payload)).not.toHaveProperty(key);
     // A second sweep finds nothing more to do.
     const again = await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 90 }, apply: true, nowIso: NOW });
     expect(again.qitems).toEqual([]);
+  });
+
+  // #5282: each window is its own, so one longer than JavaScript's date range keeps what it covers and the other still applies.
+  it("a window longer than JavaScript's date range keeps everything it covers", async () => {
+    const actions = async (contentDays: number, metadataDays: number) =>
+      (await eraseQueue(db, { scope: { kind: "routine", contentDays, metadataDays }, apply: false, nowIso: NOW })).qitems.map((q) => [q.qitemId, q.action]);
+    expect(await actions(1e9, 1e9)).toEqual([]);
+    expect(await actions(1e9, 90)).toEqual([["r-ancient-canceled", "delete"]]);
+    expect(await actions(30, 1e9)).toEqual([["r-ancient-canceled", "scrub"], ["r-old-done", "scrub"]]);
   });
 
   it("a retried create for a scrubbed row returns that row and makes no new work", async () => {
@@ -302,6 +311,40 @@ describe("POST /api/queue/erase", () => {
     expect([exists("p-kept"), exists("p-gone")]).toEqual([true, false]);
     const bad = await post(app(), { ids: [{ qitemId: "p-kept", batch: 7 }] });
     expect([bad.status, ((await bad.json()) as { error: string }).error]).toEqual([400, "erase_ids_invalid"]);
+  });
+
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("replays a committed deletion when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-restored";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", batch: "b-committed", originHostId: "ledger-origin", ...fields },
+      { batch: "b-committed", committed: true },
+    ] });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(db.prepare("SELECT origin_host_id, record_kind FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId))
+      .toEqual({ origin_host_id: "ledger-origin", record_kind: null });
+  });
+
+  it.each([
+    ["missing", {}],
+    ["unrecognized", { markerKind: "future-kind" }],
+  ])("erases a row outside ledger replay when the marker kind is %s", async (_kind, fields) => {
+    const qitemId = "p-erased";
+    await row(qitemId, A, B, [{ state: "done", daysAgo: 2 }]);
+    const res = await post(app(), { apply: true, ids: [
+      { qitemId, action: "delete", record: "queue-row", ...fields },
+    ] });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ applied: true, complete: true, qitems: [{ qitemId, action: "delete" }] });
+    expect(exists(qitemId)).toBe(false);
+    expect(marker(qitemId)).toMatchObject({ qitem_id: qitemId, origin_host_id: null, record_kind: "queue-row" });
   });
 
   it("routine reads this daemon's own windows", async () => {
@@ -815,7 +858,7 @@ describe("round 1 controls: the account rig after removal, and a restore across 
     db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = 'l-row'").run(ago(40));
     await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 0 }, apply: true, nowIso: NOW, ledgerPath });
     const lines = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { qitemId: string; action: "scrub"; batch: string });
-    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", originHostId: null, reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
+    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", originHostId: null, markerKind: "queue-row", reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
       { batch: lines[0].batch, committed: true, at: NOW }]);
     db.close();
     open(new Database(backup));

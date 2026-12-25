@@ -7,6 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TmuxServerSelection } from "../domain/tmux-server-selection.js";
+import { nativeViewerCommand } from "../domain/terminal/native-viewer-command.js";
+import { readPlatformEnv } from "../domain/platform-env.js";
+import { bindNativeSessionName } from "../domain/terminal/native-session-name.js";
 import type { TmuxControlStatus } from "./tmux-control.js";
 
 function realpath(p: string): string {
@@ -26,8 +29,9 @@ function realpath(p: string): string {
  */
 export function tmuxServerArgs(env: NodeJS.ProcessEnv, uid: number | undefined = process.getuid?.()): string[] {
   // tmux puts the socket path first, as is: keep any whitespace in it.
-  const socket = env["TMUX"]?.replace(/,\d+,\d+$/, "");
-  const tmpdir = env["TMUX_TMPDIR"]?.trim() ?? "";
+  const socket = readPlatformEnv(env, "TMUX")?.replace(/,\d+,\d+$/, "");
+  const socketPaths = socket?.startsWith("/") ? path.posix : path;
+  const tmpdir = readPlatformEnv(env, "TMUX_TMPDIR")?.trim() ?? "";
   const customTmpdir = tmpdir !== "" && realpath(tmpdir) !== realpath("/tmp");
   if (!socket?.trim()) {
     if (!customTmpdir || uid === undefined) return [];
@@ -38,10 +42,10 @@ export function tmuxServerArgs(env: NodeJS.ProcessEnv, uid: number | undefined =
     }
   }
   if (!customTmpdir && uid !== undefined) {
-    const standardDirs = [path.join("/tmp", `tmux-${uid}`), path.join(realpath("/tmp"), `tmux-${uid}`)];
-    const socketDirs = [path.dirname(socket), realpath(path.dirname(socket))];
+    const standardDirs = [socketPaths.join("/tmp", `tmux-${uid}`), socketPaths.join(realpath("/tmp"), `tmux-${uid}`)];
+    const socketDirs = [socketPaths.dirname(socket), realpath(socketPaths.dirname(socket))];
     if (socketDirs.some((dir) => standardDirs.includes(dir))) {
-      const name = path.basename(socket);
+      const name = socketPaths.basename(socket);
       return name === "default" ? [] : ["-L", name];
     }
   }
@@ -50,11 +54,19 @@ export function tmuxServerArgs(env: NodeJS.ProcessEnv, uid: number | undefined =
 
 let daemonServerArgs: string[] = [];
 let daemonServerSelection: TmuxServerSelection | undefined;
+let daemonAttachCommand: readonly string[] = ["tmux"];
 
 /** Recorded once at daemon startup, before reconciliation or launch. */
 export function setDaemonTmuxServer(args: readonly string[], selection?: TmuxServerSelection): void {
   daemonServerArgs = [...args];
   daemonServerSelection = selection;
+  daemonAttachCommand = ["tmux"];
+}
+
+/** Pin generated recovery guidance to the daemon's resolved executable. */
+export function setDaemonTmuxAttachCommand(command: readonly string[]): void {
+  if (!command[0] || command.some(word => word.includes("\0"))) throw new Error("Invalid attach command argv");
+  daemonAttachCommand = [...command];
 }
 
 /** Effective startup choice, including a deferred change while old seats survive. */
@@ -81,16 +93,23 @@ export function daemonTmuxControlStatus(): { requested: boolean } & TmuxControlS
   return { requested: true, ...(daemonControl.status?.() ?? { state: "off" }) };
 }
 
+/** Structured executable and prefix arguments; never a shell command. */
+export function daemonTmuxAttachCommand(): string[] {
+  return [...daemonAttachCommand];
+}
+
 function shellWord(value: string, force = false): string {
-  return !force && /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : "'" + value.replace(/'/g, "'\"'\"'") + "'";
+  if (!force && /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  // Native recovery guidance is entered in PowerShell; its single-quote
+  // escaping differs from POSIX shells even though ordinary quoted paths match.
+  return "'" + value.replace(/'/g, process.platform === "win32" ? "''" : "'\"'\"'") + "'";
 }
 
 /** `tmux`, with the daemon's server flags when it isn't on the default server. */
-export function tmuxOnDaemonServer(): string {
-  // A server name or socket path with `=` is quoted, as tmuxAttachCommand quotes a session word: zsh reads a word that
-  // starts with `=` as a command lookup.
+export function tmuxOnDaemonServer(command: readonly string[] = daemonAttachCommand): string {
   const server = daemonServerArgs.map((arg, i) => (i % 2 === 0 ? arg : shellWord(arg, arg.includes("=")))).join(" ");
-  return `tmux${server ? ` ${server}` : ""}`;
+  const executable = command.map(value => shellWord(value)).join(" ");
+  return `${process.platform === "win32" && (command.length !== 1 || command[0] !== "tmux") ? "& " : ""}${executable}${server ? ` ${server}` : ""}`;
 }
 
 /** A session name as tmux must receive it.
@@ -108,12 +127,37 @@ export function tmuxOnDaemonServer(): string {
  *  target, and the words `~` and `{marked}` mean the marked target. One more `=` in front turns
  *  each of those back into a session name, because the marker is consumed and the rest is looked up
  *  as the name. A name starting with `$` is the one that cannot be rescued this way:
- *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted. */
+ *  `cmd_find_get_session` reads it as a session id before the exact-match flag is consulted.
+ *
+ *  tmux 3.7a and later keep a `.` in a session name, and a target with no `:` is split at its `.`, so a name with a `.`
+ *  gets a final `:` (`a.b:` is session `a.b`; `a.b` would be session `a`, pane `b`). That word no longer ends in `;`.
+ *  Other names print as before. A name with a `:` can't be written as a target at all; only its `$N` id reaches it. */
 function tmuxSessionWord(session: string): string {
   const markedTarget = session === "~" || session === "{marked}";
-  let word = /^[=@%]/.test(session) || markedTarget ? `=${session}` : session;
-  if (word.endsWith(";")) word = `${word.slice(0, -1)}\\;`;
-  return word;
+  const word = /^[=@%]/.test(session) || markedTarget ? `=${session}` : session;
+  if (word.includes(".")) return `${word}:`;
+  return escapeFinalSeparator(word);
+}
+
+/** One backslash before a final `;`, which tmux would otherwise read as a command separator. */
+function escapeFinalSeparator(word: string): string {
+  return word.endsWith(";") ? `${word.slice(0, -1)}\\;` : word;
+}
+
+/**
+ * An exact tmux target for a session by name: `=name:`. tmux resolves a bare name by prefix when no session has that
+ * exact name, so a read or pipe for a session that just ended would act on another (`dev-impl@my-rig` on
+ * `dev-impl@my-rig2`); the `=` stops that. tmux splits a target at its first `:`, then at a `.` (cmd-find.c), so without
+ * the final `:` a name with a `.` would be read as session and pane: `=a.b` acts on session `a`. tmux 3.7a and later keep
+ * a `.` in an adopted session's name (3.6 and earlier write `_`, 3.7 refuses it). Every command that takes a session,
+ * window or pane target reads `=name:` as that session.
+ * Pane, window and session ids (`%3`, `@1`, `$2`) and targets that already name a window (`name:window.pane`) pass
+ * through. Limit: from 3.7a a session name can also hold a `:`, and no target written by name reaches it (only its `$N`
+ * id does), so a `:` here is read as an explicit target.
+ */
+export function exactTarget(target: string): string {
+  if (/^[%@$]\d+$/.test(target) || target.includes(":")) return target;
+  return `=${target}:`;
 }
 
 /** `tmux attach -t <session>`, with the daemon's server flags when it isn't on the default server.
@@ -125,9 +169,24 @@ function tmuxSessionWord(session: string): string {
  *  character it cannot leave bare: zsh expands a word beginning with `=` to the path of that
  *  command, and with MAGIC_EQUAL_SUBST it can expand one inside a `name=value` word, so any
  *  session word carrying `=` is forced into quotes. A shell passes those quotes through. */
-export function tmuxAttachCommand(session: string): string {
-  const word = tmuxSessionWord(session);
-  return `${tmuxOnDaemonServer()} attach -t ${shellWord(word, word.includes("="))}`;
+export function tmuxAttachCommand(session: string, command: readonly string[] = daemonAttachCommand): string {
+  if (!command[0] || [...command, ...daemonServerArgs, session].some(value => value.includes("\0"))) throw new Error("Invalid attach command argv");
+  if (process.platform !== "win32") {
+    const word = tmuxSessionWord(session);
+    return `${tmuxOnDaemonServer(command)} attach -t ${shellWord(word, word.includes("="))}`;
+  }
+  // This API receives a session name, not a tmux target expression. A stale
+  // hint must not fall back to a surviving session with the same prefix. The
+  // native path still goes through tmux's own parser, so it takes the same
+  // trailing-separator escape the POSIX word does. psmux holds a session whose
+  // name Windows can't use under its bound physical name (native-session-name.ts).
+  const target = escapeFinalSeparator("=" + bindNativeSessionName(session).physical);
+  const argv = [...command, ...daemonServerArgs, "attach", "-t", target];
+  // PowerShell 5's native call operator alters embedded quotes and drops empty
+  // words even after shell parsing preserved them. Use the established native
+  // argv bridge for those values; ordinary recovery hints stay readable.
+  if (process.platform === "win32" && argv.some(value => value === "" || value.includes('"'))) return nativeViewerCommand(argv, "powershell.exe");
+  return `${tmuxOnDaemonServer(command)} attach -t ${shellWord(target)}`;
 }
 
 /** `tmux set-window-option -t <window> -u window-size` on the daemon's server, for one window by its id (`@N`): drops

@@ -1,13 +1,11 @@
 import { beforeEach, afterEach, expect, it } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { readerActions, recordReaderAction, type ReaderAction } from "../src/domain/stream-reader-actions.js";
 import { streamRoutes } from "../src/routes/stream.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let db: Database.Database, app: Hono, stream: StreamStore;
 const T1 = "2026-01-01T00:00:00.000Z", T2 = "2026-01-02T00:00:00.000Z";
@@ -30,7 +28,7 @@ async function all(query = "") {
 }
 
 beforeEach(() => {
-  db = createDb(); migrate(db, ALL_MIGRATIONS);
+  db = createAllMigrationsTestDb();
   const bus = new EventBus(db); stream = new StreamStore(db, bus);
   db.prepare("INSERT INTO queue_items(qitem_id,ts_created,ts_updated,source_session,destination_session,state,body) VALUES('q-work','t','t','writer@rig','worker@rig','pending','work')").run();
   for (const [id, source, tag] of [["S1", "writer-a@rig", "decision"], ["S2", "writer-b@rig", "decision"],

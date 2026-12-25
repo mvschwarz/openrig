@@ -10,15 +10,14 @@ import Database from "better-sqlite3";
 import * as queueOwner from "../src/domain/queue-owner.js";
 import * as humanSelection from "../src/domain/workflow-human-destination.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
-import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag, parentBacklogTag }
-  from "../src/domain/queue-stuck-sweep.js";
+import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, findingDedupTag, parentBacklogTag } from "../src/domain/queue-stuck-sweep.js";
 import { findQueueRecovery, recoveryId, recoveryTag } from "../src/domain/queue-recovery.js";
 import { queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", () => {
   let db: Database.Database;
@@ -26,8 +25,7 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
   let queue: QueueRepository;
   let seq: number;
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     rigs = new RigRepository(db);
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
@@ -131,6 +129,34 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
       expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[1]![0]).toBe("receiver@lane");
       expect(send.mock.calls[1]![1]).toContain(notice!.qitemId);
+      expect(queue.getById(row.qitemId)!.state).toBe("pending");
+    });
+
+    // The same re-file for a notice its parent parked with a timed wake: the notice keeps that park and wake, lets go of
+    // its rows and its key, and the receiver's notice alone stands for the rows.
+    it("refiles a standing parent's notice the parent parked with a live wake, and that notice keeps its park and wake", async () => {
+      const { send } = recipients("codex");
+      const row = await work("dev1@lane");
+      await sweep();
+      const [old] = findingsTo("owner@lane");
+      queue.update({ qitemId: old!.qitemId, actorSession: "owner@lane", state: "blocked", blockedOn: "external:decision",
+        transitionNote: "deciding this at 12:24", wakeAfterSeconds: 3600 });
+      const jobId = queue.getParkWakeStatus(old!.qitemId)!.ref;
+      db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE logical_id = 'coord.owner'").run();
+      await sweep();
+      await sweep();
+      const kept = queue.getById(old!.qitemId)!;
+      expect(kept).toMatchObject({ state: "blocked", blockedOn: "external:decision", destinationSession: "owner@lane" });
+      expect(queue.getParkWakeStatus(old!.qitemId)).toMatchObject({ kind: "timer", ref: jobId, phase: "armed", live: true });
+      expect(db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(jobId)).toEqual({ state: "active" });
+      expect(kept.tags).not.toContain(parentBacklogTag("owner@lane", "dev1@lane"));
+      expect(kept.body.split("\n").at(-1)).toBe("Every row this notice stands for: []");
+      const [notice] = findingsTo("receiver@lane");
+      expect(findingsTo("receiver@lane")).toHaveLength(1);
+      expect(notice!.tags).toContain(parentBacklogTag("owner@lane", "dev1@lane"));
+      expect(notice!.body).toContain(row.qitemId);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1]![0]).toBe("receiver@lane");
       expect(queue.getById(row.qitemId)!.state).toBe("pending");
     });
 

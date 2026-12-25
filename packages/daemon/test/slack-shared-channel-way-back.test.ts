@@ -7,8 +7,6 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
@@ -18,6 +16,7 @@ import type { WsLike } from "../src/domain/gateway/slack/socket-inbound.js";
 import { DEFAULT_CONFIG, saveConfig } from "../src/domain/gateway/slack/config.js";
 import { addHumanFragment, loadHumanRegistry, resolveSlackHandle } from "../src/domain/gateway/human-registry.js";
 import { setSharedChannel, sharedChannelAddresses } from "../src/domain/gateway/participants.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A customer writes in a registered shared channel; the support seat's answer, and a later update, go back into that
 // customer's thread in that channel. A fresh post to the channel goes to the channel. No customer is registered.
@@ -40,7 +39,7 @@ describe("a shared channel's conversation, there and back", () => {
       prefs: { deliveryClass: "A" } }, home)).toMatchObject({ ok: true });
     expect(setSharedChannel("acme-customers", { displayName: "Acme customers",
       channel: { connector: "slack", connectorRef: "primary", secretsRef: "vault://slack/bot", channelId: "CACME" } }, {}, home).ok).toBe(true);
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const registry = () => loadHumanRegistry(home);
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: registry, sharedChannels: () => sharedChannelAddresses(home),
       validateRig: makeTopologyDestinationCheck({ findRigsByName: () => [{}], loadHumanRegistry: registry, sharedChannels: () => sharedChannelAddresses(home) }) });

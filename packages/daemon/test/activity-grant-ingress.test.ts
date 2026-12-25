@@ -5,6 +5,9 @@ import { piUsageChargesSchema } from "../src/db/migrations/108_pi_usage_charges.
 // A seat activity grant on the existing hook ingress, through the real route, store, occupant ledger and oracle. The
 // grant is resolved first; only then is the seat and generation a post claims accepted. A refused post records nothing,
 // so the seat's activity stays unknown. The install-wide token keeps today's behaviour.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -20,6 +23,15 @@ import { createFullTestDb } from "./helpers/test-app.js";
 const GUEST = "dev-guest@guest-rig", OTHER = "dev-other@guest-rig", INSTALL_TOKEN = "install-token";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
+
+/** A Pi session file Pi has written: a Pi identity token is kept only for one (#5224). */
+function writtenPiSession(name: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-grant-"));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, "first message\n");
+  return file;
+}
 
 /** Two runner seats on one rig: the guest, which holds the grant, and another seat. `guest` mounts the guest router, as a
  *  guest-only listener does, instead of the main activity routes; it has no install-wide token. */
@@ -182,7 +194,7 @@ describe("a seat activity grant on the hook ingress", () => {
         observedPanePid: 101, observedCommand: "node", matchedLayer: null } });
     f.sessions.registerClaimedSession(f.guest.id, GUEST, "adopt");
     expect(await f.post(grant.token, { runtime: "pi", eventFamily: "session_identity", hookEvent: "SessionStart",
-      sessionName: GUEST, sessionId: "native-id", sessionFile: "/tmp/retained.jsonl", generation: grant.generation, runId: grant.runId }))
+      sessionName: GUEST, sessionId: "native-id", sessionFile: writtenPiSession("retained.jsonl"), generation: grant.generation, runId: grant.runId }))
       .toMatchObject({ status: 200, body: { tokenPersisted: true } });
   });
 
@@ -201,11 +213,12 @@ describe("a seat activity grant on the hook ingress", () => {
     expect(f.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE id = ?").get(row.id))
       .toEqual({ resume_type: "pi_session_file", resume_token: "/tmp/original-pi.jsonl" });
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type = 'agent.session_identity'").get()).toEqual({ n: 0 });
+    const current = writtenPiSession("current-pi.jsonl");
     expect(await f.post(grant.token, { runtime: "pi", eventFamily: "session_identity", hookEvent: "SessionStart",
-      sessionId: "native-id", sessionFile: "/tmp/current-pi.jsonl", generation: grant.generation, runId: grant.runId }))
+      sessionId: "native-id", sessionFile: current, generation: grant.generation, runId: grant.runId }))
       .toMatchObject({ status: 200, body: { tokenPersisted: true } });
     expect(f.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE id = ?").get(row.id))
-      .toEqual({ resume_type: "pi_session_file", resume_token: "/tmp/current-pi.jsonl" });
+      .toEqual({ resume_type: "pi_session_file", resume_token: current });
     // Ordinary posts may omit runtime; a bound credential still supplies seat and generation.
     expect(await f.post(grant.token, { eventFamily: "turn_end", hookEvent: "Stop", runId: grant.runId })).toMatchObject({ status: 200 });
     expect(await f.post(grant.token, { runtime: "claude-code", eventFamily: "turn_end", hookEvent: "Stop", runId: grant.runId }))
@@ -563,6 +576,17 @@ describe("credential-bound observation-only reports", () => {
       resume_token: compatible.session.nativeRef, resume_provenance: "launcher",
     });
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='agent.session_identity'").get()).toEqual({ n: 1 });
+  });
+
+  it.runIf(process.platform === "win32")("keeps Windows OMP observations with punctuation and an observation-only format character", async () => {
+    const f = runner("omp", 0);
+    const nativeRef = "C:\\Users\\O'Neil\\Program Files (x86)\\state+,\\sessions\\turn.jsonl";
+    const observations = { session: { nativeRef: nativeRef.replace("turn", "turn\u200D") }, model: { id: "reported-model" }, context: { inputTokens: 11 } };
+    expect((await f.post(f.grant.token, f.report(1, observations))).status).toBe(200);
+    expect(JSON.parse(f.reports()[0]!.payload).observations).toEqual(observations);
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id=?").get(f.row.id)).toEqual({ resume_token: null });
+    expect((await f.post(f.grant.token, f.report(2, { session: { nativeRef } }))).status).toBe(200);
+    expect(f.db.prepare("SELECT resume_token FROM sessions WHERE id=?").get(f.row.id)).toEqual({ resume_token: nativeRef });
   });
 
   it("requires actual bound authority, run ID, sequence and time; preserves legacy hook behavior", async () => {

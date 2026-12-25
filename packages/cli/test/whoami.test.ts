@@ -158,19 +158,30 @@ describe("Whoami CLI", () => {
     expect(logs.join("\n")).toContain("my-rig");
   });
 
-  it("TMUX_PANE resolves via tmux display-message to exact session name (no metadata set)", () => {
+  it.each(["linux", "win32"] as const)("uses the caller's tmux session without metadata on %s", (platform) => {
     // Test the resolution function directly with a controlled tmux mock
+    vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+    vi.stubEnv("TMUX", "/caller-socket,1,0");
     process.env["TMUX_PANE"] = "%42";
     const mockTmuxExec = vi.fn((cmd: string) => {
       if (cmd.includes("show-option")) throw new Error("unknown option");
       return "dev-impl@my-rig";
     });
 
-    const result = resolveIdentitySource({}, mockTmuxExec);
+    const result = (() => {
+      try {
+        return resolveIdentitySource({}, mockTmuxExec);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    })();
 
     const displayCalls = mockTmuxExec.mock.calls.filter((c) => (c[0] as string).includes("display-message"));
     expect(displayCalls).toHaveLength(1);
-    expect(displayCalls[0]![0]).toContain("%42");
+    expect(displayCalls[0]![0]).toBe(platform === "win32"
+      ? 'tmux display-message -p "#{session_name}"'
+      : 'tmux display-message -p -t "%42" "#{session_name}"');
     expect(result).toEqual({ sessionName: "dev-impl@my-rig" });
   });
 
@@ -462,6 +473,35 @@ describe("Whoami CLI", () => {
       await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
     });
     expect(full.logs.join("\n")).toContain("Context:");
+  });
+
+  it("--full names Claude's compaction figure beside full-window usage", async () => {
+    const response = WHOAMI_RESPONSE as Record<string, unknown>;
+    const original = response.contextUsage;
+    response.contextUsage = { availability: "known", usedPercentage: 18, remainingPercentage: 82, contextWindowSize: 1000000, compactionUsedPercentage: 69 };
+    try {
+      const full = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
+      });
+      expect(full.logs.join("\n")).toContain("18% used (82% remaining, 1000000 window); 69% compaction (Claude)");
+    } finally {
+      response.contextUsage = original;
+    }
+  });
+
+  it("--full says the full window is unknown when only Claude's compaction figure is known", async () => {
+    const response = WHOAMI_RESPONSE as Record<string, unknown>;
+    const original = response.contextUsage;
+    response.contextUsage = { availability: "known", usedPercentage: null, remainingPercentage: null, contextWindowSize: null, compactionUsedPercentage: 69 };
+    try {
+      const full = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "whoami", "--node-id", "node-1", "--full"]);
+      });
+      expect(full.logs.join("\n")).toContain("full window unknown; 69% compaction (Claude)");
+      expect(full.logs.join("\n")).not.toContain("null");
+    } finally {
+      response.contextUsage = original;
+    }
   });
 
   it("AC-6: --help teaches --full / --verbose", () => {

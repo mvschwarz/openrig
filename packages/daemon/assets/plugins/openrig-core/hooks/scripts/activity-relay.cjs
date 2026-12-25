@@ -53,6 +53,14 @@ function firstString(...values) {
 // its hook commands, and also the LSP, status line and MCP processes it starts. Neither Codex nor OpenRig sets it, so
 // it's evidence that a Claude Code process ran this, not proof. Only whether it is set is sent.
 // A Claude permission request's report keeps its fixed field list (below).
+// Claude Code's own permission_mode on the hook ("default" is the mode Claude labels Manual), so the daemon can say which
+// mode a seat actually runs in rather than what its launch asked for. Only a known mode name leaves the relay.
+const CLAUDE_PERMISSION_MODES = new Set(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
+function permissionModeField(runtime, providerPayload) {
+  const mode = runtime === "claude-code" ? providerPayload.permission_mode : undefined;
+  return typeof mode === "string" && CLAUDE_PERMISSION_MODES.has(mode) ? { permissionMode: mode } : {};
+}
+
 function conversationFields(providerPayload, env) {
   const sessionId = firstString(providerPayload.session_id, providerPayload.sessionId);
   const transcriptPathPresent = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
@@ -216,6 +224,7 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
     ...conversationFields(providerPayload, env),
     ...remoteControlFields(runtime, env),
+    ...permissionModeField(runtime, providerPayload),
   };
 }
 
@@ -342,12 +351,12 @@ function wallClock(partsAt, offsetAt) {
   };
 }
 
-// OPR.0.4.3.28 B1+B3 — resolve the ingest base URL + token without depending on
+// Resolve the ingest base URL + token without depending on
 // the operator seeding OPENRIG_URL/OPENRIG_ACTIVITY_HOOK_TOKEN into the shell:
 //   1. env OPENRIG_URL / token (unchanged fast path).
-//   2. B1: synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
+//   2. synthesize the base URL from OPENRIG_HOST + OPENRIG_PORT (both present
 //      in a launched seat's env) when the URL is absent.
-//   3. B3: file-discovery — read {baseUrl, token} from
+//   3. file discovery — read {baseUrl, token} from
 //      OPENRIG_HOME/activity-endpoint.json (default ~/.openrig) for reconcile /
 //      restored seats whose frozen process env lacks the activity vars. The
 //      daemon writes this file at startup. Identity (session/node/runtime) still
@@ -503,11 +512,18 @@ function uid() {
 const SETTINGS_RELAY_TAIL = "state/claude-activity-hooks/activity-relay.cjs";
 
 // Keep this finite Node-command grammar in parity with parseManagedClaudeNodeCommand.
-// Canonical POSIX quotes and literal unquoted words only, optionally after one leading `exec` (the shape OpenRig writes
-// since #3416; the one without it is an earlier version's); no expansion or other wrappers.
+// Canonical POSIX quotes, literal words, or Windows PowerShell literal call arguments; no expansion or wrappers.
 function settingsRelayPath(command) {
   if (/[\r\n]/.test(command)) return null;
-  const token = /'(?:[^']|'"'"')*'|[-A-Za-z0-9_./:@%+=,]+/.source;
+  if (process.platform === "win32" && command.trim().startsWith("&")) {
+    const text = command.trim();
+    const token = "'(?:[^']|'')*'";
+    if (!new RegExp(`^&[ \\t]+${token}(?:[ \\t]+${token})+$`).test(text)) return null;
+    const words = text.slice(1).match(new RegExp(token, "g"));
+    command = words.map(word => "'" + word.slice(1, -1).replaceAll("''", "'").replace(/'/g, `'"'"'`) + "'").join(" ");
+  }
+  const literal = process.platform === "win32" ? /[-A-Za-z0-9_./:@%+=,][-A-Za-z0-9_./:@%+=,~]*/.source : /[-A-Za-z0-9_./:@%+=,]+/.source;
+  const token = `'(?:[^']|'"'"')*'|${literal}`;
   const m = new RegExp(`^(${token})[ \t]+(${token})$`).exec(command.trim().replace(/^exec[ \t]+/, ""));
   if (!m) return null;
   const decode = token => token.startsWith("'") ? token.slice(1, -1).split(`'"'"'`).join("'") : token;
@@ -515,16 +531,22 @@ function settingsRelayPath(command) {
   const executable = decode(m[1]);
   const relay = decode(m[2]);
   if (m.slice(1).some(token => token.startsWith("'") && quote(decode(token)) !== token)) return null;
-  if (!path.isAbsolute(relay) || !relay.endsWith(`/${SETTINGS_RELAY_TAIL}`)) return null;
+  const relayPath = path.normalize(relay);
+  const tail = path.sep + SETTINGS_RELAY_TAIL.split("/").join(path.sep);
+  if (!path.isAbsolute(relay) || !(process.platform === "win32"
+    ? relayPath.toLowerCase().endsWith(tail.toLowerCase()) : relayPath.endsWith(tail))) return null;
   if (executable !== "node" && (!path.isAbsolute(executable) || !/^node(?:\.exe)?$/i.test(path.basename(executable)))) return null;
   return { executable, relay };
 }
 
 function interpreterAvailable(executable, env) {
+  const pathKey = process.platform === "win32" ? Object.keys(env).sort().find(key => key.toUpperCase() === "PATH") : "PATH";
+  const searchPath = pathKey === undefined ? undefined : env[pathKey];
   const candidates = executable === "node"
-    ? typeof env.PATH === "string" ? env.PATH.split(path.delimiter).map(dir => path.resolve(dir || ".", "node")) : []
+    ? typeof searchPath === "string" ? searchPath.split(path.delimiter).map(dir => path.resolve((process.platform === "win32" ? dir.replace(/^"(.*)"$/, "$1") : dir) || ".", process.platform === "win32" ? "node.exe" : "node")) : []
     : [executable];
   return candidates.some(candidate => {
+    if (process.platform === "win32" && !/^node\.exe$/i.test(path.basename(candidate))) return false;
     try { fs.accessSync(candidate, fs.constants.X_OK); return fs.statSync(candidate).isFile(); }
     catch { return false; }
   });

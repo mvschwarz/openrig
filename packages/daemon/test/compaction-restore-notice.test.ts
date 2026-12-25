@@ -5,9 +5,6 @@ import { makeTopologyDestinationCheck } from "../src/domain/queue-destination-ch
 import { KERNEL_OPERATOR_SESSION } from "../src/domain/default-receiver.js";
 import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -15,14 +12,14 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { closeNoticesOfRemovedSeats, reportPreparationFailure, reportRestoreDeliveryFailure, reportRestoreUptakeUnknown, seatNameCarried, settleCompactionNotices, wireCompactionNoticeSeatRemoval } from "../src/domain/compaction-restore-notice.js";
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 import type { PreparationFailure, RestoreDeliveryFailure } from "../src/domain/claude-compaction-enforcer.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // Keep the host's receiving-agent setting out of these isolated queue fixtures.
 beforeEach(() => { vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: null }); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 it.each(["target_activity_unknown", "input_box_not_empty"])("notifies the seat's owner once for %s, updates a changed refusal without another wake, and honors the owner's closure", async (reason) => {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
     const rig = rigs.createRig("restore-notice");
@@ -82,8 +79,7 @@ it.each(["target_activity_unknown", "input_box_not_empty"])("notifies the seat's
 });
 
 it("a human fallback is a plain ask: urgent-only stays on Steering while every-ask subscribers see it", async () => {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const human = { entityId: "human-owner", class: "human", displayName: "Owner", address: "human-owner@external", connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "env:SLACK_BOT_TOKEN", role: "primary", handle: "U0" }], prefs: {},
     subscriptions: [{ destination: { connector: "slack" }, filter: { preset: "urgent-only" } }] } as HumanFragment;
   const selected = vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
@@ -101,8 +97,7 @@ it("a human fallback is a plain ask: urgent-only stays on Steering while every-a
 // #2845: a notice to a person may be relayed to chat, so it names the seat, the stage and the local command, and leaves
 // the restore map, the marker and any session id on the host.
 it.each(["target_activity_unknown", "input_box_not_empty"])("a person's notice names the seat, stage and command, with no local path or session id (%s)", async (reason) => {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const human = { entityId: "human-owner", class: "human", displayName: "Owner", address: "human-owner@external", connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
   const selected = vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
   try {
@@ -141,8 +136,7 @@ it.each(["target_activity_unknown", "input_box_not_empty"])("a person's notice n
 });
 
 it("a restore whose uptake is unknown tells the seat's owner once, with its map, and never calls it failed", async () => {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
     const rig = rigs.createRig("uptake-notice");
@@ -174,7 +168,7 @@ it("a restore whose uptake is unknown tells the seat's owner once, with its map,
 });
 
 it("preparation loop finds its owner once across attempts and honors the owner's disposition", async () => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const rigs = new RigRepository(db), sessions = new SessionRegistry(db), rig = rigs.createRig("prep-notice");
     const owner = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
@@ -255,7 +249,7 @@ const routes: RouteCase[] = [
 
 describe.each(["restore", "preparation"] as const)("%s recovery routing", (kind) => {
   it.each(routes)("$name", async (route) => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const human = { entityId: "alice", class: "human", displayName: "Owner", address: humanAddress,
       connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
     const selected = vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(humanAddress);
@@ -379,7 +373,7 @@ describe.each(["restore", "preparation"] as const)("%s recovery routing", (kind)
   });
 
   it("the kernel cannot receive its own recovery", async () => {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(humanAddress);
     vi.mocked(queueOwner.readReceivingAgentSetting).mockReturnValue({ session: KERNEL_OPERATOR_SESSION });
     const create = vi.fn(async () => ({}));
@@ -395,7 +389,7 @@ describe.each(["restore", "preparation"] as const)("%s recovery routing", (kind)
 });
 
 it("updates a persisted registered-person alias without adding agent-only preparation evidence", async () => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     new RigRepository(db).createRig("notice");
     const human = { entityId: "alice", class: "human", displayName: "Alice", address: humanAddress,
@@ -421,7 +415,7 @@ it("updates a persisted registered-person alias without adding agent-only prepar
 
 // Completion is distinct from an intermediate delivery: only the final owed stage retires the notice.
 it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the completed attempt's open notice without another wake: %s", async (reason) => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const send = vi.fn(async () => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, transport: { send } });
@@ -447,7 +441,7 @@ it.each(["delivered", "delivered_over_unreadable_pane"])("closes only the comple
 });
 
 it.each(["intermediate", "failed", "owner-closed", "absent"])("preserves a notice without completed owed stages or after owner disposition: %s", async (kind) => {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   try {
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
     const id = "qitem-compaction-restore-kept";
@@ -467,7 +461,7 @@ describe("notices whose compaction debt ended without a delivery", () => {
   const preparationId = (session: string, generation: string) =>
     `qitem-compaction-preparation-${createHash("sha256").update(`${session}\0${generation}`).digest("hex").slice(0, 24)}`;
   async function fixture() {
-    const db = createDb(); migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
     const send = vi.fn(async () => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, transport: { send } });
     // The rows as the reporters open them: their ids and tags.
@@ -510,6 +504,18 @@ describe("notices whose compaction debt ended without a delivery", () => {
       f.closedWith(uptake, "canceled", "the compaction was cancelled (rig compact --cancel)");
       for (const id of [preparation, earlier, theirs]) expect(f.queue.getById(id)?.state).toBe("pending");
       expect(f.send).not.toHaveBeenCalled();
+    } finally { f.db.close(); }
+  });
+
+  it("r12 a conversation retirement closes only its notices without claiming a manual cancel", async () => {
+    const f = await fixture();
+    try {
+      const restore = await f.restore("one"), uptake = await f.uptake("one"), other = await f.restore("two");
+      settleCompactionNotices(f.queue, { sessionName: seat, reason: "conversation_changed", attemptId: "one" });
+      f.closedWith(restore, "canceled", "conversation changed");
+      f.closedWith(uptake, "canceled", "conversation changed");
+      expect(f.queue.getById(restore)?.resolution).not.toContain("rig compact --cancel");
+      expect(f.queue.getById(other)?.state).toBe("pending");
     } finally { f.db.close(); }
   });
 
@@ -647,6 +653,8 @@ describe("notices whose compaction debt ended without a delivery", () => {
     const f = await fixture();
     try {
       const older = await f.restore("gone-seat-attempt");
+      // A fast runner can create several notices in one millisecond; make this fixture strictly older.
+      f.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2000-01-01T00:00:00.000Z", older);
       for (let i = 0; i < 1000; i++) await f.restore(`kept-${i}`, "kept@demo");
       for (let pass = 0; pass < 2; pass++) closeNoticesOfRemovedSeats(f.queue, (name) => name === "kept@demo");
       expect(f.queue.getById(older)?.state).toBe("pending");
@@ -708,4 +716,43 @@ describe("notices whose compaction debt ended without a delivery", () => {
       expect(stays.map(id => f.queue.listTransitions(id))).toEqual(before);
     } finally { f.db.close(); }
   });
+});
+
+
+it.each(["agent", "human"])("r9 requires conversation confirmation before manual identity-held restore (%s)", async recipient => {
+  const db = createAllMigrationsTestDb();
+  const human = { entityId: "human-owner", class: "human", displayName: "Owner", address: "human-owner@external", connectorBindings: [], prefs: {}, subscriptions: [] } as unknown as HumanFragment;
+  if (recipient === "human") vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(human.address);
+  try {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const rig = rigs.createRig("identity-notice");
+    const owner = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+    const seat = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+    if (recipient === "agent") {
+      sessions.registerSession(owner.id, "owner@identity-notice");
+      sessions.updateBinding(owner.id, { tmuxSession: "owner@identity-notice" });
+      rigs.addEdge(rig.id, owner.id, seat.id, "delegates_to");
+    }
+    sessions.registerSession(seat.id, "writer@identity-notice");
+    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: recipient === "human" ? [human] : [] }), transport: { send } });
+    const failure: RestoreDeliveryFailure = { sessionName: "writer@identity-notice", attemptId: "identity-hold",
+      mapPath: "/maps/identity-hold/RESTORE-MAP.md", lastDelivery: { stage: "turn_boundary", at: "2026-01-01T00:00:00Z",
+        ok: false, reason: "conversation_identity_unknown", failures: 2 } };
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    const id = "qitem-compaction-restore-identity-hold";
+    expect(queue.getById(id)?.body).toContain("confirm that the current conversation is the one the restore map or packet belongs to");
+    // A previously opened delivery notice must gain the same warning when its evidence changes to an identity hold.
+    // Queue bodies are immutable; seed the old wording as a pre-upgrade notice.
+    db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ?")
+      .run("Earlier notice: cancel and send the saved map.", "Earlier delivery refusal", id);
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    expect(queue.getById(id)?.summary).toContain("confirm the conversation before manual restore");
+    expect(queue.listTransitions(id).at(-1)?.transitionNote).toContain("confirm that the current conversation is the one the restore map or packet belongs to");
+    expect(queue.getById(id)?.body).toContain("Earlier notice: cancel and send the saved map.");
+    const count = queue.listTransitions(id).length;
+    await reportRestoreDeliveryFailure(db, queue, failure);
+    expect(queue.listTransitions(id)).toHaveLength(count);
+  } finally { db.close(); }
 });

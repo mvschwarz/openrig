@@ -9,6 +9,9 @@ import { formatRemoteUpFailure, upCommand } from "../src/commands/up.js";
 import { DaemonClient } from "../src/client.js";
 import { LOG_FILE, STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
+import { bootstrapFailureResponse } from "../../daemon/src/routes/bootstrap-failure-response.js";
+
+const bootstrapServiceError = "Service boot failed: compose exited 1; inherited Compose project demo retained.";
 
 function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   return {
@@ -53,7 +56,9 @@ function runningDeps(port: number): StatusDeps {
       }),
       fetch: vi.fn(async () => ({ ok: true })),
     }),
-    clientFactory: (baseUrl) => new DaemonClient(baseUrl),
+    // The stub server answers only the route a case is about and leaves every other request open, so the client's 5 s
+    // default wait is injected as 1 s: those requests end in a second, not five.
+    clientFactory: (baseUrl) => new DaemonClient(baseUrl, { timeoutMs: 1_000 }),
   };
 }
 
@@ -74,6 +79,24 @@ describe("Up CLI", () => {
 
       if (req.url === "/api/up" && req.method === "POST") {
         const parsed = JSON.parse(body);
+        if (String(parsed.sourceRef).includes("older-service-failure")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "service_boot_failed", rigResult: "failed", error: "Service boot failed",
+            keptDown: [{ logicalId: "dev.worker", reason: "deliberately stopped, not started", restoreCommand: "rig launch demo dev.worker" }],
+            warnings: ["Earlier restore warning"],
+          }));
+          return;
+        }
+        if (String(parsed.sourceRef).includes("fresh-service-boot")) {
+          const failure = bootstrapFailureResponse({
+            runId: "fresh-service-failure", status: "failed",
+            stages: [{ stage: "import_rig", status: "failed", detail: { code: "service_boot_failed" } }],
+            errors: [bootstrapServiceError], warnings: [],
+          }, "apply");
+          res.writeHead(failure.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(failure.body));
+          return;
+        }
         if (String(parsed.sourceRef).includes("reinstall-cause")) {
           const code = String(parsed.sourceRef).match(/reinstall-cause-([\w]+)\.rigbundle$/)?.[1];
           res.writeHead(code ? 400 : 500, { "Content-Type": "application/json" });
@@ -150,6 +173,20 @@ describe("Up CLI", () => {
     expect(malformed.join("\n")).not.toContain("[object Object]");
   });
 
+  it.each(["pre_restore_validation_failed", "service_boot_failed"])("remote %s displays only service-eligible held-seat actions on its own host", code => {
+    const text = formatRemoteUpFailure("build-host", { error: "HTTP 400", data: {
+      error: "Restore failed", code,
+      keptDown: [null, { logicalId: 12 }, { logicalId: "dev.worker", reason: "deliberately stopped, not started",
+        restoreCommand: "rig launch demo dev.worker" }, { logicalId: "dev.never", reason: "unclaimed, not started" }],
+    } }).join("\n");
+    expect(text).toContain("dev.worker: deliberately stopped, not started");
+    if (code === "service_boot_failed") expect(text).not.toContain("rig launch");
+    else expect(text).toContain("On host build-host, run: rig launch demo dev.worker");
+    expect(text).toContain("dev.never: unclaimed, not started");
+    expect(text).not.toContain("[object Object]");
+    expect(text).not.toContain("undefined");
+  });
+
   it("help positions managed apps as first-class launch targets", () => {
     const logs: string[] = [];
     const cmd = makeCmd().commands.find((c) => c.name() === "up")!;
@@ -224,6 +261,31 @@ describe("Up CLI", () => {
   });
 
   // T12: Failure -> exit 2
+  it("does not recommend an older daemon's held-seat command after service failure", async () => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/older-service-failure.yaml",
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    expect(logs.join("\n")).toContain("dev.worker: deliberately stopped, not started");
+    expect(logs.join("\n")).not.toContain("rig launch");
+    expect(logs.join("\n")).toContain("Earlier restore warning");
+  });
+
+  it.each([false, true])("fresh bootstrap service failure preserves its error and launch context (json=%s)", async json => {
+    const { logs, exitCode } = await captureLogs(() => makeCmd().parseAsync([
+      "node", "rig", "up", "/fixture/fresh-service-boot.yaml", ...(json ? ["--json"] : []),
+    ]).then(() => {}));
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.find(line => line.startsWith("{")) ?? "{}")).toMatchObject({
+        runId: "fresh-service-failure", status: "failed", code: "service_boot_failed", errors: [bootstrapServiceError],
+      });
+    } else {
+      expect(logs.join("\n")).toContain(`Up failed: ${bootstrapServiceError}`);
+      expect(logs.join("\n")).not.toContain("Restore failed");
+    }
+  });
+
   it("failure response returns exit 2", async () => {
     const failServer = http.createServer((_, res) => {
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -531,6 +593,14 @@ describe("Up CLI", () => {
     for (const l of origListeners) server.on("request", l as (...args: unknown[]) => void);
   });
 
+  it("directs a remote restore's --env recovery to the selected host", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "up", "existing-rig", "--host", "runner", "--env", "DEBUG=1"]);
+    });
+    expect(exitCode).toBe(1);
+    expect(logs.join("\n")).toContain('On host "runner", run rig seat set-env');
+  });
+
   it("up --env sends each KEY=VALUE as envOverride, splitting at the first equals sign", async () => {
     let lastBody: Record<string, unknown> = {};
     const origListeners = server.listeners("request");
@@ -667,7 +737,9 @@ describe("Up CLI", () => {
       });
       expect(upCalls()).toBe(0);
       expect(exitCode).toBe(1);
-      expect(logs.join("\n")).toContain("A restore keeps the rig's own env: block");
+      const guidance = logs.join("\n");
+      expect(guidance).toContain("A restore keeps each seat's saved env:");
+      expect(guidance).toContain("rig seat set-env <seat> KEY=VALUE --reason <text>");
     });
   });
 
@@ -889,6 +961,31 @@ describe("Up CLI", () => {
     }
   });
 
+  it("reports a dropped apply connection as unconfirmed without retrying", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      if (new URL(String(input)).pathname === "/api/up") {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("connection reset"), { code: "ECONNRESET" }) });
+      }
+      return Response.json([]);
+    });
+    const program = new Command().addCommand(upCommand({
+      ...runningDeps(port),
+      clientFactory: (url) => new DaemonClient(url, { fetchImpl }),
+    }));
+
+    const result = await captureLogs(() =>
+      program.parseAsync(["node", "rig", "up", "restore-me", "--existing"]).then(() => {}));
+    const output = result.logs.join("\n");
+    expect(result.exitCode).toBe(1);
+    expect(output).toContain("The CLI did not receive a response from the daemon");
+    expect(output).not.toContain("timed out");
+    expect(output).toContain("the daemon may still be processing it");
+    expect(output).toContain("Verify the actual state with: rig ps");
+    expect(output).toContain("fetch failed (ECONNRESET)");
+    const upRequests = fetchImpl.mock.calls.filter(([url]) => new URL(String(url)).pathname === "/api/up");
+    expect(upRequests.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
   it.each([
     { timeout: "5", expires: false },
     { timeout: "1", expires: true },
@@ -926,6 +1023,7 @@ describe("Up CLI", () => {
       expect(restoredSeats).toBe(2);
       if (expires) {
         expect(result.exitCode).toBe(1);
+        expect(result.logs.join("\n")).toContain("The CLI timed out waiting for the daemon");
         expect(result.logs.join("\n")).toContain("STILL BE IN PROGRESS");
         expect(result.logs.join("\n")).toContain("Verify the actual state with: rig ps");
       } else {

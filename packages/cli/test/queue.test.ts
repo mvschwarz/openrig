@@ -67,7 +67,9 @@ function makeDeps(opts?: {
             if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
             const created = [...calls].reverse().find((call) => call.method === "POST" && call.path === "/api/queue/create")?.body as Record<string, unknown> | undefined;
             const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => created && created[k] !== undefined ? [[k, created[k]]] : []));
-            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+            // #4345 item 10: a current daemon says which side it read back.
+            const sideApplied = new URLSearchParams(path.split("?")[1]).get("side");
+            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } };
           }
           const transitionMatch = /^\/api\/queue\/([^/]+)\/transitions$/.exec(path);
           if (transitionMatch) {
@@ -801,13 +803,13 @@ describe("rig queue CLI", () => {
   });
 
     it("--no-nudge to a registered person's alias keeps the bounded gateway wait (daemon destinationClass)", async () => {
-      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "still-pending", connectorAccepted: null, humanReadership: "unknown" });
       expect(reads).toBeGreaterThan(1);
     });
 
     it("--no-nudge to a registered person's alias settles on the gateway receipt", async () => {
-      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel", nudge: false });
+      const { result } = await verify([{ destinationClass: "gateway-routable" }, { destinationClass: "gateway-routable", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel", nudge: false });
       expect(result).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true });
     });
 
@@ -922,7 +924,7 @@ describe("rig queue CLI", () => {
     });
 
     it("a registry alias (<entityId>@<rig>) moves to the gateway receipt once gateway-owned lands", async () => {
-      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'mike@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "mike@kernel" });
+      const { result } = await verify([{}, { lastNudgeResult: "gateway-owned: 'ada@kernel' is a virtual paneless human destination" }, { lastNudgeResult: "gateway-owned: x", deliveryOutcome: "posted" }], { destinationSession: "ada@kernel" });
       expect(result).toMatchObject({ receiptSource: "gateway", destinationKind: "human", outcome: "posted", connectorAccepted: true, humanReadership: "unknown" });
     });
 
@@ -2131,6 +2133,8 @@ describe("rig queue CLI", () => {
     expect(await pathFor([])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25");
     expect(await pathFor(["--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1");
     expect(await pathFor(["--work-candidates", "--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&candidates=1&held=1");
+    // After a compaction the refocus hook also asks for the seat's current workflow packets.
+    expect(await pathFor(["--held-work", "--workflow-packets"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1&workflow=1");
   });
 
   it("plain whoami ends with one line per candidate to choose from; --json adds nothing", async () => {
@@ -2822,6 +2826,50 @@ describe("rig queue CLI", () => {
     expect(calls.some((call) => call.method === "GET" && call.path.startsWith("/api/queue/list"))).toBe(false);
   });
 
+  it.each([[], ["--json"]])("list --mine without either seat identity warns and keeps the unfiltered list %j", async (...mode) => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "");
+    vi.stubEnv("RIGGED_SESSION_NAME", "");
+    const listCall = async (...args: string[]) => {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      logs.length = 0;
+      errors.length = 0;
+      await program.parseAsync(["node", "rig", "queue", "list", ...args, ...mode]);
+      return {
+        paths: calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/queue/list")).map((call) => call.path),
+        stdout: [...logs],
+        stderr: errors.join("\n"),
+      };
+    };
+
+    const plain = await listCall();
+    const mine = await listCall("--mine");
+
+    expect(process.exitCode).toBeUndefined();
+    expect(mine.paths).toEqual(plain.paths);
+    expect(mine.stdout).toEqual(plain.stdout);
+    expect(plain.stderr).not.toMatch(/--mine/);
+    expect(mine.stderr).toMatch(/--mine could not identify a seat.*not filtered by caller identity/i);
+    expect(mine.stderr).toMatch(/OPENRIG_SESSION_NAME.*RIGGED_SESSION_NAME.*--source.*--destination/);
+
+    const filtered = await listCall("--mine", "--source", "lead@r", "--destination", "next@r");
+    expect(filtered.paths).toHaveLength(1);
+    expect(filtered.paths[0]).toContain("sourceSession=lead%40r");
+    expect(filtered.paths[0]).toContain("destinationSession=next%40r");
+    expect(filtered.paths[0]).not.toContain("as=");
+    expect(filtered.stderr).toMatch(/--mine could not identify a seat/);
+  });
+
+  it("list --mine with a known seat does not warn", async () => {
+    vi.stubEnv("OPENRIG_SESSION_NAME", "dev1-driver@openrig-delivery");
+    const { deps } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--mine", "--json"]);
+    expect(errors.join("\n")).not.toMatch(/--mine could not identify/);
+  });
+
   it("S4b RED: list help distinguishes destination-owned obligations from --mine's authored union", () => {
     const { deps } = makeDeps();
     const program = createProgram({ queueDeps: deps });
@@ -2982,7 +3030,8 @@ describe("rig queue CLI", () => {
     });
 
     it("previewCutMarker quotes the row id for the shell", () => {
-      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show 'qitem-it'\\''s' --full]`);
+      const id = process.platform === "win32" ? "'qitem-it''s'" : "'qitem-it'\\''s'";
+      expect(previewCutMarker("qitem-it's", 512, 3983)).toBe(`…[cut at 512 of 3983 chars; rig queue show ${id} --full]`);
     });
 
     it("show --full --json: byte-identical COMPLETE item body (compatibility contract — no preview fields)", async () => {
@@ -3072,6 +3121,14 @@ describe("rig queue CLI", () => {
       const help = program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === "update")!.helpInformation().replace(/\s+/g, " ");
       expect(help).toContain("To cancel a row: --state done --closure-reason canceled");
       expect(help).toContain("--state canceled takes no reason, except 'superseded'");
+    });
+
+    it("resolve --help names a wait on another host's item among the gates it ends, and update --help says the wait follows a handoff", async () => {
+      const { deps } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      const help = (name: string) => program.commands.find((c) => c.name() === "queue")!.commands.find((c) => c.name() === name)!.helpInformation().replace(/\s+/g, " ");
+      expect(help("resolve")).toContain("(external:, fold:, auth:, or host:<host>/<qitem-id>, an item on another host)");
+      expect(help("update")).toContain("or moves the wait to its successor when it was handed off");
     });
 
     it("update without --resolution sends no resolution", async () => {

@@ -26,9 +26,10 @@ import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 const pexec = promisify(execFile);
-const SOCK = `openrig-restart-${process.pid}`;
+const SOCK = tmuxFixtureName("restart");
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 delete cleanEnv.TMUX;
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -176,7 +177,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
     if (shape === "shell_backed") {
       await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${env} ${argv(...cleanStart)}`);
       await sleep(200);
-      const launch = `${opts.prelude ?? ""}${preflight} && ${built.command} || echo PREFLIGHT-REFUSED`;
+      const launch = `${opts.prelude ?? ""}${preflight} && ${built.command} || printf '%s-%s\\n' PREFLIGHT REFUSED`;
       if (opts.staged) {
         const sent = await realTmux.sendShellCommand(seat, launch);
         if (!sent.ok) throw new Error(sent.message);
@@ -185,7 +186,7 @@ describe.runIf(available())("in-place restart, native (private tmux socket, stub
         await tmux(`send-keys -t ${q(seat)} Enter`);
       }
     } else {
-      const script = `${preflight} || { echo PREFLIGHT-REFUSED; exec sleep 30; }; exec ${built.command}`;
+      const script = `${preflight} || { printf '%s-%s\\n' PREFLIGHT REFUSED; exec sleep 30; }; exec ${built.command}`;
       await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${env} ${argv(...cleanStart, "-c", script)}`);
     }
     await sleep(500);

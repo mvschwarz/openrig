@@ -19,4 +19,28 @@ describe("GET /api/info", () => {
     expect(typeof body.installRoot).toBe("string");
     expect(body.installRoot.length).toBeGreaterThan(0);
   });
+
+  // A paired machine's daemon reads this to label this machine for a person.
+  function appWith(opts: { name?: string; hostname: string; rigs?: string[] }): Hono {
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("settingsStore" as never, { resolveOne: () => opts.name === undefined
+        ? { value: "localhost", source: "default" } : { value: opts.name, source: "file" } } as never);
+      c.set("rigRepo" as never, { listUnarchivedRigNames: () => opts.rigs ?? [] } as never);
+      await next();
+    });
+    app.route("/api/info", infoRoutes({ hostname: () => opts.hostname }));
+    return app;
+  }
+  const nameOf = async (app: Hono) => ((await (await app.request("/api/info")).json()) as { name: string | null }).name;
+
+  it("names this machine by its configured name, else its hostname, else its one rig", async () => {
+    expect(await nameOf(appWith({ name: "Build box", hostname: "lab-box-1" }))).toBe("Build box");
+    expect(await nameOf(appWith({ hostname: "lab-box-1" }))).toBe("lab-box-1");
+    expect(await nameOf(appWith({ hostname: "localhost", rigs: ["kernel", "lab"] }))).toBe("lab");
+  });
+
+  it("reports no name, never a placeholder, when none is known", async () => {
+    expect(await nameOf(appWith({ hostname: "localhost", rigs: ["lab", "ops"] }))).toBeNull();
+  });
 });

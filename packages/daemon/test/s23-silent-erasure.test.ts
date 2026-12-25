@@ -19,12 +19,10 @@ import type Database from "better-sqlite3";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import type { RigSpec, RigSpecPodMember, RigServicesSpec, SessionSourceSpec } from "../src/domain/types.js";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { agentImagesRoutes } from "../src/routes/agent-images.js";
 import type { PodRigInstantiator } from "../src/domain/pod-rigspec-instantiator.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function rigWith(member: Partial<RigSpecPodMember> & { id: string }): RigSpec {
   return {
@@ -146,8 +144,7 @@ describe("OPR.0.5.6.23 member (b) — fork-ingress memberFragment forwards every
     tmp = mkdtempSync(join(tmpdir(), "s23-fork-"));
     specRoot = join(tmp, "specs");
     mkdirSync(specRoot, { recursive: true });
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
   });
 
@@ -284,5 +281,20 @@ describe("OPR.0.5.6.23 member (b) — fork-ingress memberFragment forwards every
       (nodeId) => db.prepare("UPDATE nodes SET launch_wrapper = 'not json' WHERE id = ?").run(nodeId), 409);
     expect(fragment).toBeUndefined();
     expect(body).toMatchObject({ error: "launch_settings_unavailable", message: expect.stringMatching(/launch_wrapper: stored value is not valid JSON/) });
+  });
+
+  // The source's launch recipe, as `rig up` writes it: its pod opts in, and the member may say otherwise.
+  const coldStartRecipe = (member: Record<string, unknown>) => (nodeId: string) => db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?")
+    .run(JSON.stringify({ version: 1, rigRoot: "/work", rigSpec: { version: "0.2", name: "src-rig", edges: [], pods: [{ id: "dev", label: "Dev",
+      coldStart: true, edges: [], members: [{ id: "impl", agentRef: "local:agents/impl", profile: "default", runtime: "codex", cwd: "/work", ...member }] }] } }), nodeId);
+
+  it("FORK-LAUNCH-SETTINGS: a source member's own cold_start: false rides the fork, so its successor doesn't take its pod's", async () => {
+    const { fragment } = await fork({ runtime: "codex" }, coldStartRecipe({ coldStart: false }));
+    expect(fragment).toMatchObject({ cold_start: false });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: a source member without its own cold_start leaves its successor to its pod", async () => {
+    const { fragment } = await fork({ runtime: "codex" }, coldStartRecipe({}));
+    expect(fragment).not.toHaveProperty("cold_start");
   });
 });

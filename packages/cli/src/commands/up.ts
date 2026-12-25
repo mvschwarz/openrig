@@ -153,7 +153,7 @@ wait expires, check rig ps before deciding what to do next.
     .option("--yes", "Auto-approve trusted actions")
     .option("--timeout <seconds>", "Positive whole seconds to wait for the daemon's whole launch, restore or plan; timing out does not cancel it", String(LONG_RUNNING_UP_TIMEOUT_MS / 1000))
     .option("--cwd <path>", "Override launch working directory for all members for this run only")
-    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the spec's env: block. Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
+    .option("--env <KEY=VALUE>", "Set a launch environment variable on every seat for this run only; repeatable. Not saved: a later restore uses the saved env: (rig seat set-env changes a seat's). Values are visible to local processes, so never pass secrets", (v: string, all: string[]) => [...all, v], [] as string[])
     .option("--name <rig>", "Launch the spec as a rig with this name instead of its name: field; the rig keeps it for --existing, snapshots and restore. The spec file is not changed")
     .option("--target <root>", "Install target for a .rigbundle (default: current directory). A v2 bundle is materialized there and relative member cwds resolve against it; --cwd still overrides launch cwd")
     .option("--preset <name>", "For a GitHub bundle link, choose a declared configuration")
@@ -271,7 +271,8 @@ wait expires, check rig ps before deciding what to do next.
         }
         // The remote daemon restores a bare rig name from its own spec, so there is no launch for --env.
         if (envOverrideBody && !source.includes("/") && !/\.(ya?ml|rigbundle|rigtopology)$/i.test(source)) {
-          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+          console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:. "
+            + `On host ${JSON.stringify(opts.host)}, run rig seat set-env <seat> KEY=VALUE --reason <text> against that host's daemon.`);
           process.exitCode = 1;
           return;
         }
@@ -446,7 +447,7 @@ wait expires, check rig ps before deciding what to do next.
       // A restore brings the rig back from its own spec, so there is no launch to apply --env to.
       const refuseEnvOnRestore = (): boolean => {
         if (!envOverrideBody) return false;
-        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps the rig's own env: block; to change it, edit env: in the spec and launch again.");
+        console.error("--env applies to a new launch from a rig spec or bundle. A restore keeps each seat's saved env:; to change one seat's for its next launch, restore or handover, run rig seat set-env <seat> KEY=VALUE --reason <text>.");
         process.exitCode = 1;
         return true;
       };
@@ -578,8 +579,11 @@ wait expires, check rig ps before deciding what to do next.
       // never a bare connection failure (the false-failure that caused the
       // outage's wrong next move). No operation id is surfaced client-side
       // on timeout today, so the honest message is the MVP floor.
-      const printHonestTimeout = (err: DaemonConnectionError): void => {
-        console.error(`The CLI timed out waiting for the daemon, but the operation may STILL BE IN PROGRESS.`);
+      const printUnconfirmedApply = (err: DaemonConnectionError): void => {
+        const description = err instanceof DaemonTimeoutError
+          ? "The CLI timed out waiting for the daemon"
+          : "The CLI did not receive a response from the daemon";
+        console.error(`${description}, but the operation may STILL BE IN PROGRESS.`);
         console.error(`This does not mean the operation failed; the daemon may still be processing it.`);
         console.error(`Verify the actual state with: rig ps`);
         console.error(`(underlying: ${err.message})`);
@@ -604,7 +608,7 @@ wait expires, check rig ps before deciding what to do next.
         }, { timeoutMs }); // #1654: a plan runs an apply's preflight, Codex profile probes included
       } catch (err) {
         if (err instanceof DaemonConnectionError && !opts.plan) {
-          printHonestTimeout(err);
+          printUnconfirmedApply(err);
           return;
         }
         if (opts.plan && (err instanceof DaemonTimeoutError || (err instanceof DaemonConnectionError && err.writeOutcome === "unknown"))) {
@@ -619,9 +623,9 @@ wait expires, check rig ps before deciding what to do next.
 
       if (opts.json) {
         console.log(JSON.stringify(res.data));
-        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         const rigResult = res.data["rigResult"] as string | undefined;
         if (rigResult === "partially_restored" || rigResult === "failed" || rigResult === "not_attempted") process.exitCode = 1;
+        if (res.status >= 400) process.exitCode = res.status === 409 ? 1 : 2;
         return;
       }
 
@@ -662,8 +666,9 @@ wait expires, check rig ps before deciding what to do next.
         } else if (code === "preflight_failed") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Preflight check failed:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: resolve the issues above and retry.`);
-        } else if (code === "pre_restore_validation_failed") {
-          printRestoreNotAttempted(res.data as RestoreNotAttemptedData);
+        } else if (code === "pre_restore_validation_failed"
+          || (code === "service_boot_failed" && typeof res.data["rigResult"] === "string")) {
+          printRestoreFailure(res.data as RestoreFailureData, code === "pre_restore_validation_failed" ? "Restore blocked" : "Restore failed");
         } else if (code === "invalid_topology_manifest") {
           const errors = (res.data["errors"] as string[]) ?? [];
           console.error(`Topology manifest invalid:\n${errors.map((e) => `  ${e}`).join("\n")}\nFix: the manifest key set is CLOSED — rigs[]{source, host?} plus optional concurrency.`);
@@ -936,6 +941,16 @@ export function formatRemoteUpFailure(
     lines.push(`  ${entry["logicalId"]}${session}: ${entry["reason"]}`);
     detailAdded = true;
   }
+  for (const node of Array.isArray(payload?.["keptDown"]) ? payload["keptDown"] : []) {
+    if (node === null || typeof node !== "object" || Array.isArray(node)) continue;
+    if (!("logicalId" in node) || typeof node.logicalId !== "string") continue;
+    const reason = "reason" in node && typeof node.reason === "string" ? node.reason : "kept down";
+    lines.push(`  ${node.logicalId}: ${reason}`);
+    if (payload?.["code"] !== "service_boot_failed" && "restoreCommand" in node && typeof node.restoreCommand === "string" && node.restoreCommand.trim()) {
+      lines.push(`    On host ${hostId}, run: ${node.restoreCommand}`);
+    }
+    detailAdded = true;
+  }
   if (Array.isArray(payload?.["warnings"])) {
     for (const warning of payload["warnings"]) {
       if (typeof warning === "string" && warning.trim()) lines.push(`  warning: ${warning.trim()}`);
@@ -960,14 +975,16 @@ interface RestoreBlocker {
   remediation: string;
 }
 
-interface RestoreNotAttemptedData {
+interface RestoreFailureData {
+  code?: string;
   error?: string;
   rigResult?: string;
   blockers?: RestoreBlocker[];
+  keptDown?: Array<{ logicalId?: string; reason?: string; restoreCommand?: string }>;
 }
 
-function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
-  console.error(`Restore blocked: ${data.error ?? "pre-restore validation failed"}`);
+function printRestoreFailure(data: RestoreFailureData, heading: string): void {
+  console.error(`${heading}: ${data.error ?? "restore failed"}`);
   if (data.rigResult) {
     console.error(`Result: ${data.rigResult}`);
   }
@@ -976,5 +993,11 @@ function printRestoreNotAttempted(data: RestoreNotAttemptedData): void {
     console.error(`  ${scope}: ${blocker.message}`);
     if (blocker.path) console.error(`    path: ${blocker.path}`);
     console.error(`    remediation: ${blocker.remediation}`);
+  }
+  for (const seat of data.keptDown ?? []) {
+    if (!seat?.logicalId) continue;
+    const reason = seat.reason ? `: ${seat.reason}` : ": kept down";
+    const cmd = data.code !== "service_boot_failed" && seat.restoreCommand ? ` (start with: ${seat.restoreCommand})` : "";
+    console.error(`  ${seat.logicalId}${reason}${cmd}`);
   }
 }

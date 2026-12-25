@@ -1,5 +1,6 @@
 import { ConfigStore } from "./config-store.js";
-import { shellQuote, shellWord } from "./cross-host-executor.js";
+import { shellWord } from "./cross-host-executor.js";
+import { queueRecoveryCommand, quoteQueueRecoveryValue } from "./queue-recovery-command.js";
 
 /**
  * Slice 15 (OPR.0.7.0.15) P1 — the short receipt a queue WRITE prints when the
@@ -63,7 +64,8 @@ const STARTS_WAKE: ReadonlySet<WriteVerb> = new Set(["create", "handoff", "hando
 const ALWAYS = ["qitemId", "state", "destinationSession", "sourceSession", "tsCreated", "tsUpdated", "priority", "summary",
   "tags", "pickup", "lastNudgeResult", "lastNudgeAttempt"] as const;
 const WHEN_SET = ["tier", "blockedOn", "closureReason", "closureTarget", "closureRequiredAt", "claimedAt", "handedOffTo",
-  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "persisted", "delivery", "senderQitemId"] as const;
+  "handedOffFrom", "targetRepo", "expiresAt", "advisories", "handoffAdvisory", "createWarning", "parkWarning", "backstopArmed", "persisted", "delivery",
+  "senderQitemId"] as const;
 const SHOWN_WAITING = ["blocker", "nextBackstop"] as const;
 const ROW_KEYS_CONSUMED_ELSEWHERE = new Set<string>(["body", "waiting"]);
 
@@ -72,8 +74,8 @@ const isRow = (v: unknown): v is Row => typeof v === "object" && v !== null && !
 
 function showCommand(id: string, remoteHost?: string): string {
   return remoteHost
-    ? `rig queue show ${shellQuote(id)} --host ${shellQuote(remoteHost)} --full --json`
-    : `rig queue show ${shellQuote(id)} --full --json`;
+    ? `rig queue show ${quoteQueueRecoveryValue(id)} --host ${quoteQueueRecoveryValue(remoteHost)} --full --json`
+    : queueRecoveryCommand(id);
 }
 
 /** A note written with `--host` gets its `note_without_wake` advice from that host's daemon, whose commands reach the
@@ -186,14 +188,29 @@ export interface WriteReceipt {
   text: string;
 }
 
-function backstopLine(b: unknown): string | null {
+export const QUEUE_BLOCK_REMINDER_COMMAND =
+  "rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>";
+
+function backstopLine(b: unknown, armed: unknown): string | null {
   if (!isRow(b)) return null;
   const parts = [`backstop: ${str(b.mechanism) ?? "unknown"}`];
   if (str(b.dueAt)) parts.push(`due ${b.dueAt}`);
   if (str(b.owner)) parts.push(`owner ${b.owner}`);
   if (isRow(b.recovery)) parts.push(`recovery ${String(b.recovery.qitemId)} (${String(b.recovery.state)})`);
   if (str(b.note)) parts.push(String(b.note));
+  // A park on another host's item says whether the timer or watchdog it asked for is armed; other writes don't, and say nothing.
+  if (typeof armed === "boolean") parts.push(armed ? "armed" : "NOT armed");
   return parts.join(" · ");
+}
+
+/** What the daemon last read of a blocker on another host's item. An unknown state is never shown as a state: the line
+ *  says why it is unknown and what was last seen, if anything. */
+function remoteBlockerLine(r: unknown): string | null {
+  if (!isRow(r)) return null;
+  const where = `remote: ${String(r.hostId)}/${String(r.qitemId)}`;
+  if (r.status === "observed") return `${where} · state ${String(r.state)}${str(r.observedAt) ? ` (observed ${String(r.observedAt)})` : ""}`;
+  const lastSeen = str(r.lastObservedState) ? `; last seen ${String(r.lastObservedState)}${str(r.observedAt) ? ` at ${String(r.observedAt)}` : ""}` : "";
+  return `${where} · state unknown (${str(r.reason) ?? "no reason given"}${lastSeen})`;
 }
 
 function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false): string[] {
@@ -215,15 +232,20 @@ function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false
   if (waiting && isRow(waiting.blocker)) {
     const b = waiting.blocker;
     lines.push(`  blocked on ${String(b.ref)}${b.owner || b.state ? ` (${[b.owner && `owner ${String(b.owner)}`, b.state && `state ${String(b.state)}`].filter(Boolean).join(", ")})` : ""}`);
+    const remote = remoteBlockerLine(b.remote);
+    if (remote) lines.push(`  ${remote}`);
   } else if (r.blockedOn) {
     lines.push(`  blocked on ${String(r.blockedOn)}`);
   }
-  const backstop = waiting ? backstopLine(waiting.nextBackstop) : null;
+  const backstop = waiting ? backstopLine(waiting.nextBackstop, r.backstopArmed) : null;
   if (backstop) lines.push(`  ${backstop}`);
   if (r.closureReason || r.closureTarget) lines.push(`  closure: ${String(r.closureReason ?? "none")}${r.closureTarget ? ` → ${String(r.closureTarget)}` : ""}`);
   if (r.handedOffTo) lines.push(`  handed off to ${String(r.handedOffTo)}`);
   if (r.handedOffFrom) lines.push(`  handed off from ${String(r.handedOffFrom)}`);
-  if (r.expiresAt) lines.push(`  expires ${String(r.expiresAt)}`);
+  if (r.expiresAt) {
+    lines.push(`  expiry date (informational) ${String(r.expiresAt)}`);
+    lines.push(`  For a reminder, use ${QUEUE_BLOCK_REMINDER_COMMAND}`);
+  }
   if (isRow(r.parkWarning)) lines.push("  park: not confirmed");
   else if (parked) lines.push(parkConfirmed ? "  park: confirmed" : "  park: not confirmed");
   if (isRow(r.wake)) {

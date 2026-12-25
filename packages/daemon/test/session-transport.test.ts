@@ -20,7 +20,7 @@ import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot
 import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_cli_attachment.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
-import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
+import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, screenWithoutPromptSuggestion, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
 import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -1916,24 +1916,41 @@ describe("SessionTransport", () => {
     } finally { clock.restore(); }
   });
 
-  it("R1-d: REAL timers: perpetual unknown never sends and returns within the deadline plus scheduling slack", async () => {
+  it("R1-d: a poll that resumes after the 60ms deadline makes no further observation and sends nothing", async () => {
     seedCanonicalRig();
-    const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
-    let observationStarted: number | undefined;
-    const tmux = mockTmux({ capturePaneContent: async () => {
-      observationStarted ??= performance.now();
-      throw new Error("capture failed");
-    }, sendText: sendTextSpy });
-    const transport = createTransport(tmux, { waitForIdlePollMs: 10 });
-    const result = await transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 60 });
-    // The readiness budget starts after admission; database/setup work is outside it.
-    expect(observationStarted).toBeDefined();
-    const wall = performance.now() - observationStarted!;
-    expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", sent: false });
-    expect(result.waitedMs!).toBeGreaterThanOrEqual(60);
-    expect(result.attempts!).toBeGreaterThanOrEqual(2);
-    expect(wall).toBeLessThan(60 + 250);
-    expect(sendTextSpy).not.toHaveBeenCalled();
+    // The deadline is what this case measures, and Node promises no callback timing (a hosted runner
+    // may deliver the 10ms poll at 80ms), so the wait's own Date, setTimeout and clearTimeout are
+    // controlled here instead of reading the host's clock.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_000_000);
+    try {
+      let captures = 0;
+      const sendTextSpy = vi.fn(async () => ({ ok: true as const }));
+      const sendKeysSpy = vi.fn(async () => ({ ok: true as const }));
+      const tmux = mockTmux({
+        sendText: sendTextSpy, sendKeys: sendKeysSpy,
+        capturePaneContent: async () => { captures++; throw new Error("capture failed"); },
+      });
+      const transport = createTransport(tmux, { waitForIdlePollMs: 10 });
+      let result: Awaited<ReturnType<typeof transport.send>> | undefined;
+      const pending = transport.send("dev-impl@my-rig", "hello", { waitForIdleMs: 60 }).then((r) => { result = r; });
+
+      // One unreadable observation at 0ms starts the single 10ms poll, still short of the 60ms deadline.
+      await vi.advanceTimersByTimeAsync(9);
+      expect(captures).toBe(1);
+      expect(result).toBeUndefined();
+
+      // The poll resumes at 90ms, so the deadline passed at 60ms with no observation after the first.
+      vi.setSystemTime(1_000_089);
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+
+      expect(captures).toBe(1);
+      expect(result).toMatchObject({ ok: false, reason: "target_activity_unknown", sent: false, waitedMs: 60, attempts: 1,
+        activity: { state: "unknown", reason: "capture_failed" } });
+      expect(sendTextSpy).not.toHaveBeenCalled();
+      expect(sendKeysSpy).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it("R1-e: a non-positive or non-finite wait is still refused before any observation (no infinite loop)", async () => {
@@ -2219,7 +2236,8 @@ describe("SessionTransport", () => {
 
     expect(result.ok).toBe(true);
     expect(result.warning).toContain("target pane appears mid-task");
-    expect(capture).toHaveBeenCalledTimes(1);
+    // The readiness check's read, then one more just before the Enter: a seat mid-turn can show a dialog meanwhile.
+    expect(capture).toHaveBeenCalledTimes(2);
     expect(sendTextSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -2982,6 +3000,19 @@ describe("SessionTransport", () => {
       expect(evidence()).toMatchObject([{ admitted: { outboxIds: [row.outboxId] }, messageId: row.outboxId }]);
     });
 
+    it("admits only the members a combined wake wrote, not one its recheck dropped before writing (#4839)", async () => {
+      seedCanonicalRig();
+      db.exec(outboxEntriesSchema.sql);
+      const outbox = new OutboxHandler(db);
+      const kept = outbox.record({ senderSession: "sender@my-rig", destinationSession: "dev-impl@my-rig", body: "hello" });
+      const dropped = outbox.record({ senderSession: "alice@external", destinationSession: "dev-impl@my-rig", body: "later" });
+      await createTransport(typing(), { eventBus: new EventBus(db) }).send("dev-impl@my-rig", "hello\nlater", {
+        committedOutboxIds: [kept.outboxId, dropped.outboxId],
+        recheckMembers: () => ({ text: "hello", outboxIds: [kept.outboxId] }),
+      });
+      expect(evidence()).toMatchObject([{ admitted: { outboxIds: [kept.outboxId] } }]);
+    });
+
     it("names the occupant the send was for, even when a new one takes the seat while it runs", async () => {
       const { node } = seedCanonicalRig();
       const ordinal = (db.prepare("SELECT MAX(generation_ordinal) AS m FROM occupant_tenures WHERE node_id = ?").get(node.id) as { m: number | null }).m ?? 0;
@@ -3224,7 +3255,8 @@ describe("SessionTransport", () => {
     await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: "r00-legacy-worker-a", stampISO: "2026-08-06T17:42:09Z" });
 
     expect(sent.map((text) => text.split("\n").at(-1))).toEqual([
-      "↩ No reply by rig send: planner@global has no session.",
+      // rig send's path doesn't read the person registry, so the note only points to it.
+      `↩ No reply by rig send: ${["planner", "global"].join("@")} has no session. If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`,
       '↩ Reply: rig send r00-legacy-worker-a "..."',
     ]);
   });
@@ -3706,6 +3738,19 @@ describe("a Claude prompt suggestion is not a person's draft", () => {
     expect(classifyPaneActivity(framedLayout(plainPrompt))).toMatchObject({ state: "agent_idle" });
     expect(classifyPaneActivity(warningLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
     expect(classifyPaneActivity(unframedLayout(plainPrompt))).toMatchObject({ state: "attention", reason: "prompt_draft" });
+  });
+
+  it("a captured screen drops a faint suggestion and keeps typed text", () => {
+    const cleaned = screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(faintPrompt));
+    expect(cleaned).not.toContain(SUGGESTION);
+    expect(cleaned.split("\n")).toContain("❯");
+    expect(cleaned).toContain("● Done.");
+    // Typed text has no faint styling, so the plain capture comes back unchanged; so does a missing styled capture.
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), framedLayout(plainPrompt))).toBe(framedLayout(plainPrompt));
+    expect(screenWithoutPromptSuggestion(framedLayout(plainPrompt), null)).toBe(framedLayout(plainPrompt));
+    // Typed text followed by a faint suffix isn't all faint, so the line stays as captured.
+    const mixed = "❯ owned\x1b[2m ghost suffix\x1b[22m";
+    expect(screenWithoutPromptSuggestion(framedLayout("❯ owned ghost suffix"), framedLayout(mixed))).toBe(framedLayout("❯ owned ghost suffix"));
   });
 
   it("promptTextIsFaint is true only when the last prompt line has text and all of it is faint", () => {

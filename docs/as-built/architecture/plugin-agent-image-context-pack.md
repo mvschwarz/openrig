@@ -66,7 +66,10 @@ These are separate projections:
 
 Situation composition selects fresh atoms for `fresh`, fresh plus handover atoms for
 `handover`, and post-compaction plus handover atoms for `post-compaction`. Runtime
-selection is Claude or Codex, with `any` atoms applicable to either. Required atoms join
+selection preserves each built-in or registered community harness's own name (`claude-code` uses the `claude`
+manifest key), with `any` atoms applicable to all.
+The request checks the daemon's existing community preset registration; unknown runtimes fail without a Claude
+fallback. Manifest validation checks name syntax independently of host registration. Required atoms join
 the selection; missing dependencies or runtime-incompatible dependencies fail composition.
 The output is ordered by atom order, then ID. Profile-only atoms are excluded from ordinary
 situation selection, but the dependency closure doesn't check that flag, so one can still join
@@ -266,10 +269,9 @@ projected globally into `~/.claude/skills` and `~/.agents/skills`
 projects it into the same roots under the daemon version, so each upgrade refreshes it
 (`startup.ts:891–899`). A failed global projection is logged and does not stop startup.
 
-`ensureLatest()` performs local vendoring before `attemptAutoFetch()`. The latter
-requests a release asset with a bounded timeout and logs failures; even its successful
-response path does not extract/install the fetched archive at this pin. This does not
-establish whether an upstream release asset currently exists.
+Startup calls `ensureVendored()` for `openrig-core`; plugin setup makes no network request.
+(An earlier `ensureLatest()`/`attemptAutoFetch()` pair also awaited a release-asset request,
+logged its status and installed nothing from it; it was removed.)
 
 `packages/cli/src/commands/plugin.ts` implements `rig plugin
 list|show|used-by|validate`. Discovery, vendoring and a runtime's projected plugin tree

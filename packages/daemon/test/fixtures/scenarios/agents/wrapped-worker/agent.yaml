@@ -1,0 +1,12 @@
+name: wrapped-worker
+version: "1.0.0"
+wraps:
+  ref: local:../stock-worker
+resources:
+  skills:
+    - { id: extra, path: skills/extra }
+profiles:
+  default:
+    adds:
+      uses:
+        skills: [extra, stock-worker:base]

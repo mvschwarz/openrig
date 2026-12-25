@@ -10,8 +10,9 @@ import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
 import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
-import { resolveCrossHostTarget } from "../cross-host-target.js";
+import { loadCrossHostNetworkView, resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
+import { readMessageFile, TEXT_FILE_HELP } from "../prose-input.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { resolveSenderSession, SENDER_FALLBACK } from "../sender-identity.js";
 import { COMPOSER_PROMPT_CLASS } from "@openrig/daemon/composer-prompts";
@@ -54,6 +55,8 @@ export interface EnvelopeScope {
   seats?: number;
 }
 export interface EnvelopeMeta {
+  /** Display-only hub attribution. The From line still names the recorded local sender. */
+  networkRequester?: string;
   /** ISO-8601, stamped ONCE at transport send-time; render READS it, never re-derives. */
   stampISO?: string;
   scope?: EnvelopeScope;
@@ -70,6 +73,25 @@ export interface EnvelopeMeta {
   /** True when the existing issued-return-route lookup records this sender as a person's conversation.
    *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
   senderIssuedConversation?: boolean;
+  /** Twin of pane-envelope's field: for a sender with no session, the default person's address or "none-registered".
+   *  ABSENT ⇒ unknown, and the line only points to the list. */
+  personDiscovery?: PersonDiscovery;
+}
+
+export type PersonDiscovery = { defaultAddress: string } | "none-registered";
+
+/** Twin of pane-envelope's noSessionReplyLine (byte-identity contract). */
+export function noSessionReplyLine(senderLabel: string, discovery?: PersonDiscovery): string {
+  const head = `↩ No reply by rig send: ${senderLabel} has no session.`;
+  if (discovery === "none-registered") {
+    return `${head} If a person sent it, rig gateway human list --json shows nobody registered here yet, so there's no reply route. `
+      + `Registering a person is the operator's setup step (rig gateway human add <id> --display-name "<name>" --delivery-class <A|B|C|D> --default), not a way to reach ${senderLabel}.`;
+  }
+  if (discovery) {
+    return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses; `
+      + `the default person is ${discovery.defaultAddress}, which finds a recipient but doesn't prove ${senderLabel} is them).`;
+  }
+  return `${head} If a person sent it, reply to their registered address (rig gateway human list --json lists who's registered, with their addresses).`;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability). */
@@ -120,6 +142,7 @@ export function wrapSendBody(
   const senderParts = senderLabel.split("@");
   const personAddress = senderParts.length === 3 && senderParts[2] ? senderParts.slice(0, 2).join("@") : senderLabel;
   const header = [`From: ${senderLabel}`, renderToLine(recipient, meta?.scope)];
+  if (meta?.networkRequester) header.push(`Requester: ${meta.networkRequester.replace(/[\r\n]/g, " ")} (via network hub)`);
   if (meta?.stampISO) {
     // GHOST-STAGE (g): the sender's occupant generation rides the Sent: line as a short suffix
     // (first8 of the uuid — discriminates at per-node scale; the ledger keeps the full uuid for
@@ -142,7 +165,7 @@ export function wrapSendBody(
     : isHumanSeatSessionRef(personAddress)
       ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
       : meta?.senderReachable === false
-        ? `↩ No reply by rig send: ${senderLabel} has no session.`
+        ? noSessionReplyLine(senderLabel, meta.personDiscovery)
         : `↩ Reply: rig send ${senderLabel} "..."`;
   return [...header, "---", body, "---", reply].join("\n");
 }
@@ -199,7 +222,7 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
   if (explicitInteraction ? body.length > 0 : body.trim().length > 0) return false;
   const fact = `rig ${verb}: message is empty or whitespace-only.`;
   const consequence = "The message transport did not run and nothing was delivered.";
-  const action = "Check whether shell backtick or $() substitution collapsed the argument, or whether a --body-file/stdin source resolved to 0 bytes; provide non-empty content.";
+  const action = "Check whether shell backtick or $() substitution collapsed the argument (pass the message with --text-file <path|-> so the shell never parses it), or whether a --text-file or stdin source resolved to 0 bytes; provide non-empty content.";
   if (json) {
     console.log(JSON.stringify({ ok: false, error: { fact, consequence, action } }));
   } else {
@@ -226,7 +249,7 @@ export function refuseEmptyMessage(body: string, verb: "send" | "broadcast", jso
  *  threw the result away at the first branch. Owning the probe here also
  *  keeps the single-seat and fan-out callers from having to sequence it
  *  identically in two places. */
-async function resolveLocalDaemonUrl(deps: SendDeps): Promise<string> {
+export async function resolveLocalDaemonUrl(deps: Pick<StatusDeps, "lifecycleDeps">): Promise<string> {
   const envUrl = readOpenRigUrl();
   if (envUrl) return envUrl;
   const status = await getDaemonStatus(deps.lifecycleDeps);
@@ -273,7 +296,8 @@ export function sendCommand(depsOverride?: SendDeps): Command {
     // targeting flag (`rig send --pod x "text"`). Disambiguated in the action: with a
     // targeting flag the FIRST positional IS the message; without one it's `<session> <text>`.
     .argument("[session]", "Target session name for a single-seat send (e.g. dev-impl@my-rig)")
-    .argument("[text]", "Message text to send")
+    .argument("[text]", "Message text to send (or --text-file)")
+    .option("--text-file <path>", TEXT_FILE_HELP)
     .option("--to <sessions>", "Multi-recipient: comma-list or repeated (--to a,b or --to a --to b)", collectSessions, [] as string[])
     .option("--pod <name>", "Send to every seat in a pod (fan-out, per-recipient results)")
     .option("--rig <name>", "Send to every seat in a rig (fan-out, per-recipient results)")
@@ -322,9 +346,10 @@ A task created on another host (--host) doesn't bring the seat's questions back 
 The two-step send pattern (paste text, wait, submit Enter) is handled
 automatically. A typed message to a Claude Code seat counts as sent when Claude
 reports taking it (for a seat whose hooks don't report, when its input box no
-longer shows the message). If OpenRig's own text is still in the box, it
+longer shows the message). A Codex seat needs a recognized empty input box;
+an unreadable or changed box remains unconfirmed. If OpenRig's own text is still in the box, it
 presses Enter again, at most twice, and --verify's check can send one more
-guarded Enter. When OpenRig can't confirm, a send reads "Typed
+guarded Enter (not when the seat reported taking it). When OpenRig can't confirm, a send reads "Typed
 into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
 exits 0. Look with rig capture before any resend. By default a send is
 REFUSED only on POSITIVE evidence the target
@@ -334,7 +359,8 @@ determined (unknown / missing / stale telemetry) the send PROCEEDS with an
 advisory note — telemetry is advisory, not authority over whether agents can
 communicate. Use --wait-for-idle to send only after explicit idle evidence. Use
 --verify to confirm the message appeared in the pane only; it is not agent
-acknowledgement. Local and HTTP sends wait up to 60 s for the response, plus any
+acknowledgement, except that a send the seat reported taking (above) skips its
+screen check. Local and HTTP sends wait up to 60 s for the response, plus any
 --wait-for-idle duration. A timeout or missing pane text does not prove the
 message was not delivered: a busy agent can hold input off-screen. Reconcile
 with the recipient before resending or filing the same work as a queue item.
@@ -394,11 +420,16 @@ entry's transport decides the path: ssh hosts run the same command via
 single-hop ssh (SSH success is NOT verify success: the remote rig's
 'Verified: yes/no' line is what counts and is surfaced verbatim); http hosts
 (e.g. pair-registered) go CLI-direct to the remote daemon's send route — the
-result and verify verdict are the REMOTE's, verbatim. A target of the form
-agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
-(explicit --host > target sugar > persisted selection; a conflict between
---host and the sugar is an error).`)
-    .action(async (session: string | undefined, text: string | undefined, opts: { to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
+result and verify verdict are the REMOTE's, verbatim. A target
+pod-seat@rig@location names the seat at a machine: this machine when the
+location is its id; else the registered host whose machine id it is (declared,
+or learned by rig host doctor); else the host with that name in hosts.yaml,
+and the result says which machine that is. On a machine connected to a
+network, a location nothing here knows is refused: the network carries work,
+not terminal input (rig queue create --destination). --host names a registered
+host directly (explicit --host > the address > persisted selection; naming two
+different hosts is an error).`)
+    .action(async (session: string | undefined, text: string | undefined, opts: { textFile?: string; to?: string[]; pod?: string; rig?: string; verify?: boolean; force?: boolean; waitForIdle?: string; raw?: boolean; dangerouslyInteract?: boolean; typeWithoutChecking?: boolean; reason?: string; urgent?: boolean; host?: string; from?: string; context?: string; json?: boolean }) => {
       // OPR.0.4.6.MH1 FR-2: selected-host routing — explicit --host wins;
       // else the persisted selection feeds the SHIPPED --host path; no
       // selection = today exactly. OPR.0.4.6.MH4 §4: the raw flag is kept
@@ -443,6 +474,13 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
       const isFanOut = fanModes.length === 1;
+      // A message from a file or stdin takes the text argument's place (the first positional with --to/--pod/--rig),
+      // so the shell never parses it.
+      if (opts.textFile !== undefined) {
+        const fileText = await readMessageFile(opts.textFile, isFanOut ? session : text, undefined, Boolean(opts.json));
+        if (fileText === undefined) return;
+        if (isFanOut) session = fileText; else text = fileText;
+      }
 
       // --context is single-seat LOCAL in v1. Reject fan-out here; the
       // cross-host check follows target resolution so a self-qualified target
@@ -495,7 +533,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // --- Single-seat path (byte-identical to pre-0.4.3.30) ---
       // Atom 6b: --context supplies the payload, so <text> is optional with it.
       if (session === undefined || (text === undefined && !opts.context)) {
-        console.error("Usage: rig send <session> <text>  (or rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
+        console.error("Usage: rig send <session> <text>  (or rig send <session> --text-file <path|->, rig send <session> --context <ref>, or --to/--pod/--rig <message> for fan-out)");
         process.exitCode = 1;
         return;
       }
@@ -511,7 +549,11 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // the hint rides any later failure. Precedence: explicit --host >
       // sugar > persisted selection (already folded into opts.host above).
       // 51-09 incr 3: a suffix == this host's self-id strips-and-routes-home.
-      const targetResolution = resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId);
+      // 0.8.2: a location this machine doesn't know is refused when it's on a network (the network carries
+      // work, not terminal input); `@<network id>` is stripped only for this machine's own network. A network
+      // view the daemon can't give refuses nothing: the target goes as it would off a network, and that's said.
+      const targetResolution = await resolveCrossHostTarget(session, explicitHost, deps.hostRegistryLoader, selfHostId, undefined,
+        () => loadCrossHostNetworkView(deps.clientFactory(localDaemonUrl)));
       if (!targetResolution.ok) {
         console.error(targetResolution.error);
         process.exitCode = 1;
@@ -520,6 +562,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       session = targetResolution.target;
       const crossHostHint = targetResolution.hint;
       if (targetResolution.warning) console.error(targetResolution.warning);
+      if (targetResolution.notice) console.error(targetResolution.notice);
       opts.host = targetResolution.localHost ? undefined : explicitHost ?? targetResolution.sugarHost ?? opts.host;
 
       // Reject --context after resolving the target, before a remote send can
@@ -623,7 +666,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       // return alone when --verify asked for consumption.
       let effect: EffectCheck | undefined;
       if (opts.verify && res.status < 400) {
-        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract);
+        effect = await classifyDeliveryEffect(client, session, stagedIdentityFor(payload, res.data["envelopeOmitted"] ? payload : outboundText), waitForIdleMs, res.data["promptInteraction"], opts.dangerouslyInteract, res.data["submission"], res.data["verified"]);
       }
 
       if (opts.json) {
@@ -680,7 +723,11 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           console.log(`Verified: ${verified ? "yes" : "no"}`);
           const outcome = res.data["outcome"] as string | undefined;
           if (outcome === "delivered") {
-            console.log("Delivery: delivered (message landed; render confirmed)");
+            // The agent's own report settled it, so --verify skipped its screen check (the Note below says so). Whether the
+            // daemon checked the screen or the input box depends on its settings, so the line names only the report.
+            console.log(effect.checked && effect.state === "agent-reported"
+              ? "Delivery: delivered (the agent reported taking it)"
+              : "Delivery: delivered (message landed; render confirmed)");
           } else if (outcome === "rendered-unconfirmed") {
             console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
           }
@@ -698,10 +745,14 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
  * the same effect truth. Runs the staged detector; a positive residual takes
  * the ONE guarded submit (types nothing, cannot double-deliver) and one
  * recheck, then stops. Pure classification: no printing here.
+ * `agent-reported`: the daemon's result already carries the agent's own report that it took the message
+ * (`submission: "reported"`), so neither the detector nor the guarded submit ran.
+ * `reason`: the daemon's reason for a guarded submit it didn't press (`submit-refused`).
  */
 type EffectCheck =
-  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-unconfirmed"; detail?: string }
+  | { checked: true; state: "staged"; remedy: "submitted-cleared" | "submitted-still-staged" | "submit-refused" | "submit-unconfirmed"; detail?: string; reason?: string }
   | { checked: true; state: "no-staged-residual" }
+  | { checked: true; state: "agent-reported" }
   | { checked: false; why: string };
 
 /**
@@ -738,6 +789,8 @@ async function classifyDeliveryEffect(
   waitForIdleMs?: number,
   promptInteraction?: unknown,
   dangerouslyInteract = false,
+  submission?: unknown,
+  daemonVerified?: unknown,
 ): Promise<EffectCheck> {
   // A prompt answer can consume itself and advance to another menu. Never
   // let generic residual matching turn observational verification into a key.
@@ -748,6 +801,12 @@ async function classifyDeliveryEffect(
       ? promptInteraction : "not reported by the daemon";
     return { checked: false, why: `explicit interaction (${disposition}); consumption unverified; no automatic submit retry` };
   }
+  // The agent's own report that it took this message (#14: Claude's UserPromptSubmit hook; Codex's report once its box
+  // reads empty) outranks a screen read taken after it. A box still redrawing, or this detector's looser match than the
+  // daemon's, would only turn a taken message into a refused Enter, so no screen check and no extra Enter.
+  // Unless the daemon's own configured check (transport.verify_input_box) still said verified: false: a report doesn't
+  // overrule that negative, so the staged check and its guarded Enter run as for any unconfirmed send.
+  if (submission === "reported" && daemonVerified !== false) return { checked: true, state: "agent-reported" };
   const probe = await detectStagedAtPrompt(client, session, identity);
   if (probe.state === "unchecked") return { checked: false, why: probe.why };
   if (probe.state === "not-staged") return { checked: true, state: "no-staged-residual" };
@@ -767,7 +826,8 @@ async function classifyDeliveryEffect(
     const reason = enter.data?.["reason"];
     const unconfirmed = phase === "attempted" || phase === "written"
       || (phase !== "not_reached" && enter.data?.["sent"] !== false && (reason === "submit_failed" || enter.status >= 500));
-    return { checked: true, state: "staged", remedy: unconfirmed ? "submit-unconfirmed" : "submit-refused", detail: (enter.data?.["error"] as string | undefined) ?? `HTTP ${enter.status}` };
+    return { checked: true, state: "staged", remedy: unconfirmed ? "submit-unconfirmed" : "submit-refused", detail: (enter.data?.["error"] as string | undefined) ?? `HTTP ${enter.status}`,
+      ...(!unconfirmed && typeof reason === "string" ? { reason } : {}) };
   }
   const recheck = await detectStagedAtPrompt(client, session, identity);
   if (recheck.state === "unchecked") return { checked: true, state: "staged", remedy: "submit-unconfirmed", detail: recheck.why };
@@ -783,11 +843,19 @@ function effectHumanLines(effect: EffectCheck, session: string): string[] {
     return [`Note: the pane-effect check could not run (${effect.why}); the verdict above is transport-level only.`];
   }
   if (effect.state === "no-staged-residual") return [];
+  if (effect.state === "agent-reported") return [
+    `Note: ${session} reported that it took the message, so --verify skipped its own screen check and extra Enter.`,
+  ];
   if (effect.remedy === "submit-unconfirmed") return [
     `Delivery: submission unconfirmed — the text was staged before one guarded Enter attempt, but the result could not be confirmed (${effect.detail}). Inspect with: rig capture ${session}`,
   ];
+  // The send's own Enter went through; only this extra one wasn't pressed. The daemon's "Nothing was submitted" refers to
+  // the extra Enter, so it never heads this line: the message itself may well have been taken.
   if (effect.remedy === "submit-refused") return [
-    `Delivery: unconfirmed — the guarded Enter was refused (${effect.detail}); the earlier staged observation may have changed. Inspect with: rig capture ${session}`,
+    `Delivery: unconfirmed — the message may have arrived; don't send it again. OpenRig pressed no extra Enter${effect.reason === "staged_mismatch"
+      ? ", because when it looked again it couldn't find the message in the input box"
+      // Only the reason: the daemon's own text for a refused extra Enter ends "No text was sent.", which is about that Enter, not the message.
+      : `: the daemon refused that extra Enter (${effect.reason ?? "no reason given"})`}. Check with: rig capture ${session}`,
   ];
   const out = ["Delivery: staged, not consumed (checked: post-send pane capture; observed: the sent text is still at the prompt — typed, never submitted)"];
   if (effect.remedy === "submitted-cleared") {
@@ -904,9 +972,9 @@ async function runCrossHostSend(
     return;
   }
 
-  // Reconstruct argv for the remote `rig send` invocation. Order is positional
-  // first so the remote Commander parses it the same way local does.
-  const argv: string[] = ["rig", "send", session, text];
+  // Reconstruct argv for the remote `rig send` invocation: every option first, then `--` and the two positionals, so a
+  // message that starts with `--` (a --text-file message can) reaches the remote as the message, never as an option.
+  const argv: string[] = ["rig", "send"];
   if (opts.verify) argv.push("--verify");
   if (opts.force) argv.push("--force");
   if (opts.waitForIdle !== undefined) argv.push("--wait-for-idle", opts.waitForIdle);
@@ -935,6 +1003,7 @@ async function runCrossHostSend(
       : originSender;
   if (originTriple) argv.push("--from", originTriple);
   if (opts.json) argv.push("--json");
+  argv.push("--", session, text);
 
   // A2 (P23): ADDITIVELY set OPENRIG_SESSION_NAME=<origin triple> on the remote command line so the
   // remote's rig derives the ORIGIN identity from its env (the shipped derivation path), not its own
@@ -1086,7 +1155,10 @@ async function runHttpHostSend(
     console.log(`Verified: ${verified ? "yes" : "no"}`);
     const outcome = data["outcome"] as string | undefined;
     if (outcome === "delivered") {
-      console.log("Delivery: delivered (message landed; render confirmed)");
+      // The remote daemon's own word: a send its agent reported taking says so, as the local line does.
+      console.log(data["submission"] === "reported"
+        ? "Delivery: delivered (the agent reported taking it)"
+        : "Delivery: delivered (message landed; render confirmed)");
     } else if (outcome === "rendered-unconfirmed") {
       console.log(`Delivery: rendered-unconfirmed (landed; pane re-render not confirmed - confirm with: rig capture ${session})`);
     }
@@ -1225,9 +1297,9 @@ async function runFanOutSend(params: {
   let effects: Array<{ sessionName: string; effect: EffectCheck }> | undefined;
   if (opts.verify && res.status < 400) {
     effects = [];
-    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
+    const okRecipients = ((res.data["results"] as Array<{ sessionName: string; ok: boolean; outcome?: string; runnerReceipt?: NativeSendReceipt; promptInteraction?: unknown; submission?: unknown; verified?: unknown }> | undefined) ?? []).filter((r) => r.ok && r.outcome !== "retained" && !r.runnerReceipt && r.sessionName);
     for (const r of okRecipients) {
-      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract) });
+      effects.push({ sessionName: r.sessionName, effect: await classifyDeliveryEffect(client, r.sessionName, stagedIdentityFor(message, message), undefined, r.promptInteraction, opts.dangerouslyInteract, r.submission, r.verified) });
     }
   }
   const effectBySeat = new Map((effects ?? []).map((e) => [e.sessionName, e.effect]));
@@ -1297,6 +1369,8 @@ async function runFanOutSend(params: {
     } else {
       const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)` : "";
       console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent`) + detail);
+      // The same note a single send prints for a recipient whose own report settled it, so its "sent" isn't read as screen-checked.
+      if (ec?.checked && ec.state === "agent-reported") for (const line of effectHumanLines(ec, r.sessionName)) console.log(line);
       if (r.envelopeOmitted) console.log(exactTextNote(r.sessionName));
       if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }

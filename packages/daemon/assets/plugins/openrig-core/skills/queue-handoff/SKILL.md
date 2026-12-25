@@ -36,6 +36,13 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+
+  For an `external:` park, name the actual outside event, who or what will
+  show it has happened, and what resumes then. Record those facts in
+  `--continuation`; use the optional `--evidence-ref` to point to the event's
+  source, such as a CI run, vendor ticket or dated record.
+  If the item already has an evidence reference, keep it and name the event's
+  source in `--continuation`.
 - **Asking another seat a question, or answering one.** Ask with a queue item
   addressed to them, and park the work that waits on it (`rig queue block <id>
   --on <question id>`): their close of that item returns your work with a wake.
@@ -55,6 +62,25 @@ without an owner.
 - The handoff would be too broad and lose ownership/proof/closure
   criteria. Shape the qitem so the receiver knows the expected next
   action and closure evidence.
+
+## Before resuming older or parked work
+
+Read the work's current state, what settled or replaced it, and any effects
+already completed. Leave deliberately paused work paused.
+
+- **DROP** only with evidence such as a merge, closure or decision. Close work
+  you hold with the reason and its link, close your obsolete dispatches, and tell
+  the teammate further along. Leave their work to them.
+- **CONTINUE** when work is needed or uncertain. A teammate's activity alone is
+  not evidence to drop. Briefly state the goal, current state, remaining work and
+  next step, or what it waits on; no new orientation document is required.
+  For a code branch only, rebase if needed under project rules and check
+  conceptual conflicts, not just merge markers.
+
+Clean up only resources this work started, by recorded handle and within existing
+stop/delete authority, never by port or process name.
+
+Adapted from [tstack's catch-up skill](https://github.com/t3dotgg/tstack/blob/main/skills/catch-up/SKILL.md) (MIT).
 
 ## The hot-potato terminal-turn-rule
 
@@ -131,7 +157,7 @@ inverted the default-nudge polarity.
 
 ## Every queue row
 
-- **`--summary "<what it is and why this seat>"`** on every `create`, `handoff` and `handoff-and-complete`: one or two plain sentences. It is the row's subject in RECENT, the story and the needs-you view, and a handoff does not inherit it from the source row.
+- **`--summary "<what it is and why this seat>"`** on every `create`, `handoff` and `handoff-and-complete`: one or two plain sentences. It is the row's subject in RECENT, the story and the needs-you view, and a handoff does not inherit it from the source row. Title finished work by what it produced, in the person's words, never by its ids.
 - **Scope tags `project:<id>`, `mission:<id>`, `slice:<id>`** say which frame a row belongs to, so refocus and Studio can find it. Set them when you create the row if you know them (`--tags`; `create` also takes `--mission` and `--slice`). A handoff keeps the source row's tags unless you pass `--tags` or `--gate`, either of which replaces them; repeat the scope tags in `--tags` when you use `--gate`. **Tags can be added later but never removed:** `rig queue tag <id> --add <tag>` works in any state, closed rows included, and the row's history records who added it. **The receiver tags:** senders often don't know the receiving team's missions or services, so when a row reaches you for work you own and it lacks those tags, add them. A row can have two homes: the requester's mission, and the service that carries it out. Don't tag OpenRig's own system rows yourself (sweep findings, custody checks, wake escalations): they're about another row, and a sweep finding already carries that row's scope tags.
 - **Pass work on with `handoff-and-complete`.** It closes your row as done and records the next row as its successor in one step. A `create` followed by `update --state done --closure-reason handed_off_to` records no successor, and the stuck sweep raises a recovery item for it.
 - **Close what you hold.** A row you claimed ends in a handoff or an `update --state done --closure-reason …`; `rig queue overdue` lists claimed rows past their deadline.
@@ -156,14 +182,26 @@ recipient.
   at the file for the detail. A pasted dump makes `rig queue show <id>
   --full --json` large. Compact defaults limit a preview, but the stored body
   still costs readers who need full detail. Keep evidence in its durable artifact.
-- **Substantive bodies go through `--body-file`, not inline `--body`.**
-  For anything beyond a short line, write the body to a file and pass
-  `--body-file <path>` (or `-` for stdin). Inline `--body` with shell
-  metacharacters is fragile.
-- **No raw backticks in bodies.** Backticks in an inline body are shell
-  command-substitution and corrupt the payload (or execute). If you need
-  code/command spans, use `--body-file`, or drop the backticks and write
-  the command in plain text.
+- **Substantive bodies and notes go through a file, not an inline flag.**
+  For anything beyond a short line, write the text to a file and pass
+  `--body-file <path>` for a body, or `--note-file <path>` for a transition
+  note (`update`, `block`, `handoff`, `handoff-and-complete`); `-` reads
+  stdin, for one of them at a time. `unclaim` and `fallback` take
+  `--reason-file`, and `rig send` takes `--text-file`. `rig` reads that
+  text as it is; the shell doesn't parse it. The shell can still expand it
+  on the way into the file or pipe, so write it with your file tool, or a
+  heredoc with a quoted delimiter (`cat <<'EOF'`), not an unquoted heredoc
+  or an `echo` in double quotes.
+- **No raw backticks or `$(...)` in inline text.** Inside double quotes the
+  shell treats them as command substitution: it **runs** the command
+  before `rig` starts and passes on its output, so the result is more than
+  a corrupted body or note. A note with `rig daemon stop` in backticks
+  stops the OpenRig daemon, and with it queue, send and capture for every
+  seat it runs. Single quotes stop substitution but end at the first
+  apostrophe, so use the file form rather than relying on quoting. A
+  program that calls `rig` should pass the text as one argument in an
+  argument list (for example `subprocess.run([...])` without
+  `shell=True`), never inside a shell command string.
 
 Heuristic: if the thing you want to include is more than a few lines or
 contains shell metacharacters (backticks, `$`, quotes, newlines-with-pipes),

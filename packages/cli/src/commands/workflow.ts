@@ -8,6 +8,7 @@ import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { followInstance } from "./workflow-follow.js";
 import {
+  type AttentionRollup,
   composeAttentionRollup,
   renderInstanceList,
   renderInstanceShow,
@@ -56,6 +57,8 @@ function printResult(json: boolean, body: unknown, status: number): void {
     } else {
       console.log(JSON.stringify(body, null, 2));
     }
+    // A refused operation on a known instance also says what the instance is now, whether its owner was told, and what to do.
+    printRefusalAnswer(json, status, body);
   } else {
     console.log(JSON.stringify(body, null, 2));
   }
@@ -102,6 +105,23 @@ export function printOutcomeSummary(json: boolean, status: number, summary: Outc
   console.log(`  next:  ${summary.next}`);
 }
 
+/** A refused operation on a known instance: the instance as committed, whether its owner was told, and the supported
+ *  next action. Human mode, on stderr beside the refusal; --json keeps the daemon body (which carries the same fields). */
+export function printRefusalAnswer(json: boolean, status: number, body: unknown): void {
+  if (json || status < 400 || typeof body !== "object" || body === null) return;
+  const answer = body as {
+    committedState?: { status?: string; version?: number } | null;
+    nextAction?: { command?: string } | null;
+    ownerNotice?: { message?: string } | null;
+  };
+  if (!answer.ownerNotice?.message) return;
+  if (answer.committedState?.status) {
+    process.stderr.write(`Instance as committed: ${answer.committedState.status} (version ${answer.committedState.version ?? "?"}); the refused request did not change it.\n`);
+  }
+  process.stderr.write(`Owner notice: ${answer.ownerNotice.message}\n`);
+  if (answer.nextAction?.command) process.stderr.write(`Next: ${answer.nextAction.command}\n`);
+}
+
 /** After a route or resume, the packet's close may need --evidence-ref or acceptance flags; workflow show prints its exact command. */
 function ownerAdvancesLine(who: string, instanceId: string, packetId: string | undefined): string {
   return `${who} advances with the action rig workflow show ${instanceId} prints for packet ${packetId ?? "<packet>"} (it carries any --evidence-ref or acceptance flags the step needs)`;
@@ -126,8 +146,8 @@ export function printWorkflowAdvisories(advisories: string[] | undefined): void 
 
 /** The scope flags shared by `workflow instantiate` and `workflow run`, as the `scope` object the daemon takes. What the
  *  CLI can check without the daemon (id shapes, reserved or contradicting tags) is refused here as a usage error, using
- *  the daemon's own normalizer. What only the daemon can check (an unknown --project) is not: the daemon creates the
- *  instance unscoped and says so in the response advisories, which both verbs print. */
+ *  the daemon's own normalizer. The daemon checks the project catalog. An unknown project yields an advisory and an
+ *  unscoped instance on the unkeyed route, or a scope error on a fresh keyed request. */
 function workflowScopeBody(
   opts: { project?: string; mission?: string; slice?: string; tags?: string },
   command: { error: (message: string, options?: { code?: string }) => never },
@@ -327,7 +347,7 @@ line it prints, then rig workflow show WF01ABC to confirm the adoption.
     .option("--entry-owner <session>", "Override default entry-step owner")
     .option("--rig <name>", "Bind the instance to this rig (overrides the spec's target.rig default; roles resolve to seats on this rig)")
     .option("--pod <name>", "Bind role selection and {pod} targets to a pod on the bound rig")
-    .option("--project <id>", "Catalogued project this run works for; stamped as project:<id> on every packet it creates. A project the daemon does not know creates the instance UNSCOPED, with an advisory naming it")
+    .option("--project <id>", "Catalogued project stamped as project:<id> on every packet. An unknown project creates an UNSCOPED instance with an advisory on an unkeyed start. On a new --operation-key request, the daemon rejects an unknown project before creating an instance")
     .option("--mission <id>", "Mission this run works for; stamped as mission:<id> on every packet")
     .option("--slice <id>", "Slice this run works for; stamped as slice:<id> on every packet. They show on the slice's Queue tab when the Projects view is scoped to the same project, so pass --project too")
     .option("--tags <tags>", "Comma-separated tags stamped on every packet (composes with --project/--mission/--slice; workflow-owned tags are refused)")
@@ -1142,14 +1162,16 @@ Examples:
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
       await withClient(deps, async (client) => {
-        const res = await client.get<unknown>("/api/workflow/list");
+        // #5295: finished instances only as counts, so the daemon doesn't inspect every one it ever ran. A daemon from
+        // before this ignores the parameter and returns every row, which the rollup counts itself.
+        const res = await client.get<unknown>("/api/workflow/list?finished=counts");
         if (res.status >= 400) {
           printResult(opts.json ?? false, res.data, res.status);
           return;
         }
-        const body = res.data as { instances?: unknown[] } | unknown[];
+        const body = res.data as { instances?: unknown[]; counts?: AttentionRollup["counts"] } | unknown[];
         const rows = (Array.isArray(body) ? body : body?.instances ?? []) as Parameters<typeof composeAttentionRollup>[0];
-        const rollup = composeAttentionRollup(rows);
+        const rollup = composeAttentionRollup(rows, Array.isArray(body) ? undefined : body?.counts);
         if (opts.json) {
           console.log(JSON.stringify(rollup));
           return;

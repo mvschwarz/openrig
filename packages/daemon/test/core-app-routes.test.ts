@@ -1,6 +1,6 @@
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { RunnerPermissions } from "../src/domain/runner-permissions.js";
@@ -18,15 +18,14 @@ import { CoreAppAccess } from "../src/domain/core-app-access.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const closes: Array<() => void> = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
 describe("Core app boundary", () => {
   it("requires app authentication even on tokenless loopback and rejects sender attribution as authentication", async () => {
-    const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); closes.push(() => db.close());
+    const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
     const { app } = createTestApp(db);
     for (const headers of [{}, { "X-OpenRig-Session": "human-test@external" }, { Authorization: "Bearer operator" }]) {
       const response = await app.request("/api/apps/v1/capabilities", { headers });
@@ -55,7 +54,7 @@ const PERSON = "human-test@external", OTHER = "human-other@external";
 const registry = { ok: true as const, entities: [PERSON, OTHER].map(address => ({ entityId: address.split("@")[0]!, class: "human" as const,
   displayName: address, address, connectorBindings: [], prefs: { deliveryClass: "A" as const } })) };
 function fixture(operatorToken: string | null = "operator", permissionDecider?: () => { session: string } | null) {
-  const db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); closes.push(() => db.close());
+  const db = cloneAllMigrationsTestDb(); closes.push(() => db.close());
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry, ...(permissionDecider ? { permissionDecider } : {}),
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
@@ -95,6 +94,17 @@ describe("app credential lifecycle", () => {
     // The owner bearer is no app credential: every other app path still needs one.
     for (const path of ["/v1/capabilities", `/v1/needs-me?actor=${encodeURIComponent(PERSON)}`]) expect((await f.send(path, undefined, "operator")).status).toBe(401);
     expect((await f.send("/v1/answers/answer_owner01", {}, "operator")).status).toBe(401);
+  });
+  it("issues app credentials only through the owner's credentials route: every app credential reads as an admitted app (view=all, every app's submissions)", () => {
+    // Today an app credential's admission is its owner issuance. A new caller of issue() elsewhere (an invite flow, say)
+    // has to make its credentials' admission explicit; this fails until that change says so.
+    const src = join(import.meta.dirname, "..", "src");
+    const callers = (readdirSync(src, { recursive: true }) as string[]).filter((file) => file.endsWith(".ts"))
+      .filter((file) => /\baccess\.issue\(|CoreAppAccess[^;]*\.issue\(/.test(readFileSync(join(src, file), "utf8")));
+    expect(callers.map((file) => file.split(sep).join("/"))).toEqual(["routes/core-app.ts"]);
+    const route = readFileSync(join(src, "routes", "core-app.ts"), "utf8");
+    expect(route).toContain('app.post("/v1/credentials"');
+    expect(route).toMatch(/c\.req\.path === "\/api\/apps\/v1\/credentials"[^}]*return requireOwner\(c, next\);/);
   });
   it("keeps exact owner-token semantics for an opaque owner value that resembles an app token, and for an empty configured value", async () => {
     const lookalike = `orapp_${"a".repeat(64)}`, f = fixture(lookalike);
@@ -163,8 +173,10 @@ describe("see and answer as self", () => {
     const beforeReplay = { seq: f.bus.maxSeq(), actions: f.log.countAll(), replies: f.db.prepare("SELECT COUNT(*) n FROM queue_items WHERE reply_to = ?").get(f.ask.qitemId) };
     expect(await (await f.send("/v1/answers/answer_part1", first, f.token)).json()).toMatchObject({ submission: receipt.submission, replayed: true });
     expect({ seq: f.bus.maxSeq(), actions: f.log.countAll(), replies: f.db.prepare("SELECT COUNT(*) n FROM queue_items WHERE reply_to = ?").get(f.ask.qitemId) }).toEqual(beforeReplay);
+    // Another of the app's people reads it too: the record is attributed to who answered, never private to them.
     const read = await f.send(`/v1/answers/answer_part1?actor=${encodeURIComponent(OTHER)}`, undefined, f.token);
-    expect(read.status).toBe(404);
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ answerId: "answer_part1", actor: { address: PERSON }, submission: receipt.submission });
   });
 });
 
@@ -265,6 +277,56 @@ describe("submission interruption and fencing", () => {
     const scoped = (await (await f.provision([OTHER])).json()).token;
     expect((await f.send(`/v1/answers/answer_bound?actor=${encodeURIComponent(PERSON)}`, undefined, scoped)).status).toBe(403);
     expect(f.log.countAll()).toBe(1);
+  });
+  it("a teammate's app sees every person's asks with view=all and answers another person's as itself; each app and person reads every answer record", async () => {
+    const f = await jobFixture();
+    // An ask to OTHER isn't in PERSON's own view: that's routing. view=all shows it, for anyone to help with.
+    const toOther = await f.repo.create({ sourceSession: "builder@test", destinationSession: OTHER, body: "Other's decision", humanIntent: "decision", humanQuestions: [questions[0]!], nudge: false });
+    const needs = async (query: string) => (await (await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}${query}`, undefined, f.token)).json()).requests.map((r: { requestId: string }) => r.requestId);
+    expect(await needs("")).toEqual([f.ask.qitemId]);
+    expect((await needs("&view=all")).sort()).toEqual([f.ask.qitemId, toOther.qitemId].sort());
+    expect((await f.send(`/v1/needs-me?actor=${encodeURIComponent(PERSON)}&view=mine`, undefined, f.token)).status).toBe(400);
+    // Another app, for PERSON only, answers OTHER's ask as PERSON: the answer is PERSON's, and OTHER stays the one asked.
+    const otherApp = (await (await f.provision([PERSON], "second-app")).json()).token;
+    const onOthers = { ...f.binding(PERSON), requestId: toOther.qitemId, expectedRevision: f.repo.decisionRevision(f.repo.getById(toOther.qitemId)!) };
+    expect((await f.send("/v1/answers/answer_teammate", onOthers, otherApp)).status).toBe(200);
+    expect(f.repo.getHumanAnswer(toOther.qitemId, PERSON)?.sourceSession).toBe(PERSON);
+    // The first app reads that record, attributed to the second app and PERSON, from either person's perspective.
+    for (const reader of [PERSON, OTHER]) {
+      const result = await (await f.send(`/v1/requests/${toOther.qitemId}/result?actor=${encodeURIComponent(reader)}`, undefined, f.token)).json();
+      expect(result.submissions).toEqual([expect.objectContaining({ answerId: "answer_teammate", appId: "second-app", actor: { address: PERSON, assurance: "app-attributed" } })]);
+      expect(result.submissions[0]).not.toHaveProperty("links");
+    }
+    // Within one app, a submission another of its people made reads by its id; the app's own namespace is still the retry identity.
+    expect((await f.send("/v1/answers/answer_mine", f.binding(OTHER), f.token)).status).toBe(200);
+    const read = await f.send(`/v1/answers/answer_mine?actor=${encodeURIComponent(PERSON)}`, undefined, f.token);
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ answerId: "answer_mine", actor: { address: OTHER } });
+    expect((await f.send(`/v1/answers/answer_mine?actor=${encodeURIComponent(PERSON)}`, undefined, otherApp)).status).toBe(404);
+  });
+  it("one app's person reads another's submission with links its own credential follows, by id and through the result; the record and receipt stay the answerer's", async () => {
+    const f = await jobFixture();
+    // Two credentials of one app, each for one person.
+    const forPerson = (await (await f.provision([PERSON])).json()).token;
+    const forOther = (await (await f.provision([OTHER])).json()).token;
+    expect((await f.send("/v1/answers/answer_split", f.binding(PERSON), forPerson)).status).toBe(200);
+    const stored = () => (f.db.prepare("SELECT receipt_json AS r FROM core_app_submissions WHERE answer_id = 'answer_split'").get() as { r: string }).r;
+    const before = stored();
+    const follow = async (links: Record<string, string>) => {
+      expect(Object.keys(links).length).toBeGreaterThan(0);
+      for (const link of Object.values(links)) expect((await f.send(link.replace(/^\/api\/apps/, ""), undefined, forOther)).status, link).toBe(200);
+    };
+    const read = await (await f.send(`/v1/answers/answer_split?actor=${encodeURIComponent(OTHER)}`, undefined, forOther)).json();
+    expect(read).toMatchObject({ answerId: "answer_split", appId: "test", actor: { address: PERSON, assurance: "app-attributed" } });
+    await follow(read.links);
+    const result = await (await f.send(`/v1/requests/${f.ask.qitemId}/result?actor=${encodeURIComponent(OTHER)}`, undefined, forOther)).json();
+    const submission = result.submissions.find((s: { answerId: string }) => s.answerId === "answer_split");
+    expect(submission).toMatchObject({ appId: "test", actor: { address: PERSON } });
+    await follow(submission.links);
+    // Nothing stored changed, and the answerer's own read still links as the answerer.
+    expect(stored()).toBe(before);
+    const own = await (await f.send(`/v1/answers/answer_split?actor=${encodeURIComponent(PERSON)}`, undefined, forPerson)).json();
+    expect(own.links.self).toBe(`/api/apps/v1/answers/answer_split?actor=${encodeURIComponent(PERSON)}`);
   });
   it("coalesces identical concurrent retries and fences another actor at the old revision", async () => {
     const f = await jobFixture(), binding = f.binding();

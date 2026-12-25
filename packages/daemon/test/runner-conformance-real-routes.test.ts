@@ -21,6 +21,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes, RUNNER_STREAM_KEEPALIVE_MS } from "../src/routes/activity.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RUNNER = resolve(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs");
 const AGENT = resolve(__dirname, "../../../docs/reference/runner-conformance/fake-acp-agent.mjs");
@@ -48,8 +49,7 @@ type LogEntry = { at: number; dir: string; msg: { id?: number; method?: string; 
 // override ("deny" opts in to refusal); with none, the default person answers.
 async function daemon(options: { people: string[]; owner?: string }) {
   const people = { ok: true as const, entities: options.people.map(person) };
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const bus = new EventBus(db);
   const rigs = new RigRepository(db);
   const rig = rigs.createRig("perm-rig");

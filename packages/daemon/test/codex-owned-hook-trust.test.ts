@@ -7,14 +7,14 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
-import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexRuntimeAdapter, codexCorePluginNotice } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexContentApproval, recordOwnedCodexApproval, readOwnedCodexRecord, writeOwnedCodexRecord } from "../src/domain/codex-owned-plugin-trust.js";
 
 const shipped = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core");
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
-function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void, onConfigRead?: () => void) {
+function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void, onConfigRead?: () => void, leaveOut?: string[]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-codex-hooks-")); roots.push(root);
   const plugin = path.join(root, "plugins/openrig-core"), home = path.join(root, "codex");
   fs.cpSync(shipped, plugin, { recursive: true }); fs.mkdirSync(home);
@@ -25,6 +25,7 @@ function fixture(config = "", corruptCache = false, duringPluginAdd?: () => void
   const adapter = () => new CodexRuntimeAdapter({ tmux: {} as TmuxAdapter, codexHome: home,
     fsOps: { readFile: p => { if (p === file) onConfigRead?.(); return fs.readFileSync(p, "utf8"); }, writeFile: (p,c) => fs.writeFileSync(p,c), exists: fs.existsSync, mkdirp: p => fs.mkdirSync(p,{recursive:true}) },
     resolveCorePluginDir: () => plugin, codexSystemConfigDir: path.join(root, "etc"),
+    ...(leaveOut ? { resolveCoreLeaveOut: () => leaveOut } : {}),
     runCodexCli: async args => {
       calls.push(args);
       if (args[1] === "add") {
@@ -56,6 +57,24 @@ it("a fresh install has all six exact plugin hooks trusted before the first seat
   expect(Object.fromEntries(Object.entries(states).map(([key,value]:[string,any])=>[key,value.trusted_hash]))).toEqual(expected);
   expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(shipped))).toBe(true);
   expect(f.calls.map(a=>a.slice(0,2))).toEqual([["plugin","marketplace"],["plugin","add"]]);
+});
+// skills.core_leave_out keeps a skill out of the vendored copy (a machine that maintains its own digests skill, say). Every hook file in that copy is
+// still OpenRig's exact shipped one, so a fresh install trusts all six, and the content approval is for the copy Codex installed.
+it("with a skill left out by skills.core_leave_out, a fresh install still trusts all six exact hooks", async () => {
+  const f = fixture("", false, undefined, undefined, ["digests"]);
+  fs.rmSync(path.join(f.plugin, "skills/digests"), { recursive: true });
+  await f.adapter().ensureCodexCorePlugin();
+  const states = f.read().hooks?.state ?? {};
+  expect(Object.keys(states)).toHaveLength(6);
+  expect(fs.existsSync(path.join(f.cache, "skills/digests"))).toBe(false);
+  expect(Object.values(states).every((state: any) => state.trusted_content_hash === codexPluginContentHash(f.cache))).toBe(true);
+});
+// A skill missing from the copy that no setting leaves out isn't this machine's choice: the copy isn't the shipped one, so no trust.
+it("a skill missing from the vendored copy without skills.core_leave_out gains no trust", async () => {
+  const f = fixture();
+  fs.rmSync(path.join(f.plugin, "skills/digests"), { recursive: true });
+  await f.adapter().ensureCodexCorePlugin();
+  expect(Object.keys(f.read().hooks?.state ?? {})).toHaveLength(0);
 });
 it("refocus keeps Codex's default budget and main's declaration hash", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(shipped, "hooks/codex.json"), "utf8"));
@@ -180,6 +199,38 @@ it("running both actual relay commands posts each Codex activity event once", as
   } finally {await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));}
 });
 
+it("the install's result says what it wrote, and its notice names the shared config; the next launch writes and says nothing", async () => {
+  const f = fixture();
+  const first = await f.adapter().ensureCodexCorePlugin();
+  expect(first).toMatchObject({ outcome: "installed", hooksTrusted: 6 });
+  expect(codexCorePluginNotice(first, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${f.file}, which every Codex session using that Codex home reads, and OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. It's the team's plugin, not the optional openrig plugin for the person's own conversation.`);
+  const bytes = fs.readFileSync(f.file, "utf8");
+  const again = await f.adapter().ensureCodexCorePlugin();
+  expect(again).toMatchObject({ outcome: "current", hooksTrusted: 0, trustRenewed: false });
+  expect(fs.readFileSync(f.file, "utf8")).toBe(bytes);
+  expect(codexCorePluginNotice(again, f.file, false)).toBeUndefined();
+});
+it("a plugin already there is reported as already installed, with only the trust actually added", async () => {
+  const f = fixture(); registeredWithoutGrants(f);
+  const result = await f.adapter().ensureCodexCorePlugin();
+  expect(result).toMatchObject({ outcome: "current", hooksTrusted: 6 });
+  expect(codexCorePluginNotice(result, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig was already installed in the Codex config at ${f.file}, `
+    + "which every Codex session using that Codex home reads; OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. "
+    + "It's the team's plugin, not the optional openrig plugin for the person's own conversation.");
+});
+it("a plugin the person disabled is left alone, and its notice says it wasn't installed", async () => {
+  const config = '[plugins."openrig-core@openrig"]\nenabled = false\n';
+  const f = fixture(config);
+  const result = await f.adapter().ensureCodexCorePlugin();
+  expect(result.outcome).toBe("skipped");
+  expect(fs.readFileSync(f.file, "utf8")).toBe(config);
+  expect(codexCorePluginNotice(result, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig wasn't installed in the Codex config at ${f.file}, `
+    + `which every Codex session using that Codex home reads: ${result.reason}.`);
+});
+it("a seat's own Codex home is named as its own", () => {
+  expect(codexCorePluginNotice({ outcome: "installed", reason: "", hooksTrusted: 6 }, "/x/own/config.toml", true))
+    .toMatch(/^OpenRig's team plugin openrig-core@openrig was installed and enabled in this seat's own Codex config, \/x\/own\/config\.toml, and OpenRig trusted its 6 shipped hooks/);
+});
 it("a same-named marketplace owned by someone else is not installed or trusted", async () => {
   const config='[marketplaces.openrig]\nsource = "/another/source"\n';
   const f=fixture(config);await f.adapter().ensureCodexCorePlugin();
@@ -200,7 +251,9 @@ async function legacyUpgrade() {
   }
   const baseline = path.join(f.home, ".hook-trust", identity.digest("hex"));
   fs.mkdirSync(path.dirname(baseline), { recursive: true });
-  fs.writeFileSync(baseline, process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca");
+  // readOwnedCodexRecord refuses a group- or world-writable baseline, so the fixture can't take the runner's umask:
+  // under umask 002 a default-mode file is group-writable and every legacy-baseline test fails.
+  fs.writeFileSync(baseline, process.platform === "win32" ? "sha256:f94b92a51872b7a5c0ba57d762a8cd68208a10f4e4ffed701220feafab626889" : "sha256:3317076e0df0d10402c17f26a17f26a21264980a6f0b551a1e21a3c0f785efca", { mode: 0o600 });
   return { ...f, baseline };
 }
 

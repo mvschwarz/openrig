@@ -1,9 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
 import { createTestApp } from "./helpers/test-app.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 
 function getEvents(database: Database.Database): Array<{ type: string; payload: string }> {
@@ -16,8 +14,7 @@ describe("Discovery API routes", () => {
   let app: ReturnType<typeof createTestApp>["app"];
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     setup = createTestApp(db);
     app = setup.app;
   });
@@ -289,8 +286,7 @@ describe("Discovery API routes", () => {
 
   // T11: Same-db-handle assertion for discovery deps (via createApp import)
   it("createApp rejects mismatched discoveryRepo db handle", async () => {
-    const db2 = createDb();
-    migrate(db2, ALL_MIGRATIONS);
+    const db2 = createAllMigrationsTestDb();
 
     const { createApp } = await import("../src/server.js");
     const { DiscoveryRepository } = await import("../src/domain/discovery-repository.js");

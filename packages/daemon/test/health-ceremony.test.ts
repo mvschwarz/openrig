@@ -2,9 +2,6 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { HealthPolicyStore } from "../src/domain/health-policy.js";
@@ -18,6 +15,7 @@ import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { HealthDiagnosisService } from "../src/domain/health-diagnosis.js";
 import { healthAuthority } from "../src/domain/health-context.js";
 import { delegatedPostureFixture } from "./helpers/delegated-posture.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).reverse().forEach((f) => f()));
@@ -25,7 +23,7 @@ async function setup() {
   const home = mkdtempSync(join(tmpdir(), "health-ceremony-"));
   const workspace = join(home, "workspace"); mkdirSync(workspace);
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
-  const db = createDb(); migrate(db, ALL_MIGRATIONS); cleanups.push(() => db.close());
+  const db = createAllMigrationsTestDb(); cleanups.push(() => db.close());
   const queue = new QueueRepository(db, new EventBus(db));
   const policy = new HealthPolicyStore(home, () => ({ warningPercent: 95, criticalPercent: 99 }));
   const root = await queue.create({ qitemId: "product-root", sourceSession: "author@rig", destinationSession: "builder@rig", body: "Build one outcome", nudge: false });
@@ -125,6 +123,7 @@ it("100 live-source context seats remain quiet below 95, clear naturally, and ne
   const seats = Array.from({ length: 100 }, (_, i) => {
     const node = rigs.addNode(rig.id, `seat-${i}`, { role: "worker" });
     const session = sessions.registerSession(node.id, `seat-${i}@context-scale`);
+    t.db.prepare("UPDATE sessions SET resume_token = ? WHERE id = ?").run(session.id, session.id);
     t.db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE node_id = ?").run(new Date(base - 1000).toISOString(), node.id);
     return { node, session };
   });

@@ -171,7 +171,26 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    refusal keeps its own result.
    Under `refuse`, text it can't attribute (a person's draft, or its own after a
    daemon restart) is refused as before, and the refusal says it may be OpenRig's earlier message.
-   Audited prompt answers, managed compaction input, exact-text sends and Codex seats are unchanged.
+   If the attributed earlier message is still in the box after the bounded retries, the new message is not typed in either
+   draft-delivery mode. It returns `target_needs_input`, `sent: false` and `inputPhase: "not_reached"`; the earlier message
+   keeps its attribution for a later attempt. This also fixes that retry-exhaustion case on Claude Code seats.
+   Audited prompt answers, managed compaction input and exact-text sends are unchanged.
+   **Codex seats** (#14 on Codex) use the same memory and order, but are confirmed from the input box alone, as a seat
+   whose hooks aren't known to report is. Codex reports UserPromptSubmit when it submits queued input, not when a busy
+   seat takes a message into its queue (measured on Codex 0.171.0), so waiting for the report made a send to a busy
+   Codex seat wait about 11 s and read unconfirmed though it was delivered. The box is read 200 ms after Enter: OpenRig's
+   own text still there gets the same guarded Enter, at most twice. A recognized empty box keeps the send's earlier result
+   (no `submission` field), or `reported` when Codex reported a prompt by then. An unreadable or changed box remains
+   `unconfirmed`; transcript text and another queued message's report cannot confirm it. The optional input-box check
+   can still verify its own before/after evidence. OpenRig's own text is read
+   with Codex's box reader (`codexInputBox`): the box's rows with whitespace removed equal the text, or Codex's
+   `[Pasted Content N chars]` label with N equal to Codex's Unicode scalar count after normalizing line endings, with the
+   same no-client-activity rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
+   whose name is a seat's first input, doesn't fit an unattached seat's 80-column pane), so the footer reader accepts up to
+   two wrapped rows, indented two columns, between the status line and its hint row (`codexFooterSeparator`). Before,
+   that footer read as no input box, so a leftover was neither refused under `refuse` nor submitted first: the next
+   message was pasted onto it and both reached Codex as one turn, and a person's own draft on such a seat wasn't refused
+   either.
 5. Optional `--verify`: capture the last 30 pane lines before the paste and,
    500 ms after Enter, again, leaving out the current input box (the last
    prompt line and its continuation, `verificationTranscript`). A send
@@ -374,12 +393,19 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    re-sent: the ladder's unconfirmed path skips its retry rung
    (`queue-wake-ladder.ts`), and nothing in the send path retries or
    re-sends.
-6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:596`): it
+6. CLI `--verify` goes further (`packages/cli/src/commands/send.ts:640`): it
    looks for the text still unsubmitted at the prompt, makes one guarded
    Enter-only retry through the daemon's `submitOnly` path
-   (`session-transport.ts:1344`, which refuses with `staged_mismatch` unless the
+   (`session-transport.ts:4218`, which refuses with `staged_mismatch` unless the
    pane shows the expected staged text), and ends `staged-not-consumed` with
-   exit code 1 if it is still there.
+   exit code 1 if it is still there. When the send's result already says
+   `submission: "reported"` (the seat's own record that it took a prompt after
+   the watch was armed; on Claude Code that record isn't tied to this message's
+   text), it does neither and says so, unless the daemon's own check under
+   `transport.verify_input_box` still says `verified: false`: a report doesn't
+   overrule that, so the check and its one guarded Enter run as above. A retry the daemon refuses reads `unconfirmed`
+   (exit code 1): the message may have arrived, so the line says not to send it
+   again and to check with `rig capture`.
 7. Honest result with reason on failure. Reasons missing from the send
    route's status map (among them the runtime-identity refusals) are returned
    with HTTP 500 (`routes/transport.ts:118`–`140`).
@@ -492,7 +518,12 @@ remote daemon's ordinary local routes; the cross-host logic is in the CLI.
    routes check capture health first and can start capture lazily for a seat
    that has none.
 4. `rig transcript <session> --tail N / --grep "pattern"` provides
-   agent-facing access.
+   agent-facing access. With `--json`, a `--grep` read puts its hits in
+   `matches[]`, and a `--tail` read (the default without `--grep`) puts its
+   text in `content`. A read from another machine (by `--host`, an
+   `agent@rig@host` target, or the selected host) nests the same body under
+   `result.data`. A grep's JSON also echoes your pattern, so a scan of the
+   whole output will match it.
 5. On restore: a `--- SESSION BOUNDARY: … ---` marker is written before
    re-launch (`RestoreOrchestrator`); each rotation tick keeps each
    distinct boundary line once, as a header above the fresh capture

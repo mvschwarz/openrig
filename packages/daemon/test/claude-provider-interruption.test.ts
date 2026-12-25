@@ -4,8 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { AgentActivityStore, AGENT_ACTIVITY_FRESHNESS_MS, latestHookWaitsOnPerson } from "../src/domain/agent-activity-store.js";
 import { deriveRelayEvents } from "../src/domain/claude-activity-hooks.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -19,6 +17,7 @@ import { runWakeLadderTick } from "../src/domain/queue-wake-ladder.js";
 import { SeatActivityService } from "../src/domain/seat-activity-service.js";
 import { SeatStructuralActivityService } from "../src/domain/seat-structural-activity-service.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const require = createRequire(import.meta.url);
 const relay = require("../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs") as {
@@ -46,8 +45,7 @@ describe("Claude provider interruptions (#99)", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(T0);
     fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), "claude-limit-"));
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-limit', 'limit-fixture')").run();
     db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-limit', 'rig-limit', 'dev', 'Dev')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, pod_id) VALUES (?, 'rig-limit', 'dev.worker', 'claude-code', 'pod-limit')").run(NODE);
@@ -639,6 +637,67 @@ describe("Claude provider interruptions (#99)", () => {
       await structural.pollSeat(SESSION, null, "claude-code");
       expect(hookOrPaneActivity(latest(), structural.getStructuralActivity(SESSION), false, "claude-code"))
         .toMatchObject({ source: "pane", activity: { state: "idle" } });
+    });
+  });
+
+  // #5275: a finished Claude turn is evidence the seat's sign-in works (Claude sends StopFailure instead of Stop when a turn ends
+  // on an API error). The nodes route serves it as finishedTurnAt, so it holds once the Stop ages out and the row serves the pane.
+  describe("a finished turn stays sign-in evidence while the seat idles (#5275)", () => {
+    async function attached(runtime = "claude-code") {
+      const capturePaneContent = vi.fn(async () => "output\n❯ ");
+      const structuralActivity = new SeatStructuralActivityService({ capturePaneContent }, () => new Date(T0));
+      await structuralActivity.pollSeat(SESSION, null, "claude-code");
+      const [entry] = await attachAgentActivity([{ canonicalSessionName: SESSION, runtime, attachmentType: "tmux", logicalId: "dev.worker" }] as
+        Parameters<typeof attachAgentActivity>[0], { tmuxAdapter: { capturePaneContent } as never, activityStore: store, structuralActivity, now: new Date(T0) });
+      return entry!;
+    }
+    const turnAt = new Date(Date.parse(T0) - AGENT_ACTIVITY_FRESHNESS_MS - 60_000).toISOString();
+
+    it("serves the seat's last finished turn past the freshness window, while its activity reads the pane's idle", async () => {
+      report({ hook_event_name: "UserPromptSubmit" }, identity, new Date(Date.parse(turnAt) - 5_000).toISOString());
+      report({ hook_event_name: "Stop" }, identity, turnAt);
+      report({ hook_event_name: "Notification", notification_type: "idle_prompt" }, identity, new Date(Date.parse(turnAt) + 60_000).toISOString());
+      const entry = await attached();
+      expect(entry.agentActivity).not.toMatchObject({ rawEvent: "Stop" });
+      expect(entry.finishedTurnAt).toBe(turnAt);
+    });
+
+    it.each([
+      { name: "an authentication failure", error: "authentication_failed" },
+      { name: "a billing failure", error: "billing_error" },
+    ])("ends at a later turn that failed on $name", async ({ error }) => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "StopFailure", error }, identity, "2025-01-01T11:55:00.000Z");
+      expect((await attached()).finishedTurnAt).toBeNull();
+    });
+
+    it("comes back with a newer finished turn after a failed one", async () => {
+      report({ hook_event_name: "StopFailure", error: "authentication_failed" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:55:00.000Z");
+      expect((await attached()).finishedTurnAt).toBe("2025-01-01T11:55:00.000Z");
+    });
+
+    it("isn't ended by a usage limit or a generic error, which say nothing against the sign-in", async () => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      report({ hook_event_name: "StopFailure", error: "rate_limit" }, identity, "2025-01-01T11:52:00.000Z");
+      report({ hook_event_name: "StopFailure", error: "server_error" }, identity, "2025-01-01T11:54:00.000Z");
+      expect((await attached()).finishedTurnAt).toBe("2025-01-01T11:50:00.000Z");
+    });
+
+    it("is null with no finished turn, and for a replaced or unknown occupant", async () => {
+      report({ hook_event_name: "SessionStart" }, identity, "2025-01-01T11:49:00.000Z");
+      report({ hook_event_name: "UserPromptSubmit" }, identity, "2025-01-01T11:50:00.000Z");
+      expect((await attached()).finishedTurnAt).toBeNull();
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:51:00.000Z");
+      liveGeneration = "generation-replacement";
+      expect((await attached()).finishedTurnAt).toBeNull();
+      liveGeneration = null;
+      expect((await attached()).finishedTurnAt).toBeNull();
+    });
+
+    it("isn't served for another runtime", async () => {
+      report({ hook_event_name: "Stop" }, identity, "2025-01-01T11:50:00.000Z");
+      expect((await attached("codex")).finishedTurnAt).toBeUndefined();
     });
   });
 });

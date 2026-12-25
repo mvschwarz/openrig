@@ -54,6 +54,16 @@ describe("Slice 15 — CLI contract honesty", () => {
   beforeEach(() => { process.exitCode = undefined; });
 
   describe("finding 1 — shared --json error path", () => {
+    it.each([["-ojson"], ["-o", "json"]])("keeps attached and separate short JSON options machine-readable: %j", async (...format) => {
+      const { deps, calls } = makeQueueDeps();
+      const { out, err, exitCode } = await runCli(["queue", "list", ...format, "--limit", "0"], { queueDeps: deps });
+      expect(exitCode).toBe(1);
+      expect(out).not.toBe("");
+      expect(JSON.parse(out)).toMatchObject({ ok: false, error: { code: "commander.invalidArgument" } });
+      expect(err).toBe("");
+      expect(calls).toEqual([]);
+    });
+
     it("under --json, a validation failure emits a parseable JSON error object + nonzero exit", async () => {
       const { deps } = makeQueueDeps();
       const { out, exitCode } = await runCli(["queue", "list", "--limit", "-1", "--json"], { queueDeps: deps });

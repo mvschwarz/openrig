@@ -118,6 +118,15 @@ describe("workflow-follow (WF3 FR-1)", () => {
     expect(await followInstance(h.client, "WF1", { json: true, io: h.io, maxReconnects: 1 })).toBe(0);
   });
 
+  it("reads a terminal event delimited by carriage returns before reconnecting", async () => {
+    const h = makeHarness({
+      traceResponses: [ACTIVE_SNAPSHOT, { status: 503, data: {} }],
+      streams: [new Response('data: {"type":"workflow.completed","instanceId":"WF1"}\r\r').body],
+    });
+    expect(await followInstance(h.client, "WF1", { json: false, io: h.io })).toBe(0);
+    expect(h.errLines).toEqual([]);
+  });
+
   it("streams to completion and returns 0", async () => {
     const h = makeHarness({
       traceResponses: [ACTIVE_SNAPSHOT],

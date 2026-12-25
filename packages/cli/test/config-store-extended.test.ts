@@ -20,6 +20,7 @@ import {
   VALID_KEYS,
   parseNamedPairs,
   deriveWorkspaceDefault,
+  ignoredOriginEntries,
 } from "../src/config-store.js";
 import { configCommand } from "../src/commands/config.js";
 import { initWorkspaceCommand, runInitWorkspace } from "../src/commands/config-init-workspace.js";
@@ -46,6 +47,7 @@ function clearEnv(): () => void {
     "OPENRIG_HOME", "RIGGED_HOME",
     "OPENRIG_PORT", "OPENRIG_HOST", "OPENRIG_DB", "OPENRIG_TMUX_SERVER", "OPENRIG_TERMINAL_FIXED_GEOMETRY", "OPENRIG_DAEMON_DB_CONFLICT",
     "OPENRIG_DAEMON_START_READINESS_WAIT_SECONDS",
+    "OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS",
     "OPENRIG_TRANSCRIPTS_ENABLED", "OPENRIG_TRANSCRIPTS_PATH",
     "OPENRIG_TRANSCRIPTS_LINES", "OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS",
     "OPENRIG_WORKSPACE_ROOT", "OPENRIG_WORKSPACE_SLICES_ROOT",
@@ -66,6 +68,7 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_SEND_LOG_TEXT_DAYS",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
@@ -74,6 +77,7 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_INLINE",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -125,6 +129,9 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "daemon.port", "daemon.host", "daemon.db_conflict", "daemon.seat_poll_interval_ms", "daemon.identity_poll_interval_ms",
       // #3637 — how long a start waits for its child's readiness.
       "daemon.start_readiness_wait_seconds",
+      "daemon.queue_wait_max_seconds",
+      // The browser boundary's two allowlists, saved.
+      "daemon.allowed_hosts", "daemon.allowed_origins",
       // OPR.0.4.6.MH1 FR-1/FR-4 — host-selection pointer + own-host name.
       "host.selected",
       "host.name",
@@ -144,14 +151,20 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "specs.builtins_visible",
       "skills.root",
       "skills.router_line.enabled",
+      "skills.core_leave_out",
       "onboarding.default_pack.enabled",
       "launch.non_interruptive",
       "launch.codex_login_shell",
       "health.context_pressure.warning_percent",
       "health.context_pressure.critical_percent",
-      "files.allowlist", "progress.scan_roots",
+      "files.allowlist",
+      // The local Studio Files service's socket (the roots it serves are saved through it).
+      "files.studio_socket",
+      "progress.scan_roots",
       "ui.preview.refresh_interval_seconds", "ui.preview.max_pins", "ui.preview.default_lines", "ui.timezone",
       "ui.enabled",
+      // Require sign-in: the managed Studio's environment file.
+      "studio.environment_file",
       "ui.topology_remote_seats",
       // The legacy web client's cap on simultaneously-live terminals; the daemon store
       // resolves it, so `rig config` must accept it too.
@@ -182,6 +195,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.claude_compaction.message_inline",
       "policies.claude_compaction.message_file_path",
       "policies.claude_compaction.post_restore_audit_instruction",
+      "policies.claude_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable watchdog auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -229,6 +243,7 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "acp.to",
       // OPR.0.4.6.FS-1 W2 — queue-retention maintenance knobs.
       "retention.enabled",
+      "retention.recaps_keep",
       "retention.transitions_days",
       "retention.watchdog_days",
       "retention.usage_samples_days", // how long usage samples are kept
@@ -238,13 +253,15 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "retention.events_days", // the history-only event types of events
       "retention.closed_content_days", // closed-work erasure: content
       "retention.closed_metadata_days", // closed-work erasure: the row, keeping its id
+      "retention.send_log_text_days", // the send log: a completed message's text
       "retention.erasure_ledger", // queue erasure's replay ledger file
       "stream.intake",
       "retention.batch_size",
       "queue.pickup_stall_threshold_minutes",
-      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age.
+      // S02 — standing-stuck-sweep cadence + unclaimed-obligation age + pass row cap.
       "queue.stuck_sweep_interval_seconds",
       "queue.stuck_sweep_unclaimed_age_minutes",
+      "queue.stuck_sweep_max_rows_per_pass",
       // S01 — wake-or-escalate ladder knobs.
       "queue.wake_retry_interval_seconds",
       "queue.wake_retry_cap",
@@ -382,6 +399,19 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const value of ["900", "2147464"]) expect(() => store.set("daemon.start_readiness_wait_seconds", value)).not.toThrow();
     for (const value of ["0", "2147465", "1.5", "45junk", "abc"]) {
       expect(() => store.set("daemon.start_readiness_wait_seconds", value)).toThrow(/Invalid value for daemon\.start_readiness_wait_seconds/);
+    }
+  });
+
+  it("resolves the queue wait ceiling and rejects settings that would shorten today's waits or overflow", () => {
+    const store = new ConfigStore(configPath);
+    const key = "daemon.queue_wait_max_seconds";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 50, source: "default" });
+    store.set(key, "600");
+    expect(store.resolve().daemon.queueWaitMaxSeconds).toBe(600);
+    process.env.OPENRIG_DAEMON_QUEUE_WAIT_MAX_SECONDS = "900";
+    expect(store.resolveWithSource(key)).toMatchObject({ value: 900, source: "env" });
+    for (const value of ["49", "60.5", "60junk", "2147483"]) {
+      expect(() => store.set(key, value)).toThrow(/Invalid value for daemon\.queue_wait_max_seconds/);
     }
   });
 
@@ -525,6 +555,11 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       source: "default",
       defaultValue: 60,
     });
+    expect(store.resolveWithSource("queue.stuck_sweep_max_rows_per_pass" as never)).toMatchObject({
+      value: 200,
+      source: "default",
+      defaultValue: 200,
+    });
   });
 
   it("queue integer settings reject partial and fractional strings", () => {
@@ -539,6 +574,12 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
           .toThrow(/positive integer/i);
       }
     }
+    for (const raw of ["3junk", "60.5", "-1"]) {
+      expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", raw), `queue.stuck_sweep_max_rows_per_pass must reject ${raw}`)
+        .toThrow(/non-negative integer/i);
+    }
+    expect(() => store.set("queue.stuck_sweep_max_rows_per_pass", "0")).not.toThrow();
+    expect(store.get("queue.stuck_sweep_max_rows_per_pass")).toBe(0);
   });
 
   it("W2c idle-gate-qitem cadence resolves env over file", () => {
@@ -584,6 +625,14 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
     for (const raw of ["-1", "1.5"]) {
       expect(() => store.set("retention.events_days", raw)).toThrow();
     }
+  });
+
+  it("retention.send_log_text_days: a setting saved as 1e21 days reads back from the file as saved, never as the 90-day default", () => {
+    new ConfigStore(configPath).set("retention.send_log_text_days", "1000000000000000000000");
+    expect(JSON.parse(readFileSync(configPath, "utf-8")).retention.sendLogTextDays).toBe(1e21);
+    const store = new ConfigStore(configPath);
+    expect(store.resolveWithSource("retention.send_log_text_days")).toMatchObject({ value: 1e21, source: "file" });
+    expect(store.resolve().retention.sendLogTextDays).toBe(1e21);
   });
 
   // OPR.0.3.4.9 — CLI config resolve shape + malformed write rejection.
@@ -1520,5 +1569,39 @@ describe("transport.retry_enabled normalization (#4169 review)", () => {
     writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
     expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's saved allowlists)", () => {
+  it("default empty; saved; a value the boundary would drop is refused; the env reads through as the source", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli-allowed-"));
+    // Both variables, so a value in the shell running the tests can't stand in for the saved one.
+    const prev = { hosts: process.env.OPENRIG_ALLOWED_HOSTS, origins: process.env.OPENRIG_ALLOWED_ORIGINS };
+    try {
+      delete process.env.OPENRIG_ALLOWED_HOSTS;
+      delete process.env.OPENRIG_ALLOWED_ORIGINS;
+      const store = new ConfigStore(join(dir, "config.json"));
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "", source: "default" });
+      store.set("daemon.allowed_hosts", "me.ts.net");
+      expect(store.resolve().daemon.allowedHosts).toBe("me.ts.net");
+      expect(() => store.set("daemon.allowed_hosts", "me.ts.net:8443")).toThrow(/isn't a host name/);
+      store.set("daemon.allowed_origins", "https://me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net");
+      // URL parsing would repair the extra slash; the boundary reads the entry as written and ignores it. It saves as written, and
+      // rig config set says the boundary ignores it (ignoredOriginEntries); a well-formed entry has nothing to say.
+      store.set("daemon.allowed_origins", "https:///me.ts.net");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https:///me.ts.net");
+      expect(ignoredOriginEntries("https:///me.ts.net, https://me.ts.net")).toEqual([
+        `daemon.allowed_origins entry "https:///me.ts.net" is saved, but the browser origin check ignores it: write an origin as scheme://host[:port], e.g. https://me.ts.net`]);
+      expect(ignoredOriginEntries("https://me.ts.net/, app://local, bare.example")).toEqual([]);
+      store.set("daemon.allowed_origins", "https://me.ts.net/");
+      expect(store.resolve().daemon.allowedOrigins).toBe("https://me.ts.net/");
+      process.env.OPENRIG_ALLOWED_HOSTS = "env.ts.net";
+      expect(store.resolveWithSource("daemon.allowed_hosts")).toMatchObject({ value: "env.ts.net", source: "env" });
+    } finally {
+      if (prev.hosts === undefined) delete process.env.OPENRIG_ALLOWED_HOSTS; else process.env.OPENRIG_ALLOWED_HOSTS = prev.hosts;
+      if (prev.origins === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev.origins;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

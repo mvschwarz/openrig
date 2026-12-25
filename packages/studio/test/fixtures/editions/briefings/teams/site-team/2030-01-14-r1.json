@@ -1,0 +1,33 @@
+{
+  "schema": "openrig.studio-briefing.v1",
+  "id": "2030-01-14-r1",
+  "date": "2030-01-14",
+  "revision": 1,
+  "kind": "team",
+  "team": "site-team",
+  "author": "writer@demo",
+  "writtenAt": "2030-01-14T06:45Z",
+  "fixture": true,
+  "lines": [
+    {
+      "who": "writer@demo",
+      "at": "2030-01-14T03:00Z",
+      "workstream": "growth",
+      "what": "Wrote the launch page's words and put them on [the preview](mention:1).",
+      "links": [
+        {
+          "kind": "url",
+          "target": "https://preview.example.com/launch",
+          "text": "Preview"
+        }
+      ]
+    },
+    {
+      "who": "designer@demo",
+      "at": "2030-01-14T05:15Z",
+      "workstream": "growth",
+      "what": "Published the launch page with the new pricing.",
+      "links": []
+    }
+  ]
+}

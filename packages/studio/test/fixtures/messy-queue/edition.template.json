@@ -1,0 +1,11 @@
+{ "schema": "openrig.studio-briefing.v1", "id": "@@DATE@@-r1", "date": "@@DATE@@", "revision": 1, "kind": "daily", "fixture": true,
+  "title": "Your briefing", "author": "@@LEAD@@", "writtenAt": "@@NOW@@",
+  "sections": [
+    { "id": "nwx", "workstream": "launch", "author": "@@LEAD@@", "headline": "Checkout works end to end, and it's waiting on your OK for Preview",
+      "done": "The checkout was built and its test purchase passed. The recording is in [NWX-0142](mention:1).",
+      "next": "Preview tonight once you approve.", "atRisk": "The pricing page waits on the Pro card's wording, [NWX-0131](mention:2).",
+      "mentions": [ { "kind": "item", "target": "@@A1@@", "text": "NWX-0142" }, { "kind": "item", "target": "@@A2@@", "text": "NWX-0131" } ] },
+    { "id": "rel", "workstream": "reliability", "author": "@@AGENT@@", "headline": "The Safari upload fix is ready to ship",
+      "next": "Ship it now or with Monday's release, your call: [REL-0058](mention:1).",
+      "mentions": [ { "kind": "item", "target": "@@A3@@", "text": "REL-0058" } ] }
+  ] }

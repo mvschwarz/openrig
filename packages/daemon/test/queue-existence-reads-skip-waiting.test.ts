@@ -7,13 +7,11 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type Database from "better-sqlite3";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { makeQueuePorts } from "../src/domain/gateway/slack/queue-access.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const person = (id: string) => ({
   entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
@@ -27,8 +25,7 @@ describe("existence and state reads skip the waiting projection", () => {
   const registry = () => ({ ok: true as const, entities: [person("human-founder")] });
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: registry as never });
   });
   afterEach(() => { db.close(); vi.restoreAllMocks(); });
@@ -58,14 +55,14 @@ describe("existence and state reads skip the waiting projection", () => {
     repo.update({ qitemId: row.qitemId, actorSession: "orch-lead@r", state: "blocked", blockedOn: "human-founder@kernel",
       summary: "Choose", evidenceRef: "/proof/1.md", transitionNote: "parked" });
     const ports = makeQueuePorts(repo, { loadHumanRegistry: registry } as never);
-    const getById = vi.spyOn(repo, "getById");
+    const getByIds = vi.spyOn(repo, "getByIds");
 
     const alerts = await ports.listHumanAlerts({ minimumLevel: "NOTICE" });
     const alert = alerts.find((a) => a.qitemId === row.qitemId);
     expect(alert, "the row is a human alert").toBeDefined();
     // Projected to the person it asks, as before.
     expect(alert).toMatchObject({ qitemId: row.qitemId, destinationSession: "human-founder@external", summary: "Choose" });
-    const episodeReads = getById.mock.calls.filter(([qitemId]) => qitemId === row.qitemId);
+    const episodeReads = getByIds.mock.calls.filter(([qitemIds]) => qitemIds.includes(row.qitemId));
     expect(episodeReads.length).toBeGreaterThan(0);
     expect(episodeReads.every(([, opts]) => opts?.waiting === false)).toBe(true);
   });

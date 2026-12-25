@@ -1,5 +1,7 @@
 // An MCP-only caller, the real HTTP request/queue routes and SQLite, with a deterministic hub peer.
 // No model or installed CLI is used; the connector's existing reconciliation carries the peer answer back.
+// The hub double speaks the network hub's side of OpenRig 0.8.2: its team read (rig_team) gives each member's connection,
+// its items carry the parties' connections, and a create addressed to a connection (con_…) reaches that member.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,7 +28,9 @@ import { HubError, type HubItem, type HubSession } from "../../daemon/src/domain
 import { DaemonClient } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 
-const SEAT = "agent@lab", PEER = "peer@hub", PARTICIPANT = "member@hub";
+const SEAT = "agent@lab", PEER = "pod-peer@hub@host-5e6f7a8b", PARTICIPANT = "agent@lab@host-1a2b3c4d";
+/** The hub's ids: this binding's participant's connection and network, and the peer's connection. */
+const CONNECTION = "con_agent", NETWORK = "net7f3a9c", PEER_CONNECTION = "con_peer";
 const request = { requestId: "qitem-mcp-network", peer: PEER, body: "Review the release notes", summary: "Review notes" };
 
 describe("MCP network request through the existing daemon route", () => {
@@ -36,6 +40,8 @@ describe("MCP network request through the existing daemon route", () => {
   const items = new Map<string, HubItem>();
   const closers: Array<() => Promise<void>> = [];
   let creates: number;
+  /** The destination each create named, in order: the pinned connection, never the address. */
+  let destinations: string[];
 
   beforeEach(async () => {
     vi.stubEnv("OPENRIG_SESSION_NAME", SEAT);
@@ -52,18 +58,21 @@ describe("MCP network request through the existing daemon route", () => {
     const node = setup.rigRepo.addNode(rig.id, "agent", { runtime: "codex" });
     setup.sessionRegistry.registerSession(node.id, SEAT);
     bindings = new NetworkBindingStore(db, home);
-    binding = bindings.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "fixture-token" });
-    items.clear(); creates = 0; hubRefusal = null; loseReply = false;
+    binding = bindings.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: PARTICIPANT, token: "fixture-token", connection: CONNECTION, network: NETWORK });
+    items.clear(); creates = 0; destinations = []; hubRefusal = null; loseReply = false;
     hub = {
       offers: async () => true, listOwned: async () => [], claim: async () => {}, note: async () => {}, close: async () => {}, end: async () => {},
-      team: async () => ({ seats: [{ session: PEER }] }),
+      team: async () => ({ you: { address: PARTICIPANT, connection: CONNECTION, network: NETWORK }, seats: [{ session: PEER, connection: PEER_CONNECTION }] }),
       show: async (id) => { const item = items.get(id); if (!item) throw new HubError("refused", "No such item", "qitem_not_found"); return item; },
       create: async (input) => {
         if (hubRefusal) throw hubRefusal;
+        destinations.push(input.destination!);
         let item = items.get(input.qitemId);
         if (!item) {
+          // The hub resolves a connection to its member; anything else (an address, say) isn't one of its connections here.
+          if (input.destination !== PEER_CONNECTION) throw new HubError("refused", `No agent holds ${input.destination} on this network.`, "connection_gone");
           creates++;
-          item = { qitemId: input.qitemId, sourceSession: PARTICIPANT, destinationSession: input.destination,
+          item = { qitemId: input.qitemId, sourceSession: PARTICIPANT, destinationSession: PEER, sourceConnection: CONNECTION, destinationConnection: PEER_CONNECTION,
             state: "pending", body: input.body, summary: input.summary ?? null, resolution: null, closureReason: null };
           items.set(item.qitemId, item);
         }
@@ -73,7 +82,14 @@ describe("MCP network request through the existing daemon route", () => {
     };
     vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "required-fixture-bearer");
     const app = new Hono();
-    app.use("*", async (c, next) => { c.set("rigRepo" as never, setup.rigRepo as never); c.set("queueRepo" as never, queue as never); await next(); });
+    app.use("*", async (c, next) => {
+      c.set("rigRepo" as never, setup.rigRepo as never); c.set("queueRepo" as never, queue as never);
+      // A queue create to an agent on the network goes through the sender's binding to this hub double, from a machine whose
+      // host list names no other machine.
+      c.set("networkHome" as never, home as never); c.set("networkHubConnect" as never, (async () => hub) as never);
+      c.set("hostRegistryLoader" as never, (() => ({ ok: true, registry: { hosts: [] } })) as never);
+      await next();
+    });
     app.route("/api/network", networkRoutes({ home, bearerToken: "required-fixture-bearer", hubConnect: async () => hub }));
     app.route("/", setup.app);
     server = await new Promise<ServerType>((resolve) => {
@@ -109,23 +125,25 @@ describe("MCP network request through the existing daemon route", () => {
     const tools = (await client.listTools()).tools;
     const tool = tools.find((t) => t.name === "rig_network_request")!;
     expect(tool.inputSchema.required).toEqual(expect.arrayContaining(["peer", "requestId", "body"]));
-    expect(tool.description).toContain("rig_queue_update");
-    expect(tool.description).toContain("external MCP client must check");
+    expect(tool.description).toContain("continuationQitemId");
+    expect(tool.description).toContain("external MCP conversation is not promised a wake");
     const sent = await call("rig_network_request", request);
     expect(sent.error).toBe(false);
     expect(sent.data).toMatchObject({ localQitemId: request.requestId, state: "sent", sourceSession: SEAT });
-    expect(sent.data.followUp).toContain("blockedOn");
+    expect(sent.data.followUp).toContain(sent.data.continuationQitemId);
+    expect(sent.data.followUp).not.toContain("claim a separate");
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ destinationSession: SEAT, state: "blocked", blockedOn: request.requestId });
     expect(queue.getById(request.requestId)).toMatchObject({ sourceSession: SEAT, destinationSession: "daemon@kernel", state: "blocked" });
     expect(queue.listTransitions(request.requestId)[0]).toMatchObject({ identityProvenance: "transport:v1" });
     expect((await call("rig_network_request", request)).data.hubQitemId).toBe(sent.data.hubQitemId);
     expect(creates).toBe(1); expect(items.size).toBe(1);
-    expect((await call("rig_queue_create", { qitemId: "qitem-wait", destination: SEAT, body: "Report the peer answer" })).error).toBe(false);
-    expect((await call("rig_queue_claim", { qitemId: "qitem-wait" })).error).toBe(false);
-    expect((await call("rig_queue_update", { qitemId: "qitem-wait", state: "blocked", blockedOn: request.requestId, wakeAfterSeconds: 3600 })).error).toBe(false);
-    expect(queue.getById("qitem-wait")?.state).toBe("blocked");
+    // The create went to the peer's connection, pinned from the team read when the request was recorded.
+    expect(destinations).toEqual([PEER_CONNECTION]);
+    expect(db.prepare("SELECT peer, peer_connection AS peerConnection, connection_id AS connection FROM network_requests WHERE local_qitem_id = ?").get(request.requestId))
+      .toEqual({ peer: PEER, peerConnection: PEER_CONNECTION, connection: CONNECTION });
     Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
     await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
-    expect(queue.getById("qitem-wait")).toMatchObject({ state: "pending", blockedOn: null });
+    expect(queue.getById(sent.data.continuationQitemId)).toMatchObject({ state: "pending", blockedOn: null });
     const read = await call("rig_queue_show", { qitemId: request.requestId });
     expect(read.error).toBe(false);
     expect(read.data.item).toMatchObject({ state: "done", resolution: "The release notes are accurate.", destinationSession: "daemon@kernel" });
@@ -140,6 +158,7 @@ describe("MCP network request through the existing daemon route", () => {
     const result = await call("rig_network_request", { ...request, binding: binding.id });
     expect(result.error).toBe(false);
     expect(queue.getById(request.requestId)?.sourceSession).toBe("caller@lab");
+    expect(queue.getById(result.data.continuationQitemId)?.destinationSession).toBe(SEAT);
   });
 
   it("reuses an issued conversation address and lets that conversation claim a question sent there (#4059)", async () => {
@@ -175,6 +194,56 @@ describe("MCP network request through the existing daemon route", () => {
     expect(queue.getById(request.requestId)?.sourceSession).toBe(seat);
     expect(queue.listTransitions(request.requestId)[0]).toMatchObject({ identityProvenance: "principal:v1", identityPrincipal: JSON.stringify(principal) });
     expect((await call("rig_queue_show", { qitemId: request.requestId })).error).toBe(false);
+  });
+
+
+  it.each(["scoped", "owner", "unscoped"] as const)("r3 ambiguous hub id keeps candidate visibility for %s MCP", async mode => {
+    const hubId = "shared-hub-alias";
+    const ids = ["qitem-visible", "qitem-outside-one", "qitem-outside-two"];
+    for (const [index, id] of ids.entries()) {
+      await queue.create({ qitemId: id, sourceSession: index === 0 ? SEAT : "agent@other",
+        destinationSession: "daemon@kernel", body: "Fixture task", tags: ["network-hub-item:" + hubId], nudge: false });
+    }
+    const access = { principal: "scoped", owner: mode === "owner", rigs: ["lab"], roots: [], workspace: false };
+    const { call } = await connect(mode === "unscoped" ? {} : { access });
+    const result = await call("rig_queue_show", { qitemId: hubId });
+    expect(result.error).toBe(true);
+    expect(result.data.code).toBe("network_hub_item_ambiguous");
+    if (mode === "scoped") {
+      for (const id of [ids[1], ids[2], ids[0]]) expect(JSON.stringify(result)).not.toContain(id);
+      expect((await call("rig_queue_show", { qitemId: ids[0] })).error).toBe(false);
+      expect((await call("rig_queue_show", { qitemId: ids[1] })).data.code).toBe("out_of_scope");
+    } else {
+      expect(JSON.parse(result.text).localQitemIds).toEqual(expect.arrayContaining(ids));
+      expect(JSON.parse(result.text).localQitemIds).toHaveLength(ids.length);
+    }
+  });
+
+  it("r3 scoped wait error omits unchecked alias candidates after the exact row disappears", async () => {
+    const id = "qitem-readable-before-wait";
+    const outside = ["qitem-wait-outside-one", "qitem-wait-outside-two"];
+    await queue.create({ qitemId: id, sourceSession: SEAT, destinationSession: "daemon@kernel", body: "Visible task", nudge: false });
+    for (const qitemId of outside) {
+      await queue.create({ qitemId, sourceSession: "agent@other", destinationSession: "daemon@kernel",
+        body: "Other task", tags: ["network-hub-item:" + id], nudge: false });
+    }
+    const daemon = new DaemonClient(url);
+    const get = daemon.get.bind(daemon);
+    let removed = false;
+    vi.spyOn(daemon, "get").mockImplementation(<T = unknown>(route: string, options?: Parameters<DaemonClient["get"]>[1]) => {
+      if (route === "/api/queue/" + id + "?waitSeconds=1") {
+        db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(id);
+        removed = true;
+      }
+      return get<T>(route, options);
+    });
+    const access = { principal: "scoped", owner: false, rigs: ["lab"], roots: [], workspace: false };
+    const { call } = await connect({ access }, daemon);
+    const result = await call("rig_queue_show", { qitemId: id, waitSeconds: 1 });
+    expect(removed).toBe(true);
+    expect(result.error).toBe(true);
+    expect(result.data.code).toBe("network_hub_item_ambiguous");
+    for (const candidate of outside) expect(JSON.stringify(result)).not.toContain(candidate);
   });
 
   it("keeps existing binding scope and read-only tool availability", async () => {
@@ -247,6 +316,105 @@ describe("MCP network request through the existing daemon route", () => {
     expect(denied.text).toContain("Target is outside this connection's scope.");
     expect(denied.text).toContain("out_of_scope");
     expect(queue.getById(request.requestId)?.state).toBe("failed");
+  });
+
+  it("pins a short peer name to the one member the team lists under it; an address the team doesn't list is refused and nothing is recorded", async () => {
+    const { call } = await connect();
+    const missing = await call("rig_network_request", { ...request, peer: "pod-nobody@hub@host-5e6f7a8b" });
+    expect(missing.error).toBe(true);
+    expect(missing.data.code).toBe("peer_not_found");
+    expect(missing.text).toContain("No agent at pod-nobody@hub@host-5e6f7a8b on this network");
+    expect(queue.getById(request.requestId)).toBeNull();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM network_requests").get()).toEqual({ n: 0 });
+    expect(creates).toBe(0);
+    const short = await call("rig_network_request", { ...request, peer: "pod-peer@hub" });
+    expect(short.error).toBe(false);
+    expect(short.data).toMatchObject({ state: "sent", peer: "pod-peer@hub" });
+    expect(destinations).toEqual([PEER_CONNECTION]);
+  });
+
+  it("an address that names this binding's network is sent without it; another network's is refused and nothing is recorded", async () => {
+    const { call } = await connect();
+    const crossing = await call("rig_network_request", { ...request, peer: `${PEER}@net0other1` });
+    expect(crossing.error).toBe(true);
+    expect(crossing.data.code).toBe("crossing_networks");
+    expect(crossing.text).toContain("crossing networks isn't supported yet");
+    expect(queue.getById(request.requestId)).toBeNull();
+    const own = await call("rig_network_request", { ...request, peer: `${PEER}@${NETWORK}` });
+    expect(own.error).toBe(false);
+    expect(own.data).toMatchObject({ state: "sent", peer: PEER });
+    expect(destinations).toEqual([PEER_CONNECTION]);
+  });
+
+  it("a binding still waiting for the hub's ids sends nothing and records nothing", async () => {
+    db.prepare("UPDATE network_bindings SET connection_id = NULL, network_id = NULL WHERE id = ?").run(binding.id);
+    const { call } = await connect();
+    const waiting = await call("rig_network_request", request);
+    expect(waiting.error).toBe(true);
+    expect(waiting.data.code).toBe("binding_waiting");
+    expect(waiting.text).toContain("still waiting for the hub's ids");
+    expect(queue.getById(request.requestId)).toBeNull();
+    expect(creates).toBe(0);
+  });
+
+  // rig_queue_create to an agent's address at a location no host here has goes to the network as a request. Red before:
+  // nothing in the result said that localQitemId is this machine's own request item rather than a row addressed to the peer.
+  it("rig_queue_create to an agent on the network returns the network request, its local item the request's for the hub item", async () => {
+    const { call } = await connect();
+    const sent = await call("rig_queue_create", { qitemId: "qitem-mcp-queue", destination: PEER, body: "Review the release notes" });
+    expect(sent.error, sent.text).toBe(false);
+    expect(sent.data).toMatchObject({ localQitemId: "qitem-mcp-queue", state: "sent", network: { bindingId: binding.id, networkId: NETWORK, address: PEER } });
+    expect(sent.data.followUp).toBe(`This went to the network as a request, so no row here is addressed to ${PEER}. localQitemId (qitem-mcp-queue) is this `
+      + `machine's own request item, for the hub's item ${sent.data.hubQitemId}: read its actual disposition, result and closing note with rig_queue_show and qitemId qitem-mcp-queue.`);
+    expect(destinations).toEqual([PEER_CONNECTION]);
+    expect(queue.getById("qitem-mcp-queue")).toMatchObject({ sourceSession: SEAT, destinationSession: "daemon@kernel", state: "blocked" });
+  });
+
+  // The same create again after the peer's answer closed its request item: the daemon says it has closed, and the result's
+  // follow-up says where to read it without calling it parked.
+  it("rig_queue_create retried after its network request closed: the follow-up doesn't say it's still parked", async () => {
+    const { call } = await connect();
+    const args = { qitemId: "qitem-mcp-queue-again", destination: PEER, body: "Review the release notes" };
+    const sent = await call("rig_queue_create", args);
+    expect(sent.error, sent.text).toBe(false);
+    Object.assign(items.get(sent.data.hubQitemId)!, { state: "done", resolution: "The release notes are accurate.", closureReason: "no-follow-on" });
+    await reconcileNetworkRequests({ db, queueRepo: queue, bindings, home }, binding, hub);
+    expect(queue.getById("qitem-mcp-queue-again")?.state).toBe("done");
+    const again = await call("rig_queue_create", args);
+    expect(again.error, again.text).toBe(false);
+    expect(again.data).toMatchObject({ localQitemId: "qitem-mcp-queue-again", state: "sent" });
+    expect(again.data.message).toContain("It has closed");
+    // Red before: "parked on the hub's item ... until its answer closes it", beside a message saying it has closed.
+    expect(again.data.followUp).not.toContain("until its answer closes it");
+    expect(again.data.followUp).toContain("read its actual disposition, result and closing note with rig_queue_show and qitemId qitem-mcp-queue-again.");
+    expect(creates).toBe(1);
+  });
+
+  // A seat-configured conversation's create carries returnRoute "auto" on its own; a network request carries no return
+  // route, so the work is delivered without it and the answer says so. Red before: refused as network_create_options, an
+  // option the caller never set, and nothing was sent. (The delivery is the daemon's queue route; this is its MCP path.)
+  it("rig_queue_create from a seat-configured conversation to an agent on the network is delivered, and says its return route wasn't carried", async () => {
+    const { call } = await connect({ conversationKey: () => "codex:network-test" });
+    const sent = await call("rig_queue_create", { qitemId: "qitem-mcp-queue-route", destination: PEER, body: "Review the release notes" });
+    expect(sent.error, sent.text).toBe(false);
+    expect(sent.data).toMatchObject({ localQitemId: "qitem-mcp-queue-route", state: "sent" });
+    expect(sent.data.returnRouteNotCarried).toEqual(expect.any(String));
+    expect(creates).toBe(1);
+    expect(destinations).toEqual([PEER_CONNECTION]);
+  });
+
+  // A create the hub refused answers 201 with state refused: that's an error to the caller, never a created task. Red
+  // before: it read as success (isError false).
+  it("rig_queue_create to an agent on the network that the hub refuses is an error, with the hub's words and a code", async () => {
+    const { call } = await connect();
+    hubRefusal = new HubError("refused", "Target is outside this connection's scope.", "out_of_scope");
+    const refused = await call("rig_queue_create", { qitemId: "qitem-mcp-queue-refused", destination: PEER, body: "Review the release notes" });
+    expect(refused.error).toBe(true);
+    expect(refused.data.code).toBe("network_request_refused");
+    expect(refused.text).toContain("Target is outside this connection's scope.");
+    expect(JSON.parse(refused.text)).toMatchObject({ state: "refused", localQitemId: "qitem-mcp-queue-refused",
+      followUp: expect.stringContaining("is this machine's own request item, which records the hub's refusal") });
+    expect(queue.getById("qitem-mcp-queue-refused")?.state).toBe("failed");
   });
 
   it("keeps a transport failure uncertain and tells the caller to read and retry the same id", async () => {

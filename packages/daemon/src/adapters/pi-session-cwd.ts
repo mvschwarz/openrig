@@ -25,7 +25,7 @@ function realpathOrNull(path: string): string | null {
 
 function isInside(child: string, parent: string): boolean {
   const rel = nodePath.relative(parent, child);
-  return rel !== "" && !rel.startsWith("..") && !nodePath.isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel);
 }
 
 /** Align a resumed session file's recorded folder with the seat's folder. Never throws: a file it cannot read or

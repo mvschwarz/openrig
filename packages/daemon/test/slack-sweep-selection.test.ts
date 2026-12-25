@@ -3,8 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeQueuePorts, seedBacklogAsHistory } from "../src/domain/gateway/slack/queue-access.js";
@@ -12,6 +10,7 @@ import { SlackOutboundDriver } from "../src/domain/gateway/slack/outbound-driver
 import { buildOutboundMessage } from "../src/domain/gateway/slack/message.js";
 import { SeenStore } from "../src/domain/gateway/slack/state-store.js";
 import { DispatchBuffer } from "../src/domain/gateway/dispatch-buffer.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const registry = { ok: true as const, entities: [{ entityId: "human-owner", class: "human" as const,
   displayName: "Owner", address: "human-owner@external",
@@ -25,7 +24,7 @@ describe("Slack sweep selection", () => {
   let serial: number;
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "slack-selection-"));
-    db = createDb(); migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => registry });
     serial = 0;
   });
@@ -77,11 +76,11 @@ describe("Slack sweep selection", () => {
   it("builds full views only after exact episode receipts and absent notifications are excluded", async () => {
     row("ordinary"); row("posted"); receipt("posted", notify("posted"));
     row("fresh"); const old = notify("fresh"); receipt("fresh", old); const current = notify("fresh");
-    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
+    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getByIds");
     const selected = await ports().listHumanAlerts({});
     expect(selected.map(q => q.notificationKey)).toEqual([current]);
     // One full row read, for the fresh episode only. It skips the waiting projection, which an alert doesn't use.
-    expect(get.mock.calls).toEqual([["fresh", { waiting: false }]]);
+    expect(get.mock.calls).toEqual([[["fresh"], { waiting: false }]]);
     expect(waiting).not.toHaveBeenCalled();
   });
 
@@ -123,8 +122,9 @@ describe("Slack sweep selection", () => {
 
   it.each(["missing", "inactive"])("never returns a %s survivor", async (mode) => {
     row("changed"); notify("changed");
-    const get = repo.getById.bind(repo);
-    vi.spyOn(repo, "getById").mockImplementation(id => mode === "missing" ? null : { ...get(id)!, state: "done" });
+    const get = repo.getByIds.bind(repo);
+    vi.spyOn(repo, "getByIds").mockImplementation((ids, opts) => new Map(mode === "missing" ? []
+      : [...get(ids, opts)].map(([id, item]) => [id, { ...item, state: "done" as const }])));
     expect(await ports().listHumanAlerts({})).toEqual([]);
   });
 
@@ -132,7 +132,7 @@ describe("Slack sweep selection", () => {
     row("unreadable"); notify("unreadable");
     const fail = () => { throw new Error("fixture read unavailable"); };
     if (where === "selection") vi.spyOn(db, "prepare").mockImplementation(fail);
-    if (where === "row") vi.spyOn(repo, "getById").mockImplementation(fail);
+    if (where === "row") vi.spyOn(repo, "getByIds").mockImplementation(fail);
     await expect(ports().listHumanAlerts({})).rejects.toThrow("fixture read unavailable");
   });
 
@@ -170,6 +170,49 @@ describe("Slack sweep selection", () => {
     try { expect((await next.sweepOnce()).dispatched).toEqual([]); expect(dispatch).toHaveBeenCalledTimes(2); }
     finally { next.stop(); }
     expect(repo.transitionLog.hasOwnerNotificationReceipt("retry", key)).toBe(false);
+  });
+
+  it("a scheduled sweep whose alert read fails is logged, leaves no unhandled rejection, and the next sweep dispatches the alert", async () => {
+    row("later"); const key = notify("later");
+    const seen = new SeenStore(join(home, "seen"));
+    const dispatch = vi.fn((..._args: unknown[]) => ({ ok: true as const, decisionId: "d" }));
+    const logs: string[] = [];
+    const driver = new SlackOutboundDriver({ home, queue: ports(), seen, filter: {}, dispatch, intervalMs: 1000, log: (m) => logs.push(m) });
+    // The production alert read fails once, before the sweep's dispatch catch, as a locked database would.
+    const prepare = db.prepare.bind(db);
+    let failures = 0;
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (failures === 0 && sql.includes("WITH active_ids")) {
+        failures++;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return prepare(sql);
+    }) as typeof db.prepare);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      driver.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(failures).toBe(1);
+      expect(logs).toEqual(["outbound sweep failed: database is locked"]);
+      expect(unhandled).toEqual([]);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch.mock.calls[0]?.[2]).toMatchObject({ qitemId: "later", notificationKey: key });
+      // Dispatched once: in flight now, so the sweep after it doesn't make a second decision.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(logs).toEqual(["outbound sweep failed: database is locked"]);
+    } finally {
+      driver.stop();
+      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("#1013 — a gate parked on a human sweeps with state + gate tag, and its payload renders the question, not the packet", async () => {

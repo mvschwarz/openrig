@@ -13,6 +13,7 @@ type Load = () => Promise<Command>;
 
 /** Each top-level command by its name, in createProgram()'s order (a test keeps them equal). */
 export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>([
+  ["resource", async () => (await import("./commands/resource.js")).resourceCommand()],
   ["start", async () => (await import("./commands/start.js")).startCommand()],
   ["daemon", async () => (await import("./commands/daemon.js")).daemonCommand()],
   ["status", async () => (await import("./commands/status.js")).statusCommand()],
@@ -21,6 +22,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["crash-cart", async () => (await import("./commands/crash-cart.js")).crashCartCommand()],
   ["gateway", async () => (await import("./commands/gateway.js")).gatewayCommand()],
   ["parked", async () => (await import("./commands/parked.js")).parkedCommand()],
+  ["studio", async () => (await import("./commands/studio.js")).studioCommand()],
   ["export", async () => (await import("./commands/export.js")).exportCommand()],
   ["import", async () => (await import("./commands/import.js")).importCommand()],
   ["ui", async () => (await import("./commands/ui.js")).uiCommand()],
@@ -38,6 +40,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["archive", async () => (await import("./commands/archive.js")).archiveCommand()],
   ["unarchive", async () => (await import("./commands/unarchive.js")).unarchiveCommand()],
   ["host", async () => (await import("./commands/host.js")).hostCommand()],
+  ["claude-context-collector", async () => (await import("./commands/claude-context-collector.js")).claudeContextCollectorCommand()],
   ["ps", async () => (await import("./commands/ps.js")).psCommand()],
   ["roster", async () => (await import("./commands/roster.js")).rosterCommand()],
   ["mcp", async () => (await import("./commands/mcp.js")).mcpCommand()],
@@ -99,6 +102,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["restore-packet", async () => (await import("./commands/restore-packet.js")).restorePacketCommand()],
   ["compact-plan", async () => (await import("./commands/compact-plan.js")).compactPlanCommand()],
   ["compact", async () => (await import("./commands/compact.js")).compactCommand()],
+  ["compaction-packets", async () => (await import("./commands/compaction-packets.js")).compactionPacketsCommand()],
   ["heartbeat", async () => (await import("./commands/heartbeat.js")).heartbeatCommand()],
   ["seat", async () => (await import("./commands/seat.js")).seatCommand()],
   ["handover", async () => (await import("./commands/seat.js")).handoverCommand()],

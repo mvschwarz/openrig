@@ -1,3 +1,9 @@
+import { html } from "hono/html";
+import { studioEntryLocation } from "./domain/studio-startup.js";
+import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
+import { bodyLimit } from "hono/body-limit";
+import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
 import { hookBridgeRoutes } from "./routes/hook-bridge.js";
 import type { RunnerChannel } from "./domain/runner-channel.js";
 import { CoreAppJob } from "./domain/core-app-job.js";
@@ -67,6 +73,7 @@ import type { RigTeardownOrchestrator } from "./domain/rig-teardown.js";
 import { upRoutes } from "./routes/up.js";
 import { infoRoutes } from "./routes/info.js";
 import { downRoutes } from "./routes/down.js";
+import { routingDependenciesRoutes } from "./routes/routing-dependencies.js";
 import { kernelStatusRoutes } from "./routes/kernel-status.js";
 import { startupRoutes } from "./routes/startup.js";
 import type { TranscriptStore } from "./domain/transcript-store.js";
@@ -95,7 +102,9 @@ import type { SkillLibraryDiscoveryService } from "./domain/skill-library-discov
 import { configRoutes } from "./routes/config.js";
 import { hostsRoutes } from "./routes/hosts.js";
 import { networkRoutes } from "./routes/network.js";
+import { networkMessagesRoutes } from "./routes/network-messages.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { contextPacksRoutes } from "./routes/context-packs.js";
@@ -135,7 +144,12 @@ import { telemetryRoutes } from "./routes/telemetry.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
 import { registerTerminalWs } from "./routes/terminal-ws.js";
+import { closeWebSocketServer } from "./daemon-shutdown.js";
 import { createNodeWebSocket } from "@hono/node-ws";
+import { ReverseChannelHub, reverseChannelContext, registerReverseChannelRoute } from "./domain/hosts/reverse-channel.js";
+import { ReverseAttempts, registerAttemptRoutes } from "./domain/hosts/reverse-attempt.js";
+import { createLinkToken, HomeDialer, reverseEntrance } from "./domain/hosts/home-dialer.js";
+import { authBearerTokenMiddleware } from "./middleware/auth-bearer-token.js";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -162,6 +176,23 @@ import { seatRoutes } from "./routes/seat.js";
 import { createRouteTimingMiddleware } from "./domain/route-timing-recorder.js";
 import { browserBoundary, type BrowserBoundaryOptions } from "./middleware/browser-boundary.js";
 
+/**
+ * A browser-boundary allowlist, read once as the server is made: the environment variable whenever it is set (even to "", which
+ * clears it), otherwise the saved daemon.allowed_* setting. A change to either applies at the next daemon start.
+ */
+export function bootAllowList(envName: string, key: "daemon.allowed_hosts" | "daemon.allowed_origins",
+  store?: { resolveOne(key: "daemon.allowed_hosts" | "daemon.allowed_origins"): { value: unknown } }): string | undefined {
+  if (process.env[envName] !== undefined) return process.env[envName];
+  try {
+    const v = store?.resolveOne(key).value;
+    return typeof v === "string" && v ? v : undefined;
+  } catch (error) {
+    // Said once at start: without it a name the saved list allows would be refused as untrusted with nothing to explain why.
+    console.warn(`[openrig] ${key} couldn't be read (${error instanceof Error ? error.message : String(error)}); starting without its saved list`);
+    return undefined;
+  }
+}
+
 export interface AppDeps {
   runnerChannel?: RunnerChannel;
   environmentDriver?: EnvironmentDriver;
@@ -172,6 +203,12 @@ export interface AppDeps {
   proofSourceWatch?: import("./domain/proof/source-watch.js").ProofSourceWatch;
   /** S20 — effective bind plan for the health surface (absent = legacy body). */
   bindPlan?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean; ignoredRoutingHost?: string };
+  /** Main daemon HTTP sockets actually bound, independent of the startup bind plan. */
+  boundListeners?: () => Array<{ address: string; port: number }>;
+  /** The machine's side of a reverse link: dials its home once this daemon listens (index.ts starts it). Set by createApp. */
+  homeDialer?: HomeDialer;
+  /** How the stuck sweep's check of `host:` blockers reaches other hosts, reverse hosts included. Set by createApp. */
+  remoteHostReads?: import("./domain/remote-blocker.js").RemoteHostReads;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -256,6 +293,8 @@ export interface AppDeps {
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
   classifierLeaseManager?: ClassifierLeaseManager;
+  /** What OpenRig wrote to a Codex config, for the person's conversation's next handover or close (routes/queue.ts). */
+  codexConfigChanges?: import("./domain/codex-config-changes.js").CodexConfigChanges;
   /** 0.6.0 S02 P1: durable classification attempt ledger. */
   classificationAttemptLedger?: ClassificationAttemptLedger;
   viewProjector?: ViewProjector;
@@ -268,8 +307,12 @@ export interface AppDeps {
   keepAliveSupervisor?: import("./domain/keep-alive-supervisor.js").KeepAliveSupervisor;
   /** The outbound network connector (`rig network`); started after the listener binds. */
   networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
+  /** The fleet inventory export to enrolled accounts; made after the app (it reads this daemon's routes), started with the
+   *  connector. */
+  fleetInventory?: import("./domain/network/fleet-inventory.js").FleetInventoryExporter;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
+  savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
   /** S10 — the in-daemon gateway subsystem (amended M1 §3: in-process, no second deployable).
    *  Optional so test harnesses constructing AppDeps directly need not provide one; the health
    *  route reports honestly when absent. */
@@ -323,6 +366,8 @@ export interface AppDeps {
   filesAllowlist?: import("./domain/files/path-safety.js").AllowlistRoot[];
   /** UI Enhancement Pack v0 — atomic write service (item 4). */
   fileWriteService?: import("./domain/files/file-write-service.js").FileWriteService | null;
+  /** The local Studio Files service (`files.studio_socket`): the roots it serves are saved and versioned through it. */
+  studioFiles?: import("./domain/files/studio-files.js").StudioFilesClient | null;
   /** UI Enhancement Pack v0 — workspace PROGRESS.md indexer (item 1B). */
   progressIndexer?: import("./domain/progress/progress-indexer.js").ProgressIndexer;
   /** Operator Surface Reconciliation v0 — steering composer (item 1). */
@@ -339,6 +384,20 @@ export interface AppDeps {
   enableNodeWebSocket?: boolean;
   /** `ui.enabled`: serve the web UI pages and assets. Off unless true; terminal API routes are independent. */
   webUiEnabled?: boolean;
+  /** Managed local Studio is a separate browser origin; API routes stay on this daemon. */
+  studioEntry?: { state: "starting" | "ready" | "failed" | "stopping"; url?: string; notice?: string; reason?: string; command?: string;
+    /** Ready only: the running UI's loopback address, which a sign-in door forwards to; `url` stays where a person opens Studio. */
+    upstream?: string;
+    /** Ready only: "door" when a sign-in door's settings composed it (studio.environment_file), else "local"; and the launched Apps version. */
+    mode?: "local" | "door"; apps?: { version: string | null } };
+  /** The key this daemon gave its Studio at start (studio-local-composition.ts daemonKey): an agent's drive, focus and annotations go
+   *  to Studio with it. Absent: none are carried. */
+  studioDaemonKey?: string;
+  /** What Core last learned about the owner's Tailscale Serve config for Studio (studio-origins.ts serveWatch); health shows it. */
+  studioServeConfig?: () => ServeConfigState | undefined;
+  /** Addresses already used by the running Studio; health exposes only its UI, never preview slots. */
+  studioServed?: () => ServedOrigins;
+  disableStudioExtension?: (kind: "app" | "provider", id: string) => Promise<{ archived: string; ready: boolean; url?: string }>;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
   selfNameDiscovery?: () => Promise<string[]>;
@@ -422,6 +481,11 @@ export interface AppDeps {
    * evidence (loop lag / last-tick age / utilization / healthy verdict).
    */
   eventLoopMonitor?: import("./domain/event-loop-monitor.js").EventLoopMonitor;
+  /** The host's CPU sampler and the home and database paths `GET /api/ps/resources` measures. Constructed in startup.ts;
+   *  absent in direct-construction test harnesses, where the route leaves its host figures out. */
+  hostResources?: import("./domain/host-resources.js").HostResources;
+  /** Bound HTTP is not startup-ready until native lifecycle control is published. */
+  startupReady?: () => boolean;
   /**
    * OPR.0.4.3.21 — request-duration recorder for the expensive topology
    * routes. Optional (same rationale). When present, one timing middleware is
@@ -456,6 +520,15 @@ function resolveDefaultUiDistDir(): string {
 
 export const WEB_UI_OFF_MESSAGE =
   "The OpenRig web UI is off. To turn it on, run `rig config set ui.enabled true`, then stop and start the daemon (`rig daemon stop`, `rig daemon start`).\n";
+
+/** The answer to another computer asking for the classic UI, which is served only on loopback at this address. */
+export function classicUiLocalOnlyMessage(port: string | number): string {
+  return `The classic UI is available only on this computer: open http://127.0.0.1:${port}/classic/ there.\n`;
+}
+
+/** The answer to another computer asking for any other page: no web UI is served to it here. */
+export const WEB_UI_NOT_SERVED_HERE_MESSAGE =
+  "OpenRig's web UI isn't served on this address. Open Studio from this computer, or through your Tailscale Serve address.\n";
 
 function safeResolveUiPath(uiDistDir: string, requestPath: string): string | null {
   const relativePath = requestPath.replace(/^\/+/, "") || "index.html";
@@ -500,6 +573,8 @@ export function createGuestActivityApp(deps: AppDeps): Hono {
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("rigRepo" as never, deps.rigRepo);
     c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
     await next();
   });
   app.route("/api/activity", guestActivityRoutes);
@@ -641,6 +716,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("rigExpansionService" as never, deps.rigExpansionService);
     c.set("rigLifecycleService" as never, deps.rigLifecycleService);
     c.set("psProjectionService" as never, deps.psProjectionService);
+    c.set("hostResources" as never, deps.hostResources);
     c.set("upRouter" as never, deps.upRouter);
     c.set("teardownOrchestrator" as never, deps.teardownOrchestrator);
     c.set("podInstantiator" as never, deps.podInstantiator);
@@ -653,6 +729,8 @@ export function createApp(deps: AppDeps): Hono {
     c.set("wakeResolveService" as never, deps.wakeResolveService);
     c.set("chatRepo" as never, deps.chatRepo);
     c.set("streamStore" as never, deps.streamStore);
+    // Studio's address while it's ready: a seat's permission ask then points to the prompt's card in Needs you.
+    c.set("studioUrl" as never, () => deps.studioEntry?.state === "ready" ? deps.studioEntry.url : undefined);
     c.set("queueRepo" as never, deps.queueRepo);
     c.set("inboxHandler" as never, deps.inboxHandler);
     c.set("outboxHandler" as never, deps.outboxHandler);
@@ -660,6 +738,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
     c.set("classifierLeaseManager" as never, deps.classifierLeaseManager);
+    c.set("codexConfigChanges" as never, deps.codexConfigChanges);
     c.set("classificationAttemptLedger" as never, deps.classificationAttemptLedger);
     c.set("viewProjector" as never, deps.viewProjector);
     c.set("watchdogJobsRepo" as never, deps.watchdogJobsRepo);
@@ -667,6 +746,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("watchdogPolicyEngine" as never, deps.watchdogPolicyEngine);
     c.set("watchdogScheduler" as never, deps.watchdogScheduler);
     c.set("networkConnector" as never, deps.networkConnector);
+    c.set("fleetInventory" as never, deps.fleetInventory);
     c.set("workflowRuntime" as never, deps.workflowRuntime);
     c.set("workflowBuiltinSpecsDir" as never, deps.workflowBuiltinSpecsDir);
     c.set("workflowsFolderDir" as never, deps.workflowsFolderDir);
@@ -684,6 +764,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("settingsStore" as never, deps.settingsStore);
     c.set("previewRateLimiter" as never, deps.previewRateLimiter);
     c.set("fileWriteService" as never, deps.fileWriteService);
+    c.set("studioFiles" as never, deps.studioFiles);
     c.set("progressIndexer" as never, deps.progressIndexer);
     c.set("steeringComposer" as never, deps.steeringComposer);
     c.set("missionControlAuditBrowse" as never, deps.missionControlAuditBrowse);
@@ -716,6 +797,7 @@ export function createApp(deps: AppDeps): Hono {
     // hasAssignedWork via attachTerminalActivityAndWork.
     c.set("seatActivityService" as never, deps.seatActivityService);
     c.set("seatStructuralActivityService" as never, deps.seatStructuralActivityService);
+    c.set("seatIdentityReconciler" as never, deps.seatIdentityReconciler);
     c.set("activityHookToken" as never, deps.activityHookToken);
     c.set("hookBridge" as never, deps.hookBridge);
     c.set("serviceOrchestrator" as never, deps.serviceOrchestrator);
@@ -749,13 +831,44 @@ export function createApp(deps: AppDeps): Hono {
     app.use("*", createMutationTraceMiddleware(deps.mutationTrace));
   }
 
+  // The reverse channel: a machine with no route in dials this home and holds one WebSocket; its `transport: reverse` entry is
+  // served over that channel through the same fetch, registry and socket seams every remote path reads (domain/hosts/reverse-channel.ts).
+  // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
+  const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
+  if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+  // The stuck sweep reads other hosts outside any request: the same registry and fetch the requests get above.
+  deps.remoteHostReads = reverseHub
+    ? { loadRegistry: reverseHub.registryVia(loadHostRegistry), fetchImpl: reverseHub.fetchVia(undefined) }
+    : { loadRegistry: loadHostRegistry };
+  // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.
+  // Behind a sign-in door (OPENRIG_REVERSE_ENTRANCE), frames from the home go to the door's daemon listener, never this daemon's own.
+  const entrance = reverseEntrance(process.env.OPENRIG_REVERSE_ENTRANCE);
+  const ownListener = (): string | null => {
+    const l = deps.boundListeners?.()[0];
+    if (!l) return null;
+    const host = l.address === "0.0.0.0" || l.address === "::" ? "127.0.0.1" : l.address.includes(":") ? `[${l.address}]` : l.address;
+    return `http://${host}:${l.port}`;
+  };
+  // The link's token: the environment's operator token, else a private file the first link makes, read live by pairing and the
+  // dialer. The routes' bearer checks below keep the environment's token only, so making the file changes nobody's access.
+  const linkToken = createLinkToken(deps.missionControlBearerToken ?? null);
+  const homeDialer = deps.homeDialer ?? new HomeDialer({
+    token: () => linkToken.current(),
+    localProblem: () => (entrance.kind === "invalid" ? entrance.why : null),
+    localUrl: () => (entrance.kind === "door" ? entrance.url : entrance.kind === "invalid" ? null : ownListener()),
+    // A link attempt's pairing requests go to this daemon itself: before pairing the home holds no pass for this machine's door.
+    ownUrl: ownListener,
+    log: (line) => console.log(line),
+  });
+  deps.homeDialer = homeDialer;
+
   // Browser boundary: target name and browser Origin, checked once per /api request
   // (WebSocket upgrades included), before the remote read-through and every route.
   app.use("/api/*", browserBoundary({
     webUiEnabled: deps.webUiEnabled === true,
     bearerTokens: [deps.terminalBearerToken, deps.missionControlBearerToken],
-    allowedOrigins: process.env.OPENRIG_ALLOWED_ORIGINS,
-    allowedHosts: process.env.OPENRIG_ALLOWED_HOSTS,
+    allowedOrigins: bootAllowList("OPENRIG_ALLOWED_ORIGINS", "daemon.allowed_origins", deps.settingsStore),
+    allowedHosts: bootAllowList("OPENRIG_ALLOWED_HOSTS", "daemon.allowed_hosts", deps.settingsStore),
     discoverSelfNames: deps.selfNameDiscovery,
     onDecision: deps.browserBoundaryObserver,
   }));
@@ -769,6 +882,7 @@ export function createApp(deps: AppDeps): Hono {
   app.use("/api/*", hostReadThrough());
 
   app.get("/healthz", (c) => {
+    if (deps.startupReady?.() === false) return c.json({ status: "starting", pid: process.pid }, 503);
     // OPR.0.4.3.21 — enrich the health surface with event-loop wedge evidence
     // when the monitor is wired. Process identity is additive with or without the monitor.
     // OPR.0.4.4.11 FR-7 — a STAMPED build additionally carries
@@ -802,9 +916,12 @@ export function createApp(deps: AppDeps): Hono {
       ? { slowOperations: deps.slowOpRecorder.snapshot() }
       : {};
     // S20 — bind provenance on the health surface (ADDITIVE; absent = legacy body):
-    // adoption gates derive the REQUIRED listener set from this and then prove each
-    // host by probing it — binding evidence, never config echo.
-    const bind = deps.bindPlan ? { bind: deps.bindPlan } : {};
+    // adoption gates derive the REQUIRED listener set from the plan. Bound sockets
+    // are separate evidence, and do not imply reachability from another machine.
+    const bind = {
+      ...(deps.bindPlan ? { bind: deps.bindPlan } : {}),
+      ...(deps.boundListeners ? { listeners: deps.boundListeners() } : {}),
+    };
     // S02 — quiet is cheap but observable: the standing stuck sweep's heartbeat rides
     // healthz (ADDITIVE; absent = legacy body), so a clean sweep needs no row and a
     // failing sweep is loud without one.
@@ -828,8 +945,12 @@ export function createApp(deps: AppDeps): Hono {
         return { backgroundWorkUnavailable: true };
       }
     })();
+    const serveConfig = deps.studioServeConfig?.();
+    const served = deps.studioEntry?.state === "ready" ? deps.studioServed?.() : undefined;
+    const studio = deps.studioEntry ? { studio: { ...deps.studioEntry, ...(serveConfig ? { serveConfig } : {}),
+      ...(served ? { served: { origins: served.origins, publicOrigins: served.publicOrigins } } : {}) } } : {};
     if (!monitor) {
-      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork });
+      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork, ...studio });
     }
     const eventLoop = monitor.snapshot();
     return c.json({
@@ -845,10 +966,76 @@ export function createApp(deps: AppDeps): Hono {
       ...wakeLadder,
       ...backgroundWork,
       ...terminals,
+      ...studio,
     });
   });
 
   app.route("/api/rigs", rigsRoutes);
+  // An agent drives, focuses and annotates this machine's apps (rig studio drive|focus|annotate), as the seat its transport header names,
+  // gated as a seat's queue writes are: an agent's seat never holds the operator bearer (the daemon strips it from the seats' environment),
+  // so this takes none. It's carried to Studio's agent-write path with the key Studio was given at start; Studio checks the seat is live
+  // and the app is registered, sets `by` to the seat, and hands the contract's own body to the app's runtime.
+  // An agent's request is read only up to what Studio's agent-write takes (256 KiB), so a larger one is refused here, before the shared
+  // daemon holds it; Studio refuses it too, so nothing that works is refused.
+  const STUDIO_AGENT_BODY_MAX = 256 * 1024;   // Studio's agent-write readBody cap
+  app.on(["GET", "POST"], "/api/studio/apps/:app/:verb", bodyLimit({ maxSize: STUDIO_AGENT_BODY_MAX,
+    onError: (c) => c.json({ ok: false, why: "That's too large for an app's request (over 256 KB). Nothing was sent." }, 413) }), async c => {
+      // A browser page never acts as an agent, even one at this daemon's own address: browsers send an Origin or Sec-Fetch-Site
+      // (a same-origin GET too); the CLI's request carries neither.
+      if (c.req.header("origin") !== undefined || c.req.header("sec-fetch-site") !== undefined) {
+        return c.json({ ok: false, why: "Run rig studio from an agent's seat: a browser page can't act as an agent." }, 403);
+      }
+      const { app: appId, verb } = c.req.param();
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations"].includes(verb)) {
+        return c.json({ ok: false, why: "Use an app's id and drive, focus or annotations." }, 400);
+      }
+      const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
+      if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
+      const entry = deps.studioEntry;
+      const studio = entry?.state === "ready" ? (entry.upstream ?? entry.url) : undefined;
+      if (!studio || !deps.studioDaemonKey) return c.json({ ok: false, why: "This machine's Studio isn't running." }, 503);
+      const query = new URL(c.req.url).search;
+      // The body first (bounded above; the limit's own refusal passes through to it), so the custody check sits next to the forward.
+      let body: string | undefined;
+      if (c.req.method === "POST") {
+        try { body = await c.req.text(); }
+        catch (error) {
+          if ((error as Error)?.name === "BodyLimitError") throw error;
+          return c.json({ ok: false, why: "The request didn't arrive whole. Nothing was sent." }, 400);
+        }
+      }
+      // A runtime switch's retired predecessor, or its staged successor before commit, doesn't act as the seat here either (as queue writes).
+      const custody = runtimeSwitchCustodyRefusal(deps.rigRepo.db, canonicalSenderSession(seat), c.req.header(OCCUPANT_GENERATION_HEADER));
+      if (custody) return c.json({ ...custody.body, why: custody.body.message }, custody.status);   // rig studio prints `why`
+      try {
+        const res = await fetch(`${studio.replace(/\/+$/, "")}/api/studio/agent-write/${appId}/${verb}${query}`, {
+          method: c.req.method,
+          headers: { "content-type": "application/json", "x-openrig-daemon-key": deps.studioDaemonKey, "x-openrig-session": canonicalSenderSession(seat) },
+          ...(body !== undefined ? { body } : {}),
+          signal: AbortSignal.timeout(15_000),
+        });
+        return new Response(await res.text(), { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json" } });
+      } catch {
+        return c.json({ ok: false, why: "This machine's Studio didn't answer." }, 502);
+      }
+    });
+  app.post("/api/studio/extensions/:kind/:id/disable",
+    authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }), async c => {
+      const { kind, id } = c.req.param();
+      // The route accepts one extension name, never a path outside its workspace.
+      if ((kind !== "app" && kind !== "provider") || !id || id === "." || id === ".." || /[\\/\0]/.test(id)) {
+        return c.json({ error: "invalid_extension", message: "Use an app or provider and its extension name." }, 400);
+      }
+      if (!deps.disableStudioExtension) return c.json({ error: "studio_not_configured", message: "Managed Studio is not configured on this daemon." }, 503);
+      try { return c.json(await deps.disableStudioExtension(kind, id)); }
+      catch (error) {
+        const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+        return c.json({ error: "studio_extension_recovery_failed",
+          message: missing ? `This Studio has no ${kind} extension named "${id}".` : error instanceof Error ? error.message : String(error) },
+          missing ? 404 : 500);
+      }
+    });
+
   app.route("/api/rigs/:rigId/delivery-drain", rigDeliveryDrainRoutes);
   app.get("/api/operations/capabilities", (c) => c.json({ contract: OPERATION_CONTRACT, kinds: OPERATION_KINDS }));
   app.get("/api/team-operations/capabilities", (c) => c.json(teamOperationsCapabilities()));
@@ -881,6 +1068,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/up", upRoutes);
   app.route("/api/info", infoRoutes());
   app.route("/api/down", downRoutes);
+  app.route("/api/routing-dependencies", routingDependenciesRoutes);
   app.route("/api/kernel", kernelStatusRoutes);
   app.route("/api/startup", startupRoutes);
   app.route("/api/transcripts", transcriptRoutes());
@@ -895,8 +1083,17 @@ export function createApp(deps: AppDeps): Hono {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
-    registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
+    const closeTerminalSessions = registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
+    if (reverseHub) {
+      registerReverseChannelRoute(app, ws.upgradeWebSocket as never, reverseHub);
+      // Pairing a machine that can't be reached: the owner's attempts (operator bearer) and the machine's attempt connection.
+      registerAttemptRoutes(app, ws.upgradeWebSocket as never, reverseHub, new ReverseAttempts(reverseHub),
+        authBearerTokenMiddleware({ expectedToken: deps.missionControlBearerToken ?? null }) as never,
+        { dialUrl: () => process.env.OPENRIG_REVERSE_DIAL_URL?.trim() || null });
+    }
+    // Shutdown's connections phase closes these clients; the terminals' cleanup is awaited before tmux control closes.
+    _lastWebSocketShutdown = { closeWebSocketConnections: () => closeWebSocketServer(ws.wss), closeTerminalSessions };
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -921,7 +1118,7 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/hook-bridge", hookBridgeRoutes);
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
-  app.route("/api/queue", queueRoutes());
+  app.route("/api/queue", queueRoutes({ operatorToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
     bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
@@ -943,10 +1140,12 @@ export function createApp(deps: AppDeps): Hono {
   // are deliberately open (pre-token bootstrap).
   app.route(
     "/api/hosts",
-    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null }),
+    hostsRoutes({ bearerToken: deps.missionControlBearerToken ?? null, linkToken, reverseHub, homeDialer }),
   );
   // A selected local seat's connections to a remote hub (`rig network`): bindings, status and disconnect. Its writes carry
   // a participant's token, so they take the same operator-bearer posture as the hosts routes.
+  // One network agent's direct messages, read through an enrolled account for Studio's view of that agent.
+  app.route("/api/network/messages", networkMessagesRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/network", networkRoutes({ bearerToken: deps.missionControlBearerToken ?? null }));
   // Slice Story View v0 — slice indexer + per-tab payload routes.
   app.route("/api/slices", slicesRoutes());
@@ -1003,8 +1202,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   const uiDistDir = deps.uiDistDir ?? resolveDefaultUiDistDir();
-  const uiIndexPath = nodePath.join(uiDistDir, "index.html");
+  const uiIndexPath = nodePath.resolve(uiDistDir, "index.html");
   const hasUiBundle = !!uiDistDir && fs.existsSync(uiIndexPath);
+  let studioNoticeShown: AppDeps["studioEntry"];
 
   app.get("*", (c) => {
     const requestPath = c.req.path;
@@ -1018,37 +1218,89 @@ export function createApp(deps: AppDeps): Hono {
       return c.text(WEB_UI_OFF_MESSAGE, 404);
     }
 
-    if (!hasUiBundle) {
-      return c.notFound();
+    // Whether this computer asked: the request's TCP peer, never its Host header, which the client writes. A local proxy
+    // relaying someone else's request adds a forwarding header, so it isn't this computer. Nor is an in-process request,
+    // which has no socket.
+    const socket = (c.env as { incoming?: { socket?: { remoteAddress?: string; localPort?: number } } } | undefined)?.incoming?.socket;
+    const thisComputer = fromThisComputer(c);
+    const { search, port } = new URL(c.req.url);
+
+    // The classic UI has its own address and is served only to this computer.
+    if (requestPath === "/classic" || requestPath.startsWith("/classic/")) {
+      if (!thisComputer) return c.text(classicUiLocalOnlyMessage(socket?.localPort ?? port), 403);
+      if (requestPath === "/classic") return c.redirect(`/classic/${search}`, 302);
+      if (!hasUiBundle) return c.notFound();
+      const filePath = requestPath.slice("/classic".length);
+      const requestedFile = safeResolveUiPath(uiDistDir, filePath);
+      // index.html goes out below, with the token, whichever address names it.
+      if (requestedFile && requestedFile !== uiIndexPath && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
+        return fileResponse(requestedFile);
+      }
+      if (isUiAssetRequestPath(filePath)) return c.notFound();
+      return c.html(classicUiIndex());
     }
 
-    const requestedFile = safeResolveUiPath(uiDistDir, requestPath);
-    if (requestedFile && fs.existsSync(requestedFile) && fs.statSync(requestedFile).isFile()) {
-      return fileResponse(requestedFile);
+    if (!thisComputer) return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
+
+    if (deps.studioEntry) {
+      const location = deps.studioEntry.url && studioEntryLocation(c.req.url, deps.studioEntry.url);
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(c.req.url).hostname);
+      if (local) {
+        if (deps.studioEntry.state === "ready" && location) {
+          // What Core changed to get Studio ready is shown once, with a link on; later visits go straight there. /healthz keeps it.
+          if (!deps.studioEntry.notice || studioNoticeShown === deps.studioEntry) return c.redirect(location, 302);
+          studioNoticeShown = deps.studioEntry;
+          return c.html(html`<!doctype html><meta charset="utf-8"><title>OpenRig Studio</title><p>${deps.studioEntry.notice}</p><p><a href="${location}">Open Studio</a></p>`);
+        }
+        // A retry's start still carrying the last failure's reason shows that failure, so the page doesn't flip between tries.
+        return c.text(deps.studioEntry.state === "stopping"
+          ? "Studio is stopping. Reload after OpenRig starts again."
+          : deps.studioEntry.state === "failed" || deps.studioEntry.reason
+          ? (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + (deps.studioEntry.reason
+            ? `Studio is unavailable. ${deps.studioEntry.reason}${deps.studioEntry.command ? `\nRun: ${deps.studioEntry.command}` : ""}`
+            : "Studio is unavailable. See the daemon log.")
+          : (deps.studioEntry.notice ? `${deps.studioEntry.notice}\n` : "") + "Studio is starting. Reload this page shortly.", 503);
+      }
+      // A loopback peer naming another host (something in between forwarded it) isn't sent on to Studio and gets no page here.
+      return c.text(WEB_UI_NOT_SERVED_HERE_MESSAGE, 404);
     }
 
-    if (isUiAssetRequestPath(requestPath)) {
-      return c.notFound();
-    }
+    // No packaged Studio (a source checkout, say): the classic UI at the same path.
+    return hasUiBundle ? c.redirect(`/classic${requestPath}${search}`, 302) : c.notFound();
+  });
 
+  /** The classic UI's index.html with the terminal token added, as the UI expects. */
+  function classicUiIndex(): string {
     const indexHtml = fs.readFileSync(uiIndexPath, "utf-8");
     const tokenScript = deps.terminalBearerToken
       ? `<script>if(!window.localStorage.getItem("openrig.terminalBearerToken"))window.localStorage.setItem("openrig.terminalBearerToken",${JSON.stringify(deps.terminalBearerToken)})</script>`
       : "";
-    const injected = tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
-    return c.html(injected);
-  });
+    return tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
+  }
 
   return app;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _lastInjectWebSocket: ((server: any) => void) | null = null;
+let _lastWebSocketShutdown: WebSocketShutdown | null = null;
+
+/** The daemon's WebSocket side of shutdown: close the clients (connections phase), then await the terminals' cleanup. */
+export interface WebSocketShutdown {
+  closeWebSocketConnections: () => Promise<void>;
+  closeTerminalSessions: () => Promise<void>;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } {
+export function createAppWithWebSocket(deps: AppDeps): { app: Hono; injectWebSocket: (server: any) => void } & WebSocketShutdown {
   deps.enableNodeWebSocket = true;
   _lastInjectWebSocket = null;
+  _lastWebSocketShutdown = null;
   const app = createApp(deps);
-  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}) };
+  const none = async () => {};
+  // createApp sets it; the cast keeps TypeScript from reading the reset above as its only value.
+  const shutdown = _lastWebSocketShutdown as WebSocketShutdown | null;
+  return { app, injectWebSocket: _lastInjectWebSocket ?? (() => {}),
+    closeWebSocketConnections: shutdown?.closeWebSocketConnections ?? none,
+    closeTerminalSessions: shutdown?.closeTerminalSessions ?? none };
 }

@@ -217,6 +217,17 @@ describe("rig seat runtime-home and record-runtime-home", () => {
     expect(logs.join("\n")).toContain("--expect-occupant gen-1 --expect-original 019a-orig --expect-revision 2");
   });
 
+  it("#4546: notes when a launch_wrapper may override the configured runtime home at launch", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, runtime: "claude-code",
+      variable: "CLAUDE_CONFIG_DIR", home: "/Users/op/.claude-evonomics", source: "daemon_environment",
+      launchWrapper: ["/path/to/claude-profile", "--flag"], effectiveHome: "unverified",
+      occupantGeneration: "gen-1", original: "019a-orig", revision: 0, record: null } }, calls);
+    const { logs } = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "runtime-home", "dev-impl@homes"]).then(() => {}));
+    expect(logs).toContain("dev.impl@homes (claude-code): CLAUDE_CONFIG_DIR=/Users/op/.claude-evonomics from daemon_environment (configured)");
+    expect(logs).toContain('  Launch wrapper: ["/path/to/claude-profile","--flag"] (may override CLAUDE_CONFIG_DIR at launch; actual home unverified)');
+  });
+
   it("sends every expectation, none as null, with an operation id it prints", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, to: "/homes/codex-b",
@@ -581,6 +592,47 @@ describe("rig seat set-statusline-throttle (#3416 item 3)", () => {
   });
 });
 
+describe("rig seat set-env (#4273)", () => {
+  const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
+
+  it("posts the assignments and unsets to /api/seat/set-env/<seat> and prints the seat's env and what its next launch gets", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, changed: true,
+      from: { SHARED: "seat", WINDOW: "100000" }, saved: { WINDOW: "180000", URL: "http://x/?a=b", NOTE: "first\nsecond" }, rig: { SHARED: "rig" },
+      nextLaunch: { SHARED: "rig", WINDOW: "180000", URL: "http://x/?a=b", NOTE: "first\nsecond" }, rigDefaults: ["SHARED"], running: "yes",
+      effect: "Saved for the seat's next managed launch, restore or handover. The running process hasn't received it; nothing was restarted." } }, calls);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-env", "dev-impl@seat-rig", "WINDOW=180000", "URL=http://x/?a=b",
+        "--unset", "SHARED", "--reason", "longer window"]);
+    });
+    expect(calls[0]!.path).toBe("/api/seat/set-env/dev-impl%40seat-rig");
+    expect(calls[0]!.body).toEqual({ set: ["WINDOW=180000", "URL=http://x/?a=b"], unset: ["SHARED"], reason: "longer window" });
+    expect(exitCode).toBeUndefined();
+    const out = logs.join("\n");
+    expect(out).toContain("Launch environment for dev.impl@seat-rig saved.");
+    expect(out).toContain("This seat's own env:\n  WINDOW=\"180000\"\n  URL=\"http://x/?a=b\"\n  NOTE=\"first\\nsecond\"");
+    expect(out).toContain("Saved launch settings (including rig defaults and any selected account home; runtimes may override values):\n  SHARED=\"rig\"");
+    expect(out).not.toContain("first\nsecond");
+    expect(out).toContain("From the rig's env: now: SHARED");
+    expect(out).toContain("hasn't received it");
+  });
+
+  it("needs something to change, and a daemon refusal exits non-zero", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const nothing = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 200, data: {} }, calls)).parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "--reason", "x"]);
+    });
+    expect(nothing.exitCode).toBe(1);
+    expect(calls).toHaveLength(0);
+    const refused = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 400, data: { ok: false, code: "invalid_env", message: "CODEX_HOME is the seat's runtime home" } }, calls))
+        .parseAsync(["node", "rig", "seat", "set-env", "dev.impl", "CODEX_HOME=/x", "--reason", "x"]);
+    });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.errors.join("\n")).toContain("runtime home");
+  });
+});
+
 describe("rig seat set-effort", () => {
   const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
 
@@ -704,6 +756,21 @@ describe("rig seat stop", () => {
     expect(exitCode).toBe(1);
     expect(JSON.parse(logs.join(""))).toEqual(refusal);
   });
+
+  it("--json with the daemon stopped prints the guard's JSON on stdout and sends nothing", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true } }, calls);
+    deps.lifecycleDeps.exists = vi.fn(() => false);
+    deps.lifecycleDeps.readFile = vi.fn(() => null);
+    deps.lifecycleDeps.fetch = vi.fn(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); });
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "stop", "dev-impl@seat-rig", "--reason", "x", "--json"]);
+    });
+    expect(JSON.parse(logs.join(""))).toMatchObject({ ok: false, error: { code: "daemon_not_running" } });
+    expect(errors).toEqual([]);
+    expect(exitCode).toBe(1);
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("rig seat clean", () => {
@@ -809,6 +876,16 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     const help = restart.helpInformation().replace(/\s+/g, " ");
     expect(help).toContain("Restart one Codex or Claude Code seat in place");
     expect(help).toContain("--restart-anyway Claude seats: restart even when the plan finds nothing to change");
+    // The restart history applies to both runtimes, so it's stated once for both, not under Codex alone.
+    let after = "";
+    restart.configureOutput({ writeOut: output => { after += output; } }).outputHelp();
+    const both = after.replace(/\s+/g, " ");
+    expect(both).toContain("Claude Code and Codex seats alike: a restart is refused with restart_in_progress");
+    expect(both).toContain("or when another restart ran while this request waited");
+    expect(both).toContain("is shown as staleRestart; it does not block a new restart.");
+    expect(both).toContain("lastRestart is the last restart that recorded a result, so it can be older than a staleRestart.");
+    expect(both).toContain("--plan can also refuse before it shows either, for example with resume_binding_unverified");
+    expect(both.indexOf("staleRestart")).toBeLessThan(both.indexOf("Codex seats: restarts so the seat"));
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {
@@ -1032,6 +1109,38 @@ it("set-input-route posts the explicit seat choice and validates unsupported rou
   expect(calls).toEqual([]);
 });
 
+
+it("set-wake-window posts whole seconds and the reason, refuses others locally, and wake-window reads the setting", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--reason", "bursts", "--json"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0", "--reason", "off again"], { from: "user" }));
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "wake-window", "dev@rig", "--json"], { from: "user" }));
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3, reason: "bursts" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0, reason: "off again" } },
+    { path: "/api/seat/wake-window/dev%40rig", body: undefined },
+  ]);
+  calls.length = 0;
+  for (const seconds of ["21", "1.5", "three"]) {
+    const result = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", seconds, "--reason", "no"], { from: "user" }));
+    expect(result.exitCode).toBe(1);
+  }
+  expect(calls).toEqual([]);
+});
+
+it("set-wake-window sets and turns off a window without --reason, posting no reason", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { ok: true, windowSeconds: 3 } }, calls);
+  const set = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "3", "--json"], { from: "user" }));
+  const off = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-wake-window", "dev@rig", "--seconds", "0"], { from: "user" }));
+  expect(set.exitCode).not.toBe(1);
+  expect(off.exitCode).not.toBe(1);
+  expect(calls).toEqual([
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 3 } },
+    { path: "/api/seat/wake-window/dev%40rig", body: { seconds: 0 } },
+  ]);
+});
 
 it("seat cancel posts an immutable explicit native target and request ID without a status re-resolution", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];

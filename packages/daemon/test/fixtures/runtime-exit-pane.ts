@@ -64,11 +64,13 @@ export class Pane {
         if (!this.runtimeIgnores.has(signal)) this.runtimeGone(pid);
         return { ok: true };
       }),
-      signalPaneProcess: vi.fn(async (_target: string, signal: Signal, paneChanged?: (pane: string) => Promise<boolean>) => {
+      signalPaneProcess: vi.fn(async (_target: string, signal: Signal, paneChanged?: (pane: string) => Promise<boolean>, onAttempt?: () => void) => {
         if (paneChanged && await paneChanged("%1")) {
           this.effects.push(`refused root ${signal}`);
           return { ok: false, code: "guard_target_changed", message: "the pane is no longer in the tmux session and server it was first read in" };
         }
+        // As the adapter does: past its checks, the attempt is reported just before the signal.
+        onAttempt?.();
         this.effects.push(`root ${signal}`);
         const root = this.rows.find((row) => row.pid === this.panePid);
         if (root && root.executableName === "bash" && signal === "TERM") return { ok: true }; // an interactive shell ignores TERM

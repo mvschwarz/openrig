@@ -18,6 +18,8 @@ import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_c
 import { sessionStopIntentSchema } from "../src/db/migrations/103_session_stop_intent.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { setSelfHostId, getSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { createFullTestDb } from "./helpers/test-app.js";
 import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { transcriptRoutes } from "../src/routes/transcripts.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -80,6 +82,41 @@ describe("transcript routes", () => {
 
     return { rig, node, session, store };
   }
+
+  // A seat at this machine's own location is this machine's, and so is one with this machine's network after it. A sender
+  // that hasn't learned this machine's id asks for the address whole (rig transcript --host). Red before: 404 for tail, grep
+  // and full alike. Another location or network still isn't found. This test runs on the daemon's whole schema, where an
+  // address is looked up as it is in the daemon itself.
+  it("#19 — tail, grep and full of a seat at THIS daemon's own location, with or without its network, read it here; another location or network isn't found", async () => {
+    const full = createFullTestDb();
+    const prior = getSelfHostId();
+    try {
+      const rigs = new RigRepository(full);
+      const sessions = new SessionRegistry(full);
+      const rig = rigs.createRig("my-rig");
+      const node = rigs.addNode(rig.id, "dev-impl", { role: "worker", runtime: "claude-code" });
+      sessions.updateStatus(sessions.registerSession(node.id, "dev-impl@my-rig").id, "running");
+      const store = new TranscriptStore({ transcriptsRoot: tmpDir, enabled: true });
+      store.ensureTranscriptDir("my-rig");
+      writeFileSync(store.getTranscriptPath("my-rig", "dev-impl@my-rig"), "line1\nthe decision\nline3\n");
+      const at = new Date().toISOString();
+      full.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at, network_id)
+        VALUES ('netb-19', ?, 'dev-impl@my-rig', 'https://hub.example/mcp', 'dev-impl@my-rig@host-self-19', 'active', ?, ?, 'net-19')`).run(node.id, at, at);
+      const app = createApp({ db: full, rigRepo: rigs, sessionRegistry: sessions, transcriptStore: store });
+      setSelfHostId("host-self-19");
+      const read = (session: string, path: string) => app.request(`/api/transcripts/${encodeURIComponent(session)}/${path}`);
+      for (const session of ["dev-impl@my-rig@host-self-19", "dev-impl@my-rig@host-self-19@net-19"]) {
+        const tail = await read(session, "tail?lines=10");
+        expect(tail.status).toBe(200);
+        expect((await tail.json()).session).toBe("dev-impl@my-rig");
+        expect((await read(session, "grep?pattern=decision")).status).toBe(200);
+        expect((await read(session, "full")).status).toBe(200);
+      }
+      for (const session of ["dev-impl@my-rig@host-other", "dev-impl@my-rig@host-self-19@net-other", "dev-impl@my-rig@host-other@net-19"]) {
+        expect((await read(session, "tail?lines=10")).status).toBe(404);
+      }
+    } finally { setSelfHostId(prior); full.close(); }
+  });
 
   it("GET /tail returns 200 with stripped content for existing transcript", async () => {
     const { store } = seedRigWithTranscript("line1\n\x1b[1mline2\x1b[0m\nline3\n");
@@ -259,6 +296,14 @@ describe("transcript routes", () => {
     expect(body.matches[1]).toBe("decision final");
   });
 
+  it("GET /grep with an empty pattern matches every non-empty line", async () => {
+    const { store } = seedRigWithTranscript("first\n\nsecond");
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=");
+    expect(res.status).toBe(200);
+    expect((await res.json()).matches).toEqual(["first", "second"]);
+  });
+
   it("GET /grep without pattern returns 400", async () => {
     const { store } = seedRigWithTranscript("content");
     const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
@@ -395,6 +440,40 @@ describe("transcript routes", () => {
     // Surrounding context preserved (redaction is non-destructive at line level).
     expect(body.content).toContain("INFO startup");
     expect(body.content).toContain("trailing line");
+  });
+
+  it("GET /tail applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/tail?lines=10");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.content).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.content).toContain("[REDACTED]");
+    expect(body.content).toContain("INFO startup");
+    expect(body.content).toContain("trailing line");
+  });
+
+  it("GET /grep applies route-level redaction like /full", async () => {
+    const fixture = [
+      "INFO startup",
+      "user pasted token sk-FakeAbCdEfGhIjKlMnOpQr in chat",
+      "trailing line",
+    ].join("\n");
+    const { store } = seedRigWithTranscript(fixture);
+    const app = createApp({ db, rigRepo, sessionRegistry, transcriptStore: store });
+
+    const res = await app.request("/api/transcripts/dev-impl@my-rig/grep?pattern=token");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.matches.join("\n")).not.toContain("sk-FakeAbCdEfGhIjKlMnOpQr");
+    expect(body.matches.join("\n")).toContain("[REDACTED]");
   });
 
   it("GET /full with transcripts disabled returns 404 with guidance (disabled case)", async () => {

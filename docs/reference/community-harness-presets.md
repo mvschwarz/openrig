@@ -18,7 +18,7 @@ it never reads an unsupported capability as idle, working, ready or verified.
 | Launch | yes | OpenRig types the preset's `command` into the seat's pane, with its variables passed through `/usr/bin/env`. The seat reads as ready once something other than a shell runs in the pane; that's a process check, not proof of which conversation it runs. With `startup_assisted`, the seat reports attention required until a person checks it. |
 | Delivery | yes | `rig send` and queue wakes paste the text into the pane and press Enter, as for any seat. A pane that's back at a shell is refused (`target_runtime_unverified`) and nothing is typed. OpenRig doesn't confirm the harness took the message; `rig send --verify` checks the pane afterwards. |
 | Identity | when declared | With `launch_result`, the conversation is shown as reported by its launcher; with `names_conversation`, as named by OpenRig. Neither is observed by OpenRig. Without either, the identity is unavailable. |
-| Resume | when declared | `resume: true` with one of the two above (see [Reopening a conversation](#reopening-a-conversation-resume-true)). Without it, a resume says `Resume is unsupported: community harness "<name>" is launch-only`, and a restore stops and asks. |
+| Resume | when declared | `resume: true` with one of the two above (see [Reopening a conversation](#reopening-a-conversation-resume-true)). Without it, a resume says `Resume is unsupported: community harness "<name>" is launch-only`, and a restore stops and asks; a seat the snapshot recorded with no occupant (detached when it was taken, as after a reboot) starts fresh with the harness its newest saved session names instead. |
 | Activity | partly | Read from the screen only, unless the preset declares hooks. Work and attention the screen shows are kept, but a screen that looks idle reads `unknown`, never idle, because a quiet prompt can be an approval or a pause. A preset that declares the hooks its own script posts ([`activity_hooks`](#hook-reporting-presets-activity_hooks)) has them decide it instead, as a [runner preset](#runner-presets-runner-true)'s own reports do. |
 | Attention | partly | Read from the screen: a permission question or numbered choice that OpenRig recognizes reads as needing attention, and `rig send` won't type into it. Once the harness prints its next empty prompt (a line holding only `❯`, `›` or `»`) below an answered one, the answered one is history, even while it stays on screen. A prompt it doesn't recognize reads `unknown`. With [declared hooks](#hook-reporting-presets-activity_hooks), a screen reading counts only while it's newer than the latest hook. |
 | Approval | no | Approvals stay in the harness's own pane. OpenRig relays none, so a person answers them there. A [runner preset](#runner-presets-runner-true) is the exception: its runner submits the agent's permission requests to OpenRig, which asks a person, and the default is permit (section 7 of the [harness and runner contract](harness-runner-contract.md)). |
@@ -67,6 +67,16 @@ first_input: true                # optional: launcher takes the first turn, with
   for assisted startup below, the seat is called ready while something other than a shell runs in its pane, which says
   nothing about which conversation it is.
 
+### Member identity, in the launch's environment
+
+Every launch's command gets two more variables through the same `/usr/bin/env`, whatever the preset declares:
+
+- **`OPENRIG_AGENT_LOGICAL_ID`** - the member's logical ID.
+- **`OPENRIG_PERMISSION_POLICY`** - the member's own permission-policy REFERENCE (`builtin:<name>` or a path), not its
+  resolved policy. A custom reference is relative to the declaring spec's directory. It's absent when the member has no
+  override of its own, even when the rig carries a default policy - absence here means "no override on this member",
+  never "no policy at all".
+
 ### Assisted startup
 
 Set `startup_assisted: true` when startup submission needs a person's check. The seat may start its first turn
@@ -104,6 +114,12 @@ The seat still starts, with its identity **unavailable** and the reason named, w
 - or is reached through a link.
 
 None of these means the conversation is gone.
+
+A record that wasn't written within the wait can still come later, for example from a harness that names its
+conversation only at its first prompt. The session keeps that attempt's path, and a runtime switch's commit and the
+refresh before a snapshot or a `rig down` read a late record with the same checks, filling the seat's conversation only
+while it has none. A launch
+that replaced the seat's agent has its own attempt, so the earlier agent's record is never read for it.
 
 A reported id doesn't make the harness resumable on its own. Without `resume: true`, nothing resumes it: a restore
 stops and asks, as it did before (re-run it with `--fresh <seat>` only if you want a new conversation), and elsewhere a
@@ -343,7 +359,7 @@ Copy the launcher and the preset for your mode, and maintain them as your own.
 processes, a gateway say, may keep running after it. OpenRig doesn't stop them, and whether they survive isn't exercised
 by OpenRig's tests, so check the harness's own processes after `rig down`. Each preset's limits say what to expect.
 
-**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex seats). It says
+**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex and Claude Code seats). It says
 so before anything changes. To move a running single-pane seat to or from an installed harness, use
 `rig seat set-runtime <seat> --runtime <target> --reason <text>`, where the target is the harness's name, or `codex`,
 `claude-code` or `pi` to move off it. It starts a new conversation with a handover. A later resume of a harness
@@ -382,6 +398,13 @@ Neither is a Google-supported integration.
 
 ### The runner: `agy.yaml` and `openrig-agy-runner.mjs`
 
+For optional automatic per-request decisions, see the runner contract's
+[fail-closed policy](harness-runner-contract.md#optional-fail-closed-runner-policy-agy-example). It uses the member's
+saved environment and the updated example runner. It enforces only permission callbacks; it does not force tools to
+ask. A native agy 1.5.25 check exercised an allowed write, offline command refusal and plain continuation, while an
+in-workspace file read ran without asking. See the contract for that scope and its limits. The older native runs
+below predate that policy and do not qualify it.
+
 - **What one run checked,** with agy 1.5.13, a Gemini API key and Gemini 4 Neon High, on OpenRig 0.7.20:
   - idle and working;
   - the model line in `rig ps`, `gemini-4-neon-high`, reported by the runner;
@@ -416,6 +439,17 @@ Neither is a Google-supported integration.
   typed into the pane and doesn't use the runner channel.
 - **Quote each `limits:` item in your copy.** An unquoted item containing `: ` is read as a mapping, not text, and
   OpenRig refuses the preset with "limits must be a list of non-empty strings".
+
+### Optional selected MCP servers
+
+The ACP runner accepts `--mcp-config PATH` for one explicitly selected Claude-style
+server map. It leaves out and names unsupported or invalid entries, validates
+transports before helpers, and sends the retained declarations on both fresh and
+resumed sessions. Without the flag its empty list is unchanged. Choosing a file
+permits its commands and helpers to run; the native agent receives any resulting
+credentials. See [the input contract, helper limits and evidence boundaries](community-harness-examples/agy/README.md).
+A successful session response establishes that the list was sent, not that the
+connectors authenticated or connected.
 
 ### The fallback: `agy-plain.yaml` and `openrig-agy-launch`
 

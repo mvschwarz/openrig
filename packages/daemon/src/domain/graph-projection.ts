@@ -36,6 +36,7 @@ interface RFNodeData {
   edgeCount: number;
   contextUsedPercentage: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh: boolean;
   contextAvailability: string;
   contextTotalInputTokens: number | null;
@@ -55,6 +56,10 @@ interface RFNodeData {
    *  surfaces the same non-green mismatch/missing evidence as node inventory. */
   identityVerdict?: SeatIdentityVerdict | null;
   heldReason?: string | null;
+  /** Effective status, same meaning as `sessionStatus` in /nodes; `status` stays the stored session row value. */
+  sessionStatus?: string | null;
+  /** Same meaning as `intentionallyStopped` in /nodes. */
+  intentionallyStopped?: boolean;
 }
 
 interface RFNode {
@@ -87,6 +92,7 @@ export interface InventoryOverlay {
   oriented?: string;
   contextUsedPercentage?: number | null;
   contextConfiguredBudget?: ConfiguredContextBudget | null;
+  contextCompactionUsedPercentage?: number | null;
   contextFresh?: boolean;
   contextAvailability?: string;
   contextTotalInputTokens?: number | null;
@@ -104,6 +110,8 @@ export interface InventoryOverlay {
   blockedWorkCount?: number;
   identityVerdict?: SeatIdentityVerdict | null;
   heldReason?: string | null;
+  sessionStatus?: string | null;
+  intentionallyStopped?: boolean;
 }
 
 export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: InventoryOverlay[]): ReactFlowGraph {
@@ -175,6 +183,7 @@ export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: Inven
         edgeCount: rigEdges.filter((e) => e.sourceId === node.id || e.targetId === node.id).length,
         contextUsedPercentage: overlay?.contextUsedPercentage ?? null,
         contextConfiguredBudget: overlay?.contextConfiguredBudget ?? null,
+        contextCompactionUsedPercentage: overlay?.contextCompactionUsedPercentage ?? null,
         contextFresh: overlay?.contextFresh ?? false,
         contextAvailability: overlay?.contextAvailability ?? "unknown",
         contextTotalInputTokens: overlay?.contextTotalInputTokens ?? null,
@@ -191,6 +200,8 @@ export function projectRigToGraph(input: RigGraphInput, inventoryOverlay?: Inven
         blockedWorkCount: overlay?.blockedWorkCount ?? 0,
         identityVerdict: overlay?.identityVerdict ?? null,
         heldReason: overlay?.heldReason ?? null,
+        sessionStatus: overlay?.sessionStatus ?? null,
+        intentionallyStopped: overlay?.intentionallyStopped ?? false,
       },
     };
   });

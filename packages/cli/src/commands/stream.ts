@@ -1,11 +1,13 @@
 import { Command } from "commander";
-import { DaemonClient, DaemonResponseError, DaemonTimeoutError } from "../client.js";
+import { DaemonClient, DaemonResponseError, DaemonTimeoutError, openRigUrlEntranceProblem, readOpenRigUrlRefusalBody, openRigUrlHeaders } from "../client.js";
+import { redirectWithHeaders } from "@openrig/daemon/host-headers";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { shellQuote } from "../cross-host-executor.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { streamOutcome } from "./stream-outcome.js";
+import { reportProseInputError, resolveProseInput } from "../prose-input.js";
 
 /**
  * `rig stream` — coordination primitive L1 commands (PL-004 Phase A).
@@ -27,10 +29,11 @@ interface WatchedStreamItem {
 
 async function withClient<T>(
   deps: StreamDeps,
+  json: boolean | undefined,
   fn: (client: DaemonClient) => Promise<T>
 ): Promise<T | undefined> {
   const status = await getDaemonStatus(deps.lifecycleDeps);
-  if (!daemonStatusGuard(status)) return undefined;
+  if (!daemonStatusGuard(status, { json })) return undefined;
   const client = deps.clientFactory(getDaemonUrl(status));
   return fn(client);
 }
@@ -84,10 +87,9 @@ async function consumeWatch(body: ReadableStream<Uint8Array>, json: boolean): Pr
   let buffer = "";
 
   const consumeLines = (flush: boolean): void => {
-    const lines = buffer.split("\n");
+    const lines = buffer.split(/\r\n|[\r\n]/);
     buffer = flush ? "" : (lines.pop() ?? "");
-    for (const rawLine of lines) {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    for (const line of lines) {
       if (line.startsWith("data:")) printWatchData(line.slice(5).trim(), json);
     }
   };
@@ -120,7 +122,8 @@ export function streamCommand(depsOverride?: StreamDeps): Command {
     .command("emit")
     .description("Append a stream item")
     .requiredOption("--source <session>", "Source session (e.g. dev-build@starter)")
-    .requiredOption("--body <text>", "Stream item body")
+    .option("--body <text>", "Stream item body (this or --body-file is required)")
+    .option("--body-file <path>", "Read the stream item body from a file path (use - for stdin; mutually exclusive with --body). The file's text is never parsed by a shell")
     .option("--hint-destination <session>", "Hint at intended destination seat (the queue worker routes by this hint)")
     .option("--hint-type <type>", "Hint type (e.g. review, handoff, idea)")
     .option("--hint-urgency <urgency>", "Hint urgency (routine, urgent, critical)")
@@ -136,7 +139,8 @@ gets an intake row for each item, which wakes it, or a note on its intake row st
 To keep emits passive: rig config set stream.intake off`)
     .action(async (opts: {
       source: string;
-      body: string;
+      body?: string;
+      bodyFile?: string;
       hintDestination?: string;
       hintType?: string;
       hintUrgency?: string;
@@ -146,14 +150,29 @@ To keep emits passive: rig config set stream.intake off`)
       id?: string;
       json?: boolean;
     }) => {
+      let body: string | undefined;
+      try {
+        body = await resolveProseInput({ inline: opts.body, file: opts.bodyFile }, { inline: "--body", file: "--body-file", noun: "body" });
+      } catch (err) {
+        reportProseInputError(err, Boolean(opts.json));
+        return;
+      }
+      if (body === undefined) {
+        reportProseInputError(Object.assign(new Error("--body or --body-file is required."), {
+          code: "body_required",
+          fact: "Neither --body nor --body-file was passed, so there is nothing to emit.",
+          consequence: "The command did not run; the daemon was not contacted.",
+          action: "Pass the body with --body <text> or --body-file <path|->." }), Boolean(opts.json));
+        return;
+      }
       const deps = getDeps();
       const tags = opts.hintTags ? opts.hintTags.split(",").map((s) => s.trim()).filter(Boolean) : null;
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const sentAt = Date.now();
         const res = await client.post<Record<string, unknown>>("/api/stream/emit", {
           streamItemId: opts.id,
           sourceSession: opts.source,
-          body: opts.body,
+          body,
           ...(opts.format ? { format: opts.format } : {}),
           hintDestination: opts.hintDestination ?? null,
           hintType: opts.hintType ?? null,
@@ -182,6 +201,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--limit <n>", "Result limit", "100")
     .option("--after <sortKey>", "Cursor pagination — return items after this sort key")
     .option("--include-archived", "Include archived items")
+    .option("--metadata-only", "List metadata without bodies or excerpts (requires a supporting daemon)")
     .option("--json", "JSON output for agents")
     .action(async (opts: {
       source?: string;
@@ -192,6 +212,7 @@ To keep emits passive: rig config set stream.intake off`)
       limit: string;
       after?: string;
       includeArchived?: boolean;
+      metadataOnly?: boolean;
       json?: boolean;
     }) => {
       const deps = getDeps();
@@ -204,9 +225,22 @@ To keep emits passive: rig config set stream.intake off`)
       if (opts.limit) params.set("limit", opts.limit);
       if (opts.after) params.set("afterSortKey", opts.after);
       if (opts.includeArchived) params.set("includeArchived", "true");
-      await withClient(deps, async (client) => {
-        const res = await client.get<unknown>(`/api/stream/list?${params.toString()}`);
-        printResult(opts.json ?? false, res.data, res.status);
+      await withClient(deps, opts.json, async (client) => {
+        // Do not send an unknown query flag to /list: older daemons ignore it and return bodies.
+        const path = opts.metadataOnly ? "/api/stream/list/metadata" : "/api/stream/list";
+        const unsupported = () => printResult(opts.json ?? false, {
+          error: "stream_metadata_unsupported",
+          message: "This daemon does not support metadata-only stream lists. Upgrade the daemon; no observation bodies were requested.",
+        }, 400);
+        try {
+          const res = await client.get<unknown>(`${path}?${params.toString()}`);
+          if (opts.metadataOnly && res.status === 404) return unsupported();
+          printResult(opts.json ?? false, res.data, res.status);
+        } catch (error) {
+          // Some older daemons return a plain-text 404, which the JSON client rejects.
+          if (opts.metadataOnly && error instanceof DaemonResponseError && error.status === 404) return unsupported();
+          throw error;
+        }
       });
     });
 
@@ -216,13 +250,19 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "Emit one StreamItem JSON object per line")
     .action(async (opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      // --json promises one StreamItem per line, so a failure to connect goes to stderr like watch's other errors.
+      await withClient(deps, undefined, async (client) => {
         try {
+          // OPENRIG_URL's entrance (a sign-in door) wants its headers here too; a redirect isn't followed, so they go nowhere else.
+          const door = openRigUrlHeaders(client.baseUrl);
+          const redirect = redirectWithHeaders(door, undefined);
           const res = await (deps.fetchImpl ?? fetch)(`${client.baseUrl}/api/stream/sse`, {
-            headers: { Accept: "text/event-stream" },
+            headers: { ...door, Accept: "text/event-stream" }, ...(redirect ? { redirect } : {}),
           });
           if (!res.ok) {
-            console.error(`Watch failed (HTTP ${res.status})`);
+            const redirected = openRigUrlEntranceProblem(door, res.status, { frontDoor: res.headers?.has("x-openrig-front-door") === true, body: await readOpenRigUrlRefusalBody(door, res) });
+            void res.body?.cancel().catch(() => {});
+            console.error(redirected ? `Watch failed: ${redirected}` : `Watch failed (HTTP ${res.status})`);
             process.exitCode = res.status >= 500 ? 2 : 1;
             return;
           }
@@ -245,7 +285,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (streamItemId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const res = await client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}`);
         if (res.status >= 400 || !res.data || typeof res.data !== "object") { printResult(opts.json ?? false, res.data, res.status); return; }
         const outcome = await streamOutcome(client, streamItemId)
@@ -260,7 +300,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (streamItemId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const res = await client.post<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/archive`, {});
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -277,7 +317,7 @@ To keep emits passive: rig config set stream.intake off`)
     .option("--json", "JSON output for agents")
     .action(async (readerSession: string, opts: { tags?: string; type?: string; actor?: string; json?: boolean }) => {
       const hintTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>("/api/stream/subscriptions", { readerSession, hintTags, hintType: opts.type ?? null,
           ...(opts.actor ? { actor: opts.actor } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
@@ -289,7 +329,7 @@ To keep emits passive: rig config set stream.intake off`)
     .description("Remove a reader seat's stream subscription")
     .option("--json", "JSON output for agents")
     .action(async (readerSession: string, opts: { json?: boolean }) => {
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.delete<unknown>(`/api/stream/subscriptions/${encodeURIComponent(readerSession)}`);
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -300,7 +340,7 @@ To keep emits passive: rig config set stream.intake off`)
     .description("List stream subscriptions, each with its unread count and size")
     .option("--json", "JSON output for agents")
     .action(async (opts: { json?: boolean }) => {
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.get<unknown>("/api/stream/subscriptions");
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -319,7 +359,7 @@ To keep emits passive: rig config set stream.intake off`)
         process.exitCode = 1;
         return;
       }
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>("/api/stream/read", { ...(limit ? { limit } : {}), ...(opts.reader ? { reader: opts.reader } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
       });
@@ -342,7 +382,7 @@ To keep emits passive: rig config set stream.intake off`)
       }
       const body = opts.work ? { action: "act", workQitemId: opts.work } : opts.decline ? { action: "decline", reason: opts.decline }
         : { action: "duplicate", duplicateOf: opts.duplicate };
-      await withClient(getDeps(), async (client) => {
+      await withClient(getDeps(), opts.json, async (client) => {
         const res = await client.post<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/act`, { ...body, ...(opts.reader ? { reader: opts.reader } : {}) });
         printResult(opts.json ?? false, res.data, res.status);
       });

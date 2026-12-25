@@ -1,7 +1,8 @@
+import { windowsPowerShell } from "@openrig/daemon/windows-launch";
 import { Command } from "commander";
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DaemonClient, type DaemonResponse } from "../client.js";
 import { daemonMayAnswer, daemonStatusGuard, getDaemonStatus, getDaemonUrl, statusGuardMessage } from "../daemon-lifecycle.js";
@@ -9,7 +10,9 @@ import { processIdentity } from "../local-daemon-owner.js";
 import { getOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import { answerCommand, runAcpAssignment, type AcpQueue } from "../acp/connector.js";
 import { findRunProcesses } from "../acp/run-processes.js";
+import { requestCancel, watchCancelRequest } from "../acp/cancel-request.js";
 import { serveAcpAgent, SESSION_TAG, TeamRefused, type TeamAsk, type TeamConnection, type TeamQueue } from "../acp/agent-server.js";
+import { canonicalRunId } from "./run-id.js";
 import { StreamJsonRpcPeer } from "../acp/json-rpc-stdio.js";
 import { CLI_VERSION } from "../version.js";
 import { ConfigStore } from "../config-store.js";
@@ -169,20 +172,30 @@ async function defaultPersonAddress(): Promise<{ address: string } | { reason: s
   }
 }
 
-function readRun(runId: string): RunFile | undefined {
+function readRun(lookupId: string): RunFile | undefined {
+  const runId = canonicalRunId(lookupId, runsDir());
+  if (runId === null) return undefined;
   try { return JSON.parse(readFileSync(join(runsDir(), `${runId}.json`), "utf8")) as RunFile; } catch { return undefined; }
 }
 
 /** A process's start time, the discriminator the CLI already uses for daemon ownership (pids get reused). `ps` from PATH,
  *  as the other process readers use it: the setuid /bin/ps can't run in a sandbox (macOS CI runs a plain copy). */
 export function processStart(pid: number): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   try {
+    if (process.platform === "win32") {
+      const script = `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`;
+      const output = execFileSync(windowsPowerShell(),
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+        { encoding: "utf8", windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+      return /^\d+$/.test(output) ? output : undefined;
+    }
     return processIdentity(execFileSync("ps", ["-o", "uid=", "-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }))?.start;
   } catch { return undefined; }
 }
 
 /** The run is live only while it hasn't ended and its pid is still the process that started it. */
-function liveConnector(run: RunFile): boolean {
+function liveConnector(run: RunFile): run is RunFile & { processStart: string } {
   return !run.endedAt && run.processStart !== undefined && processStart(run.pid) === run.processStart;
 }
 
@@ -228,9 +241,16 @@ Guide: rig context get reference/acp-agents.md`)
       const client = await connect();
       if (!client) return;
       const runId = newId("acp", 4);
-      mkdirSync(runsDir(), { recursive: true });
+      mkdirSync(runsDir(), { recursive: true, mode: 0o700 });
       const runFile: RunFile = { runId, qitemId, pid: process.pid, processStart: processStart(process.pid), agent, startedAt: new Date().toISOString() };
-      const writeRun = (run: RunFile) => writeFileSync(join(runsDir(), `${runId}.json`), `${JSON.stringify(run)}\n`);
+      // Stage under a random, exclusively-created name and rename into place, so a half-written record is never read and
+      // a pre-planted symlink at a predictable name can't redirect the write.
+      const writeRun = (run: RunFile) => {
+        const target = join(runsDir(), `${runId}.json`);
+        const temporary = join(runsDir(), `.${runId}.${randomUUID()}.tmp`);
+        writeFileSync(temporary, `${JSON.stringify(run)}\n`, { flag: "wx", mode: 0o600 });
+        renameSync(temporary, target);
+      };
       writeRun(runFile);
       let cancel!: () => void;
       let detach!: () => void;
@@ -242,6 +262,11 @@ Guide: rig context get reference/acp-agents.md`)
         if (interrupts === 1) { console.error("\n[rig acp] cancel requested; Ctrl-C again to detach without waiting"); cancel(); } else detach();
       };
       process.on("SIGINT", onInterrupt);
+      const stopCancelWatch = process.platform === "win32"
+        ? watchCancelRequest(join(runsDir(), `${runId}.cancel.json`), runFile.processStart, () => {
+          console.error("\n[rig acp] cancel requested; waiting for the agent's acknowledgement");
+          cancel();
+        }) : () => {};
       console.error(`[rig acp] run ${runId} for ${qitemId}; cancel with Ctrl-C or rig acp cancel ${runId}`);
       try {
         const outcome = await runAcpAssignment(daemonAcpQueue(client), {
@@ -255,6 +280,7 @@ Guide: rig context get reference/acp-agents.md`)
         console.error(`rig acp run: ${(error as Error).message}`);
         process.exitCode = 1;
       } finally {
+        stopCancelWatch();
         process.removeListener("SIGINT", onInterrupt);
         writeRun({ ...runFile, endedAt: new Date().toISOString() });
       }
@@ -322,7 +348,10 @@ Guide: rig context get reference/acp-agents.md#openrig-as-an-agent-in-acp-apps`)
     .action((runId: string) => {
       const run = readRun(runId);
       if (!run || !liveConnector(run)) { console.error(`No running rig acp run ${runId}`); process.exitCode = 1; return; }
-      process.kill(run.pid, "SIGINT");
+      if (process.platform === "win32") {
+        if (!/^acp-[\w-]+$/.test(run.runId)) { console.error(`Invalid recorded ACP run ID for ${runId}`); process.exitCode = 1; return; }
+        requestCancel(join(runsDir(), `${run.runId}.cancel.json`), run.processStart);
+      } else process.kill(run.pid, "SIGINT");
       console.log(`Cancel requested for ${runId}; its row ${run.qitemId} records what the agent acknowledges`);
     });
 
@@ -342,14 +371,14 @@ shared one) is left alone; stop it with its own command, if it's yours to stop. 
         const result = spawnSync(stopCommand[0]!, stopCommand.slice(1), { stdio: "inherit" });
         ran = `${stopCommand.join(" ")} exited ${result.error ? `with ${result.error.message}` : result.status ?? result.signal}`;
       }
-      const left = await findRunProcesses(runId).catch(() => undefined);
+      const left = await findRunProcesses(run.runId).catch(() => undefined);
       const report = left === undefined ? "unknown: the process table couldn't be read"
-        : left.length === 0 ? `settled: no process from ${runId} remains`
-          : `incomplete: ${left.length} process(es) from ${runId} still run (${left.map((p) => p.pid).join(", ")}); they were not stopped`;
+        : left.length === 0 ? `settled: no process from ${run.runId} remains`
+          : `incomplete: ${left.length} process(es) from ${run.runId} still run (${left.map((p) => p.pid).join(", ")}); they were not stopped`;
       console.log(`${ran}; ${report}`);
       if (left?.length !== 0) process.exitCode = 2;
       const client = self() ? await connect() : undefined;
-      await client?.post(`/api/queue/${encodeURIComponent(run.qitemId)}/update`, { transitionNote: `ACP run ${runId} stop: ${ran}; ${report}` }).catch(() => {});
+      await client?.post(`/api/queue/${encodeURIComponent(run.qitemId)}/update`, { transitionNote: `ACP run ${run.runId} stop: ${ran}; ${report}` }).catch(() => {});
     });
 
   return cmd;

@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
+import type { HumanFragment, LoadResult } from "../src/domain/gateway/human-registry.js";
 import { OutboxHandler, WAKE_INTENT_PREFIX } from "../src/domain/outbox-handler.js";
 import { makeQueueRecordingCheck, makeTopologyDestinationCheck } from "../src/domain/queue-destination-check.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
@@ -16,18 +15,9 @@ import { isTmuxBoundSession, wireTerminalReachability } from "../src/domain/term
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { recoveryTag } from "../src/domain/queue-recovery.js";
 import * as stuckSweep from "../src/domain/queue-stuck-sweep.js";
-import {
-  BACKLOG_FOLDED_TAG,
-  createStuckSweepStatus,
-  runStuckSweep,
-  STUCK_SWEEP_FINDING_TAG,
-  STUCK_SWEEP_YIELD_EVERY_ROWS,
-  unclaimedBacklogTag,
-  UNROUTABLE_NOTICE_PREFIX,
-  UNROUTABLE_NOTICE_SEPARATOR,
-  unroutableNoticeTag,
-} from "../src/domain/queue-stuck-sweep.js";
+import { BACKLOG_FOLDED_TAG, createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, STUCK_SWEEP_YIELD_EVERY_ROWS, unclaimedBacklogTag, UNROUTABLE_NOTICE_PREFIX, UNROUTABLE_NOTICE_SEPARATOR, unroutableNoticeTag } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let db: Database.Database;
@@ -36,11 +26,13 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   let seq: number;
   let nudgesSent: Array<{ destination: string; text: string }>;
   let hostedMembers: RosterMember[];
+  /** What the human registry load returns; readable with nobody in it unless a case says otherwise. */
+  let humanRegistry: LoadResult;
 
   function makeRepo(): QueueRepository {
     const repo = new QueueRepository(db, bus, {
       validateRig: () => true,
-      loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      loadHumanRegistry: () => humanRegistry,
       isHostedMember: (session) => hostedMembers.some((m) => m.seat === session),
       hostedWake: () => null,
       hostedMembers: () => hostedMembers,
@@ -136,18 +128,187 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
   const isOpen = (row: QueueItem): boolean => row.state === "pending" || row.state === "in-progress" || row.state === "blocked";
 
   beforeEach(() => {
-    db = new Database(":memory:");
-    migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     bus = new EventBus(db);
     seq = 0;
     nudgesSent = [];
     hostedMembers = [];
+    humanRegistry = { ok: true, entities: [] };
     queue = makeRepo();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
     db.close();
+  });
+
+  async function unchangedGroup(count = 4) {
+    seedSeat("ops", "work.parked", "parked@ops", { running: "exited", bound: false });
+    seedSeat("ops", "work.sender", "sender@ops", { running: "exited", bound: false });
+    const now = new Date();
+    const rows: QueueItem[] = [];
+    for (let i = 0; i < count; i++) {
+      const row = await createNoNudge("sender@ops", "parked@ops", `Waiting task ${i}`, 90, now);
+      db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(row.qitemId);
+      rows.push(row);
+    }
+    expect((await sweep({ now })).outcome).toBe("partial");
+    return { rows, now };
+  }
+
+  it("rechecks a rerouted late-answer delivery when its original recipient is revoked", async () => {
+    seedSeat("ops", "work.parked", "parked@ops", { running: "exited", bound: false });
+    seedSeat("ops", "work.sender", "sender@ops", { running: "exited", bound: false });
+    const recipient = "fixture-person@external";
+    humanRegistry = { ok: true, entities: [{ entityId: "fixture-person", class: "human", address: recipient,
+      displayName: "Fixture Person", connectorBindings: [{ kind: "slack", connectorRef: "fixture", secretsRef: "fixture",
+        role: "primary", handle: "U123456" }], prefs: { deliveryClass: "A" } }] };
+    const question = await queue.create({ sourceSession: "caller@ops", destinationSession: "sender@ops", body: "Question",
+      identityProvenance: "principal:v1", identityPrincipal: "fixture", lateAnswerRecipient: recipient, nudge: false });
+    const { deliveryId, followUpId } = queue.stopLateAnswerWait(question.qitemId, "caller@ops", "fixture", recipient)!;
+    queue.update({ qitemId: question.qitemId, actorSession: "sender@ops", identityProvenance: "transport:v1",
+      state: "done", closureReason: "no-follow-on", resolution: "The answer" });
+    await queue.create({ qitemId: deliveryId, sourceSession: "sender@ops", destinationSession: recipient,
+      body: "The answer", humanIntent: "update", identityProvenance: "transport:v1", nudge: false });
+    // A fallback preserves the delivery id and its original recipient binding; the new destination is an agent.
+    queue.routeToFallback(deliveryId, "parked@ops", "Recipient's fallback handler");
+    const now = new Date();
+    await ageRow(deliveryId, 90, now);
+    db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(deliveryId);
+    expect(queue.isBoundLateAnswerDelivery(deliveryId)).toBe(true);
+    expect(queue.getByIdOrThrow(followUpId!).state).toBe("done");
+    expect((await sweep({ now })).findings.some(f => f.qitemId === deliveryId && f.action === "unreported")).toBe(true);
+
+    const reads = vi.spyOn(queue, "getById");
+    const recovery = vi.spyOn(queue, "recoverLateAnswerDelivery");
+    humanRegistry = { ok: true, entities: [] };
+    await sweep({ now: new Date(now.getTime() + 60_000) });
+    expect(recovery).toHaveBeenCalledWith(deliveryId);
+    expect(reads.mock.calls.some(([id]) => id === deliveryId)).toBe(true);
+    expect(queue.getByIdOrThrow(followUpId!).state).toBe("pending");
+  });
+
+  it.each([stuckSweep.LADDER_ATTEMPT_PREFIX, stuckSweep.LADDER_RUNG_PREFIX])(
+    "rechecks an unchanged group across a future %s marker's live window", async (prefix) => {
+      seedSeat("ops", "work.parked", "parked@ops", { running: "exited", bound: false });
+      seedSeat("ops", "work.sender", "sender@ops", { running: "exited", bound: false });
+      const now = new Date();
+      const row = await createNoNudge("sender@ops", "parked@ops", "Waiting task", 90, now);
+      db.prepare("UPDATE queue_items SET last_nudge_result = 'unroutable:no terminal' WHERE qitem_id = ?").run(row.qitemId);
+      const marker = queue.transitionLog.append({ qitemId: row.qitemId, state: "pending", actorSession: "wake-ladder@system",
+        transitionNote: `${prefix} 1 failed: terminal unavailable` });
+      const markerAt = now.getTime() + 60_000;
+      db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(new Date(markerAt).toISOString(), marker.transitionId);
+      const reportsRow = (result: Awaited<ReturnType<typeof sweep>>) =>
+        result.findings.some(f => f.qitemId === row.qitemId && f.action === "unreported");
+      expect(reportsRow(await sweep({ now, ladderSuppressionMinutes: 5 }))).toBe(true);
+      expect(reportsRow(await sweep({ now: new Date(markerAt), ladderSuppressionMinutes: 5 }))).toBe(false);
+      expect(reportsRow(await sweep({ now: new Date(markerAt + 5 * 60_000), ladderSuppressionMinutes: 5 }))).toBe(false);
+      expect(reportsRow(await sweep({ now: new Date(markerAt + 5 * 60_000 + 1), ladderSuppressionMinutes: 5 }))).toBe(true);
+    },
+  );
+
+  it("reuses an unchanged unroutable group without deriving its rows again, but still reports every obligation", async () => {
+    const { rows, now } = await unchangedGroup(36);
+    const ids = new Set(rows.map(r => r.qitemId));
+    const reads = vi.spyOn(queue, "getById");
+    const deliveries = vi.spyOn(queue, "findUndelivered");
+    const status = createStuckSweepStatus();
+    const transitions = queue.listTransitions(rows[0]!.qitemId).length;
+    const result = await sweep({ now: new Date(now.getTime() + 300_000), status });
+    expect(result.outcome).toBe("partial");
+    expect(result.findings.filter(f => f.action === "unreported").map(f => f.qitemId).sort()).toEqual([...ids].sort());
+    expect(status.snapshot()).toMatchObject({ lastOutcome: "partial", findingsUndelivered: 36 });
+    expect(reads.mock.calls.filter(([id]) => ids.has(id))).toHaveLength(0);
+    expect(deliveries.mock.calls.filter(([options]) => options?.qitemId && ids.has(options.qitemId))).toHaveLength(0);
+    expect(queue.listTransitions(rows[0]!.qitemId)).toHaveLength(transitions);
+    expect(db.prepare("SELECT state, claimed_at FROM queue_items WHERE qitem_id = ?").get(rows[0]!.qitemId))
+      .toEqual({ state: "pending", claimed_at: null });
+    expect(nudgesSent).toHaveLength(0);
+  });
+
+  it("reconsiders an unroutable group after a row transition, even without a changed timestamp", async () => {
+    const { rows, now } = await unchangedGroup();
+    queue.transitionLog.append({ qitemId: rows[0]!.qitemId, state: "pending", actorSession: "sender@ops", transitionNote: "New evidence" });
+    const reads = vi.spyOn(queue, "getById");
+    expect((await sweep({ now })).outcome).toBe("partial");
+    expect(reads.mock.calls.some(([id]) => id === rows[0]!.qitemId)).toBe(true);
+  });
+
+  it("reconsiders an unroutable group when its configured receiver becomes reachable", async () => {
+    const { now } = await unchangedGroup();
+    seedSeat("ops", "coord.operator", "operator@ops");
+    await sweep({ now, resolveRecoveryAgentSeat: () => "operator@ops" });
+    expect(findingsTo("operator@ops").filter(isOpen).length).toBeGreaterThan(0);
+    expect(nudgesSent.every(n => n.destination === "operator@ops")).toBe(true);
+    expect(nudgesSent.length).toBeGreaterThan(0);
+  });
+
+  it("does not reuse an unroutable group when the human registry becomes unreadable", async () => {
+    const { rows, now } = await unchangedGroup();
+    humanRegistry = { ok: false, error: "registry unavailable" };
+    const reads = vi.spyOn(queue, "getById");
+    await sweep({ now });
+    expect(reads.mock.calls.some(([id]) => id === rows[0]!.qitemId)).toBe(true);
+    expect(db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(rows[0]!.qitemId)).toEqual({ state: "pending" });
+  });
+
+  it("reconsiders changed group membership and never reports a completed row as outstanding", async () => {
+    const { rows, now } = await unchangedGroup();
+    await queue.update({ qitemId: rows[0]!.qitemId, actorSession: "sender@ops", state: "done", closureReason: "no-follow-on" });
+    const added = await createNoNudge("sender@ops", "parked@ops", "Additional task", 90, now);
+    const result = await sweep({ now });
+    const ids = result.findings.filter(f => f.action === "unreported").map(f => f.qitemId);
+    expect(ids.sort()).toEqual([...rows.slice(1).map(r => r.qitemId), added.qitemId].sort());
+  });
+
+  it("reconsiders a destination that gains a live binding and retries its original wake", async () => {
+    const { rows, now } = await unchangedGroup();
+    const seat = db.prepare("SELECT node_id FROM sessions WHERE session_name = 'parked@ops'").get() as { node_id: string };
+    db.prepare("UPDATE sessions SET status = 'running' WHERE node_id = ?").run(seat.node_id);
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('new-binding', ?, 'tmux', 'parked@ops', '%90')").run(seat.node_id);
+    await sweep({ now });
+    expect(nudgesSent.some(n => n.destination === "parked@ops")).toBe(true);
+    expect(queue.getByIdOrThrow(rows[0]!.qitemId).lastNudgeResult).not.toContain("unroutable:");
+  });
+
+  it("reconsiders new recovery coverage written without touching the source row", async () => {
+    const { rows, now } = await unchangedGroup();
+    await queue.create({ sourceSession: "sender@ops", destinationSession: "parked@ops", body: "Recovery work",
+      tags: [STUCK_SWEEP_FINDING_TAG, recoveryTag(rows[0]!.qitemId)], nudge: false });
+    const reads = vi.spyOn(queue, "getById");
+    const result = await sweep({ now });
+    expect(reads.mock.calls.some(([id]) => id === rows[0]!.qitemId)).toBe(true);
+    expect(result.findings.some(f => f.qitemId === rows[0]!.qitemId && f.action === "unreported")).toBe(false);
+  });
+
+  it("reconsiders when the inbox fingerprint cannot be read", async () => {
+    const { rows, now } = await unchangedGroup();
+    vi.spyOn(queue, "lastInboxCheckIn").mockReturnValue({ state: "unknown" });
+    const reads = vi.spyOn(queue, "getById");
+    const result = await sweep({ now });
+    expect(result.outcome).toBe("partial");
+    expect(reads.mock.calls.some(([id]) => id === rows[0]!.qitemId)).toBe(true);
+  });
+
+  it("rechecks a remembered routing input after a yield", async () => {
+    const { now } = await unchangedGroup(STUCK_SWEEP_YIELD_EVERY_ROWS + 1);
+    let changed = false;
+    const classify = queue.classifyDestinationOf.bind(queue);
+    vi.spyOn(queue, "classifyDestinationOf").mockImplementation(seat => {
+      if (!changed) {
+        changed = true;
+        setImmediate(() => {
+          const sender = db.prepare("SELECT node_id FROM sessions WHERE session_name = 'sender@ops'").get() as { node_id: string };
+          db.prepare("UPDATE sessions SET status = 'running' WHERE node_id = ?").run(sender.node_id);
+          db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('sender-back', ?, 'tmux', 'sender@ops', '%99')").run(sender.node_id);
+        });
+      }
+      return classify(seat);
+    });
+    const result = await sweep({ now });
+    expect(result.outcome).not.toBe("failed");
+    expect(nudgesSent.some(n => n.destination === "sender@ops")).toBe(true);
   });
 
   it("R1 / C6: keeps existing #2430 and #3049 paths on main with zero cross-kind release against #514", async () => {
@@ -282,6 +443,28 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(parkedLateReads).toBeGreaterThanOrEqual(2);
     expect(triggered).toBe(true);
     expect(allFindings().some((n) => (n.tags ?? []).includes(unroutableNoticeTag("lead@ops", "parked2@ops")))).toBe(false);
+  });
+
+  it.each([
+    ["nobody is registered yet", { ok: false, error: "no human configured yet", noHumans: true }, 1],
+    ["the human registry can't be read", { ok: false, error: "fixture human registry is unreadable" }, 0],
+  ] as const)("when %s, an unclaimed row for a gone agent seat gets the notice only if the answer is known", async (_case, registry, notices) => {
+    seedSeat("ops", "coord.lead", "lead@ops");
+    seedSeat("ops", "work.gone", "gone@ops", { running: "exited", bound: false });
+    const now = new Date();
+    await createNoNudge("lead@ops", "gone@ops", "Work for a seat that is gone", 90, now);
+
+    // Nobody registered is an answer: no canonical address is a person's. An unreadable registry is not.
+    humanRegistry = registry;
+    expect(queue.isHumanDestination("human@kernel")).toBe(true);
+    if ("noHumans" in registry) expect(queue.isHumanDestination("gone@ops")).toBe(false);
+    else expect(() => queue.isHumanDestination("gone@ops")).toThrow(/human registry unavailable/);
+
+    await sweep({ now });
+    const tags = findingsTo("lead@ops").flatMap((n) => n.tags ?? []);
+    expect(tags.filter((t) => t === unroutableNoticeTag("lead@ops", "gone@ops"))).toHaveLength(notices);
+    // Known to be an agent seat, the gone seat isn't sent its own finding. (Unknown, it is handled as before this change.)
+    if ("noHumans" in registry) expect(findingsTo("gone@ops")).toHaveLength(0);
   });
 
   it("R3 / C2: targets source, operatorAgent, or operatorSeat, and records unreported when none is reachable", async () => {
@@ -443,7 +626,43 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     expect(nudgesSent.filter((n) => n.destination === "senderA@ops")).toHaveLength(1);
   });
 
-  it("R6: creates notice once without rewriting count/body and follows tag-identified handoff children", async () => {
+  it("counts both qualifying rows under a one-row cap and notes only changes on the same notice", async () => {
+    seedSeat("ops", "coord.lead", "lead@ops");
+    seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
+
+    const now = new Date();
+    const older = await createNoNudge("lead@ops", "parked@ops", "First task", 120, now);
+    const newer = await createNoNudge("lead@ops", "parked@ops", "Second task", 5, now);
+    const opts = { now, maxRowsPerPass: 1 };
+
+    await sweep(opts);
+    const [notice] = unroutableNotices();
+    expect(notice?.body).toContain("1 unclaimed row from lead@ops to parked@ops");
+
+    const countNotes = () => db.prepare(
+      "SELECT transition_note FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE 'stuck-sweep count:%' ORDER BY transition_id",
+    ).pluck().all(notice!.qitemId);
+
+    await ageRow(newer.qitemId, 90, now);
+    const firstCappedPass = await sweep(opts);
+    expect(firstCappedPass.deferredCount).toBe(1);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+    const secondCappedPass = await sweep(opts);
+    expect(secondCappedPass.deferredCount).toBe(1);
+    expect(unroutableNotices().map((row) => row.qitemId)).toEqual([notice!.qitemId]);
+    expect(countNotes()).toEqual(["stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops"]);
+
+    await sweep(opts);
+    expect(countNotes()).toHaveLength(1);
+    queue.update({ qitemId: older.qitemId, actorSession: "lead@ops", state: "canceled" });
+    await sweep(opts);
+    expect(countNotes()).toEqual([
+      "stuck-sweep count: 2 unclaimed rows from lead@ops to parked@ops",
+      "stuck-sweep count: 1 unclaimed row from lead@ops to parked@ops",
+    ]);
+  });
+
+  it("R6: creates notice once without rewriting the summary or body and follows tag-identified handoff children", async () => {
     seedSeat("ops", "coord.lead", "lead@ops");
     seedSeat("ops", "coord.helper", "helper@ops");
     seedSeat("ops", "work.parked", "parked@ops", { running: false, bound: false });
@@ -456,7 +675,7 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
     const initialSummary = notice!.summary;
     expect(initialBody).toContain("1 unclaimed row from lead@ops to parked@ops");
 
-    // Additional qualifying row arrives -> notice is NOT rewritten and count stays "1 unclaimed row".
+    // An additional qualifying row updates the count through a note.
     const r2 = await createNoNudge("lead@ops", "parked@ops", "Second task", 90, now, "Second summary");
     await sweep({ now });
     const afterAdd = queue.getByIdOrThrow(notice!.qitemId);

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const skillRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -261,8 +262,13 @@ function runsForThisSeatsProject(env = process.env) {
 // A Claude started elsewhere inside this seat is not the seat: no packet, no marker.
 if (!runsForThisSeatsProject()) process.exit(0);
 
+/** A POSIX shell word: single-quoted, with each embedded ' written as '\''. */
+function shellWord(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function restoreText(outputDir) {
-  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is: load/read the claude-compaction-restore skill, run "node ~/.claude/skills/claude-compaction-restore/scripts/restore-from-jsonl.mjs --json" yourself when needed (it writes under ${path.dirname(outputDir)}), read the generated restore-instructions.md, read the generated touched-files.md, identify remembered important files, read those files in full, read root/as-built/codemap docs before real work, then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
+  return `Pre-compaction restore seed packet prepared at ${outputDir}. This hook output is informational. After compaction, OpenRig may send a later normal user message asking you to restore from this packet; treat that later normal user message as the action request. The restore protocol is the claude-compaction-restore skill's "If You Just Compacted": load/read the skill, then read your restore map and its ranked reading list. This packet is a lookup: use its restore-instructions.md and touched-files.md to find what the map doesn't cover, and follow restore-instructions.md's own sequence only when you have no map. Run "node ${shellWord(restoreScript)} --json" yourself when needed (it writes under ${path.dirname(outputDir)}). Then reply with "restored from packet at <path>; resumed at step <X>" with the files you read in full. If any step fails, report the failure explicitly.`;
 }
 
 function failureText(reason) {
@@ -328,7 +334,8 @@ function runFinisher(jobPath) {
       const markerPath = pendingMarkerPath(job.input);
       const published = isCurrentJob(job.input, job.jobId);
       if (published) writeJsonAtomic(markerPath, marker);
-      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker };
+      outcome = { ok: true, outputDir: parsed.outputDir, markerPath, published, marker,
+        transcriptPath: parsed.jsonlPath || null, untilByte: parsed.untilByte ?? untilByteOf(job.args) };
     } catch (error) {
       outcome = { ok: false, reason: error.message };
     }
@@ -337,6 +344,26 @@ function runFinisher(jobPath) {
   }
   writeJsonAtomic(job.resultPath, { jobId: job.jobId, ...outcome, endedAt: nowIso() });
   fs.rmSync(jobPath, { force: true });
+  recordKeepReason(job.input, job.jobId, outcome);
+}
+
+// The byte limit this build handed the writer (--until-byte), when it read a transcript at all.
+function untilByteOf(args) {
+  const at = Array.isArray(args) ? args.indexOf("--until-byte") : -1;
+  const value = at >= 0 ? Number(args[at + 1]) : NaN;
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+// A published packet gets its durable keep reason as soon as its result is on disk, so the opt-in packet limit never sees a
+// finished packet without one. The shared module is the one the bridge and the daemon load; if it can't load or write, the
+// packet simply has no keep reason and is never selected for removal. The restore itself never depends on this step.
+function recordKeepReason(input, jobId, outcome) {
+  if (!outcome.ok || !outcome.published) return;
+  try {
+    const retention = createRequire(import.meta.url)("../../../hooks/scripts/packet-retention.cjs");
+    retention.recordKeep({ home: getOpenRigHome(), session: sessionKey(input), jobId, now: nowIso(),
+      transcriptPath: outcome.transcriptPath, untilByte: outcome.untilByte });
+  } catch { /* retention is optional: a restore never waits on or fails because of it */ }
 }
 
 if (process.argv[2] === "--finish") {

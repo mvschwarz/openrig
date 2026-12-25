@@ -18,7 +18,7 @@ import { workflowSpecsDiagnosticSchema } from "../src/db/migrations/040_workflow
 import { WorkflowSpecCache } from "../src/domain/workflow-spec-cache.js";
 import { scanWorkflowSpecFolder } from "../src/domain/spec-library-workflow-scanner.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const VALID_YAML = `workflow:
   id: folder-test
@@ -208,6 +208,36 @@ describe("scanWorkflowSpecFolder (slice 11)", () => {
     const result = scanWorkflowSpecFolder({ db, cache, folder, builtinDir: null });
     expect(result.scanned).toBe(1);
     expect(result.skipped).toBe(1);
+  });
+
+  // File times come from a kernel clock that runs a few ms behind Date.now(), so an edit made just after a second
+  // boundary can carry the second before it. Change times here are mtimes an hour ahead, past the real ctime.
+  describe("a scan recorded just after a second boundary", () => {
+    const boundary = (Math.floor(Date.now() / 1000) + 3600) * 1000;
+    const v2 = VALID_YAML.replace("version: '1'", "version: '2'");
+    const write = (content: string, changedAtMs: number) => {
+      const file = join(folder, "wf.yaml");
+      writeFileSync(file, content);
+      utimesSync(file, changedAtMs / 1000, changedAtMs / 1000);
+    };
+    const scanAt = (ms: number) =>
+      scanWorkflowSpecFolder({ db, cache: new WorkflowSpecCache(db, () => new Date(ms)), folder, builtinDir: null });
+
+    it("reads an edit stamped a few ms before that boundary", () => {
+      write(VALID_YAML, boundary - 10_000);
+      expect(scanAt(boundary + 3).valid).toBe(1);
+      write(v2, boundary - 2);
+      expect(scanAt(boundary + 20)).toMatchObject({ valid: 1, skipped: 0 });
+      expect(cache.getByNameVersion("folder-test", "2")).not.toBeNull();
+    });
+
+    it("still skips an old, unchanged file on its times alone", () => {
+      write(VALID_YAML, boundary - 10_000);
+      expect(scanAt(boundary + 3).valid).toBe(1);
+      // Different bytes under the same change time: only a scan that reads the file would notice them.
+      write(v2, boundary - 10_000);
+      expect(scanAt(boundary + 20)).toMatchObject({ valid: 0, skipped: 1 });
+    });
   });
 
   it("keeps scanning the folder when recording one file's parse error fails", () => {
@@ -458,8 +488,7 @@ describe("scanWorkflowSpecFolder: an older version damaged by the previous diagn
   };
 
   beforeEach(() => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     tick = 0;
     cache = new WorkflowSpecCache(db, () => new Date((base + tick + 1) * 1000));
     folder = mkdtempSync(join(tmpdir(), "wf-folder-legacy-"));

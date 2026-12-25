@@ -6,6 +6,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { findQueueRecovery, recoveryTag, RECOVERY_INDEX_SQL } from "../src/domain/queue-recovery.js";
 import { queueRecoveryOwnsWake, readWakeLadderBackstop } from "../src/domain/queue-wake-ladder.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("recovery lookup work and fresh disposition", () => {
   let db: Database.Database, repo: QueueRepository;
@@ -18,7 +19,7 @@ describe("recovery lookup work and fresh disposition", () => {
   function transition(id: string, ts = at) {
     db.prepare("INSERT INTO queue_transitions(qitem_id,ts,state,actor_session,transition_note) VALUES (?,?,'pending','owner@r','actual owner change')").run(id, ts);
   }
-  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(at)); db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); repo = new QueueRepository(db, new EventBus(db)); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date(at)); db = cloneAllMigrationsTestDb(); repo = new QueueRepository(db, new EventBus(db)); });
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); db.close(); });
 
   it("reads a complete queue row once without a second unused recovery scan for its delivery receipt", () => {

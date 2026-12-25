@@ -26,7 +26,8 @@ resets that seat's idle clock.
 | Empty inbox | no `queue_items` in `pending`, `blocked` or `in-progress` addressed to the seat | skip this seat, decision `pending-work` |
 | Not a claimed session | the latest session's `origin` is `launched` | skip (adopted sessions are never stopped by the reaper) |
 | Not restore-pending | `startup_status` is `ready`; `restoreOutcome` is not `awaiting-decision` | skip |
-| Running agent seat | node kind `agent`, runtime not `terminal`, lifecycle state `running` | skip permanently |
+| Resumes its conversation | the seat's `restore_policy` (else its latest session's) is `resume_if_possible`, the default | skip (a `relaunch_fresh` or `checkpoint_only` seat is never stopped by the reaper) |
+| Running agent seat | node kind `agent`, runtime not `terminal`, lifecycle state `running`, not a seat-pool agent | skip permanently |
 | Rig opted in, not protected | `opt_in_rigs` includes the rig; `protected_rigs` does not; `coordination` is always protected | skip permanently |
 | Clean workspace | for every repo in the rig's workspace block (plus each seat's working directory): `git status --porcelain` empty **and** no commits ahead of the upstream | skip the **whole rig** this pass, decision `dirty-workspace`; a probe failure is `defer-probe-failed` |
 
@@ -71,10 +72,10 @@ lists carry the same six keys):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `policies.seat_scale.enabled` | `off` | Master kill switch. While off, no seat is examined and no clock is kept. |
-| `policies.seat_scale.observe` | `on` | OBSERVE mode: log `decision: "would-reap-observe"` and stop nothing. |
+| `policies.seat_scale.enabled` | `false` | Master kill switch. While it is `false`, no seat is examined and no clock is kept. |
+| `policies.seat_scale.observe` | `true` | OBSERVE mode: log `decision: "would-reap-observe"` and stop nothing. |
 | `policies.seat_scale.idle_threshold_minutes` | `240` | How long every predicate must hold before a reap (60–525600). |
-| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on stops that consumed effect (complete or partial). |
+| `policies.seat_scale.max_reaps_per_24h` | `12` | Rolling-24h cap on stops that consumed effect (complete or partial) (1–10000). |
 | `policies.seat_scale.protected_rigs` | `["coordination"]` | Rigs that are never reaped. `coordination` is always protected. |
 | `policies.seat_scale.opt_in_rigs` | `[]` | Rigs the reaper may manage. Empty means nothing is touched. |
 
@@ -95,9 +96,9 @@ Every pass writes to the append-only `events` table as `seat.reaped`:
 | `terminal` | the reaper self-terminated | `decision`: `reap-cap`, `failed-passes` or `stop_uncertain` |
 
 Decision values are `would-reap-observe`, `pending-work`, `dirty-workspace`,
-`defer-probe-failed`, `ineligible`, and the terminal reasons above. The same
-`events` ledger that records `session.stopped` carries the receipts; no separate
-notification is sent per seat in this slice.
+`defer-probe-failed`, `ineligible`, `post-compact-stage-owed`, and the terminal
+reasons above. The same `events` ledger that records `session.stopped` carries
+the receipts; no separate notification is sent per seat in this slice.
 
 ## Circuit breaker and escalation
 
@@ -108,8 +109,9 @@ notification is sent per seat in this slice.
 - Three consecutive failed passes (repeated probe or stop failures) similarly
   self-disable with a `failed-passes` terminal receipt, so the job never loops on
   a broken precondition.
-- A `stop_uncertain` result ends the pass immediately with a `stop_uncertain`
-  terminal receipt and marks that seat `attention_required`.
+- A `stop_uncertain` result, a stop with a partial effect, or an error after the
+  stop was tried ends the pass immediately with a `stop_uncertain` terminal
+  receipt and marks that seat `attention_required`.
 
 Self-termination is a safety stop, not a crash. To restore reaping after an
 operator has investigated, clear the control row in the daemon database
@@ -122,7 +124,7 @@ UPDATE seat_reaper_control SET terminal_reason = NULL WHERE singleton = 1;
 ```
 
 Clearing the row alone does not restore reaping: the running daemon keeps
-its `ended` flag and rejects `start()` after self-termination. There is no
+its `ended` flag and ignores `start()` after self-termination. There is no
 CLI verb for this in this slice; the breaker reset is a deliberate operator
 action.
 
@@ -132,6 +134,6 @@ action.
    `would-reap-observe` receipts appear with the expected eligibility snapshots.
 2. Turn `observe` off to enforce once those receipts match what you expect.
 
-To disable immediately, set `policies.seat_scale.enabled` to `off`; the next pass
+To disable immediately, run `rig config set policies.seat_scale.enabled false`; the next pass
 resets every clock. Work remains queued if the automatic resume cannot bring the
 seat back. Inspect the seat's status before choosing an explicit launch or restore.

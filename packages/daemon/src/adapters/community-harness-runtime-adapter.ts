@@ -221,7 +221,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
         // successor takes its own reserved one (a runner's grant names it), so its own hook posts count for it.
         const generation = authority?.generation ?? binding.launchGeneration;
         command = this.deps.seatLaunchEnvironment
-          ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
+          ? await this.deps.seatLaunchEnvironment.command(session, preset.command, { runtime: this.runtime, cwd: binding.cwd, nodeId: binding.nodeId, launcherPrefix, ...(generation ? { generation } : {}),
             ...(binding.launchWrapper?.length ? { failClosed: true, ...(!preset.runner ? { launchWrapper: binding.launchWrapper } : {}) } : {}) })
           : launcherPrefix + preset.command;
       } catch (error) {
@@ -272,7 +272,10 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
           ? "Native command dispatched; run-bound reporting could not be confirmed. Cleanup of its grant was attempted; nothing was replayed."
           : "Run-bound reporting unavailable; using existing unbound install-token reporting."] } : {}) }; }
       const unavailable = `community harness "${this.runtime}": its launch identity is unavailable: ${read.reason}`;
-      return preset.runner ? { ok: false, recovery: "attention_required", error: unavailable } : { ok: true, warnings: [unavailable] };
+      if (preset.runner) return { ok: false, recovery: "attention_required", error: unavailable };
+      // A launcher that names its conversation only later (at its first prompt) writes after the wait, or is still writing
+      // when it ends: the seat keeps this attempt's file, and the refresh before a snapshot reads it then (#4551).
+      return { ok: true, warnings: [unavailable], launchResultFile: attempt.file };
 
     } finally {
       try { await authority?.finish(launchSucceeded); } catch { /* optional reporting cannot change a native launch outcome */ }
@@ -290,7 +293,7 @@ export class CommunityHarnessRuntimeAdapter implements RuntimeAdapter {
     let command: string;
     try {
       command = this.deps.seatLaunchEnvironment
-        ? await this.deps.seatLaunchEnvironment.command(session, preset, { runtime: this.runtime, nodeId: binding.nodeId, launcherPrefix,
+        ? await this.deps.seatLaunchEnvironment.command(session, preset, { runtime: this.runtime, cwd: binding.cwd, nodeId: binding.nodeId, launcherPrefix,
           ...(binding.launchGeneration ? { generation: binding.launchGeneration } : {}),
           ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper, failClosed: true } : {}) })
         : launcherPrefix + preset;
@@ -349,8 +352,8 @@ const withdrawnBeforeInput = "The launch was withdrawn before community harness 
 const WRAPPER_UNAVAILABLE = "launch_wrapper unavailable; no agent started.";
 
 /** What a launch records about the community harness it started: the harness, its runner declaration and the hooks its
- *  preset declares its own script posts. */
-export interface LaunchedCommunityHarness { app: string; runner: boolean | "pi-rpc"; activityHooks?: string[] }
+ *  preset declares its own script posts, and the result file of a launch whose launcher hadn't reported within the wait. */
+export interface LaunchedCommunityHarness { app: string; runner: boolean | "pi-rpc"; activityHooks?: string[]; launchResultFile?: string }
 
 /** The community harness a launch with this adapter is for, with its preset's runner and hook declarations read now: what
  *  a launch records on its session (a start, a handover's successor), so a relaunch or restore resolves the same harness

@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { piUsageEntriesNodeKindIndexSchema } from "../src/db/migrations/215_pi_usage_entries_node_kind_index.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -10,7 +11,7 @@ import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { PiUsageEntriesStore, validPiUsageFact } from "../src/domain/pi-usage-entries-store.js";
 import { extractPiUsageFacts } from "../src/domain/pi-usage-facts.js";
-import { claudeContextTokens, readObservedCompactions, recordPiCompactions, AFTER_BASIS_CLAUDE } from "../src/domain/compaction-observations.js";
+import { claudeContextTokens, readObservedCompactions, readCompactionCondition, recordPiCompactions, AFTER_BASIS_CLAUDE } from "../src/domain/compaction-observations.js";
 import { Hono } from "hono";
 import { activityRoutes } from "../src/routes/activity.js";
 import os from "node:os";
@@ -47,7 +48,7 @@ describe("observed compactions (#4219)", () => {
   const sample = (n: number | null, sampledAt: string, generation: string | null = "g1") => ({
     availability: "known" as const, reason: null, source: "claude_statusline_json" as const, usedPercentage: 10, remainingPercentage: 90,
     contextWindowSize: 200000, totalInputTokens: 1, totalOutputTokens: 1, currentUsage: n === null ? null : usage(n), transcriptPath: null,
-    sessionId: "s", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
+    sessionId: "own-session", sessionName, sampledAt, fresh: true, occupantGeneration: generation ?? undefined,
   });
   const hook = (hookEvent: string, subtype: string | null, occurredAt: string, generation: string | null = "g1", sessionId: string | null = "own-session") =>
     store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent, subtype, occurredAt, generation: generation ?? undefined, sessionId: sessionId ?? undefined });
@@ -285,21 +286,122 @@ describe("observed compactions (#4219)", () => {
     }
   });
 
+  it("a same-moment report that arrives after its sibling was settled shares that after; with no settled sibling it waits for the next sample", () => {
+    for (const order of [["own-session", "unmatched"], ["unmatched", "own-session"]]) {
+      db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
+      db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
+      ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z"));
+      hook("SessionStart", "compact", T0, "g1", order[0]);
+      ctx.persist(nodeId, sample(40000, "2026-04-24T12:01:00.000Z")); // settles the first report
+      hook("SessionStart", "compact", T0, "g1", order[1]);            // the late same-moment report
+      ctx.persist(nodeId, sample(50000, "2026-04-24T12:02:00.000Z"));
+      expect(db.prepare("SELECT tokens_after, after_at FROM compaction_readings ORDER BY event_seq").all())
+        .toEqual([{ tokens_after: 40000, after_at: "2026-04-24T12:01:00.000Z" }, { tokens_after: 40000, after_at: "2026-04-24T12:01:00.000Z" }]);
+    }
+    // No settled sibling: the second report is pending and takes the next sample.
+    db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
+    db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
+    hook("SessionStart", "compact", T0, "g1", "own-session");
+    hook("SessionStart", "compact", T0, "g1", "unmatched");
+    expect(afters()).toEqual([null, null]);
+    ctx.persist(nodeId, sample(30000, "2026-04-24T12:01:00.000Z"));
+    expect(afters()).toEqual([30000, 30000]);
+  });
+
+  it("a settled row of another generation at the same moment is not copied by a late report in the first generation", () => {
+    tenures([["g1", "initial"], ["g2", "handover"]]);
+    hook("SessionStart", "compact", T0, "g2", "own-session");
+    ctx.persist(nodeId, sample(40000, "2026-04-24T12:01:00.000Z", "g2")); // settles the g2 row
+    hook("SessionStart", "compact", T0, "g1", "unmatched");                // a late g1 report at the same moment
+    const rows = () => db.prepare("SELECT generation, tokens_after, after_at, after_basis FROM compaction_readings ORDER BY event_seq").all() as any[];
+    expect(rows()[0]).toMatchObject({ generation: "g2", tokens_after: 40000, after_at: "2026-04-24T12:01:00.000Z", after_basis: AFTER_BASIS_CLAUDE });
+    expect(rows()[1]).toEqual({ generation: "g1", tokens_after: null, after_at: null, after_basis: null });
+    ctx.persist(nodeId, sample(50000, "2026-04-24T12:02:00.000Z", "g1")); // the g1 occupant's own sample settles it with its own value
+    expect(rows()[1]).toMatchObject({ generation: "g1", tokens_after: 50000, after_at: "2026-04-24T12:02:00.000Z" });
+    expect(rows()[0]).toMatchObject({ tokens_after: 40000, after_at: "2026-04-24T12:01:00.000Z" });
+  });
+
   it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
-    const plan = (sql: string, ...args: unknown[]) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
-    const settle = plan(`SELECT id, generation, tokens_after FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
-      AND julianday(observed_at) <= julianday(?) AND julianday(?) - julianday(observed_at) <= 0.25 ORDER BY julianday(observed_at) DESC, id DESC LIMIT 1`, nodeId, T0, T0);
-    const previous = plan(`SELECT observed_at FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
-      AND julianday(observed_at) < julianday(?) ORDER BY julianday(observed_at) DESC LIMIT 1`, nodeId, T0);
-    const duplicate = plan(`SELECT 1 FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact' AND generation IS ? AND observed_at = ?`, nodeId, "g1", T0);
-    for (const p of [settle, previous, duplicate]) { expect(p).toContain("idx_compaction_readings_node_observed"); expect(p).not.toMatch(/SCAN compaction_readings/); }
+    // These are the statements as written in compaction-observations.ts. The second half of the test checks the source still
+    // contains each one verbatim (whitespace aside), so the plans below cannot drift from what runs.
+    const stmts = {
+      guard: `SELECT 1 FROM compaction_readings r JOIN events e ON e.seq = r.event_seq
+      WHERE r.node_id = ? AND r.source = 'claude_session_start_compact' AND r.generation IS ? AND r.observed_at = ?
+        AND COALESCE(json_extract(e.payload, '$.activity.hookSessionId'), '') = ?`,
+      previous: `SELECT observed_at FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND julianday(observed_at) < julianday(?) ORDER BY julianday(observed_at) DESC LIMIT 1`,
+      settled: `SELECT tokens_after, after_at, after_basis FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND generation IS ? AND observed_at = ? AND tokens_after IS NOT NULL LIMIT 1`,
+      newest: `SELECT id, generation, observed_at, tokens_after FROM compaction_readings
+      WHERE node_id = ? AND source = 'claude_session_start_compact' AND julianday(observed_at) <= julianday(?)
+        AND julianday(?) - julianday(observed_at) <= 0.25
+      ORDER BY julianday(observed_at) DESC, id DESC LIMIT 1`,
+      settle: `UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ?
+      WHERE node_id = ? AND source = 'claude_session_start_compact' AND generation IS ? AND observed_at = ? AND tokens_after IS NULL`,
+    };
+    const args: Record<string, unknown[]> = {
+      guard: [nodeId, "g1", T0, ""], settled: [nodeId, "g1", T0], previous: [nodeId, T0], newest: [nodeId, T0, T0], settle: [1, T0, "basis", nodeId, "g1", T0],
+    };
+    const squash = (t: string) => t.replace(/\s+/g, " ");
+    const source = squash(fs.readFileSync(path.join(__dirname, "../src/domain/compaction-observations.ts"), "utf8"));
+    for (const [name, sql] of Object.entries(stmts)) {
+      expect(source, `${name} statement drifted from the source`).toContain(squash(sql));
+      const p = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args[name]!) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+      expect(p, name).toContain("idx_compaction_readings_node_observed");
+      expect(p, name).not.toMatch(/SCAN (compaction_readings|r)\b/);
+    }
+  });
+
+  it("a settle touches only the newest moment's unsettled rows: an earlier moment and an already-settled row are left as they were", () => {
+    ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z"));
+    hook("SessionStart", "compact", T0, "g1", "own-session");               // C1 at T0
+    ctx.persist(nodeId, sample(50000, "2026-04-24T12:01:00.000Z"));         // settles C1 at 50000
+    hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z", "g1", "own-session"); // C2, the newest moment
+    hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z", "g1", "unmatched");   // a second report at C2
+    // The first C2 row is already settled (the settle looks at the newest row, which stays the unsettled second one).
+    db.prepare("UPDATE compaction_readings SET tokens_after = 11111 WHERE event_seq = (SELECT MIN(event_seq) FROM compaction_readings WHERE observed_at = '2026-04-24T12:30:00.000Z')").run();
+    ctx.persist(nodeId, sample(30000, "2026-04-24T12:31:00.000Z"));
+    const rows = db.prepare("SELECT observed_at, tokens_after FROM compaction_readings ORDER BY event_seq").all();
+    expect(rows).toEqual([
+      { observed_at: T0, tokens_after: 50000 },                                   // earlier moment: still its own after
+      { observed_at: "2026-04-24T12:30:00.000Z", tokens_after: 11111 },           // already settled: not overwritten
+      { observed_at: "2026-04-24T12:30:00.000Z", tokens_after: 30000 },           // unsettled row at the newest moment: settled
+    ]);
+  });
+
+  it("a sample after a later report leaves an earlier unsettled moment unknown", () => {
+    hook("SessionStart", "compact", T0, "g1", "own-session");                 // C1, never sampled
+    hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z", "g1", "own-session"); // C2
+    ctx.persist(nodeId, sample(30000, "2026-04-24T12:31:00.000Z"));
+    expect(db.prepare("SELECT observed_at, tokens_after FROM compaction_readings ORDER BY event_seq").all()).toEqual([
+      { observed_at: T0, tokens_after: null },
+      { observed_at: "2026-04-24T12:30:00.000Z", tokens_after: 30000 },
+    ]);
+  });
+
+  it("a report with no occurredAt is stamped with the daemon's receive time; a same-time repost is a replay", () => {
+    const nowMs = Date.parse("2026-04-24T12:00:30.000Z");
+    const clocked = new AgentActivityStore({ db, eventBus: new EventBus(db), now: () => new Date(nowMs) });
+    const post = () => clocked.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", generation: "g1", sessionId: "own-session" });
+    post();
+    expect(db.prepare("SELECT observed_at FROM compaction_readings").all()).toEqual([{ observed_at: "2026-04-24T12:00:30.000Z" }]);
+    post(); // same receive time: a replay
+    expect(read().occupants[0].count).toBe(1);
   });
 
   it("the current occupant is marked and first; a no-launch adoption keeps its count, a real launch separates it, a late predecessor report stays behind", () => {
     tenures([["g1", "initial"], ["g2", "adopt"]]);
+    ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z", "g2")); // the adopter's samples carry g2
     hook("SessionStart", "compact", T0, "g1"); // the hook still carries the launch-time generation after the adoption
+    ctx.persist(nodeId, sample(40000, "2026-04-24T12:01:00.000Z", "g2"));
     hook("SessionStart", "compact", "2026-04-24T13:00:00.000Z", "g2");
     expect(read().occupants.map((o: any) => [o.occupantGeneration, o.current, o.count])).toEqual([["g2", true, 2]]);
+    // The count follows the chain, but a reading pairs only inside one generation: the g1 report has g2 samples around it, so
+    // its before and after stay unknown. (The g2 report, with a g2 sample before it, does pair.)
+    expect(db.prepare("SELECT generation, tokens_before, tokens_after FROM compaction_readings ORDER BY event_seq").all()).toEqual([
+      { generation: "g1", tokens_before: null, tokens_after: null },
+      { generation: "g2", tokens_before: 40000, tokens_after: null },
+    ]);
     tenures([["g1", "initial"], ["g2", "adopt"], ["g3", "handover"]]);
     expect(read().occupants.map((o: any) => [o.occupantGeneration, o.current, o.count])).toEqual([["g3", true, 0], ["g1", false, 1], ["g2", false, 1]]);
     hook("SessionStart", "compact", "2026-04-24T14:00:00.000Z", "g1"); // a late report from the predecessor
@@ -343,6 +445,95 @@ describe("observed compactions (#4219)", () => {
         compactions: facts.filter((f) => f.kind === "compaction").map((f) => ({ entryId: f.entryId, entryTimestamp: f.entryTimestamp, tokensBefore: f.tokensBefore ?? null, completed: f.completed ?? null })) }, T0);
     };
     const pi = () => readObservedCompactions(db, nodeId, "pi") as any;
+
+    it("the Pi guard and entries lookups use the (node, kind) index, not a scan of the usage table, and the source still contains them verbatim", () => {
+      migrate(db, [piUsageEntriesNodeKindIndexSchema]);
+      const stmts: Record<string, string> = {
+        guard: "SELECT 1 FROM pi_usage_entries WHERE node_id = ? LIMIT 1",
+        entries: `SELECT e.entry_timestamp AS at, e.occupant_generation AS gen, t.boot_at AS boot,
+          r.tokens_before, r.window_tokens, r.tokens_after, r.after_at, r.after_basis, r.completed
+        FROM pi_usage_entries e
+        LEFT JOIN compaction_readings r ON r.pi_session_id = e.pi_session_id AND r.pi_entry_id = e.entry_id
+        LEFT JOIN occupant_tenures t ON t.node_id = e.node_id AND t.generation_uuid = e.occupant_generation
+        WHERE e.node_id = ? AND e.kind = 'compaction' AND e.origin = 'own' AND (r.completed IS NULL OR r.completed = 1)
+        ORDER BY e.entry_timestamp ASC, e.id ASC`,
+      };
+      const squash = (t: string) => t.replace(/\s+/g, " ");
+      const source = squash(fs.readFileSync(path.join(__dirname, "../src/domain/compaction-observations.ts"), "utf8"));
+      for (const [name, sql] of Object.entries(stmts)) {
+        expect(source, `${name} statement drifted from the source`).toContain(squash(sql));
+        const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(nodeId) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+        expect(plan, name).toContain("idx_pi_usage_entries_node_kind");
+        expect(plan, name).not.toMatch(/SCAN (e|pi_usage_entries)\b/);
+      }
+    });
+
+    // Pi's entry times are the runner's own strings: they may carry an offset, and a stored one may not be a time at all.
+    const comp = (id: string, ts: string) => ({ type: "compaction", id, parentId: "a1", timestamp: ts, summary: "s", tokensBefore: 120000, usage: { input: 5, output: 5 } });
+    const turn = (id: string, ts: string, input: number) => ({ type: "message", id, timestamp: ts, message: { role: "assistant", usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 } } });
+    const afters = () => pi().occupants.flatMap((o: any) => o.observations).map((o: any) => o.tokensAfter);
+
+    it("an entry whose time can't be read is never the seat's own compaction, whether posted or already stored", () => {
+      post([entries[0]!, comp("bad", "!")]);
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 0 });
+      post([comp("c9", "2026-04-24T12:00:00.000Z")]);
+      expect(pi().occupants[0].count).toBe(1);
+      db.prepare("UPDATE pi_usage_entries SET entry_timestamp = 'not a time' WHERE entry_id = 'c9'").run();   // stored before the reader knew
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 0 });
+      // The count a watch reads is the same: a threshold of 1 has nothing to act on.
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 0 });
+    });
+
+    it("the first turn after a compaction is chosen by instant: an earlier turn written with an offset is not its floor", () => {
+      // 12:30+01:00 is 11:30Z, before the compaction at 12:10Z, though it sorts after it as text.
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), turn("early", "2026-12-08T12:30:00+01:00", 500), turn("late", "2026-12-08T12:40:00Z", 700)]);
+      expect(afters()).toEqual([700]);
+    });
+
+    it("a turn at the very instant of the compaction (another offset) is not after it", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T13:10:00+01:00"), turn("same", "2026-12-08T12:10:00Z", 300)]);
+      expect(afters()).toEqual([null]);
+      post([turn("next", "2026-12-08T12:20:00Z", 900)]);
+      expect(afters()).toEqual([900]);
+    });
+
+    it("each compaction's floor is its own first turn by instant, with the next compaction as the end of its interval", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), comp("c2", "2026-12-08T13:30:00+01:00"), turn("e", "2026-12-08T12:20:00Z", 1000), turn("f", "2026-12-08T12:40:00Z", 2000)]);
+      expect(afters()).toEqual([1000, 2000]);
+    });
+
+    it("a turn with an unreadable time is no one's floor, and an unset floor is not pinned by it", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z"), turn("junk", "!", 111), turn("ok", "2026-12-08T12:20:00Z", 222)]);
+      expect(afters()).toEqual([222]);
+    });
+
+    // One instant (2026-12-08 12:10:00Z) written four ways; a turn `delta` minutes from it is after it only when delta > 0.
+    const forms: Array<[string, (ms: number) => string]> = [
+      ["Z", (ms) => new Date(ms).toISOString().replace(".000Z", "Z")],
+      ["Z with ms", (ms) => new Date(ms).toISOString()],
+      ["+01:00", (ms) => new Date(ms + 3600000).toISOString().replace(".000Z", "+01:00")],
+      ["-05:00", (ms) => new Date(ms - 5 * 3600000).toISOString().replace(".000Z", "-05:00")],
+    ];
+    const I = Date.parse("2026-12-08T12:10:00Z");
+    const CASES = forms.flatMap(([cf, cw]) => forms.flatMap(([tf, tw]) => ([[-30, false], [0, false], [10, true]] as const).map(([delta, after]) => ({ cf, tf, delta, after, cw, tw }))));
+    it.each(CASES)("compaction as $cf, turn as $tf, $delta min from it: after = $after", ({ delta, after, cw, tw }) => {
+      post([entries[0]!, comp("c1", cw(I)), turn("t", tw(I + delta * 60000), 4242)]);
+      expect(afters()).toEqual([after ? 4242 : null]);
+    });
+
+    it("a first own entry with an unreadable time does not mask the real compactions: the latest is the real one", () => {
+      post([entries[0]!, comp("bad", "!"), comp("c1", "2026-04-24T12:00:00.000Z"), turn("t", "2026-04-24T12:05:00.000Z", 777)]);
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 1, floor: { status: "known", tokens: 777 } });
+    });
+
+    it("a floor already stored from before the compaction is not read as its floor", () => {
+      post([entries[0]!, comp("c1", "2026-12-08T12:10:00Z")]);
+      db.prepare("UPDATE compaction_readings SET tokens_after = 5, after_at = '2026-12-08T11:00:00Z', after_basis = 'x' WHERE pi_entry_id = 'c1'").run();
+      tenures([["g1", "initial"]]);
+      expect(readCompactionCondition(db, nodeId, "pi")).toMatchObject({ status: "known", count: 1, floor: { status: "unknown", reason: "after_not_settled" } });
+    });
 
     it("two compactions then one turn: the turn is only the later compaction's after, the earlier stays unknown", () => {
       const c2 = { ...(entries[1] as any), id: "c2", timestamp: "2026-04-24T12:30:00.000Z" };

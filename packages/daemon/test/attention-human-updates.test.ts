@@ -3,17 +3,16 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { once } from "node:events";
 import { get } from "node:http";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { attentionRoutes } from "../src/routes/attention.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import type { AttentionRead } from "../src/attention-surface.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 async function fixture(healthRecords: unknown[] = []) {
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db));
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("queueRepo" as never, queue as never); c.set("healthProjection" as never, { records: () => healthRecords, coverage: () => [] } as never); await next(); });
@@ -61,7 +60,7 @@ it("serves never-delivered open human updates as read-only FYIs over actual HTTP
     expect(detail).toContain("Body for urgent"); expect(detail).toContain("Supplement urgent");
     expect(detail).toContain("no action needed"); expect(detail).not.toContain("Decision route:");
     expect(detail).not.toContain("Delivered:");
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
   } finally { await f.close(); }
 });
 
@@ -117,7 +116,7 @@ it("preserves explicit decisions, legacy decisions and human blockers as actions
     const before = f.db.serialize(), read = await f.read("queue:decision");
     expect(read.items.filter(i => i.kind === "action").map(i => i.id).sort()).toEqual(["queue:blocker", "queue:decision", "queue:legacy"]);
     expect(read.detail?.lines.join("\n")).toContain("Decision route:");
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
   } finally { await f.close(); }
 });
 
@@ -130,7 +129,7 @@ it("keeps the delivery-history endpoint receipt based and permits closed deliver
     const history = await f.readJson("/api/queue/human-updates?limit=20") as { items: Array<{ qitemId: string; deliveryReceipt: string }> };
     expect(history.items.map(i => i.qitemId)).toEqual(["delivered"]);
     expect(history.items[0]?.deliveryReceipt).toContain("1000.0001");
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
   } finally { await f.close(); }
 });
 
@@ -147,7 +146,7 @@ it("reads open human FYIs without a delivery receipt and reports a bounded windo
     const all = await f.readJson("/api/queue/open-human-updates?limit=20") as { items: Array<{ qitemId: string }>; truncated: boolean };
     expect(all.items.map(i => i.qitemId)).toEqual(["urgent", "routine"]);
     expect(all.truncated).toBe(false);
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
   } finally { await f.close(); }
 });
 
@@ -171,7 +170,7 @@ it("keeps critical, urgent then routine updates in the actual HTTP attention res
     f.row("critical", { priority: "critical", at: "2026-10-01T12:00:00Z" });
     const before = f.db.serialize();
     expect((await f.read()).items.map(i => i.id)).toEqual(["queue-update:critical", "queue-update:urgent", "queue-update:routine"]);
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
   } finally { await f.close(); }
 });
 

@@ -162,10 +162,10 @@ function pendingTransportFailureReceipt(
 }
 
 /** Default local-attachment reader: an absolute path with an attachment extension, a regular file
- *  of at most LOCAL_ATTACHMENT_MAX_BYTES, readable — else null (not an attachment), or { skipped }
- *  when it is an attachment that can't be sent (too large, missing, unreadable), so the miss is
- *  logged rather than silent. */
-export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope): LocalAttachment | null {
+ *  of at most `maxBytes` (LOCAL_ATTACHMENT_MAX_BYTES unless a caller with a smaller cap names one), readable — else null
+ *  (not an attachment), or { skipped } when it is an attachment that can't be sent (too large, missing, unreadable), so
+ *  the miss is logged rather than silent. A network answer's file reads through this too (network-connector.ts). */
+export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope, maxBytes = LOCAL_ATTACHMENT_MAX_BYTES): LocalAttachment | null {
   if (!path.isAbsolute(refPath)) return null;
   if (!LOCAL_ATTACHMENT_EXT.has(path.extname(refPath).toLowerCase())) return null;
   // A scoped writer's evidence is read only inside the roots its grant names, judged now, at the read: the reference
@@ -190,8 +190,8 @@ export function defaultReadLocalImage(refPath: string, scope?: AttachmentScope):
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { skipped: "not a regular file" };
     if (scope && !stillAt(file, st)) return { skipped: "outside the shared roots its writer may read" };
-    if (st.size > LOCAL_ATTACHMENT_MAX_BYTES) {
-      return { skipped: `${st.size} bytes is over the ${LOCAL_ATTACHMENT_MAX_BYTES}-byte attachment cap` };
+    if (st.size > maxBytes) {
+      return { skipped: `${st.size} bytes is over the ${maxBytes}-byte attachment cap` };
     }
     const bytes = new Uint8Array(st.size);
     let read = 0;
@@ -343,6 +343,10 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
           tags: q.tags,
           evidenceRef: q.evidenceRef,
           bodyOpenFence: q.bodyOpenFence,
+          closedNotice: q.closedNotice,
+          // The short reminder belongs in the earlier question's thread. Where that thread can't be used (the seat's
+          // channel changed), the post is a new top-level message and carries the whole question.
+          reminder: threadTs !== undefined ? q.reminder : null,
         },
         {
           sourceLabel: opts.sourceLabel,
@@ -731,7 +735,24 @@ export type SubsystemSlackDeliverFn = SubsystemDeliverFn & {
 export function subsystemSlackDeliver(opts: SubsystemSlackDeliveryOpts): SubsystemSlackDeliverFn {
   const fn: SubsystemDeliverFn = async (decision) => {
     if (opts.delivered.load().has(decision.decisionId)) return { ok: true };
-    const q = (decision.payload ?? {}) as DeliveryPart;
+    let q = (decision.payload ?? {}) as DeliveryPart;
+    // #897 — the first attempt decides the shape from the real render and records it; a retry renders
+    // with the recorded mention and cuts, so it can't switch between one message and a split or move a cut.
+    let recorded: DeliveryPlan | undefined;
+    try { recorded = recordedPlan(opts.attempted.load(), decision.decisionId); }
+    catch (error) { return { ok: false, class: "receipt-failed", detail: `delivery plan is unreadable: ${(error as Error).message}` }; }
+    // Choose the full question before preflight and splitting, not only at the final post. A multipart retry keeps
+    // that form from its recorded cuts, even after its first part established a thread for the remaining parts.
+    if (q.reminder) {
+      const attempted = opts.attempted.load();
+      const channel = firstAttemptChannel(opts, attempted, decision.decisionId)
+        ?? firstAttemptChannel(opts, attempted, partIdFor(decision.decisionId, 2, 0))
+        ?? opts.resolveChannel?.(q) ?? opts.channel;
+      if (recorded?.body || opts.resolveThreadTs?.(q, channel) === undefined) {
+        q = { ...q, reminder: null };
+        decision = { ...decision, payload: q };
+      }
+    }
     let parts: DeliveryPart[] = q.humanDetail
       ? [
           { ...q, humanDetail: undefined, body: `${q.body ?? ""}\n\n${DETAIL_NOTE}` },
@@ -740,11 +761,6 @@ export function subsystemSlackDeliver(opts: SubsystemSlackDeliveryOpts): Subsyst
           { ...q, humanDetail: undefined, humanQuestions: undefined, summary: `Supplemental detail: ${q.summary ?? ""}`, body: q.humanDetail, media: [], evidenceRef: null, state: null },
         ]
       : [q];
-    // #897 — the first attempt decides the shape from the real render and records it; a retry renders
-    // with the recorded mention and cuts, so it can't switch between one message and a split or move a cut.
-    let recorded: DeliveryPlan | undefined;
-    try { recorded = recordedPlan(opts.attempted.load(), decision.decisionId); }
-    catch (error) { return { ok: false, class: "receipt-failed", detail: `delivery plan is unreadable: ${(error as Error).message}` }; }
     const authored = parts;
     /** The parts a plan renders to, preflighted; with no plan, decide one from the real render. */
     const choose = (kept?: DeliveryPlan) => {

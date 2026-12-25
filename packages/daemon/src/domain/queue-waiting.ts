@@ -1,15 +1,16 @@
 import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
-import { isTypedGateBlocker } from "./queue-blocker.js";
+import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import type Database from "better-sqlite3";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
-import { nextDueAt } from "./watchdog-due.js";
+import { isoOrNull, nextDueAt } from "./watchdog-due.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { isNetworkInstructionsNotice } from "./network/network-instructions-notice.js";
 import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
@@ -20,11 +21,16 @@ export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 // This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
 export { reusedStatement };
 
-/** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
- * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads
+/** Compare with the immediately preceding row, including fired wakes, before excluding bookkeeping.
+ * Inbox scans can also see new observations on rows whose tag lets intake fold work into them.
+ * The existing (qitem_id, transition_id) index serves both newest-first reads
  * and predecessor lookups; no history-wide window is needed. A long excluded tail still has to be visited. */
-function meaningfulTransitionPredicate(hasWakes: boolean): string {
+function meaningfulTransitionPredicate(hasWakes: boolean, includeIntakeUpdates = false): string {
   return `(t.actor_session NOT IN ('watchdog@system', 'wake-ladder@system', 'daemon@kernel', 'daemon@system')
+    ${includeIntakeUpdates ? `OR (t.actor_session = 'daemon@kernel'
+      AND t.transition_note GLOB 'Stream observation added: *'
+      AND EXISTS (SELECT 1 FROM queue_items q, json_each(q.tags) tag
+        WHERE q.qitem_id = t.qitem_id AND tag.value = ?))` : ""}
     OR t.state IS NOT (SELECT p.state FROM queue_transitions p
       WHERE p.qitem_id = t.qitem_id AND p.transition_id < t.transition_id ORDER BY p.transition_id DESC LIMIT 1))
     ${hasWakes ? "AND NOT EXISTS (SELECT 1 FROM queue_transition_wakes w WHERE w.transition_id = t.transition_id AND w.phase = 'fired')" : ""}`;
@@ -59,7 +65,7 @@ export function lastInboxCheckInAt(db: Database.Database, session: string): stri
 
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
  * Every requested id is a key of the result; an id without a meaningful transition maps to null. */
-export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[]): Map<string, { id: number; at: string } | null> {
+export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[], options?: { inboxIntakeTag: string }): Map<string, { id: number; at: string } | null> {
   const unique = [...new Set(ids)];
   const out = new Map<string, { id: number; at: string } | null>(unique.map((id) => [id, null]));
   if (unique.length === 0) return out;
@@ -68,9 +74,9 @@ export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonl
   const rows = reusedStatement(db, `SELECT found.qitem_id, found.transition_id, found.ts
     FROM json_each(?) requested JOIN queue_transitions found ON found.transition_id = (
       SELECT t.transition_id FROM queue_transitions t
-      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes)}
+      WHERE t.qitem_id = requested.value AND ${meaningfulTransitionPredicate(hasWakes, options !== undefined)}
       ORDER BY t.transition_id DESC LIMIT 1
-    )`).all(JSON.stringify(unique)) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
+    )`).all(JSON.stringify(unique), ...(options ? [options.inboxIntakeTag] : [])) as Array<{ qitem_id: string; transition_id: number; ts: string }>;
   for (const row of rows) out.set(row.qitem_id, { id: row.transition_id, at: row.ts });
   return out;
 }
@@ -118,6 +124,9 @@ export interface WaitingReads {
   statements?: WaitingStatements;
   /** lastMeaningfulTransitionMany over the listing's rows and their qitem blockers; an id it lacks is read alone. */
   meaningful?: ReadonlyMap<string, { id: number; at: string } | null>;
+  /** Each destination's escalation owner, kept as the listing's rows resolve it: every row to one destination reads the
+   *  same topology in the same synchronous pass. */
+  escalationOwners?: Map<string, string | null>;
 }
 
 /** One row's last meaningful transition: from the listing's batch when it read this id, else read alone. */
@@ -159,12 +168,28 @@ export interface NetworkWait {
   observedAt: string;
 }
 
+/** What this daemon last read of a blocker on another host's item (`host:<hostId>/<qitemId>`). Kept in memory only, so a
+ *  restart starts every such wait `unknown` / `unchecked` until the next check. `unknown` never carries a state: it says
+ *  why the item's state isn't known now, and what was last seen of it. */
+export interface RemoteBlockerObservation {
+  status: "observed" | "unknown";
+  reason?: "unreachable" | "auth-failed" | "remote-error" | "missing" | "host-unresolved" | "unchecked";
+  state: string | null;
+  owner: string | null;
+  lastObservedState: string | null;
+  observedAt: string | null;
+  checkedAt: string | null;
+  nextCheckAt: string | null;
+}
+
+export type RemoteBlockerView = { hostId: string; qitemId: string } & Omit<RemoteBlockerObservation, "owner">;
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait; remote?: RemoteBlockerView } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;
@@ -186,9 +211,17 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   const blocker = row.blocked_on && !isTypedGateBlocker(row.blocked_on) ? statements.statement(
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
-  let recoveryOwner: string | null = null;
-  try { recoveryOwner = hasConsumedEscalationHop(db, id)
-    ? null : resolveEscalationOwner(db, row.destination_session, acceptsDestination).owner; } catch { /* bootstrap schema has no routing evidence */ }
+  // Only an open row's backstop names a recovery owner, so it's resolved where one is named and never for a closed row.
+  const recoveryOwner = (): string | null => {
+    try {
+      if (hasConsumedEscalationHop(db, id)) return null;
+      const known = reads?.escalationOwners;
+      if (known?.has(row.destination_session)) return known.get(row.destination_session) ?? null;
+      const owner = resolveEscalationOwner(db, row.destination_session, acceptsDestination).owner;
+      known?.set(row.destination_session, owner);
+      return owner;
+    } catch { return null; /* bootstrap schema has no routing evidence */ }
+  };
   const subject = row.blocked_on ? blocker?.destination_session ?? row.blocked_on : row.destination_session;
   let observed: ReturnType<WaitingActivityReader> = null;
   try { observed = readActivity?.(subject) ?? null; } catch { /* unavailable remains unknown */ }
@@ -205,7 +238,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
   if (row.state === "pending" || row.state === "in-progress") {
     const base = row.state === "pending" ? view.actionableSince : meaningful?.at;
     const delay = row.state === "pending" ? unclaimedSeconds() : resolvePickupThresholdMinutes() * 60;
-    view.nextBackstop.owner = recoveryOwner ?? row.destination_session;
+    view.nextBackstop.owner = recoveryOwner() ?? row.destination_session;
     view.nextBackstop.dueAt = base ? new Date(Date.parse(base) + delay * 1000).toISOString() : null;
     view.nextBackstop.mechanism = row.state === "pending" ? "queue-stuck-sweep:unclaimed" : "queue-stuck-sweep:pickup (activity checked at detection)";
     // A queue-only seat's cold watchdog reminder (#3076) waits, with no nudge, for a person or the seat's next turn; the
@@ -220,6 +253,11 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
       view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
         mechanism: "none (OpenRig's team notice: information only, with nothing to claim or do; no timed sweep)" };
     }
+    // OpenRig's standing instructions for a network are information to read, too: the sweep files no finding for them.
+    if (isNetworkInstructionsNotice(row)) {
+      view.nextBackstop = { owner: row.destination_session, dueAt: null, intervalSeconds: null,
+        mechanism: "none (OpenRig's standing instructions for a network: information to read, not work; no timed sweep)" };
+    }
   }
   if (row.state === "blocked") {
     const hasTimers = statements.hasTable("queue_transition_wakes");
@@ -229,15 +267,20 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
         AND w.transition_id = (SELECT MAX(a.transition_id) FROM queue_transition_wakes a
           WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
         ${boundary}
-      ORDER BY w.transition_id DESC LIMIT 1`).get(id)) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
+      ORDER BY w.transition_id DESC LIMIT 1`).get(id), db) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
     // The scheduler's own due time: a never-evaluated reminder fires one interval after registration (#801),
     // and the wake-now marker is due now (#860).
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
       intervalSeconds: timer.interval_seconds, scanIntervalSeconds: timer.scan_interval_seconds, lastEvaluationAt: timer.last_evaluation_at }) : null;
     const liveBlocker = blocker && ["pending", "in-progress", "blocked"].includes(blocker.state);
+    // A cadence stored too long for a Date (written before updates were bounded) has no due time to show: it reads as
+    // unknown and says why, and the view stays readable.
+    const timerDueAt = timer ? isoOrNull(timerDue ?? Date.now()) : null;
     view.nextBackstop = timer ? {
-      owner: row.destination_session, mechanism: `watchdog:${timer.job_id}`, intervalSeconds: timer.interval_seconds,
-      dueAt: new Date(timerDue ?? Date.now()).toISOString(),
+      owner: row.destination_session, intervalSeconds: timer.interval_seconds, dueAt: timerDueAt,
+      mechanism: timerDueAt === null
+        ? `watchdog:${timer.job_id} (due time unknown: its ${timer.scan_interval_seconds ?? timer.interval_seconds}s cadence reaches past the latest date a timer can hold)`
+        : `watchdog:${timer.job_id}`,
     } :{ owner: liveBlocker ? blocker.destination_session : row.destination_session, mechanism: liveBlocker ? "blocker-transition / queue-stuck-sweep" : NO_TIMED_BACKSTOP, dueAt: null, intervalSeconds: liveBlocker ? sweepInterval : null };
     if (timer) {
       let notice: { at: string; deliveryStatus: string } | undefined;
@@ -248,7 +291,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
       } catch { /* operator YAML has no queue notice */ }
       // A queue-only seat's notice (#3076) was noted on the row or became a queue row: held at the seat, and the stuck
       // sweep files no unconsumed-wait finding for it. The timer stays the backstop.
-      if (notice && !isQueueOnlyDeliveryCode(notice.deliveryStatus)) view.nextBackstop = { owner: recoveryOwner ?? row.source_session, mechanism: `unconsumed wait notice; delivery=${notice.deliveryStatus}`, intervalSeconds: sweepInterval,
+      if (notice && !isQueueOnlyDeliveryCode(notice.deliveryStatus)) view.nextBackstop = { owner: recoveryOwner() ?? row.source_session, mechanism: `unconsumed wait notice; delivery=${notice.deliveryStatus}`, intervalSeconds: sweepInterval,
         dueAt: new Date(Date.parse(notice.at) + resolvePickupThresholdMinutes() * 60_000).toISOString() };
     }
   }

@@ -3,8 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -16,6 +14,7 @@ import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { deriveResumeToken } from "../src/domain/resume-token-capture.js";
 import { ResumeMetadataRefresher } from "../src/domain/resume-metadata-refresher.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const oldId = "11111111-1111-4111-8111-111111111111";
 const newId = "22222222-2222-4222-8222-222222222222";
@@ -32,8 +31,7 @@ describe("Claude current conversation at shutdown", () => {
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-clear-resume-"));
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     rigRepo = new RigRepository(db);
     registry = new SessionRegistry(db);
     eventBus = new EventBus(db);
@@ -161,6 +159,18 @@ describe("Claude current conversation at shutdown", () => {
     expect(f.tmux.getPanePid).toHaveBeenCalledTimes(2);
     expect(f.tmux.listPanes).toHaveBeenCalledTimes(2);
     expect(f.tmux.listPanes).toHaveBeenLastCalledWith(f.name, true);
+  });
+
+  it.each([true, false])("captures the current conversation across a missing argument sample (missing first=%s)", async missingFirst => {
+    const f = fixture();
+    let reads = 0;
+    f.listClaudeProcesses.mockImplementation(async () => {
+      const readable = (++reads > 1) === missingFirst;
+      return f.rows.map(row => row.pid === 901 ? { ...row,
+        argv: readable ? ["claude", "--session-id", oldId, "--name", f.name] : null } : row);
+    });
+    expect(await f.refresher.captureClaudeSessionId(f.name, { nodeId: f.node.id })).toBe(newId);
+    expect(reads).toBe(2);
   });
 
   it("resolves a relative Claude config directory against the seat's directory, not the daemon's", async () => {

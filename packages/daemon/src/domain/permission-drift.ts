@@ -14,8 +14,16 @@ export interface AppliedLaunchObservation {
   approvalPolicy?: CodexObservedApprovalPolicy | null;
   /** Codex: true when the launch added --no-daemon, false when the probe found no such option; absent when not probed. */
   daemonOptOut?: boolean;
+  /** Codex, plain `-s workspace-write` floor only: true when the launch decided to add
+   *  -c sandbox_workspace_write.network_access=true, false when it decided not to (Codex's configuration then decides);
+   *  absent when no decision was made or recorded. */
+  networkOverride?: boolean;
+  /** Codex: the version the launch's own binary reported, absent when it wasn't read. It decides the form a resume of the
+   *  seat takes (codexResumeKeepsSavedRoots). */
+  codexVersion?: string;
   /** Claude: the autoMode block this launch sent in --settings; null when it sent none, absent when not recorded. */
   claudeAutoMode?: import("./claude-auto-mode.js").AppliedClaudeAutoMode;
+  statusLineDecision?: import("./types.js").StatusLineDecision;
 }
 
 export type TransportState = "healthy" | "connect" | "timeout" | "response";
@@ -64,13 +72,26 @@ export interface PermissionDriftFs {
 }
 
 export function parseClaudePermissionModes(help: string): string[] | null {
-  const start = help.indexOf("--permission-mode <mode>");
+  const lines = help.split(/\r?\n/);
+  const start = lines.findIndex(line => /^[ \t]*(?:-[A-Za-z0-9],[ \t]*)?--permission-mode[ \t]+<mode>(?=[ \t]|$)/.test(line));
   if (start < 0) return null;
-  const block = help.slice(start, start + 600);
-  const choices = block.match(/choices:\s*([^)]+)\)/)?.[1];
+  const option = lines[start]!;
+  const indent = option.search(/\S/);
+  const block = [option];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.search(/\S/) <= indent || /^[ \t]*--?[A-Za-z0-9]/.test(line)) break;
+    block.push(line);
+  }
+  const choices = block.join("\n").match(/\bchoices:\s*([^)]+)\)/)?.[1];
   if (!choices) return null;
-  const values = [...choices.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
-  return values.length > 0 ? values : null;
+  const values: string[] = [];
+  for (const entry of choices.replace(/,\s*default:\s*"[^"\r\n]*"\s*$/, "").split(",")) {
+    const value = /^"([^"\r\n]+)"$/.exec(entry.trim())?.[1];
+    if (!value) return null;
+    values.push(value);
+  }
+  return values;
 }
 
 export function observeClaudePermission(flag: string): AppliedLaunchObservation {
@@ -82,6 +103,9 @@ export function observeClaudePermission(flag: string): AppliedLaunchObservation 
   if (flag.trim() === "--dangerously-skip-permissions") {
     return { runtime: "claude-code", axis: "permission", state: "observed", value: "bypassPermissions", reason: "emitted_launch_arguments" };
   }
+  // No flag is a seat on Claude's own mode (claudePostureFlag): the launch chose nothing, so the mode Claude started in
+  // is known only from the seat itself (its hooks' permission_mode).
+  if (flag.trim() === "") return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "claude_own_mode" };
   return { runtime: "claude-code", axis: "permission", state: "unknown", value: null, reason: "unrecognized_launch_argument" };
 }
 

@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 import nodePath from "node:path";
-import { CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
+import { CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH, managedClaudeNodeCommand, parseManagedClaudeNodeCommand, renderManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { CONTEXT_COLLECTOR_RELATIVE_PATH, contextUsageDirectory, providerUsageDirectory } from "./telemetry-state-paths.js";
 import { storedStatuslineThrottle, throttledCollectorCommand } from "./claude-statusline-throttle.js";
 
@@ -30,11 +30,16 @@ const OWNED_COLLECTOR_SUFFIXES = [
   nodePath.sep + nodePath.join(".openrig", "context-collector.cjs"),
 ];
 
+function isCollectorPath(script: string): boolean {
+  const path = process.platform === "win32" ? script.replaceAll("/", nodePath.sep) : script;
+  return OWNED_COLLECTOR_SUFFIXES.some(suffix => path.endsWith(suffix));
+}
+
 export function isOwnedCollectorCommand(cmd: string): boolean {
   if (/[\r\n]/.test(cmd)) return false;
   const parsed = parseManagedClaudeNodeCommand(cmd);
   if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)) {
-    return OWNED_COLLECTOR_SUFFIXES.some((suffix) => parsed.args[0]!.endsWith(suffix));
+    return isCollectorPath(parsed.args[0]!);
   }
   return restrictedUnquotedCollectorScript(cmd) !== null;
 }
@@ -44,7 +49,7 @@ function restrictedUnquotedCollectorScript(cmd: string): string | null {
   const tokens = cmd.trim().split(/\s+/);
   if ((tokens.length !== 3 && tokens.length !== 4) || tokens[0] !== "node") return null;
   if (tokens.some((token) => /[;&|<>`$()'"\\]/.test(token))) return null;
-  return OWNED_COLLECTOR_SUFFIXES.some((suffix) => tokens[1]!.endsWith(suffix)) ? tokens[1]! : null;
+  return isCollectorPath(tokens[1]!) ? tokens[1]! : null;
 }
 
 /** Without a repointed owned command as evidence, teardown only takes back this release's collector bytes. */
@@ -72,10 +77,23 @@ function lastUnquotedPipe(command: string): number {
   return last;
 }
 
+/** Unwrap only the exact native command generated for this seat and interval. */
+function nativeThrottle(command: string): { plain: string; session: string } | null {
+  const native = parseManagedClaudeNodeCommand(command);
+  if (!native || native.args.length !== 6 || native.args[3] !== "--throttle") return null;
+  const seconds = storedStatuslineThrottle(Number(native.args[5]));
+  const session = native.args[4]!;
+  const plain = managedClaudeNodeCommand(native.executable, ...native.args.slice(0, 3));
+  return seconds !== null && command === throttledCollectorCommand({ collectorCommand: plain, contextDir: native.args[1]!, sessionName: session, seconds })
+    ? { plain, session } : null;
+}
+
 /** Recognise the previous launch-local collector even after its installation or Node interpreter has moved.
  * The shipped asset had exactly the two instance output directories. A user's pipeline, including one that
  * ends in that asset, is theirs unless the whole string is the wrapper OpenRig generated for this seat. */
 export function isLaunchCollectorCommand(command: string, session: string, current: string | undefined): boolean {
+  const throttle = nativeThrottle(command);
+  if (throttle) return throttle.session === session && isLaunchCollectorCommand(throttle.plain, session, current);
   if (isOwnedCollectorCommand(command)) return true;
   const pipe = lastUnquotedPipe(command);
   const tail = pipe < 0 ? command : command.slice(pipe + 2);
@@ -85,10 +103,11 @@ export function isLaunchCollectorCommand(command: string, session: string, curre
   if (!script || !contextDir) return false;
   if (tail !== current && !isOwnedCollectorCommand(tail)) {
     const home = nodePath.dirname(nodePath.dirname(contextDir));
-    if (!nodePath.isAbsolute(script) || !script.endsWith("/daemon/assets/claude-statusline-context.cjs")
-      || !nodePath.isAbsolute(contextDir) || parsed.args.length !== 3 || contextDir !== contextUsageDirectory(home)
-      || providerDir !== providerUsageDirectory(home)) return false;
-    const generated = managedClaudeNodeCommand(parsed.executable, ...parsed.args);
+    if (!nodePath.isAbsolute(script) || !(process.platform === "win32" ? script.replaceAll("\\", "/") : script).endsWith("/daemon/assets/claude-statusline-context.cjs")
+      || !nodePath.isAbsolute(contextDir) || parsed.args.length !== 3 || nodePath.normalize(contextDir) !== contextUsageDirectory(home)
+      || (!providerDir || nodePath.normalize(providerDir) !== providerUsageDirectory(home))) return false;
+    const generated = tail.startsWith("exec ") ? renderManagedClaudeNodeCommand("linux", parsed.executable, ...parsed.args)
+      : managedClaudeNodeCommand(parsed.executable, ...parsed.args);
     // A nonstandard process.execPath caused the older writer to fall back to an unquoted PATH lookup of node.
     if (tail !== generated && !(parsed.executable === "node" && tail === generated.replace(/^exec 'node' /, "exec node "))) return false;
   }
@@ -101,16 +120,17 @@ export function isLaunchCollectorCommand(command: string, session: string, curre
  *  A throttled command is a shell one-liner whose last pipe runs the collector, so its tail is parsed, not the whole
  *  line. A user command that merely contains the path is not an owned command and returns null. */
 export function collectorCommandScriptPath(command: string): string | null {
+  command = nativeThrottle(command)?.plain ?? command;
   const parsed = parseManagedClaudeNodeCommand(command);
   if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)
-    && OWNED_COLLECTOR_SUFFIXES.some((suffix) => parsed.args[0]!.endsWith(suffix))) return parsed.args[0]!;
+    && isCollectorPath(parsed.args[0]!)) return parsed.args[0]!;
   const unquoted = restrictedUnquotedCollectorScript(command);
   if (unquoted) return unquoted;
   const pipe = lastUnquotedPipe(command);
   if (pipe < 0) return null;
   const tail = parseManagedClaudeNodeCommand(command.slice(pipe + 2).trim());
   if (tail && (tail.args.length === 2 || tail.args.length === 3)
-    && OWNED_COLLECTOR_SUFFIXES.some((suffix) => tail.args[0]!.endsWith(suffix))) return tail.args[0]!;
+    && isCollectorPath(tail.args[0]!)) return tail.args[0]!;
   return null;
 }
 
@@ -119,6 +139,8 @@ export function collectorCommandScriptPath(command: string): string | null {
  *  own pipeline that merely ends in the collector (for example `printf '{}' | node …/context-collector.cjs`) has
  *  none of this preamble, so it stays rejected: only OpenRig's own throttle form counts as a repointed command. */
 export function isManagedThrottledCollectorCommand(command: string): boolean {
+  const native = nativeThrottle(command);
+  if (native) return isOwnedCollectorCommand(native.plain);
   if (!command.startsWith("f=") || !command.includes("p=$(cat)") || !command.includes("o=1; s=; u=")
     || !command.includes('"$f.throttle"')) return false;
   return collectorCommandScriptPath(command) !== null;
@@ -151,7 +173,7 @@ export function isOwnedRelayCommand(cmd: string | undefined): boolean {
   if (!cmd) return false;
   const parsed = parseManagedClaudeNodeCommand(cmd);
   if (!parsed || parsed.args.length !== 1) return false;
-  const relay = parsed.args[0]!;
+  const relay = process.platform === "win32" ? parsed.args[0]!.replaceAll("\\", "/") : parsed.args[0]!;
   return relay.endsWith("/plugins/openrig-core/hooks/scripts/activity-relay.cjs")
     || relay.endsWith(LEGACY_OWNED_RELAY_SUFFIX)
     || relay.endsWith(`/${CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH}`);

@@ -1,18 +1,19 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, accessSync, constants, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
 import { runDoctorChecks, type DoctorDeps } from "./doctor.js";
 import { resolveBindIntent, resolveDaemonPath } from "../daemon-lifecycle.js";
 import { ConfigStore } from "../config-store.js";
-import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
+import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl, tmuxInstallGuidance } from "../tmux-health.js";
 import { checkClaudeAuth, checkCodexAuth } from "../provider-auth.js";
 import { describeSkillRouterFootprint } from "@openrig/daemon/router-line";
 import { detectTailscaleInterface, resolveBindPlan } from "@openrig/daemon/bind-plan";
+import { readPlatformEnv } from "@openrig/daemon/windows-launch";
 
 export interface SetupStep {
   id: string;
@@ -86,7 +87,7 @@ export interface RouterLinePreview {
 }
 
 export interface SetupDeps {
-  exec: (cmd: string, opts?: { timeoutMs?: number }) => string;
+  exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => string;
   readFile: (path: string) => string | null;
   writeFile: (path: string, content: string) => void;
   exists: (path: string) => boolean;
@@ -180,7 +181,7 @@ export function daemonBindNote(facts: { explicit: boolean; tailscaleIp: string |
   if (!plan.tailscaleDetected || tailnet.length === 0) return undefined;
   return {
     hosts: plan.hosts,
-    why: `Tailscale is active on this machine, so by default \`rig daemon start\` listens on 127.0.0.1 and on its Tailscale address, ${tailnet.join(", ")}: your other OpenRig machines and the web UI can then reach it over your tailnet.`,
+    why: `Tailscale is active on this machine, so by default \`rig daemon start\` listens on 127.0.0.1 and on its Tailscale address, ${tailnet.join(", ")}: your other OpenRig machines can then reach it over your tailnet.`,
     change: "To keep it on this machine only: rig config set daemon.host 127.0.0.1 (it applies from the daemon's next start).",
   };
 }
@@ -190,8 +191,7 @@ function readDaemonBindFacts(): { explicit: boolean; tailscaleIp: string | null 
   const intent = resolveBindIntent({
     flagHost: undefined,
     envBindHost: process.env["OPENRIG_BIND_HOST"],
-    configSource: store.resolveWithSource("daemon.host").source,
-    configHost: store.resolve().daemon.host,
+    fileConfigHost: store.resolveFileValue("daemon.host") as string | undefined,
   });
   return { explicit: intent.explicit, tailscaleIp: intent.explicit ? null : detectTailscaleInterface() };
 }
@@ -254,7 +254,7 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     runtime: "claude-code",
     path: ".claude/settings.local.json",
     purpose:
-      "Merge the context collector's statusLine, OpenRig's activity hooks, and any Claude settings fragment a team selects, rules included. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface.",
+      "Merge any Claude settings fragment a team selects, rules included, and, for a Claude session OpenRig adopted (rig attach --self, adopt, bind or reconcile), the context collector's statusLine. Managed launches carry OpenRig's activity hooks and collector in their own per-launch settings instead. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface.",
   },
   {
     scope: "project",
@@ -290,16 +290,17 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     scope: "global",
     runtime: "codex",
     path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-    purpose: "Pre-trust managed workspaces; OpenRig's activity hooks and their trust; the openrig marketplace and openrig-core plugin; and config fragments a team selects, MCP servers among them. These reach your own Codex sessions that use the same Codex home.",
+    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. These reach your own Codex sessions that use the same Codex home.",
   },
 ];
 
 export function defaultDeps(): SetupDeps {
   return {
-    exec: (cmd: string, opts?: { timeoutMs?: number }) =>
+    exec: (cmd: string, opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) =>
       execSync(cmd, {
         encoding: "utf-8",
         timeout: opts?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+        ...(opts?.env ? { env: opts.env } : {}),
         stdio: ["pipe", "pipe", "pipe"],
       }),
     readFile: (p: string) => { try { return readFileSync(p, "utf-8"); } catch { return null; } },
@@ -526,10 +527,27 @@ function recordProvidersStep(deps: SetupDeps, chosen: readonly SetupProvider[]):
   };
 }
 
+const INLINE_ACTIVITY_HOOKS = "OpenRig's four activity hooks and their trust, with Codex hooks turned on";
+
+/** A Codex home that already keeps its hooks in hooks.json gets OpenRig's activity hooks there, beside its own (the daemon's
+ *  Codex adapter writes them there); their trust and the hooks feature stay in config.toml. Otherwise they go inline. */
+function runtimeConfigDisclosure(deps: SetupDeps): RuntimeConfigDisclosure[] {
+  const env = deps.env ?? process.env;
+  const codexHome = env["CODEX_HOME"] || path.join(env["HOME"] ?? homedir(), ".codex");
+  if (!deps.exists(path.join(codexHome, "hooks.json"))) return [...BASE_RUNTIME_CONFIG_DISCLOSURE];
+  return BASE_RUNTIME_CONFIG_DISCLOSURE.flatMap((item) => item.runtime !== "codex" || !item.path.startsWith("$CODEX_HOME/config.toml") ? [item] : [
+    { ...item, purpose: item.purpose.replace(INLINE_ACTIVITY_HOOKS,
+      "the trust for OpenRig's four activity hooks (the hooks themselves go in hooks.json, below), with Codex hooks turned on") },
+    { scope: "global" as const, runtime: "codex" as const, path: "$CODEX_HOME/hooks.json (this Codex home already keeps its hooks there)",
+      purpose: "OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest), beside the hooks already there. "
+        + "These reach your own Codex sessions that use the same Codex home." },
+  ]);
+}
+
 export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
-  const runtimeConfig = [...BASE_RUNTIME_CONFIG_DISCLOSURE];
+  const runtimeConfig = runtimeConfigDisclosure(deps);
   const stepIds = opts.full ? [...CORE_STEP_IDS, ...FULL_EXTRA_STEP_IDS] : [...CORE_STEP_IDS];
   const steps: SetupStep[] = [];
   const progress = opts.dryRun ? undefined : opts.progress;
@@ -598,7 +616,9 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   // 2. tmux
   const tmuxProbe = probeTmuxControl((cmd) => deps.exec(cmd));
   if (tmuxProbe.code === "not_installed") {
-    if (!brewOk) {
+    if (platform === "win32") {
+      steps.push({ id: "tmux_install", status: "fail", message: "Native multiplexer not found on PATH.", reason: "OpenRig requires psmux's tmux.exe alias to manage native Windows sessions.", fixHint: tmuxInstallGuidance(platform) });
+    } else if (!brewOk) {
       steps.push({ id: "tmux_install", status: "skipped", message: "Skipped: Homebrew not available.", reason: "tmux install requires Homebrew." });
     } else {
       try {
@@ -610,7 +630,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     }
   } else if (tmuxProbe.code === "not_runnable" || tmuxProbe.code === "check_failed") {
     // Whether tmux is installed is unknown (refused or an incomplete check), so nothing is installed.
-    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail");
+    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail", platform);
     steps.push({ id: "tmux_install", status: "fail", message: failure.message, reason: failure.reason, fixHint: failure.fix });
   } else if (!tmuxProbe.available) {
     const failure = buildTmuxControlFailure(tmuxProbe.detail ?? "unknown tmux control failure");
@@ -623,9 +643,10 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     });
   } else {
     // #980: a tmux whose server exits on `capture-pane -p` fails every seat at launch.
-    const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts));
+    const capture = probeTmuxCapture((cmd, opts) => deps.exec(cmd, opts), undefined, platform);
+    if (capture.cleanupWarning) steps.push({ id: "tmux_probe_cleanup", status: "skipped", message: capture.cleanupWarning });
     if (capture.status === "fail") {
-      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail);
+      const failure = buildTmuxCaptureFailure(tmuxProbe.version, capture.detail, deps.platform);
       steps.push({ id: "tmux_install", status: "fail", message: failure.message, reason: failure.reason, fixHint: failure.fix });
     } else {
       steps.push({ id: "tmux_install", status: "pass", message: "tmux available." });
@@ -697,10 +718,33 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   }
 
   // 6. tmux config
-  const TMUX_CONF = `${process.env["HOME"] ?? "~"}/.tmux.conf`;
+  const setupEnv = deps.env ?? process.env;
+  let setupHome = readPlatformEnv(setupEnv, "HOME", platform) || homedir();
+  if (platform === "win32") {
+    const profile = readPlatformEnv(setupEnv, "USERPROFILE", platform);
+    if (profile) setupHome = profile;
+    else {
+      try { setupHome = userInfo().homedir; }
+      catch {
+        const drive = readPlatformEnv(setupEnv, "HOMEDRIVE", platform), relative = readPlatformEnv(setupEnv, "HOMEPATH", platform);
+        if (drive && relative && deps.exists(drive + relative)) setupHome = drive + relative;
+      }
+    }
+  }
+  const nativeConfigs = [`${setupHome}/.psmux.conf`, `${setupHome}/.psmuxrc`, `${setupHome}/.tmux.conf`, `${setupHome}/.config/psmux/psmux.conf`];
+  const rawConfig = platform === "win32" ? readPlatformEnv(setupEnv, "PSMUX_CONFIG_FILE", platform) : undefined;
+  const selectedConfig = rawConfig?.startsWith("~") ? setupHome + rawConfig.slice(1) : rawConfig;
+  const disabledConfig = platform === "win32" && selectedConfig?.toUpperCase() === "NUL";
+  const TMUX_CONF = platform === "win32"
+    ? selectedConfig || nativeConfigs.find(file => deps.exists(file)) || `${setupHome}/.tmux.conf`
+    : `${setupHome}/.tmux.conf`;
   const MANAGED_MARKER = "# OpenRig managed block";
 
-  try {
+  if (selectedConfig === "") {
+    steps.push({ id: "tmux_config", status: "warn", message: "PSMUX_CONFIG_FILE is explicitly empty; psmux cannot read that path. Select a config file or unset the variable; no config file was written." });
+  } else if (disabledConfig) {
+    steps.push({ id: "tmux_config", status: "skipped", message: "psmux configuration is disabled by PSMUX_CONFIG_FILE=NUL; no config file was written." });
+  } else try {
     const historyLimit = (deps.configStore ?? new ConfigStore()).resolve().terminal.historyLimit;
     const MANAGED_BLOCK = [
       MANAGED_MARKER,
@@ -722,14 +766,14 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
       steps.push({ id: "tmux_config", status: "applied", message: `Appended OpenRig managed tmux config block (history-limit ${historyLimit}).` });
     } else {
       deps.writeFile(TMUX_CONF, MANAGED_BLOCK + "\n");
-      steps.push({ id: "tmux_config", status: "applied", message: `Created .tmux.conf with OpenRig managed block (history-limit ${historyLimit}).` });
+      steps.push({ id: "tmux_config", status: "applied", message: `Created ${platform === "win32" ? TMUX_CONF : ".tmux.conf"} with OpenRig managed block (history-limit ${historyLimit}).` });
     }
   } catch (err) {
     steps.push({ id: "tmux_config", status: "warn", message: `Could not update tmux config: ${(err as Error).message}` });
   }
 
   // Informational only: never enable inheritance automatically or add a setup prompt.
-  const tmuxConfigs = [TMUX_CONF, `${process.env["XDG_CONFIG_HOME"] ?? `${process.env["HOME"] ?? "~"}/.config`}/tmux/tmux.conf`, "/etc/tmux.conf"];
+  const tmuxConfigs = disabledConfig || selectedConfig === "" ? [] : platform === "win32" ? [TMUX_CONF] : [TMUX_CONF, `${readPlatformEnv(setupEnv, "XDG_CONFIG_HOME", platform) || `${setupHome}/.config`}/tmux/tmux.conf`, "/etc/tmux.conf"];
   const customTmux = tmuxConfigs.some(file => {
     try {
       const content = deps.readFile(file)?.replace(/# OpenRig managed block[\s\S]*?# End # OpenRig managed block/g, "") ?? "";
@@ -833,7 +877,6 @@ function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
     configStore: new ConfigStore(),
     platform: platform as NodeJS.Platform,
     mkdirp: (p: string) => mkdirSync(p, { recursive: true }),
-    checkWritable: (p: string) => accessSync(p, constants.W_OK),
     fetch: globalThis.fetch,
   };
 }
@@ -855,6 +898,7 @@ export function goldenPathNextSteps(): string[] {
     "  3. rig status                       Read the kernel boot state; rig ps --nodes --rig kernel checks its seats",
     "     Started is not ready. The view may open while agents finish starting; report their actual state",
     "     For an existing kernel or blocked startup: rig context get reference/getting-started.md#incomplete-setup-and-restart",
+    "     Then read OpenRig's world and the project's install: rig context work-install --deliver prints their content (a disabled world adds nothing); if it names several projects, ask the person which, don't pick one",
     "  4. Show the person OpenRig: open the OpenRig TUI and operator for them now. Say so first; it's the next step, not a question",
     "     It opens a NEW terminal tab/window, or a space in their current Herdr, and preserves this terminal",
     "     rig terminal open saved:kernel --window --json (TUI and operator, advisor on its own tab; herdr, otherwise plain tmux)",
@@ -877,7 +921,7 @@ export function goldenPathNextSteps(): string[] {
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
     "     Ask or relay any other open question to the person first (registering, the window, a commit author, the operator's first questions) and wait for the reply",
-    "     Once the person's answers to the operator's first questions are relayed (or, if it asks none, once the wait is running), offer its openrig plugin as its own question in your next message, unless this app already has it: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
+    "     Once the person's answers to the operator's first questions are relayed (or, at your first turn after the handover, if no question from it is waiting then), offer its openrig plugin as its own question in your next message, unless this app already has it or, in Codex, you already offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded): it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
     "     Or they type the goal and folder in the operator pane; show where it answers",
     "     Do not implement the person's project yourself. The operator helps them choose and start a team",
@@ -904,7 +948,7 @@ export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one.",
     "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
-    "  Then offer the plugin alone, unless this app has it: once the person's answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running.",
+    "  Then offer the plugin alone, unless this app has it or, in Codex, you already offered it with the shared config writes before Codex seats started (after a no there, ask again only once the team's first question is answered and recorded): once the person's answers to the operator's first questions are relayed, or, at your first turn after the handover, if no question from it is waiting then. Finish any question you've already put to the person first. Keep the handover message to the handover; at that point the offer is your very next message, on its own, and seat prompts that came in meanwhile follow it (in Codex, where the offer ends your turn, relay those first in the same reply and put the offer last, as its own question).",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }

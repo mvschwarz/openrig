@@ -109,6 +109,81 @@ describe("GET /api/rigs/:rigId/nodes/:logicalId/preview (PL-018)", () => {
     expect(transport.calls[1].lines).toBe(200);
   });
 
+  it("shares an in-flight capture across node and session preview requests", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const capture = transport.capture.bind(transport);
+    transport.capture = async (...args) => {
+      const result = await capture(...args);
+      await pending;
+      return result;
+    };
+    const limiter = new PreviewRateLimiter<unknown>(60_000);
+    const app = buildApp({ rigRepo, sessionTransport: transport, rateLimiter: limiter });
+    const node = "/api/rigs/r-1/nodes/driver/preview?lines=50";
+    const session = "/api/sessions/velocity-driver%40openrig-velocity/preview?lines=50";
+    const requests = [app.request(node), app.request(session), app.request(node)];
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = transport.calls.length;
+    release();
+    const responses = await Promise.all(requests);
+    expect(started).toBe(1);
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ content: "captured\nline2", lines: 50 });
+    }
+    await app.request(node);
+    expect(transport.calls).toHaveLength(1);
+  });
+
+  it.each([false, true])("clears an in-flight failure so a later preview retries (reject=%s)", async (reject) => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const capture = transport.capture.bind(transport);
+    let fail = true;
+    transport.capture = async (...args) => {
+      const result = await capture(...args);
+      await pending;
+      if (fail && reject) throw new Error("fixture capture failure");
+      return fail ? { ok: false, sessionName: args[0], reason: "capture_failed" } : result;
+    };
+    const app = buildApp({ rigRepo, sessionTransport: transport, rateLimiter: new PreviewRateLimiter(60_000) });
+    app.onError(() => new Response("capture failed", { status: 500 }));
+    const route = "/api/rigs/r-1/nodes/driver/preview";
+    const requests = [app.request(route), app.request(route)];
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = transport.calls.length;
+    release();
+    expect((await Promise.all(requests)).map((r) => r.status)).toEqual(reject ? [500, 500] : [502, 502]);
+    expect(started).toBe(1);
+    fail = false;
+    expect((await app.request(route)).status).toBe(200);
+    expect(transport.calls).toHaveLength(2);
+  });
+
+  it("keeps different seats, line counts and transports independent while captures overlap", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const capture = transport.capture.bind(transport);
+    transport.capture = async (...args) => {
+      const result = await capture(...args);
+      await pending;
+      return result;
+    };
+    const app = buildApp({ rigRepo, sessionTransport: transport });
+    const other = new FakeSessionTransport();
+    const otherApp = buildApp({ rigRepo, sessionTransport: other });
+    const route = "/api/rigs/r-1/nodes/driver/preview";
+    const requests = [app.request(route + "?lines=50"), app.request(route + "?lines=200"),
+      app.request("/api/sessions/other%40rig/preview?lines=50"), otherApp.request(route + "?lines=50")];
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = transport.calls.length;
+    release();
+    expect((await Promise.all(requests)).every((r) => r.status === 200)).toBe(true);
+    expect(started).toBe(3);
+    expect(other.calls).toHaveLength(1);
+  });
+
   it("clamps lines to a sensible upper bound (1000)", async () => {
     const app = buildApp({ rigRepo, sessionTransport: transport });
     await app.request("/api/rigs/r-1/nodes/driver/preview?lines=99999");

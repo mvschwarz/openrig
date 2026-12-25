@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { describeDefaultReceiver, KERNEL_OPERATOR_SESSION, permissionDeciderFor, resolveDefaultReceiver } from "../src/domain/default-receiver.js";
@@ -17,7 +18,7 @@ afterEach(() => { vi.unstubAllEnvs(); for (const close of closes.splice(0)) clos
 
 function db(seats: Array<[string, string]> = []): Database.Database {
   const home = mkdtempSync(join(tmpdir(), "default-receiver-"));
-  const d = new Database(join(home, "q.sqlite"));
+  const d = createDb(join(home, "q.sqlite"));
   migrate(d, ALL_MIGRATIONS);
   d.prepare("INSERT INTO rigs (id, name) VALUES ('r', 'kernel')").run();
   seats.forEach(([session, status], i) => {

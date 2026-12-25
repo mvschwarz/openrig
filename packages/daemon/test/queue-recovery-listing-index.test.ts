@@ -2,11 +2,10 @@
 // recovery-tagged row per listed row, and findQueueRecovery still chooses exactly the row the query chooses.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { RECOVERY_INDEX_SQL, findQueueRecovery, recoveryTag, withRecoveryIndex } from "../src/domain/queue-recovery.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("withRecoveryIndex: one recovery index per listing", () => {
   let db: Database.Database, repo: QueueRepository;
@@ -33,7 +32,7 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
   };
 
   beforeEach(() => {
-    db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS);
+    db = cloneAllMigrationsTestDb();
     repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
   });
   afterEach(() => { vi.restoreAllMocks(); db.close(); });
@@ -118,7 +117,7 @@ describe("withRecoveryIndex: one recovery index per listing", () => {
   });
 
   it("another database never reads this one's index", () => {
-    const other = new Database(":memory:"); migrate(other, ALL_MIGRATIONS);
+    const other = cloneAllMigrationsTestDb();
     try {
       row("qitem-o", "pending"); row("rec-o", "pending", JSON.stringify([recoveryTag("qitem-o")]));
       withRecoveryIndex(db, () => expect(findQueueRecovery(other, "qitem-o")).toBeNull());

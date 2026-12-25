@@ -15,6 +15,7 @@ import { SlackOutboundDriver, OUTBOUND_OP } from "../src/domain/gateway/slack/ou
 import { subsystemSlackDeliver } from "../src/domain/gateway/slack/slack-delivery.js";
 import { buildInProcessWire } from "../src/domain/gateway/gateway-subsystem.js";
 import type { FetchImpl } from "../src/domain/gateway/slack/slack-api.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 function memFs(): StateFsOps {
   const files = new Map<string, string>();
@@ -382,8 +383,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const { DispatchBuffer } = await import("../src/domain/gateway/dispatch-buffer.js");
     const { HumanQuietStore } = await import("../src/domain/gateway/human-quiet-windows.js");
 
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
 
     // Configure Slack as READY so a fallthrough bug would hit Slack chat.postMessage
     const slackSecrets = join(home, "slack.env");
@@ -584,8 +584,7 @@ describe("Capability 3 — single-wire relay port isolation and attempted-replay
     const { makeQueuePorts, seedBacklogAsHistory } = await import("../src/domain/gateway/slack/queue-access.js");
     const { toPayload } = await import("../src/domain/gateway/slack/outbound-driver.js");
 
-    const db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    const db = createAllMigrationsTestDb();
 
     const slackSecrets = join(home, "slack.env");
     writeFileSync(slackSecrets, "SLACK_BOT_TOKEN=xoxb-EXAMPLE-fake\n", { mode: 0o600 });

@@ -1,12 +1,10 @@
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import { createHash } from "node:crypto";
 // A runner seat's answered permission path, through the real activity routes, queue, Mission Control answer route,
 // activity store and seat grant. The chosen person's one offered option reaches only that live request; nothing else
 // ever reads as an answer. No model, Slack or terminal is involved.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -23,6 +21,7 @@ import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { describeDefaultReceiver, permissionDeciderFor } from "../src/domain/default-receiver.js";
 import { createGuestActivityApp, type AppDeps } from "../src/server.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const PERSON = "mike@external", OTHER_PERSON = "dana@external", SEAT = "dev-runner@perm-rig", INSTALL = "install-token", DECIDER = "lead@perm-rig";
 const person = (id: string) => ({ entityId: id, class: "human" as const, displayName: id, address: `${id}@external`,
@@ -38,15 +37,15 @@ const OPTIONS = [
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
-function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: boolean; people?: string[]; brokenStream?: boolean; decider?: string | null; deciderOf?: (requester: string) => string | null; receiver?: string | null } = {}) {
+function fixture(options: { policy?: string; owner?: string | null; guest?: boolean; realGuest?: boolean; people?: string[]; brokenStream?: boolean; decider?: string | null; deciderOf?: (requester: string) => string | null; receiver?: string | null } = {}) {
   const people = options.people ? { ok: true as const, entities: options.people.map(person) } : registry;
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const bus = new EventBus(db);
   const rigs = new RigRepository(db);
   const rig = rigs.createRig("perm-rig");
   const runner = rigs.addNode(rig.id, "dev.runner", { runtime: "synth" });
+  if (options.policy !== undefined) rigs.setNodeEnv(runner.id, { RUNNER_PERMISSION_POLICY: options.policy });
   const other = rigs.addNode(rig.id, "dev.other", { runtime: "synth" });
   const sessions = new SessionRegistry(db);
   const occupy = (nodeId: string, name: string, kind?: "handover") => {
@@ -106,10 +105,11 @@ function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: 
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
   const auth = (token: string) => ({ authorization: `Bearer ${token}`, "Content-Type": "application/json" });
   /** The runner submits its agent's live request. */
-  const submit = async (overrides: Record<string, unknown> = {}, token = INSTALL) => json(await activityApp.request("/api/activity/permission-requests", {
+  const submitResponse = (overrides: Record<string, unknown> = {}, token = INSTALL) => activityApp.request("/api/activity/permission-requests", {
     method: "POST", headers: auth(token), body: JSON.stringify({ sessionName: SEAT, nodeId: runner.id, generation: generation(),
       nativeRef: "conversation-1", turnId: "1", requestId: "7", toolCall: { title: "Edit src/app.ts", kind: "edit" }, options: OPTIONS,
-      occurredAt: "2026-10-30T05:00:00.000Z", ...overrides }) }));
+      occurredAt: "2026-10-30T05:00:00.000Z", ...overrides }) });
+  const submit = async (overrides: Record<string, unknown> = {}, token = INSTALL) => json(await submitResponse(overrides, token));
   const read = async (askId: string, waitSeconds = 0, token = INSTALL) =>
     json(await activityApp.request(`/api/activity/permission-requests/${askId}?waitSeconds=${waitSeconds}`, { headers: auth(token) }));
   const withdraw = async (askId: string, reason: string, token = INSTALL) =>
@@ -132,11 +132,167 @@ function fixture(options: { owner?: string | null; guest?: boolean; realGuest?: 
   const grants = new ActivityGrantStore(db);
   /** OpenRig's pull-only records of the permits it decided by default. */
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
-  return { db, bus, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
+  return { db, bus, rigs, runner, other, sessions, queueRepo, contract, nudges, requesters, generation, submit, submitResponse, read, withdraw, answer, act, decide, waitsOnPerson, rowsToSeat, grants,
     permits, relaunch: () => occupy(runner.id, SEAT, "handover") };
 }
 
 describe("a runner seat's answered permission path", () => {
+  it("an unselected default permit leaves its predecessor's pending ask unchanged", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    // Nobody can answer the successor's request, so the ordinary path permits.
+    f.db.prepare("UPDATE nodes SET permissions_to = ? WHERE id = ?").run("unregistered@external", f.runner.id);
+    expect(await f.submit({ requestId: "successor-default" }))
+      .toMatchObject({ status: 200, body: { state: "permitted", optionId: "allow" } });
+    expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+  });
+
+  it("blanket --deny still refuses when predecessor cleanup writes would fail", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    f.db.prepare("UPDATE nodes SET permissions_to = ? WHERE id = ?").run("deny", f.runner.id);
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw new Error("cleanup write failed"); });
+    try {
+      const response = await f.submitResponse({ requestId: "successor-denied" });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "denied_by_seat" });
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+    } finally { cleanup.mockRestore(); }
+  });
+
+  it.each([true, false])("returns the selected policy answer when predecessor cleanup fails (allowed: %s)", async (allowed) => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const policy = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute",
+      rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+    f.rigs.setNodeEnv(f.runner.id, { RUNNER_PERMISSION_POLICY: policy });
+    const failure = new Error("cleanup write failed");
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw failure; });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse({ requestId: "successor-policy-cleanup-failed",
+        policyDigest: createHash("sha256").update(policy).digest("hex"),
+        toolCall: { toolCallId: "successor-call", kind: "execute", rawInput: { command: allowed ? "printf policy-ok" : "printf refused", cwd: "/fixture" } } });
+      expect(response.status).toBe(allowed ? 200 : 409);
+      expect(await response.json()).toMatchObject(allowed ? { ok: true, state: "permitted", optionId: "allow" }
+        : { ok: false, code: "denied_by_seat", refusalSource: "policy" });
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledWith(expect.stringContaining(SEAT), failure);
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+    } finally { cleanup.mockRestore(); log.mockRestore(); }
+  });
+
+  it("keeps the existing unselected human-ask error when predecessor cleanup fails", async () => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const cleanup = vi.spyOn(f.queueRepo, "update").mockImplementation(() => { throw new Error("cleanup write failed"); });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await f.submitResponse({ requestId: "successor-unselected-cleanup-failed" });
+      expect(response.status).toBe(500);
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(f.queueRepo.getById(previous)).toMatchObject({ state: "pending" });
+      expect(f.queueRepo.list({ limit: 100 })).toHaveLength(1);
+    } finally { cleanup.mockRestore(); log.mockRestore(); }
+  });
+
+  it.each([true, false])("retires a predecessor's pending ask when its successor submits under policy (allowed: %s)", async (allowed) => {
+    const f = fixture();
+    const previous = String((await f.submit()).body.askId);
+    f.relaunch();
+    const policy = JSON.stringify({ version: 1, rules: [{ effect: "allow", kind: "execute",
+      rawInput: { command: "printf policy-ok", cwd: "/fixture" } }] });
+    f.rigs.setNodeEnv(f.runner.id, { RUNNER_PERMISSION_POLICY: policy });
+    const submitted = await f.submit({ requestId: "successor-policy", policyDigest: createHash("sha256").update(policy).digest("hex"),
+      toolCall: { toolCallId: "successor-call", kind: "execute", rawInput: { command: allowed ? "printf policy-ok" : "printf refused", cwd: "/fixture" } } });
+    expect(submitted).toMatchObject(allowed ? { status: 200, body: { state: "permitted", optionId: "allow" } }
+      : { status: 409, body: { code: "denied_by_seat", refusalSource: "policy" } });
+    expect(f.queueRepo.getById(previous)).toMatchObject({ state: "canceled" });
+    expect(f.queueRepo.list({ limit: 100 }).filter((row) => ["pending", "in-progress", "blocked"].includes(row.state))).toHaveLength(0);
+  });
+
+  const policy = JSON.stringify({ version: 1, rules: [
+    { effect: "allow", kind: "execute", rawInput: { command: "printf policy-ok", cwd: "/fixture" } },
+    { effect: "allow", kind: "read", rawInput: { path: "/fixture/public.txt" } },
+    { effect: "deny", kind: "read", rawInput: { path: "/fixture/protected.txt" } },
+  ] });
+  const digest = createHash("sha256").update(policy).digest("hex");
+  const toolCall = { toolCallId: "call-1", kind: "execute", title: "Agent-authored title is not authority",
+    rawInput: { command: "printf policy-ok", cwd: "/fixture" } };
+
+  it("uses the saved seat policy on the real permission route and grants only its offered once option", async () => {
+    const f = fixture({ policy });
+    expect(await f.submit({ policyDigest: digest, toolCall })).toMatchObject({ status: 200,
+      body: { ok: true, state: "permitted", optionId: "allow", policyDigest: digest } });
+    expect(f.queueRepo.list({ limit: 100 }).filter((row) => row.destinationSession === PERSON)).toHaveLength(0);
+    expect(f.permits()).toHaveLength(1);
+    await f.submit({ policyDigest: digest, toolCall });
+    expect(f.permits()).toHaveLength(1);
+  });
+
+  it("matches complete JSON objects independent of key order and permits an explicit public read", async () => {
+    const f = fixture({ policy });
+    for (const call of [{ ...toolCall, rawInput: { cwd: "/fixture", command: "printf policy-ok" } },
+      { toolCallId: "read-1", kind: "read", rawInput: { path: "/fixture/public.txt" } }]) {
+      expect(await f.submit({ policyDigest: digest, toolCall: call })).toMatchObject({ status: 200, body: { state: "permitted", optionId: "allow" } });
+    }
+  });
+
+  it.each([
+    ["an unmatched command", { ...toolCall, rawInput: { command: "printf policy-no", cwd: "/fixture" } }],
+    ["a protected synthetic read", { toolCallId: "read-1", kind: "read", rawInput: { path: "/fixture/protected.txt" } }],
+    ["missing structured input", { toolCallId: "call-1", kind: "execute", title: "printf policy-ok" }],
+    ["null structured input", { ...toolCall, rawInput: null }],
+    ["missing call identity", { kind: "execute", rawInput: toolCall.rawInput }],
+    ["additional operands", { ...toolCall, rawInput: { ...toolCall.rawInput, extra: true } }],
+    ["a different working directory", { ...toolCall, rawInput: { ...toolCall.rawInput, cwd: "/other" } }],
+    ["a partial input", { ...toolCall, rawInput: { command: "printf policy-ok" } }],
+  ])("refuses %s without falling through to a human or default permit", async (_case, call) => {
+    const f = fixture({ policy, owner: null, people: [] });
+    expect(await f.submit({ policyDigest: digest, toolCall: call })).toMatchObject({ status: 409, body: { ok: false, code: "denied_by_seat" } });
+    expect(f.permits()).toHaveLength(0);
+  });
+
+  it.each(["not-json", JSON.stringify({ version: 2, rules: [] }), JSON.stringify({ version: 1, rule: [] })])("refuses an invalid selected policy", async (raw) => {
+    const f = fixture({ policy: raw });
+    expect(await f.submit({ policyDigest: createHash("sha256").update(raw).digest("hex"), toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("lets an exact deny win over an exact allow regardless of rule order", async () => {
+    const raw = JSON.stringify({ version: 1, rules: [
+      { effect: "allow", kind: "execute", rawInput: toolCall.rawInput }, { effect: "deny", kind: "execute", rawInput: toolCall.rawInput },
+    ] });
+    const f = fixture({ policy: raw });
+    expect(await f.submit({ policyDigest: createHash("sha256").update(raw).digest("hex"), toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("does not promote an exact allow to allow_always, or accept duplicate option ids", async () => {
+    const f = fixture({ policy });
+    for (const options of [OPTIONS.filter((option) => option.kind !== "allow_once"), [...OPTIONS, OPTIONS[0]],
+      [...OPTIONS, { optionId: "another", name: "Another once", kind: "allow_once" }]]) {
+      expect(await f.submit({ policyDigest: digest, toolCall, options })).toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+    }
+  });
+
+  it("refuses a missing, changed or runner-only policy selection rather than trusting the caller", async () => {
+    const f = fixture({ policy });
+    for (const policyDigest of [undefined, "different"]) expect(await f.submit({ policyDigest, toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+    expect(await fixture().submit({ policyDigest: digest, toolCall })).toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
+  it("keeps blanket --deny ahead of a matching selected policy", async () => {
+    expect(await fixture({ policy, owner: "deny" }).submit({ policyDigest: digest, toolCall }))
+      .toMatchObject({ status: 409, body: { code: "denied_by_seat" } });
+  });
+
   it("with no override, asks the default person through the ordinary ask", async () => {
     const f = fixture({ owner: null, people: ["mike"] });
     const submitted = await f.submit();
@@ -404,7 +560,7 @@ describe("a runner seat's answered permission path", () => {
     const askId = String((await f.submit()).body.askId);
     f.db.prepare("UPDATE queue_items SET state = 'handed-off', closure_reason = 'handed_off_to', handed_off_to = 'dana@external@other-host' WHERE qitem_id = ?").run(askId);
     expect(await f.read(askId)).toMatchObject({ body: { state: "pending" } });
-    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ body: { state: "withdrawn" } });
+    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ body: { state: "withdrawn", approvalWorkClosed: false } });
     expect(f.queueRepo.getById(askId)!.state).toBe("handed-off");
   });
 
@@ -430,7 +586,7 @@ describe("a runner seat's answered permission path", () => {
     const f = fixture();
     const askId = String((await f.submit()).body.askId);
     expect(await f.withdraw(askId, "sometime")).toMatchObject({ status: 400 });
-    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ status: 200, body: { state: "withdrawn" } });
+    expect(await f.withdraw(askId, "turn_ended")).toMatchObject({ status: 200, body: { state: "withdrawn", approvalWorkClosed: true } });
     expect((await f.answer(askId, { optionId: "allow" })).status).not.toBe(200);
     expect(await f.read(askId)).toMatchObject({ body: { state: "withdrawn" } });
   });

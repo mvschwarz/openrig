@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join, dirname} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {Hono} from 'hono';
-import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt} from '../src/domain/claude-compaction-enforcer.js';
+import {ClaudeCompactionEnforcer, AUTO_PREP_WAIT_MS_DEFAULT, POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT, AUTO_RETRY_AFTER_STOP_MS_DEFAULT, RESTART_RECOVERY_WINDOW_MS_DEFAULT, buildPostCompactTurnBoundaryPrompt} from '../src/domain/claude-compaction-enforcer.js';
 import {SessionTransport} from '../src/domain/session-transport.js';
 import {SeatDeliveryGuard} from '../src/domain/seat-delivery-guard.js';
 import {compactionRoutes} from '../src/routes/compaction.js';
@@ -64,7 +64,7 @@ async function stateOf(e:ClaudeCompactionEnforcer){
  const app=new Hono();
  app.use('*',async(c,next)=>{
   c.set('compactionEnforcer' as never,e);
-  c.set('db' as never,{prepare:()=>({get:()=>({node_id:'node-one',runtime:'claude-code',cwd:null})})});
+  c.set('db' as never,{prepare:()=>({get:()=>({node_id:'node-one',runtime:'claude-code',cwd:null}),all:()=>[]})});
   await next();
  });
  app.route('/api/compaction',compactionRoutes());
@@ -292,6 +292,46 @@ it.each(['owed','done','ended'])('a restart that finds another occupant settles 
  await stateOf(restarted);await staleTick(restarted);await new Promise(resolve=>setImmediate(resolve));
  expect(f.writes).toHaveLength(sent);
  expect(ended).toHaveBeenCalledWith({sessionName:seat,reason:'occupant_replaced',occupantGeneration:'generation-one',observedGeneration:{live:'generation-two',when:'restart'}});
+});
+
+it('#4909: an operator can re-arm a high audit without bypassing the cooldown',async()=>{
+ const f=fixture();const e=await compactedBy(f);
+ expect(e.rearmAutomaticThreshold(seat)).toBe(false);
+ for(let i=0;i<3;i++)await e.maybeAutoCompact(high);
+ expect(audits(f)).toHaveLength(1);
+ expect((await stateOf(e)).automaticThresholdLatched).toBe(true);
+ expect(e.rearmAutomaticThreshold(seat)).toBe(true);
+ expect((await stateOf(e)).automaticThresholdLatched).toBe(false);
+ expect(await e.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT);
+ expect(await e.maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
+});
+
+it('#4839: a restart after the restore audit keeps the post-restore cooldown: a high sample prepares no new compaction until it has run',async()=>{
+ const f=fixture();const first=await compactedBy(f);
+ for(let i=0;i<3;i++)await staleTick(first);
+ expect(audits(f)).toHaveLength(1);
+ f.advance(POST_COMPACT_RESTORE_COOLDOWN_MS_DEFAULT-60_000);
+ // In memory, the restore work's own climb meets the cooldown.
+ expect(await first.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ const restarted=f.daemon();
+ expect(await restarted.maybeAutoCompact(high)).toEqual({triggered:false,reason:'post_restore_cooldown'});
+ expect(prepPrompts(f)).toHaveLength(1);
+ f.advance(60_000);
+ expect(await restarted.maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
+});
+
+it('#4839: a string doneAt cannot extend the cooldown after restart',async()=>{
+ const f=fixture();const first=await compactedBy(f);
+ const path=recordFile(first);
+ for(let i=0;i<3;i++)await staleTick(first);
+ const record=JSON.parse(readFileSync(path,'utf8'));
+ expect(typeof record.doneAt).toBe('number');
+ writeFileSync(path,JSON.stringify({...record,doneAt:String(record.doneAt)}));
+ expect(await f.daemon().maybeAutoCompact(high)).toEqual({triggered:true});
+ expect(prepPrompts(f)).toHaveLength(2);
 });
 
 it("a record in a shape this daemon doesn't write is ignored, so it can't hold up the seat's compaction",async()=>{
@@ -545,13 +585,17 @@ it('#2682 n2: a momentarily unknown occupant generation does not erase the ended
  expect(prepPrompts(f)).toHaveLength(1);
 });
 
-it('#2682 n3: a cancel after a submitted /compact leaves an ended record, and a restart does not hold a busy seat off for it',async()=>{
+it('#2682 n3: a cancel after a submitted /compact leaves an ended record; after a restart its stop holds, not the busy-seat gate',async()=>{
  const f=fixture();const e=await compactedBy(f);e.cancelPreparation(seat);
  expect(JSON.parse(readFileSync(recordFile(e),'utf8'))).toMatchObject({phase:'ended',delivery:'delivered'});
  f.advance(AUTO_RETRY_AFTER_STOP_MS_DEFAULT+1);
  const restarted=f.daemon();f.hooks.busy=true;
- expect(await restarted.maybeAutoCompact(hs)).toEqual({triggered:true});
- expect(prepPrompts(f)).toHaveLength(2);
+ // The operator's cancel stays a stop on automatic preparation after the restart, as in memory. Until #5073's cancel fix this
+ // asserted a new automatic preparation here ({triggered:true}). The busy-seat gate of an ended request (#2682) still isn't
+ // what holds the seat: the reason is the cancel's stop, and an explicit request goes.
+ expect(await restarted.maybeAutoCompact(hs)).toEqual({triggered:false,reason:'preparation_stopped'});
+ expect(prepPrompts(f)).toHaveLength(1);
+ expect(restarted.startManualCompact(hs,{operatorInitiated:true})).toHaveProperty('attemptId');
 });
 
 it('#2682 P1: a fresh high sample from another conversation, in process or after a restart, or after a dip and a climb back, sends no /compact with the old map',async()=>{

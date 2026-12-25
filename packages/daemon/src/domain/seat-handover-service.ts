@@ -1,3 +1,6 @@
+import { contextSampleOwnership } from "./context-sample-ownership.js";
+import { z } from "zod";
+import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import type { CodexPermissionEnvelope, CodexPermissionContinuity, CodexRebuildPermissions } from "./codex-rebuild-permissions.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
@@ -11,6 +14,7 @@ import type { RigRepository } from "./rig-repository.js";
 import { SessionAddressConflict, savedSessionName, type SessionRegistry } from "./session-registry.js";
 import type { DiscoveryRepository } from "./discovery-repository.js";
 import type { EventBus } from "./event-bus.js";
+import { ActivityGrantStore } from "./activity-grants.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
@@ -19,14 +23,17 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
-import { PACKET_PREDATES_RECAP_HINT } from "./rebuild-priming-chain.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
+import { PACKET_PREDATES_RECAP_HINT, type RebuildPrimingChain, type RebuildPredecessorIdentity } from "./rebuild-priming-chain.js";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
 import { keptGuidanceSeatLine, lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatStartupTextFiles, type SeatStartupTextFile } from "./restore-guidance.js";
 import { managedBlockRecords } from "./managed-block-records.js";
 import { readFootprintAnswer } from "./footprint-choice.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { SuccessorSessionLauncher } from "./successor-session-launcher.js";
+import { claudeForkStorage } from "./claude-fork-reopen.js";
+import { findClaudeTranscriptByToken } from "./continuity-policy-materializer.js";
 import { deriveResumeToken, type ResumeTokenCaptureDeps } from "./resume-token-capture.js";
 import { validateResumeToken } from "./resume-token-validation.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
@@ -39,15 +46,48 @@ import { AppliedLaunchObservationStore } from "./applied-launch-observation-stor
 import { findOtherSessionOwner } from "./session-owner.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
-import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
+import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
-import { claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { mergeNativeProcessEvidence, nativeProcessEvidence, claudeCommandForkParent, explainNativeRejection, listNativeProcesses, nativeCandidateCount, observeClaudePaneProcess, observeClaudePaneRuntime, unwitnessedClaudeRow, verifyClaudePaneProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readClaudePidSessionId } from "./resume-metadata-refresher.js";
 import { claudeConfigRootFor } from "./seat-runtime-home.js";
 import nodePath from "node:path";
+import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { RuntimeHint } from "./discovery-types.js";
+import { recapSectionLines } from "./predecessor-recap-resolver.js";
+import { SnapshotCapture } from "./snapshot-capture.js";
+import { SnapshotRepository } from "./snapshot-repository.js";
+import { CheckpointStore } from "./checkpoint-store.js";
+import { screenWithoutPromptSuggestion } from "./session-transport.js";
+
+const FORK_STAGE = "OPENRIG_HANDOVER_FORK_STAGE";
+const FORK_STAGE_PANE = "OPENRIG_HANDOVER_FORK_PANE";
+
+interface ClaudeForkStage {
+  canonical: string;
+  predecessorSessionId: string;
+  predecessorPane: string;
+  generation: string;
+}
+
+type ClaudeForkMovement =
+  | { kind: "original"; stagedPane: string }
+  | { kind: "exchanged"; canonicalPane: string; stagedPane: string }
+  | { kind: "unknown" };
+
+function readClaudeForkStage(raw: string | undefined): ClaudeForkStage | null {
+  try {
+    const value: unknown = JSON.parse(raw ?? "");
+    if (!value || typeof value !== "object" || !("canonical" in value) || typeof value.canonical !== "string"
+      || !("predecessorSessionId" in value) || typeof value.predecessorSessionId !== "string"
+      || !("predecessorPane" in value) || typeof value.predecessorPane !== "string" || !/^%\d+$/.test(value.predecessorPane)
+      || !("generation" in value) || typeof value.generation !== "string" || !value.generation) return null;
+    return { canonical: value.canonical, predecessorSessionId: value.predecessorSessionId,
+      predecessorPane: value.predecessorPane, generation: value.generation };
+  } catch { return null; }
+}
 
 /** #2985 (#3044 review S6): what a guidance says once the unadopted successor is recorded, instead of "retry". */
 const NO_RETRY = "do not retry the handover; it ends the running successor.";
@@ -77,7 +117,9 @@ function forkParentSources(forkRef: string, now: ForkParentNow | null, resolved:
     const records = [now.telemetry, now.resumeToken];
     return { holds: id => records.includes(id), disagreement: `The sources of its fork parent ${forkRef} disagree: its telemetry and its resume token name different conversations, and its process could not be read, so neither was taken as the parent's current one; a successor on either is not taken as a distinct fork.` };
   }
-  return { holds: id => resolved !== null && id === resolved, disagreement: null };
+  // Even an unowned historical record can name a shared conversation; it cannot authorize a new fork.
+  const named = [resolved, now?.telemetry, now?.resumeToken].filter((id): id is string => !!id);
+  return { holds: id => named.includes(id), disagreement: null };
 }
 
 /** #3044 2nd review: the fork source is the seat itself when it resolves to the seat's session, or to a session row of
@@ -117,7 +159,7 @@ export type PredecessorRecapResolver = (args: {
   nodeId: string;
   runtime: string | null;
   sessionName: string;
-}) => PredecessorRecapResolution;
+}) => PredecessorRecapResolution | Promise<PredecessorRecapResolution>;
 
 export interface SeatHandoverMutationResult {
   ok: true;
@@ -151,7 +193,8 @@ export interface SeatHandoverMutationResult {
     /** How the previous occupant ended before the successor started in its pane: through its own shutdown, or with nothing
      *  left running (#3901: Claude Code on TERM, Codex through /exit), or by a signal: one it doesn't handle, KILL after
      *  the window, or the pane-level stop when its own exit couldn't be confirmed. A discovered successor leaves it alone. */
-    departingProcess: "ended-graceful" | "ended-forced" | "not-touched";
+    departingProcess: "ended-graceful" | "ended-forced" | "not-touched" | "unknown";
+    stagingCleanup?: { state: "leftover"; session: string; detail: string };
     /** #3901: what happened to the previous occupant, in a sentence. Absent when it wasn't touched, and from older daemons. */
     departingProcessDetail?: string;
     /** The startup context (restore or priming packet) was typed and submitted to the successor. That's "accepted": read
@@ -173,7 +216,9 @@ export interface SeatHandoverMutationResult {
    *  declared addresses were gaps, and (when the chain is empty) the named
    *  reason — recorded, never silently dropped. Absent for fresh/discovered. */
   sourceOutcome?:
-    | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending" | "none"; limit?: string }
+    | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending" | "none"; limit?: string;
+        /** Claude reached its input prompt. This is independent of the successor's on-disk evidence. */
+        claudeFork?: { source: "reopened"; successor: "interactive_only" | "stored" | "unknown" } }
     | { mode: "rebuild"; primedArtifacts: Array<{ address: string; label: string; optional?: true }>; gaps: string[]; emptyChainReason?: string; permissions?: CodexPermissionContinuity;
         model?: { requested: string | null; predecessorCompared: false } };
   /** OPR.0.7.0.9: a seat launch addition the successor launched without (missing or refused), named. */
@@ -190,7 +235,13 @@ export interface SeatHandoverMutationResult {
   recoveredFrom?: { attemptId: string; failedStep: string; failureCode: string; failedAt: string };
 }
 
+type OccupantComparison = { expected: string; current: string; matches: boolean };
+type OccupantCheckFailure = { ok: false; code: "invalid_expect_occupant" | "occupant_changed" | "occupant_check_unavailable";
+  noEffect: true; message: string; guidance: string };
+const occupantGeneration = z.uuid();
+
 export type SeatHandoverResult =
+  | OccupantCheckFailure
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
@@ -241,6 +292,9 @@ interface NodeRow {
   // resolver (OPR.0.7.0.7: a saved seat choice first), not this column alone.
   effort: string | null;
   advisor: string | null;
+  // The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES
+  // includes OPENRIG_PERMISSION_POLICY, so omitting it here would clear the override instead of carrying it over.
+  permission_policy: string | null;
 }
 
 interface SessionRow {
@@ -344,7 +398,9 @@ interface SeatHandoverServiceDeps {
    * chain. Wired in production to seat-recap-store (listRecapChain) + the
    * topology.root seat layout.
    */
-  rebuildPrimingResolver?: (seatRef: string) => { artifacts: Array<{ address: string; label: string; optional?: true }> } | { emptyReason: string };
+  rebuildPrimingResolver?: (seatRef: string, generation: string | null, predecessor: RebuildPredecessorIdentity) => RebuildPrimingChain | Promise<RebuildPrimingChain>;
+  /** Physical cutover only: the predecessor process has been proved gone. */
+  retireRebuildHistory?: (seatRef: string, generation: string) => string[];
   /** OPR.0.5.5.5 — filesystem existence check for declared rebuild artifacts
    *  (the session-source-rebuild-resolver seam). Default: node:fs existsSync;
    *  tests inject. */
@@ -369,6 +425,7 @@ export class SeatHandoverService {
   private authoredRecapResolver: SeatHandoverServiceDeps["authoredRecapResolver"] | null;
   private activityOracle: SeatHandoverServiceDeps["activityOracle"] | null;
   private rebuildPrimingResolver: SeatHandoverServiceDeps["rebuildPrimingResolver"] | null;
+  private retireRebuildHistory: SeatHandoverServiceDeps["retireRebuildHistory"];
   private rebuildArtifactExists: (path: string) => boolean;
   /** Injectable sleep (tests): also carries the shared paste-then-submit settle in deliverRestorePacket. */
   private sleep: (ms: number) => Promise<void>;
@@ -397,6 +454,7 @@ export class SeatHandoverService {
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
     this.authoredRecapResolver = deps.authoredRecapResolver ?? null;
     this.rebuildPrimingResolver = deps.rebuildPrimingResolver ?? null;
+    this.retireRebuildHistory = deps.retireRebuildHistory;
     this.rebuildArtifactExists = deps.rebuildArtifactExists ?? existsSync;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.appliedLaunchObservations = new AppliedLaunchObservationStore(deps.db);
@@ -425,13 +483,72 @@ export class SeatHandoverService {
     };
   }
 
+  /** Checked requests share the existing lifecycle lease with the entire operation. A preview only reads.
+   * Never turn an error after entering the operation into a no-effect refusal: it may have launched a successor. */
+  private async withExpectedOccupant(
+    input: { seatRef: string; expectOccupant?: string; dryRun?: boolean },
+    operation: (comparison: OccupantComparison) => Promise<SeatHandoverResult>,
+  ): Promise<SeatHandoverResult> {
+    const refuse = (code: OccupantCheckFailure["code"], message: string): OccupantCheckFailure => ({
+      ok: false, code, noEffect: true, message,
+      guidance: "No handover effect occurred. Inspect the seat and its full occupant generation before making a new request.",
+    });
+    const parsed = occupantGeneration.safeParse(input.expectOccupant);
+    if (!parsed.success) return refuse("invalid_expect_occupant", "--expect-occupant requires a full occupant generation UUID.");
+    const status = this.statusService.getStatus(input.seatRef);
+    if (!status.ok) return status;
+    const node = this.lookupNode(status.status);
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (!input.dryRun && !guard) return refuse("occupant_check_unavailable", "This daemon cannot enforce the occupant check without its lifecycle lease.");
+    const run = async (): Promise<SeatHandoverResult> => {
+      let current: string | undefined;
+      try {
+        const registration = this.lookupLatestSession(node.id);
+        const tenure = this.sessionRegistry.currentOccupantTenure(node.id);
+        // The registry allocates both IDs from the same monotonic ULID factory, registration first. If a new
+        // registration succeeds but its best-effort tenure insert fails, the remaining tenure predates it.
+        if (registration && tenure && tenure.id > registration.id) current = tenure.generationUuid;
+      } catch {
+        return refuse("occupant_check_unavailable", "The current occupant generation could not be read.");
+      }
+      if (!occupantGeneration.safeParse(current).success || !current) {
+        return refuse("occupant_check_unavailable", "The seat has no verifiable current occupant generation.");
+      }
+      const comparison = { expected: parsed.data, current, matches: current === parsed.data };
+      if (!input.dryRun && !comparison.matches) return refuse("occupant_changed", "The seat's occupant generation differs from --expect-occupant.");
+      return operation(comparison);
+    };
+    if (input.dryRun || !guard || guard.ownsLifecycle(node.id)) return run();
+    let entered = false;
+    try {
+      return await guard.lifecycle([node.id], () => { entered = true; return run(); });
+    } catch (error) {
+      if (!entered) {
+        if (error instanceof DeliveryGuardError && error.code === "guard_target_changed") {
+          return refuse("occupant_changed", "The seat's occupant or binding changed while the request waited for its lifecycle lease.");
+        }
+        return refuse("occupant_check_unavailable", "The lifecycle lease could not be acquired to enforce the occupant check.");
+      }
+      throw error;
+    }
+  }
+
   async handover(input: {
     seatRef: string;
     reason?: string | null;
     source?: string | null;
     operator?: string | null;
     dryRun?: boolean;
+    expectOccupant?: string;
   }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, async comparison => {
+        const result = await this.handover({ ...input, expectOccupant: undefined });
+        return result.ok && "plan" in result
+          ? { ok: true, plan: { ...result.plan, occupantExpectation: comparison } }
+          : result;
+      });
+    }
     if (input.dryRun) {
       const planResult = this.planner.plan({ ...input, dryRun: true });
       if (planResult.ok) {
@@ -575,6 +692,9 @@ export class SeatHandoverService {
     // PROCESS is force-replaced at the in-place respawn (it exits in place; its provider session file is
     // the durable wake target). (fork/rebuild were rejected above; discovered was finalized above.)
 
+    // Resolve identity while the departing registration and telemetry still belong to the predecessor.
+    const rebuildPredecessor = parsed.source.mode === "rebuild"
+      ? this.rebuildPredecessorIdentity(node.id, latestSession.session_name) : undefined;
     // 1. Capture the departing seat's context BEFORE the respawn replaces it.
     const capturedContext = await this.captureDepartingContext(latestSession.session_name);
     const predecessorGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
@@ -585,7 +705,7 @@ export class SeatHandoverService {
     // the resolver ran post-launch, read the successor's fresh sidecar, and honestly found nothing —
     // silently). Resolution is a pure read; nothing downstream of it depends on the launch.
     const rawRecapResolution = this.predecessorRecapResolver
-      ? this.predecessorRecapResolver({ nodeId: node.id, runtime: node.runtime, sessionName: latestSession.session_name })
+      ? await this.predecessorRecapResolver({ nodeId: node.id, runtime: node.runtime, sessionName: latestSession.session_name })
       : undefined;
     // Defensive against the pre-B16 resolver contract (null = silent no-recap): an injected legacy
     // resolver must not crash the handover — its null becomes a named unavailable like every other.
@@ -670,6 +790,10 @@ export class SeatHandoverService {
     // or any seat rebuilt into a working directory that doesn't hold them. A block OpenRig wrote whose source changed is
     // refreshed; one left as it is (edited, or possibly stale) is named here and in the successor's packet.
     const guidancePutBack = this.putBackGuidance(node.id, node.cwd, statusResult.status.rig_id);
+    const codexGuidance: CodexGuidanceObservation = {};
+    if (node.runtime === "codex" && node.cwd) {
+      recordCodexGuidanceWrite(codexGuidance, nodePath.join(node.cwd, "AGENTS.md"), guidancePutBack.codexGuidanceBytes);
+    }
     const guidanceNote = keptGuidanceSeatLine(guidancePutBack.notes);
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
@@ -682,8 +806,8 @@ export class SeatHandoverService {
       ...guidancePutBack.notes.map((note) => `guidance_put_back: ${note}`),
     ];
     const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, undefined, this.pluginsDir);
-    // #2426: a seat that loads the vendored openrig-core itself drops OpenRig's earlier copies of its skills before its
-    // successor starts, as a launch does: once the predecessor has exited (never under a running occupant), before respawn.
+    // #2426: in-place replacement drops OpenRig's earlier copies once the predecessor has exited and before respawn.
+    // A staged Claude fork has no such gap, so it leaves both occupants' shared skill storage alone.
     const coreCopyNotes: string[] = [];
     // OPR.0.7.0.9: the successor's conversation start: a fresh one starts with today's prompt; a fork inherits its
     // parent's recorded start (or none). Best-effort: without it, a later resume reports unknown.
@@ -718,14 +842,14 @@ export class SeatHandoverService {
     };
     const firstInputText = packetAtLaunch
       ? buildRestorePacket({ ...freshPacketInfo, ...(authoredRecapInfo ?? {}), handoverAt: this.now().toISOString() }) : undefined;
-    const launch = await this.successorLauncher.createSuccessor({
+    const launchRequest: Parameters<SuccessorSessionLauncher["createSuccessor"]>[0] = {
       ...(firstInputText !== undefined ? { firstInputText } : {}),
       // Seam B: the successor is the SAME seat continuing — persisted policy posture carries.
       // 0.5.2-07 model fidelity: carry the seat's SPEC-pinned model so the successor launch reads the
       // spec (else the running topology drifts from the founder-designed one at every handover).
       // A4-profile: likewise carry the codex config profile (adapter emits -p) — the restore path
       // already threads it; handover must too, or a profile-pinned codex seat reverts at handover.
-      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
+      node: { id: node.id, runtime: node.runtime, cwd: node.cwd, ...(codexGuidance.written ? { codexGuidance } : {}), ...(codexRebuildPermissions ? { codexRebuildPermissions } : {}), ...(seatAdditions.additions ? { launchAdditions: seatAdditions.additions } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}), claudePermissions: permissionOverride.claudePermissions, claudeAutoMode: permissionOverride.claudeAutoMode, claudeMcp, codexPermissions: permissionOverride.codexPermissions, kernelAuthority: permissionOverride.kernelAuthority, teamPermissionDefault: permissionOverride.teamPermissionDefault, ...(permissionOverride.claudeNativeDefault ? { claudeNativeDefault: true } : {}), automaticPermissionFallback: permissionOverride.automaticPermissionFallback, nonInterruptive: this.rigRepo.getRigNonInterruptive(statusResult.status.rig_id), launchPosture: effectivePosture, ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}), model: node.model, effort: readSeatEffort(this.db, node.id)?.effective ?? undefined, advisor: node.advisor ?? undefined, codexConfigProfile: node.codex_config_profile ?? undefined, permissionPolicy: node.permission_policy ?? undefined, logicalId: statusResult.status.logical_id, seatEnv: withPluginDirs(this.rigRepo.getEffectiveSeatEnv(node.id), [corePluginDir, seatSkillDir, ...additionPluginDirs]), ...((corePluginDir || codexCorePluginDir) && node.cwd ? { seatProjectDir: node.cwd } : {}) },
       departingSessionName: latestSession.session_name,
       occupantGeneration,
       // OPR.0.5.5.5: a fork-sourced successor launches as a NATIVE FORK of the
@@ -733,9 +857,21 @@ export class SeatHandoverService {
       ...(forkSource ? { forkSource } : {}),
       onReplacementStarted: () => {
         if (predecessorGeneration) this.appliedLaunchObservations.invalidateGeneration(predecessorGeneration);
+        if (predecessorGeneration && this.retireRebuildHistory) {
+          try { coreCopyNotes.push(...this.retireRebuildHistory(input.seatRef, predecessorGeneration)); }
+          catch (error) { coreCopyNotes.push(`Rebuild recap history retained: ${error instanceof Error ? error.message : String(error)}`); }
+        }
         if (corePluginDir) coreCopyNotes.push(...retireSeatCoreSkillCopiesForNode(this.db, node.id, corePluginDir));
       },
-    });
+    };
+    if (parsed.source.mode === "fork" && forkSource && node.runtime === "claude-code"
+      && this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane) {
+      return this.handoverStagedClaudeFork({
+        seatRef: input.seatRef, status: statusResult.status, node, latestSession, source: parsed.source,
+        forkSource, reason, operator, launchRequest, launchAdditionNotes, startedWithoutRequired, recordPrompt, corePluginDir,
+      });
+    }
+    const launch = await this.successorLauncher.createSuccessor(launchRequest);
     const firstInput = firstInputText !== undefined ? launch.firstInput : undefined;
     if (firstInput) {
       this.eventBus.emit({ type: "seat.handover_first_input_passed", rigId: statusResult.status.rig_id, nodeId: node.id,
@@ -745,7 +881,8 @@ export class SeatHandoverService {
     // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
     // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
     // as a success does.
-    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
+    const guidanceBudgetNote = codexGuidanceWarning(codexGuidance);
+    const raisedWarnings = [...(guidanceBudgetNote ? [`${node.id}: ${guidanceBudgetNote}`] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};
@@ -865,7 +1002,7 @@ export class SeatHandoverService {
       // durable chain — the live incumbent's context is deliberately not
       // trusted. The executed set, its gaps, and an empty chain are all named.
       const chain = this.rebuildPrimingResolver
-        ? this.rebuildPrimingResolver(input.seatRef)
+        ? await this.rebuildPrimingResolver(input.seatRef, occupantGeneration, rebuildPredecessor!)
         : { emptyReason: "no rebuild priming resolver wired on this daemon" };
       let primedArtifacts: Array<{ address: string; label: string; optional?: true }> = [];
       let gaps: string[] = [];
@@ -875,7 +1012,7 @@ export class SeatHandoverService {
           { mode: "rebuild", ref: { kind: "artifact_set", value: chain.artifacts.map((artifact) => artifact.address) } },
           { exists: this.rebuildArtifactExists },
         );
-        gaps = resolved.gaps;
+        gaps = [...resolved.gaps, ...(chain.historyGap ? [chain.historyGap] : []), ...(chain.packetGap ? [chain.packetGap] : [])];
         if (resolved.ok) {
           const present = new Set(resolved.files.map((file) => file.absolutePath));
           primedArtifacts = chain.artifacts.filter((artifact) => present.has(artifact.address));
@@ -942,6 +1079,7 @@ export class SeatHandoverService {
       departingProcess: launch.retireeExit === "forced" ? "ended-forced" : "ended-graceful",
       ...(launch.retireeExitDetail ? { departingProcessDetail: launch.retireeExitDetail } : {}),
       restorePacket,
+      packetHasRecap: parsed.source.mode === "fresh" && !!(freshPacketInfo.recap?.length && freshPacketInfo.recordPath),
       // B2 (launched/fresh): the launch-scraped resume token captured by the
       // successor launcher is persisted atomically at commit (provenance scrape).
       launchToken,
@@ -965,6 +1103,322 @@ export class SeatHandoverService {
     });
   }
 
+  /** Claude may accept a fork at its prompt before it saves a conversation. Try the next fork beside
+   *  the incumbent, and keep the incumbent pane alive until the ordinary handover commit succeeds. */
+  private async handoverStagedClaudeFork(input: {
+    seatRef: string;
+    status: SeatStatus;
+    node: NodeRow;
+    latestSession: SessionRow;
+    source: SeatHandoverSource;
+    forkSource: NonNullable<Parameters<SuccessorSessionLauncher["createSuccessor"]>[0]["forkSource"]> & { value: string };
+    reason: string;
+    operator: string | null;
+    launchRequest: Parameters<SuccessorSessionLauncher["createSuccessor"]>[0];
+    launchAdditionNotes: string[];
+    startedWithoutRequired: string[];
+    recordPrompt: (token: string) => void;
+    corePluginDir: string | undefined;
+  }): Promise<SeatHandoverResult> {
+    const { node, latestSession, launchRequest } = input;
+    const canonicalSession = latestSession.session_name;
+    const generation = launchRequest.occupantGeneration;
+    const predecessorGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
+    const predecessorPane = this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane;
+    const unchanged = "The current conversation and seat binding were kept.";
+    const skillCopyNote = input.corePluginDir ? deferredCoreSkillCopyNoteForNode(this.db, node.id, input.corePluginDir) : undefined;
+    const warnings = skillCopyNote ? [skillCopyNote] : [];
+    const fail = (message: string, guidance = unchanged): Extract<SeatHandoverResult, { code: "successor_create_failed" }> =>
+      ({ ok: false, code: "successor_create_failed", message, guidance, ...(warnings.length ? { warnings } : {}) });
+    if (!generation || !predecessorPane) return fail("The current seat pane or successor generation could not be established.");
+    const stagePrefix = `openrig-fork-${node.id.toLowerCase()}`;
+    const stagingSession = `${stagePrefix}-${generation.toLowerCase()}`;
+    warnings.push(...await this.reconcileClaudeForkStages(node.id, canonicalSession, stagePrefix, latestSession.id));
+
+    let stagingPane: string | undefined;
+    const beforeTranscript = this.claudeForkTranscript(node, latestSession.id);
+    const stage: ClaudeForkStage = { canonical: canonicalSession, predecessorSessionId: latestSession.id,
+      predecessorPane, generation };
+    const launch = await this.successorLauncher.stageSuccessor({
+      node: launchRequest.node, canonicalSession, stagingSession, occupantGeneration: generation,
+      forkSource: input.forkSource,
+      stagingEnv: { [FORK_STAGE]: JSON.stringify(stage) },
+      onPaneCreated: (pane) => { stagingPane = pane; },
+      staged: { ...(predecessorGeneration ? { binding: { claudeForkFrom: {
+        session: canonicalSession, pane: predecessorPane, generation: predecessorGeneration,
+      } } } : {}), prepare: async (binding, adapter) => {
+        const check = await adapter.preflightLaunch?.(binding);
+        if (check && !check.ok) throw new Error(check.error);
+        return check?.warnings ?? [];
+      } },
+    });
+    warnings.push(...(launch.notes ?? []));
+    if (!launch.ok) {
+      const retired = stagingPane ? await this.successorLauncher.retireStagedClaudePane(stagingSession, stagingPane) : null;
+      return { ...fail(launch.message, retired?.ok === false ? `${unchanged} Check staging session "${stagingSession}": ${retired.message}` : unchanged),
+        ...(launch.processLimits ? { processLimits: launch.processLimits } : {}) };
+    }
+
+    const successorPane = launch.tmuxPane;
+    const token = this.successorLaunchToken(input.forkSource, launch.resumeToken, launch.resumeType, latestSession.id, launch.resumeProvenance);
+    const sourceOutcome = {
+      mode: "fork", forkedFrom: input.source.ref ?? canonicalSession, forkId: token ? "captured" : "pending",
+      claudeFork: { source: "reopened", successor: claudeForkStorage(nodePath.resolve(node.cwd ?? process.cwd(),
+        claudeConfigRootFor(this.db, node.id), "projects"), token?.token) },
+    } as const;
+    const readMovement = () => this.readClaudeForkMovement(canonicalSession, stagingSession, predecessorPane, successorPane);
+    const boundTo = (pane: string, expectedGeneration: string | undefined) => {
+      const binding = this.sessionRegistry.getBindingForNode(node.id);
+      return binding?.tmuxSession === canonicalSession && binding.tmuxPane === pane
+        && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid === expectedGeneration;
+    };
+    const finishCommittedFork = () => {
+      const binding = this.sessionRegistry.getBindingForNode(node.id);
+      if (!binding || !boundTo(successorPane, generation)) return false;
+      launch.finishFork?.({ ...binding, cwd: node.cwd ?? "", launchGeneration: generation });
+      return true;
+    };
+    let discoveredId: string | undefined;
+    const abandon = async () => {
+      const unresolved = `The pane exchange or seat binding could not be verified; both panes were left running. Inspect "${canonicalSession}" and "${stagingSession}".`;
+      const committed = `The successor is already bound. Inspect "${stagingSession}" for the previous conversation.`;
+      if (finishCommittedFork()) return committed;
+      let movement = await readMovement();
+      if (finishCommittedFork()) return committed;
+      if (!boundTo(predecessorPane, predecessorGeneration) || movement.kind === "unknown") return unresolved;
+      if (movement.kind === "exchanged") {
+        // The first swap may have moved the panes without updating the adapter's custody record.
+        const adopted = await this.tmuxAdapter.adoptRuntimeSwitchStaging({
+          nodeId: node.id, stagingSession, pane: predecessorPane, generations: [generation],
+        });
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration)) return unresolved;
+        if (!adopted.ok) return unresolved;
+        try {
+          await this.tmuxAdapter.swapRuntimeSwitchPanes({
+            nodeId: node.id, canonicalSession, stagingSession, canonicalPane: successorPane, stagedPane: predecessorPane,
+            allowOtherCanonicalPanes: true, restoreClaudeFork: true,
+          });
+        } catch { /* Observe the effect below. */ }
+        movement = await readMovement();
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration) || movement.kind === "unknown") return unresolved;
+        if (movement.kind === "exchanged") {
+          return `The incumbent remains in "${stagingSession}" and the replacement remains in "${canonicalSession}". The reverse exchange did not move them.`;
+        }
+        // A lost reverse reply also leaves stale in-memory staging custody.
+        const restored = await this.tmuxAdapter.adoptRuntimeSwitchStaging({
+          nodeId: node.id, stagingSession, pane: successorPane, generations: [generation],
+        });
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration) || !restored.ok) return unresolved;
+      }
+      if (discoveredId) this.discoveryRepo.markVanished([discoveredId]);
+      if (launch.activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: launch.activityGrantId }, "fork_cutover_abandoned");
+      const retired = await this.successorLauncher.retireStagedClaudePane(stagingSession, successorPane);
+      return retired.ok ? unchanged : `${unchanged} Check staging session "${stagingSession}": ${retired.message}`;
+    };
+    let result: SeatHandoverResult;
+    let movementWarning: string | undefined;
+    try {
+      // Through a daemon restart the staging session retains the two exact pane IDs and the
+      // reserved generation. Record the candidate before it can move out of staging.
+      await this.tmuxAdapter.setSessionEnv(stagingSession, FORK_STAGE_PANE, successorPane);
+      const discovered = this.discoveryRepo.upsertDiscoveredSession({
+        tmuxSession: canonicalSession, tmuxPane: successorPane, runtimeHint: "claude-code",
+        confidence: "high", cwd: node.cwd ?? undefined,
+      });
+      discoveredId = discovered.id;
+      result = await this.finalizeWithDiscovered({
+        seatRef: input.seatRef, status: input.status, node, latestSession, discoveredRef: discovered.id,
+        reportedSource: input.source, reason: input.reason, operator: input.operator,
+        contextDelivered: false, departingProcess: "not-touched", launchToken: token, occupantGeneration: generation,
+        appliedLaunch: launch.appliedLaunch ?? null, sourceOutcome,
+        launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
+        launchWarnings: warnings,
+        processLimits: launch.processLimits, cleanup: null,
+        copySeatFolderEnvFrom: stagingSession,
+        beforeCommit: async () => {
+          const ready = await launch.recheckReady?.();
+          if (!ready?.ready) return { ok: false, message: ready?.reason ?? "Claude fork readiness could not be rechecked." };
+          const afterTranscript = this.claudeForkTranscript(node, latestSession.id);
+          if (!beforeTranscript || !afterTranscript || beforeTranscript.path !== afterTranscript.path
+            || beforeTranscript.stat.dev !== afterTranscript.stat.dev || beforeTranscript.stat.ino !== afterTranscript.stat.ino
+            || afterTranscript.stat.size < beforeTranscript.stat.size) {
+            movementWarning = "Whether the previous Claude conversation advanced during staging is unknown.";
+          } else if (afterTranscript.stat.size > beforeTranscript.stat.size) {
+            movementWarning = `The previous Claude transcript grew during staging. It was last written at ${afterTranscript.stat.mtime.toISOString()}. Later turns may only be in "${afterTranscript.path}".`;
+          }
+          return this.tmuxAdapter.swapRuntimeSwitchPanes({
+            nodeId: node.id, canonicalSession, stagingSession, canonicalPane: predecessorPane, stagedPane: successorPane,
+            allowOtherCanonicalPanes: true,
+          });
+        },
+        afterCommit: finishCommittedFork,
+        expectedPredecessor: { pane: predecessorPane, generation: predecessorGeneration },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return fail(message, await abandon().finally(() => launch.finishFork?.()));
+    }
+    if (!result.ok) {
+      const guidance = await abandon().finally(() => launch.finishFork?.());
+      return { ...result, guidance };
+    }
+    if ("result" in result) {
+      if (movementWarning) result.result.warnings = [...(result.result.warnings ?? []), movementWarning];
+      if (token) input.recordPrompt(token.token);
+      const retired = await this.successorLauncher.retireStagedClaudePane(stagingSession, predecessorPane);
+      result.result.sideEffects.departingProcess = retired.process.state;
+      if (retired.process.detail) result.result.sideEffects.departingProcessDetail = retired.process.detail;
+      if (!retired.ok) {
+        result.result.sideEffects.stagingCleanup = { state: "leftover", session: stagingSession, detail: retired.message };
+        result.result.warnings = [...(result.result.warnings ?? []),
+          `The fork is bound. Staging session "${stagingSession}" could not be cleaned up: ${retired.message}`];
+      }
+    }
+    return result;
+  }
+
+  private async reconcileClaudeForkStages(nodeId: string, session: string, prefix: string, sessionId: string): Promise<string[]> {
+    let stages: string[];
+    try {
+      stages = (await this.tmuxAdapter.listSessions()).map(({ name }) => name)
+        .filter(name => name === prefix || name.startsWith(`${prefix}-`));
+    } catch {
+      return [`Earlier Claude fork staging sessions for "${session}" could not be listed.`];
+    }
+    return this.settleClaudeForkStages(stages, { nodeId, session, sessionId });
+  }
+
+  /** Run the same stage settlement before daemon startup serves new lifecycle requests. */
+  async recoverInterruptedClaudeForks(): Promise<string[]> {
+    let stages: string[];
+    try {
+      stages = (await this.tmuxAdapter.listSessions()).map(({ name }) => name);
+    } catch {
+      return ["Claude fork staging sessions could not be listed."];
+    }
+    const warnings: string[] = [];
+    for (const stage of stages) {
+      const match = /^openrig-fork-([0-9a-hjkmnp-tv-z]{26})(?:-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$/.exec(stage);
+      if (!match) continue;
+      const row = this.db.prepare(`SELECT s.node_id, s.id, s.session_name FROM sessions s
+        WHERE lower(s.node_id) = ? ORDER BY s.id DESC LIMIT 1`).get(match[1]) as
+        { node_id: string; id: string; session_name: string } | undefined;
+      warnings.push(...await this.settleClaudeForkStages([stage], row
+        ? { nodeId: row.node_id, session: row.session_name, sessionId: row.id } : null));
+    }
+    return warnings;
+  }
+
+  private async settleClaudeForkStages(stages: string[],
+    seat: { nodeId: string; session: string; sessionId: string } | null): Promise<string[]> {
+    const warnings: string[] = [];
+    for (const stage of stages) {
+      let reason: string | null;
+      try {
+        reason = seat ? await this.settleClaudeForkStage(seat.nodeId, seat.session, stage, seat.sessionId)
+          : "The seat's recorded session could not be found.";
+      }
+      catch { reason = "The stage could not be inspected or recovered."; }
+      if (!reason) continue;
+      let panes = "unknown";
+      try { panes = (await this.tmuxAdapter.listPanes(stage, true)).map(({ id }) => id).join(", ") || "none found"; }
+      catch { /* A lost route to the server must not authorize a cleanup. */ }
+      warnings.push(`Earlier Claude fork staging session "${stage}" (panes: ${panes}) was left available: ${reason}`);
+    }
+    return warnings;
+  }
+
+  private async readClaudeForkMovement(canonicalSession: string, stagingSession: string,
+    predecessorPane: string, successorPane: string | undefined): Promise<ClaudeForkMovement> {
+    try {
+      const [canonical, staged] = await Promise.all([
+        this.tmuxAdapter.listPanes(canonicalSession, true),
+        this.tmuxAdapter.listPanes(stagingSession, true),
+      ]);
+      const stagedPane = staged.length === 1 ? staged[0]?.id : undefined;
+      // A window can be linked into two sessions. A shared pane doesn't prove an exchange.
+      if (stagedPane && !canonical.some(({ id }) => id === stagedPane)) {
+        if (stagedPane === predecessorPane && successorPane && canonical.some(({ id }) => id === successorPane)) {
+          return { kind: "exchanged", canonicalPane: successorPane, stagedPane };
+        }
+        if (stagedPane !== predecessorPane && (!successorPane || stagedPane === successorPane)
+          && canonical.some(({ id }) => id === predecessorPane)) {
+          return { kind: "original", stagedPane };
+        }
+      }
+    } catch { /* A lost read cannot authorize a reverse exchange or cleanup. */ }
+    return { kind: "unknown" };
+  }
+
+  /** Recover an interrupted exchange from existing pane ownership and the committed seat binding.
+   *  Before commit the old pane goes back. After commit only the staged old pane is retired. */
+  private async settleClaudeForkStage(nodeId: string, session: string, staging: string, sessionId: string): Promise<string | null> {
+    const presence = await this.tmuxAdapter.probeSession(staging);
+    if (presence.state === "absent") return null;
+    if (presence.state !== "present") return "The staging session's presence could not be established.";
+    const [raw, successorPane] = await Promise.all([
+      this.tmuxAdapter.getSessionEnv(staging, FORK_STAGE),
+      this.tmuxAdapter.getSessionEnv(staging, FORK_STAGE_PANE),
+    ]);
+    const stage = readClaudeForkStage(raw);
+    if (!stage || stage.canonical !== session
+      || (successorPane !== undefined && !/^%\d+$/.test(successorPane))) {
+      return "The interrupted fork's stage or exact panes could not be verified.";
+    }
+    const readMovement = () => this.readClaudeForkMovement(session, staging, stage.predecessorPane, successorPane);
+    const movement = await readMovement();
+    if (movement.kind === "unknown") return "The interrupted fork's stage or exact panes could not be verified.";
+    const { stagedPane } = movement;
+    const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    const bound = binding?.tmuxSession === session ? binding.tmuxPane : undefined;
+    const beforeCommit = sessionId === stage.predecessorSessionId && bound === stage.predecessorPane;
+    const afterCommit = !!successorPane && bound === successorPane
+      && this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid === stage.generation;
+    if (!beforeCommit && !(afterCommit && movement.kind === "exchanged")) {
+      return "The staging record no longer agrees with the seat binding and panes.";
+    }
+    const adopted = await this.tmuxAdapter.adoptRuntimeSwitchStaging({ nodeId, stagingSession: staging,
+      pane: stagedPane, generations: [stage.generation] });
+    if (!adopted.ok) return adopted.message ?? "Staging custody could not be recovered.";
+    let retirePane = stagedPane;
+    if (beforeCommit && movement.kind === "exchanged") {
+      try {
+        await this.tmuxAdapter.swapRuntimeSwitchPanes({ nodeId, stagingSession: staging, canonicalSession: session,
+          canonicalPane: movement.canonicalPane, stagedPane, allowOtherCanonicalPanes: true, restoreClaudeFork: true });
+      } catch { /* Observe the effect below. */ }
+      const restored = await readMovement();
+      const restoredBinding = this.sessionRegistry.getBindingForNode(nodeId);
+      if (restored.kind !== "original" || restoredBinding?.tmuxSession !== session
+        || restoredBinding.tmuxPane !== stage.predecessorPane) {
+        return "The interrupted exchange could not be verified as reversed.";
+      }
+      const recovered = await this.tmuxAdapter.adoptRuntimeSwitchStaging({ nodeId, stagingSession: staging,
+        pane: restored.stagedPane, generations: [stage.generation] });
+      if (!recovered.ok) return recovered.message ?? "Staging custody could not be recovered.";
+      retirePane = restored.stagedPane;
+    }
+    const retired = await this.successorLauncher.retireStagedClaudePane(staging, retirePane);
+    return retired.ok ? null : retired.message;
+  }
+
+  /** Stat the exact incumbent file without reading its contents or waiting for another turn. */
+  private claudeForkTranscript(node: NodeRow, sessionId: string) {
+    try {
+      const token = (this.db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(sessionId) as
+        { resume_token: string | null } | undefined)?.resume_token;
+      if (!token || !validateResumeToken("claude-code", token).ok) return null;
+      const projects = nodePath.resolve(node.cwd ?? process.cwd(), claudeConfigRootFor(this.db, node.id), "projects");
+      const path = findClaudeTranscriptByToken(projects, token, "require-complete");
+      if (!path) return null;
+      accessSync(path, constants.R_OK);
+      const stat = statSync(path);
+      return stat.isFile() ? { path, stat } : null;
+    } catch { return null; }
+  }
+
   /**
    * #2985 / #2861: adopts the running successor of a handover that failed after its in-place respawn, and keeps its
    * conversation, instead of a retry that ends it. The failed handover recorded its attempt (the generation it reserved
@@ -974,7 +1428,10 @@ export class SeatHandoverService {
    * successor's identity hooks are accepted from then on. It types nothing into the pane, respawns nothing and kills
    * nothing: a packet the failed handover didn't deliver is not delivered here, and the result says so.
    */
-  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null }): Promise<SeatHandoverResult> {
+  async recover(input: { seatRef: string; reason?: string | null; operator?: string | null; expectOccupant?: string }): Promise<SeatHandoverResult> {
+    if (input.expectOccupant !== undefined) {
+      return this.withExpectedOccupant(input, () => this.recover({ ...input, expectOccupant: undefined }));
+    }
     const reason = input.reason?.trim() ?? "";
     if (!reason) {
       return { ok: false, code: "missing_reason", message: "A handover recovery needs a reason.",
@@ -1180,19 +1637,19 @@ export class SeatHandoverService {
       // older than the process, or a Claude that writes none) leaves the launch's conversation as the
       // record, said as unconfirmed, never a refusal. The fork parent its launch named comes from the proven argv either
       // way: only the session file is unread (#3246 review).
-      const launched = claudeCommandForkParent(native.process.command ?? "");
+      const launched = claudeCommandForkParent(native.process);
       const launchParent = launched ? { launchForkParent: launched } : {};
       if (!current) return { ok: true, currentUnread: true, ...launchParent };
       // #3218 item 1: a successor still on its launch's conversation is classified too (a fork parent may have run
       // /resume on it since).
       if (current === token) return { ok: true, onLaunchConversation: true, ...launchParent };
       const again = await observeClaudePaneProcess(proofInput);
-      if (again?.fingerprint !== native.fingerprint) {
+      if (!again || !mergeNativeProcessEvidence(nativeProcessEvidence(native), nativeProcessEvidence(again))) {
         return { ok: false, message: `Pane "${attempt.pane}" of ${attempt.canonicalSession} changed while its successor's current conversation was being read.` };
       }
       // #3044 2nd review (B2): the conversation a fork launch forked from, as the proven process's own argv names it
       // (`--resume <parent> --fork-session`): the same value the launch used, whatever the seat's rows say now.
-      const forked = claudeCommandForkParent(native.process.command ?? "");
+      const forked = claudeCommandForkParent(native.process);
       return { ok: true, currentToken: current, ...(forked ? { launchForkParent: forked } : {}) };
     } catch (err) {
       return { ok: false, message: `Could not inspect pane "${attempt.pane}": ${err instanceof Error ? err.message : String(err)}` };
@@ -1241,7 +1698,7 @@ export class SeatHandoverService {
     // #3218 item 2: the parent's current conversation from its process when it can be read; its records otherwise. A
     // disagreement between its sources is said in the result, never settled by picking one silently.
     const sources = fork.ok ? forkParentSources(forkRef, parentNow, fork.nativeId)
-      : parentNow?.process ? forkParentSources(forkRef, parentNow, null) : null;
+      : parentNow ? forkParentSources(forkRef, parentNow, null) : null;
     const said = sources?.disagreement ? ` ${sources.disagreement}` : "";
     // A result that says the disagreement is marked, so a caller that keeps only some outcomes keeps it too.
     const mark = <T extends object>(held: T): T & { sourcesDisagree?: true } => sources?.disagreement ? { ...held, sourcesDisagree: true } : held;
@@ -1318,7 +1775,7 @@ export class SeatHandoverService {
         const configDir = nodePath.resolve(records.nodeCwd ?? process.cwd(), claudeConfigRootFor(this.db, records.nodeId));
         const read = readClaudePidSessionId({ configDir, pid: first.process.pid, startedAt: first.process.startedAt });
         const again = read ? await observeClaudePaneRuntime(input) : null;
-        if (read && again?.fingerprint === first.fingerprint && await belongsToParent()) processNow = read;
+        if (read && again && mergeNativeProcessEvidence(nativeProcessEvidence(first), nativeProcessEvidence(again)) && await belongsToParent()) processNow = read;
       }
     } catch { processNow = null; }
     return { process: processNow, telemetry: records.telemetry, resumeToken: records.resumeToken };
@@ -1417,6 +1874,8 @@ export class SeatHandoverService {
     departingProcess: SeatHandoverMutationResult["sideEffects"]["departingProcess"];
     departingProcessDetail?: string;
     restorePacket?: SeatHandoverMutationResult["restorePacket"];
+    /** The fresh packet carried an earlier-session recap (migration 210 records what was seen of it). */
+    packetHasRecap?: boolean;
     /** Launch-scraped resume token for a fresh successor (persisted at commit). */
     launchToken: LaunchToken | null;
     /** The community harness the composer launched the successor for (recorded at commit); absent otherwise. */
@@ -1434,8 +1893,18 @@ export class SeatHandoverService {
     /** #3253: the launch went ahead without the seat's requested process limit. */
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
     cleanup: (() => Promise<void>) | null;
+    /** The staged pane moves only after these validation reads and immediately before commit. */
+    beforeCommit?: () => Promise<{ ok: true } | { ok: false; message?: string }>;
+    /** Adopt staged launch evidence immediately after the canonical binding commits, before any await. */
+    afterCommit?: () => void;
+    expectedPredecessor?: { pane: string; generation: string | undefined };
     /** #2861 item 2: records the failed attempt of a composer-launched successor (returns whether it was recorded). */
     recordFailure?: (failureCode: string) => boolean;
+    /** The staging session to copy the successor's seat-folder vars from (SEAT_FOLDER_ENV_NAMES) at commit,
+     *  for the staged-fork case only - its own commit otherwise only carries runtime+occupantGeneration onto
+     *  the canonical session, so a seat-folder change on the successor (a policy override, say) never reaches
+     *  it. Other call sites omit this and skip the copy. */
+    copySeatFolderEnvFrom?: string;
     /** #2985: this finalization adopts the running successor of a failed handover (`--recover`). */
     recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
   }): Promise<SeatHandoverResult> {
@@ -1535,6 +2004,16 @@ export class SeatHandoverService {
       });
     }
 
+    if (input.beforeCommit) {
+      const exchange = await input.beforeCommit();
+      if (!exchange.ok) {
+        return fail({
+          ok: false, code: "handover_commit_failed",
+          message: exchange.message ?? "The staged panes could not be exchanged.",
+          guidance: "The current seat binding was kept.",
+        });
+      }
+    }
     const committed = this.commit({
       seatRef: input.seatRef,
       status: input.status,
@@ -1548,6 +2027,7 @@ export class SeatHandoverService {
       departingProcess: input.departingProcess,
       ...(input.departingProcessDetail ? { departingProcessDetail: input.departingProcessDetail } : {}),
       restorePacket: input.restorePacket,
+      packetHasRecap: input.packetHasRecap,
       launchToken: input.launchToken,
       launchedHarness: input.launchedHarness,
       occupantGeneration: input.occupantGeneration,
@@ -1556,8 +2036,10 @@ export class SeatHandoverService {
       launchAdditionNotes: input.launchAdditionNotes,
       startedWithoutRequired: input.startedWithoutRequired,
       recovered: input.recovered,
+      expectedPredecessor: input.expectedPredecessor,
     });
     if (!committed.ok) return fail(committed);
+    input.afterCommit?.();
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(input.node.id);
     // The seat's tmux session now names the occupant this handover committed, as a runtime switch's commit does,
     // so a later pane or relaunch there starts as it, not as the predecessor. The running successor already has its
@@ -1568,6 +2050,19 @@ export class SeatHandoverService {
       const written = await this.tmuxAdapter.setRuntimeSwitchEnvironment?.(discovered.tmuxSession, input.node.runtime, input.occupantGeneration)
         .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
       if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
+    }
+    // Best-effort, same reasoning as sessionEnvWarning above.
+    let folderEnvWarning: string | undefined;
+    if (input.copySeatFolderEnvFrom) {
+      const stagingSession = input.copySeatFolderEnvFrom;
+      try {
+        const values: Record<string, string | undefined> = {};
+        for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await this.tmuxAdapter.getSessionEnv(stagingSession, name);
+        folderEnvWarning = seatFolderEnvWarning(discovered.tmuxSession, await recordSeatFolderEnvInSession(this.tmuxAdapter, discovered.tmuxSession, values));
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        folderEnvWarning = `The successor's seat-folder environment could not be copied onto ${discovered.tmuxSession} (${message}), so a later pane or relaunch there may start without it.`;
+      }
     }
 
     // B2 (discovered): the successor is an operator-prepared live session we did
@@ -1585,6 +2080,20 @@ export class SeatHandoverService {
         runtime: input.node.runtime,
         cwd: input.node.cwd,
       });
+    }
+    // #4551: a launcher that names its conversation at its first prompt may have written its record after the launch wait.
+    // Read that attempt now, so the snapshot below carries it, as a runtime switch's commit does. Best-effort.
+    if ("result" in committed && input.launchedHarness) {
+      try { this.sessionRegistry.fillLateLaunchRecord(committed.result.newSessionId, input.launchedHarness.app); } catch { /* the periodic refresh reads it later */ }
+    }
+    // The newest default restore describes the committed successor, as a runtime switch's commit does: an older automatic
+    // snapshot would resume the predecessor's conversation. Best-effort: the handover has committed.
+    let snapshotWarning: string | undefined;
+    try {
+      new SnapshotCapture({ db: this.db, rigRepo: this.rigRepo, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus,
+        snapshotRepo: new SnapshotRepository(this.db), checkpointStore: new CheckpointStore(this.db) }).captureSnapshot(input.status.rig_id, "handover");
+    } catch (error) {
+      snapshotWarning = `No snapshot was taken after this handover (${(error as Error).message}). Until the next one is taken, a launch can resume the predecessor's conversation.`;
     }
     // Held messages are never replayed, so every source's result names them, as a started seat is told (#2431). The
     // successor is also told, typed as its packets are, unless OpenRig types nothing more into it: a discovered session it
@@ -1607,6 +2116,8 @@ export class SeatHandoverService {
     // #2426: the successor's preparation is named on the result, as a launch names it.
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
     if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
+    if (folderEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), folderEnvWarning];
+    if (snapshotWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), snapshotWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
   }
@@ -1672,7 +2183,9 @@ export class SeatHandoverService {
   private async captureDepartingContext(departingSession: string): Promise<string> {
     try {
       const screen = await this.tmuxAdapter.capturePaneScreen(departingSession);
-      return screen ?? "";
+      if (!screen) return "";
+      // Without Claude's faint prompt suggestion, so the successor isn't told the person typed it.
+      return screenWithoutPromptSuggestion(screen, await this.tmuxAdapter.capturePaneScreen(departingSession, { escapeSequences: true }).catch(() => null));
     } catch {
       return "";
     }
@@ -1939,8 +2452,22 @@ export class SeatHandoverService {
 
   private lookupNode(status: SeatStatus): NodeRow {
     return this.db.prepare(
-      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor FROM nodes WHERE rig_id = ? AND logical_id = ?"
+      "SELECT id, runtime, cwd, model, codex_config_profile, effort, advisor, permission_policy FROM nodes WHERE rig_id = ? AND logical_id = ?"
     ).get(status.rig_id, status.logical_id) as NodeRow;
+  }
+
+  private rebuildPredecessorIdentity(nodeId: string, sessionName: string): RebuildPredecessorIdentity {
+    const unavailable = { sessionId: null, transcriptPath: null };
+    try {
+      const discovered = discoverResumeToken(this.db, sessionName, nodeId);
+      const sessionId = discovered.ok ? discovered.result.nativeId : null;
+      if (!sessionId) return unavailable;
+      const row = this.db.prepare("SELECT session_id, session_name, occupant_generation, transcript_path FROM context_usage WHERE node_id = ?")
+        .get(nodeId) as { session_id: string | null; session_name: string | null; occupant_generation: string | null; transcript_path: string | null } | undefined;
+      const owned = row?.session_id === sessionId && contextSampleOwnership(this.db, nodeId, {
+        sessionId: row.session_id, sessionName: row.session_name, occupantGeneration: row.occupant_generation }) === "current";
+      return { sessionId, transcriptPath: owned ? row.transcript_path : null };
+    } catch { return unavailable; }
   }
 
   private lookupLatestSession(nodeId: string): SessionRow | null {
@@ -1975,6 +2502,8 @@ export class SeatHandoverService {
     departingProcess: SeatHandoverMutationResult["sideEffects"]["departingProcess"];
     departingProcessDetail?: string;
     restorePacket?: SeatHandoverMutationResult["restorePacket"];
+    /** The fresh packet carried an earlier-session recap (migration 210 records what was seen of it). */
+    packetHasRecap?: boolean;
     launchToken: LaunchToken | null;
     launchedHarness?: LaunchedHarness;
     occupantGeneration: string | null;
@@ -1984,9 +2513,16 @@ export class SeatHandoverService {
       startedWithoutRequired?: string[];
       /** #2985: the commit adopts the running successor of this failed attempt (`--recover`). */
       recovered?: { attempt: SeatHandoverAttempt; continuity?: "resumed"; conversationUnconfirmed?: string };
+      expectedPredecessor?: { pane: string; generation: string | undefined };
   }): SeatHandoverResult {
     const handoverAt = this.now().toISOString();
     const tx = this.db.transaction(() => {
+      const previous = input.expectedPredecessor;
+      if (previous && (this.lookupLatestSession(input.node.id)?.id !== input.latestSession.id
+        || this.sessionRegistry.getBindingForNode(input.node.id)?.tmuxPane !== previous.pane
+        || this.sessionRegistry.currentOccupantTenure(input.node.id)?.generationUuid !== previous.generation)) {
+        throw new Error("The incumbent binding or generation changed while the fork was staged.");
+      }
       // The presence probe awaited after validation. Reclaim only the same still-stale foreign claim,
       // inside the transaction that assigns it, so a resumed owner or a new claimant cannot be overwritten.
       if (input.discovered.status === "claimed" && input.discovered.claimedNodeId !== input.node.id) {
@@ -2034,9 +2570,10 @@ export class SeatHandoverService {
         "handover",
         input.occupantGeneration,
       );
-      // #2985: adoption exists to register the generation the successor runs on (its hooks are held back until then).
-      // Minting it is best-effort elsewhere; here it is the point, so without it nothing is adopted (rollback).
-      if (input.recovered && this.sessionRegistry.currentOccupantTenure(input.node.id)?.generationUuid !== input.occupantGeneration) {
+      // A recovered or staged successor already runs with this reserved generation. Its hooks need that
+      // generation registered. If the best-effort mint failed, roll back before retiring the staged incumbent.
+      if ((input.recovered || previous)
+        && this.sessionRegistry.currentOccupantTenure(input.node.id)?.generationUuid !== input.occupantGeneration) {
         throw new Error("the successor's reserved occupant generation could not be registered; nothing was adopted");
       }
       // Keep the handover tenure/ready registration; only discovered successors are adopted.
@@ -2049,6 +2586,7 @@ export class SeatHandoverService {
         if (input.launchedHarness) {
           this.sessionRegistry.recordCommunityHarnessSelection(newSession.id, input.launchedHarness.app, input.launchedHarness.runner,
             input.launchedHarness.activityHooks);
+          if (input.launchedHarness.launchResultFile) this.sessionRegistry.recordLaunchResultFile(newSession.id, input.launchedHarness.launchResultFile);
         }
       }
       // The receipt's lineage record: that mint is best-effort (a failure is logged and swallowed), so read it back.
@@ -2085,6 +2623,12 @@ export class SeatHandoverService {
           this.sessionRegistry.updateResumeToken(newSession.id, validated.resumeType, validated.token, "scrape");
         }
       }
+      if (previous) {
+        // The staged fork retires the predecessor as seat owner at commit, even if its terminal cleanup must retry.
+        if (previous.generation) this.appliedLaunchObservations.invalidateGeneration(previous.generation);
+        this.db.prepare("UPDATE discovered_sessions SET status = 'vanished', claimed_node_id = NULL WHERE claimed_node_id = ? AND tmux_session = ? AND tmux_pane = ?")
+          .run(input.node.id, input.latestSession.session_name, previous.pane);
+      }
       this.discoveryRepo.markClaimed(input.discovered.id, input.node.id);
       // KI-14: the continuity label must describe THIS launch. A NULL here let node-inventory derive
       // the seat's continuity from restore_outcome — a stamp from a restore days earlier — so the
@@ -2108,6 +2652,15 @@ export class SeatHandoverService {
           handover_at = ?
         WHERE id = ?
       `).run(continuityOutcome, input.latestSession.session_name, handoverAt, input.node.id);
+      // The successor's own row says how it started (migration 210); a discovered successor stays unknown. A fork or a
+      // rebuild carries no predecessor recap; a fresh successor's is recorded from what its packet's send showed.
+      if (continuityOutcome) {
+        this.sessionRegistry.setContinuity(newSession.id, continuityOutcome);
+        // What was seen of the packet: its own status, else (a packet sent and seen consumed) consumed.
+        this.sessionRegistry.setRecap(newSession.id, !input.packetHasRecap ? "none"
+          : input.restorePacket?.status === "accepted" ? "accepted"
+          : input.restorePacket?.status === "unconfirmed" || !input.contextDelivered ? "unconfirmed" : "consumed");
+      }
 
       // Ghost-stage (e) re-key seam — the rebind is done; now invalidate the RETIRING occupant's
       // seat-name-keyed stores so the successor never inherits a ghost (drained compaction stage, frozen
@@ -2187,7 +2740,9 @@ export class SeatHandoverService {
     }
 
     this.eventBus.notifySubscribers(committed.event);
-    const postStatus = this.statusService.getStatus(`${input.status.logical_id}@${input.status.rig_name}`);
+    // Read back the node this handover selected, by its id: a rebuilt name can find another seat (a dotted logical-id spelling
+    // matches a seat whose tmux session holds that exact name, as delivery does).
+    const postStatus = this.statusService.getStatusByNodeId(input.node.id);
     const currentStatus = postStatus.ok
       ? {
           sessionStatus: postStatus.status.session_status,
@@ -2348,21 +2903,7 @@ export function buildRestorePacket(info: {
   // B16 — an absent recap is no longer a silent omission: the packet names the reason, so a
   // successor (and the operator reading the pane) can tell "nothing resolved because X" from
   // "the feature never ran".
-  if (info.recap && info.recap.length > 0 && info.recordPath) {
-    lines.push(
-      "",
-      "--- Predecessor recap (replayed from record, not the live terminal) ---",
-      ...info.recap.map((e) => `${e.role}: ${e.content}`),
-      "",
-      `Predecessor record: ${info.recordPath}`,
-      "  (honest-degraded: durable, true, and grep-able — not human-scrollable; the recap above is replayed from it)",
-    );
-  } else if (info.recapUnavailableReason) {
-    lines.push(
-      "",
-      `--- Predecessor recap unavailable: ${info.recapUnavailableReason} ---`,
-    );
-  }
+  lines.push(...recapSectionLines(info));
   // The AUTHORED recap leg (mini-req 7): a pointer, never inlined bytes — the
   // successor pulls by address so there is exactly one copy to trust.
   if (info.authoredRecap) {

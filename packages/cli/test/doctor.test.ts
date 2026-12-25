@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
-import { doctorCommand, runDoctorChecks, readLiveLogicalIds, type DoctorDeps } from "../src/commands/doctor.js";
+import { doctorCommand, runDoctorChecks, readLiveSpecNodes, type DoctorDeps } from "../src/commands/doctor.js";
 import { DaemonClient } from "../src/client.js";
 import { resolveCmuxSettingsPath } from "../src/cmux-config.js";
+import type { NetworkInterfaceInfo } from "node:os";
 
 const CMUX_SETTINGS_PATH = resolveCmuxSettingsPath();
 
@@ -72,6 +73,17 @@ describe("runDoctorChecks", () => {
     expect(failed?.reason).toContain("#980");
     expect(failed?.fix).toMatch(/first on your PATH/);
     expect(runDoctorChecks(base).checks.find((c) => c.name === "tmux_capture")).toMatchObject({ status: "pass" });
+  });
+
+  it("gives native Windows guidance when the capture probe fails", () => {
+    const base = makeDeps();
+    const deps = makeDeps({ platform: "win32", exec: (cmd, opts) => {
+      if (cmd.includes("capture-pane -p")) throw new Error("capture failed");
+      return base.exec(cmd, opts);
+    } });
+    const check = runDoctorChecks(deps).checks.find(c => c.name === "tmux_capture");
+    expect(check).toMatchObject({ status: "fail", fix: expect.stringContaining("psmux") });
+    expect(check?.fix).not.toContain("/usr/local/bin");
   });
 
   it("daemon dist missing -> fail with guidance", () => {
@@ -184,6 +196,7 @@ describe("runDoctorChecks", () => {
   // A Codex sandbox refused to start the check's process; "tmux not found" sent the agent to install a tmux it had.
   it.each(["EPERM", "EACCES"])("tmux refused permission to run (%s) -> says so, not 'not found' or install", (code) => {
     const deps = makeDeps({
+      platform: "win32",
       exec: (cmd: string) => {
         if (cmd === "tmux -V") throw Object.assign(new Error(`spawnSync /bin/sh ${code}`), { code });
         return "";
@@ -194,6 +207,7 @@ describe("runDoctorChecks", () => {
     expect(tmuxCheck?.status).toBe("fail");
     expect(tmuxCheck?.message).toBe(`tmux couldn't be run from this shell (spawnSync /bin/sh ${code}).`);
     expect(tmuxCheck?.message).not.toContain("not found");
+    expect(tmuxCheck?.fix).toContain("Get-Command tmux");
     expect(tmuxCheck?.fix).not.toContain("brew install");
   });
 
@@ -517,6 +531,53 @@ describe("runDoctorChecks", () => {
     expect(nodeCheck?.status).toBe("pass");
   });
 
+  it.each(["OPENRIG_HOME", "RIGGED_HOME"])("checks the real %s and transcripts beside an outside database", (homeKey) => {
+    const home = "/tmp/doctor-home";
+    const transcripts = "/tmp/separate-database/transcripts";
+    const checked: string[] = [];
+    const deps = makeDeps({
+      env: { [homeKey]: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: "/tmp/separate-database/openrig.sqlite" },
+        transcripts: { enabled: true, path: transcripts },
+      }) },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    });
+    const result = runDoctorChecks(deps).checks.find(check => check.name === "writable_home");
+    expect(checked).toContain(home);
+    expect(checked).toContain(transcripts);
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${transcripts} (Transcript directory)`) });
+  });
+
+  it("does not check an unwritable transcript folder when capture is disabled", () => {
+    const home = "/tmp/doctor-home";
+    const database = "/tmp/separate-database";
+    const transcripts = `${database}/transcripts`;
+    const created: string[] = [];
+    const checked: string[] = [];
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      configStore: { resolve: () => ({ ...defaultConfig,
+        db: { path: `${database}/openrig.sqlite` },
+        transcripts: { enabled: false, path: transcripts },
+      }) },
+      mkdirp: (dir) => { created.push(dir); },
+      checkWritable: (dir) => { checked.push(dir); if (dir === transcripts) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "pass", message: "Writable state paths verified." });
+    expect(created).toEqual([home, database]);
+    expect(checked).toEqual([home, database]);
+  });
+
+  it("reports an unwritable real home even when the separate database folder is writable", () => {
+    const home = "/tmp/doctor-real-home";
+    const result = runDoctorChecks(makeDeps({
+      env: { OPENRIG_HOME: home },
+      checkWritable: (dir) => { if (dir === home) throw new Error("permission denied"); },
+    })).checks.find(check => check.name === "writable_home");
+    expect(result).toMatchObject({ status: "fail", message: expect.stringContaining(`${home} (OpenRig home)`) });
+  });
+
   it("writable_home missing -> fail with guidance", () => {
     const deps = makeDeps({
       checkWritable: () => {
@@ -554,6 +615,79 @@ describe("runDoctorChecks", () => {
 
   // The listener's OS user is what /healthz reports (pid and euid): its own report, compared with the caller's.
   const healthz = (body?: Record<string, unknown>) => async () => ({ ok: true, ...(body ? { json: async () => body } : {}) });
+
+  it("reports daemon listener evidence from the port check's existing health response", async () => {
+    const json = vi.fn(async () => ({
+      pid: 4242, euid: 1001,
+      bind: { mode: "default", hosts: ["127.0.0.1", "192.0.2.12"], tailscaleDetected: true },
+      listeners: [{ address: "127.0.0.1", port: 7433 }, { address: "192.0.2.12", port: 7433 }],
+    }));
+    const fetch = vi.fn(async (url: string) => ({ ok: url.endsWith("/healthz"), json }));
+    const deps = makeDeps({ callerUid: 1001, checkPort: async () => false, fetch, exec: cmd => {
+      if (cmd.startsWith("cmux ")) throw new Error("unavailable in fixture");
+      return cmd === "tmux -V" ? "tmux 3.4" : "";
+    } });
+    const checks = await Promise.all(runDoctorChecks(deps).asyncChecks);
+    expect(checks.find(check => check.name === "daemon_listeners")).toMatchObject({
+      status: "pass",
+      message: expect.stringContaining("Daemon-reported listeners: 127.0.0.1:7433, 192.0.2.12:7433"),
+    });
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith("/healthz"))).toHaveLength(1);
+    expect(json).toHaveBeenCalledTimes(1);
+  });
+
+  describe("daemon_exposure: a public listener, from the health response the port check already read", () => {
+    const nic = (address: string, internal = false) =>
+      ({ address, family: "IPv4", internal, netmask: "", mac: "00:00:00:00:00:00", cidr: null }) as NetworkInterfaceInfo;
+    const interfaces = { lo0: [nic("127.0.0.1", true)], en0: [nic("192.168.1.20")], eth1: [nic("203.0.113.7")] };
+    const listeners = (...addresses: string[]) => ({ listeners: addresses.map(address => ({ address, port: 7433 })) });
+
+    async function exposureCheck(body: Record<string, unknown>, overrides: Partial<DoctorDeps> = {}) {
+      const fetch = vi.fn(async (url: string) => ({ ok: url.endsWith("/healthz"), json: async () => ({ pid: 4242, euid: 1001, ...body }) }));
+      const deps = makeDeps({ callerUid: 1001, checkPort: async () => false, fetch, networkInterfaces: () => interfaces, exec: cmd => {
+        if (cmd.startsWith("cmux ")) throw new Error("unavailable in fixture");
+        return cmd === "tmux -V" ? "tmux 3.4" : "";
+      }, ...overrides });
+      const checks = await Promise.all(runDoctorChecks(deps).asyncChecks);
+      expect(fetch.mock.calls.filter(([url]) => url.endsWith("/healthz"))).toHaveLength(1);
+      return checks.find(check => check.name === "daemon_exposure");
+    }
+
+    it("passes for loopback only, and the pass says forwarding is unknown", async () => {
+      const check = await exposureCheck(listeners("127.0.0.1"));
+      expect(check).toMatchObject({ status: "pass", message: expect.stringContaining("No public listener: 127.0.0.1:7433.") });
+      expect(check?.message).toContain("forwarded traffic arrives from loopback and looks local");
+    });
+
+    it("passes for loopback and tailnet", async () => {
+      expect(await exposureCheck(listeners("127.0.0.1", "100.101.102.103"))).toMatchObject({ status: "pass" });
+    });
+
+    it("warns for an explicit public listener, naming it and the fix", async () => {
+      const check = await exposureCheck(listeners("203.0.113.7"));
+      expect(check).toMatchObject({ status: "warn", message: expect.stringContaining("The daemon is listening on 203.0.113.7:7433, a public address.") });
+      expect(check?.fix).toContain("rig config reset daemon.host");
+    });
+
+    it("warns for 0.0.0.0 that opens a public interface on this machine, listing the interfaces", async () => {
+      const check = await exposureCheck(listeners("0.0.0.0"));
+      expect(check).toMatchObject({ status: "warn" });
+      expect(check?.message).toContain("on this machine that includes 192.168.1.20 (local network), 203.0.113.7 (public)");
+    });
+
+    it("is skipped when /healthz reports no listeners", async () => {
+      expect(await exposureCheck({ bind: { mode: "default", hosts: ["127.0.0.1"], tailscaleDetected: false } }))
+        .toMatchObject({ status: "skipped", message: expect.stringContaining("Exposure unknown") });
+    });
+
+    it("doesn't read this machine's interfaces as another machine's: a remote wildcard says it can't tell", async () => {
+      const remote = { ...defaultConfig, daemon: { port: 7433, host: "198.51.100.9" } };
+      const check = await exposureCheck(listeners("0.0.0.0"), { configStore: { resolve: () => remote } as DoctorDeps["configStore"] });
+      expect(check).toMatchObject({ status: "warn" });
+      expect(check?.message).toContain("every interface of the daemon's machine (which addresses that opens can't be read from here");
+      expect(check?.message).not.toContain("203.0.113.7");
+    });
+  });
 
   it("port in use by your own OpenRig daemon -> pass, naming the endpoint, the home and its pid", async () => {
     const deps = makeDeps({ checkPort: async () => false, callerUid: 1002, env: { OPENRIG_HOME: "/home/me/.openrig" },
@@ -933,7 +1067,7 @@ describe("doctor --spec topology HTTP deadlines", () => {
       checkPort: async () => false, specPath, readFile: path => path === specPath ? spec : null,
       configStore: { resolve: () => ({ ...defaultConfig, daemon: { host: "127.0.0.1", port } }) },
       fetch: (url, init) => globalThis.fetch(url, init),
-      fetchLiveLogicalIds: name => readLiveLogicalIds(base, name, ownerClient),
+      fetchLiveSpecNodes: name => readLiveSpecNodes(base, name, ownerClient),
     })));
     const task = program.parseAsync(["node", "rig", "doctor", "--json", "--spec", specPath]);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1181,6 +1315,42 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row).toMatchObject({ status: "pass" });
     expect(row?.message).toContain("Couldn't read a login shell's PATH (zsh -l), but OpenRig's home records the rig its daemon last started with (/e/dist/bin-wrapper.js, run on /n/node)");
     expect(check({ rigLookup: { ...lookup({ login: null, rigs: [RIG] }), recordedRig: () => null } })).toMatchObject({ status: "skipped" });
+  });
+
+  // Windows has no /bin/sh and no login shell for an app to ask: the plugin's login stage runs only when its own environment
+  // sets SHELL. The row must not name `sh -l`, or run a login shell through cmd.exe, for a lookup that has no such stage.
+  describe("on Windows", () => {
+    const WIN_HOME = "C:\\Users\\sam\\.openrig-not-there";
+    const winCheck = (env: NodeJS.ProcessEnv, overrides: Partial<DoctorDeps> = {}) =>
+      runDoctorChecks(makeDeps({ platform: "win32", env: { USERPROFILE: "C:\\Users\\sam", OPENRIG_HOME: WIN_HOME, PATH: "C:\\Windows\\system32", ...env }, ...overrides }))
+        .checks.find((c) => c.name === "rig_login_shell");
+
+    it.each([
+      ["no SHELL, as in PowerShell or cmd", {}],
+      ["Git Bash's SHELL", { SHELL: "C:\\Program Files\\Git\\usr\\bin\\bash.exe" }],
+    ])("with %s, it asks no login shell and says why it checked nothing", (_label, env) => {
+      const execd: string[] = [];
+      const row = winCheck(env, { exec: (cmd: string) => { execd.push(cmd); return ""; } });
+      expect(row).toMatchObject({ status: "skipped" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask");
+      expect(row?.message).toContain("OPENRIG_RIG_BIN, then PATH, in the app's own environment");
+      expect(row?.message).not.toContain("sh -l");
+      expect(row?.message).not.toContain("bash.exe -l");
+      expect(execd.filter((cmd) => cmd.includes("-lc"))).toEqual([]);
+    });
+
+    it("OpenRig's home recording a rig is still the plugin's last place to look, so it passes", () => {
+      const row = winCheck({}, { rigLookup: { ...lookup({ login: null, rigs: [] }), recordedRig: () => ["C:\\node\\node.exe", "C:\\cli\\dist\\bin-wrapper.js"] } });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain("Windows has no login shell for an app to ask, but OpenRig's home records the rig its daemon last started with");
+    });
+
+    it("an OPENRIG_RIG_BIN that runs is still honoured", () => {
+      const bin = "C:\\tools\\rig.cmd";
+      const row = winCheck({ OPENRIG_RIG_BIN: bin }, { rigLookup: lookup({ login: null, rigs: [bin] }) });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain(`OPENRIG_RIG_BIN names an executable rig (${bin})`);
+    });
   });
 
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(

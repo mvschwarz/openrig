@@ -35,9 +35,12 @@ function fakeIo() {
     sendRpc: (cmd) => rpc.push(cmd),
     mirrorLine: (line) => lines.push(line),
     mirrorAppend: (text) => appends.push(text),
-    postActivity: (payload) => activity.push(payload),
+    // The daemon keeps a written session file's identity and says so.
+    postActivity: (payload) => { activity.push(payload); return payload.eventFamily === "session_identity" ? Promise.resolve({ ok: true, tokenPersisted: true }) : undefined; },
     writeSidecar: (state) => sidecars.push(state),
     now: () => "2026-07-06T10:00:00Z",
+    // A written session file; the tests of Pi's unwritten file say otherwise.
+    sessionFileExists: () => true,
   };
   return { io, rpc, lines, appends, activity, sidecars };
 }
@@ -80,6 +83,83 @@ describe("inOrder", () => {
     await expect(send(2)).resolves.toBe(2);
     await expect(failed).rejects.toThrow("down");
   });
+});
+
+it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattributed" } }])(
+  "makes progress after a lost reply or a coded refusal (%j)", async (firstReply) => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily !== "turn_result") return { ok: true };
+    reports.push(payload);
+    return reports.length === 1 ? firstReply : { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  const endTurn = (stopReason: string) => {
+    core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason }] }));
+  };
+  endTurn("error");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  f.io.now = () => "2026-07-06T10:01:00Z";
+  endTurn("stop");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const original = expect.objectContaining({ sequence: 1, turnMarker: "error", occurredAt: "2026-07-06T10:00:00Z" });
+  expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
+});
+
+it("posts the ending assistant message's entry id, resolved from the saved entries after the turn", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  // Pi's RPC message_end carries no entry id and is forwarded before the message is saved: the live
+  //  report can only name the entry the get_entries refresh after agent_end returns.
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  expect(refresh).toBeTruthy();
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+    { type: "message", id: "entry-77", message: { role: "assistant", timestamp: "2026-07-06T09:59:58.000Z" } },
+  ] } }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error", turnEntryId: "entry-77" })]);
+});
+
+it("attaches no entry id when no saved entry matches the ending message, never an older turn's", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", timestamp: "2026-07-06T09:59:58.000Z" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const refresh = f.rpc.find(cmd => cmd.type === "get_entries") as { id: string };
+  // The reply holds only an older turn's assistant entry: the exact message-timestamp match rejects it.
+  core.handlePiLine(JSON.stringify({ type: "response", id: refresh.id, data: { entries: [
+    { type: "message", id: "older-entry", message: { role: "assistant", timestamp: "2026-07-06T09:59:50.000Z" } },
+  ] } }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([]);
+  // The hold is bounded: once the wait for a naming reply is past, the report posts with no id at all.
+  f.io.now = () => "2026-07-06T10:00:11Z";
+  core.heartbeat();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error" })]);
+  expect(reports[0]).not.toHaveProperty("turnEntryId");
 });
 
 describe("Pi extension UI requests", () => {
@@ -734,6 +814,71 @@ describe("RunnerCore identity + sidecar", () => {
     });
   });
 
+  it("Pi: re-posts identity from its first written user message until the daemon confirms the token, then stops (#5224)", async () => {
+    let written = false;
+    type Delivery = { promise: Promise<Record<string, unknown> | null>; resolve: (body: Record<string, unknown> | null) => void };
+    const pending: Delivery[] = [];
+    const f = fakeIo();
+    f.io.sessionFileExists = (file) => written && file === SESSION_FILE;
+    f.io.postActivity = (payload) => {
+      f.activity.push(payload);
+      if (payload.eventFamily !== "session_identity") return;
+      let resolve!: Delivery["resolve"];
+      const promise = new Promise<Record<string, unknown> | null>((r) => { resolve = r; });
+      pending.push({ promise, resolve });
+      return promise;
+    };
+    const answer = async (index: number, body: Record<string, unknown> | null) => {
+      pending[index]!.resolve(body);
+      await pending[index]!.promise;
+      await Promise.resolve();
+    };
+    const { core } = readyCore(f);
+    // Pi reports its session file at ready but writes it only at the first user message.
+    expect(f.lines.some((l) => l.startsWith(PI_RUNNER_READY_MARKER))).toBe(true);
+    expect(pending).toHaveLength(0);
+    core.retrySessionIdentity();
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(0);
+    // Pi writes the file right after reporting the user message's end: the earliest point the identity can name it.
+    written = true;
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "first" } }));
+    expect(f.activity.filter((event) => event.eventFamily === "session_identity")).toEqual([
+      expect.objectContaining({ runtime: "pi", sessionFile: SESSION_FILE }),
+    ]);
+    // A delivery still in flight is not duplicated.
+    core.retrySessionIdentity();
+    expect(pending).toHaveLength(1);
+    // Daemon down: the POST resolved null, so the retry tick re-delivers.
+    await answer(0, null);
+    core.retrySessionIdentity();
+    expect(pending).toHaveLength(2);
+    // Reachable daemon that didn't keep it yet: still unconfirmed, so the turn's end re-delivers.
+    await answer(1, { ok: true, tokenPersisted: false });
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(3);
+    await answer(2, { ok: true, tokenPersisted: true });
+    core.retrySessionIdentity();
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "second" } }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(pending).toHaveLength(3);
+  });
+
+  it("Pi: a refused first prompt writes nothing, so no identity is posted until a later prompt is written (#5224)", () => {
+    let written = false;
+    const f = fakeIo();
+    f.io.sessionFileExists = () => written;
+    const { core } = readyCore(f);
+    const identities = () => f.activity.filter((event) => event.eventFamily === "session_identity");
+    // No provider: Pi refuses the prompt before recording the user message, and reports no message end.
+    core.handlePiLine(JSON.stringify({ type: "response", command: "prompt", success: false, error: "No API key found for the selected model." }));
+    core.retrySessionIdentity();
+    expect(identities()).toHaveLength(0);
+    written = true;
+    core.handlePiLine(JSON.stringify({ type: "message_end", message: { role: "user", content: "later" } }));
+    expect(identities()).toEqual([expect.objectContaining({ sessionFile: SESSION_FILE })]);
+  });
+
   it("start() with a catch-up cursor issues get_entries since (durable catch-up, FR-5)", () => {
     const f = fakeIo();
     const core = new RunnerCore(f.io, { sessionName: SESSION }, { catchUpSince: "entry-42" });
@@ -912,7 +1057,7 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
     expect(mapPiEvent({ ...event, message: { ...event.message, stopReason: "stop" } }, runtime).errorNotice)
       .toBeUndefined();
     expect(mapPiEvent({ ...event, type: "turn_end" }, runtime).errorNotice)
-      .toBe(runtime === "omp" ? notice("message detail") : undefined);
+      .toBe(notice("message detail"));
   });
 
   it("cleans and bounds the selected fallback just like the primary detail", () => {
@@ -921,6 +1066,11 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
     expect(mapPiEvent(failure("", detail, "event detail"), runtime).errorNotice).toBe(expected);
     expect(mapPiEvent({ type: "auto_retry_end", success: false, finalError: "", error: detail }, runtime).errorNotice)
       .toBe(expected);
+  });
+
+  it("ends a capped diagnostic on a whole character, never half an emoji", () => {
+    expect(mapPiEvent(failure("x".repeat(399) + "😀 more", "", ""), runtime).errorNotice).toBe(notice("x".repeat(399)));
+    expect(mapPiEvent(failure("x".repeat(398) + "😀 more", "", ""), runtime).errorNotice).toBe(notice("x".repeat(398) + "😀"));
   });
 
   it("coalesces fallback failures and resets for a later turn", () => {
@@ -995,6 +1145,14 @@ describe("RunnerCore terminal assistant failures", () => {
     core.handlePiLine(JSON.stringify(failure("connection ended", [{ type: "text", text: "Partial answer" }])));
     expect(appends).toEqual(["Partial answer"]);
     expect(lines.slice(-2)).toEqual(["", "[pi-runner] ERROR connection ended"]);
+  });
+
+  it("reports a zero-token Pi failure when only turn_end carries its stop reason", () => {
+    const { core, lines } = readyCore();
+    core.handlePiLine(JSON.stringify({ type: "turn_start" }));
+    core.handlePiLine(JSON.stringify({ ...failure("connection refused", []), type: "turn_end" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(errors(lines)).toEqual(["[pi-runner] ERROR connection refused"]);
   });
 
   it.each([undefined, null, {}, 7, "", " \n\t "])("uses a useful fallback for invalid error detail %j", (detail) => {

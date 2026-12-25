@@ -1,17 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 describe("queue recorded lineage read", () => {
   let db: Database.Database, repo: QueueRepository, app: Hono;
   beforeEach(() => {
-    db = createDb(); migrate(db, ALL_MIGRATIONS); repo = new QueueRepository(db, new EventBus(db));
+    db = createAllMigrationsTestDb(); repo = new QueueRepository(db, new EventBus(db));
     app = new Hono(); app.use("*", async (c, next) => { c.set("queueRepo" as never, repo as never); await next(); });
     app.route("/api/queue", queueRoutes());
   });

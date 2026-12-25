@@ -18,6 +18,16 @@ it("reports unknown instead of zero burn when token counters are unavailable", (
   expect(result.ranked).toEqual([]);
   expect(result.unknown).toEqual([{ seatSession: "dev@fixture", reason: "insufficient_samples" }]);
 });
+it("waits for elapsed time before ranking counters captured in the same millisecond", () => {
+  const at = "2026-08-07T10:00:00.000Z";
+  sample(at, 100, 0);
+  sample(at, 200, 0);
+  expect(computeTopBurn(db, { windowHours: 4, nowIso: NOW })).toMatchObject({
+    ranked: [], unknown: [{ seatSession: "dev@fixture", reason: "insufficient_samples" }],
+  });
+  sample(NOW, 300, 0);
+  expect(computeTopBurn(db, { windowHours: 4, nowIso: NOW }).ranked[0]).toMatchObject({ tokensDelta: 200, tokensPerHour: 100 });
+});
 it("does not fabricate a rate from one partial and one complete observation", () => {
   sample("2026-08-07T10:00:00.000Z", 1000, null); sample(NOW, 1100, 200);
   expect(computeTopBurn(db, { windowHours: 4, nowIso: NOW }).ranked).toEqual([]);

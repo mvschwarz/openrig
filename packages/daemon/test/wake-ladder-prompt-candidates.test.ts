@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { REFUSED_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
 import { PROMPT_ALERT_TAG, PROMPT_REFUSAL_CANDIDATES_SQL, readPromptRefusalCandidates } from "../src/domain/queue-wake-ladder.js";
 import { configureSyncSiteRecorder } from "../src/domain/sync-site-wrap.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // The candidate read the wake ladder used before it read from the open rows: every transition's note matched against
 // the refusal prefix. Kept here as the oracle the new read must agree with, row for row. It has no ORDER BY, so its
@@ -19,7 +18,7 @@ const WHOLE_LOG_READ = `SELECT DISTINCT q.qitem_id, q.destination_session FROM q
 
 describe("the wake ladder's prompt-refusal candidates", () => {
   let db: Database.Database;
-  beforeEach(() => { db = new Database(":memory:"); migrate(db, ALL_MIGRATIONS); });
+  beforeEach(() => { db = cloneAllMigrationsTestDb(); });
   afterEach(() => db.close());
 
   const row = (id: string, state: string, tags: string | null = null) => db.prepare(`INSERT INTO queue_items

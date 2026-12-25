@@ -14,6 +14,8 @@ import type { RestoreOrchestrator } from "../domain/restore-orchestrator.js";
 import { chooseRestoreSnapshot, joinAutomaticRestore, JOINED_AUTOMATIC_RESTORE_WARNING, runExistingRigRestore, type ExistingRigRestoreOutcome } from "../domain/existing-rig-restore.js";
 import { normalizeCwdOverride } from "../domain/cwd-resolution.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type RestorePermissionSeat } from "../domain/restore-plan-preview.js";
+import { piWrittenConversationForecast } from "../domain/pi-written-conversation.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { planRestorePermission } from "../domain/permission-account.js";
 import { readFreshOccupantRelations } from "../domain/fresh-occupant-relation.js";
 import { loadTopologyManifest } from "../domain/topology/topology-manifest.js";
@@ -130,7 +132,9 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const restorer = deps.restoreOrchestrator;
     const permissionOf = restorer ? (seat: RestorePermissionSeat) =>
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
-    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes)), 200);
+    // #5224: a tokenless Pi occupant whose own launch named a session file Pi has written, which restore resumes.
+    const writtenConversation = piWrittenConversationForecast(snapshotRepo.db, deps.runtimeAdapters);
+    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes), seatsStoppedBeforeStart(snapshotRepo.db, rig.nodes.map((node) => node.id)), writtenConversation), 200);
   }
 
   const fs = await import("node:fs");
@@ -154,17 +158,19 @@ async function renderExistingRestore(
     return c.json({ error: result.message }, 500);
   }
   if (!result.ok) {
-    if (result.code === "pre_restore_validation_failed") {
+    if (result.code === "pre_restore_validation_failed" || result.code === "service_boot_failed") {
+      const validationFailed = result.code === "pre_restore_validation_failed";
       return c.json({
-        status: "not_attempted",
+        status: result.result.rigResult,
         rigId,
         rigName,
         error: result.message,
         code: result.code,
         snapshotKind: snapshot.kind,
         ...result.result,
-        remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [],
-      }, 409);
+        ...(joined ? { warnings: [...result.result.warnings, ...joinedWarning] } : {}),
+        ...(validationFailed ? { remediation: result.result.blockers?.map((blocker) => blocker.remediation) ?? [] } : {}),
+      }, validationFailed ? 409 : 400);
     }
     return c.json({ error: result.message, code: result.code, ...(joined ? { warnings: joinedWarning } : {}) }, result.code === "rig_not_stopped" ? 409 : 400);
   }
@@ -372,7 +378,7 @@ upRoutes.post("/", async (c) => {
     }
 
     // Apply mode — full lifecycle
-    const run = bootstrapRepo.createRun(sourceKind, sourceRef);
+    const run = bootstrapRepo.createRun(sourceKind, resolvedSourceRef);
     bootstrapRepo.updateRunStatus(run.id, "running");
     eventBus.emit({ type: "bootstrap.started", runId: run.id, sourceRef });
 

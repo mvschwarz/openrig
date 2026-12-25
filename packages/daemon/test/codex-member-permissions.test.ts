@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -25,6 +23,7 @@ import { seatRoutes } from "../src/routes/seat.js";
 import { createTestApp } from "./helpers/test-app.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 // A Codex seat's own permission envelope and profile: one current record, the audited setter, and the live read every
 // launch path uses. Offline: these show the record and the planned flags, not native enforcement.
@@ -37,8 +36,7 @@ const lease: CodexMemberPermissions = { sandbox: "workspace-write", approval: "n
 const reader: CodexMemberPermissions = { sandbox: "read-only", approval: "on-request" };
 
 function fixture(observeProfile?: (profile: string, cwd: string, nodeId: string) => Promise<CodexProfileObservation>) {
-  const db = new Database(":memory:"); opened.push(db);
-  migrate(db, ALL_MIGRATIONS);
+  const db = cloneAllMigrationsTestDb(); opened.push(db);
   const rigRepo = new RigRepository(db), rig = rigRepo.createRig("codex-team");
   const a = rigRepo.addNode(rig.id, "dev.a", { runtime: "codex", cwd: "/same/project" });
   const b = rigRepo.addNode(rig.id, "dev.b", { runtime: "codex", cwd: "/same/project" });
@@ -58,8 +56,10 @@ const observation = (over: Partial<CodexProfileObservation> = {}): CodexProfileO
   file: "present", sha256: "a".repeat(64), load: "ok", detail: "/codex-home/lease.config.toml loads.", observedAt: "2026-10-24T09:00:00.000Z", ...over });
 
 describe("the typed Codex envelope", () => {
-  it("normalizes workspace-write so every field the emitter sets is explicit", () => {
+  it("normalizes workspace-write while preserving omitted vs explicit empty writable_roots", () => {
     expect(validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "untrusted" })).toEqual({ sandbox: "workspace-write",
+      approval: "untrusted", network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false });
+    expect(validateCodexMemberPermissions({ sandbox: "workspace-write", approval: "untrusted", writable_roots: [] })).toEqual({ sandbox: "workspace-write",
       approval: "untrusted", network_access: false, writable_roots: [], exclude_tmpdir_env_var: false, exclude_slash_tmp: false });
     const args = codexEnvelopeArgs(codexMemberEnvelope({ ...lease, network_access: true, exclude_slash_tmp: true }));
     expect(args).toContain(" -s workspace-write -a never");

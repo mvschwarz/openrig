@@ -33,8 +33,8 @@ export interface SkillDiscoveryPaths {
   /** Config-resolved managed catalog root. Defaults to the legacy
    *  <homedir>/.openrig/skills path when omitted for compatibility. */
   skillsRoot?: string;
-  /** #875 — each Claude team seat's own skill folder under the OpenRig home (`listSeatSkillRoots`). Audited only
-   *  (discoverSkillsWithProvenance); they are projection output, never a source. */
+  /** #875 — each team seat's own skill folder under the OpenRig home (`listSeatSkillRoots`, Claude or Codex). Audited
+   *  only (discoverSkillsWithProvenance); they are projection output, never a source. */
   seatSkillRoots?: string[];
 }
 

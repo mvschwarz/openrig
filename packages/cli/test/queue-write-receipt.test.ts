@@ -85,7 +85,9 @@ function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps 
           const row = Array.isArray(held) ? held[0] : held;
           if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
           const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => lastCreate && lastCreate[k] !== undefined ? [[k, lastCreate[k]]] : []));
-          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+          // #4345 item 10: a current daemon says which side it read back.
+          const sideApplied = new URLSearchParams(p.split("?")[1]).get("side");
+          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!), sideApplied } };
         }
         const update = routes[`POST ${p}/update`];
         if (update) {
@@ -178,6 +180,28 @@ describe("queue write receipt (output.compact)", () => {
   describe("switch on: the receipt", () => {
     beforeEach(() => { vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1"); });
 
+    it("describes the stored expiry date as informational in create help and the receipt", async () => {
+      const program = createProgram({ queueDeps: makeDeps({}) });
+      const create = program.commands.find((command) => command.name() === "queue")?.commands
+        .find((command) => command.name() === "create");
+      let help = "";
+      create?.configureOutput({ writeOut: (chunk) => { help += chunk; } });
+      create?.outputHelp();
+
+      const expiresAt = "2026-10-10T19:00:00+01:00";
+      const plain = await run(
+        ["create", "--destination", "worker@r", "--body", BODY, "--summary", "s",
+          "--id", "qitem-20261010180000-aaaa", "--expires-at", expiresAt],
+        { "POST /api/queue/create": { status: 201, data: row({ expiresAt }) } },
+      );
+
+      expect(help).toMatch(/--expires-at <iso>\s+Informational ISO timestamp/);
+      expect(plain).toContain(`expiry date (informational) ${expiresAt}`);
+      for (const output of [help, plain]) {
+        expect(output).toContain("rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>");
+      }
+    });
+
     for (const v of VERBS) {
       it(`${v.verb}: shows identity, state, owner, tsCreated and body size, never the body, and names the full read`, async () => {
         const plain = await run(v.argv, { [v.route]: { status: v.status, data: v.data } });
@@ -259,6 +283,64 @@ describe("queue write receipt (output.compact)", () => {
         nextBackstop: { owner: "worker@r", mechanism: "UNVERIFIED: no timed backstop", dueAt: null, intervalSeconds: null } });
       const plain = await run(["block", "qitem-20261010180000-aaaa", "--on", "external:ci"], { "POST /api/queue/qitem-20261010180000-aaaa/update": { status: 200, data } });
       expect(plain).toContain("backstop: UNVERIFIED: no timed backstop · owner worker@r");
+    });
+
+    it("a park on another host's item shows what this daemon last read of it and whether the backstop is armed", async () => {
+      const ref = "host:far/qitem-20261010170000-ffff";
+      const remote = (over: Row) => ({ hostId: "far", qitemId: "qitem-20261010170000-ffff", lastObservedState: null, observedAt: null,
+        checkedAt: "2026-10-10T18:00:00.000Z", nextCheckAt: "2026-10-10T18:05:00.000Z", ...over });
+      const parked = (over: Row, armed: boolean, blocker: Row) => ({
+        ...row({ state: "blocked", blockedOn: ref, ...over }, { blocker: { ref, owner: null, state: null, ...blocker },
+          nextBackstop: { owner: "worker@r", mechanism: "periodic-reminder", dueAt: "2026-10-10T18:15:00.000Z", intervalSeconds: 900 } }),
+        parkTimerRecorded: armed, backstopArmed: armed,
+      });
+      const route = "POST /api/queue/qitem-20261010180000-aaaa/update";
+      const argv = ["block", "qitem-20261010180000-aaaa", "--on", ref, "--wake-after", "15m"];
+
+      const unknown = await run(argv, { [route]: { status: 200, data: parked({}, true, { remote: remote({ status: "unknown", reason: "unreachable", state: null,
+        lastObservedState: "in-progress", observedAt: "2026-10-10T17:59:00.000Z" }) }) } });
+      expect(unknown).toContain(`blocked on ${ref}`);
+      expect(unknown).toContain("remote: far/qitem-20261010170000-ffff · state unknown (unreachable; last seen in-progress at 2026-10-10T17:59:00.000Z)");
+      expect(unknown).toContain("backstop: periodic-reminder · due 2026-10-10T18:15:00.000Z · owner worker@r · armed");
+
+      logs = [];
+      const unchecked = await run(argv, { [route]: { status: 200, data: parked({}, false, { remote: remote({ status: "unknown", reason: "unchecked", state: null, checkedAt: null }) }) } });
+      expect(unchecked).toContain("remote: far/qitem-20261010170000-ffff · state unknown (unchecked)");
+      expect(unchecked).toContain("owner worker@r · NOT armed");
+
+      logs = [];
+      const observedRow = parked({}, true, { owner: "peer@r", state: "in-progress", remote: remote({ status: "observed", state: "in-progress",
+        lastObservedState: "in-progress", observedAt: "2026-10-10T18:00:00.000Z" }) });
+      const observed = await run(argv, { [route]: { status: 200, data: observedRow } });
+      expect(observed).toContain(`blocked on ${ref} (owner peer@r, state in-progress)`);
+      expect(observed).toContain("remote: far/qitem-20261010170000-ffff · state in-progress (observed 2026-10-10T18:00:00.000Z)");
+
+      logs = [];
+      const json = JSON.parse(await run([...argv, "--json"], { [route]: { status: 200, data: observedRow } })) as Row;
+      expect(json.backstopArmed).toBe(true);
+      expect(((json.waiting as Row).blocker as Row).remote).toEqual((((observedRow as Row).waiting as Row).blocker as Row).remote);
+      expect((json.receipt as Row).omitted).not.toContain("backstopArmed");
+    });
+
+    it("an update that parks on another host's item keeps the write's backstopArmed, which the stored row doesn't carry", async () => {
+      const ref = "host:far/qitem-20261010170000-ffff";
+      const parkedRow = row({ state: "blocked", blockedOn: ref }, { blocker: { ref, owner: null, state: null },
+        nextBackstop: { owner: "worker@r", mechanism: "watchdog:job-1", intervalSeconds: 900, dueAt: "2026-10-10T18:15:00.000Z" } });
+      const routes = () => ({
+        "POST /api/queue/qitem-20261010180000-aaaa/update": { status: 200, data: { ...parkedRow, backstopArmed: true } },
+        "GET /api/queue/qitem-20261010180000-aaaa": { status: 200, data: parkedRow },
+      });
+      const argv = ["update", "qitem-20261010180000-aaaa", "--state", "blocked", "--blocked-on", ref, "--wake-after", "15m"];
+      expect(await run(argv, routes())).toContain("owner worker@r · armed");
+      logs = [];
+      expect((JSON.parse(await run([...argv, "--json"], routes())) as Row).backstopArmed).toBe(true);
+    });
+
+    it("a park with no backstopArmed in the response prints the backstop line as before", async () => {
+      const v = VERBS.find((x) => x.verb === "block")!;
+      const plain = await run(v.argv, { [v.route]: { status: v.status, data: v.data } });
+      expect(plain).not.toMatch(/armed/);
+      expect(plain).not.toContain("remote:");
     });
 
     it("a handoff shows the closed row's closure and the new row", async () => {

@@ -22,9 +22,7 @@ vi.mock("../src/domain/process-table.js", async (original) => ({ ...(await origi
   readProcessTable: async () => { if (table.failures > 0) { table.failures--; throw new Error("ps: the process table couldn't be read"); } return table.rows; } }));
 vi.mock("../src/domain/native-process-executable.js", async (original) => ({ ...(await original<object>()),
   readNativeExecutablePaths: async () => new Map() }));
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "dev-claude@team", TOKEN = "install-token";
 const T = "00000000-0000-4000-8000-000000003766";
@@ -45,8 +43,7 @@ const hook = (pid: number, claudePid: number): NativeProcessRow[] => [
 ];
 
 function fixture(options: { productionReader?: boolean } = {}) {
-  const db = createDb();
-  migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   cleanups.push(() => db.close());
   const rigs = new RigRepository(db);
   const node = rigs.addNode(rigs.createRig("team").id, "dev.claude", { runtime: "claude-code" });

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
 let nativeAvailable = process.platform !== "win32";
 try { execFileSync("tmux", ["-V"], { timeout: 2000, stdio: "ignore" }); } catch { nativeAvailable = false; }
@@ -18,11 +18,10 @@ describe.skipIf(!nativeAvailable)("claimed-session custody with native tmux", ()
   let run: (...args: string[]) => Promise<string>;
 
   beforeEach(async () => {
-    const socket = `openrig-unclaim-test-${process.pid}-${Date.now()}`;
+    const socket = tmuxFixtureName(`un-${randomUUID().slice(0, 6)}`);
     const execute = promisify(execFile);
     run = async (...args) => (await execute("tmux", ["-L", socket, "-f", "/dev/null", ...args], { timeout: 5000 })).stdout;
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     const adapter = new TmuxAdapter(async () => { throw new Error("expected argv transport"); }, undefined,
       async argv => run(...argv.slice(1)));
     adapter.deliveryGuard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target));

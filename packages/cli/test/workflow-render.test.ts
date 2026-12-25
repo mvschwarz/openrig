@@ -131,6 +131,11 @@ describe("workflow-render (WF3 FR-2)", () => {
     const actorColumn = (line: string) => stringWidth(line.slice(0, line.search(/planner@rig|builder@rig/)));
     const [wideStep, asciiStep] = trace.filter((line) => /planner@rig|builder@rig/.test(line)).map(actorColumn);
     expect(wideStep).toBe(asciiStep);
+    const heading = trace.find(line => line.includes("DURATION"))!;
+    const row = trace.find(line => line.includes("builder@rig"))!;
+    for (const [label, value] of [["STEP", "build"], ["ACTOR", "builder@rig"], ["EXIT", "handoff"], ["DURATION", "6m"]] as const) {
+      expect(stringWidth(heading.slice(0, heading.indexOf(label)))).toBe(stringWidth(row.slice(0, row.indexOf(value))));
+    }
   });
 
   it("FR-3a attention markers: failed and waiting rows marked; active/completed unmarked", () => {

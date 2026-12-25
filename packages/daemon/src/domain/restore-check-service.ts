@@ -181,10 +181,14 @@ export interface RestoreCheckOpts {
 
 // --- Deps (framework-free per ADR-0001; reads from existing projections per ADR-0002) ---
 
+/** A drained seat pool agent, which the pool brings back, or a seat a person stopped before its first start, which
+ *  stays down until someone starts it. Restore starts neither. */
+export type KeptDownReason = "drained-pool-agent" | "stopped-before-first-start";
+
 export interface NodeInventoryEntry {
   codexConfigProfile?: string | null;
-  /** Transient fact from this check's pool observation, never persisted on the node. */
-  keptDownForRestore?: boolean;
+  /** Why restore keeps this seat down, from this check's pool observation and stop records; never persisted on the node. */
+  keptDownForRestore?: KeptDownReason;
   nodeId?: string | null;
   rigId: string;
   rigName: string;
@@ -239,12 +243,17 @@ export interface RestoreCheckDeps {
   getMaterializedRoster?: (rigId: string) => string[] | null;
   getRestoreInputs: (rigId: string) =>
     | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null;
-      poolState?: ReturnType<typeof readRestorePoolState> }
-    | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string;
       poolState?: ReturnType<typeof readRestorePoolState>;
+      /** The node ids of the seats stopped before their first start (seatsStoppedBeforeStart). */
+      stoppedBeforeStart?: ReadonlySet<string> }
+    | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string;
+      poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string>;
       /** The members outside the rig's recorded roster, which a current-state rehydrate leaves as they are. */
       notRestoredNodeIds?: string[] }
-    | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState> };
+    | { unavailable: string; poolState?: ReturnType<typeof readRestorePoolState>; stoppedBeforeStart?: ReadonlySet<string> };
+  /** #5224: whether a tokenless seat's latest occupant is a built-in Pi one whose own launch named a session file Pi has
+   *  written (pi-written-conversation.ts), which restore resumes. Absent, such a seat stops as restore's rule says. */
+  writtenPiConversation?: (node: NodeInventoryEntry) => boolean;
   /** Probe daemon health: returns { healthy: boolean; evidence: string } */
   probeDaemonHealth: () => { healthy: boolean; evidence: string };
   /** Filesystem probes */
@@ -395,8 +404,10 @@ export class RestoreCheckService {
         preconditionError = preconditions.error;
         notRestored = preconditions.notRestored;
         restoreRoster = preconditions.roster;
-        nodes = nodes.map(node => preconditions.keptDownLogicalIds?.has(node.logicalId)
-          ? { ...node, keptDownForRestore: true } : node);
+        nodes = nodes.map(node => {
+          const keptDown = preconditions.keptDown?.get(node.logicalId);
+          return keptDown ? { ...node, keptDownForRestore: keptDown } : node;
+        });
         restoreInputsByRig.set(rig.rigId, { snapshot: preconditions.snapshot, error: preconditions.error });
       }
 
@@ -492,18 +503,24 @@ export class RestoreCheckService {
     snapshot: { id: string; kind: string } | null;
     /** The members outside the snapshot's roster: restore leaves them as they are. */
     notRestored?: ReadonlySet<string>;
-    keptDownLogicalIds?: ReadonlySet<string>;
+    keptDown?: ReadonlyMap<string, KeptDownReason>;
     /** The node ids restore would start from (its intended roster); null when every current seat is in it, or unknown. */
     roster?: Set<string> | null;
     error?: string;
   } {
     const check = `rig.${rig.name}.restore-preconditions`;
-    // A later input-inspection failure cannot revoke an already observed pool fact.
-    let keptDownLogicalIds = new Set<string>();
+    // A later input-inspection failure cannot revoke an already observed pool fact or stop record.
+    const keptDown = new Map<string, KeptDownReason>();
     let poolWarnings: readonly string[] = [];
     try {
       const input = this.deps.getRestoreInputs(rig.rigId);
-      keptDownLogicalIds = new Set(input.poolState?.drainedByLogicalId.keys() ?? []);
+      // The pool's reason comes first for a seat in both sets.
+      for (const logicalId of input.poolState?.drainedByLogicalId.keys() ?? []) keptDown.set(logicalId, "drained-pool-agent");
+      for (const node of inventory) {
+        if (node.nodeId && input.stoppedBeforeStart?.has(node.nodeId) && !keptDown.has(node.logicalId)) {
+          keptDown.set(node.logicalId, "stopped-before-first-start");
+        }
+      }
       poolWarnings = input.poolState?.warnings ?? [];
       if ("unavailable" in input) throw new Error(input.unavailable);
       if ("currentStateRehydrate" in input) {
@@ -514,7 +531,7 @@ export class RestoreCheckService {
           : ` It would not start every seat: ${awaitingDecision.join("; ")}.`;
         return {
           snapshot: null,
-          keptDownLogicalIds,
+          keptDown,
           ...(input.notRestoredNodeIds ? { notRestored: new Set(input.notRestoredNodeIds) } : {}),
           roster: recorded ? new Set(recorded) : null,
           check: {
@@ -534,7 +551,7 @@ export class RestoreCheckService {
       const validation = validatePreRestore(input.snapshot.data, {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
-        keptDownLogicalIds: [...keptDownLogicalIds],
+        keptDownLogicalIds: [...keptDown.keys()],
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
         currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
@@ -559,7 +576,7 @@ export class RestoreCheckService {
       ];
       return {
         snapshot: { id: input.snapshot.id, kind: input.snapshot.kind },
-        keptDownLogicalIds,
+        keptDown,
         roster,
         notRestored: new Set(inventory.flatMap((current) => current.nodeId && !roster.has(current.nodeId) ? [current.nodeId] : [])),
         check: {
@@ -578,7 +595,7 @@ export class RestoreCheckService {
       return {
         snapshot: null,
         error,
-        keptDownLogicalIds,
+        keptDown,
         check: { check, status: "yellow", evidence: [error, ...poolWarnings].join("; "), remediation: "Inspect the rig's restore snapshot and persisted inputs before trusting restore", remediationSafe: true },
       };
     }
@@ -940,7 +957,8 @@ export class RestoreCheckService {
   /** Why restore leaves a seat as it is, if it does: an external CLI attachment it keeps, or a seat outside the roster it
    *  restores. Restore doesn't launch such a seat. */
   private restoreLeaves(node: NodeInventoryEntry, roster: Set<string> | null | undefined): string | null {
-    if (node.keptDownForRestore) return "it's a drained seat pool agent, kept down until the pool brings it back";
+    if (node.keptDownForRestore === "drained-pool-agent") return "it's a drained seat pool agent, kept down until the pool brings it back";
+    if (node.keptDownForRestore === "stopped-before-first-start") return "it was stopped before its first start, and stays down until someone starts it";
     if (node.attachmentType === "external_cli") return "it's attached as an external CLI, and restore keeps that attachment";
     if (roster && node.nodeId && !roster.has(node.nodeId)) {
       return "it isn't in the roster this restore uses (it was added or claimed after that roster was recorded)";
@@ -955,7 +973,10 @@ export class RestoreCheckService {
     const leaves = this.restoreLeaves(node, roster);
     if (leaves) return { leaves };
     if (inputsUnknown) return { unknown: "restore's inputs couldn't be read, so what restore does with this seat is unknown" };
-    if (restoreStopsWithoutResumeToken(node)) return null;
+    if (restoreStopsWithoutResumeToken(node)) {
+      // #5224, as restore does: a built-in Pi occupant whose own launch named a session file Pi has written resumes it.
+      return this.deps.writtenPiConversation?.(node) ? { brings: "restore resumes the session file Pi wrote for it, though no resume token was recorded" } : null;
+    }
     if (node.nodeId && this.deps.getStartupContext(node.nodeId).status === "ok") return { brings: "restore brings it back from its saved startup context" };
     if (seatResumes(node)) return { brings: "restore tries its saved conversation" };
     return null;
@@ -966,7 +987,10 @@ export class RestoreCheckService {
     return {
       check,
       status: "yellow",
-      evidence: `Restore doesn't start or restart ${session}: drained pool agent, not started.`,
+      evidence: node.keptDownForRestore === "stopped-before-first-start"
+        ? `Restore doesn't start or restart ${session}: stopped before its first start, not started. `
+          + `Start it with: rig launch ${shellQuote(node.rigName)} ${shellQuote(node.logicalId)}`
+        : `Restore doesn't start or restart ${session}: drained pool agent, not started.`,
       remediation: "",
       remediationSafe: false,
     };
@@ -1071,7 +1095,7 @@ export class RestoreCheckService {
     if (node.tmuxAttachCommand) {
       return { check: `seat.${session}.resume-path`, status: "green", evidence: node.tmuxAttachCommand, remediation: "" };
     }
-    if (node.keptDownForRestore) return this.keptDownCheck(`seat.${session}.resume-path`, node);
+    if (node.keptDownForRestore && !runningOrAttached(node)) return this.keptDownCheck(`seat.${session}.resume-path`, node);
     return {
       check: `seat.${session}.resume-path`, status: "yellow",
       evidence: "No attach command available",
@@ -1085,7 +1109,7 @@ export class RestoreCheckService {
     { check: CheckEntry } | { unknownChecks: CheckEntry[] } {
     const session = node.canonicalSessionName ?? node.logicalId;
     const check = `seat.${session}.startup-context`;
-    if (node.keptDownForRestore) return { check: this.keptDownCheck(check, node) };
+    if (node.keptDownForRestore && !runningOrAttached(node)) return { check: this.keptDownCheck(check, node) };
     const runningReady = runningOrAttached(node) && node.startupStatus === "ready";
 
     if (!node.nodeId) {
@@ -1117,7 +1141,11 @@ export class RestoreCheckService {
         // A pod-aware seat's restore names the gap; a legacy seat's resume path is unchanged and names none.
         // A member outside the restore snapshot's roster (joined later with `rig attach --self`, say) isn't restored:
         // restore leaves it attached as it is, so its saved conversation isn't tried.
-        if (seatResumes(node) && notRestored?.has(node.nodeId)) {
+        // #5224, as restore does: a tokenless built-in Pi seat whose own launch named a session file Pi has written resumes
+        // that file the same way, with no saved startup plan either. Only where restore takes that path, under the resume
+        // policy, as restoreFate reads it (restoreStopsWithoutResumeToken).
+        const writtenFile = restoreStopsWithoutResumeToken(node) && !!this.deps.writtenPiConversation?.(node);
+        if ((seatResumes(node) || writtenFile) && notRestored?.has(node.nodeId)) {
           return {
             check: {
               check,
@@ -1128,12 +1156,14 @@ export class RestoreCheckService {
             },
           };
         }
-        if (seatResumes(node)) {
+        if (seatResumes(node) || writtenFile) {
+          const resumes = writtenFile ? `resumes the session file Pi wrote for ${session}, though no resume token was recorded,`
+            : `tries ${session}'s saved conversation`;
           return {
             check: {
               check,
               status: "yellow",
-              evidence: `${probe.evidence}. Restore tries ${session}'s saved conversation without replaying a saved startup plan${node.podId ? ", and names this gap" : ""}.`,
+              evidence: `${probe.evidence}. Restore ${resumes} without replaying a saved startup plan${node.podId ? ", and names this gap" : ""}.`,
               remediation: "No startup-context repair is needed to restore it.",
               remediationSafe: false,
             },

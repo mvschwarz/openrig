@@ -70,11 +70,15 @@ describe("issue824 existing strict adapter idle frame (behavioral red-first)", (
     }
   });
   it("the captured Codex agents hint preserves completed idle despite redraws", async () => {
+    const codexCompletedNoWarnings = codexCompleted.replace(/\s+⚠ \d+ warnings? · f2 to view/, "");
     expect.soft(readSeatBeforePaste(codexCompleted, "codex")).toBe("idle");
-    for (const hook of [null, oldIdle]) {
-      const result = await adapterFold(codexCompleted, { sourceRuntime: "codex", hook });
-      expect.soft(result.activity.state).toBe("idle");
-      expect(result.activity.evidenceSource).toBe("pane_heuristic");
+    expect.soft(readSeatBeforePaste(codexCompletedNoWarnings, "codex")).toBe("idle");
+    for (const frame of [codexCompleted, codexCompletedNoWarnings]) {
+      for (const hook of [null, oldIdle]) {
+        const result = await adapterFold(frame, { sourceRuntime: "codex", hook });
+        expect.soft(result.activity.state).toBe("idle");
+        expect(result.activity.evidenceSource).toBe("pane_heuristic");
+      }
     }
   });
   it("the captured working frame remains running without motion", async () => {

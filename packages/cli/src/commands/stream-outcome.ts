@@ -31,7 +31,7 @@ async function work(client: Get, qitemId: string): Promise<Work> {
   const via: string[] = [];
   for (let id = qitemId; ;) {
     const trail = via.length ? { handedOnFrom: [...via] } : {};
-    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`);
+    const res = await client.get<QueueRow>(`/api/queue/${encodeURIComponent(id)}`).catch(() => ({ status: 0, data: null }));
     if (res.status >= 400 || !object(res.data))
       return { qitemId: id, state: res.status === 404 ? "missing" : "unavailable", ...trail, unknown: res.status === 404 ? "row_missing" : "row_read_failed" };
     const r = res.data;
@@ -41,7 +41,7 @@ async function work(client: Get, qitemId: string): Promise<Work> {
     if (r.state !== "handed-off" && r.closureReason !== "handed_off_to" && r.closureReason !== "superseded") return closed;
     if (via.length >= HOPS) return { ...closed, unknown: "too_many_handoffs" };
     // An older daemon ignores the filter and lists other rows; only a row naming this one as its origin counts.
-    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`);
+    const next = await client.get<unknown>(`/api/queue/list?handedOffFrom=${encodeURIComponent(id)}&limit=5&compact=1`).catch(() => ({ status: 0, data: null }));
     const successor = next.status === 200 && Array.isArray(next.data) ? next.data.find(x => object(x) && x.handedOffFrom === id) : undefined;
     if (!successor || typeof successor.qitemId !== "string")
       return { ...closed, unknown: next.status === 200 ? "successor_not_recorded" : "successor_read_failed" };
@@ -107,7 +107,7 @@ async function routed(client: Get, streamItemId: string) {
   if (["handed_to_intake", "target_missing", "target_closed"].includes(outcome))
     return { stage: "with_intake", summary: `Accepted as ${d.disposition}, but applying it ended ${outcome.replace(/_/g, " ")}; intake has it.`, accepted, application: d.applied, classification, work: rows };
   const row = rows[0];
-  const moved = row?.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row?.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   if (!row || row.unknown) {
     const why = `${(row?.unknown ?? "no_linked_row").replace(/_/g, " ")}${row?.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
     return { stage: "work_unknown", summary: `${d.disposition === "join" ? "Joined to" : "Opened"} ${linked}${moved}; its current state is unknown (${why}).`,
@@ -146,7 +146,7 @@ export async function streamOutcome(client: Get, streamItemId: string) {
   // Nothing automatic linked work: the newest reader-linked work is what the poster follows.
   const by = acted[0]!;
   const row = followed.get(by.workQitemId!)!;
-  const moved = row.handedOnFrom ? `, handed on to ${row.qitemId}` : "";
+  const moved = row.handedOnFrom ? `, handed off to ${row.qitemId}` : "";
   const why = `${(row.unknown ?? "").replace(/_/g, " ")}${row.closedToward ? `; closed toward ${row.closedToward}` : ""}`;
   return { ...base, readers, ...parallel, work: [row],
     stage: row.unknown ? "work_unknown" : OPEN.includes(row.state) ? "work_open" : "work_closed",

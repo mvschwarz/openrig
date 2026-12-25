@@ -239,8 +239,21 @@ it("enforces the whole-shutdown deadline with no other referenced handles", asyn
 // shutdown never reads as a seat falling.
 it("stops the keep-alive supervisor as the first phase, after it was started once the daemon listens", () => {
   const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => deps\.keepAliveSupervisor\?\.stop\(\)\],/);
+  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => (?:deps\.keepAliveSupervisor\?\.stop\(\)|\{ deps\.queueRepo\?\.beginStoppingWakeWindows\(\); return deps\.keepAliveSupervisor\?\.stop\(\); \})\],/);
   expect(source).toMatch(/const srv = serve\([\s\S]*?if \(!monitorsStarted\) \{[\s\S]*?deps\.keepAliveSupervisor\?\.start\(\);[\s\S]*?\n {4}\}\);/);
+});
+
+// #4490: queue wake windows stop opening when shutdown starts, before the keep-alive phase waits; the wake-recovery
+// phase still cancels the open ones and awaits a send under way.
+it("stops queue wake windows from opening at the start of the keep-alive phase, before it waits", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toMatch(/phases: \[\s*(?:\/\/[^\n]*\n\s*)*\["keep-alive", \(\) => \{ deps\.queueRepo\?\.beginStoppingWakeWindows\(\); return deps\.keepAliveSupervisor\?\.stop\(\); \}\],/);
+  expect(source).toContain('["wake-recovery", () => Promise.all([deps.queueRepo?.stopWakeWindows(), wakeRecovery.stop()])],');
+});
+
+it("stops the saved-settings health timer in a shutdown phase", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toContain('["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],');
 });
 
 it("the keep-alive phase prevents any new attempt and waits for a tick in flight only a bounded time", async () => {
@@ -280,4 +293,13 @@ it("settles daemonStopping once a shutdown starts, so a request waiting for a ch
   createDaemonShutdown({ phases: [], markClean: vi.fn(), exit: vi.fn(), log: vi.fn(), receiptPath: path.join(dir, "result.json") })("SIGTERM");
   const settled = await Promise.race([daemonStopping.then(() => "settled"), new Promise((resolve) => setTimeout(() => resolve("waiting"), 1_000))]);
   expect(settled).toBe("settled");
+});
+
+it("stops the home dialer in a shutdown phase, after it was started once the daemon listens", () => {
+  const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  expect(source).toMatch(/deps\.homeDialer\?\.start\(\);/);
+  expect(source).toContain('["home-dialer", () => deps.homeDialer?.stop()],');
+  // Beside the other outbound connector, before the HTTP and WebSocket connections close.
+  expect(source.indexOf('["home-dialer"')).toBeGreaterThan(source.indexOf('["network-connector"'));
+  expect(source.indexOf('["home-dialer"')).toBeLessThan(source.indexOf('["connections"'));
 });

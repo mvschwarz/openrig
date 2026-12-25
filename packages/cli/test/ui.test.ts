@@ -1,7 +1,10 @@
+import { createServer } from "node:http";
 import { describe, it, expect, vi } from "vitest";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import {
+  CLASSIC_UI_LOCAL_ONLY,
+  classicUiUrl,
   UI_DISABLED_GUIDANCE,
   UI_MAINTENANCE_NOTICE,
   uiCommand,
@@ -25,19 +28,19 @@ function mockLifecycleDeps(overrides?: Partial<LifecycleDeps>): LifecycleDeps {
   };
 }
 
-function captureLogs(fn: () => Promise<void>): Promise<string[]> {
-  return new Promise(async (resolve) => {
-    const logs: string[] = [];
-    const origLog = console.log;
-    const origErr = console.error;
-    console.log = (...args: unknown[]) => logs.push(args.join(" "));
-    console.error = (...args: unknown[]) => logs.push(args.join(" "));
-    try { await fn(); } finally {
-      console.log = origLog;
-      console.error = origErr;
-    }
-    resolve(logs);
-  });
+async function captureLogs(fn: () => Promise<unknown>): Promise<string[]> {
+  const logs: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args: unknown[]) => logs.push(args.join(" "));
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  try {
+    await fn();
+    return logs;
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
 }
 
 function runningState(port: number): DaemonState {
@@ -55,6 +58,10 @@ function runningDeps(port: number, execFn?: UiDeps["exec"]): UiDeps {
       fetch: vi.fn(async () => ({ ok: true })),
     }),
     exec: execFn ?? vi.fn(async () => {}),
+    // macOS's opener unless a test says otherwise, so these read the same on any machine that runs them.
+    platform: "darwin",
+    // No Studio unless a test says so; no test reads a real /healthz.
+    readStudio: vi.fn(async () => null),
     // The daemon serves the UI unless a test says otherwise; no test reaches a real port.
     probeUi: vi.fn(async () => ({ status: 200, headers: new Headers({ "content-type": "text/html" }) })),
   };
@@ -125,6 +132,8 @@ describe("rig ui open", () => {
           }),
         }),
         exec: execFn,
+        platform: "darwin",
+        readStudio: async () => null,
       };
       const program = new Command();
       program.addCommand(uiCommand(deps));
@@ -168,6 +177,8 @@ describe("rig ui open", () => {
         fetch: vi.fn(async () => { throw new Error("refused"); }),
       }),
       exec: execFn,
+      platform: "darwin",
+      readStudio: async () => null,
       probeUi: async () => new Response("", { status: 200 }),
     };
     const program = new Command();
@@ -193,8 +204,8 @@ describe("rig ui open", () => {
     expect(logs.join("\n")).toMatch(/not running/i);
   });
 
-  // Test 6: open exec fails -> UI URL still printed, clean error, non-zero exit
-  it("open exec fails -> UI URL still printed + clean error + exitCode 1", async () => {
+  // Test 6: open exec fails -> UI URL still printed, and why; the address is the useful result, so the exit isn't a failure
+  it("open exec fails -> UI URL still printed + why + no failed exit", async () => {
     const execFn = vi.fn(async () => { throw new Error("no browser"); });
     const deps = runningDeps(7433, execFn);
     const program = new Command();
@@ -208,11 +219,27 @@ describe("rig ui open", () => {
     const output = logs.join("\n");
     // URL must be printed even when open fails
     expect(output).toContain("http://127.0.0.1:7433");
-    // Clean error message
-    expect(output).toMatch(/failed to open|manually/i);
-    // Non-zero exit code
-    expect(process.exitCode).toBe(1);
+    // Why, and what to do
+    expect(output).toContain("Couldn't open a browser here (no browser). Open the address above in your browser.");
+    expect(process.exitCode).toBeUndefined();
 
+    process.exitCode = savedExitCode;
+  });
+
+  // macOS `open` that runs and fails (no browser it can launch, no desktop session) writes LaunchServices' own error, with internal
+  // codes; execFile puts it in the error's message. The person gets a plain reason and the exit code, never that text.
+  it("a macOS open that fails says so plainly, without open's own error text", async () => {
+    const raw = "Command failed: open http://127.0.0.1:7433\nThe application cannot be opened. (RBSRequestErrorDomain Code=5 \"Launch failed.\")";
+    const execFn = vi.fn(async () => { throw Object.assign(new Error(raw), { code: 1, stderr: raw }); });
+    const program = new Command();
+    program.addCommand(uiCommand(runningDeps(7433, execFn)));
+    const savedExitCode = process.exitCode;
+    process.exitCode = undefined;
+    const output = (await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]))).join("\n");
+    expect(output).toContain("http://127.0.0.1:7433");
+    expect(output).toContain("Couldn't open a browser here (macOS couldn't launch a browser; open exited with code 1). Open the address above in your browser.");
+    expect(output).not.toContain("RBSRequestErrorDomain");
+    expect(process.exitCode).toBeUndefined();
     process.exitCode = savedExitCode;
   });
 
@@ -238,6 +265,7 @@ describe("rig ui open", () => {
       const deps: UiDeps = {
         lifecycleDeps: mockLifecycleDeps({ exists: vi.fn(() => false) }),
         exec: execFn,
+        platform: "darwin",
       };
       const program = new Command();
       program.addCommand(uiCommand(deps));
@@ -281,5 +309,369 @@ describe("rig ui open", () => {
     const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
     expect(execFn).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888"]);
     expect(logs).not.toContain(UI_DISABLED_GUIDANCE);
+  });
+
+  // The platform's usual opener: macOS `open`; Linux `xdg-open` when a desktop display is set, launched detached because it can
+  // otherwise wait on the browser. Where it can't open one, the printed address is the useful result: said why, not a failed exit.
+  describe("on each platform", () => {
+    const run = async (deps: UiDeps) => {
+      const prior = process.exitCode;
+      process.exitCode = undefined;
+      const program = new Command();
+      program.addCommand(uiCommand(deps));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
+      const exitCode = process.exitCode;
+      process.exitCode = prior;
+      return { logs, exitCode };
+    };
+
+    it.each([{ DISPLAY: ":0" }, { WAYLAND_DISPLAY: "wayland-0" }])("Linux with a desktop display (%o) launches xdg-open with the address", async (env) => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).toHaveBeenCalledWith("xdg-open", ["http://127.0.0.1:8888"]);
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs.join("\n")).not.toMatch(/couldn't open/i);
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Linux with no desktop display prints the address and says to open it, launching nothing", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env: {}, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (no desktop display is available). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Linux without xdg-open prints the address and why", async () => {
+      const launch = vi.fn(async () => { throw Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }); });
+      const deps: UiDeps = { ...runningDeps(8888), platform: "linux", env: { DISPLAY: ":0" }, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (xdg-open isn't installed). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
+    // Windows hands the address to the default browser through Start-Process, run by the System32 PowerShell with the
+    // address as one quoted literal in an encoded script, so no shell re-reads it.
+    const windowsScript = (args: string[]) => {
+      expect(args.slice(0, -1)).toEqual(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+      return Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    };
+
+    it("Windows opens the address in the default browser", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: { SystemRoot: "D:\\Windows" }, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).toHaveBeenCalledTimes(1);
+      const [command, args] = vi.mocked(deps.exec).mock.calls[0]!;
+      expect(command).toBe("D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      expect(windowsScript(args)).toBe("$ErrorActionPreference = 'Stop'; Start-Process -FilePath 'http://127.0.0.1:8888'");
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs.join("\n")).not.toMatch(/couldn't open/i);
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("Windows keeps an override address with quotes and spaces as one literal", async () => {
+      vi.stubEnv("OPENRIG_UI_URL", "http://localhost:5173/?q=it's here&x=$(y)");
+      try {
+        const deps: UiDeps = { ...runningDeps(8888), platform: "win32", env: {} };
+        const { logs } = await run(deps);
+        const [command, args] = vi.mocked(deps.exec).mock.calls[0]!;
+        expect(command).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        expect(windowsScript(args)).toBe("$ErrorActionPreference = 'Stop'; Start-Process -FilePath 'http://localhost:5173/?q=it''s here&x=$(y)'");
+        expect(logs).toContain("http://localhost:5173/?q=it's here&x=$(y)");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("Windows says why when the browser can't be started, printing the address", async () => {
+      const exec = vi.fn(async () => { throw new Error("Start-Process failed"); });
+      const deps: UiDeps = { ...runningDeps(8888, exec), platform: "win32", env: {} };
+      const { logs, exitCode } = await run(deps);
+      expect(logs).toContain("http://127.0.0.1:8888");
+      expect(logs).toContain("Couldn't open a browser here (Start-Process failed). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+
+    it("another platform prints the address and why, launching nothing", async () => {
+      const launch = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888), platform: "freebsd", env: {}, launch };
+      const { logs, exitCode } = await run(deps);
+      expect(launch).not.toHaveBeenCalled();
+      expect(deps.exec).not.toHaveBeenCalled();
+      expect(logs).toContain("Couldn't open a browser here (no browser opener is known on freebsd). Open the address above in your browser.");
+      expect(exitCode).toBeUndefined();
+    });
+  });
+});
+
+
+describe("rig ui disable-extension", () => {
+  it("sends the operator bearer when the daemon's terminal credential differs", async () => {
+    const operator = "synthetic-recovery-operator", terminal = "synthetic-recovery-terminal";
+    const seen: { path: string | undefined; authorization: string | undefined }[] = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      seen.push({ path: req.url, authorization: req.headers.authorization });
+      const admitted = req.method === "POST" && req.headers.authorization === `Bearer ${operator}`;
+      res.writeHead(admitted ? 200 : 401, { "content-type": "application/json" });
+      res.end(JSON.stringify(admitted ? { archived: "/fixture/disabled/files", ready: true } : { error: "operator bearer required" }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("fixture listener has no port");
+    const prior = process.exitCode;
+    try {
+      vi.stubEnv("OPENRIG_URL", `http://127.0.0.1:${address.port}`);
+      vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", operator);
+      vi.stubEnv("OPENRIG_TERMINAL_BEARER_TOKEN", terminal);
+      process.exitCode = undefined;
+      const program = new Command();
+      program.addCommand(uiCommand(runningDeps(address.port)));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "disable-extension", "files", "--json"]).then(() => undefined));
+      expect(seen).toEqual([{ path: "/api/studio/extensions/app/files/disable", authorization: `Bearer ${operator}` }]);
+      expect(process.exitCode).not.toBe(1);
+      expect(logs).toContain(JSON.stringify({ archived: "/fixture/disabled/files", ready: true }));
+      expect(logs.join("\n")).not.toContain(operator);
+    } finally {
+      process.exitCode = prior;
+      vi.unstubAllEnvs();
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  // Studio first: a daemon that serves Studio gets no word about the older web UI.
+  describe("with Studio", () => {
+    it("ready: opens Studio's own address, with no maintenance notice", async () => {
+      const execFn = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888, execFn), readStudio: vi.fn(async () => ({ state: "ready", url: "http://127.0.0.1:36187" })) };
+      const program = new Command();
+      program.addCommand(uiCommand(deps));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
+      expect(deps.readStudio).toHaveBeenCalledWith("http://127.0.0.1:8888");
+      expect(execFn).toHaveBeenCalledWith("open", ["http://127.0.0.1:36187"]);
+      expect(logs).toContain("http://127.0.0.1:36187");
+      expect(logs).not.toContain(UI_MAINTENANCE_NOTICE);
+    });
+
+    it("starting: opens the daemon's address, which shows Studio's state, with no maintenance notice", async () => {
+      const execFn = vi.fn(async () => {});
+      const deps: UiDeps = { ...runningDeps(8888, execFn), readStudio: vi.fn(async () => ({ state: "starting" })) };
+      const program = new Command();
+      program.addCommand(uiCommand(deps));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
+      expect(execFn).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888"]);
+      expect(logs).not.toContain(UI_MAINTENANCE_NOTICE);
+    });
+
+    it("none reported: the older UI and its notice, as before", async () => {
+      const execFn = vi.fn(async () => {});
+      const deps = runningDeps(8888, execFn);
+      const program = new Command();
+      program.addCommand(uiCommand(deps));
+      const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open"]).then(() => undefined));
+      expect(execFn).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888"]);
+      expect(logs).toContain(UI_MAINTENANCE_NOTICE);
+    });
+  });
+});
+
+// An agent can get Studio's address without a shell variable (`curl "$OPENRIG_URL/healthz"` can stop at a permission prompt, since
+// a command with a variable can't be checked before it runs): `rig ui open --print` gives it as a plain rig command, and opens nothing.
+describe("rig ui open --print", () => {
+  it("prints Studio's address when it's ready, and opens no browser", async () => {
+    const execFn = vi.fn(async () => {});
+    const deps: UiDeps = { ...runningDeps(8888, execFn), readStudio: vi.fn(async () => ({ state: "ready", url: "http://127.0.0.1:26388" })) };
+    const program = new Command();
+    program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open", "--print"]));
+    expect(logs).toEqual(["http://127.0.0.1:26388"]);
+    expect(execFn).not.toHaveBeenCalled();
+  });
+
+  it("prints the daemon's address when Studio isn't ready, and opens no browser", async () => {
+    const execFn = vi.fn(async () => {});
+    const deps: UiDeps = { ...runningDeps(8888, execFn), readStudio: vi.fn(async () => ({ state: "starting" })) };
+    const program = new Command();
+    program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open", "--print"]));
+    expect(logs).toEqual(["http://127.0.0.1:8888"]);
+    expect(execFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("rig ui open --json", () => {
+  async function report(readStudio: UiDeps["readStudio"]) {
+    const deps: UiDeps = { ...runningDeps(8888), readStudio };
+    const program = new Command().exitOverride();
+    program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open", "--json"]));
+    expect(deps.exec).not.toHaveBeenCalled();
+    expect(logs).toHaveLength(1);
+    return JSON.parse(logs[0]!);
+  }
+
+  it.each([
+    { state: "ready", mode: "local", url: "http://127.0.0.1:9440",
+      serveConfig: { state: "read" }, served: { origins: ["https://team.example.ts.net", "https://public.example.ts.net:8443"], publicOrigins: ["https://public.example.ts.net:8443"] } },
+    { state: "ready", mode: "local", url: "http://127.0.0.1:9440",
+      serveConfig: { state: "read" }, served: { origins: [], publicOrigins: [] } },
+    { state: "ready", mode: "local", url: "http://127.0.0.1:9440",
+      serveConfig: { state: "unread", reason: "tailscaled unavailable", since: "2026-12-13T00:00:00Z" },
+      served: { origins: ["https://old.example.ts.net"], publicOrigins: [] } },
+    { state: "ready", mode: "door", url: "https://studio.example.test" },
+    { state: "ready", url: "http://127.0.0.1:9440" },
+    { state: "starting" },
+    { state: "failed", reason: "workspace unavailable" },
+    null,
+  ])("reports the daemon's complete Studio answer without selecting a served address: %j", async (studio) => {
+    expect(await report(async () => studio)).toEqual({
+      url: studio?.state === "ready" && studio.url ? studio.url : "http://127.0.0.1:8888",
+      studio, studioRead: "read",
+    });
+  });
+
+  it("keeps an unread health answer distinct from no Studio", async () => {
+    expect(await report(async () => { throw new Error("health timed out"); })).toEqual({
+      url: "http://127.0.0.1:8888", studio: null, studioRead: "unread", reason: "health timed out",
+    });
+  });
+
+  it("says an explicit UI override skipped discovery and opens nothing", async () => {
+    const prior = process.env.OPENRIG_UI_URL;
+    process.env.OPENRIG_UI_URL = "https://selected.example.test";
+    try {
+      const read = vi.fn(async () => null);
+      expect(await report(read)).toEqual({
+        url: "https://selected.example.test", studio: null, studioRead: "skipped", reason: "UI URL override; daemon was not read",
+      });
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      if (prior === undefined) delete process.env.OPENRIG_UI_URL; else process.env.OPENRIG_UI_URL = prior;
+    }
+  });
+});
+
+// The classic UI has its own address on the daemon, which serves it only to the daemon's own computer.
+describe("rig ui open --classic", () => {
+  // A daemon whose daemon.json names this host, so its address is http://<host>:8888.
+  function depsAt(host: string): UiDeps {
+    return {
+      ...runningDeps(8888),
+      lifecycleDeps: mockLifecycleDeps({
+        exists: vi.fn((p: string) => p === STATE_FILE),
+        readFile: vi.fn((p: string) => p === STATE_FILE ? JSON.stringify({ ...runningState(8888), host }) : null),
+        fetch: vi.fn(async () => ({ ok: true })),
+      }),
+    };
+  }
+
+  async function run(deps: UiDeps, ...flags: string[]) {
+    const prior = process.exitCode;
+    process.exitCode = undefined;
+    const program = new Command();
+    program.addCommand(uiCommand(deps));
+    const logs = await captureLogs(() => program.parseAsync(["node", "rig", "ui", "open", "--classic", ...flags]).then(() => undefined));
+    const exitCode = process.exitCode;
+    process.exitCode = prior;
+    return { logs, exitCode };
+  }
+
+  it("opens the daemon's /classic/ address with the older UI's notice, whatever Studio's state", async () => {
+    const deps: UiDeps = { ...runningDeps(8888), readStudio: vi.fn(async () => ({ state: "ready", url: "http://127.0.0.1:9440" })) };
+    const { logs, exitCode } = await run(deps);
+    expect(deps.probeUi).toHaveBeenCalledWith("http://127.0.0.1:8888/classic/");
+    expect(deps.readStudio).not.toHaveBeenCalled();
+    expect(deps.exec).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888/classic/"]);
+    expect(logs).toContain("http://127.0.0.1:8888/classic/");
+    expect(logs).toContain(UI_MAINTENANCE_NOTICE);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("--print prints the classic address and opens nothing; --json says Studio wasn't read", async () => {
+    const printed = runningDeps(8888);
+    expect((await run(printed, "--print")).logs).toEqual(["http://127.0.0.1:8888/classic/"]);
+    expect(printed.exec).not.toHaveBeenCalled();
+    const json = runningDeps(8888);
+    const { logs } = await run(json, "--json");
+    expect(logs.map((line) => JSON.parse(line))).toEqual([
+      { url: "http://127.0.0.1:8888/classic/", studio: null, studioRead: "skipped", reason: "classic UI requested; Studio was not read" }]);
+    expect(json.exec).not.toHaveBeenCalled();
+  });
+
+  it("opens a daemon listening on every address through loopback", async () => {
+    const deps = depsAt("0.0.0.0");
+    const { exitCode } = await run(deps);
+    expect(deps.exec).toHaveBeenCalledWith("open", ["http://127.0.0.1:8888/classic/"]);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("with the web UI off, prints the enable steps and opens nothing", async () => {
+    const deps = runningDeps(8888);
+    deps.probeUi = vi.fn(async () => ({ status: 404, headers: new Headers({ "x-openrig-web-ui": "off" }) }));
+    const { logs, exitCode } = await run(deps);
+    expect(deps.probeUi).toHaveBeenCalledWith("http://127.0.0.1:8888/classic/");
+    expect(logs).toContain(UI_DISABLED_GUIDANCE);
+    expect(deps.exec).not.toHaveBeenCalled();
+    expect(exitCode).toBe(1);
+  });
+
+  it("refuses a daemon on another computer in one line, exits 1 and opens nothing", async () => {
+    const deps = depsAt("192.0.2.10");
+    const { logs, exitCode } = await run(deps);
+    expect(logs).toEqual([CLASSIC_UI_LOCAL_ONLY]);
+    expect(CLASSIC_UI_LOCAL_ONLY).toBe("The classic UI is served only on the daemon's own computer. Run `rig ui open --classic` there.");
+    expect(exitCode).toBe(1);
+    expect(deps.exec).not.toHaveBeenCalled();
+    expect(deps.probeUi).not.toHaveBeenCalled();
+  });
+
+  it("refuses a UI override on another computer; a loopback override opens its own /classic/ address", async () => {
+    try {
+      vi.stubEnv("OPENRIG_UI_URL", "https://ui.example.test");
+      const remote = runningDeps(8888);
+      const refused = await run(remote);
+      expect(refused.logs).toEqual([CLASSIC_UI_LOCAL_ONLY]);
+      expect(refused.exitCode).toBe(1);
+      expect(remote.exec).not.toHaveBeenCalled();
+
+      vi.stubEnv("OPENRIG_UI_URL", "http://localhost:5173/");
+      const local = runningDeps(8888);
+      const opened = await run(local);
+      expect(local.exec).toHaveBeenCalledWith("open", ["http://localhost:5173/classic/"]);
+      expect(opened.exitCode).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("help names the address and says the classic UI will be removed in a later release, naming no version", () => {
+    const open = uiCommand(runningDeps(8888)).commands.find((command) => command.name() === "open")!;
+    const help = open.options.find((option) => option.long === "--classic")!.description;
+    expect(help).toContain("http://127.0.0.1:<daemon port>/classic/");
+    expect(help).toContain("will be removed in a later release");
+    expect(help.replace("http://127.0.0.1:<daemon port>/classic/", "")).not.toMatch(/\d/);
+  });
+
+  it.each([
+    ["http://127.0.0.1:7433", "http://127.0.0.1:7433/classic/"],
+    ["http://localhost:7433/", "http://localhost:7433/classic/"],
+    ["http://[::1]:7433", "http://[::1]:7433/classic/"],
+    ["http://0.0.0.0:7433", "http://127.0.0.1:7433/classic/"],
+    ["http://[::]:7433", "http://127.0.0.1:7433/classic/"],
+    ["http://192.0.2.10:7433", null],
+    ["http://100.64.0.7:7433", null],
+    ["https://box.example.ts.net", null],
+    ["not a url", null],
+  ])("classicUiUrl(%s) is %s", (base, expected) => {
+    expect(classicUiUrl(base)).toBe(expected);
   });
 });

@@ -105,6 +105,12 @@
       ],
       "category": "pods"
     },
+    "digests": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
+    },
     "dogfood": {
       "edges": [
         "canonical",
@@ -293,6 +299,12 @@
         "spec"
       ],
       "category": "core"
+    },
+    "running-a-service": {
+      "edges": [
+        "plugin"
+      ],
+      "category": null
     },
     "seat-continuity-and-handover": {
       "edges": [

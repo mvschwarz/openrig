@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const { execute, paths } = vi.hoisted(() => ({ execute: vi.fn(), paths: vi.fn() }));
+const { execute, paths, argumentsByPid } = vi.hoisted(() => ({ execute: vi.fn(), paths: vi.fn(), argumentsByPid: vi.fn() }));
 vi.mock("node:child_process", () => ({ execFile: Object.assign(vi.fn(), { [Symbol.for("nodejs.util.promisify.custom")]: execute }) }));
 vi.mock("../src/domain/native-process-executable.js", () => ({ readNativeExecutablePaths: paths }));
+vi.mock("../src/domain/native-process-arguments.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/domain/native-process-arguments.js")>(),
+  readNativeProcessArguments: argumentsByPid,
+}));
 import { listNativeProcesses, observeClaudePaneProcess, verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { restoreProc, serveFakeProc, type FakeProcess } from "./helpers/fake-proc.js";
 const row = (pid: number, name: string, command: string): FakeProcess => ({ pid, ppid: 10, pgid: 11, tpgid: 11, name, startedAt: "Sun Oct  4 15:21:03 2026", command });
@@ -14,11 +18,30 @@ const SOURCES = {
   },
   "/proc": (rows: FakeProcess[]) => { restoreProc(); serveFakeProc(rows); },
 };
-beforeEach(() => { vi.resetAllMocks(); });
+beforeEach(() => { vi.resetAllMocks(); argumentsByPid.mockResolvedValue(new Map()); });
 afterEach(() => { restoreProc(); Object.defineProperty(process, "platform", platform); });
 describe.each(Object.entries(SOURCES))("from %s", (source, serve) => {
   afterEach(() => { if (source === "/proc") expect(execute).not.toHaveBeenCalled(); });
-  it("batches only unresolved version-named Claude candidates; healthy seats need no extra subprocess", async () => {
+  it("keeps native helper selection exact with long or structured command tails", async () => {
+    const tail = `--label ${"unrelated 'quoted' text ".repeat(500)} --settings {"env": {"note": "claude node"}}`;
+    serve([
+      row(10, "zsh", "-zsh"),
+      row(11, "Chrome", `/Applications/Chrome ${tail} /opt/bin/claude`),
+      row(12, "2.1.289", `claude ${tail}`),
+      row(13, "node", `/opt/bin/node --title=worker /opt/@anthropic-ai/claude-code/cli.mjs ${tail}`),
+      row(14, "claude", `"/opt/bin/claude" ${tail}`),
+      row(15, "node", '/opt/bin/node --settings {"env": {"note": "/opt/bin/claude"}}'),
+      row(16, "claude", '{"name": "claude"} --resume token'),
+    ]);
+    paths.mockResolvedValue(new Map([[12, "/x/.local/share/claude/versions/2.1.289"]]));
+    const rows = await listNativeProcesses();
+    expect(rows).toHaveLength(7);
+    expect(rows.find(r => r.pid === 11)?.command).toContain(tail);
+    expect(paths).toHaveBeenCalledExactlyOnceWith([12]);
+    if (source === "ps") expect(argumentsByPid).toHaveBeenCalledExactlyOnceWith([12, 13, 14]);
+    else expect(argumentsByPid).not.toHaveBeenCalled();
+  });
+  it("batches executable-path reads only for unresolved version-named Claude candidates", async () => {
     const healthy = [row(10, "zsh", "-zsh"), row(11, "claude", "claude"), row(12, "codex", "codex"), row(13, "2.1.289", "/x/.local/share/claude/versions/2.1.289"), row(14, "2.1.289", "unrelated")];
     serve(healthy);
     expect(await listNativeProcesses()).toHaveLength(5);
@@ -37,7 +60,7 @@ describe.each(Object.entries(SOURCES))("from %s", (source, serve) => {
     serve([row(10, "zsh", "-zsh"), row(30, "claude", `${installed} --resume token`), row(31, "claude", "claude --resume token"),
       { ...row(32, "claude", `${installed} --resume other`), pgid: 99 }, row(33, "claude", "ugrep -G --hidden")]);
     paths.mockResolvedValue(new Map([[30, installed]]));
-    // Today's lister, which every other caller uses: no read, so no subprocess on macOS for healthy native seats.
+    // The ordinary lister needs no executable-path read for this already identified native binary.
     expect((await listNativeProcesses()).find(r => r.pid === 30)?.executablePath).toBeUndefined();
     expect(paths).not.toHaveBeenCalled();
     const rows = await listNativeProcesses({ claudeLaunchPaths: true });

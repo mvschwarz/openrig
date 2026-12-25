@@ -13,9 +13,11 @@ function mockClient(overrides?: {
   get?: (path: string) => Promise<DaemonResponse>;
   post?: (path: string, body?: unknown, options?: { timeoutMs?: number }) => Promise<DaemonResponse>;
   postText?: (path: string, text: string, contentType?: string, extraHeaders?: Record<string, string>) => Promise<DaemonResponse>;
+  getBytes?: (path: string) => Promise<DaemonResponse<Uint8Array>>;
 }): DaemonClient {
   const client = new DaemonClient("http://127.0.0.1:9999");
   client.get = overrides?.get ?? vi.fn(async () => ({ status: 200, data: { status: "ok" } }));
+  client.getBytes = overrides?.getBytes ?? vi.fn(async () => ({ status: 404, data: new Uint8Array() }));
   client.post = overrides?.post ?? vi.fn(async () => ({ status: 200, data: { status: "ok" } }));
   client.postText = overrides?.postText ?? vi.fn(async () => ({ status: 200, data: { valid: true, errors: [] } }));
   return client;
@@ -79,10 +81,10 @@ describe("MCP Server", () => {
     if (cleanup) await cleanup();
   });
 
-  // T1: MCP server lists all 39 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
+  // T1: MCP server lists all 40 tools: the original 18, the five queue tools, the telemetry events read, restore status, whoami,
   // the team, slice, mission and two context reads, the artifact read, the decision room and delegated decision, the
-  // worker's handoff and unclaim, and the answer to a seat's permission ask
-  it("lists all 39 tools", async () => {
+  // worker's handoff and unclaim, the answer to a seat's permission ask, and the wait for new work
+  it("lists all 40 tools", async () => {
     await setup();
     const result = await mcpClient.listTools();
     const names = result.tools.map((t) => t.name).sort();
@@ -112,6 +114,7 @@ describe("MCP Server", () => {
       "rig_queue_show",
       "rig_queue_unclaim",
       "rig_queue_update",
+      "rig_queue_wait",
       "rig_restore",
       "rig_restore_status",
       "rig_rig_nodes",
@@ -275,7 +278,7 @@ describe("MCP Server", () => {
   it("declares read and change hints on every tool, so a client can let the reads through once", async () => {
     await setup();
     const { tools } = await mcpClient.listTools();
-    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show",
+    const reads = ["rig_agent_validate", "rig_bundle_inspect", "rig_capture", "rig_chatroom_watch", "rig_ps", "rig_queue_list", "rig_queue_show", "rig_queue_wait",
       "rig_restore_status", "rig_rig_nodes", "rig_rig_validate", "rig_snapshot_list", "rig_status", "rig_telemetry_events", "rig_whoami",
       "rig_team", "rig_slices", "rig_mission", "rig_context_pack", "rig_context_get", "rig_artifact_read", "rig_human_decision_room"];
     const additive = ["rig_network_request", "rig_environment_export", "rig_add", "rig_chatroom_send", "rig_queue_create", "rig_snapshot_create"];
@@ -364,6 +367,56 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("rig_artifact_read gives an image up to 2 MiB as MCP image content beside its text, read through the same root and path and typed by its bytes; other files, text named like an image and larger images stay text only", async () => {
+    const chart = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46]);
+    const text = Buffer.from("not an image, only named like one\n");
+    const files: Record<string, Buffer> = { "chart.png": chart, "photo.JPG": jpeg, "named.png": jpeg, "notes.png": text };
+    const sizes: Record<string, number> = { "huge.png": 2 * 1024 * 1024 + 1, "report.pdf": 40, ...Object.fromEntries(Object.entries(files).map(([n, b]) => [n, b.length])) };
+    const items: Record<string, string> = { "q-chart": "chart.png", "q-huge": "huge.png", "q-pdf": "report.pdf", "q-photo": "photo.JPG", "q-named": "named.png", "q-notes": "notes.png" };
+    const getFn = vi.fn(async (p: string) => {
+      const item = /^\/api\/queue\/(q-[a-z]+)$/.exec(p);
+      if (item) return { status: 200, data: { qitemId: item[1], state: "done", evidenceRef: `/shared/proof/${items[item[1]!]}` } };
+      if (p === "/api/files/roots") return { status: 200, data: { roots: [{ name: "proof", path: "/shared/proof" }] } };
+      const read = /^\/api\/files\/read\?root=proof&path=(.+)$/.exec(p);
+      if (read) { const name = decodeURIComponent(read[1]!); return { status: 200, data: { root: "proof", path: name, binary: true, size: sizes[name] } }; }
+      return { status: 404, data: {} };
+    });
+    const bytesFn = vi.fn(async (p: string) => {
+      const asset = /^\/api\/files\/asset\?root=proof&path=(.+)$/.exec(p);
+      const bytes = asset ? files[decodeURIComponent(asset[1]!)] : undefined;
+      return bytes ? { status: 200, data: new Uint8Array(bytes) } : { status: 404, data: new Uint8Array() };
+    });
+    await setup({ get: getFn, getBytes: bytesFn });
+    const shown = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-chart" } });
+    expect(shown.structuredContent).toMatchObject({ available: true, binary: true, path: "chart.png" });
+    const content = shown.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+    expect(content.map((part) => part.type)).toEqual(["text", "image"]);
+    expect(content[1]).toEqual({ type: "image", data: chart.toString("base64"), mimeType: "image/png" });
+    // The extension is matched whatever its case, and the type is the bytes': a JPEG named .png goes as image/jpeg.
+    for (const qitemId of ["q-photo", "q-named"]) {
+      const photo = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId } });
+      expect((photo.content as Array<{ type: string; mimeType?: string; data?: string }>)[1]).toEqual({ type: "image", data: jpeg.toString("base64"), mimeType: "image/jpeg" });
+    }
+    // Text named .png: its bytes are read and aren't an image, so the answer is text only.
+    const notes = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-notes" } });
+    expect((notes.content as Array<{ type: string }>).map((part) => part.type)).toEqual(["text"]);
+    // Past the cap, and a file that isn't an image by name, the bytes aren't read and the answer is text only, as before.
+    for (const qitemId of ["q-huge", "q-pdf"]) {
+      const text = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId } });
+      expect((text.content as Array<{ type: string }>).map((part) => part.type)).toEqual(["text"]);
+      expect(text.structuredContent).toMatchObject({ available: true, binary: true });
+    }
+    expect(bytesFn.mock.calls.map(([p]) => p)).toEqual(["/api/files/asset?root=proof&path=chart.png", "/api/files/asset?root=proof&path=photo.JPG",
+      "/api/files/asset?root=proof&path=named.png", "/api/files/asset?root=proof&path=notes.png"]);
+    // A read of the picture that fails leaves the text answer.
+    bytesFn.mockRejectedValueOnce(new Error("socket hang up"));
+    const failed = await mcpClient.callTool({ name: "rig_artifact_read", arguments: { qitemId: "q-chart" } });
+    expect(failed.isError).toBeFalsy();
+    expect((failed.content as Array<{ type: string }>).map((part) => part.type)).toEqual(["text"]);
+    await cleanup();
   });
 
   it("rig_artifact_read returns a code-result manifest's exact pair as codeResult, and every other file as before", async () => {
@@ -787,7 +840,7 @@ describe("MCP Server", () => {
   it("rig_queue_show names where a handed-on item went, and says when it can't tell", async () => {
     const lists: string[] = [];
     const getFn = vi.fn(async (path: string) => {
-      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mm2-host" } };
+      if (path === "/api/queue/qitem-remote") return { status: 200, data: { qitemId: "qitem-remote", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qitem-remote-successor@mock-host" } };
       if (path === "/api/queue/qitem-done") return { status: 200, data: { qitemId: "qitem-done", state: "done", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path === "/api/queue/qitem-old") return { status: 200, data: { qitemId: "qitem-old", state: "handed-off", closureReason: "handed_off_to", closureTarget: "qa@team" } };
       if (path.endsWith("/transitions")) return { status: 200, data: [] };
@@ -806,7 +859,7 @@ describe("MCP Server", () => {
     const successor = async (qitemId: string) => ((await mcpClient.callTool({ name: "rig_queue_show", arguments: { qitemId } })).structuredContent as { successor: unknown }).successor;
 
     // A cross-host handoff is named from its closure target, not fetched.
-    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mm2-host" });
+    expect(await successor("qitem-remote")).toEqual({ qitemId: "qitem-remote-successor", host: "mock-host" });
     expect(lists).toEqual([]);
     // A handoff-and-complete closes the source done, and it still has a successor: the newest, with the others named.
     expect(await successor("qitem-done")).toEqual({ qitemId: "qitem-next", destinationSession: "qa@team", state: "pending", otherSuccessors: ["qitem-earlier"] });
@@ -1137,7 +1190,7 @@ describe("MCP Server", () => {
     const instructions = mcpClient.getInstructions() ?? "";
     for (const paragraph of [
       "This server reaches an OpenRig team as one seat: the one named by OPENRIG_SESSION_NAME where the server was configured, or, over authenticated HTTP, the seat of the caller's grant (rig_whoami shows which, and whether the caller is authenticated; rig_team shows a rig's seats and its lead). The daemon attributes this server's writes to that seat.",
-      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed on. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
+      "To hand work to a seat, use rig_queue_create and keep its qitemId; read the answer later with rig_queue_show, which names the next item when the work was handed off. To pass on work this seat holds, use rig_queue_handoff rather than closing it and creating another, so the work stays one chain. Queue items are durable: they outlive this conversation and this server.",
       "Tools marked read-only change nothing. A seat whose activity is unknown is not idle, and an accepted request (a restore's attemptId) is not a finished one.",
       "A question reserved for a person is theirs to answer: don't answer it on their behalf. rig_queue_decide records a decision only inside the decision room of the mode they have on, beside their answers and never as one.",
     ]) expect(instructions).toContain(paragraph);
@@ -1151,8 +1204,9 @@ describe("MCP Server", () => {
       rig_queue_list: ["List my OpenRig requests", "Lists the requests addressed to this assistant, or that it sent."],
       rig_queue_show: ["Show one request", "Shows one request, who picked it up, and its answer."],
       rig_queue_create: ["Send a request", "Sends a request to another assistant on your team."],
-      rig_queue_claim: ["Pick up a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
-      rig_queue_update: ["Answer a request", "Adds this assistant's answer to a request, or a note while it works."],
+      rig_queue_claim: ["Claim a request", "Marks a request addressed to this assistant as picked up, so others see it's being worked on."],
+      rig_queue_update: ["Mark a request done", "Marks a request done with this assistant's answer, or adds a note while it works."],
+      rig_queue_wait: ["Wait for my requests", "Waits for new requests addressed to this assistant, then returns them."],
       rig_artifact_read: ["Read a shared file", "Reads a file attached to a request."],
       rig_team: ["Show my team", "Shows the assistants on your team, each one's address for sending it a request, and which one leads."],
       rig_whoami: ["Show this connection", "Shows which assistant this connection is and which team it belongs to."],
@@ -1171,7 +1225,7 @@ describe("MCP Server", () => {
     };
     const local = await catalog();
     const external = await catalog({ seat: "cus-1-caller@team", access: { principal: "cus-1", owner: false, rigs: ["team"], roots: [], workspace: false,
-      external: { objects: { queue: ["create", "show", "list", "claim", "update"], team: ["list"], artifact: ["read"] } } } });
+      external: { objects: { queue: ["create", "show", "list", "claim", "update", "wait"], team: ["list"], artifact: ["read"] } } } });
     for (const [name, [title, sentence]] of Object.entries(plain)) {
       const own = local.get(name)!;
       // rig_whoami isn't offered to an external grant, and its plain text is true for every caller, so the local one shows it.
@@ -1321,7 +1375,7 @@ describe("MCP Server", () => {
 
     // Verify server is responsive
     const result = await mcpClient.listTools();
-    expect(result.tools.length).toBe(39);
+    expect(result.tools.length).toBe(40);
 
     // Clean disconnect
     await cleanup();
@@ -1335,7 +1389,7 @@ describe("MCP Server", () => {
     await client2.connect(ct2);
 
     const result2 = await client2.listTools();
-    expect(result2.tools.length).toBe(39);
+    expect(result2.tools.length).toBe(40);
 
     await client2.close();
     await server2.close();
@@ -1400,6 +1454,25 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it.each([
+    ["unknown resolution", 200, null, "unknown", false],
+    ["known invalid spec", 200, false, "not_resolvable", true],
+    ["HTTP client failure", 400, null, "unknown", true],
+    ["HTTP server failure", 500, null, "unknown", true],
+  ] as const)("rig_agent_validate preserves %s without mistaking uncertainty for failure", async (_case, status, valid, resolution, isError) => {
+    const data = { valid, resolution, errors: ["The source location is unavailable."] };
+    await setup({ postText: vi.fn(async () => ({ status, data })) });
+    try {
+      const result = await mcpClient.callTool({
+        name: "rig_agent_validate",
+        arguments: { yaml: 'name: wrapper\nversion: "1.0"\nwraps: { ref: "local:../base" }\nprofiles: {}\n' },
+      });
+      expect(Boolean(result.isError)).toBe(isError);
+      const content = result.content as Array<{ type: string; text: string }>;
+      expect(JSON.parse(content[0].text)).toEqual(data);
+    } finally { await cleanup(); }
+  });
+
   // T11: MCP tools URL-encode path parameters
   it("snapshot_create URL-encodes rigId in path", async () => {
     const postFn = vi.fn(async () => ({
@@ -1447,6 +1520,33 @@ describe("MCP Server", () => {
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed[0].nodeKind).toBe("agent");
     await cleanup();
+  });
+
+  // #5275: an assistant reading the kernel's seats sees what rig ps shows for a seat whose sign-in failed while the kernel's
+  // sign-in is unconfirmed: that failure and its fresh launch, not a recorded startup error that says to continue it.
+  it("rig_rig_nodes gives a kernel seat whose Claude sign-in failed only the fresh launch", async () => {
+    const seat = "queue-worker@kernel";
+    const recorded = "Claude is running but cannot continue until the user logs in.; The seat hasn't read its startup context. "
+      + "Continuing delivers the whole startup again, the refused turn included.; "
+      + `After resolving it in ${seat}, run: rig seat continue '${seat}'`;
+    const kernelStatus = (signedIn: boolean) => ({ status: 200, data: { kernel_state: "bootstrap_failed", agents: [{ session_name: seat, runtime: "claude-code" }],
+      ...(signedIn ? {} : { sign_in_unconfirmed: "Claude's sign-in wasn't confirmed: this daemon was started by a command Claude Code ran." }) } });
+    for (const signedIn of [false, true]) {
+      const getFn = vi.fn(async (path: string) => path.includes("/nodes") ? { status: 200, data: [{ rigId: "rig-k", rigName: "kernel", logicalId: "queue.worker",
+        canonicalSessionName: seat, runtime: "claude-code", needsAttention: true, startupStatus: "attention_required", latestError: recorded,
+        agentActivity: { state: "unknown", reason: "provider_auth_error", evidenceSource: "runtime_hook", rawEvent: "StopFailure",
+          rawSubtype: "authentication_failed", stale: false } }] }
+        : path === "/api/kernel/status" ? kernelStatus(signedIn) : { status: 200, data: {} });
+      await setup({ get: getFn });
+      const result = await mcpClient.callTool({ name: "rig_rig_nodes", arguments: { rigId: "rig-k" } });
+      const latestError = JSON.parse((result.content as Array<{ text: string }>)[0]!.text)[0].latestError as string;
+      if (signedIn) expect(latestError).toBe(recorded);
+      else {
+        expect(latestError).not.toContain(`rig seat continue '${seat}'`);
+        expect(latestError).toContain(`rig seat launch ${seat} --fresh --stop --reason "Claude sign-in"`);
+      }
+      await cleanup();
+    }
   });
 
   // T14: rig_send returns structured result
@@ -1789,8 +1889,8 @@ describe("MCP Server", () => {
     it("rig_queue_create sends humanAlert only when alert is set, so an MCP-only agent can still raise a sign-in", async () => {
       const postFn = vi.fn(async () => ({ status: 201, data: { qitemId: "qitem-1" } }));
       await setup({ post: postFn });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Sign in again?", alert: true } });
-      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-founder@external", body: "Which name?" } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Sign in again?", alert: true } });
+      await mcpClient.callTool({ name: "rig_queue_create", arguments: { destination: "human-owner@external", body: "Which name?" } });
       const bodies = postFn.mock.calls.map((call) => (call as unknown as [string, Record<string, unknown>])[1]);
       expect(bodies[0]).toMatchObject({ humanAlert: true });
       expect(bodies[1]).not.toHaveProperty("humanAlert");
@@ -2061,6 +2161,41 @@ describe("MCP host routing", () => {
     expect(result.isError).toBe(true);
     expect((result.structuredContent as { code?: string } | undefined)?.code).toBe("unknown_host");
     expect(local.get).not.toHaveBeenCalled();
+  });
+
+  it("uses the selected host's ceiling for a queue wait", async () => {
+    const settingsPath = "/api/config/daemon.queue_wait_max_seconds";
+    const itemPath = "/api/queue/qitem-remote-wait";
+    const local = mockClient({ get: vi.fn(async () => ({ status: 200, data: { value: 300 } })) });
+    const remote = remoteMock();
+    const getRemote = vi.fn(async path => {
+      if (path === settingsPath) return { status: 200, data: { value: 70 } };
+      if (path === itemPath) return { status: 200, data: { state: "done" } };
+      return { status: 200, data: [] };
+    });
+    remote.get = getRemote;
+    const options = {
+      clientFactory: () => remote,
+      hostRegistryLoader: () => registryOf({ id: "unipc", transport: "http", url: "http://127.0.0.1:17433" }),
+      hostBindingsLoader: () => noBindings,
+    };
+    const args = { host: "unipc", qitemId: "qitem-remote-wait" };
+    expect((await run(local, options, "rig_queue_show", { ...args, waitSeconds: 70 })).structuredContent).toMatchObject({ item: { state: "done" } });
+    expect(getRemote.mock.calls.filter(([path]) => path === settingsPath)).toHaveLength(1);
+    getRemote.mockClear();
+    const refused = await run(local, options, "rig_queue_show", { ...args, waitSeconds: 71 });
+    expect(refused.isError).toBe(true);
+    expect(refused.content).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("70") })]));
+    expect(getRemote.mock.calls.map(([path]) => path)).toEqual([settingsPath]);
+    expect(local.get).not.toHaveBeenCalled();
+  });
+
+  it("returns a daemon connection error when reading the queue wait ceiling fails", async () => {
+    const get = vi.fn(async (_path: string) => { throw new DaemonConnectionError("The fixture daemon is unreachable"); });
+    const result = await run(mockClient({ get }), {}, "rig_queue_show", { qitemId: "qitem-daemon-down", waitSeconds: 55 });
+    expect(result).toMatchObject({ isError: true,
+      structuredContent: { code: "daemon_unreachable", message: "The fixture daemon is unreachable" } });
+    expect(get.mock.calls).toEqual([["/api/config/daemon.queue_wait_max_seconds"]]);
   });
 
   it("an ssh host says MCP reaches http hosts only", async () => {

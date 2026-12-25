@@ -9,9 +9,6 @@ import { promisify } from "node:util";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { gatewayRoutes } from "../src/routes/gateway.js";
@@ -20,6 +17,8 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { browserBoundary } from "../src/middleware/browser-boundary.js";
 import { addHumanFragment, loadHumanRegistry } from "../src/domain/gateway/human-registry.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { expectSameBytes } from "./helpers/same-bytes.js";
 
 const run = promisify(execFile);
 const reference = readFileSync(new URL("../../../docs/reference/daemon-http-clients.md", import.meta.url), "utf8");
@@ -34,7 +33,7 @@ const boundaryClient = "const [base,paths]=process.argv.slice(1); const statuses
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), "client-people-reads-"));
   vi.stubEnv("OPENRIG_HOME", home);
-  const db = createDb(); migrate(db, ALL_MIGRATIONS);
+  const db = createAllMigrationsTestDb();
   const queue = new QueueRepository(db, new EventBus(db), { loadHumanRegistry: () => loadHumanRegistry(home), validateRig: () => true });
   const outbox = new OutboxHandler(db);
   const app = new Hono();
@@ -127,7 +126,7 @@ it("the documented separate-process client reads people, asks, FYIs, closure and
       deliveredAt: expect.any(String), deliveryReceipt: "slack-owner-notification-posted 1000.0001" }]);
     expect(JSON.stringify([result, slack])).not.toContain("vault://");
     expect(JSON.stringify([result, slack])).not.toContain("secretsRef");
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
     console.info("[client recipe]", JSON.stringify({ default: result.default, asks: result.asks.map((q: QueueItem) => q.qitemId),
       updates: result.updates.items.map((q: QueueItem) => q.qitemId).sort(), receiptsWithoutSlack: result.receipts.items.length,
       closed: "acknowledged", rigHistory: result.rigHistory.length, rigOutbox: result.messages.map((m: { outboxId: string }) => m.outboxId).sort(),
@@ -143,7 +142,7 @@ it("the documented read families retain the browser-origin boundary", async () =
     const statuses = await f.boundary(["/api/gateway/participants", "/api/queue/list?destinationSession=alex%40external",
       "/api/queue/open-human-updates?view=alex", "/api/queue/human-updates?view=alex", "/api/queue/outbox/list?rig=fixture"]);
     expect(statuses).toEqual([403, 403, 403, 403, 403]);
-    expect(f.db.serialize()).toEqual(before);
+    expectSameBytes(f.db.serialize(), before);
     console.info("[client boundary]", JSON.stringify({ statuses, readOnly: true }));
   } finally { await f.close(); }
 });

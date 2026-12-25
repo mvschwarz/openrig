@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import nodePath from "node:path";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
@@ -7,10 +6,10 @@ import {
   inspectSkillDirectory, reconcileSkillLoadout, resolveSkillLoadout,
   type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillRuntime,
 } from "./skill-catalog.js";
-import { parseSkillFrontmatter } from "./skill-discovery.js";
+import type { SkillRejection } from "./skill-discovery.js";
 import { readFootprintAnswer, type FootprintAnswer } from "./footprint-choice.js";
 import type { SettingsStore } from "./user-settings/settings-store.js";
-import { seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths, SEAT_SKILL_ROUTER_ID, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
+import { scanSeatSkills, seatSkillLocation, seatSkillPaths, writeSeatSkillCatalog, type SeatSkillPaths, resolveSeatSkillRouter, writeSeatSkillRouter, type SeatSkillRouter } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsReport, type SeatLaunchAdditionsReport } from "./seat-launch-additions.js";
 
 // OPR.0.7.0.13 (B) — the seat mode of `rig skill loadout`: inspect a seat's stored selection, or apply it and tell the
@@ -53,6 +52,9 @@ export interface SeatSkillInspection {
   seat: SeatRef;
   storage: string | null;
   skills: SeatSkill[];
+  /** Each SKILL.md in the seat's storage that OpenRig couldn't index, with the parser's own reason, as the files are now.
+   *  The files are unchanged, and the seat's harness may still load them itself. */
+  rejected: SkillRejection[];
   catalogDigest: string | null;
   occupant: string | null;
   /** The latest delivery attempt to the current occupant, if any. */
@@ -110,8 +112,10 @@ function recordOf(entry: OutboxEntry, occupant: string): SeatDeliveryRecord {
 /** This occupant's attempts, oldest first. */
 function attemptsFor(db: Database.Database, seat: SeatRef, occupant: string): SeatDeliveryRecord[] {
   const prefix = attemptPrefix(seat, occupant);
-  const rows = db.prepare(`SELECT outbox_id FROM outbox_entries WHERE substr(outbox_id, 1, ?) = ? ORDER BY ts_dispatched ASC, rowid ASC`)
-    .all(prefix.length, prefix) as Array<{ outbox_id: string }>;
+  // A range on the key reads only this occupant's rows through its unique index; substr() on the key scanned the whole
+  // outbox. The prefix ends in ":", so every id that starts with it sorts below the same prefix ending in ";".
+  const rows = db.prepare(`SELECT outbox_id FROM outbox_entries WHERE outbox_id >= ? AND outbox_id < ? ORDER BY ts_dispatched ASC, rowid ASC`)
+    .all(prefix, `${prefix.slice(0, -1)};`) as Array<{ outbox_id: string }>;
   const outbox = new OutboxHandler(db);
   return rows.map((row) => outbox.getById(row.outbox_id)).filter((e): e is OutboxEntry => e !== null).map((e) => recordOf(e, occupant));
 }
@@ -121,32 +125,19 @@ export function recoverSeatSkillAttempts(db: Database.Database): number {
   return new OutboxHandler(db).reconcileAbandonedSending(SEAT_SKILL_ATTEMPT_PREFIX);
 }
 
-function listSkills(paths: SeatSkillPaths): SeatSkill[] {
-  let ids: string[] = [];
-  // As in the catalog: only OpenRig's own generated router is left out; anything else under that name is listed.
-  const routerGenerated = resolveSeatSkillRouter(paths).written;
-  try { ids = fs.readdirSync(paths.skillsRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && !(e.name === SEAT_SKILL_ROUTER_ID && routerGenerated)).map((e) => e.name).sort(); } catch {}
-  const out: SeatSkill[] = [];
-  for (const id of ids) {
-    const file = nodePath.join(paths.skillsRoot, id, "SKILL.md");
-    try {
-      const parsed = parseSkillFrontmatter(fs.readFileSync(file, "utf8"));
-      if (parsed.ok) out.push({ id: String(parsed.frontmatter.name), trigger: String(parsed.frontmatter.description).replace(/\s+/g, " ").trim(), path: file });
-    } catch {}
-  }
-  return out;
-}
-
 /** What a seat has on disk, and what its current occupant was last sent. Reads only. */
 export function inspectSeatSkills(seat: SeatRef, occupant: string | null, db?: Database.Database,
   bootstrapLine: SeatSkillInspection["bootstrapLine"] = null): SeatSkillInspection {
   const paths = pathsOf(seat);
   const exists = fs.existsSync(paths.root);
   const digest = (() => { try { return createHash("sha256").update(fs.readFileSync(paths.catalogPath)).digest("hex"); } catch { return null; } })();
+  // The same scan the catalog is built from, so the two agree on what was indexed and why the rest wasn't.
+  const scan = exists ? scanSeatSkills(paths) : { skills: [], rejected: [] };
   return {
     seat,
     storage: exists ? paths.root : null,
-    skills: exists ? listSkills(paths) : [],
+    skills: scan.skills.map((skill) => ({ id: skill.id, trigger: skill.description, path: skill.file })),
+    rejected: scan.rejected,
     router: exists ? resolveSeatSkillRouter(paths) : null,
     bootstrapLine,
     launchAdditions: seat.runtime === "claude-code" ? seatLaunchAdditionsReport(paths) : null,

@@ -1,10 +1,9 @@
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
-import { migrate } from "../src/db/migrate.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { QueueTransferActivation } from "../src/domain/queue-transfer-activation.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
@@ -17,14 +16,15 @@ import { QueueTransitionLog } from "../src/domain/queue-transition-log.js";
 import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
+import { REPLY_TO_CHOICE_ACTOR } from "../src/domain/reply-to-choice.js";
+import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 let source: Database.Database;
 let db: Database.Database;
 let service: QueueTransferActivation;
 beforeEach(() => {
-  source = new Database(":memory:");
-  db = new Database(":memory:");
-  for (const store of [source, db]) migrate(store, ALL_MIGRATIONS);
+  source = cloneAllMigrationsTestDb();
+  db = cloneAllMigrationsTestDb();
   source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
   db.exec("INSERT INTO self_host_identity VALUES (1, 'target', 'minted', 'reconciled')");
   service = new QueueTransferActivation(new QueueRepository(db, new EventBus(db)));
@@ -121,10 +121,20 @@ it("preserves optional writer runtimes in both live and archived v2 history", ()
            (49, 'qitem-a', '1b', 'in-progress', 'a@old', '3', 'claude-code');
   `);
   service.activate(input);
-  const imported = new QueueTransitionLog(db).listForQitem("qitem-a").filter(row => row.importedFrom);
+  const log = new QueueTransitionLog(db);
+  const history = log.listForQitem("qitem-a");
+  const imported = history.filter(row => row.importedFrom);
   expect(imported.map(row => row.writerRuntime)).toEqual([undefined, "claude-code", "codex"]);
   expect(imported[0]).not.toHaveProperty("writerRuntime");
   expect(imported.every(row => row.actorSession === "a@old")).toBe(true);
+  expect(imported.map(row => row.importedFrom)).toEqual([48, 49, 50].map(transitionId => ({
+    hostId: "origin", mintedAt: "minted", transitionId,
+  })));
+
+  archiveAgedTerminalTransitions(db, { nowIso: "2099-01-01T00:00:00.000Z" });
+  expect(db.prepare("SELECT transition_id FROM queue_transitions WHERE qitem_id = ?").all("qitem-a")).toEqual([]);
+  const local = log.append({ qitemId: "qitem-a", state: "done", actorSession: "local@old" });
+  expect(log.listForQitem("qitem-a")).toEqual([...history, local]);
 });
 
 it.each([false, true])("keeps source timer evidence as history without a local timer (fired=%s)", fired => {
@@ -202,3 +212,40 @@ it.each(["queue_transitions", "queue_transition_wakes", "mission_control_actions
   expect(replayTransfer(db, result)).toMatchObject({ restore: "incomplete", missingHistory: ["qitem-a"] });
   expect(db.prepare(`SELECT 1 FROM ${table}${where}`).get()).toBeUndefined();
 });
+
+// A queue transfer renumbers a row's transitions, so a delivery record can't depend on a transition number: whether a record counts for a
+// retry is decided from the order of the history, and the same on both hosts however each numbers it.
+{
+  const record = (successor: string, over: Record<string, unknown> = {}) => "cross-host-handoff-kept " + JSON.stringify({ toSession: "dev@rig-b", hostId: "vps-b", successor, late: false, receiver: "entry:vps-b", ...over });
+  const row = (id: number, actor: string, note: string | null, provenance: string | null = null, ts: number = id) => `(${id}, 'qitem-a', '${ts}', 'canceled', '${actor}', ${note === null ? "NULL" : `'${note}'`}, ${provenance === null ? "NULL" : `'${provenance}'`})`;
+  const history = (...rows: string[]) => `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note, identity_provenance) VALUES ${rows.join(", ")};`;
+  const counted = (store: Database.Database) => {
+    const repo = new QueueRepository(store, new EventBus(store));
+    return repo.keptHandoffRecords(repo.getById("qitem-a")!).map((r) => r.successorId);
+  };
+  const FALLBACK = "system:queue-fallback";
+  const DAEMON = REPLY_TO_CHOICE_ACTOR;
+  const CASES: Array<[string, string, string[]]> = [
+    ["a record with no redirect counts", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1"))), ["qitem-xh-1"]],
+    ["a redirect after a record ends it", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1")), row(12, FALLBACK, null)), []],
+    ["a record after a redirect, from a forward that began before it, doesn't count", history(row(10, "a@old", null), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-2", { late: true }))), []],
+    ["a record written after a redirect, by a forward that began after it, counts", history(row(10, "a@old", null), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-3"))), ["qitem-xh-3"]],
+    ["a redirect after a record, though its time is earlier (a clock that stepped back), still ends it", history(row(10, "a@old", null), row(11, DAEMON, record("qitem-xh-1"), null, 50), row(12, FALLBACK, null, null, 20)), []],
+    ["a record after a redirect, though its time is earlier, is still after it", history(row(10, "a@old", null), row(11, FALLBACK, null, null, 50), row(12, DAEMON, record("qitem-xh-3"), null, 20)), ["qitem-xh-3"]],
+    ["records either side of a redirect: only the one after counts", history(row(10, DAEMON, record("qitem-xh-1")), row(11, FALLBACK, null), row(12, DAEMON, record("qitem-xh-3"))), ["qitem-xh-3"]],
+  ];
+
+  it.each(CASES)("%s: the same on the source host and, whatever the target's numbering, on the host it is transferred to", (_name, rows, expected) => {
+    // The target already has transitions, so every imported one is renumbered.
+    db.exec(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body) VALUES ('qitem-z', '1', '1', 'z@old', 'z@old', 'done', 'other');
+      INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session) VALUES (900, 'qitem-z', '1', 'done', 'z@old'), (901, 'qitem-z', '2', 'done', 'z@old'), (902, 'qitem-z', '3', 'done', 'z@old');`);
+    const input = stage("canceled", false, rows);
+    service.activate(input);
+    const sourceIds = (source.prepare("SELECT transition_id AS id FROM queue_transitions WHERE qitem_id = 'qitem-a' ORDER BY transition_id").all() as Array<{ id: number }>).map((r) => r.id);
+    const targetIds = (db.prepare("SELECT transition_id AS id FROM queue_transitions WHERE qitem_id = 'qitem-a' ORDER BY transition_id").all() as Array<{ id: number }>).map((r) => r.id);
+    expect(targetIds.length).toBeGreaterThanOrEqual(sourceIds.length);
+    expect(targetIds.every((id) => !sourceIds.includes(id))).toBe(true);
+    expect(counted(source)).toEqual(expected);
+    expect(counted(db)).toEqual(expected);
+  });
+}

@@ -18,6 +18,15 @@ import { USAGE_HOSTS_VIEW_WAIT_MS } from "../../tui/src/daemon-client.js";
 
 const NOW = "2026-10-13T23:30:00.000Z";
 
+// Injected deadlines, a tenth of the shipped ones: the client's 5 s default wait, the hub's 5 s read timeout and its 15 s
+// view deadline. The cases below keep each ordering the shipped values have (a slow read outlasts the client's default but
+// fits the hub's read timeout; the view deadline falls between two rounds of reads); the shipped values stay pinned in
+// "the bounds chain" at the end.
+const CLIENT_DEFAULT_MS = 500;
+const READ_TIMEOUT_MS = 1_000;
+const VIEW_DEADLINE_MS = 1_500;
+const SLOW_READ_MS = 450;
+
 function deps(url: string): StatusDeps {
   const port = Number(new URL(url).port);
   const lifecycleDeps = {
@@ -26,7 +35,7 @@ function deps(url: string): StatusDeps {
     writeFile: vi.fn(), removeFile: vi.fn(), exists: vi.fn((p: string) => p === STATE_FILE), mkdirp: vi.fn(),
     openForAppend: vi.fn(() => 3), isProcessAlive: vi.fn(() => true),
   } as unknown as LifecycleDeps;
-  return { lifecycleDeps, clientFactory: (u) => new DaemonClient(u) };
+  return { lifecycleDeps, clientFactory: (u) => new DaemonClient(u, { timeoutMs: CLIENT_DEFAULT_MS }) };
 }
 
 async function run(args: string[], hub: UsageHost): Promise<{ out: string; err: string; exitCode: number | undefined }> {
@@ -93,16 +102,16 @@ describe("rig provider status --all-hosts", () => {
     expect(out).toContain("codex  account acct-d · bucket codex · dev@example.com · team · seats configured on 2 seats");
   });
 
-  it("waits for a view that takes the daemon longer than 5 s: a switched-off host answering its status and settings after 4.5 s each", async () => {
-    const slow = await host("slow", { usageWindows: false, slowReadMs: 4_500 });
-    const hub = await host("hub", { registry: [slow.entry()] });
+  it("waits for a view that takes the daemon longer than the client's default wait: a switched-off host answering its status and settings after 450 ms each", async () => {
+    const slow = await host("slow", { usageWindows: false, slowReadMs: SLOW_READ_MS });
+    const hub = await host("hub", { registry: [slow.entry()], routes: { usageAcrossHosts: { now: () => NOW, readTimeoutMs: READ_TIMEOUT_MS } } });
     const started = Date.now();
     const got = await run(["status", "--all-hosts"], hub);
-    expect(Date.now() - started).toBeGreaterThan(5_000);
+    expect(Date.now() - started).toBeGreaterThan(CLIENT_DEFAULT_MS);
     expect([got.exitCode, got.err]).toEqual([undefined, ""]);
     expect(got.out).toContain("  slow  answered · usage off: usage windows are off on this host (provider.usage_windows = false)");
     expect(slow.requests.map((r) => r.path)).toEqual(["/api/provider/status", "/api/config?view=browser"]);
-  }, 20_000);
+  }, 10_000);
 
   it("--json prints the served body", async () => {
     const a = await host("a");
@@ -173,12 +182,12 @@ describe("rig provider status --all-hosts", () => {
     expect(a.codexReads).toBe(2);
   });
 
-  it("--refresh: a host whose Codex read takes longer than the 5 s read class still answers, and its new reading prints", async () => {
-    const a = await host("a", { codex: { delayMs: 6_000, secondaryUsed: 85 } });
+  it("--refresh: a host whose Codex read takes longer than the client's default wait still answers, and its new reading prints", async () => {
+    const a = await host("a", { codex: { delayMs: 600, secondaryUsed: 85 } });
     const hub = await host("hub", { registry: [a.entry()] });
     const started = Date.now();
     const got = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], hub);
-    expect(Date.now() - started).toBeGreaterThan(5_000);
+    expect(Date.now() - started).toBeGreaterThan(CLIENT_DEFAULT_MS);
     expect([got.exitCode, got.err]).toEqual([undefined, ""]);
     expect(got.out).toContain("  a  answered · usage windows served");
     expect(got.out).toContain("    refresh from here (codex) answered at ");
@@ -186,6 +195,23 @@ describe("rig provider status --all-hosts", () => {
     const onA = lines.findIndex((l) => l.startsWith("    on a (read "));
     expect(lines.slice(onA + 1, onA + 5).some((l) => l.includes("weekly (secondary)  15% left"))).toBe(true);
     expect(a.codexReads).toBe(1);
+  }, 10_000);
+
+  it("--refresh: the hub bounds a refresh leg by the provider's refresh deadline, not by the ordinary read timeout", async () => {
+    // The read timeout (the 5 s class) and the refresh deadline (50 s for Codex) are injected apart: the host answers after
+    // 600 ms, past the 200 ms deadline in the first run and inside the 5 s deadline in the second. A hub that bounded the
+    // leg by the read timeout (5 s unless injected) would answer the first run too, and the timeout line would never print.
+    const a = await host("a", { codex: { delayMs: 600, secondaryUsed: 85 } });
+    const tight = await host("tight", { registry: [a.entry()],
+      routes: { usageAcrossHosts: { now: () => NOW, refreshDeadlineMs: { codex: 200 } } } });
+    const late = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], tight);
+    expect(late.exitCode).toBe(1);
+    expect(late.err).toContain("refresh codex on a failed: timeout (no answer within 200 ms;");
+    const roomy = await host("roomy", { registry: [a.entry()],
+      routes: { usageAcrossHosts: { now: () => NOW, refreshDeadlineMs: { codex: 5_000 } } } });
+    const answered = await run(["status", "--all-hosts", "--refresh", "--provider", "codex"], roomy);
+    expect([answered.exitCode, answered.err]).toEqual([undefined, ""]);
+    expect(answered.out).toContain("    refresh from here (codex) answered at ");
   }, 20_000);
 
   it("--refresh: a host where Claude doesn't apply is a note under a bare --refresh, a failure when named", async () => {
@@ -217,11 +243,15 @@ describe("rig provider status --all-hosts", () => {
 });
 
 describe("round 2 through the CLI", () => {
-  // Nine registry entries for one host whose status and settings each answer after 4.5 s: four at a time, the view
-  // needs about 27 s, past the CLI's 20 s wait. The daemon answers at its 15 s deadline with what it has.
+  // Nine registry entries for one host whose status and settings each answer after 450 ms: four at a time, the view
+  // needs about 2.7 s, past the view's 1.5 s deadline, which falls between the first round of reads (0.9 s) and the second
+  // (1.8 s). The daemon answers at that deadline with what it has. Each read must succeed slowly, as described, rather than
+  // meet the hub's own read timeout: a read that times out frees its slot early and lets a fifth host finish inside the
+  // deadline. So the hub allows each read twice its delay.
   async function nineSlowEntries(): Promise<UsageHost> {
-    const slow = await host("slow", { usageWindows: false, slowReadMs: 4_500 });
-    return host("hub", { registry: Array.from({ length: 9 }, (_, i) => slow.entry({ id: `slow${i + 1}` } as never)) });
+    const slow = await host("slow", { usageWindows: false, slowReadMs: SLOW_READ_MS });
+    return host("hub", { registry: Array.from({ length: 9 }, (_, i) => slow.entry({ id: `slow${i + 1}` } as never)),
+      routes: { usageAcrossHosts: { now: () => NOW, readTimeoutMs: READ_TIMEOUT_MS, viewDeadlineMs: VIEW_DEADLINE_MS } } });
   }
 
   it("a registry larger than the view's deadline allows: a partial view naming the late hosts, exit 0", async () => {
@@ -229,26 +259,26 @@ describe("round 2 through the CLI", () => {
     const started = Date.now();
     const got = await run(["status", "--all-hosts"], hub);
     const took = Date.now() - started;
-    expect(took).toBeGreaterThan(14_000);
-    expect(took).toBeLessThan(20_000);
+    expect(took).toBeGreaterThan(VIEW_DEADLINE_MS - 100);
+    expect(took).toBeLessThan(VIEW_DEADLINE_MS + 3_000);
     expect([got.exitCode, got.err]).toEqual([undefined, ""]);
     for (const i of [1, 2, 3, 4]) expect(got.out).toContain(`  slow${i}  answered · usage off: usage windows are off on this host`);
     for (const i of [5, 6, 7, 8, 9]) {
-      expect(got.out).toContain(`  slow${i}  unreachable (not heard from within the view's 15 s) · usage unavailable: not heard from within the view's 15 s`);
+      expect(got.out).toContain(`  slow${i}  unreachable (not heard from within the view's ${VIEW_DEADLINE_MS / 1000} s) · usage unavailable: not heard from within the view's ${VIEW_DEADLINE_MS / 1000} s`);
     }
-  }, 40_000);
+  }, 20_000);
 
   it("--refresh prints the view its own answer carries, with both providers' legs, partial in the same way", async () => {
     const hub = await nineSlowEntries();
     const got = await run(["status", "--all-hosts", "--refresh", "--json"], hub);
     expect(got.exitCode).toBe(1);
     const view = JSON.parse(got.out) as { hosts: Array<{ hostId: string; usageReason?: string }> };
-    expect(view.hosts.filter((h) => h.usageReason === "not heard from within the view's 15 s").map((h) => h.hostId))
+    expect(view.hosts.filter((h) => h.usageReason === `not heard from within the view's ${VIEW_DEADLINE_MS / 1000} s`).map((h) => h.hostId))
       .toEqual(["slow5", "slow6", "slow7", "slow8", "slow9"]);
     // Usage windows are off on the slow host, so each of its legs fails; one line per provider and host.
     for (const provider of ["codex", "claude"]) expect(got.err).toContain(`refresh ${provider} on slow9 failed: usage_windows_off (usage windows are off on this host)`);
     expect(hub.seen("/api/provider/usage/hosts")).toEqual([{ method: "POST", path: "/api/provider/usage/hosts/refresh" }]);
-  }, 40_000);
+  }, 20_000);
 
   it("a host serving a malformed window: that host unavailable with the reason, the rest printed", async () => {
     const good = await host("good");

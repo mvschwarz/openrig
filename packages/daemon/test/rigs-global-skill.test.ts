@@ -33,6 +33,21 @@ describe("the rigs skill installed globally", () => {
     }
   });
 
+  it("reads in parts that each fit Claude Code's Bash output limit and cover the whole file (issue #5462)", () => {
+    const skill = readFileSync(join(PACKAGED, "SKILL.md"), "utf8");
+    const lines = skill.split(/(?<=\n)/);
+    const command = skill.match(/read (?:it|the rest) in parts \(([\s\S]*?)\)\./)?.[1] ?? "";
+    let next = 1;
+    for (const [range, first, last] of command.matchAll(/'(\d+),(\d+|\$)p'/g)) {
+      expect(Number(first), `${range} starts where the previous part ended`).toBe(next);
+      const end = last === "$" ? lines.length : Number(last);
+      // Claude Code returns about 30,000 characters of Bash output inline; past that the agent gets a short preview.
+      expect(lines.slice(next - 1, end).join("").length, range).toBeLessThan(30_000);
+      next = end + 1;
+    }
+    expect(next, "the parts reach the end of the file").toBe(lines.length + 1);
+  });
+
   it("keeps the installer's whole procedure on demand, and the skill points to it (issue #3228)", () => {
     // This procedure used to sit in every seat's startup text (onboarding file 02). It moved here intact; seat startup keeps a pointer.
     const reference = readFileSync(join(PACKAGED, "references/installing-for-someone.md"), "utf8");
@@ -86,7 +101,6 @@ describe("the rigs skill installed globally", () => {
     vi.stubEnv("OPENRIG_HOME", root);
     vi.stubEnv("OPENRIG_NO_KERNEL", "1");
     vi.spyOn(os, "homedir").mockReturnValue(root);
-    vi.spyOn(PluginVendorService.prototype, "attemptAutoFetch").mockResolvedValue();
 
     const { db } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxFactory: async () => { throw new Error("inert fixture"); } });
     try {

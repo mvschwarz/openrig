@@ -163,9 +163,11 @@ export class RigSpecPreflight {
 
 import { RigSpecCodec } from "./rigspec-codec.js";
 import { RigSpecSchema, poolAdvisories } from "./rigspec-schema.js";
-import { resolveAgentRef, type AgentResolverFsOps, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
-import type { ResolutionContext, ResolutionResult } from "./profile-resolver.js";
+import { resolveAgentRef, type AgentResolverFsOps, type ResolvedAgentSpec, agentSpecAdvisoryWarnings } from "./agent-resolver.js";
+import { selectedPluginPaths, type ResolutionContext, type ResolutionResult, type ResolvedResources } from "./profile-resolver.js";
 import { withNodeConfigResolver } from "./profile-resolution-worker.js";
+import { selectedCorePluginDir } from "./claude-core-plugin-env.js";
+import { resolvePluginPath } from "./projection-planner.js";
 import { releaseScanCache } from "./skill-discovery.js";
 import { randomUUID } from "node:crypto";
 import { getOpenRigInstallCwdError, resolveAuthoredCwd, resolveLaunchCwd, type PlannedProjectRoots } from "./cwd-resolution.js";
@@ -268,7 +270,11 @@ export function permissionPolicyDiscoveryWarnings(
       if (!attachment) {
         warnings.push(`${logicalId}: permission_policy absent; launch_posture=floor`);
         // The absent line stays as ruled (5f37e40f); a separate line says what the seat launches with.
-        const teamDefault = absentPolicyTeamDefault(logicalId, member.runtime, kernel);
+        const newClaudeTeam = !kernel && preflightCtx.rigNameOverride === undefined
+          && member.runtime === "claude-code" && member.claudePermissions === undefined;
+        const teamDefault = newClaudeTeam
+          ? logicalId + ": new Claude team default selects native Auto (--permission-mode auto), unless the seat already has its own permission choice"
+          : absentPolicyTeamDefault(logicalId, member.runtime, kernel);
         if (teamDefault) warnings.push(teamDefault);
         continue;
       }
@@ -498,6 +504,11 @@ async function preflightMembers(
             warnings.push(`${pod.id}.${member.id}: managed Claude activity hooks cannot be delivered (${reason}); rig up continues without activity tracking for this seat`);
           }
         }
+        // A Claude seat whose profile doesn't select openrig-core launches without OpenRig's skills (NONFATAL). No
+        // session follows a materialize-only preflight, so there's no launch to warn about.
+        const noCore = preflightCtx.materializeOnly ? null
+          : missingCorePluginWarning(`${pod.id}.${member.id}`, member.profile, resolveResult, configResult.config.selectedResources);
+        if (noCore) warnings.push(noCore);
       }
 
       // Check runtime: a built-in, or a community harness whose preset is installed and usable.
@@ -566,6 +577,38 @@ function warnRigReach(label: string, permissions: CodexMemberPermissions | undef
     // Advisory only, as in the setter: a lookup that throws must not become a preflight error, nor read as covered.
     warnings.push(`${label}: rig read coverage for this seat's codex_permissions could not be checked. The launch continues with the permissions as written; run rig whoami inside the seat to check.`);
   }
+}
+
+const CORE_PLUGIN_ID = "openrig-core";
+
+/** OpenRig's operating skills reach a Claude Code seat only through the openrig-core plugin its profile selects (a Codex
+ *  seat gets them without one). A Claude seat whose profile selects no plugin by that name, and none at the copy under the
+ *  OpenRig home, is named with its agent spec file, its profile and the plugins line that selects it. The selection stays
+ *  as written: nothing is added to the seat. */
+function missingCorePluginWarning(label: string, profileName: string,
+  agent: { resolved: ResolvedAgentSpec; imports: ResolvedAgentSpec[] }, selected: ResolvedResources): string | null {
+  const isCore = (id: string, path: string) => id === CORE_PLUGIN_ID || selectedCorePluginDir([path]) !== undefined;
+  const paths = selectedPluginPaths(selected);
+  if (selected.plugins.some((plugin, at) => isCore(plugin.resource.id, paths[at]!))) return null;
+  // The name the profile can select it by: the spec's own resource, else an import's (qualified), else a new one to declare.
+  const declaredIn = (spec: ResolvedAgentSpec) => (spec.spec.resources.plugins ?? [])
+    .find((plugin) => isCore(plugin.id, resolvePluginPath(plugin.source.path, spec.sourcePath)));
+  const own = declaredIn(agent.resolved);
+  let name = own?.id;
+  for (const imported of own ? [] : agent.imports) {
+    const found = declaredIn(imported);
+    if (found) { name = `${imported.spec.name}:${found.id}`; break; }
+  }
+  // A wrapper spec adds to its stock spec's profile under adds.uses.
+  const wrapper = agent.resolved.wrapped !== undefined;
+  const profile = agent.resolved.spec.profiles[profileName];
+  const current = (wrapper ? profile?.adds?.plugins : profile?.uses.plugins) ?? [];
+  const line = `plugins: [${[...current, name ?? CORE_PLUGIN_ID].join(", ")}]`;
+  const declare = name ? ""
+    : `, and add this entry under resources.plugins: - { id: ${CORE_PLUGIN_ID}, source: { kind: local, path: "openrig-home:plugins/${CORE_PLUGIN_ID}" } }`;
+  return `${label}: this Claude Code seat starts without OpenRig's operating skills, because profile "${profileName}" in `
+    + `${nodePath.join(agent.resolved.sourcePath, "agent.yaml")} doesn't select the ${CORE_PLUGIN_ID} plugin. To add them, use this line `
+    + `for profiles.${profileName}.${wrapper ? "adds.uses" : "uses"}.plugins in that file: ${line}${declare}. The seat starts anyway.`;
 }
 
 /** A Codex login-shell lookup for each distinct declared seat environment, advisory only.

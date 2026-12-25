@@ -18,6 +18,7 @@ import {
   evaluateHealthDetectors,
   type HealthDetectorObservation,
 } from "../src/health-detectors-surface.js";
+import type { PassiveCeremony } from "../src/domain/health-projection.js";
 import { usageSamplesSchema } from "../src/db/migrations/062_usage_samples.js";
 import { UsageSamplesStore } from "../src/domain/usage-samples-store.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
@@ -200,6 +201,60 @@ describe("deterministic health detectors", () => {
       .toContain("product-outcome census unavailable, so no ratio is computed");
   });
 
+  describe("a passive ceremony assessment on a lineage with no recent activity", () => {
+    const scope = { type: "slice", projectId: "openrig", missionId: "release-0.5.10", sliceId: "S04" } as const;
+    const endedAt = "2026-09-04T11:00:00Z";
+    const quietAt = "2026-09-04T09:00:00Z"; // two hours before the read; the default freshness window is ten minutes
+    const established = (boundedAuthority: boolean): PassiveCeremony => ({
+      origin: "passive", stage: "needs-diagnosis", lineageId: "lineage-1", basis: "basis-1", transitionIds: [1, 2], context: [], workflowReceipts: [],
+      assessment: {
+        actor: "diagnoser@rig", at: quietAt, transitionId: 3, identityProvenance: null,
+        result: { basis: "basis-1", conclusion: "established", outcomes: [{ id: "outcome-1", observedAt: quietAt, evidenceRefs: ["outcome.md"] }],
+          boundedAuthority, boundary: "the release slice", evidenceRefs: ["outcome.md"], missingFacts: [] },
+      },
+      missingFacts: [],
+    });
+    const evaluate = (lastObservedAt: string, ceremony: PassiveCeremony, coordinationTransitions: number, fresh = true) => {
+      const evidence = queueEvidence({ sourceOrder: 0, transitionId: 1, observedAt: lastObservedAt });
+      const [record] = evaluateHealthDetectors([{
+        ...simpleSource(scope, evidence, "2026-09-04T00:00:00Z", endedAt),
+        source: boundedSource({ evidence: [evidence], startedAt: "2026-09-04T00:00:00Z", endedAt, fresh }),
+        lastObservedAt,
+        kind: "coordination-lineage", lineageId: "lineage-1", coordinationTransitions, productStateChanges: null,
+        boundedAuthority: false, reviewReturns: 0, candidateChanges: 1, newRiskClasses: 0, ceremony,
+      }]);
+      return record!;
+    };
+
+    it.each([
+      ["bounded authority", true, 30],
+      ["a ratio below the threshold", false, 4],
+    ])("clears an established assessment with %s, though the lineage is quiet", (_name, boundedAuthority, transitions) => {
+      const record = evaluate(quietAt, established(boundedAuthority), transitions);
+      expect(record.status).toBe("cleared");
+      expect(record.ceremony?.stage).toBe("cleared");
+    });
+
+    it.each([
+      ["a quiet lineage", quietAt, "indeterminate", "indeterminate"],
+      ["a lineage with recent activity", endedAt, "confirmed", "active"],
+    ])("an established assessment above the threshold is confirmed only with recent activity (%s)", (_name, lastObservedAt, stage, status) => {
+      const record = evaluate(lastObservedAt, established(false), 30);
+      expect([record.ceremony?.stage, record.status]).toEqual([stage, status]);
+    });
+
+    it.each([
+      ["bounded authority", true, 30],
+      ["a ratio below the threshold", false, 4],
+      ["a ratio above the threshold", false, 30],
+    ])("an established assessment with %s, read from a source that is not fresh, stays indeterminate and computes no ratio", (_name, boundedAuthority, transitions) => {
+      const record = evaluate(quietAt, established(boundedAuthority), transitions, false);
+      expect([record.ceremony?.stage, record.status]).toEqual(["indeterminate", "indeterminate"]);
+      expect(record.explanation).toContain("no ratio is computed");
+      expect(record.explanation).not.toMatch(/\d:1\)/);
+    });
+  });
+
   it("does not mistake signed quiescence breadth for ceremony amplification", () => {
     const subject = corpus.cases.signedQuiescence;
     const endedAt = "2026-09-04T05:20:58Z";
@@ -320,6 +375,17 @@ describe("deterministic health detectors", () => {
     expect(evaluateHealthDetectors([{ ...base, requiredAuthority: null }])).toEqual([]);
     expect(evaluateHealthDetectors([{ ...base, admissionState: "unavailable" }])).toEqual([]);
     expect(evaluateHealthDetectors([{ ...base, missionActive: false }])).toEqual([]);
+  });
+
+  it("offers no full-window reading when only Claude's compaction figure is known", () => {
+    const evidence = adaptContextUsageEvidence("seat-a", {
+      availability: "known", reason: null, source: "claude_statusline_json",
+      usedPercentage: null, remainingPercentage: null, compactionUsedPercentage: 99, contextWindowSize: null,
+      totalInputTokens: null, totalOutputTokens: null, currentUsage: null,
+      transcriptPath: null, sessionId: "session-a", sessionName: "seat-a@rig-a",
+      sampledAt: "2026-09-03T10:30:00Z", fresh: true,
+    }, 0);
+    expect(evidence).toMatchObject({ available: false, usedPercentage: null });
   });
 
   it("reports fresh pressure, a natural clear, and stale pressure honestly", () => {
@@ -546,6 +612,7 @@ describe("daemon health projection route", () => {
       const sampleAt = (offsetSeconds: number) => new Date(baseMs + offsetSeconds * 1000).toISOString();
       db.prepare("UPDATE occupant_tenures SET boot_at = ? WHERE node_id = ?")
         .run(sampleAt(-10), node.id);
+      const generation = setup.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
       const samples = new UsageSamplesStore(db);
       const writeUsage = (usedPercentage: number, offsetSeconds: number) => {
         const sampledAt = sampleAt(offsetSeconds);
@@ -553,15 +620,15 @@ describe("daemon health projection route", () => {
           node_id, session_id, session_name, availability, reason, source,
           used_percentage, remaining_percentage, context_window_size,
           total_input_tokens, total_output_tokens, current_usage,
-          transcript_path, sampled_at, updated_at
+          transcript_path, sampled_at, updated_at, occupant_generation
         ) VALUES (?, ?, ?, 'known', NULL, 'codex_token_count_jsonl', ?, ?, 250000,
-          205000, 5000, NULL, NULL, ?, ?)
+          205000, 5000, NULL, NULL, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
           used_percentage = excluded.used_percentage,
           remaining_percentage = excluded.remaining_percentage,
           sampled_at = excluded.sampled_at,
           updated_at = excluded.updated_at`)
-          .run(node.id, session.id, session.sessionName, usedPercentage, 100 - usedPercentage, sampledAt, sampledAt);
+          .run(node.id, session.id, session.sessionName, usedPercentage, 100 - usedPercentage, sampledAt, sampledAt, generation);
         samples.appendContextSample({
           nodeId: node.id,
           seatSession: session.sessionName,

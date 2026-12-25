@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getDaemonVersion } from "./daemon-version.js";
-import { keepsClosureTarget } from "./queue-erasure.js";
+import { keepsClosureTarget, scrubbedTransitionNote } from "./queue-erasure.js";
+import { REPLY_LINKED_NOTE_PREFIX, replyLinkedNoteSqlFor } from "./queue-transition-log.js";
 import { SelfHostIdentityStore } from "./seat-identity-store.js";
 import {
-  canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
+  canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
   QueueTransferError, sealQueueTransfer, type QueueTransferObject,
 } from "./queue-transfer-format.js";
 
@@ -28,6 +29,8 @@ export const QUEUE_TRANSFER_COLUMNS = {
     "relayed_answers",
     // 196: the shared roots the evidence_ref's writer may read, which limit what the Slack connector attaches from it
     "evidence_ref_roots",
+    // 239: the evidence the close itself named, and its writer's roots: the only file a network answer sends
+    "close_evidence_ref", "close_evidence_ref_roots",
   ],
   // 025:17–24, 067:15, 140:15, 076:11–12, 205. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14, 205.
   queue_transitions: ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session", "closure_reason",
@@ -37,7 +40,8 @@ export const QUEUE_TRANSFER_COLUMNS = {
   // 037:59–71, 065:18
   mission_control_actions: ["action_id", "action_verb", "qitem_id", "actor_session", "acted_at", "before_state_json",
     "after_state_json", "reason", "annotation", "notify_attempted", "notify_result", "audit_notes_json", "identity_provenance"],
-  // 155:17–19,22–26; 207 (#3269): an archive from before it reads as a NULL origin
+  // 155:17–19,22–26; 207 (#3269): an archive from before it reads as a NULL origin. 209's record_kind (#4345) isn't
+  // carried: a transferred marker's kind is unknown, which keeps the rule markers had before it.
   queue_erased_ids: ["qitem_id", "erased_at", "reason", "origin_host_id"],
   queue_erased_rigs: ["rig_id", "rig_name", "members_digest", "verified_at", "completed_at"],
 } as const;
@@ -123,6 +127,13 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       checkQueueTransferSize(bytes, maxBytes);
       return value;
     };
+    // Whether a history row is the reply-link note: 0 on a store old enough to lack a column that decides it, which has no such note.
+    // Worked out once for the export, not for each row.
+    const linkNoteSql = (table: string) => {
+      const lacking = missingColumns.get(table) ?? [];
+      return ["transition_note", "actor_session", "closure_reason"].some((field) => lacking.includes(field)) ? "0" : replyLinkedNoteSqlFor(db, table, table);
+    };
+    const linkNotes = { live: linkNoteSql("queue_transitions"), archived: linkNoteSql("queue_transitions_archive") };
     const collect = (sql: string, bind: unknown, table: string | ((row: SqlRow) => string), scrub?: (row: SqlRow) => void) => {
       const rows: QueueTransferObject[] = [];
       for (const row of statement(sql).iterate(bind)) {
@@ -135,6 +146,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const rows: ExportRow[] = [];
     const selectedIds = new Set<string>();
     const selectedRigs = new Set<string>();
+    const scrubbedIds: string[] = [];
     const tagScope = selection.kind === "mission" || selection.kind === "slice";
     for (const item of statement(`SELECT * FROM (SELECT ${projections.queue_items} FROM queue_items) WHERE ${predicate} ORDER BY qitem_id`).iterate(params)) {
       const id = item.qitem_id;
@@ -149,24 +161,36 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       }
       const scrubbed = item.content_erased_at !== null;
       if (scrubbed) {
+        scrubbedIds.push(id);
         item.body = "";
-        for (const key of ["summary", "resolution", "tags", "blocked_on", "chain_of_record", "evidence_ref", "evidence_ref_roots", "human_detail",
+        for (const key of ["summary", "resolution", "tags", "blocked_on", "chain_of_record", "evidence_ref", "evidence_ref_roots", "close_evidence_ref", "close_evidence_ref_roots", "human_detail",
           "human_questions", "human_answers", "delegated_decision", "last_nudge_input_box"]) item[key] = null;
         scrubClosureTarget(item);
       }
+      // Keep a row byte-equivalent to its export from before migration 239 when its close named no file, so a source updated
+      // while an archive is staged still finds that unchanged row current.
+      for (const key of ["close_evidence_ref", "close_evidence_ref_roots"]) if (item[key] === null) delete item[key];
       const row = read(item, "queue_items");
-      const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source
+      const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source,
+        ${linkNotes.live} AS link_note
         FROM queue_transitions WHERE qitem_id = @id
-        UNION ALL SELECT ${projections.queue_transitions_archive}, 'queue_transitions_archive' AS transfer_source
+        UNION ALL SELECT ${projections.queue_transitions_archive}, 'queue_transitions_archive' AS transfer_source,
+        ${linkNotes.archived} AS link_note
         FROM queue_transitions_archive WHERE qitem_id = @id ORDER BY ts, transition_id`, { id }, transition => {
           const table = String(transition.transfer_source);
           delete transition.transfer_source;
           return table;
         }, transition => {
+          const linkNote = transition.link_note === 1;
+          delete transition.link_note;
           // Keep old v2 rows byte-equivalent when there is no runtime evidence.
           if (transition.writer_runtime === null) delete transition.writer_runtime;
           if (scrubbed) {
-            transition.transition_note = null;
+            // As a scrub leaves it: a cross-host handoff's delivery record keeps its note (destination, host and successor id), a
+            // reply-link note keeps its fixed prefix so the destination still tells it from a close, and every other note goes.
+            transition.transition_note = scrubbedTransitionNote({ actorSession: String(transition.actor_session), identityProvenance: transition.identity_provenance as string | null | undefined,
+              closureReason: transition.closure_reason as string | null | undefined, transitionNote: transition.transition_note as string | null })
+              ?? (linkNote ? REPLY_LINKED_NOTE_PREFIX : null);
             transition.identity_principal = null;
             scrubClosureTarget(transition);
           }
@@ -180,14 +204,20 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       rows.push({ ...row, qitemId: id, transitions: history, wakeEvidence, missionControlActions });
     }
     const wholeHost = selection.kind === "host";
+    // The erased stage belonged to the source host. Keep its known marker there when the scrubbed row moves.
+    // Source verification applies the same filter, so an archive that includes this marker requires a fresh export.
+    const stageMarkerFilter = scrubbedIds.length > 0
+      && db.prepare("SELECT 1 FROM pragma_table_info('queue_erased_ids') WHERE name = 'record_kind'").get()
+      ? "AND NOT (record_kind IS 'staged-pull' AND qitem_id IN (SELECT value FROM json_each(@scrubbedIds)))" : "";
     const erasedIds = projections.queue_erased_ids === null ? [] : collect(`SELECT ${projections.queue_erased_ids} FROM queue_erased_ids
-      WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ORDER BY qitem_id`,
-    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]) }, "queue_erased_ids");
+      WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ${stageMarkerFilter} ORDER BY qitem_id`,
+    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]), scrubbedIds: JSON.stringify(scrubbedIds) }, "queue_erased_ids");
     const erasedRigPredicate = selection.kind === "rig" ? `rig_id IN ${scopeValues} OR rig_name IN ${scopeValues}`
       : `rig_name IN ${scopeValues}`;
     const erasedRigs = projections.queue_erased_rigs === null ? [] : collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs
       WHERE ${wholeHost ? "1" : erasedRigPredicate} ORDER BY rig_id`,
     { names: JSON.stringify(selection.kind === "rig" ? selected : [...selectedRigs]) }, "queue_erased_rigs");
+    const format = erasedIds.some(row => selectedIds.has(String(row.qitemId))) ? QUEUE_TRANSFER_SHARED_ID_FORMAT : QUEUE_TRANSFER_FORMAT;
     for (const receipt of erasedIds) selectedIds.add(String(receipt.qitemId));
     if (selection.kind === "qitems" && selectedIds.size > 0) {
       const missing = names.filter(name => !selectedIds.has(name));
@@ -196,7 +226,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const scope = { kind: selection.kind, rigs: selection.kind === "rig" ? names : [],
       missions: selection.kind === "mission" ? names : [], slices: selection.kind === "slice" ? names : [],
       qitemIds: [...selectedIds].sort(), includeClosed: true, selectionShownAt: createdAt };
-    return { format: QUEUE_TRANSFER_FORMAT, transferId: `xfer-${randomUUID()}`, createdAt,
+    return { format, transferId: `xfer-${randomUUID()}`, createdAt,
       origin: { hostId: host.hostId, mintedAt: host.mintedAt, openrigVersion: getDaemonVersion(), schemaMigration: migration?.name ?? null },
       scope, rows, erasedIds, erasedRigs };
   })();

@@ -278,8 +278,11 @@ cited here by number with the code that carries them):
   (`up.ts:314–317`). The daemon finds the rig by name, preferring unarchived
   rigs (`packages/daemon/src/routes/up.ts:223–226`), and restores from
   `selectRestoreUsable` (`routes/up.ts:106`), which prefers the newest
-  `auto-pre-down` or `auto-periodic` snapshot, then the newest other usable
-  one (`snapshot-repository.ts:75`).
+  snapshot of an automatic kind (`auto-pre-down`, `auto-periodic`,
+  `runtime-switch`, `fresh-launch` or `handover`), even when a manual one is
+  newer, then the newest other usable one (`snapshot-repository.ts:116-141`).
+  A manual `rig snapshot` therefore doesn't override an older automatic one;
+  `rig launch <rig> <seat> --snapshot-id <id>` names it.
 - `rig up <rig-name> --plan` is a read-only restore preview that never
   captures a snapshot (`routes/up.ts:127`).
 - If no usable snapshot exists, or the chosen one names an older occupant

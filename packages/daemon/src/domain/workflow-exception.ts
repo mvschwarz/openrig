@@ -27,6 +27,13 @@
 //
 // v1.3: CLASSIFICATION ≠ ROUTING. The maturity dial (workflow-exception-
 // router.ts) maps class → target; nothing here knows about destinations.
+//
+// Not a fourth class: a refused operation on a known instance (an abort,
+// route, resume, project or revision the daemon refused) is reported by
+// workflow-refusal-notice.ts on the
+// unmapped_failed route, tagged `exception:operation_refused`. It records a
+// refused request, not a detected state, so this set and the spec's routing
+// keys are unchanged.
 
 import type { WorkflowDeadlineVerdict, WorkflowStepDeadlineEvidence } from "./workflow-deadline.js";
 import type { WorkflowInstance } from "./workflow-types.js";
@@ -181,6 +188,12 @@ export function classifyGateTrip(view: GateTripView): WorkflowException | null {
     deadlineEvidence: null,
   };
 }
+
+/** The queue rows whose tag text could hold the tag `workflow-exception`: valid JSON writes a string verbatim or with
+ *  backslash escapes (`"workflow\u002dexception"`), so a row that spells it any other way holds a backslash. Readers
+ *  put this beside their exact json_each tests, which decide; it is migration 216's index condition, byte for byte,
+ *  because SQLite uses a partial index only when the query repeats its WHERE term. */
+export const WORKFLOW_EXCEPTION_TAG_ROWS = `(tags LIKE '%"workflow-exception"%' OR tags LIKE '%\\%')`;
 
 /** Tag prefixes: `workflow:`/`instance:` extend the SHIPPED stamp
  *  (workflow-runtime.ts / workflow-projector.ts already emit them);

@@ -25,6 +25,7 @@ import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { BACKGROUND_SHELL_GRACE_MINUTES } from "../queue-pickup.js";
 import { deliveryReachedSeat, historyRecordedAt, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
 import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
+import { blockerLoopLines, type ParkWakeDiagnosis } from "../parked-query.js";
 
 /** Structural view of the shipped SeatParkedDiagnosis (parked-query.ts). */
 export interface ParkedSeatDiagnosisView {
@@ -38,7 +39,8 @@ export interface ParkedSeatDiagnosisView {
   };
   obligations: {
     items: Array<{ qitemId: string; state: string; summary: string | null }>;
-    held: Array<{ qitemId: string; healthy: boolean }>;
+    /** `wake.blockerLoop` (#4712): the row's blocker waits in a loop of rows blocked on each other. */
+    held: Array<{ qitemId: string; healthy: boolean; blockedOn?: string | null; wake?: ParkWakeDiagnosis | null }>;
   };
 }
 
@@ -74,6 +76,9 @@ export interface ParkedOwnerConsumerDeps {
     listTransitions: (qitemId: string) => RowTransitionView[];
     /** Best-effort state-preserving attempt note. Failure is not a transport refusal. */
     appendNote: (qitemId: string, note: string) => { ok: boolean };
+    /** Several notes on one row, written together and only while the row is live; returns how many were written. A row
+     *  closing thousands of episodes reads its long history once instead of once per note. Without it, appendNote per note. */
+    appendNotes?: (qitemId: string, notes: string[]) => number;
     /** Lands a failed wake in the ladder's native vocabulary (last_nudge_result). */
     recordNudgeResult: (qitemId: string, result: string) => void;
     /** FRESH open-obligation ids for a seat at the send boundary (B1 recheck). */
@@ -83,11 +88,17 @@ export interface ParkedOwnerConsumerDeps {
     /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
+    /** #4502: the seat's rows inside the dispatch window of an active seat pool whose model the seat is: the pool acts on
+     *  them, so they are left out of the reminder. Without it, or when it throws, every row counts. */
+    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
   /** The same enforcer's owed turn-boundary/restore/audit state, not an idle-time inference. */
   hasPendingPostCompactStage?: (sessionName: string) => boolean;
+  /** The seat's agent is signed out of its provider (provider_auth_error, nothing newer since): a reminder typed now only
+   *  fails at once. Only a positive result holds it; absent or unreadable reminds as before. */
+  seatSignedOut?: (sessionName: string) => boolean;
   /** Existing bound-terminal authority; only a positive result excludes automated reminders. */
   isTerminalSeat?: (sessionName: string) => boolean;
   /** The seat's typing guard is at queue-only (#3076): a person types there, so nothing is typed; its open rows already
@@ -173,6 +184,13 @@ export function parkedOwnerSpecYaml(rigName: string, priorSpecYaml?: string | nu
 
 // ── The row-note contract (stable prefixes; parsed here and queried by the S01
 //    ladder arm via the NUDGE_FAIL prefix on last_nudge_result) ──
+/** #4712: the reminder names each held row whose blocker waits in a loop, and how to break it. */
+function loopNote(held: ParkedSeatDiagnosisView["obligations"]["held"]): string {
+  const lines = blockerLoopLines(held.map((h) => ({ qitemId: h.qitemId, blockedOn: h.blockedOn, wake: h.wake ?? null })));
+  return lines.length === 0 ? ""
+    : `${lines.join(" ")} Close one row in the loop, or re-park it (rig queue block <id> --on <the work it waits for>). `;
+}
+
 export const RESERVE_PREFIX = "parked-owner wake reserved:";
 export const CLOSE_PREFIX = "parked-owner episode closed:";
 export const REFUSED_PREFIX = "parked-owner wake delivery refused:";
@@ -253,27 +271,46 @@ function changedSince(listTransitions: (qitemId: string) => RowTransitionView[],
 /** Every open reserve key on a row, across all obligation-set hashes — the set a
  *  not-parked observation must close. */
 function openKeysOnRow(transitions: RowTransitionView[]): string[] {
+  // One pass over the row, newest first. A row a seat holds for a long time collects a reserve per reminder, and
+  // its history can run to thousands of open keys: a list lookup per key made this quadratic in them.
   const closed = new Set<string>();
-  const open: string[] = [];
+  const open = new Set<string>();
   for (let i = transitions.length - 1; i >= 0; i--) {
     const note = transitions[i]!.transitionNote ?? "";
     const key = keyOfNote(note);
     if (!key) continue;
     if (note.startsWith(CLOSE_PREFIX)) closed.add(key);
-    else if (note.startsWith(RESERVE_PREFIX) && !closed.has(key) && !open.includes(key)) open.push(key);
+    else if (note.startsWith(RESERVE_PREFIX) && !closed.has(key)) open.add(key);
   }
-  return open;
+  return [...open];
+}
+
+/** Each open key's oldest refusal and oldest reserve, read in one pass over the row rather than one per key. */
+function openRefusalEpisodes(transitions: RowTransitionView[]):
+  Array<{ key: string; ids: string[]; refusedAt: string; note: string; reserve: RowTransitionView | undefined }> {
+  const open = openKeysOnRow(transitions);
+  if (open.length === 0) return [];
+  const firstRefusal = new Map<string, RowTransitionView>();
+  const firstReserve = new Map<string, RowTransitionView>();
+  for (const t of transitions) {
+    const note = t.transitionNote;
+    const first = note?.startsWith(REFUSED_PREFIX) ? firstRefusal : note?.startsWith(RESERVE_PREFIX) ? firstReserve : null;
+    if (!first) continue;
+    const key = keyOfNote(note!);
+    if (key && !first.has(key)) first.set(key, t);
+  }
+  return open.flatMap(key => {
+    const refusal = firstRefusal.get(key);
+    if (!refusal) return [];
+    const reserve = firstReserve.get(key);
+    const ids = reserve?.transitionNote?.split("; obligations ")[1]?.split(",") ?? [];
+    return [{ key, ids, refusedAt: refusal.ts, note: refusal.transitionNote ?? "", reserve }];
+  });
 }
 
 /** Open positive refusals and the exact obligation set reserved before delivery. */
 export function openPromptRefusals(transitions: RowTransitionView[]): Array<{ key: string; ids: string[]; refusedAt: string; note: string }> {
-  return openKeysOnRow(transitions).flatMap(key => {
-    const refusal = transitions.find(t => t.transitionNote?.startsWith(REFUSED_PREFIX) && keyOfNote(t.transitionNote) === key);
-    if (!refusal) return [];
-    const reserve = transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key);
-    const ids = reserve?.transitionNote?.split("; obligations ")[1]?.split(",") ?? [];
-    return [{ key, ids, refusedAt: refusal.ts, note: refusal.transitionNote ?? "" }];
-  });
+  return openRefusalEpisodes(transitions).map(({ reserve: _reserve, ...episode }) => episode);
 }
 
 export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Policy {
@@ -311,6 +348,9 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
           // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
           if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+          // An unresolved recipient before input is retried by this policy against a fresh occupant sample.
+          // Keep the failed attempt in history without handing its rows to failed-wake recovery.
+          if (n["deliveryInputPhase"] === "not_reached" && n["deliveryRecipientUnresolved"] === true) continue;
           try {
             const recorded = deps.rows.listTransitions(primary).some(t =>
               (t.transitionNote?.startsWith(REFUSED_PREFIX) || t.transitionNote?.startsWith(FAILED_PREFIX)) && keyOfNote(t.transitionNote!) === key);
@@ -439,11 +479,18 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               // The episode ends when the seat reads not-parked: close every open
               // reserve key on the seat's rows, durably, on this pass (bounded —
               // one close note per open key, never a write per clean scan).
+              const closed = new Set(closures);
+              const record = (key: string) => { if (!closed.has(key)) { closed.add(key); closures.push(key); } };
               for (const qitemId of knownRows) {
                 try {
-                  for (const key of openKeysOnRow(deps.rows.listTransitions(qitemId))) {
-                    if (deps.rows.appendNote(qitemId, `${CLOSE_PREFIX} ${key} (no longer observed parked)`).ok && !closures.includes(key)) closures.push(key);
+                  const keys = openKeysOnRow(deps.rows.listTransitions(qitemId));
+                  const note = (key: string) => `${CLOSE_PREFIX} ${key} (no longer observed parked)`;
+                  // A seat held for a long time closes thousands of keys on one row at once: one write for them all.
+                  if (deps.rows.appendNotes && keys.length > 1) {
+                    if (deps.rows.appendNotes(qitemId, keys.map(note)) === keys.length) keys.forEach(record);
+                    continue;
                   }
+                  for (const key of keys) if (deps.rows.appendNote(qitemId, note(key)).ok) record(key);
                 } catch { /* best-effort closure of old prompt-refusal records */ }
               }
               return undefined;
@@ -465,6 +512,15 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const niReason = seat.activity.needsInput.reason ?? "";
             if (/usage.?limit/i.test(niReason)) {
               skipped.push({ seat: seat.sessionName, why: "usage-limit-defer-s16" });
+              return undefined;
+            }
+
+            // A seat signed out of its provider can't read a reminder until someone signs it in, so none is typed. Unreserved, so
+            // the next pass after sign-in reminds it; the stuck sweep tells someone who can act that it waits for sign-in.
+            let signedOut = false;
+            try { signedOut = deps.seatSignedOut?.(seat.sessionName) === true; } catch { /* not knowing reminds as before */ }
+            if (signedOut) {
+              skipped.push({ seat: seat.sessionName, why: "signed-out-awaiting-sign-in" });
               return undefined;
             }
 
@@ -500,15 +556,29 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const stillOpen = ids.filter((id) => fresh.has(id));
             const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
-            const namedIds = stillOpen.filter((id) => !owned.has(id));
+            // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window.
+            let pooled: ReadonlySet<string> = new Set();
+            try {
+              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
+            } catch { /* a window that can't be read leaves every row in the reminder */ }
+            const namedIds = stillOpen.filter((id) => !owned.has(id) && !pooled.has(id));
             if (namedIds.length === 0) {
-              skipped.push({ seat: seat.sessionName, why: ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake" });
+              const why = stillOpen.some((id) => !owned.has(id) && pooled.has(id))
+                ? "pool-dispatch-window"
+                : ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake";
+              skipped.push({ seat: seat.sessionName, why });
               return undefined;
             }
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+            let generation: string | null;
+            try { generation = deps.occupantGeneration?.(seat.sessionName) ?? null; }
+            catch {
+              // A failed lookup is not an initially unknown occupant: defer this seat instead of sending unbound.
+              skipped.push({ seat: seat.sessionName, why: "occupant-generation-unreadable" });
+              return undefined;
+            }
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
@@ -529,8 +599,8 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               return undefined;
             }
             const reserve = [...transitions].reverse().find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && matches(keyOfNote(t.transitionNote) ?? ""));
-            const refused = openPromptRefusals(transitions).find(({ key }) => {
-              const prior = generationOf(transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key));
+            const refused = openRefusalEpisodes(transitions).find(({ key, reserve: first }) => {
+              const prior = generationOf(first);
               return matches(key) && (generation === null || prior === null || prior === generation);
             });
             if (refused) {
@@ -622,6 +692,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
             const message =
               `${observation} ${namedIds.length} open ` +
               `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
+              loopNote(seat.obligations.held.filter((h) => namedIds.includes(h.qitemId))) +
               `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
               `If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first ` +
               `(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with ` +
@@ -636,7 +707,7 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
                 (newSinceLastWake.length > 0 ? `, new since then: ${newSinceLastWake.join(", ")}` : "") + ".");
             return {
               action: "send",
-              target: { session: seat.sessionName },
+              target: { session: seat.sessionName, ...(generation === null ? {} : { occupantGeneration: generation }) },
               message,
               notes: {
                 episodeKey,

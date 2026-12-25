@@ -329,6 +329,21 @@ describe("Down CLI", () => {
     expect(exitCode).toBeUndefined();
   });
 
+  it("names retained skill files and gives all three possible reasons on one line", async () => {
+    const file = "/work/seat/skills/house-style/SKILL.md";
+    responseOverride = {
+      status: 200,
+      body: {
+        rigId: "rig-1", sessionsKilled: 1, snapshotId: null,
+        deleted: false, deleteBlocked: false, alreadyStopped: false, errors: [],
+        keptSkills: [file],
+      },
+    };
+    const { logs } = await captureLogs(() => makeCmd().parseAsync(["node", "rig", "down", "rig-1"]));
+    expect(logs).toContain("Kept 1 team skill file(s) in the seats' own storage (edited, not recorded as OpenRig's, or a saved copy whose source has changed or can't be read):");
+    expect(logs).toContain(`  ${file}`);
+  });
+
   it("names each edited OpenRig guidance block it kept", async () => {
     responseOverride = {
       status: 200,

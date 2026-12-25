@@ -669,6 +669,10 @@ export async function postRelayEnvelope(input: PostRelayEnvelopeInput): Promise<
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json; charset=utf-8",
+        // One connection per POST. A pooled keep-alive socket that the bridge closed (a bridge restart) is
+        // reused by Node 22.16's fetch, which then fails this non-idempotent POST with "other side closed"
+        // before it reaches the bridge, leaving the decision unsent until the next replay.
+        connection: "close",
       },
       body: bodyJson,
       redirect: "error",

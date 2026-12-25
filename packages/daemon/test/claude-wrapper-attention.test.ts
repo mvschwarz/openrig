@@ -117,6 +117,7 @@ describe("Claude wrapper manual attention recovery", () => {
     }]);
     expect((await f.verify(true)).ok).toBe(false);
     expect((await f.post()).status).toBe(422);
+    expect((await f.post()).status).toBe(422); // A stored unconfirmed verdict keeps the same startup proof gate.
     expect(f.startup()).toBe("attention_required");
     expect(f.sendVerify).not.toHaveBeenCalled();
   });
@@ -184,7 +185,7 @@ describe("Claude wrapper manual attention recovery", () => {
       expect(verdict).toMatchObject({ verdict: "tmux_unavailable", reason: "tmux_unavailable" });
       expect(result.body.detail).toContain("native process listing failed");
     } else {
-      expect(verdict?.verdict).toBe(valid ? "verified" : "mismatch");
+      expect(verdict?.verdict).toBe(valid ? "verified" : mode === "wrong token" || mode === "PID reused" ? "mismatch" : "unconfirmed");
     }
     if (valid) {
       expect(result.body.evidence.kind).toBe("pane_identity_reverified");
@@ -374,5 +375,44 @@ describe("Claude wrapper manual attention recovery", () => {
     await f.poll.reconcileAll();
     expect(f.store.getForNode(f.node.id)?.verdict).not.toBe("verified");
     expect(f.startup()).toBe("attention_required");
+  });
+});
+
+// A Windows npm Claude runs as Node with the package's cli.js, so its pane reads `node`. A launch that selected that Node and
+// script is checked by the native observer, as a wrapper is: only Node running that script, with the seat's conversation,
+// proves the seat. Node alone, another script, or an unreadable process table doesn't.
+describe("a Node-run Claude's pane identity", () => {
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const cli = "C:\\Users\\person\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js";
+  const pane = { pid: 100, ppid: 1, platform: "win32" as const, executableName: "pwsh.exe", executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    command: "pwsh.exe", startedAt: "2026-01-01T00:00:00.000Z" };
+  const claude = (script: string): NativeProcessRow => ({ pid: 101, ppid: 100, platform: "win32", executableName: "node.exe", executablePath: node,
+    command: `"${node}" "${script}" --permission-mode acceptEdits --session-id win-token --name worker@review197`, startedAt: "2026-01-01T00:00:01.000Z" });
+  const check = (f: ReturnType<typeof fixture>, launchedExecutable?: { path: string; isScript: boolean; script?: string }) =>
+    rebindAndVerifyPaneIdentity({ db: f.db, sessionRegistry: f.registry, tmux: f.tmux, nodeId: f.node.id, sessionName: f.name,
+      runtime: "claude-code", expectedResumeToken: "win-token", listProcesses: f.listProcesses, ...(launchedExecutable ? { launchedExecutable } : {}) });
+  const selected = { path: node, isScript: false, script: cli };
+  const withPane = (rows: () => Promise<NativeProcessRow[]>) => {
+    const f = fixture("win-token");
+    f.tmux.getPaneCommand.mockResolvedValue("node");
+    f.listProcesses.mockImplementation(rows);
+    return f;
+  };
+
+  it("is verified when Node runs the launch's selected script", async () => {
+    const result = await check(withPane(async () => [pane, claude(cli)]), selected);
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  });
+  it("isn't verified when Node runs another script", async () => {
+    const result = await check(withPane(async () => [pane, claude("C:\\work\\tools\\helper.js")]), selected);
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it("isn't verified by Node alone, with no Node and script selected for the launch", async () => {
+    const result = await check(withPane(async () => [pane, claude(cli)]), { path: node, isScript: false });
+    expect(result).toMatchObject({ ok: false, reason: "identity_unverified" });
+  });
+  it("reads as unavailable, not verified, when the process table can't be read", async () => {
+    const result = await check(withPane(async () => { throw new Error("process table unavailable"); }), selected);
+    expect(result).toMatchObject({ ok: false, reason: "tmux_unavailable" });
   });
 });

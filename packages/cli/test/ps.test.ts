@@ -482,6 +482,29 @@ describe("Ps CLI", () => {
     expect(output).toContain("dev-impl@test-rig");
   });
 
+  it("ps --nodes renders the seat's turn-results line", async () => {
+    psData = [
+      { rigId: "rig-1", name: "test-rig", nodeCount: 1, runningCount: 1, status: "running", uptime: "1m", latestSnapshot: null },
+    ];
+    nodesData["rig-1"] = [
+      {
+        rigId: "rig-1", rigName: "test-rig", logicalId: "dev.impl", podId: "pod-1", podNamespace: "dev",
+        canonicalSessionName: "dev-impl@test-rig", nodeKind: "agent", runtime: "pi",
+        sessionStatus: "running", startupStatus: "ready", restoreOutcome: "n-a",
+        tmuxAttachCommand: null, resumeCommand: null, latestError: null,
+        turnResults: { state: "failed", source: "pi-usage", observedAt: "2026-12-03T08:00:00.000Z",
+          episode: 1, counts: { failed: 1, succeeded: 0, stopped: 0 },
+          history: { sampled: 1, limit: 32, oldestAt: "2026-12-03T08:00:00.000Z" }, attempts: [],
+          failureNotices: { owed: 2, reasons: ["ambiguous escalation owner", "escalation owner unavailable"] } },
+      },
+    ];
+    const { logs } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A"]);
+    });
+    expect(logs.join("\n")).toContain("Turn results (dev-impl@test-rig): failed (pi-usage at 2026-12-03T08:00:00.000Z)");
+    expect(logs.join("\n")).toContain("2 failure notices owed (ambiguous escalation owner, escalation owner unavailable)");
+  });
+
   it("ps --nodes includes infrastructure nodes (compact shows session)", async () => {
     psData = [
       { rigId: "rig-1", name: "test-rig", nodeCount: 1, runningCount: 1, status: "running", uptime: "1m", latestSnapshot: null },
@@ -839,6 +862,38 @@ describe("Ps CLI", () => {
     });
 
     // C9a: --fields UX rejection alignment with --filter pattern.
+
+    it("ps exposes served keep-alive state in selective and compact node JSON", async () => {
+      const incident = { attempts: 3, exhausted: true, lastError: "private daemon detail", lastAttemptAt: "2026-12-20T00:00:00Z" };
+      psData = [{ rigId: "rig-1", name: "test-rig", status: "running" }];
+      nodesData = { "rig-1": [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident, sessionStatus: "exited" },
+        { logicalId: "older-daemon", sessionStatus: "running" },
+        { logicalId: "stopped", intentionallyStopped: true, keepAlive: true, sessionStatus: "exited" },
+      ] };
+      const selected = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json", "--fields", "logicalId,keepAlive,keepAliveIncident"]);
+      });
+      expect(selected.exitCode).toBeUndefined();
+      expect(JSON.parse(selected.logs.join(""))).toEqual({ entries: [
+        { logicalId: "recovering", keepAlive: true, keepAliveIncident: incident },
+        { logicalId: "older-daemon" },
+        { logicalId: "stopped", keepAlive: true },
+      ], totalNodes: 3, truncated: false });
+
+      const compact = await captureLogs(async () => {
+        await makeCmd().parseAsync(["node", "rig", "ps", "--nodes", "-A", "--json"]);
+      });
+      expect(compact.exitCode).toBeUndefined();
+      const entries = JSON.parse(compact.logs.join(""));
+      expect(entries[0].keepAlive).toBe(true);
+      expect(entries[0].keepAliveIncident).toEqual({ attempts: 3, exhausted: true, lastAttemptAt: incident.lastAttemptAt });
+      expect(compact.logs.join("")).not.toContain(incident.lastError);
+      expect(entries[1]).not.toHaveProperty("keepAlive");
+      expect(entries[1]).not.toHaveProperty("keepAliveIncident");
+      expect(entries[2].keepAlive).toBe(true);
+      expect(entries[2]).not.toHaveProperty("keepAliveIncident");
+    });
 
     it("ps --nodes --json --fields canonicalSessionName,activityState preserves the whole native object, null and omission", async () => {
       const working = { activity: "working", display: "working", needsInput: { count: 1, reason: "approval" }, decidedBy: "hook", seq: 7 };

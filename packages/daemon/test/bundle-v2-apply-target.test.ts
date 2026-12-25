@@ -9,9 +9,6 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type Database from "better-sqlite3";
-import { createDb } from "../src/db/connection.js";
-import { migrate } from "../src/db/migrate.js";
-import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { BootstrapOrchestrator } from "../src/domain/bootstrap-orchestrator.js";
 import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { RuntimeVerifier } from "../src/domain/runtime-verifier.js";
@@ -38,6 +35,7 @@ import * as preflight from "../src/domain/rigspec-preflight.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import type { FsOps } from "../src/domain/package-resolver.js";
 import { createTestApp } from "./helpers/test-app.js";
+import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const RIG_YAML = `
 version: "0.2"
@@ -124,8 +122,7 @@ describe("v2 bundle apply: launch root lifetime and --target", () => {
   let podInstantiator: { db: Database.Database; instantiate: ReturnType<typeof vi.fn> };
 
   beforeEach(async () => {
-    db = createDb();
-    migrate(db, ALL_MIGRATIONS);
+    db = createAllMigrationsTestDb();
     workDir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-lifetime-"));
     bundlePath = await buildV2Bundle(workDir);
     launches = [];

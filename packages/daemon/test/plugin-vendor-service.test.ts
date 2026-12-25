@@ -1,19 +1,12 @@
 // Test suite for plugin-primitive Phase 3a slice 3.2 Phase 2 — PluginVendorService
-// (vendoring + auto-fetch with 404-tolerant fallback).
+// (local vendoring and global skill projection).
 //
 // Per IMPL-PRD §2.5 + DESIGN.md §5.5 + orch-lead 2026-05-10:
 //   - vendored copy seeds an absent install; manifest version decides upgrades
-//   - auto-fetch tolerates 404 + falls back to vendored
-//   - repo (github.com/mvschwarz/openrig-plugins) currently empty (LICENSE only)
-//   - 5s network timeout per IMPL-PRD §2.5
-//   - silent fallback on any failure
 //
-// Service responsibilities (HG-2.3, HG-2.4, HG-2.5):
+// Service responsibilities (HG-2.3):
 //   1. ensureVendored(): copy from packages/daemon/assets/plugins/<name>/
 //      to ~/.openrig/plugins/<name>/ when absent or strictly newer
-//   2. attemptAutoFetch(): try fetch from github.com/mvschwarz/openrig-plugins;
-//      tolerate 404/network/timeout; log outcome; never throw
-//   3. ensureLatest(): orchestrates ensureVendored + attemptAutoFetch
 
 import { describe, it, expect, vi } from "vitest";
 import { readFileSync } from "node:fs";
@@ -52,12 +45,10 @@ const VENDORED_OPENRIG_CORE = {
 describe("PluginVendorService — vendoring (HG-2.3)", () => {
   it("ensureVendored copies vendored asset tree to user plugin dir on first launch", async () => {
     const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
     const svc = new PluginVendorService({
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient,
       logger: vi.fn(),
     });
 
@@ -86,7 +77,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -108,7 +98,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger,
     });
 
@@ -130,7 +119,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -155,12 +143,10 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       "/fixture/plugins/openrig-core/hooks/claude.json": oldHooks,
       "/fixture/plugins/openrig-core/hooks/scripts/activity-relay.cjs": "// installed old relay",
     });
-    const httpClient = vi.fn();
-    await new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/fixture/plugins", fs, httpClient }).ensureVendored("openrig-core");
+    await new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/fixture/plugins", fs }).ensureVendored("openrig-core");
     expect(fs._store["/fixture/plugins/openrig-core/hooks/claude.json"]).toBe(oldHooks);
     expect(fs._store["/fixture/plugins/openrig-core/hooks/scripts/activity-relay.cjs"]).toBe("// installed old relay");
     expect(fs.exists("/fixture/plugins/openrig-core/hooks/scripts/permission-stop-descriptor.cjs")).toBe(false);
-    expect(httpClient).not.toHaveBeenCalled();
   });
 
   it("upgrades an older installed plugin only when the bundled manifest version is newer", async () => {
@@ -177,7 +163,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -199,7 +184,7 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     const installedSkill = "/fixture/home/.openrig/plugins/openrig/skills/working-with-an-openrig-team/SKILL.md";
     const installedManifest = "/fixture/home/.openrig/plugins/openrig/.claude-plugin/plugin.json";
     const service = (fs: ReturnType<typeof mockFs>) => new PluginVendorService({ vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/fixture/home/.openrig/plugins", fs, httpClient: vi.fn(), logger: vi.fn() });
+      userPluginsDir: "/fixture/home/.openrig/plugins", fs, logger: vi.fn() });
 
     const older = mockFs({ ...bundled("0.7.13", "# released 0.7.13"), [installedManifest]: manifest("0.1.0"), [installedSkill]: "# installed 0.1.0" });
     await service(older).ensureVendored("openrig");
@@ -218,7 +203,7 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     const before = { ...unversioned._store };
     const logger = vi.fn();
     await new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/fixture/home/.openrig/plugins", fs: unversioned,
-      httpClient: vi.fn(), logger }).ensureVendored("openrig");
+      logger }).ensureVendored("openrig");
     expect(unversioned._store).toEqual(before);
     expect(unversioned.exists(installedManifest)).toBe(false);
     expect(unversioned.exists("/fixture/home/.openrig/plugins/openrig/.codex-plugin/plugin.json")).toBe(false);
@@ -242,7 +227,7 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     });
     const svc = new PluginVendorService({
       vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins",
-      fs, httpClient: vi.fn(),
+      fs,
     });
     await svc.ensureVendored("openrig-core");
     for (const rel of files) expect(fs._store[`${target}/${rel}`]).toBe(bundled[`${source}/${rel}`]);
@@ -261,7 +246,7 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       ...Object.fromEntries(manifests.map(rel => [target + "/" + rel, JSON.stringify({ name: "openrig-core", version: installed })])),
       ...Object.fromEntries(assets.map(rel => [target + "/" + rel, "previous implementation"])),
     });
-    const svc = new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins", fs, httpClient: vi.fn() });
+    const svc = new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins", fs });
     await svc.ensureVendored("openrig-core");
     const versions = manifests.map(rel => JSON.parse(fs._store[target + "/" + rel]!).version);
     expect(new Set(versions).size).toBe(1);
@@ -291,7 +276,7 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     });
     const svc = new PluginVendorService({
       vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins",
-      fs, httpClient: vi.fn(),
+      fs,
     });
     await svc.ensureVendored("openrig-core");
     for (const rel of files) expect(fs._store[`${target}/${rel}`]).toBe(bundled[`${source}/${rel}`]);
@@ -304,12 +289,86 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
     await expect(svc.ensureVendored("nonexistent-plugin")).resolves.not.toThrow();
     expect(fs._store["/home/test/.openrig/plugins/nonexistent-plugin/anything"]).toBeUndefined();
+  });
+
+  describe("skills.core_leave_out", () => {
+  const TARGET = "/home/test/.openrig/plugins/openrig-core";
+  const withMove = (fs: ReturnType<typeof mockFs>) => ({
+    ...fs,
+    rename: (from: string, to: string) => {
+      for (const k of Object.keys(fs._store)) {
+        if (k === from || k.startsWith(from + "/")) { fs._store[to + k.slice(from.length)] = fs._store[k]!; delete fs._store[k]; }
+      }
+    },
+  });
+  const service = (fs: ReturnType<typeof mockFs>, logger = vi.fn()) =>
+    new PluginVendorService({ vendoredAssetsDir: "/asset-root", userPluginsDir: "/home/test/.openrig/plugins", fs, logger });
+  const kept = (fs: ReturnType<typeof mockFs>) =>
+    Object.keys(fs._store).filter((k) => /^\/home\/test\/\.openrig\/backups\/managed-refresh\/[^/]+\/skills\//.test(k));
+
+  it("a fresh copy never writes a listed skill and copies everything else", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(Object.keys(fs._store).filter((k) => k.startsWith(`${TARGET}/skills/openrig-user`))).toEqual([]);
+    expect(fs._store[`${TARGET}/skills/openrig-skills/SKILL.md`]).toBe("# openrig-skills index");
+    expect(fs._store[`${TARGET}/hooks/claude.json`]).toBe('{"hooks":{}}');
+    expect(kept(fs)).toEqual([]);
+  });
+
+  it("a copy made before the list was set loses the skill at the next start, kept in backups; a later start changes nothing", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# openrig-user vendored");
+    const logger = vi.fn();
+    await service(fs, logger).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+    expect(kept(fs).map((k) => fs._store[k])).toEqual(["# openrig-user vendored"]);
+    expect(logger.mock.calls.flat().join("\n")).toMatch(/left out skill 'openrig-user' \(skills\.core_leave_out\)/);
+    const again = vi.fn();
+    await service(fs, again).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(kept(fs)).toHaveLength(1);
+    expect(again.mock.calls.flat().join("\n")).not.toMatch(/left out/);
+  });
+
+  it("an upgrade to a newer bundled version still leaves the listed skill out", async () => {
+    const fs = withMove(mockFs({
+      ...VENDORED_OPENRIG_CORE,
+      "/asset-root/openrig-core/.claude-plugin/plugin.json": '{"name":"openrig-core","version":"0.2.0"}',
+      "/asset-root/openrig-core/.codex-plugin/plugin.json": '{"name":"openrig-core","version":"0.2.0","description":"v"}',
+      [`${TARGET}/.claude-plugin/plugin.json`]: '{"name":"openrig-core","version":"0.1.0"}',
+      [`${TARGET}/skills/openrig-user/SKILL.md`]: "# openrig-user 0.1.0",
+    }));
+    await service(fs).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(JSON.parse(fs._store[`${TARGET}/.claude-plugin/plugin.json`]!).version).toBe("0.2.0");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+    expect(kept(fs).map((k) => fs._store[k])).toEqual(["# openrig-user 0.1.0"]);
+  });
+
+  it("only plain skill names act: anything else never moves a folder; spaces around a name are fine", async () => {
+    const fs = withMove(mockFs(VENDORED_OPENRIG_CORE));
+    await service(fs).ensureVendored("openrig-core");
+    await service(fs).ensureVendored("openrig-core", ["../hooks", "", "skills/openrig-skills", " openrig-user "]);
+    expect(fs._store[`${TARGET}/hooks/claude.json`]).toBe('{"hooks":{}}');
+    expect(fs._store[`${TARGET}/skills/openrig-skills/SKILL.md`]).toBe("# openrig-skills index");
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBeUndefined();
+  });
+
+  it("a folder with no version authority is not Core's to change, and without a move the skill stays and the log says so", async () => {
+    const foreign = withMove(mockFs({ [`${TARGET}/skills/openrig-user/SKILL.md`]: "# someone else's" }));
+    await service(foreign).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(foreign._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# someone else's");
+    const fs = mockFs(VENDORED_OPENRIG_CORE);
+    await service(fs).ensureVendored("openrig-core");
+    const logger = vi.fn();
+    await service(fs, logger).ensureVendored("openrig-core", ["openrig-user"]);
+    expect(fs._store[`${TARGET}/skills/openrig-user/SKILL.md`]).toBe("# openrig-user vendored");
+    expect(logger.mock.calls.flat().join("\n")).toMatch(/can't leave out openrig-user here/);
+  });
   });
 
   it("projects a plugin seed skill into both harness-global skill roots", async () => {
@@ -318,7 +377,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -344,7 +402,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger,
     });
 
@@ -368,7 +425,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -392,7 +448,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -408,7 +463,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
       vendoredAssetsDir: "/asset-root",
       userPluginsDir: "/home/test/.openrig/plugins",
       fs,
-      httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
       logger: vi.fn(),
     });
 
@@ -427,7 +481,6 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
     vendoredAssetsDir: "/asset-root",
     userPluginsDir: "/home/test/.openrig/plugins",
     fs,
-    httpClient: vi.fn().mockResolvedValue({ ok: false, status: 404 }),
     logger,
   });
 
@@ -467,175 +520,5 @@ describe("PluginVendorService — vendoring (HG-2.3)", () => {
 
   it("fails loudly when a skill folder to project is missing", () => {
     expect(() => service(mockFs()).ensureSkillDirGlobally(RIGS, "rigs", "0.6.7", ["/home/test/.claude/skills"])).toThrow(/'rigs' is missing at/);
-  });
-});
-
-describe("PluginVendorService — auto-fetch (HG-2.4 + HG-2.5)", () => {
-  it("attemptAutoFetch tolerates 404 silently — does not throw, falls back to vendored (HG-2.5)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const logger = vi.fn();
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger,
-    });
-
-    await expect(svc.attemptAutoFetch("openrig-core")).resolves.not.toThrow();
-    // Vendored copy still available (404-tolerant fallback contract)
-    expect(fs._store["/asset-root/openrig-core/.claude-plugin/plugin.json"]).toBeDefined();
-  });
-
-  it("attemptAutoFetch tolerates network errors silently (DNS / connection refused / etc.)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockRejectedValue(new Error("ENOTFOUND github.com"));
-    const logger = vi.fn();
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger,
-    });
-
-    await expect(svc.attemptAutoFetch("openrig-core")).resolves.not.toThrow();
-  });
-
-  it("attemptAutoFetch tolerates 5s timeout silently (slow network)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockImplementation(() => new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 100)));
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await expect(svc.attemptAutoFetch("openrig-core")).resolves.not.toThrow();
-  });
-
-  it("attemptAutoFetch logs outcome (success or fallback) for operator observability", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const logger = vi.fn();
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger,
-    });
-
-    await svc.attemptAutoFetch("openrig-core");
-
-    // Some log call describing the outcome (404, fallback, etc.)
-    expect(logger).toHaveBeenCalled();
-    const allLogs = logger.mock.calls.map((c) => c.join(" ")).join("\n");
-    expect(allLogs).toMatch(/openrig-core|404|fallback|fetch/i);
-  });
-
-  it("attemptAutoFetch hits the github.com/mvschwarz/openrig-plugins URL (or release tarball pattern)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await svc.attemptAutoFetch("openrig-core");
-
-    expect(httpClient).toHaveBeenCalled();
-    const url = httpClient.mock.calls[0]?.[0] as string;
-    expect(url).toMatch(/github\.com\/mvschwarz\/openrig-plugins|api\.github\.com.*mvschwarz\/openrig-plugins/);
-  });
-
-  it("attemptAutoFetch passes timeoutMs=5000 to httpClient (per IMPL-PRD §2.5 5s timeout)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await svc.attemptAutoFetch("openrig-core");
-
-    expect(httpClient).toHaveBeenCalled();
-    const opts = httpClient.mock.calls[0]?.[1] as { timeoutMs?: number } | undefined;
-    expect(opts?.timeoutMs).toBe(5000);
-  });
-
-  it("attemptAutoFetch v0 success-path is probe-only — does NOT extract tarball or update vendored copy", async () => {
-    // Per slice-3.2 v0 scope (per orch-lead 2026-05-10 + velocity-guard 60344b3 BLOCKING-CONCERN):
-    //   - 404 is the expected normal-state response (repo currently empty per founder authorization)
-    //   - Even on a 200 success, v0 does NOT extract or update — extraction/version-compare/update
-    //     is explicitly scoped to slice 3.6 (marketplace-consumption phase)
-    // This test pins the v0 contract so an accidental "implement extract" lands as a TDD-red
-    // signal in slice 3.6 (where it's intentional) rather than silently in 3.2.
-    const initialUserPlugin = "/home/test/.openrig/plugins/openrig-core/.claude-plugin/plugin.json";
-    const initialContent = '{"name":"openrig-core","version":"0.1.0"}';
-    const fs = mockFs({
-      ...VENDORED_OPENRIG_CORE,
-      [initialUserPlugin]: initialContent,
-    });
-    // Mock a successful 200 response (normally repo returns 404 today)
-    const httpClient = vi.fn().mockResolvedValue({ ok: true, status: 200, body: "would-be-tarball-bytes" });
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await svc.attemptAutoFetch("openrig-core");
-
-    // User plugin content unchanged — v0 doesn't extract/install on 200
-    expect(fs._store[initialUserPlugin]).toBe(initialContent);
-    // No .version file written either
-    expect(fs._store["/home/test/.openrig/plugins/openrig-core/.version"]).toBeUndefined();
-  });
-});
-
-describe("PluginVendorService — ensureLatest orchestration", () => {
-  it("ensureLatest calls ensureVendored first then attemptAutoFetch (vendored fallback ALWAYS available)", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await svc.ensureLatest("openrig-core");
-
-    // Vendored copy lands first (so fallback is always there even if fetch fails)
-    expect(fs._store["/home/test/.openrig/plugins/openrig-core/.claude-plugin/plugin.json"]).toBeDefined();
-    // And fetch was attempted
-    expect(httpClient).toHaveBeenCalled();
-  });
-
-  it("ensureLatest returns successfully even when fetch 404s + vendored exists", async () => {
-    const fs = mockFs(VENDORED_OPENRIG_CORE);
-    const httpClient = vi.fn().mockResolvedValue({ ok: false, status: 404 });
-    const svc = new PluginVendorService({
-      vendoredAssetsDir: "/asset-root",
-      userPluginsDir: "/home/test/.openrig/plugins",
-      fs,
-      httpClient,
-      logger: vi.fn(),
-    });
-
-    await expect(svc.ensureLatest("openrig-core")).resolves.not.toThrow();
   });
 });

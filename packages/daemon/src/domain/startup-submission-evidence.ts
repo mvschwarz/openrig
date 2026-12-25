@@ -28,8 +28,11 @@ export const CLAUDE_STATUS_WARNINGS = [
   /^✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-ai\/claude-c…$/,
   /^tmux focus-events off · add 'set -g focus-events on' to ~\/\.tmux\.conf and re…$/,
   /^You've used (?:\d|[1-9]\d)% of your weekly limit · resets \d{1,2}(?::\d{2})?(?:am|pm) \(UTC\)$/,
-  // #1641: Claude 2.1.293's update banner, whatever installer it names.
+  // #1641: Claude's update banner, whatever installer it names: Claude 2.1.293's wording, and the wording that replaced
+  // it in Claude Code 2.1.326 (reported on 2.1.345): `Update available · run <command>`, then ` (auto-update failed)`
+  // when that failed.
   /^Update available! Run: \S.*$/,
+  /^Update available · run \S.*$/,
   // The context hint, as Claude prints it; reported as the last line below the mode bar on one seat.
   CLAUDE_CLEAR_HINT,
   /^~\d+(?:\.\d+)?k uncached · \/clear to start fresh$/,
@@ -48,10 +51,16 @@ export const CLAUDE_STATUS_DECORATIONS = [
   /^\/rc$/,
 ];
 // Claude's Remote Control indicator, on its own row under the mode footer, in its other unselected labels (Claude Code
-// 2.1.316 to 2.1.332): connecting, active ("/rc" above once it has been seen a few times), reconnecting and failed. The
-// footer search skips these exact rows only. A selected indicator (↓) is drawn inverse with its "· <key> view" hint, and
-// Enter opens its panel, so it is never one of them. Not in STATUS_NOTICE: no frame shows one on the paste hint's row.
-export const CLAUDE_REMOTE_CONTROL_ROWS = [/^\/rc (?:connecting…|active|reconnecting|failed)$/];
+// 2.1.316 to 2.1.332): connecting, active ("/rc" above once it has been seen a few times), reconnecting and failed. Also
+// its off-state hint, right-aligned on that row on a fresh session of an account that can use Remote Control (Claude
+// Code 2.1.314, a claude.ai sign-in): "control this session from your phone · /remote-control". The footer search skips
+// these exact rows only: a hint clipped on a narrow pane (Claude ends a clipped footer hint in "…") stays unrecognized.
+// A selected indicator (↓) is drawn inverse with its "· <key> view" hint, and Enter opens its panel, so it is never one
+// of them. Not in STATUS_NOTICE: no frame shows one on the paste hint's row.
+export const CLAUDE_REMOTE_CONTROL_ROWS = [
+  /^\/rc (?:connecting…|active|reconnecting|failed)$/,
+  /^control this session from your phone · \/remote-control$/,
+];
 // Only a known effort hint, context warning, or a notice the reader knows on its own row (the lists above, each
 // `^…$`) may share the paste-hint row. A wide pane draws a notice there in full; a narrow one gives it its own row,
 // skipped as a status row, so a row clipped to that width (ending in `…`) never shares the hint's (#3231). Any other
@@ -146,6 +155,15 @@ export function startupOwnCollapsedPaste(pane: string | null, expected: string, 
   return label !== null && Number(label[1] ?? 0) === expected.split("\n").length - 1;
 }
 
+/** Whether the composer holds nothing but Claude's collapsed label for a paste, whatever count the label shows. Claude Code
+ *  2.1.330 kept a fresh seat's first startup paste as "[Pasted text #1 +163 lines]" with a count that didn't match the
+ *  newlines OpenRig sent, its Enter lost, so the exact-count check above didn't own it and nothing pressed Enter again.
+ *  Startup owns such a label only right after its own paste, with nothing typed since. */
+export function startupLonePasteLabel(pane: string | null, runtime: string | null = null): boolean {
+  const { body } = composerRegion(pane, runtime);
+  return body !== null && COLLAPSED_PASTE.test(body);
+}
+
 // A fresh Claude's first input, as startup sends it; a runtime switch's handover to a Claude successor uses the same rules.
 // Expanded startup text can put the current input marker above 50 scrollback lines.
 export const STARTUP_SUBMIT_CAPTURE_LINES = 200;
@@ -189,13 +207,15 @@ export async function waitForClaudeInputBox(readScreen: ReadPane, sleep: Sleep):
  * Remaining ambiguity: a person who clears a collapsed paste with the same line count inside the window reads
  * as submitted.
  */
-export async function settleOwnStartupPaste(read: ReadPane, pane: string, text: string, runtime: string | null, sleep: Sleep): Promise<{
+export async function settleOwnStartupPaste(read: ReadPane, pane: string, text: string, runtime: string | null, sleep: Sleep,
+  ownsLoneLabel = false): Promise<{
   pane: string; state: ReturnType<typeof inspectStartupStagedText>; looks: number;
 }> {
   let state = inspectStartupStagedText(pane, text, runtime);
   let looks = 0;
+  const ownLabel = (p: string) => startupOwnCollapsedPaste(p, text, runtime) || (ownsLoneLabel && startupLonePasteLabel(p, runtime));
   while (state === "unverified" && looks < STARTUP_SUBMIT_SETTLE_LOOKS
-    && (startupOwnCollapsedPaste(pane, text, runtime) || startupNoInputLine(pane, runtime))) {
+    && (ownLabel(pane) || startupNoInputLine(pane, runtime))) {
     await sleep(200);
     // A failed re-look adds nothing; the last usable observation stands.
     const next = await read().catch(() => null);
@@ -222,7 +242,7 @@ export interface StartupSubmissionDiagnostic {
   startupAttemptId: string;
   /** One-based order among this orchestrator's interactive sends. */
   sendOrder: number;
-  source: "initial_identity" | "restore_preload" | "post_launch_file" | "challenge" | "startup_proof_instruction" | "after_files" | "after_ready";
+  source: "initial_identity" | "restore_preload" | "post_launch_file" | "challenge" | "startup_proof_instruction" | "after_files" | "after_ready" | "predecessor_recap";
   /** Zero-based index in the authored action list, when applicable. */
   actionIndex?: number;
   /** `look` is set only when our collapsed paste was looked at again: 0 for the first look, n for the last. */

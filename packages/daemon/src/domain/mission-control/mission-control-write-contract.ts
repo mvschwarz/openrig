@@ -44,7 +44,7 @@ import type { NotifyRegister } from "../event-bus.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { EventBus } from "../event-bus.js";
-import { isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
+import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
@@ -53,14 +53,27 @@ import {
   type MissionControlVerb,
 } from "./mission-control-action-log.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
-import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "../human-questions.js";
-import { nativeAnswerReach, nativePermissionHook, runnerPermissionOrigin } from "../runner-permissions.js";
+import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
+import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
+import { isHostPairingAsk } from "../hosts/pairing-ask.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
 export const UNNAMED_PRIMARY_USER = UNATTRIBUTED_ACTOR;
 /** Verbs that settle what a person was asked. */
 const SETTLING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "resolve", "answer"]);
+/** The route a network member's agent answers by (rig_question_answer's audit notes): such a request is admitted again at
+ *  commit (admitMember). */
+const NETWORK_MEMBER_ROUTE = "network-member";
+
+/** The binding a network member's request was admitted by, as its route's audit notes name it (`binding`): its id, and
+ *  the enrollment it was made through or, for one made with a hub URL, that URL. Null when the notes name one that can't
+ *  be read. */
+function admittedBinding(value: unknown): { id: string; enrollment?: string; hubUrl?: string } | null {
+  const { id, enrollment, hubUrl } = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  if (typeof id !== "string" || id === "" || (typeof enrollment !== "string" && typeof hubUrl !== "string")) return null;
+  return { id, ...(typeof enrollment === "string" ? { enrollment } : { hubUrl: hubUrl as string }) };
+}
 
 export class MissionControlWriteContractError extends Error {
   constructor(
@@ -139,7 +152,9 @@ export interface MissionControlActionResult {
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true;
+  /** judging: the person's own words on a seat's permission prompt went to their conversation's agent to judge; they allowed
+   *  or denied nothing themselves. */
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true; judging?: true; notNotified?: true;
     /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
     kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
@@ -201,14 +216,24 @@ export class MissionControlWriteContract {
         : this.actionLog.listForQitem(input.qitemId, 1)[0];
       // The caller's own committed operation retried after an uncertain result: answered from its record, nothing written.
       if (operation && last?.auditNotes?.operation === operation) {
+        // The person's own words on a seat's permission prompt, passed to their conversation's agent to judge: the retry says so
+        // again (judging), so it never reads as a decision.
+        // Its receipt is the first answer's, from what Core recorded: the words' row, and whether its agent was notified.
+        const judging = input.verb === "answer" && nativePermissionHook(item) !== null
+          && this.queueRepo.closingTransition(item.qitemId, item.state)?.transitionNote?.startsWith(WORDS_PASSED_NOTE) === true;
+        const delivered = judging ? nativeWordsQitemId(item.qitemId) : null;
         return { actionId: last.actionId, verb: input.verb, qitemId: input.qitemId, closedQitem: item, createdQitemId: null,
-          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current! };
+          notifyAttempted: false, notifyResult: null, auditedAt: last.actedAt, reconciled: true, decisionRevision: current!,
+          ...(delivered ? { answer: wordsPassedAnswer(delivered, this.queueRepo.wakeNotRetained(delivered)) } : {}) };
       }
       const withoutOwnReply =
         operation && input.verb === "answer"
           ? this.queueRepo.decisionRevision(item, { excludeOperationReply: operation })
           : current;
       if (withoutOwnReply !== input.expectedRevision) {
+        // A conversation question answered meanwhile, in the conversation or here: say where and when.
+        const already = input.verb === "answer" ? this.alreadyAnswered(item) : null;
+        if (already) throw already;
         throw this.revisionChanged(item, current!);
       }
     }
@@ -255,7 +280,7 @@ export class MissionControlWriteContract {
     const parkedOn = source.state === "blocked" && source.blockedOn && isHumanSeatSessionRef(source.blockedOn) ? source.blockedOn : null;
     const asked = input.verb === "dismiss" ? source.destinationSession
       : parkedOn ?? (this.queueRepo.isPersonAddress(source.destinationSession) ? source.destinationSession : null);
-    const acting = this.asActor(input, runnerPermissionOrigin(source) && this.queueRepo.answersAsk(source, input.actorSession) ? null : asked);
+    const acting = this.asActor(input, runnerPermissionOrigin(source) && this.queueRepo.answersAsk(source, input.actorSession) ? null : asked, source);
     input = acting.input;
 
     // A runner's permission ask approved or denied from the Feed or Steering is the person's answer, as a click on its
@@ -445,7 +470,7 @@ export class MissionControlWriteContract {
     const source = this.requireMutableQitem(input.qitemId);
     // The same actor rule as every other verb: a channel never annotates, and the terminal's authority names the primary
     // user. An annotation settles no ask.
-    input = this.asActor(input, null).input;
+    input = this.asActor(input, null, source).input;
     const snapshot = snapshotQitem(source);
     const evaluatedAt = this.now().toISOString();
     let actionEntry: ReturnType<MissionControlActionLog["record"]> | null = null;
@@ -533,15 +558,16 @@ export class MissionControlWriteContract {
     if (source.state !== "blocked" || (!humanPark && !isTypedGateBlocker(source.blockedOn))) {
       throw new MissionControlWriteContractError(
         "qitem_not_leg1_parked",
-        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold: or auth: gate; ` +
+        `verb=resolve requires state=blocked on a human seat or a well-formed external:, fold:, auth: or host: gate; ` +
           `qitem ${input.qitemId} is state=${source.state}, blocked_on=${source.blockedOn ?? "null"}. ` +
           `Re-resolving an already-resolved item is a no-op error, not a double transition.`,
         { qitemId: input.qitemId, state: source.state, blockedOn: source.blockedOn },
       );
     }
     // Only a person was asked; a typed gate has no asked person. Another registered person settles it as themselves, and
-    // the record names the person asked.
-    const acting = this.asActor(input, humanPark ? source.blockedOn : null);
+    // the record names the person asked. A network member's request is admitted again here (asActor), by the seat that
+    // parked the row: no await separates that check from the resume below.
+    const acting = this.asActor(input, humanPark ? source.blockedOn : null, source);
     input = acting.input;
 
     const evaluatedAt = this.now().toISOString();
@@ -646,20 +672,35 @@ export class MissionControlWriteContract {
     if (!ask) {
       throw new MissionControlWriteContractError("qitem_not_found", `qitem ${input.qitemId} not found`, { qitemId: input.qitemId });
     }
+    if (this.queueRepo.isConversationQuestion(ask)) return this.answerConversationQuestion(input, ask);
     const primaryUser = input.authority === "primary-user";
     // Any registered person answers any ask, recorded as themselves; a runner's request keeps its own notes.
-    input = this.asActor(input, runnerPermissionOrigin(ask) && this.queueRepo.answersAsk(ask, input.actorSession) ? null : ask.destinationSession).input;
+    input = this.asActor(input, runnerPermissionOrigin(ask) && this.queueRepo.answersAsk(ask, input.actorSession) ? null : ask.destinationSession, ask).input;
     // The asked person or another registered person answers, or the person at the terminal does on anyone's ask.
     if ((!this.queueRepo.answersAsk(ask, input.actorSession) && !primaryUser) || ask.humanIntent === "update" || !this.queueRepo.isPersonAddress(ask.destinationSession)) {
       throw new MissionControlWriteContractError("answer_not_recorded",
         `qitem ${input.qitemId} isn't an ask to ${input.actorSession}, so ${input.actorSession} can't answer it.`, { qitemId: input.qitemId });
     }
+    // A decision its asker also parked on a person (`--blocked-on human`, the person's own address, or a person seat) still
+    // waits on a person's answer, as Slack already takes it (QueueRepository.answersPark). It's answered as that park, as
+    // Slack answers one: what this answer finds and writes is keyed to the park's own question (currentParkKey), so an
+    // earlier park's answer is never this one's, and the park closes only with the answer that completes it, in that close's
+    // transaction. A refused or partial answer leaves the park as it is. A park on anything else (another row, a typed gate,
+    // any other gate name) isn't a person's to answer, and is refused below as it was.
+    const park = ask.state === "blocked" && ask.blockedOn && this.parkedOnAPerson(ask)
+      ? { key: this.queueRepo.currentParkKey(ask.qitemId) ?? `${ask.qitemId}:0`, blockedOn: ask.blockedOn } : undefined;
     const before = snapshotQitem(ask);
     if (ask.relayedAnswers) {
       const afterCommit: Array<() => void> = [];
       let result;
       try {
-        result = this.eventBus.withNotifyEnvelope(register => {
+        result = this.eventBus.withNotifyEnvelope(this.db.transaction((register: NotifyRegister) => {
+          // The relayed path answers only a pending ask, so a parked one that carries relayed answers reopens first, in this
+          // answer's own transaction: a refused answer leaves it parked.
+          if (park) {
+            this.queueRepo.update({ qitemId: ask.qitemId, actorSession: input.actorSession, state: "pending", expectState: "blocked",
+              transitionNote: `Reopened to take ${input.actorSession}'s answer: this decision was parked on a person (${park.blockedOn}), and a decision already waits on a person's answer.` });
+          }
           input.appSubmission?.verify();
           const receipt = this.queueRepo.writeRelayedAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? undefined, nudge: input.notify,
@@ -675,7 +716,7 @@ export class MissionControlWriteContract {
               : receipt.unplaced ? { message: `Reply returned to ${ask.sourceSession} as ${receipt.replyQitemId} without changing any answer.` }
               : receipt.corrected ? { message: `Direct correction returned to ${ask.sourceSession} as ${receipt.replyQitemId}. The relay remains in history.` } : {}),
           }, receipt.replyQitemId, undefined, register);
-        });
+        }));
       } catch (err) {
         if (err instanceof QueueRepositoryError && err.code === "relayed_answer_refused") {
           throw new MissionControlWriteContractError("answer_not_recorded", err.message);
@@ -686,8 +727,12 @@ export class MissionControlWriteContract {
       return result;
     }
     const questions = ask.humanQuestions ?? [];
-    const existing = this.queueRepo.getHumanAnswer(input.qitemId, input.actorSession, { primaryUser });
-    if (existing && (ask.state === "pending" || ask.state === "done")) {
+    // This person's answer already returned: to the ask, or for a park, to that park's question only. A closed ask answered in
+    // more than one park says the last one, its own close's (listHumanAnswers).
+    const latest = ask.state === "done" ? this.queueRepo.listHumanAnswers(input.qitemId, input.actorSession).at(-1) : undefined;
+    const existing = park ? this.queueRepo.currentEpisodeAnswer(input.qitemId, input.actorSession, park.key)
+      : latest ? this.queueRepo.getById(latest.qitemId) : this.queueRepo.getHumanAnswer(input.qitemId, input.actorSession, { primaryUser });
+    if (existing && (ask.state === "pending" || ask.state === "done" || park)) {
       const decision = questions.length && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0
         ? formatHumanAnswers(questions, ask.humanAnswers ?? {}).join("; ") : humanAnswerText(existing.body);
       return this.recordAnswer(
@@ -700,9 +745,10 @@ export class MissionControlWriteContract {
           message: `Already answered; the original answer went to ${existing.destinationSession} as ${existing.qitemId}. No new reply was sent.`,
         },
         existing.qitemId,
-        ask.state === "pending"
+        ask.state === "pending" || park
           ? {
               primaryUser,
+              ...(park ? { park } : {}),
               allowAlreadyDone: false,
               onUnclosed: () =>
                 new MissionControlWriteContractError(
@@ -716,17 +762,22 @@ export class MissionControlWriteContract {
     }
     // One answer per ask: another person's committed return is the answer. Before anything of this person's is recorded,
     // finish settling the ask with it and say who answered; nothing of theirs is recorded or sent.
-    const other = this.queueRepo.committedAnswerFromAnother(input.qitemId, input.actorSession);
-    if (other) this.answeredByAnother(input, other, primaryUser);
-    if (ask.state !== "pending") {
-      // A seat's own native prompt that ended: say how, in the words its record keeps (answered in the terminal, or too late).
+    const other = this.queueRepo.committedAnswerFromAnother(input.qitemId, input.actorSession, park?.key);
+    if (other) this.answeredByAnother(input, other, primaryUser, park);
+    if (ask.state !== "pending" && !park) {
+      // A seat's own native prompt that ended: say how, in the words its record keeps (answered in the terminal, moved on, or too
+      // late), with the same prompt_ended a conversation's prompt gets, so Studio sends the person to the terminal.
       const ended = nativePermissionHook(ask) && ask.state === "canceled"
         ? this.queueRepo.listTransitions(ask.qitemId).map((t) => t.transitionNote ?? "").reverse()
           .find((note) => note.startsWith("runner-permission-withdrawn") || note.startsWith("runner-permission-stale")) : undefined;
-      throw new MissionControlWriteContractError("qitem_already_terminal",
-        ended ? `Too late: ${ended.replace(/^runner-permission-(?:withdrawn|stale) reason=[^:]*: /, "")} Nothing was recorded or sent.`
-          : `qitem ${input.qitemId} is ${ask.state}, not waiting on an answer (it may already be answered), so nothing was recorded or sent.`,
+      if (ended) throw new MissionControlWriteContractError("prompt_ended",
+        `Too late: ${ended.replace(/^runner-permission-(?:withdrawn|stale) reason=[^:]*: /, "")} Nothing was recorded or sent.`,
         { qitemId: input.qitemId, state: ask.state });
+      throw new MissionControlWriteContractError("qitem_already_terminal",
+        ask.state === "blocked"
+          ? `qitem ${input.qitemId} is blocked on ${ask.blockedOn ?? "an unnamed blocker"}, not on a person's answer, so nothing was recorded or sent.`
+          : `qitem ${input.qitemId} is ${ask.state}, not waiting on an answer (it may already be answered), so nothing was recorded or sent.`,
+        { qitemId: input.qitemId, state: ask.state, ...(ask.state === "blocked" ? { blockedOn: ask.blockedOn } : {}) });
     }
     const words = input.decision?.trim() ?? "";
     // Typed words that answer one question rather than close the ask: words for a named question, or, on an ask with
@@ -742,17 +793,18 @@ export class MissionControlWriteContract {
     // caller named the question.
     const chose = input.optionId !== undefined || typed || (input.questionId !== undefined && !words);
     const pick = { qitemId: input.qitemId, actorSession: input.actorSession, questionId: input.questionId ?? "",
-      optionId: input.optionId ?? "", ...(typed ? { text: words } : {}), primaryUser };
+      optionId: input.optionId ?? "", ...(typed ? { text: words } : {}), primaryUser, ...(park ? { park } : {}) };
     // A complete set whose return didn't finish (it failed, or the process stopped): sending again returns exactly those
-    // recorded answers, never a bare close.
-    const resume = !chose && !words && questions.length > 0 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0;
+    // recorded answers, never a bare close. A park's complete set may be an earlier park's, so a park's retry sends its choice.
+    const resume = !park && !chose && !words && questions.length > 0 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0;
     const answersReply = (answers: HumanAnswers) => `${formatHumanAnswers(questions, answers).join("\n")}\n\n---\nAnswers (question id → option id): ${JSON.stringify(answers)}\nIn reply to: ${input.qitemId} (its humanAnswers field holds the same)`;
-    const keptBefore = this.queueRepo.keptAnswer(input.qitemId);
+    // A park's kept answer is its own (keptAnswer's park): an earlier park's stays in history and doesn't answer this one.
+    const keptBefore = this.queueRepo.keptAnswer(input.qitemId, park?.key);
     let reply: string;
     let wrote = false; // whether this call changed the ask before the return below awaits
     if (keptBefore) {
       // An interrupted close already committed this answer. Do not record a later choice or send replacement words.
-      if (keptBefore.actorSession !== input.actorSession) this.keptByAnother(input, keptBefore.actorSession, primaryUser);
+      if (keptBefore.actorSession !== input.actorSession) this.keptByAnother(input, keptBefore.actorSession, primaryUser, park);
       reply = keptBefore.words;
     } else if (chose) {
       // A partial app choice, or partial typed words, has no asynchronous return seam: the answer + immutable receipt + audit
@@ -815,6 +867,7 @@ export class MissionControlWriteContract {
     const unattributed = primaryUser && input.actorSession === UNNAMED_PRIMARY_USER;
     const answeredBy = !forAsked ? `Answered by ${input.actorSession}`
       : unattributed ? `Answered at the terminal by someone OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${forAsked}'s ask`
+      : this.queueRepo.isNetworkMember(input.actorSession) ? `Answered by ${input.actorSession}, a network member's agent${typeof input.auditNotes?.association === "string" ? ` associated with ${input.auditNotes.association}` : ""}, on ${forAsked}'s ask`
       : `Answered by ${input.actorSession}, ${primaryUser ? "the primary user at the terminal" : "a registered person"}, on ${forAsked}'s ask`;
     const operation =
       typeof input.auditNotes?.operation === "string" && input.auditNotes.operation.length > 0
@@ -833,6 +886,8 @@ export class MissionControlWriteContract {
         ],
         ...(input.appSubmission ? { verifyBeforeCreate: () => input.appSubmission!.verify() } : {}),
         inboundReplyTo: input.qitemId, ...(input.notify === false ? { nudge: false } : {}),
+        // A park's answer is that park's (its ID carries the park), as Slack's is.
+        ...(park ? { episodeKey: park.key } : {}),
       });
     } catch (error) {
       throw new MissionControlWriteContractError("answer_not_closed",
@@ -843,10 +898,10 @@ export class MissionControlWriteContract {
     const replyId = returned.qitemId;
     // An ask whose source's rig isn't known here keeps its first answer on itself (createHumanAnswer): whose it is, and the
     // words. Say where it went.
-    const kept = replyId === input.qitemId ? this.queueRepo.keptAnswer(input.qitemId) : null;
+    const kept = replyId === input.qitemId ? this.queueRepo.keptAnswer(input.qitemId, park?.key) : null;
     input.appSubmission?.verify();
     // Two people answering at once: one answer returns (or is kept), and the other is told whose it was.
-    if (kept && kept.actorSession !== input.actorSession) this.keptByAnother(input, kept.actorSession, primaryUser);
+    if (kept && kept.actorSession !== input.actorSession) this.keptByAnother(input, kept.actorSession, primaryUser, park);
     if (replyId !== input.qitemId && returned.sourceSession !== input.actorSession) this.answeredByAnother(input, returned, primaryUser);
     // A runner's permission ask is its own answer record (no reply row comes back), so typed words are the person's own.
     // A kept answer is this person's first one, as their returned row would be.
@@ -873,6 +928,7 @@ export class MissionControlWriteContract {
       replyId,
       {
         primaryUser,
+        ...(park ? { park } : {}),
         allowAlreadyDone: true,
         onUnclosed: () =>
           new MissionControlWriteContractError(
@@ -887,11 +943,206 @@ export class MissionControlWriteContract {
     );
   }
 
+  /**
+   * The person's answer, from Needs you, to a question a team asked them in their own conversation. Their words, exactly
+   * as given, or their answers to its parts once every part has one, settle it once, as the conversation's own close
+   * would (settleConversationQuestion): the question closes with them, and the seat that asked gets them back. Whichever
+   * place answers first wins, and a second answer is refused with where and when the first was given. A seat's own
+   * permission prompt sent there takes the person's pick or plain yes or no here as their own answer
+   * (answerNativeConversationPrompt); a runner's request sent there is decided in the conversation.
+   */
+  private answerConversationQuestion(input: MissionControlActionInput, ask: QueueItem): MissionControlActionResult {
+    const primaryUser = input.authority === "primary-user";
+    input = this.asActor(input, null, ask).input;
+    if (runnerPermissionOrigin(ask) && !nativePermissionHook(ask)) {
+      throw new MissionControlWriteContractError("answer_not_recorded",
+        `${input.qitemId} is ${ask.sourceSession}'s permission request, sent to your conversation with the team: answer it there. Nothing was recorded or sent.`,
+        { qitemId: input.qitemId, askedIn: "conversation" });
+    }
+    if (!primaryUser && !this.queueRepo.answersAsk(ask, input.actorSession)) {
+      throw new MissionControlWriteContractError("answer_not_recorded",
+        `qitem ${input.qitemId} is a question for the person in their own conversation, and ${input.actorSession} isn't a person here, so it can't answer it.`,
+        { qitemId: input.qitemId });
+    }
+    if (runnerPermissionOrigin(ask)) return this.answerNativeConversationPrompt(input, ask);
+    const already = this.alreadyAnswered(ask);
+    if (already) throw already;
+    if (!this.queueRepo.isOpenConversationQuestion(ask)) {
+      throw new MissionControlWriteContractError("qitem_already_terminal",
+        `qitem ${input.qitemId} is ${ask.state}, not waiting on an answer, so nothing was recorded or sent.`, { qitemId: input.qitemId, state: ask.state });
+    }
+    const questions = ask.humanQuestions ?? [];
+    // One part of a question with parts (Studio answers each part in its own call), taken as a person's ask with questions
+    // takes it: recorded on the row, which stays open until every part has an answer; the last part settles it with the
+    // whole set. Words with no part named, or a close of the whole ask, settle it at once.
+    const part = questions.length > 0 && input.questionId !== undefined && input.closeAsk !== true;
+    const option = part || input.optionId === undefined ? undefined
+      : questions.find((q) => input.questionId === undefined || q.id === input.questionId)?.options.find((o) => o.id === input.optionId);
+    if (!part && input.optionId !== undefined && !option) {
+      throw new MissionControlWriteContractError("answer_not_recorded", "The answer wasn't recorded: unknown-option.",
+        { qitemId: input.qitemId, reason: "unknown-option" });
+    }
+    const given = input.decision?.trim() || option?.label || "";
+    if (!given && !(part && input.optionId !== undefined)) {
+      throw new MissionControlWriteContractError("decision_required",
+        "verb=answer on a question in the person's conversation needs their words (decision) or one of its options", { verb: input.verb });
+    }
+    const before = snapshotQitem(ask);
+    try {
+      return this.eventBus.withNotifyEnvelope((register) => {
+        let words = given;
+        if (part) {
+          const recorded = this.queueRepo.recordHumanAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession, questionId: input.questionId!,
+            optionId: input.optionId ?? "", ...(input.optionId === undefined ? { text: given } : {}), primaryUser,
+            identityProvenance: input.identityProvenance ?? undefined });
+          if (recorded.status !== "recorded") {
+            const now = this.queueRepo.getById(ask.qitemId);
+            throw (now && this.alreadyAnswered(now)) ?? new MissionControlWriteContractError("answer_not_recorded",
+              `The answer wasn't recorded: ${recorded.reason}.`, { qitemId: input.qitemId, reason: recorded.reason });
+          }
+          if (!recorded.complete) {
+            const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
+            return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, { outcome: "recorded",
+              unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) }, null, undefined, register);
+          }
+          words = formatHumanAnswers(recorded.questions, recorded.answers).join("\n");
+        }
+        this.queueRepo.settleConversationQuestion({ qitemId: ask.qitemId, actorSession: input.actorSession, words, expectState: ask.state,
+          identityProvenance: input.identityProvenance ?? null });
+        // No reply row when the asker's own work was parked on the question: its release is the return.
+        const reply = this.queueRepo.getById(humanAnswerId(ask.qitemId));
+        const replyId = reply?.replyTo === ask.qitemId ? reply.qitemId : null;
+        return this.recordAnswer(input, before, words, { outcome: "answered", unanswered: [],
+          message: `${replyId ? `Your answer went to ${ask.sourceSession} as ${replyId}` : `Your answer is on ${ask.qitemId}, where ${ask.sourceSession} reads it`}, and ${this.queueRepo.isPersonAddress(input.actorSession) ? "your" : "the person's"} conversation shows it answered.` },
+        replyId, undefined, register);
+      });
+    } catch (err) {
+      // The conversation answered meanwhile: say where and when, as for any second answer.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * The person's own answer, from Needs you, to a seat's own permission prompt sent to their conversation: one of the offered
+   * options, or a plain yes or no in words, recorded as theirs (as a chosen person's own answer is), so the seat's permission
+   * hook takes it. Other words aren't decided here: they're recorded as the person's answer and go to the conversation's
+   * agent as their message (passNativeWords), which judges whether the exact action meets them; they never allow or deny it. A
+   * prompt that ended (answered or ended in the seat's terminal, or past its window, or its seat restarted) is refused with
+   * `prompt_ended`, so the person can be sent to the terminal; one already answered says where and when.
+   */
+  private answerNativeConversationPrompt(input: MissionControlActionInput, ask: QueueItem): MissionControlActionResult {
+    const ended = (why: string) => new MissionControlWriteContractError("prompt_ended",
+      `Too late: ${why} Nothing was recorded or sent.`, { qitemId: input.qitemId, askedIn: "conversation" });
+    if (ask.state === "canceled") {
+      const note = this.queueRepo.listTransitions(ask.qitemId).map((t) => t.transitionNote ?? "").reverse()
+        .find((n) => n.startsWith("runner-permission-withdrawn") || n.startsWith("runner-permission-stale"));
+      throw ended(note ? note.replace(/^runner-permission-(?:withdrawn|stale)(?: reason=[^:]*)?: /, "") : `${ask.sourceSession}'s prompt ended.`);
+    }
+    const already = this.alreadyAnswered(ask);
+    if (already) throw already;
+    if (!this.queueRepo.isOpenConversationQuestion(ask)) {
+      throw new MissionControlWriteContractError("qitem_already_terminal",
+        `qitem ${input.qitemId} is ${ask.state}, not waiting on an answer, so nothing was recorded or sent.`, { qitemId: input.qitemId, state: ask.state });
+    }
+    if (nativeAskPastWindow(ask)) {
+      throw ended(`${ask.sourceSession}'s permission hook stopped taking an answer here when its window ended. If its prompt is still open, answer it in the seat's terminal.`);
+    }
+    const question = (ask.humanQuestions ?? [])[0];
+    if (!question || (input.questionId !== undefined && input.questionId !== question.id)) {
+      throw new MissionControlWriteContractError("answer_not_recorded", "The answer wasn't recorded: unknown-question.",
+        { qitemId: input.qitemId, reason: "unknown-question" });
+    }
+    const words = input.decision?.trim() ?? "";
+    let choice: { optionId: string } | { text: string };
+    let shown: string;
+    if (input.optionId !== undefined) {
+      if (!question.options.some((o) => o.id === input.optionId)) {
+        throw new MissionControlWriteContractError("answer_not_recorded", "The answer wasn't recorded: unknown-option.",
+          { qitemId: input.qitemId, reason: "unknown-option" });
+      }
+      choice = { optionId: input.optionId };
+      shown = formatHumanAnswers([question], { [question.id]: input.optionId }).join("\n");
+    } else if (words) {
+      if (!plainYesOrNo(words)) return this.passNativeWords(input, ask, words);
+      choice = { text: words };
+      shown = words;
+    } else {
+      throw new MissionControlWriteContractError("decision_required",
+        "verb=answer on a seat's prompt in the person's conversation needs one of its options (optionId) or a plain yes or no (decision)", { verb: input.verb });
+    }
+    const before = snapshotQitem(ask);
+    try {
+      return this.eventBus.withNotifyEnvelope((register) => {
+        const answered = this.queueRepo.answerNativeConversationAsk({ qitemId: ask.qitemId, actorSession: input.actorSession, questionId: question.id,
+          ...choice, words: shown, expectState: ask.state, identityProvenance: input.identityProvenance ?? null });
+        const notice = runnerAnswerNotice(answered, this.db);
+        return this.recordAnswer(input, before, shown, { outcome: "answered", unanswered: [], ...(notice ? { message: notice } : {}) },
+          null, undefined, register);
+      });
+    } catch (err) {
+      // The conversation or the seat's terminal answered meanwhile: say where and when, or that the prompt ended.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      throw err;
+    }
+  }
+
+  /** The person's own words on a seat's permission prompt in their conversation, neither one of its options nor a plain yes or
+   *  no: recorded as their answer, and delivered to the conversation's agent as their message to judge and decide on, or to ask
+   *  them back about. Nothing is allowed or denied by the words themselves: the seat's hook keeps waiting for that decision. */
+  private passNativeWords(input: MissionControlActionInput, ask: QueueItem, words: string): MissionControlActionResult {
+    const before = snapshotQitem(ask);
+    try {
+      return this.withWakesAfterCommit((register, afterCommit) => {
+        const passed = this.queueRepo.passNativeWordsToConversation({ qitemId: ask.qitemId, actorSession: input.actorSession, words,
+          expectState: ask.state, identityProvenance: input.identityProvenance ?? null, nudge: input.notify }, { register, afterCommit });
+        // Queued either way; when the agent's wake couldn't be kept (its held messages are full), it wasn't notified, and the
+        // receipt says that rather than that the agent has the words.
+        return this.recordAnswer(input, before, words, wordsPassedAnswer(passed.deliveredQitemId, passed.wakeNotRetained),
+          passed.deliveredQitemId, undefined, register);
+      });
+    } catch (err) {
+      // The conversation or the seat's terminal answered meanwhile: say where and when, or that the prompt ended.
+      if (err instanceof QueueRepositoryError && (err.code === "qitem_already_terminal" || err.code === "qitem_state_changed")) {
+        const now = this.queueRepo.getById(ask.qitemId);
+        if (now?.state === "canceled") return this.answerNativeConversationPrompt(input, now);
+        throw (now && this.alreadyAnswered(now))
+          ?? new MissionControlWriteContractError("qitem_already_terminal", `${err.message} Nothing was recorded or sent.`, { qitemId: ask.qitemId });
+      }
+      if (err instanceof QueueRepositoryError && err.code === "answer_not_placed") {
+        throw new MissionControlWriteContractError("answer_not_recorded", `${err.message} Nothing was sent.`, { qitemId: ask.qitemId, reason: "answer_not_placed" });
+      }
+      throw err;
+    }
+  }
+
+  /** A conversation question already answered, in one place or the other: the refusal a second answer gets, saying where,
+   *  when and with what words. Null while it's open. */
+  private alreadyAnswered(ask: QueueItem): MissionControlWriteContractError | null {
+    const answer = this.queueRepo.conversationAnswer(ask);
+    const text = this.queueRepo.alreadyAnsweredText(ask);
+    if (!answer || !text) return null;
+    return new MissionControlWriteContractError("qitem_already_terminal", `${text} Nothing was recorded or sent.`,
+      { qitemId: ask.qitemId, answeredIn: answer.place, answeredBy: answer.by, answeredAt: answer.at, words: answer.words });
+  }
+
   /** Another person's answer is already kept on the ask (its source's rig isn't known here): settle the ask with it if it's
    *  still pending (the repository closes it as theirs), then tell this person who answered and that theirs wasn't recorded. */
-  private keptByAnother(input: MissionControlActionInput, answeredBy: string, primaryUser: boolean): never {
+  private keptByAnother(input: MissionControlActionInput, answeredBy: string, primaryUser: boolean,
+    park?: { key: string; blockedOn: string }): never {
     const ask = this.queueRepo.getById(input.qitemId);
-    if (ask?.state === "pending") this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser });
+    if (ask?.state === "pending" || (park && ask?.state === "blocked")) {
+      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(park ? { park } : {}) });
+    }
     throw new MissionControlWriteContractError("qitem_already_terminal",
       `${answeredBy} already answered qitem ${input.qitemId}; their answer is kept on it, since this OpenRig doesn't know its source's rig. ${input.actorSession}'s answer wasn't recorded or sent.`,
       { qitemId: input.qitemId, answeredBy });
@@ -899,9 +1150,12 @@ export class MissionControlWriteContract {
 
   /** Another person's committed return already answers the ask: settle the ask with it if it's still pending (the
    *  repository closes it as theirs), then tell this person who answered and where it went. */
-  private answeredByAnother(input: MissionControlActionInput, other: QueueItem, primaryUser: boolean): never {
+  private answeredByAnother(input: MissionControlActionInput, other: QueueItem, primaryUser: boolean,
+    park?: { key: string; blockedOn: string }): never {
     const ask = this.queueRepo.getById(input.qitemId);
-    if (ask?.state === "pending") this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser });
+    if (ask?.state === "pending" || (park && ask?.state === "blocked")) {
+      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(park ? { park } : {}) });
+    }
     throw new MissionControlWriteContractError("qitem_already_terminal",
       `${other.sourceSession} already answered qitem ${input.qitemId}; their answer went to ${other.destinationSession} as ${other.qitemId}. ${input.actorSession}'s answer wasn't recorded or sent.`,
       { qitemId: input.qitemId, answeredBy: other.sourceSession, replyQitemId: other.qitemId });
@@ -939,6 +1193,14 @@ export class MissionControlWriteContract {
     }, returned.kept ? null : returned.qitemId, undefined, register);
   }
 
+  /** A decision to a person that its asker parked on a person: a person address (a registered person's, or a person seat),
+   *  or the bare word `human` an asker may write (`--blocked-on human`), which on a decision to a person can only mean them. */
+  private parkedOnAPerson(ask: QueueItem): boolean {
+    const blocker = ask.blockedOn?.trim();
+    if (!blocker || ask.humanIntent === "update" || !this.queueRepo.isPersonAddress(ask.destinationSession)) return false;
+    return blocker === "human" || this.queueRepo.isPersonAddress(blocker);
+  }
+
   /** Close a pending ask (when requested) and record its audit row and event in one atomic transaction. */
   private recordAnswer(
     input: MissionControlActionInput,
@@ -948,6 +1210,8 @@ export class MissionControlWriteContract {
     createdQitemId: string | null = null,
     closePending?: {
       primaryUser: boolean;
+      /** A decision parked on a person: the answer closes that park (resolveDirectHumanReply's `park`). */
+      park?: { key: string; blockedOn: string };
       allowAlreadyDone: boolean;
       onUnclosed: () => MissionControlWriteContractError;
     },
@@ -973,6 +1237,7 @@ export class MissionControlWriteContract {
             actorSession: input.actorSession,
             decision: reason,
             primaryUser: closePending.primaryUser,
+            ...(closePending.park ? { park: closePending.park } : {}),
           });
           if (!closed && (!closePending.allowAlreadyDone || this.queueRepo.getById(input.qitemId)?.state !== "done")) {
             throw closePending.onUnclosed();
@@ -1037,15 +1302,25 @@ export class MissionControlWriteContract {
    * authority the terminal names no responder (its claimed actor is the Feed's recipient-derived value), so the act is
    * human@host, explicitly unattributed, never the default person or the claim, whether or not anyone is registered. A
    * shared channel never acts on a row, for any verb: its
-   * messages are correspondence, so the asking seat or the person at the terminal acts on a channel's row.
+   * messages are correspondence, so the asking seat or the person at the terminal acts on a channel's row. A network
+   * member's request is admitted again by its room as it is now (admitMember), whatever its seat's binding is.
    */
-  private asActor(input: MissionControlActionInput, asked: string | null): { input: MissionControlActionInput; note: string } {
+  private asActor(input: MissionControlActionInput, asked: string | null, item: QueueItem): { input: MissionControlActionInput; note: string } {
+    if (input.auditNotes?.route === NETWORK_MEMBER_ROUTE) this.admitMember(input, item);
     const channel = this.queueRepo.isSharedChannel(input.actorSession);
     if (input.authority !== "primary-user") {
       if (channel) {
         throw new MissionControlWriteContractError("answer_not_recorded",
           `${input.actorSession} is a shared channel, and a channel never acts on a row: its messages are correspondence. Nothing was recorded on qitem ${input.qitemId}; the asking seat or the person at the terminal acts on it.`,
           { qitemId: input.qitemId, channel: input.actorSession });
+      }
+      // A network member's agent acts as itself: the actor stays its seat, and the record names whose ask it was and the
+      // person it's associated with, if any (the route's `association`), never presenting the act as that person's.
+      if (this.queueRepo.isNetworkMember(input.actorSession)) {
+        const association = typeof input.auditNotes?.association === "string" ? input.auditNotes.association : null;
+        const forAsked = asked && asked !== input.actorSession ? asked : null;
+        return { input: { ...input, auditNotes: { ...input.auditNotes, asked: forAsked, association } },
+          note: forAsked ? `; by ${input.actorSession}, a network member's agent${association ? ` associated with ${association}` : ""}, on ${forAsked}'s ask` : "" };
       }
       const someoneElse = SETTLING_VERBS.has(input.verb) ? this.queueRepo.askedSomeoneElse(input.actorSession, asked) : null;
       if (!someoneElse) return { input, note: "" };
@@ -1060,6 +1335,45 @@ export class MissionControlWriteContract {
       : actor === UNNAMED_PRIMARY_USER ? `; by someone at the terminal OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${asked}'s ${row}`
       : `; by ${actor}, the primary user at the terminal, on ${asked}'s ${row}`;
     return { input: { ...input, actorSession: actor, writerRuntime: undefined, auditNotes }, note };
+  }
+
+  /**
+   * A network member's request (its MCP answer route, `network-member`) acts only as its room is now, checked here at
+   * commit: its MCP preflight read the room earlier, and a binding can end or move in between. Its seat still holds an
+   * active network binding, to the participant the request was admitted as (its `connection`, when the route names it;
+   * `hubSeat` is its address then, for the words) and, when
+   * the route names the binding it was admitted by (`binding`: its id, and its enrollment or hub URL), that same binding:
+   * one ended and made again under the same spelling, through another enrollment or to another hub, is another network's
+   * participant. The row is its room's question (an ask a seat in that room sent, or a row a seat in that room holds parked
+   * on a person); and it isn't a person's own decision (a runner's permission request or a host pairing request). Anything
+   * else records nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is
+   * separate: an answer the agent recorded while bound stays its own.
+   */
+  private admitMember(input: MissionControlActionInput, row: QueueItem): void {
+    const refuse = (why: string): never => {
+      throw new MissionControlWriteContractError("answer_not_recorded", `${why} Nothing was recorded on qitem ${row.qitemId}.`, { qitemId: row.qitemId });
+    };
+    const actor = input.actorSession;
+    if (!this.queueRepo.isNetworkMember(actor)) refuse(`${actor} has no active network binding now, so it doesn't act in a network's room.`);
+    const admittedAs = input.auditNotes?.connection;
+    const shownAs = typeof input.auditNotes?.hubSeat === "string" ? input.auditNotes.hubSeat : admittedAs;
+    // A participant named by its address alone can't be checked: the binding it's admitted by is known by its connection.
+    if (typeof input.auditNotes?.hubSeat === "string" && typeof admittedAs !== "string") {
+      refuse(`This request names its participant ${input.auditNotes.hubSeat} without its connection, which this version of OpenRig admits a network member by, so it isn't admitted.`);
+    }
+    // A request from before the binding was named carries the participant alone, which is checked as it was.
+    const admittedBy = input.auditNotes?.binding === undefined ? undefined : admittedBinding(input.auditNotes?.binding);
+    if (admittedBy === null) return refuse("The binding this request names can't be read, so it isn't admitted.");
+    if (typeof admittedAs === "string" && !this.queueRepo.holdsNetworkBinding(actor, admittedAs, admittedBy)) {
+      refuse(admittedBy
+        ? `${actor} doesn't hold binding ${admittedBy.id} to ${shownAs} ${admittedBy.enrollment !== undefined ? `through enrollment ${admittedBy.enrollment}` : "with the same hub URL"} now, the binding this request was admitted by.`
+        : `${actor} isn't bound to ${shownAs} now, the participant this request was admitted as.`);
+    }
+    if (runnerPermissionOrigin(row) || isHostPairingAsk(row)) refuse(`${row.qitemId} is a person's own decision, which a network member's agent doesn't settle.`);
+    const parked = row.state === "blocked";
+    if (parked && !(row.blockedOn && this.queueRepo.isPersonAddress(row.blockedOn))) refuse(`${row.qitemId} isn't parked on a person.`);
+    const owner = parked ? row.destinationSession : row.sourceSession;
+    if (!this.queueRepo.sharesNetworkRoom(actor, owner)) refuse(`${owner} isn't in ${actor}'s network room now, so this isn't its room's question.`);
   }
 
   private requireMutableQitem(qitemId: string): QueueItem {
@@ -1167,6 +1481,16 @@ function verbToClosure(input: MissionControlActionInput): ClosureMapping {
         "answer verb should have been routed to answerAsk",
       );
   }
+}
+
+/** The answer for the person's own words on a seat's permission prompt, passed to their conversation's agent to judge (queued as
+ *  `deliveredQitemId`): the first answer and a retry Core reconciles from its record say the same, including when that agent's wake
+ *  couldn't be kept (its held messages were full), so it wasn't notified. */
+function wordsPassedAnswer(deliveredQitemId: string, wakeNotRetained: boolean): NonNullable<MissionControlActionResult["answer"]> {
+  return { outcome: "answered", unanswered: [], judging: true, ...(wakeNotRetained ? { notNotified: true as const } : {}),
+    message: wakeNotRetained
+      ? `Your words were recorded and queued for your conversation with the team as ${deliveredQitemId}, but its agent wasn't notified: too many messages are already waiting for it. Your words alone allowed or denied nothing.`
+      : `Your words went to your conversation with the team as ${deliveredQitemId}. Its agent judges whether this exact action meets them, then allows or denies it, or asks you back. Your words alone allowed or denied nothing.` };
 }
 
 /** What became of a person's answer on a runner's permission request: handed to the receiving agent, or kept (the

@@ -72,11 +72,10 @@ export class QueueTransferSource {
       const present = archive.selection.qitemIds.filter(id => !missing.includes(id));
       const current = present.length ? readQueueTransfer(db, { kind: "qitems", names: present }) : { rows: [], erasedIds: [] };
       const byId = new Map(current.rows.map(row => [row.qitemId, canonicalQueueJson(row)]));
-      for (const row of current.erasedIds) byId.set(String(row.qitemId), canonicalQueueJson(row));
-      const changed = [...archive.rows.map(row => row.wire), ...archive.erasedIdRows].flatMap(row => {
-        const id = String(row.qitemId);
-        return byId.has(id) && byId.get(id) !== canonicalQueueJson(row) ? [id] : [];
-      });
+      const markersById = new Map(current.erasedIds.map(row => [String(row.qitemId), canonicalQueueJson(row)]));
+      const archivedRows = new Map(archive.rows.map(row => [row.qitemId, canonicalQueueJson(row.wire)]));
+      const archivedMarkers = new Map(archive.erasedIdRows.map(row => [String(row.qitemId), canonicalQueueJson(row)]));
+      const changed = present.filter(id => byId.get(id) !== archivedRows.get(id) || markersById.get(id) !== archivedMarkers.get(id));
     if (missing.length || changed.length) throw new QueueTransferOperationError("archive_stale", 409, {
       changed, missing, next: "Re-export on the source, stage on the destination, then authorize the new digest." });
       const fenced = db.prepare<[string], string>("SELECT qitem_id FROM queue_transfer_relinquished WHERE qitem_id IN (SELECT value FROM json_each(?))").pluck().all(ids);

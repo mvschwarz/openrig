@@ -20,6 +20,9 @@ import { TranscriptStore } from "../src/domain/transcript-store.js";
 import { WhoamiService, ROSTER_BUILDING_NOTE } from "../src/domain/whoami-service.js";
 import { markRigBuilding, unmarkRigBuilding } from "../src/domain/rigs-being-built.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { closeEndedNetworkInstructions, NETWORK_INSTRUCTIONS_TAG, networkInstructionsKey } from "../src/domain/network/network-instructions.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
 
 function setupDb(): Database.Database {
   return createFullTestDb();
@@ -323,22 +326,87 @@ describe("WhoamiService", () => {
     expect(result!.runtimeContext?.runtime).toBe("claude-code");
   });
 
-  // A connected seat is told so: the binding id, its address on the hub and the hub, query hidden; not the peer list.
-  function bind(nodeId: string, id: string, state: "active" | "revoked" | "disconnected", hubUrl = "https://hub.example/mcp?key=secret") {
-    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, state, created_at, updated_at)
-      VALUES (?, ?, 'dev-impl@my-rig', ?, 'alex@team', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run(id, nodeId, hubUrl, state);
+  // A connected seat is told so: the binding id, its address on the network, its connection and network (once the hub
+  // has said them), and the hub, query hidden; not the peer list.
+  function bind(nodeId: string, id: string, state: "active" | "revoked" | "disconnected", hubUrl = "https://hub.example/mcp?key=secret",
+    ids: { connection: string | null; network: string | null } = { connection: `con_${id.slice(-2)}`, network: "net7f3a9c" }) {
+    db.prepare(`INSERT INTO network_bindings (id, node_id, local_session, hub_url, hub_seat, connection_id, network_id, state, created_at, updated_at)
+      VALUES (?, ?, 'dev-impl@my-rig', ?, 'dev-impl@my-rig@host-1a2b3c4d', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+      .run(id, nodeId, hubUrl, ids.connection, ids.network, state);
   }
 
-  it("names the seat's active network binding in its identity, with the hub's query hidden", () => {
+  it("names the seat's active network binding in its identity: its address, connection and network, with the hub's query hidden", () => {
     const { nodeA, nodeB } = seedRig();
     bind(nodeA.id, "netb-00000000000000000001", "disconnected");
     bind(nodeA.id, "netb-00000000000000000002", "active");
     expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toEqual({
-      id: "netb-00000000000000000002", hubSeat: "alex@team", hubUrl: "https://hub.example/mcp (query hidden)" });
+      id: "netb-00000000000000000002", hubSeat: "dev-impl@my-rig@host-1a2b3c4d", connection: "con_02", network: "net7f3a9c",
+      hubUrl: "https://hub.example/mcp (query hidden)", requestExample: "rig network request <peer> --id <request-id> --body-file <file>" });
     // A seat with no binding, or only an ended one, has no networkBinding key at all.
     expect(svc.resolve({ nodeId: nodeB.id })!.identity).not.toHaveProperty("networkBinding");
     db.prepare("UPDATE network_bindings SET state = 'revoked' WHERE id = 'netb-00000000000000000002'").run();
     expect(svc.resolve({ nodeId: nodeA.id })!.identity).not.toHaveProperty("networkBinding");
+  });
+
+  it("names the standing instructions OpenRig gave the seat for its network, so it can read them again", () => {
+    const { nodeA } = seedRig();
+    bind(nodeA.id, "netb-00000000000000000003", "active");
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).not.toHaveProperty("instructions");
+    const key = networkInstructionsKey({ nodeId: nodeA.id, connectionId: "con_03", networkId: "net7f3a9c" })!;
+    const notice = (id: string, at: string) => db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)
+      VALUES (?, ?, ?, 'daemon@kernel', 'dev-impl@my-rig', 'pending', 'Standing instructions', ?)`).run(id, at, at,
+      JSON.stringify([NETWORK_INSTRUCTIONS_TAG, "network-binding:netb-00000000000000000003"]));
+    notice(`${key}-00000001`, "2026-01-02T00:00:00.000Z");
+    notice(`${key}-00000002`, "2026-01-03T00:00:00.000Z");
+    // The latest one; red before: whoami named none.
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000003", instructions: `${key}-00000002` });
+  });
+
+  it("names no standing instructions while the only notice for the connection closed when an earlier binding ended; one the seat closed itself stays named", async () => {
+    const { nodeA } = seedRig();
+    const ids = { connection: "con_04", network: "net7f3a9c" };
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const key = networkInstructionsKey({ nodeId: nodeA.id, connectionId: ids.connection, networkId: ids.network })!;
+    const give = (id: string, binding: string) => queueRepo.create({ qitemId: id, sourceSession: "daemon@kernel", destinationSession: "dev-impl@my-rig",
+      body: "Standing instructions", tags: [NETWORK_INSTRUCTIONS_TAG, `network-binding:${binding}`], nudge: false });
+    // An earlier binding on the same seat, connection and network had a notice, which closed when that binding ended.
+    bind(nodeA.id, "netb-00000000000000000004", "disconnected", undefined, ids);
+    await give(`${key}-00000001`, "netb-00000000000000000004");
+    expect(closeEndedNetworkInstructions({ db, queueRepo }, { id: "netb-00000000000000000004", nodeId: nodeA.id, connectionId: ids.connection,
+      networkId: ids.network, state: "disconnected", awaitingReconnectAt: null } as never)).toBeNull();
+    expect(queueRepo.getById(`${key}-00000001`)).toMatchObject({ state: "done", closureReason: "canceled" });
+    // The later binding, before its first pass gives its own: none named. Red before: whoami named the closed one.
+    bind(nodeA.id, "netb-00000000000000000005", "active", undefined, ids);
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).not.toHaveProperty("instructions");
+    // Its own notice, which the seat read and closed itself, stays named.
+    await give(`${key}-00000002`, "netb-00000000000000000005");
+    queueRepo.update({ qitemId: `${key}-00000002`, actorSession: "dev-impl@my-rig", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000005", instructions: `${key}-00000002` });
+  });
+
+  it("names only the notice given to this binding: a later binding on the same connection has none until its own, even when the seat read the earlier one", async () => {
+    const { nodeA } = seedRig();
+    const ids = { connection: "con_06", network: "net7f3a9c" };
+    const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    const key = networkInstructionsKey({ nodeId: nodeA.id, connectionId: ids.connection, networkId: ids.network })!;
+    const give = (id: string, binding: string) => queueRepo.create({ qitemId: id, sourceSession: "daemon@kernel", destinationSession: "dev-impl@my-rig",
+      body: "Standing instructions", tags: [NETWORK_INSTRUCTIONS_TAG, `network-binding:${binding}`], nudge: false });
+    // The earlier binding's notice, which the seat read and closed; then that binding ended.
+    bind(nodeA.id, "netb-00000000000000000006", "disconnected", undefined, ids);
+    await give(`${key}-00000001`, "netb-00000000000000000006");
+    queueRepo.update({ qitemId: `${key}-00000001`, actorSession: "dev-impl@my-rig", state: "done", closureReason: "no-follow-on", resolution: "Read." });
+    // The later binding on the same connection, before its first pass: none. Red before: whoami named the earlier one's.
+    bind(nodeA.id, "netb-00000000000000000007", "active", undefined, ids);
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).not.toHaveProperty("instructions");
+    await give(`${key}-00000002`, "netb-00000000000000000007");
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({ id: "netb-00000000000000000007", instructions: `${key}-00000002` });
+  });
+
+  it("a binding still waiting for the hub's ids says so with a null connection and network", () => {
+    const { nodeA } = seedRig();
+    bind(nodeA.id, "netb-00000000000000000005", "active", "https://hub.example/mcp", { connection: null, network: null });
+    expect(svc.resolve({ nodeId: nodeA.id })!.identity.networkBinding).toMatchObject({
+      id: "netb-00000000000000000005", hubSeat: "dev-impl@my-rig@host-1a2b3c4d", connection: null, network: null, hubUrl: "https://hub.example/mcp" });
   });
 
   it("hides a hub URL's fragment as well as its query, since whoami lands in transcripts", () => {

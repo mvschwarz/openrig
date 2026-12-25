@@ -7,11 +7,14 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
+import type { HubConnect, HubSession } from "../../daemon/src/domain/network/hub-client.js";
 import { networkCommand, shownHubUrl, type NetworkDeps } from "../src/commands/network.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { migrate } from "../../daemon/src/db/migrate.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
+import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { networkRoutes } from "../../daemon/src/routes/network.js";
 
 let db: Database.Database;
@@ -20,31 +23,58 @@ let app: Hono;
 let rigs: RigRepository;
 /** Each write the CLI sent, with how long it would wait for the daemon. */
 const posts: Array<{ url: string; timeoutMs?: number }> = [];
-/** An account that answers the connector routes: a key for the one-time code, a bearer for each newly listed name. */
-const listed = new Set<string>();
+/** This machine's id, the location in its seats' network addresses (routesWith's selfHostId). */
+const HOST = "host-a";
+/** The seat these tests connect, and its address on a network: its own name at this machine's id. */
+const SEAT = "dev-impl@lab";
+const OWN = `${SEAT}@${HOST}`;
+/** The network the default account answers for. */
+const LAB_NETWORK = { id: "net7f3a9c", handle: "labnet", label: "Lab" };
+/** The connection a network issues a seat listed by its own name: one per name here, so a relisted seat keeps it. */
+const connectionOf = (local: string) => `con_${local.slice(0, local.indexOf("@")).replace("-", "")}`;
+/** A participant as the daemon sends it in an identities PUT: by its own name, with its connection once it has one. */
+type SentParticipant = { local?: string; connection?: string; previous?: string; held?: string };
+/** A 0.8.2 network's answer for each participant sent, in order, echoing its key: a seat listed by its own name gets its
+ *  address at the sending machine (`host`), its connection, and a bearer when it's new (sent without a connection). */
+const identitiesAnswer = (body: { host?: string; participants?: SentParticipant[] }) => (body.participants ?? []).map((p) => p.local
+  ? { local: p.local, hubSeat: `${p.local}@${body.host}`, connection: p.connection ?? connectionOf(p.local), state: "connected",
+    ...(p.connection ? {} : { bearer: `bear-${connectionOf(p.local)}` }) }
+  : { held: p.held, connection: p.connection });
+/** Each identities PUT the default account was sent, as sent. */
+const identityPuts: Array<{ instance?: string; host?: string; participants?: SentParticipant[] }> = [];
+/** An account that answers the connector routes: a key for the one-time code, and each identities PUT as a 0.8.2 network. */
 const accountFetch = async (url: string, init: { method: string; body: string }) => {
   const path = new URL(url).pathname;
-  const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+  const body = JSON.parse(init.body) as { code?: string; host?: string; participants?: SentParticipant[] };
   const reply = (status: number, json: unknown) => ({ status, json: async () => json });
   if (path === "/api/connector/enroll") return body.code === "ec1.page" ? reply(200, { installation: { id: "inst-1", name: "lab" }, key: "oik1_c_inst-1_key" }) : reply(400, { error: "code_not_current" });
-  const participants = (body.participants ?? []).map((name) => (listed.has(name) ? { name, state: "connected" } : (listed.add(name), { name, state: "connected", bearer: `bear-${name}` })));
-  return reply(200, { participants, mcp: "https://account.example/mcp", rig: "acct" });
+  if (path === "/api/connector/identities") identityPuts.push(body);
+  return reply(200, { participants: identitiesAnswer(body), mcp: "https://account.example/mcp", network: LAB_NETWORK });
 };
-const routesWith = (bearerToken: string | null) => {
+const routesWith = (bearerToken: string | null, fetchFromAccount: typeof accountFetch = accountFetch, hubConnect?: HubConnect) => {
   const next = new Hono();
   next.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); await n(); });
-  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch, selfHostId: () => "host-a" }));
+  next.route("/api/network", networkRoutes({ home, bearerToken, accountFetch: fetchFromAccount as never, selfHostId: () => HOST, ...(hubConnect ? { hubConnect } : {}) }));
   return next;
 };
+/** A seat of rig lab in its pod dev, as a rig spec makes one: its network name comes from its pod and member. */
+function devSeat(member: string, sessionId: string) {
+  const rig = rigs.listRigs().find((r) => r.name === "lab")!;
+  if (!db.prepare("SELECT 1 FROM pods WHERE id = 'pod-dev'").get()) db.prepare("INSERT INTO pods (id, rig_id, namespace, label) VALUES ('pod-dev', ?, 'dev', 'Dev')").run(rig.id);
+  const node = rigs.addNode(rig.id, `dev.${member}`, { runtime: "claude-code", podId: "pod-dev" });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(sessionId, node.id, `dev-${member}@lab`);
+  return node;
+}
 beforeEach(() => {
   db = new Database(":memory:");
   migrate(db, ALL_MIGRATIONS);
   rigs = new RigRepository(db);
-  const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
-  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'dev-impl@lab', 'running')").run(node.id);
+  rigs.createRig("lab");
+  devSeat("impl", "s1");
   home = mkdtempSync(join(tmpdir(), "openrig-network-cli-"));
   app = routesWith(null);
   posts.length = 0;
+  identityPuts.length = 0;
 });
 afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); vi.restoreAllMocks(); vi.unstubAllEnvs(); process.exitCode = undefined; });
 
@@ -79,7 +109,6 @@ it.each([
   ["--code-file", (readStdin: () => Promise<string>) => ({ readCodeFile: (path: string) => { if (path !== "/code") throw new Error("no such file"); return CODE; }, readStdin }), ["--code-file", "/code"]],
   ["--code-stdin", (readStdin: () => Promise<string>) => ({ readStdin }), ["--code-stdin"]],
 ] as const)("enrolls with the one-time code from %s, as with the argument, without the code on the command line or in output", async (flag, deps, args) => {
-  listed.clear();
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   const readStdin = vi.fn(async () => `${CODE}\n`);
@@ -87,7 +116,7 @@ it.each([
   await cli({}, deps(readStdin)).parseAsync(argv);
   expect(process.exitCode).toBeUndefined();
   // The account stub enrolls only for this exact code, so enrolling proves the read code reached the enrollment body.
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nConnect a seat with rig network connect/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect/);
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations"]);
   expect(readStdin).toHaveBeenCalledTimes(flag === "--code-stdin" ? 1 : 0);
   expect(argv.join(" ")).not.toContain(CODE);
@@ -95,7 +124,6 @@ it.each([
 });
 
 it("reads --code-file from disk with the default reader, trimmed, and notes a file others can read without showing it", async () => {
-  listed.clear();
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   const file = join(home, "code.txt");
@@ -131,28 +159,60 @@ it("refuses a missing, doubled or unreadable code before contacting the daemon, 
   expect(printed(err)).not.toContain(CODE);
 });
 
-it("connects a seat with its token file, shows it in status without the token, and disconnects it", async () => {
+it("connects a seat with its token file as the address the hub assigned, shows it waiting for the hub's ids without the token, and disconnects it", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
-  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"]);
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> alex@team at https:\/\/hub\.example\/mcp  no contact yet/);
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]);
+  // The hub gives its connection and network on the connector's first pass; until then it takes no work, and says so.
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/hub\.example\/mcp  waiting for the hub's ids  no contact yet\nIt takes no work until the hub gives its ids \(its connection and network\), which the connector asks for on its first pass; rig network status shows where it stands\.\nOpenRig gives dev-impl@lab this network's standing instructions itself, before its first network work; rig network status shows whether it has read them\.$/);
 
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/hub\.example\/mcp  waiting for the hub's ids  no contact yet$/);
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
   const status = String(out.mock.calls.at(-1)?.[0]);
-  expect(JSON.parse(status).bindings).toEqual([expect.objectContaining({ localSession: "dev-impl@lab", hubSeat: "alex@team", state: "active" })]);
+  expect(JSON.parse(status).bindings).toEqual([expect.objectContaining({ localSession: SEAT, hubSeat: OWN, connectionId: null, networkId: null, state: "active" })]);
   expect(status).not.toContain("tok-abc");
 
-  await cli().parseAsync(["node", "rig", "network", "disconnect", "dev-impl@lab", "--reason", "done"]);
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> alex@team .*disconnected \(done\)\nRemove the participant on the hub too/);
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT, "--reason", "done"]);
+  const disconnected = String(out.mock.calls.at(-1)?.[0]);
+  expect(disconnected).toMatch(/^Disconnected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a .*disconnected \(done\)\nRemove the participant on the hub too/);
+  // An ended binding takes no work whatever it was waiting for, so it isn't shown waiting.
+  expect(disconnected).not.toContain("waiting for the hub's ids");
   expect(process.exitCode).toBeUndefined();
+});
+
+it("with --hub, --as is the address the hub assigned: required, and refused by the daemon unless it's the seat's own name at this machine's id", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const hub = ["--hub", "https://hub.example/mcp", "--token-file", "/tok"];
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, ...hub]);
+  expect(process.exitCode).toBe(1);
+  // One spelling of an address wherever a person reads it. Red before: these words said pod-member@rig@<this machine's id>.
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("With --hub, give --as <address>: the seat's address the hub assigned, pod-seat@rig@location, where the location is this machine's id.");
+  expect(posts).toEqual([]);
+  // A participant name of the old shape, or an address at another machine, isn't this seat's address.
+  for (const given of ["alex@team", "dev-impl@lab@host-b"]) {
+    process.exitCode = undefined;
+    await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", SEAT, "--as", given, ...hub]);
+    expect(process.exitCode).toBe(1);
+    expect(String(err.mock.calls.at(-1)?.[0])).toBe(`'${given}' isn't this seat's address on the network: a seat joins as its own name at this machine's id, ${OWN}. Connect with --as ${OWN}, the address the hub must have assigned it. (address_not_this_seat)`);
+  }
+  expect((await app.request("/api/network/bindings").then((r) => r.json()) as { bindings: unknown[] }).bindings).toHaveLength(0);
+});
+
+it("through the account, a seat joins as its own name: --as is refused before anything is sent", async () => {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--as", "alpha"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe(`Through the account, a seat joins the network as its own name, so there's no name to give: run rig network connect ${SEAT} without --as. Its address is its name at this machine's id.`);
+  expect(posts).toEqual([]);
 });
 
 it("names the daemon's refusal and exits 1, and an unreadable token file sends nothing", async () => {
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
-  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "nobody@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"]);
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "nobody@lab", "--hub", "https://hub.example/mcp", "--as", `nobody@lab@${HOST}`, "--token-file", "/tok"]);
   expect(String(err.mock.calls.at(-1)?.[0])).toBe("No local seat is named 'nobody@lab'. (seat_not_found)");
   expect(process.exitCode).toBe(1);
   process.exitCode = undefined;
-  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/missing"]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/missing"]);
   expect(String(err.mock.calls.at(-1)?.[0])).toBe("Can't read the token file: no such file");
   expect(process.exitCode).toBe(1);
   expect((await app.request("/api/network/bindings").then((r) => r.json()) as { bindings: unknown[] }).bindings).toHaveLength(0);
@@ -161,7 +221,7 @@ it("names the daemon's refusal and exits 1, and an unreadable token file sends n
 it("a plain-http hub needs --allow-http: refused with the remedy, then connected and shown unencrypted in status and JSON", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
-  const args = ["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "http://192.0.2.7:7433/mcp", "--as", "alex@team", "--token-file", "/tok"];
+  const args = ["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "http://192.0.2.7:7433/mcp", "--as", OWN, "--token-file", "/tok"];
   await cli({ "/tok": "tok-abc" }).parseAsync(args);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toMatch(/plain http, .*unencrypted.*--allow-http to accept that for this binding\. \(http_not_allowed\)$/);
@@ -169,7 +229,7 @@ it("a plain-http hub needs --allow-http: refused with the remedy, then connected
 
   await cli({ "/tok": "tok-abc" }).parseAsync([...args, "--allow-http"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> alex@team at http:\/\/192\.0\.2\.7:7433\/mcp  UNENCRYPTED \(http, allowed for this binding\)/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at http:\/\/192\.0\.2\.7:7433\/mcp  UNENCRYPTED \(http, allowed for this binding\)/);
   await cli().parseAsync(["node", "rig", "network", "status"]);
   expect(String(out.mock.calls.at(-1)?.[0])).toContain("UNENCRYPTED (http, allowed for this binding)");
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
@@ -180,7 +240,7 @@ it("a plain-http hub needs --allow-http: refused with the remedy, then connected
 
 it("status shows a hub item closed elsewhere under its binding, in text and JSON", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
-  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"]);
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]);
   const bindingId = String(out.mock.calls.at(-1)?.[0]).match(/netb-[0-9a-f]{20}/)![0];
   db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, settled_at, outcome, last_error)
     VALUES ('qitem-net-0001', ?, 'hub-9', '2026-11-11T19:00:00Z', '2026-11-11T19:01:00Z', 'closed_on_hub', 'closed elsewhere (done, canceled)')`).run(bindingId);
@@ -191,43 +251,253 @@ it("status shows a hub item closed elsewhere under its binding, in text and JSON
 });
 
 it("enrolls with the account page's code, connects a seat by name through it, and shows both in status", async () => {
-  listed.clear();
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   await cli().parseAsync(["node", "rig", "network", "enroll", "ec1.page", "--site", "https://account.example"]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nConnect a seat with rig network connect <seat> --as <name>\.$/);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-[0-9a-f]{20}\)\nFleet inventory: not shared unless you choose to[^\n]*\nConnect a seat with rig network connect <seat>: it joins as its own name at this machine's id\.$/);
 
-  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team"]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--hub", "https://hub.example/mcp", "--as", OWN]);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toBe("Give both --hub and --token-file, or neither to connect through the enrolled account.");
   process.exitCode = undefined;
 
-  await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha"]);
+  // No name to choose: the seat is listed by its own name, and the network answers its address, connection and network.
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
   expect(process.exitCode).toBeUndefined();
-  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp  no contact yet\nWork for alpha@acct reaches dev-impl@lab/);
+  expect(identityPuts[0]).toMatchObject({ instance: HOST, host: HOST, participants: [{ local: SEAT }] });
+  const connected = String(out.mock.calls.at(-1)?.[0]);
+  expect(connected).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/mcp  in Lab \(labnet\)  no contact yet\nWork for dev-impl@lab@host-a reaches dev-impl@lab/);
+  expect(connected).not.toContain("waiting for the hub's ids");
   await cli().parseAsync(["node", "rig", "network", "status"]);
   const status = String(out.mock.calls.at(-1)?.[0]).split("\n");
-  expect(status[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ as installation lab \(neti-/);
-  expect(status[1]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> alpha@acct at https:\/\/account\.example\/mcp/);
+  // The account's answer named the network, so the enrollment knows it now.
+  expect(status[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ in Lab \(labnet\) as installation lab \(neti-/);
+  // Under the enrollment, its sharing choice as it is now (CodeRabbit on #4394), then the connection.
+  expect(status[1]).toMatch(/^  Fleet inventory: not shared unless you choose to/);
+  expect(status[2]).toMatch(/^netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/mcp  in Lab \(labnet\)  no contact yet$/);
+  // Its standing instructions come from OpenRig, on the connector's first pass; before it, status says they aren't given yet.
+  expect(status[3]).toBe("  standing instructions: not given yet; OpenRig gives them on the connector's next pass");
+  expect(connected).toContain("\nOpenRig gives dev-impl@lab this network's standing instructions itself, before its first network work; rig network status shows whether it has read them.");
   await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
-  expect(String(out.mock.calls.at(-1)?.[0])).not.toMatch(/oik1_|bear-alpha/);
+  const json = String(out.mock.calls.at(-1)?.[0]);
+  expect(JSON.parse(json).bindings).toEqual([expect.objectContaining({ hubSeat: OWN, connectionId: connectionOf(SEAT), networkId: LAB_NETWORK.id, participantName: SEAT })]);
+  expect(json).not.toMatch(/oik1_|bear-/);
 
-  await cli().parseAsync(["node", "rig", "network", "disconnect", "dev-impl@lab"]);
+  await cli().parseAsync(["node", "rig", "network", "disconnect", SEAT]);
   expect(process.exitCode).toBeUndefined();
   const disconnected = String(out.mock.calls.at(-1)?.[0]);
-  expect(disconnected).toMatch(/\nThe account stopped listing alpha, which revokes it there\.$/);
+  expect(disconnected).toMatch(/\nThe account stopped listing dev-impl@lab, which revokes it there\.$/);
   expect(disconnected).not.toContain("Remove the participant on the hub");
   // Every network write waits past the daemon's 30 s account deadline, so the account's own answer is what's shown.
   expect(posts.map((p) => p.url)).toEqual(["/api/network/installations", "/api/network/bindings", expect.stringMatching(/^\/api\/network\/bindings\/.+\/disconnect$/)]);
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
 });
 
+// The account can refuse the whole participant list. Its words are shown, cleaned for display; with none that can be
+// shown, Core says which refusal it was.
+const refusedFallback = "The account refused this installation's participant list (participants_refused).";
+it.each([
+  ["the account's advice", "Reconnect the existing agent, Replace it, or use a new agent.", "Reconnect the existing agent, Replace it, or use a new agent."],
+  ["advice with terminal controls", "\u001b[31mReconnect\u001b[0m\nusing\tReplace\u0000or\u202euse a new agent.\u2028", "Reconnect using Replace or use a new agent."],
+  ["ordinary advice over the display cap", "a".repeat(401), "a".repeat(400)],
+  ["an emoji that ends at the display cap, kept whole", "a".repeat(398) + "😀" + "b", "a".repeat(398) + "😀"],
+  ["an emoji the display cap would split, dropped whole", "a".repeat(399) + "😀", "a".repeat(399)],
+  ["advice at the raw limit", "a".repeat(4096), "a".repeat(400)],
+  ["advice over the raw limit", "a".repeat(4097), refusedFallback],
+  ["oversized advice before whitespace cleaning", " ".repeat(4096) + "Reconnect.", refusedFallback],
+  ["no message", undefined, refusedFallback],
+  ["a null message", null, refusedFallback],
+  ["a JSON object", { action: "Reconnect" }, refusedFallback],
+  ["a JSON array", ["Reconnect"], refusedFallback],
+  ["a JSON string", '{"action":"Reconnect"}', refusedFallback],
+  ["an empty message", "", refusedFallback],
+  ["only whitespace and controls", " \t\n\u0000\u001b[31m\u001b[0m\u202e", refusedFallback],
+] as const)("a refusal of the participant list shows %s in text and JSON", async (_case, message, expected) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 409, json: async () => ({ error: "participants_refused", message }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+
+  for (const json of [false, true]) {
+    process.exitCode = undefined;
+    await cli().parseAsync(["node", "rig", "network", "connect", SEAT, ...(json ? ["--json"] : [])]);
+    const output = String(err.mock.calls.at(-1)?.[0]);
+    if (json) expect(JSON.parse(output)).toEqual({ error: "participants_refused", message: expected });
+    else expect(output).toBe(`${expected} (participants_refused)`);
+    expect(process.exitCode).toBe(1);
+  }
+  expect((await app.request("/api/network/bindings").then((r) => r.json())).bindings).toHaveLength(0);
+});
+
+// A refused list shows the account's own words (a network may say what this version needs); a lost enrollment gets Core's
+// remedy, whatever the account says. A names refusal is the next test's.
+it.each([
+  [400, "bad_request", "Reconnect instead."],
+  [401, "not_enrolled", "The account doesn't recognize this installation any more. Get a new code from the account page and run rig network enroll <code> --site https://account.example/ --replace."],
+  [409, "other_conflict", "Reconnect instead."],
+] as const)("an account %s %s refusal shows the account's words, or Core's remedy for a lost enrollment", async (status, error, message) => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status, json: async () => ({ error, message: "Reconnect instead." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
+  expect(JSON.parse(String(err.mock.calls.at(-1)?.[0]))).toEqual({ error, message });
+  expect(process.exitCode).toBe(1);
+});
+
+// A names refusal of a seat that keeps the network's rule (an account whose hub doesn't take this version's names, say) keeps
+// the account's words, says the hub may not be updated yet, and says the seat isn't connected while the enrollment stays.
+it("an account's names refusal of a seat that keeps the rule keeps its words and says the hub may not be updated yet", async () => {
+  app = routesWith(null, async (url, init) => new URL(url).pathname === "/api/connector/identities"
+    ? { status: 400, json: async () => ({ error: "bad_names", message: "Names are lowercase letters, digits and inner dashes." }) }
+    : accountFetch(url, init));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--json"]);
+  const shown = JSON.parse(String(err.mock.calls.at(-1)?.[0])) as { error: string; message: string };
+  expect(shown.error).toBe("bad_names");
+  expect(shown.message).toContain(`The account refused ${SEAT}: "Names are lowercase letters, digits and inner dashes." ${SEAT} keeps`);
+  expect(shown.message).toContain("so the account's network hub may not be updated for this version of OpenRig yet.");
+  expect(shown.message).toMatch(new RegExp(`${SEAT} isn't connected, and this machine's enrollment \\(neti-[0-9a-f]{20}\\) is kept`));
+  // Printed for a person, the code shows once, after the words.
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  const printed = String(err.mock.calls.at(-1)?.[0]);
+  expect(printed).toBe(`${shown.message} (bad_names)`);
+  expect(process.exitCode).toBe(1);
+});
+
+it("with two networks: enroll names each, connect takes --network, status names it, and unenroll says what the account confirmed", async () => {
+  // An account that names the code's network and can end an installation (until it's switched off below).
+  const networks: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "Beta" },
+  };
+  const installs = new Map<string, { network: { id: string; handle: string; label: string } }>();
+  let unenrollOffered = false;
+  const twoNetworks = async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string; host?: string; participants?: SentParticipant[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    if (path === "/api/connector/enroll") {
+      const network = networks[body.code ?? ""];
+      if (!network) return reply(400, { error: "code_not_current" });
+      installs.set(`oik1_${network.id}_key`, { network });
+      return reply(200, { installation: { id: `inst-${network.id}`, name: "lab" }, key: `oik1_${network.id}_key`, network });
+    }
+    const install = installs.get(init.headers?.Authorization?.replace(/^Bearer /, "") ?? "");
+    if (!install) return reply(401, { error: "not_enrolled" });
+    if (path === "/api/connector/unenroll") return unenrollOffered ? reply(200, { ok: true }) : reply(404, { error: "not_found" });
+    return reply(200, { participants: identitiesAnswer(body), mcp: `https://account.example/n/${install.network.handle}/mcp`, network: install.network });
+  };
+  app = routesWith(null, twoNetworks as never);
+  devSeat("qa", "s2");
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const last = (spy: typeof out) => String(spy.mock.calls.at(-1)?.[0]);
+
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Alpha \(hhalpha\) as installation lab \(neti-[0-9a-f]{20}\)\n/);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Beta \(hhbeta\) as installation lab \(neti-/);
+
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toMatch(/Name the network with --network <network>: Alpha \(hhalpha\): hhalpha; Beta \(hhbeta\): hhbeta\. \(network_selection_needed\)$/);
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--network", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  // Each seat's address is its own name at this machine's id, whichever network it joins.
+  expect(last(out)).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> dev-impl@lab@host-a at https:\/\/account\.example\/n\/hhalpha\/mcp  in Alpha \(hhalpha\)  no contact yet\n/);
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-qa@lab", "--network", "Beta"]);
+  expect(last(out)).toContain("-> dev-qa@lab@host-a at https://account.example/n/hhbeta/mcp");
+
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = last(out).split("\n");
+  expect(status.filter((l) => l.startsWith("Enrolled at")).map((l) => l.replace(/\(neti-[0-9a-f]{20}\)/, "(neti)"))).toEqual([
+    "Enrolled at https://account.example/ in Alpha (hhalpha) as installation lab (neti)",
+    "Enrolled at https://account.example/ in Beta (hhbeta) as installation lab (neti)",
+  ]);
+  expect(status.find((l) => l.includes("dev-impl@lab"))).toContain("at https://account.example/n/hhalpha/mcp  in Alpha (hhalpha)");
+
+  // An account that can't end an installation yet: the seat is disconnected here, and the account page is the remedy.
+  await cli().parseAsync(["node", "rig", "network", "unenroll", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Unenrolled Alpha \(hhalpha\) at https:\/\/account\.example\/ \(neti-[0-9a-f]{20}\)\.\nDisconnected 1 seat:\n  netb-[0-9a-f]{20}  dev-impl@lab\nThe account couldn't confirm it ended the installation \(this account doesn't offer ending an installation from here yet\): remove it on the account page\.$/);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const after = last(out);
+  expect(after).not.toContain("in Alpha (hhalpha) as installation");
+  expect(after).toContain("couldn't confirm the account dropped dev-impl@lab: its network was unenrolled here, so remove it on the account page");
+  expect(after).toMatch(/dev-qa@lab -> dev-qa@lab@host-a at https:\/\/account\.example\/n\/hhbeta\/mcp  in Beta \(hhbeta\)/);
+
+  unenrollOffered = true;
+  await cli().parseAsync(["node", "rig", "network", "unenroll", "Beta"]);
+  expect(last(out)).toMatch(/\nThe account ended the installation, so its names are dropped there\.$/);
+  expect(posts.filter((p) => p.url.endsWith("/unenroll")).every((p) => (p.timeoutMs ?? 0) >= 45_000)).toBe(true);
+});
+
+it("--replace stays a plain flag: today's `enroll --replace <code>` keeps its code, and --network names which of several to replace", async () => {
+  // Each code is a new installation in its network; ending one always succeeds.
+  const networks: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "a.2": { id: "netalpha", handle: "hhalpha", label: "Alpha" },
+    "a.3": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "Beta" },
+  };
+  const ended: string[] = [];
+  app = routesWith(null, (async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    if (path === "/api/connector/enroll") {
+      const network = networks[body.code ?? ""];
+      return network ? reply(200, { installation: { id: `inst-${body.code}`, name: "lab" }, key: `oik1_${body.code}_key`, network }) : reply(400, { error: "code_not_current" });
+    }
+    if (path === "/api/connector/unenroll") { ended.push(init.headers?.Authorization ?? ""); return reply(200, { ok: true }); }
+    // No seat is connected in this test, so no participant list is sent; the answer's shape is a 0.8.2 network's.
+    return reply(200, { participants: [], mcp: "https://account.example/mcp", network: networks["a.1"] });
+  }) as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const last = (spy: typeof out) => String(spy.mock.calls.at(-1)?.[0]);
+  const installationIds = async () => ((await (await app.request("/api/network/bindings")).json()) as { installations: Array<{ installationId: string }> })
+    .installations.map((i) => i.installationId);
+
+  // One enrollment, today's argument order: the word after --replace is the code, not a network.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.2", ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Alpha \(hhalpha\) as installation lab \(neti-[0-9a-f]{20}\)\nThe account ended the old installation/);
+  expect(ended).toEqual(["Bearer oik1_a.1_key"]);
+  expect(await installationIds()).toEqual(["inst-a.2"]);
+
+  // Two enrollments: a bare --replace lists them, naming --network; --network picks one, in either order.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toMatch(/Name the network with --replace --network <network>: Alpha \(hhalpha\): hhalpha; Beta \(hhbeta\): hhbeta\. \(network_selection_needed\)$/);
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE, "--network", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(ended).toEqual(["Bearer oik1_a.1_key", "Bearer oik1_a.2_key"]);
+  expect((await installationIds()).sort()).toEqual(["inst-a.3", "inst-b.1"]);
+
+  // --network alone is refused before anything is sent: a code enrolls in its own network.
+  const sent = posts.length;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.3", ...SITE, "--network", "hhbeta"]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toBe("--network names the enrollment to replace, so it goes with --replace. A new code enrolls in the network it was made for.");
+  expect(posts.length).toBe(sent);
+});
+
 it("sends the operator bearer on its writes, so a daemon with one configured takes them", async () => {
   app = routesWith("op-secret");
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
-  const connectArgs = ["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"];
+  const connectArgs = ["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"];
   vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "wrong");
   await cli({ "/tok": "tok-abc" }).parseAsync(connectArgs);
   expect(process.exitCode).toBe(1);
@@ -257,7 +527,7 @@ it("shows provider removal pending and superseded distinctly without credentials
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const store = new NetworkBindingStore(db, home);
   const provider = { id: "example", installation: "local", participant: "alex" };
-  const b = store.create({ session: "dev-impl@lab", hubUrl: "https://hub.example/mcp", hubSeat: "alex@team", token: "private-work", provider, removal: { revision: "r1", token: "private-removal" } });
+  const b = store.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: OWN, token: "private-work", provider, removal: { revision: "r1", token: "private-removal" } });
   store.disconnect(b.id);
   await cli().parseAsync(["node", "rig", "network", "status"]);
   expect(String(out.mock.calls.at(-1)?.[0])).toContain("provider removal pending");
@@ -267,33 +537,243 @@ it("shows provider removal pending and superseded distinctly without credentials
   expect(text).not.toMatch(/private-work|private-removal/);
 });
 
-// The hub's rig_team lists the asking participant too; `peers` leaves out exactly the binding's own hub seat.
-function hubPeers(seats: Array<{ session: string; label?: string }>, hostedMembers?: Array<{ session: string; label?: string }>) {
-  app = new Hono();
-  app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: "alex@team",
-    team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}) } }));
+// Status must distinguish the current local connection from earlier records without changing either. Both bindings are
+// the same participant: the hub gave each the same connection.
+function reconnected(state: "revoked" | "disconnected", extra: Partial<Parameters<NetworkBindingStore["create"]>[0]> = {}) {
+  let now = new Date("2026-12-11T10:00:00Z");
+  const store = new NetworkBindingStore(db, home, () => now);
+  const input = { session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: OWN, token: "fixture-work-token", connection: connectionOf(SEAT), network: LAB_NETWORK.id, ...extra };
+  const old = store.create(input);
+  if (state === "revoked") store.markRevoked(old.id, "unknown or revoked credential");
+  else store.disconnect(old.id);
+  now = new Date("2026-12-11T11:00:00Z");
+  const current = store.create(input);
+  return { store, previous: store.get(old.id)!, current };
 }
 
-it("lists the hub's peers without the asking seat itself, in text and JSON", async () => {
+it.each(["revoked", "disconnected"] as const)("status puts the current connection before its %s history", async state => {
+  const { previous, current } = reconnected(state);
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
-  hubPeers([{ session: "lead@team", label: "the team lead" }, { session: "alex@team", label: "alex (the network owner's agent)" },
-    { session: "alex@team-2" }], [{ session: "alex@team" }, { session: "helper@team", label: "a hosted helper" }]);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`\n  Previous local connections:\n    ${previous.id}  `);
+  expect(text).toContain(state);
+  expect(text.split(previous.id)).toHaveLength(2);
+  expect(text).not.toMatch(/same thread|disconnected by the account/);
+});
+
+it("status leaves ended connections standalone when there is no active replacement", async () => {
+  const { store, previous, current } = reconnected("revoked");
+  store.disconnect(current.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.split("\n").filter(line => line.startsWith("netb-")).map(line => line.split(" ")[0])).toEqual([previous.id, current.id]);
+  expect(text).not.toContain("Previous local connections:");
+});
+
+it("status keeps the raw JSON, stored bindings and history unchanged", async () => {
+  const { store } = reconnected("disconnected");
+  const before = store.list();
+  const raw = await app.request("/api/network/bindings").then(r => r.json());
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe(JSON.stringify(raw, null, 2));
+  expect(store.list()).toEqual(before);
+});
+
+it.each(["pending", "unconfirmed", "superseded"] as const)("history retains cleanup, conflict and %s provider-removal notices", async status => {
+  const provider = { id: "fixture", installation: "local", participant: "alex" };
+  const { store, previous, current } = reconnected("disconnected", { provider, removal: { revision: "r1", token: "fixture-removal-token" } });
+  if (status !== "pending") store.reportProviderRemoval(previous.id, { provider, removalRevision: "r1", status });
+  // Model cleanup still owed after the receipt, whose normal sweep would otherwise clear this flag.
+  db.prepare("UPDATE network_bindings SET credential_cleanup_pending = 1 WHERE id = ?").run(previous.id);
+  db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, settled_at, outcome, last_error)
+    VALUES ('qitem-history', ?, 'hub-history', '2026-12-11T10:00:00Z', '2026-12-11T10:01:00Z', 'closed_on_hub', 'closed elsewhere')`).run(previous.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`Previous local connections:\n    ${previous.id}`);
+  expect(text).toContain("credential cleanup pending; the connector will retry");
+  expect(text).toContain(`provider removal ${status}`);
+  expect(text).toContain("hub item hub-history was closed elsewhere before its result arrived; the result stays on qitem-history");
+  expect(text).not.toMatch(/fixture-work-token|fixture-removal-token/);
+});
+
+const sameAccount = { installation: { id: "neti-fixture", name: SEAT, account: "inst-current" } };
+it("matches a renamed local seat by node and the same account/provider identity", async () => {
+  const { previous, current } = reconnected("revoked", sameAccount);
+  db.prepare("UPDATE network_bindings SET local_session = 'old-name@lab' WHERE id = ?").run(previous.id);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`Previous local connections:\n    ${previous.id}  old-name@lab`);
+});
+
+// The participant is its connection, which the hub issued it: a seat renamed, a location fixed or a network's front URL
+// changed moves the address or the URL and keeps the connection, so the earlier record is still that connection's history.
+it.each([
+  ["a moved address", { hubSeat: "dev-impl@lab@host-b" }],
+  ["a new front URL", { hubUrl: "https://hub.example/renamed-network/mcp" }],
+] as const)("keeps an ended record with %s on the same connection as that connection's history", async (_description, changes) => {
+  const { previous, current } = reconnected("disconnected", sameAccount);
+  app = new Hono();
+  app.get("/api/network/bindings", c => c.json({ bindings: [current, { ...previous, ...changes }] }));
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text.startsWith(`${current.id}  `)).toBe(true);
+  expect(text).toContain(`\n  Previous local connections:\n    ${previous.id}  ${SEAT} -> ${"hubSeat" in changes ? changes.hubSeat : OWN} at ${"hubUrl" in changes ? changes.hubUrl : "https://hub.example/mcp"}`);
+  expect(text.split(previous.id)).toHaveLength(2);
+});
+
+// These are older-daemon or distinct-identity response shapes; do not infer continuity from the shared display name.
+it.each([
+  ["another connection", { connectionId: "con_other" }],
+  ["no connection from the hub yet", { connectionId: null }],
+  ["another local node with the same name", { nodeId: "other-node" }],
+  ["another local enrollment", { installationId: "neti-other" }],
+  ["a replaced account installation", { accountInstallationId: "inst-old", provider: { id: "account", installation: "neti-fixture", participant: SEAT, remoteInstallation: "inst-old" } }],
+  ["another provider", { provider: { id: "other", installation: "neti-fixture", participant: SEAT, remoteInstallation: "inst-current" } }],
+  ["another provider installation", { provider: { id: "account", installation: "neti-other", participant: SEAT, remoteInstallation: "inst-current" } }],
+  ["another provider participant", { provider: { id: "account", installation: "neti-fixture", participant: "someone-else", remoteInstallation: "inst-current" } }],
+  ["missing node identity", { nodeId: undefined }],
+  ["missing enrollment metadata", { installationId: undefined }],
+  ["unknown legacy account installation", { accountInstallationId: null }],
+  ["missing provider metadata", { provider: undefined }],
+  ["no creation time", { createdAt: undefined }],
+  ["an invalid creation time", { createdAt: "unknown" }],
+  ["the same creation time", { createdAt: "2026-12-11T11:00:00Z" }],
+  ["a later ended record", { createdAt: "2026-12-11T12:00:00Z" }],
+] as const)("keeps %s visible as a separate binding", async (_description, changes) => {
+  const { previous, current } = reconnected("disconnected", sameAccount);
+  app = new Hono();
+  app.get("/api/network/bindings", c => c.json({ bindings: [current, { ...previous, ...changes, accountRemoval: "old-installation" }] }));
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).not.toContain("Previous local connections:");
+  expect(text.split("\n").filter(line => line.startsWith("netb-")).map(line => line.split(" ")[0])).toEqual([current.id, previous.id]);
+  expect(text).toContain("may still be listed under the old installation");
+});
+
+it("does not assign history to either of two ambiguous active bindings", async () => {
+  const { previous, current } = reconnected("disconnected");
+  app = new Hono();
+  const other = { ...current, id: "netb-other-active" };
+  app.get("/api/network/bindings", c => c.json({ bindings: [current, other, previous] }));
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const text = String(out.mock.calls.at(-1)?.[0]);
+  expect(text).not.toContain("Previous local connections:");
+  expect(text.split("\n").map(line => line.split(" ")[0])).toEqual([current.id, other.id, previous.id]);
+});
+
+// The hub's rig_team lists the asking participant too, and says which it is (`you`: its address, connection and network).
+// `peers` leaves out the member with that connection; from a hub that gives no connections, the member at exactly the
+// binding's own address.
+const LEAD = "orch-lead@acme@host-5e6f7a8b";
+const HELPER = "helper-one@acme@host-5e6f7a8b";
+const YOU = { address: OWN, connection: connectionOf(SEAT), network: LAB_NETWORK.id };
+type Peer = { session: string; connection?: string; label?: string; unavailable?: string; caveat?: string | null };
+function hubPeers(seats: Peer[], hostedMembers?: Peer[], you?: typeof YOU) {
+  app = new Hono();
+  app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: OWN, network: LAB_NETWORK.id,
+    team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}), ...(you ? { you } : {}) } }));
+}
+
+it("lists the hub's peers without the asking seat itself, in text and JSON; from a hub that gives no connections, by its exact address", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  // The same seat name at another machine is another agent: only the binding's own address is left out.
+  hubPeers([{ session: LEAD, label: "the team lead" }, { session: OWN, label: "this seat" }, { session: `${SEAT}@host-b` }],
+    [{ session: OWN }, { session: HELPER, label: "a hosted helper" }]);
   await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
-  expect(String(out.mock.calls.at(-1)?.[0])).toBe(["Peers alex@team can send to:", "  lead@team  the team lead", "  alex@team-2", "  helper@team  a hosted helper"].join("\n"));
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([`Peers ${OWN} can send to:`, `  ${LEAD}  the team lead`, `  ${SEAT}@host-b`, `  ${HELPER}  a hosted helper`].join("\n"));
 
   await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
   const json = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
-  expect(json.team.seats.map((p: { session: string }) => p.session)).toEqual(["lead@team", "alex@team-2"]);
-  expect(json.team.hostedMembers.map((p: { session: string }) => p.session)).toEqual(["helper@team"]);
-  expect(json).toMatchObject({ bindingId: "netb-fixture", hubSeat: "alex@team", team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here" } });
+  expect(json.team.seats.map((p: { session: string }) => p.session)).toEqual([LEAD, `${SEAT}@host-b`]);
+  expect(json.team.hostedMembers.map((p: { session: string }) => p.session)).toEqual([HELPER]);
+  expect(json).toMatchObject({ bindingId: "netb-fixture", hubSeat: OWN, network: LAB_NETWORK.id, team: { rig: { name: "team" }, lead: { session: LEAD }, leadNote: "send work here" } });
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("leaves out the asking seat by the connection the hub says is its own, under whatever address the hub lists it, and keeps every other connection", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  // The hub lists this seat at the address a rename moved it to; the address this binding last stored is another
+  // agent's now. The connection says which is which.
+  const renamed = { session: `${SEAT}@host-b`, connection: YOU.connection, label: "this seat, renamed" };
+  const reused = { session: OWN, connection: "con_other", label: "another agent at this seat's old address" };
+  hubPeers([{ session: LEAD, connection: "con_lead", label: "the team lead" }, renamed, reused],
+    [{ session: renamed.session, connection: YOU.connection }, { session: HELPER, connection: "con_helper", label: "a hosted helper" }], YOU);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([`Peers ${OWN} can send to:`, `  ${LEAD}  the team lead`,
+    `  ${OWN}  another agent at this seat's old address`, `  ${HELPER}  a hosted helper`].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  const json = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(json.team.seats.map((p: { connection: string }) => p.connection)).toEqual(["con_lead", "con_other"]);
+  expect(json.team.hostedMembers.map((p: { connection: string }) => p.connection)).toEqual(["con_helper"]);
+  expect(json.team.you).toEqual(YOU);
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("asks the hub for the binding's team without naming a rig, and sends nothing through a binding still waiting for the hub's ids", async () => {
+  const asked: Array<string | undefined> = [];
+  const hub = {
+    team: async (rigId?: string) => { asked.push(rigId); return { you: YOU, seats: [{ session: LEAD, connection: "con_lead" }, { session: OWN, connection: YOU.connection }] }; },
+    end: async () => {},
+  } as unknown as HubSession;
+  app = routesWith(null, accountFetch, async () => hub);
+  const store = new NetworkBindingStore(db, home);
+  const bound = store.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: OWN, token: "tok-abc", connection: YOU.connection, network: YOU.network });
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "peers", bound.id, "--json"]);
+  expect(process.exitCode).toBeUndefined();
+  const json = JSON.parse(String(out.mock.calls.at(-1)?.[0]));
+  expect(json).toMatchObject({ bindingId: bound.id, hubSeat: OWN, network: YOU.network });
+  expect(json.team.seats).toEqual([{ session: LEAD, connection: "con_lead" }]);
+  // The hub answers the network the participant's grant is for: no rig is read from the seat's address.
+  expect(asked).toEqual([undefined]);
+
+  store.disconnect(bound.id);
+  const waiting = store.create({ session: SEAT, hubUrl: "https://hub.example/mcp", hubSeat: OWN, token: "tok-abc" });
+  await cli().parseAsync(["node", "rig", "network", "peers", waiting.id]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe(`${waiting.id} is still waiting for the hub's ids for its participant (its connection and network), so nothing can be sent through it yet. rig network status shows why. (binding_waiting)`);
+  expect(asked).toHaveLength(1);
+});
+
+it.each([
+  ["unavailable", { unavailable: "Not connected since December 3, 2026. Requests wait until its person reconnects it.", caveat: "Fallback caveat." },
+    "Not connected since December 3, 2026. Requests wait until its person reconnects it."],
+  ["caveat only", { caveat: "Not connected now: requests wait until its person reconnects it." },
+    "Not connected now: requests wait until its person reconnects it."],
+  ["neither", {}, undefined],
+] as const)("shows the hub's peer explanation (%s) in both peer lists", async (_kind, fields, explanation) => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const seat = { session: LEAD, label: "the team lead", ...fields };
+  const member = { session: HELPER, label: "a helper", ...fields };
+  hubPeers([seat], [member]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  const note = explanation ? "  " + explanation : "";
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    `Peers ${OWN} can send to:`, `  ${LEAD}  the team lead` + note, `  ${HELPER}  a helper` + note,
+  ].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team).toMatchObject({ seats: [seat], hostedMembers: [member] });
   expect(process.exitCode).toBeUndefined();
 });
 
 it("says the hub lists no peers when the only entry is the asking seat", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
-  hubPeers([{ session: "alex@team" }]);
+  hubPeers([{ session: OWN, connection: YOU.connection }], undefined, YOU);
   await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
-  expect(String(out.mock.calls.at(-1)?.[0])).toBe("The hub lists no peers for alex@team.");
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe(`The hub lists no peers for ${OWN}.`);
   await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
   expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team).not.toHaveProperty("hostedMembers");
 });
@@ -308,7 +788,7 @@ function outsideASeat() {
 // Left out, the binding or seat is the calling seat, which the daemon resolves to that seat's binding.
 it("lists the calling seat's peers when no binding or seat is named", async () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
-  hubPeers([{ session: "lead@team" }]);
+  hubPeers([{ session: LEAD }]);
   vi.stubEnv("OPENRIG_SESSION_NAME", "dev-impl@lab");
   await cli().parseAsync(["node", "rig", "network", "peers", "--json"]);
   expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).bindingId).toBe("dev-impl@lab");
@@ -399,4 +879,138 @@ it.each(["", "   "])("CR rejects supplied blank requesterOf %j without sending a
   const before = posts.length;
   await expect(cli().parseAsync(["node", "rig", "network", "request", "lead@team", `--requester-of=${value}`, "--id", "blank-requester", "--body-file", ask])).rejects.toThrow();
   expect(posts).toHaveLength(before);
+});
+
+it("enroll --share-inventory chooses to share, and rig network sharing shows and changes the choice", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE, "--share-inventory"]);
+  expect(process.exitCode).toBeUndefined();
+  const enrolledText = String(out.mock.calls.at(-1)?.[0]);
+  const id = /\((neti-[0-9a-f]{20})\)/.exec(enrolledText)![1]!;
+  expect(enrolledText).toContain(`\nFleet inventory: shared with this network, so its account page shows this machine's registered machines, rigs and seats. To stop: rig network sharing ${id} off.`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("Fleet inventory: shared with this network");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "off"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.at(-1)?.url).toBe(`/api/network/installations/${id}/sharing`);
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/not shared with this network, as you chose[\s\S]*asked to delete what it holds for this machine/);
+  // rig network status shows the choice as it is now under the enrollment (CodeRabbit on #4394).
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain(`(${id})\n  Fleet inventory: not shared with this network, as you chose. To share it: rig network sharing ${id} on.`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "auto"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toContain("not shared unless you choose to, except on a network you own");
+  await cli().parseAsync(["node", "rig", "network", "sharing", id, "maybe"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("'maybe' isn't a choice: use on, off or auto.");
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "sharing", "nope"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("No enrollment here is 'nope'");
+});
+
+it("rig network sharing names an enrollment as the daemon does: its id, its network's id or handle, then a label only one has", async () => {
+  // Two networks at one site: Alpha's handle is the other's label, and both are labelled "Shared".
+  const nets: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "beta", label: "Shared" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "beta" },
+  };
+  const named = async (url: string, init: { method: string; body: string }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    const network = nets[body.code ?? ""];
+    if (path === "/api/connector/enroll" && network) return reply(200, { installation: { id: `inst-${network.id}`, name: "lab" }, key: `oik1_${network.id}_key`, network });
+    return reply(404, { error: "not_found" });
+  };
+  app = routesWith(null, named as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  // "beta" is Alpha's handle and Beta's label: the handle wins, as in the daemon.
+  await cli().parseAsync(["node", "rig", "network", "sharing", "beta"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in Shared \(beta\)[\s\S]*rig network sharing neti-[0-9a-f]{20} on\./);
+  nets["b.1"]!.label = "Shared";
+  db.prepare("UPDATE network_installations SET network_label = 'Shared'").run();
+  await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+});
+
+it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const message = "This call saved no request changes and did not attempt to create work on the hub. Safe to retry with the same id (--id req-retry), caller, connection, peer and unchanged body.";
+  app = new Hono();
+  app.post("/api/network/bindings/:id/requests", c => c.json({ error: "local_request_failed", message }, 503));
+  const ask = join(home, "retry.md");
+  writeFileSync(ask, "Review the release notes");
+  await cli().parseAsync(["node", "rig", "network", "request", "netb-fixture", "lead@team", "--id", "req-retry", "--body-file", ask, ...(json ? ["--json"] : [])]);
+  expect(process.exitCode).toBe(2);
+  expect(out).not.toHaveBeenCalled();
+  expect(err.mock.calls.at(-1)?.[0]).toBe(json ? JSON.stringify({ error: "local_request_failed", message }) : message + " (local_request_failed)");
+});
+
+// A held seat's binding (its member dashed) carried to the seat a rename in the rig spec made. Red before: --binding was an
+// unknown option.
+it("connect --binding carries a held seat's binding to the named seat through the daemon, says what brings its new key when the account can't answer, and is refused beside a hub URL", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  const enrolled = db.prepare("SELECT id, installation_id FROM network_installations").get() as { id: string; installation_id: string };
+  devSeat("research-helper", "s-held");
+  const renamed = devSeat("researcher", "s-renamed");
+  const held = new NetworkBindingStore(db, home).create({ session: "dev-research-helper@lab", hubUrl: "https://account.example/mcp", hubSeat: "dev-research-helper@lab@host-a",
+    token: "tok-held", connection: "con_held", network: LAB_NETWORK.id, installation: { id: enrolled.id, name: "dev-research-helper@lab", account: enrolled.installation_id } });
+  // The network the seat was held on: a held connection listed by a name that keeps the rule comes back with a new key.
+  let accountDown = true;
+  const network = async (url: string, init: { method: string; body: string }) => {
+    const identities = new URL(url).pathname === "/api/connector/identities";
+    if (identities && accountDown) throw new Error("connect ECONNREFUSED");
+    const res = await accountFetch(url, init);
+    if (!identities) return res;
+    const answer = await res.json() as { participants: Array<Record<string, unknown>> };
+    return { status: res.status, json: async () => ({ ...answer, participants: answer.participants.map((p) => (p.local && p.connection === "con_held" ? { ...p, bearer: "bear-renamed" } : p)) }) };
+  };
+  // The carry moves the binding's open work too, so the route needs the daemon's queue.
+  const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  app = new Hono();
+  app.use("*", async (c, n) => { c.set("rigRepo" as never, rigs as never); c.set("queueRepo" as never, queueRepo as never); await n(); });
+  app.route("/api/network", networkRoutes({ home, accountFetch: network as never, selfHostId: () => HOST }));
+
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--hub", "https://hub.example/mcp", "--binding", held.id]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toBe("A carried binding stays on its own network and connection: give only the seat and --binding.");
+  process.exitCode = undefined;
+  posts.length = 0;
+
+  // Red before: the words promised the connector's next pass, which never runs for a binding waiting for its key.
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
+  expect(process.exitCode).toBeUndefined();
+  expect(posts.map((p) => p.url)).toEqual(["/api/network/bindings"]);
+  expect(posts[0]!.timeoutMs).toBeGreaterThanOrEqual(45_000);
+  const waiting = String(out.mock.calls.at(-1)?.[0]).split("\n");
+  expect(waiting[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-research-helper@lab@host-a at https://account.example/mcp  in ${LAB_NETWORK.id}  disconnected (Carried to dev-researcher@lab. Its held key isn't used again, so it takes no network work until the account gives it a new key for dev-researcher@lab: run rig network connect dev-researcher@lab --binding ${held.id} again, or restart this daemon.)`);
+  expect(waiting[1]).toBe("It had no open work at dev-research-helper@lab to move.");
+  expect(waiting[2]).toMatch(/^The account didn't give it a new key yet \(neti-[0-9a-f]{20} \(network not yet known\): The account at https:\/\/account\.example\/ couldn't be reached: connect ECONNREFUSED\.\), so it takes no network work, and its held key isn't used\. Run this command again once the account answers, or restart the daemon: either lists it again\.$/);
+  expect(waiting).toHaveLength(3);
+
+  // The account answers: the same command lists it by its new name, with its connection, and it takes its new key.
+  accountDown = false;
+  await cli().parseAsync(["node", "rig", "network", "connect", "dev-researcher@lab", "--binding", held.id]);
+  expect(process.exitCode).toBeUndefined();
+  expect(new NetworkBindingStore(db, home).get(held.id)).toMatchObject({ nodeId: renamed.id, localSession: "dev-researcher@lab", connectionId: "con_held",
+    participantName: "dev-researcher@lab", state: "active", credentialRevision: 1 });
+  expect(identityPuts.at(-1)!.participants).toEqual([{ local: "dev-researcher@lab", connection: "con_held" }]);
+  const said = String(out.mock.calls.at(-1)?.[0]).split("\n");
+  expect(said[0]).toBe(`Carried ${held.id}  dev-researcher@lab -> dev-researcher@lab@host-a at https://account.example/mcp  in Lab (labnet)  no contact yet`);
+  expect(said.slice(1)).toEqual([
+    "It was on dev-researcher@lab already, so nothing moved.",
+    "The network lists it as dev-researcher@lab@host-a, on the same connection: its work goes on from dev-researcher@lab.",
+  ]);
+  expect(printed(out, err)).not.toContain("bear-renamed");
 });

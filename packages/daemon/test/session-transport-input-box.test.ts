@@ -9,6 +9,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import { createDaemon } from "../src/startup.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { codexFramedComposer } from "./fixtures/codex-framed-composer.js";
 
 // transport.verify_input_box: a verified Claude Code or Codex send reports on input-box evidence. The mock
 // tmux serves real frames (fixtures/input-box) by phase: before the paste, between paste and Enter, and after
@@ -247,6 +248,18 @@ describe("SessionTransport with transport.verify_input_box", () => {
     if (result.verified === false) expect(result.outcome).toBe("rendered-unconfirmed");
   }
 
+  it("confirms a send through Codex's rule-framed composer (#5213)", async () => {
+    seedCanonicalRig("codex");
+    const text = "fix the failing test\nand report";
+    const { result, log } = await run({ frames: {
+      prePaste: codexFramedComposer(),
+      afterPaste: codexFramedComposer(text),
+      afterEnter: codexFramedComposer().replace("  Worked for 5m 15s • 7:12 PM", "• Working (0s • esc to interrupt)"),
+    } }, text, true);
+    expectOnePasteOneEnter(result, log);
+    expect(result).toMatchObject({ ok: true, verified: true, outcome: "delivered" });
+  });
+
   // Off is today's main with the same mock and frames; null means the after-Enter frame stands in for a box
   // state, so today's transcript verdict on it proves nothing and is not asserted.
   type Row = [id: string, runtime: "claude-code" | "codex", text: string, frames: Record<Phase, string>,
@@ -352,9 +365,6 @@ describe("SessionTransport with transport.verify_input_box", () => {
     ["T30 Claude box with an unknown footer", "claude-code", texts.short,
       { prePaste: idle, afterPaste: editLine(claude("staged-short.raw"), (line) => line.includes("bypass permissions on"), "  some new footer"),
         afterEnter: claude("after-enter-0.4s.J") },
-      null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
-    ["T31 Claude picker appears after the paste", "claude-code", texts.short,
-      { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") },
       null, { seat: "idle", before: "unrecognized", after: "empty", sameProcess: true }, false],
     ["T32 Codex footer that is not a status line", "codex", texts.short,
       { prePaste: codex("idle"), afterPaste: codexUpdate, afterEnter: codex("after-enter-0.4s.J") },
@@ -567,6 +577,22 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(settingOff.result).toEqual(withoutDep.result);
       expectOnePasteOneEnter(settingOff.result, settingOff.log);
       if (off !== null) expect(settingOff.result.verified).toBe(off);
+    });
+  });
+
+  // A picker drawn after the paste would take the Enter as its answer, so the send reads the screen once more before the
+  // Enter and withholds it (claude-dialog-before-enter.test.ts). With the setting on, that read is the input-box capture
+  // already taken; off, it's the dialog check's own.
+  describe("T31 Claude picker appears after the paste", () => {
+    const frames = { prePaste: idle, afterPaste: picker.picker160!, afterEnter: claude("after-enter-0.4s.J") };
+    it.each([true, false])("setting %s: one paste, Enter withheld, and the result says the text was typed", async (setting) => {
+      seedCanonicalRig("claude-code");
+      const { result, log } = await run({ frames }, texts.short, setting);
+      expect(log.filter((call) => call === "sendText")).toHaveLength(1);
+      expect(log.filter((call) => call.startsWith("sendKeys"))).toEqual([]);
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input", inputPhase: "written", sent: true,
+        activity: { state: "needs_input", reason: "selection_prompt" } });
+      expect(log.filter((call) => call.startsWith("capture:afterPaste"))).toEqual([setting ? "capture:afterPaste:30" : "capture:afterPaste:20"]);
     });
   });
 
@@ -891,13 +917,15 @@ describe("SessionTransport with transport.verify_input_box", () => {
       expect(result).toEqual(withoutDep.result);
     });
 
-    it("T39 without --verify: the setting is never read, no extra calls, no inputBox", async () => {
+    it("T39 without --verify: the setting is never read, no input-box or pid reads, no inputBox", async () => {
       seedCanonicalRig("claude-code");
       const setting = vi.fn(() => true);
       const { tmux, log } = phasedTmux({ frames: claudeFrames });
       const result = await transport(tmux, setting).send(SESSION, texts.submit);
       expect(setting).not.toHaveBeenCalled();
-      expect(log.some((call) => call.startsWith("pid:") || call.startsWith("capture:afterPaste"))).toBe(false);
+      expect(log.some((call) => call.startsWith("pid:") || call === "capture:afterPaste:30")).toBe(false);
+      // The one read after the paste, on a seat not read idle, is the dialog check just before the Enter.
+      expect(log.filter((call) => call.startsWith("capture:afterPaste")).length).toBeLessThanOrEqual(1);
       expect(result.ok).toBe(true);
     });
 
@@ -1119,8 +1147,6 @@ describe("transport.verify_input_box production wiring", () => {
       try { return await fn(); } finally { this.records.push({ site }); }
     }
   }
-  const pluginVendorUrl = "https://github.com/mvschwarz/openrig-plugins/releases/latest/download/openrig-core.tar.gz";
-
   it.each([
     ["W1 on", "1"],
     ["W2 off", "0"],
@@ -1137,8 +1163,7 @@ describe("transport.verify_input_box production wiring", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url !== pluginVendorUrl) throw new Error(`unexpected startup fetch: ${url}`);
-      return new Response(null, { status: 404 });
+      throw new Error(`unexpected startup fetch: ${url}`);
     };
     let daemon: Awaited<ReturnType<typeof createDaemon>>;
     try {
@@ -1175,9 +1200,10 @@ describe("transport.verify_input_box production wiring", () => {
       const enter = commands.findIndex((command) => command.includes("send-keys") && command.includes("Enter"));
       const between = commands.slice(paste + 1, enter);
       if (setting === "0") {
-        // Off: today's transcript verdict, no box read, no pid read, no new stage.
+        // Off: today's transcript verdict, no box read, no pid read. This seat isn't read idle before the paste (no hook
+        // reports), so the one read between paste and Enter is the dialog check's (a 20-line capture), in its own stage.
         expect(result).toMatchObject({ verified: true, outcome: "delivered" });
-        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([]);
+        expect(between.filter((command) => !command.includes("list-panes"))).toEqual([expect.stringMatching(/capture-pane -p -t \S+ -S -20$/)]);
         // After Enter: one look at the box (#14; this seat's hooks don't report, so it's the only look and no report is
         // waited for), then the existing post capture (the existing Claude recipient check reads the pid before the paste).
         expect(commands.slice(enter + 1).map((command) => command.includes("capture-pane") ? "capture" : command.includes("#{pane_pid}") ? "pid" : "other"))
@@ -1185,6 +1211,7 @@ describe("transport.verify_input_box production wiring", () => {
         expect(timer.records.map((record) => record.site)).toEqual([
           "session_transport.pre_capture",
           "session_transport.send_text",
+          "session_transport.pre_enter_dialog",
           "session_transport.submit",
           "session_transport.submit_confirm_capture",
           "session_transport.post_capture",

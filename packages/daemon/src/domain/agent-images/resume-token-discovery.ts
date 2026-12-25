@@ -1,3 +1,4 @@
+import { contextSampleOwnership } from "../context-sample-ownership.js";
 import { savedSessionName } from "../session-registry.js";
 // Fork Primitive + Starter Agent Images v0 (PL-016) — runtime-specific
 // resume-token discovery.
@@ -35,11 +36,13 @@ export interface DiscoveryFailure {
 
 export type DiscoveryOutcome = { ok: true; result: DiscoveryResult } | { ok: false; failure: DiscoveryFailure };
 
-export function discoverResumeToken(db: Database.Database, sourceSession: string): DiscoveryOutcome {
+export function discoverResumeToken(db: Database.Database, sourceSession: string, nodeId?: string): DiscoveryOutcome {
   sourceSession = savedSessionName(db, sourceSession);
-  const sessionRow = db
-    .prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1")
-    .get(sourceSession) as { id: string; node_id: string; resume_token: string | null } | undefined;
+  // A caller that has selected a node must not borrow a newer archived same-name node's conversation.
+  const sessionRow = (nodeId === undefined
+    ? db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(sourceSession)
+    : db.prepare("SELECT id, node_id, resume_token FROM sessions WHERE node_id = ? AND session_name = ? ORDER BY id DESC LIMIT 1").get(nodeId, sourceSession)
+  ) as { id: string; node_id: string; resume_token: string | null } | undefined;
   if (!sessionRow) {
     return {
       ok: false,
@@ -64,6 +67,12 @@ export function discoverResumeToken(db: Database.Database, sourceSession: string
     };
   }
   if (runtime === "claude-code") {
+    // #4723: a token Claude's SessionStart hook recorded follows the conversation (launch, /clear, /resume), while the
+    // status-line telemetry keeps the previous conversation's id once its feed stops. The hook's record wins over it.
+    const resumeToken = sessionRow.resume_token?.trim() || null;
+    if (resumeToken && hookRecordedToken(db, sessionRow.id)) {
+      return { ok: true, result: { runtime, nativeId: resumeToken, nodeCwd } };
+    }
     const contextSessionId = discoverClaudeContextSessionId(db, sessionRow.node_id, sourceSession);
     return {
       ok: true,
@@ -87,8 +96,8 @@ export function discoverResumeToken(db: Database.Database, sourceSession: string
 }
 
 /** The two records a Claude seat's conversation is discovered from, kept apart: its telemetry (context_usage.session_id)
- *  and its resume token (sessions.resume_token). discoverResumeToken prefers the first; a caller that must not pick one
- *  silently (#3218 item 2) compares them itself. Null when the session is unknown or not a Claude seat. */
+ *  and its resume token (sessions.resume_token). discoverResumeToken prefers the first unless a hook recorded the
+ *  second (#4723); a caller that must not pick one silently (#3218 item 2) compares them itself. Null when the session is unknown or not a Claude seat. */
 export function discoverClaudeConversationRecords(db: Database.Database, sourceSession: string):
   { sessionName: string; nodeId: string; nodeCwd: string | null; telemetry: string | null; resumeToken: string | null } | null {
   const sessionName = savedSessionName(db, sourceSession);
@@ -103,28 +112,43 @@ export function discoverClaudeConversationRecords(db: Database.Database, sourceS
     sessionName,
     nodeId: sessionRow.node_id,
     nodeCwd: nodeRow.cwd ?? null,
-    telemetry: discoverClaudeContextSessionId(db, sessionRow.node_id, sessionName),
+    // Diagnostic comparison keeps the raw record; it is not selected as current conversation authority.
+    telemetry: discoverClaudeContextSessionId(db, sessionRow.node_id, sessionName, false),
     resumeToken: sessionRow.resume_token?.trim() || null,
   };
+}
+
+function hookRecordedToken(db: Database.Database, sessionId: string): boolean {
+  try {
+    const row = db.prepare("SELECT resume_provenance FROM sessions WHERE id = ?").get(sessionId) as
+      { resume_provenance: string | null } | undefined;
+    return row?.resume_provenance === "hook";
+  } catch {
+    // Older stores without the provenance column: no hook record to prefer.
+    return false;
+  }
 }
 
 function discoverClaudeContextSessionId(
   db: Database.Database,
   nodeId: string,
   sourceSession: string,
+  requireCurrentOwner = true,
 ): string | null {
   try {
     const row = db
       .prepare(`
-        SELECT session_id, session_name
+        SELECT session_id, session_name, occupant_generation
         FROM context_usage
         WHERE node_id = ?
         LIMIT 1
       `)
-      .get(nodeId) as { session_id: string | null; session_name: string | null } | undefined;
+      .get(nodeId) as { session_id: string | null; session_name: string | null; occupant_generation?: string | null } | undefined;
 
     if (!row) return null;
     if (row.session_name && row.session_name !== sourceSession) return null;
+    if (requireCurrentOwner && contextSampleOwnership(db, nodeId, { sessionId: row.session_id, sessionName: row.session_name,
+      occupantGeneration: row.occupant_generation }) !== "current") return null;
     const nativeId = row.session_id?.trim();
     return nativeId ? nativeId : null;
   } catch {
