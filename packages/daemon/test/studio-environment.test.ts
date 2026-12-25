@@ -173,15 +173,17 @@ describe("a studio.json that names server hooks", () => {
 
 describe("a saved UI port beside a declared one", () => {
   // A declared port of 65535, saved by the last start, failed the saved pair's check on the next one (its partner would be 65536) and kept
-  // Studio off for good. A declared port wins, so the saved one isn't read; with none declared, the saved one is checked as before.
+  // Studio off for good. A declared port wins, so the saved one isn't read; with the declaration gone, a saved 65535 is no saved port.
   const start = (studioDir: string, environmentFile?: Partial<StudioEnvironment>) => startManagedStudio({
     payload: { sdkRoot: join(studioDir, "no-sdk"), uiEntry: join(studioDir, "unused"), releaseDescriptor: join(studioDir, "none.json") },
     studioDir, roots: {}, coreVersion: "0.0.0", environment: {}, ...(environmentFile ? { environmentFile } : {}),
   } as unknown as Parameters<typeof startManagedStudio>[0]).then(() => null, (e: unknown) => e as Error);
   const saved = (port: number) => { const d = mkdtempSync(join(tmpdir(), "studio-saved-")); mkdirSync(join(d, ".runtime/core"), { recursive: true });
     writeFileSync(join(d, ".runtime/core/studio-ui.json"), JSON.stringify({ port })); return d; };
-  it("a declared port starts past a saved 65535; with none declared, the saved 65535 is refused as before", async () => {
+  it("a declared port starts past a saved 65535; with none declared, a saved 65535 is no saved port, and an impossible one is refused", async () => {
     expect((await start(saved(65535), { port: 65535, door: "/x/door.mjs" } as Partial<StudioEnvironment>))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
-    expect((await start(saved(65535)))?.message).toMatch(/Saved Studio UI port is not usable/);
+    // With the declaration gone, a saved 65535 is no saved port: Studio isn't kept off by it.
+    expect((await start(saved(65535)))?.message ?? "").not.toMatch(/Saved Studio UI port is not usable/);
+    expect((await start(saved(70000)))?.message).toMatch(/Saved Studio UI port is not usable/);
   });
 });

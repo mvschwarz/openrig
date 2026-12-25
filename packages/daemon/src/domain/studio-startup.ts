@@ -267,10 +267,12 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   // last start, would otherwise fail the saved pair's check (its partner port would be 65536) and keep Studio off.
   if (options.environmentFile?.port === undefined) try {
     const saved = JSON.parse(await fs.readFile(uiConfigFile, "utf8")) as { port?: unknown };
-    if (!Number.isInteger(saved.port) || Number(saved.port) < 1 || Number(saved.port) >= 65535) {
+    if (!Number.isInteger(saved.port) || Number(saved.port) < 1 || Number(saved.port) > 65535) {
       throw new Error("Saved Studio UI port is not usable; inspect the existing runtime config.");
     }
-    preferred = Number(saved.port);
+    // Only a declared port can have saved 65535 (a chosen pair stays clear of the top), and its partner would be 65536: with that
+    // declaration gone, it's no saved port, and a new pair is chosen.
+    if (Number(saved.port) !== 65535) preferred = Number(saved.port);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
