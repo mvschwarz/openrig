@@ -417,6 +417,8 @@ test("a To-do gets a one-click Done, sent to the asker as the answer 'Done.'", a
   await e.listeners.click({ target: { closest: () => btn } });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(posts.length, 1); assert.equal(posts[0].text, "Done.");
+  // Marking work done isn't a decision: the send says it's a To-do's Done and carries no decision of its own.
+  assert.equal(posts[0].done, true); assert.equal(posts[0].decision, undefined);
   // Its line says Done, never "Answered in your words.".
   const after = el();
   await needs.main(after, { layer: "current", stream: "all", open: "" }, ctx, signal);

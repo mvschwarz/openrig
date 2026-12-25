@@ -1563,8 +1563,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // One operation id per intended answer at this revision: re-opening a changed item makes a new one.
       const key = `op:${keyOf(i)}:${i.revision}:${JSON.stringify(body)}`;
       const op = ctx.store.get(key) ?? opId(); ctx.store.set(key, op);
-      // Already done and a step's tick aren't decisions: they carry none (the server writes no record for them either).
-      const dec0 = already || step || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
+      // Already done, a step's tick and a To-do's Done aren't decisions: they carry none (the server writes no record for them either).
+      const dec0 = already || step || done || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
       const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
@@ -1780,7 +1780,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       if (ds.done) {
         const it = find(ds.done); if (!it) return;
-        pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
+        pressed(t); await act(() => answer(it, { done: true, text: NWORDS.doneWords }, { quick: true, done: true })); return;
       }
       if (ds.decide) {
         const i = find(ds.decide), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(keyOf(i))}"]`))?.value;
