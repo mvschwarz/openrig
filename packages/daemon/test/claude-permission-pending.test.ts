@@ -108,12 +108,12 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(subject.count()).toBe(0);
   });
 
-  // #896 (the report and reproduction are Kayhusk's): a request no dialog on the pane confirms is held for a bounded time,
-  // not forever. Case 3: never recognized, the pane clear; and a pane that can't be read at all. Each drops once 5 minutes
-  // pass with no recognized dialog, so the seat's wakes are no longer refused.
-  it.each([false, null])("drops a never-recognized request after 5 minutes with the pane reading %s", async visible => {
+  // #896 (the report and reproduction are Kayhusk's): a request no dialog was ever attributed to, on a screen read clear, is
+  // held for 5 minutes, not forever: the reporter's expired dialog. A screen that can't be read still holds it, as before: a
+  // live dialog OpenRig can't see mustn't get a wake typed into it.
+  it("drops a never-recognized request on a clear screen after 5 minutes", async () => {
     const subject = fixture();
-    subject.visible(visible);
+    subject.visible(false);
     subject.hook();
     await subject.tick(0);
     await subject.tick(4 * 60_000);
@@ -123,17 +123,52 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(subject.changed).toHaveBeenLastCalledWith("session", false, "claude-code", true);
   });
 
-  // Case 2: recognized, then a screen that can't be read: held for 5 minutes from the last time the dialog was seen.
-  it("drops a recognized request 5 minutes after its dialog was last seen, when the pane can't be read since", async () => {
+  it("still holds a never-recognized request past 5 minutes when the screen can't be read", async () => {
+    const subject = fixture();
+    subject.visible(null);
+    subject.hook();
+    await subject.tick(0);
+    for (const step of [5 * 60_000, 5 * 60_000, 20 * 60_000]) {
+      await subject.tick(step);
+      expect(subject.count()).toBe(1);
+    }
+  });
+
+  // Case 2: recognized, then a screen that can't be read: still held, as before.
+  it("still holds a recognized request past 5 minutes when the screen can't be read since", async () => {
     const subject = fixture();
     subject.hook();
     await subject.tick(0);
-    await subject.tick(2 * 60_000);
-    expect(subject.count()).toBe(1);
     subject.visible(null);
-    await subject.tick(4 * 60_000);
+    await subject.tick(6 * 60_000);
+    await subject.tick(30 * 60_000);
     expect(subject.count()).toBe(1);
-    await subject.tick(61_000);
+  });
+
+  // An unrecognized dialog Claude itself reports as owning input ("waiting") keeps holding the seat, read clear or not; once
+  // Claude reports idle, a clear screen drops it after 5 minutes.
+  const selfReport = (subject: ReturnType<typeof fixture>, status: "waiting" | "idle", at: number) => subject.service.reportEvidence({
+    seatNodeId: "seat", sessionName: "session", rung: "self-report", sourceId: "claude:pid-json", seq: at, observedAt: new Date(at).toISOString(),
+    sourceFile: "/run/claude/pid.json",
+    ...(status === "waiting" ? { needsInput: { count: 1, reason: "dialog owns input" } } : { activity: "idle-at-prompt" }) } as never);
+  it.each([false, null])("holds an unrecognized dialog Claude reports waiting at 5, 10 and 30 minutes (screen %s)", async visible => {
+    const subject = fixture();
+    subject.visible(visible);
+    subject.hook();
+    await subject.tick(0);
+    selfReport(subject, "waiting", 1);
+    for (const at of [5, 10, 30]) {
+      await subject.tick(at === 5 ? 5 * 60_000 + 1_000 : at === 10 ? 5 * 60_000 : 20 * 60_000);
+      expect(subject.count(), `at ${at} minutes`).toBe(1);
+    }
+  });
+  it("drops an unrecognized request on a clear screen after 5 minutes once Claude reports idle", async () => {
+    const subject = fixture();
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    selfReport(subject, "idle", 1);
+    await subject.tick(5 * 60_000 + 1_000);
     expect(subject.count()).toBe(0);
   });
 

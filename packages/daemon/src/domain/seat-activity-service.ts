@@ -85,9 +85,10 @@ export function startSeatPollers(
 }
 /** Allow automatic review to settle before checking the visible human prompt. */
 export const PERMISSION_REQUEST_GRACE_MS = 3_000;
-/** How long a Claude permission request is held with no dialog recognized on its pane: from its notification, or from the
- *  last read that showed a dialog. Past it, only a dialog showing now holds it, so a request whose dialog expired, or was
- *  never recognized, stops refusing the seat's wakes (#896). About a held dialog's own lifetime, and the same as
+/** How long a Claude permission request that no dialog was ever attributed to is held while its screen reads clear: from
+ *  its notification, or from the last read that showed a dialog. Past it, that request is settled unless Claude's own
+ *  newest report says a dialog owns input, so a dialog that expired unseen stops refusing the seat's wakes (#896). A
+ *  screen that can't be read still holds it. About a held dialog's own lifetime, and the same as
  *  PermissionStopObservations'. */
 export const PERMISSION_UNCONFIRMED_LIFETIME_MS = 5 * 60_000;
 
@@ -373,6 +374,7 @@ export class SeatActivityService {
       if (seat.retired || seat.sessionName !== sessionName || seat.arbitrated.lastSwap !== occupant) return;
       if (visible === false && seat.permissionRevision !== permissionRevision) return;
       let updated = false;
+      const claudeReportsWaiting = claude && (seat.sources.get(CLAUDE_SELF_REPORT_SOURCE)?.latest.needsInput?.count ?? 0) > 0;
       for (const [id, request] of snapshot) {
         if (seat.permissions.get(id) !== request) continue;
         // A screen does not identify which Claude actor owns a dialog. With overlapping actors, only a
@@ -380,11 +382,11 @@ export class SeatActivityService {
         request.seen ||= visible === true && (!claude || seat.permissions.size === 1);
         request.showing = visible === true;
         if (visible === true) request.evidenceMs = this.now().getTime();
-        // Claude: a dialog showing holds it. Otherwise it's held for a bounded time from its notification or the last dialog
-        // seen: through an unreadable pane, and through a clear one while no dialog was ever attributed to it.
-        request.confirmed = claude
-          ? visible === true || (this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS && (visible === null || !request.seen))
-          : visible !== false;
+        // A dialog showing, or a screen that can't be read, holds it, as for every runtime. A Claude request no dialog was
+        // ever attributed to holds through a clear screen too, for a bounded time from its notification or the last dialog
+        // seen, and for as long as Claude's own newest report says a dialog owns input.
+        request.confirmed = visible !== false || (claude && !request.seen
+          && (this.now().getTime() - request.evidenceMs < PERMISSION_UNCONFIRMED_LIFETIME_MS || claudeReportsWaiting));
         request.nextCheckMs = this.now().getTime()
           + (visible === false && this.now().getTime() - request.sinceMs >= 10_000 ? 5_000 : DEFAULT_POLL_INTERVAL_MS);
         if (claude && !request.confirmed) seat.permissions.delete(id);
