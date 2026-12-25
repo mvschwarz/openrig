@@ -33,9 +33,11 @@ export interface ObligationRow {
 }
 
 /** #1933: a hold on an `external:` typed gate with no recorded wake waits on an outside event by the owner's choice.
- *  It is shown, never reminded; `rig queue resolve <id> --decision …` ends it. Anything else keeps today's reading. */
+ *  It is shown, never reminded; `rig queue resolve <id> --decision …` ends it. So is a hold on another host's item
+ *  (`host:`), which this daemon checks and resumes itself. Anything else keeps today's reading. */
 function isEventOnlyHold(blockedOn: string | null | undefined, wake: ParkWakeDiagnosis | null): boolean {
-  return wake === null && typeof blockedOn === "string" && isTypedGateBlocker(blockedOn) && typedGateBlockerPrefix(blockedOn) === "external:";
+  return wake === null && typeof blockedOn === "string" && isTypedGateBlocker(blockedOn)
+    && ["external:", "host:"].includes(typedGateBlockerPrefix(blockedOn) ?? "");
 }
 
 export interface ParkWakeDiagnosis {

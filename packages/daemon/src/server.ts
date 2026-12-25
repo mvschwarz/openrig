@@ -102,6 +102,7 @@ import { hostsRoutes } from "./routes/hosts.js";
 import { networkRoutes } from "./routes/network.js";
 import { networkMessagesRoutes } from "./routes/network-messages.js";
 import { hostReadThrough } from "./domain/hosts/read-through.js";
+import { loadHostRegistry } from "./domain/hosts/hosts-registry-reader.js";
 import { jsonBodyErrorHandler, trackJsonBodyParseErrors } from "./middleware/json-body-error.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { contextPacksRoutes } from "./routes/context-packs.js";
@@ -204,6 +205,8 @@ export interface AppDeps {
   boundListeners?: () => Array<{ address: string; port: number }>;
   /** The machine's side of a reverse link: dials its home once this daemon listens (index.ts starts it). Set by createApp. */
   homeDialer?: HomeDialer;
+  /** How the stuck sweep's check of `host:` blockers reaches other hosts, reverse hosts included. Set by createApp. */
+  remoteHostReads?: import("./domain/remote-blocker.js").RemoteHostReads;
   rigRepo: RigRepository;
   sessionRegistry: SessionRegistry;
   /** P7 — daemon lifecycle record store + this boot's epoch (heartbeat + clean-shutdown). */
@@ -828,6 +831,10 @@ export function createApp(deps: AppDeps): Hono {
   // On when OPENRIG_REVERSE_CHANNEL=1 (a home that machines dial sets it); off, nothing below changes and no route exists.
   const reverseHub = process.env.OPENRIG_REVERSE_CHANNEL === "1" ? new ReverseChannelHub({ pingMs: 15_000 }) : null;
   if (reverseHub) app.use("*", reverseChannelContext(reverseHub));
+  // The stuck sweep reads other hosts outside any request: the same registry and fetch the requests get above.
+  deps.remoteHostReads = reverseHub
+    ? { loadRegistry: reverseHub.registryVia(loadHostRegistry), fetchImpl: reverseHub.fetchVia(undefined) }
+    : { loadRegistry: loadHostRegistry };
   // The machine's side: any daemon can dial its home once linked (`rig host dial-home`); it only dials when dial-home.json says where.
   // Behind a sign-in door (OPENRIG_REVERSE_ENTRANCE), frames from the home go to the door's daemon listener, never this daemon's own.
   const entrance = reverseEntrance(process.env.OPENRIG_REVERSE_ENTRANCE);
