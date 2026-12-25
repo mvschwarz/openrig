@@ -47,8 +47,9 @@ const from = (remoteAddress: string) => ({ incoming: { socket: { remoteAddress }
 
 const update = (seq: number, text = `chunk ${seq}`) => ({ seq, type: "session.update", at: NOW,
   data: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
-/** `levels` objects, one in another. */
-const nested = (levels: number) => JSON.parse(`${'{"in":'.repeat(levels)}1${"}".repeat(levels)}`) as Record<string, unknown>;
+/** `levels` objects, one in another, as JSON. */
+const nestedJson = (levels: number) => `${'{"in":'.repeat(levels)}1${"}".repeat(levels)}`;
+const nested = (levels: number) => JSON.parse(nestedJson(levels)) as Record<string, unknown>;
 const state = (seq: number, value: string) => ({ seq, type: "run.state", at: NOW, data: { state: value } });
 
 /** Reads SSE frames until `count` are in or the stream ends; `event` is the SSE event name, `message` when none. */
@@ -129,10 +130,15 @@ describe("exec run events: data nested without a limit", () => {
 
   it("is kept whole to 200 levels; deeper, the event is stored cut, marked truncated", async () => {
     const f = fixture(); await f.claimed("qitem-a");
-    const events = [{ ...update(1), data: nested(200) }, { ...update(2), data: nested(201) }, { ...update(3), data: nested(5_000) }];
-    expect((await f.post("run-a", { qitemId: "qitem-a", events })).status).toBe(200);
+    // Sent as text: how deep JSON.stringify gets depends on the stack, and 5,000 levels are too many for it on Linux.
+    const events = [200, 201, 5_000].map((levels, i) => `{"seq":${i + 1},"type":"session.update","at":"${NOW}","data":${nestedJson(levels)}}`);
+    const response = await f.request("/api/exec/runs/run-a/events", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": SEAT },
+      body: `{"qitemId":"qitem-a","claimedAt":"${f.repo.getById("qitem-a")!.claimedAt}","events":[${events.join()}]}`,
+    });
+    expect(response.status).toBe(200);
     const rows = f.db.prepare("SELECT data_json, truncated FROM exec_run_events WHERE run_id = 'run-a' ORDER BY seq").all();
-    expect(rows).toEqual([{ data_json: JSON.stringify(nested(200)), truncated: 0 }, { data_json: "{}", truncated: 1 }, { data_json: "{}", truncated: 1 }]);
+    expect(rows).toEqual([{ data_json: nestedJson(200), truncated: 0 }, { data_json: "{}", truncated: 1 }, { data_json: "{}", truncated: 1 }]);
   });
 
   for (const how of ["scrub", "delete", "the daily pass"] as const) {

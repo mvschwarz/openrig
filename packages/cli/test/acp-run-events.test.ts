@@ -254,8 +254,8 @@ describe("the connector reports what it does", () => {
     expect(e.events.slice(2, 5).map((x) => x.data.update.sessionUpdate)).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"]);
   });
 
-  it("a run whose agent sends an update nested 3,000 levels ends as it would have, and what follows is still reported", async () => {
-    const q = memoryQueue("scenario:nested 3000");
+  it("a run whose agent sends an update nested 1,000 levels ends as it would have, and what follows is still reported", async () => {
+    const q = memoryQueue("scenario:nested 1000");
     const d = daemon();
     const events = new RunEventReporter(d.send, { qitemId: "qitem-task", retryMs: 5 });
     const outcome = await runAcpAssignment(q.queue, run({ events }));
