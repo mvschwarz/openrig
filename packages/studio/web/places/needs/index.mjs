@@ -692,7 +692,7 @@ function stepLine(i, q) {
   const k = keyOf(i), hk = stepHold(k, q.id), held = holds.get(hk), got = i.ask?.answers?.[q.id];
   const mark = stepDone(i, q.id) ? html`<span class="chip ok">${NWORDS.done}</span>`
     : got != null ? html`<span class="chip">${q.options.find((/** @type {any} */ o) => o.id === got)?.label ?? NWORDS.answered}</span>`
-    : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk}>${ANSWER_WORDS.marking(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
+    : held ? html`<span role="status" data-step-held=${q.id} data-answering=${hk} .textContent=${ANSWER_WORDS.marking(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${hk}>${ANSWER_WORDS.undo}</button>`
     : html`<button class="btn sec sm" type="button" data-step=${k} data-q=${q.id}>${NWORDS.done}</button>`;
   return html`<div class="nd-step row" data-step-line=${q.id}>${mark}<span class="nd-step-q">${q.question}</span></div>`;
 }
@@ -778,7 +778,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
-    canAct && alreadyDoneHere(i, data, r.layer) ? html`<button class="or-btn small" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${
+    canAct && alreadyDoneHere(i, data, r.layer) && !holds.has(keyOf(i)) ? html`<button class="or-btn small" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${
     !canAct ? nothing : i.update ? updateButtons(i, "sm") : r.layer === "later" || r.layer === "withdrawn" ? html`<button class="or-btn small" type="button" data-layer="current" data-id=${keyOf(i)}>Bring back</button>` : html`<button class="or-btn small" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>`}</span>`;
   const from = i.asker ?? i.from;
   // A network item's card says where the ask came from ("from <agent> via the network", else "from the network"), in
@@ -806,7 +806,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
   // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
   const held = holds.get(keyOf(i));
-  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)}>${ANSWER_WORDS.answering(secondsLeft(held))}</span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)} .textContent=${ANSWER_WORDS.answering(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
   if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
   const why = personText;
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.

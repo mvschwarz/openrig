@@ -47,6 +47,7 @@ test("a Decide card, closed: Already done sits beside Later; held 5 s with Undo,
   assert.match(e.innerHTML, new RegExp(`data-already="${id}">Already done</button><button class="or-btn small" type="button" data-layer="later" data-id="${id}">Later<`), "beside Later, nothing new in between");
   await click(e, { already: id }); await settle();
   assert.match(e.innerHTML, new RegExp(`data-held="${id}"`), "held, with Undo");
+  assert.doesNotMatch(e.innerHTML, button(id), "while it's held, Already done isn't offered again");
   t.mock.timers.tick(4999); await settle();
   assert.equal(s.posts.length, 0, "nothing before 5 s");
   t.mock.timers.tick(1); await settle();

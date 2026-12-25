@@ -8,7 +8,8 @@
 //   - null, undefined, nothing and "" draw nothing; an array or any iterable draws each item; a nested template draws in place;
 //   - trusted() (unsafeHTML) is drawn as given; repeat() draws each row; live() draws its value;
 //   - `name=${v}` is quoted, as a browser serializes it; `name=${nothing}` or `name="${nothing}"` leaves the attribute out;
-//   - `?name=${v}` is a boolean attribute; `@event=${fn}` and `.prop=${v}` aren't in the markup.
+//   - `?name=${v}` is a boolean attribute; `@event=${fn}` and `.prop=${v}` aren't in the markup, except `.textContent=${v}`, which is the
+//     element's text (as the browser serializes it).
 import { nothing, repeat, trusted, live } from "../../web/shell/tpl.mjs";
 
 const ENT = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
@@ -51,7 +52,7 @@ export function toHtml(v) {
 
 function template(t) {
   const { strings, values } = t, where = places(strings);
-  let out = strings[0];
+  let out = strings[0], content = null;
   for (let i = 0; i < values.length; i++) {
     const x = values[i]; let next = strings[i + 1];
     if (where[i] === "text") out += toHtml(x);
@@ -65,6 +66,12 @@ function template(t) {
       out = out.slice(0, m.index);
       if (m[1] === "?") { if (x && x !== nothing) out += ` ${m[2]}=""`; }
       else if (m[1] === "" && x !== nothing) out += ` ${m[2]}="${attr(x)}"`;
+      // .textContent is the element's text, as a browser would serialize it (the page writes it by hand, so lit keeps no part inside).
+      else if (m[1] === "." && m[2] === "textContent" && x !== nothing && x != null) content = text(x);
+    }
+    if (content !== null && where[i + 1] !== "dq" && where[i + 1] !== "sq") {
+      const gt = next.indexOf(">");
+      if (gt >= 0) { next = next.slice(0, gt + 1) + content + next.slice(gt + 1); content = null; }
     }
     out += next;
   }
