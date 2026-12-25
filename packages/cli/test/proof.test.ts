@@ -259,6 +259,22 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(errs.join("\n")).toContain("item one");
   });
 
+  it("a SPEC in Studio's shape: --evidences names its R by number, an unknown R warns, and a drop naming none is advised", async () => {
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.19\n---\n# s\n## Intent\nx\n## Requirements\n- [R1. a scaffold placeholder, not a promise]\n- R1. Book a class. Observable: it shows under My bookings.\n- R2. Cancel it. Observable: the place frees.\n## Out of scope\n- none\n",
+    );
+    await run(baseArgs(["--evidences", "r1,R7"]));
+    expect(process.exitCode).toBeUndefined();
+    const out = errs.join("\n");
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1, R2)");
+    expect(out).not.toContain("'r1'");
+    expect(out).not.toContain("treated as no declared contract");
+    errs.length = 0;
+    await run(baseArgs(["--name", "qa-two.md"]));
+    expect(errs.join("\n")).toContain("this drop names no R from SPEC.md's ## Requirements");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");

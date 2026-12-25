@@ -1160,7 +1160,13 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   // (the single-parse pin). PM dogfood #1: authored README sections riding
   // the selection count as authored structure — the render and the signal
   // move together, never apart.
-  const miniReqsIsAuthored = hasAuthoredMiniReqs(miniReqs);
+  const miniReqsAuthored = hasAuthoredMiniReqs(miniReqs);
+  // A slice in Studio's plan shape carries `## Requirements` (`- R1. … Observable: …`) in place of the older pair: its R list is the
+  // concise plan and the authored signal, read once here for both. A bracketed scaffold bullet (`- [R1. …]`) is not an R.
+  const requirementsBody = miniReqsAuthored ? null : extractSection(currentSpec, "Requirements");
+  const requirementsAuthored = requirementsBody !== null && /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?R\d+[.:]/m.test(requirementsBody);
+  const miniReqsIsAuthored = miniReqsAuthored || requirementsAuthored;
+  const conciseText = miniReqsAuthored ? miniReqs : requirementsAuthored ? requirementsBody : null;
   const phase = derivePhase({
     prdAuthored: (currentSpec !== null || inputs.prd !== null) && (promised.length > 0 || miniReqsIsAuthored),
     realProofArtifactsPresent: inputs.artifacts.length > 0,
@@ -1246,7 +1252,7 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
       // authored numbered item (placeholder-only or prose-only, per arch AR-2)
       // renders as ABSENT so the existing "— not planned yet" degrade fires —
       // same boolean as the phase signal (the single-parse pin).
-      concise: { text: miniReqsIsAuthored ? miniReqs : null, media: planMedia },
+      concise: { text: conciseText, media: planMedia },
       lockedArtifacts: inputs.lockedArtifacts,
       lock: planLock,
       // PM dogfood #1 — the ssot pointer follows the SELECTED mini-reqs

@@ -524,9 +524,11 @@ export function classifyScopeItem(input: ScopeAuditInput): ScopeAuditResult {
           severity: "low",
           path: miniSource.path,
           message: miniBody === null
-            ? "No `## Mini-requirements` section — the scope plan has no concise requirements tier."
+            ? "No `## Requirements` R list (or older `## Mini-requirements`): the plan has no numbered promises for Studio's Work to count."
             : "`## Mini-requirements` carries no numbered items (`1. …`) — the one-glance requirement tier is where approval starts.",
-          remediation: `Add \`## Mini-requirements\` to ${nodeFileName} with a numbered list of observable outcomes (for a small slice this may be the whole specification).`,
+          remediation: miniBody === null
+            ? `Add \`## Requirements\` to ${nodeFileName}: one bullet per promise, \`- R1. <the promise>. Observable: <the check>.\` (for a small slice this may be the whole specification).`
+            : `Add \`## Mini-requirements\` to ${nodeFileName} with a numbered list of observable outcomes (for a small slice this may be the whole specification).`,
         });
       }
     }
@@ -559,9 +561,11 @@ export function classifyScopeItem(input: ScopeAuditInput): ScopeAuditResult {
           severity: "low",
           path: contractSource.path,
           message: contractBody === null
-            ? "No `## Proof contract` section — proof has no promised-deliverables source to pair against."
+            ? "No `## Requirements` R items with `Observable:` (or older `## Proof contract`): proof has nothing to pair against."
             : "`## Proof contract` carries no checkbox deliverables (`- [ ] …`) for proof to pair against.",
-          remediation: `Add \`## Proof contract\` to ${nodeFileName} with one checkbox line per promised deliverable, written as an observable outcome (conventions SSOT: docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md)).`,
+          remediation: contractBody === null
+            ? `Give each R item in \`## Requirements\` of ${nodeFileName} its \`Observable:\` check; PROOF.md then records a \`## R<n>\` section per R (conventions SSOT: docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md)).`
+            : `Add \`## Proof contract\` to ${nodeFileName} with one checkbox line per promised deliverable, written as an observable outcome (conventions SSOT: docs/reference/sdlc-conventions.md (installed: $OPENRIG_HOME/reference/sdlc-conventions.md)).`,
         });
       }
 

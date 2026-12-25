@@ -1,23 +1,38 @@
 # PROOF — {{id}} {{title}}
 
-> **WHO/WHEN:** the impl/QA pair that worked the slice, at slice-close — a slice is NOT done until this file exists and every `SPEC.md` proof-contract item has evidence (mapped 1:1, artifacts under `proof/`). See the `mission-slice-sop` skill + the conventions SSOT (`docs/reference/sdlc-conventions.md` in the repo, `$OPENRIG_HOME/reference/sdlc-conventions.md` on an installed package).
->
-> **HOW (the drop verb, not hand-placement):** put media files under `proof/`, then ATTACH them with `rig proof add {{id}} --artifact-type qa --verdict PASS --candidate-sha <tip> --money-evidence "<one line>" --evidences "1" --media "screenshot-01.png"` — the drop writes the C1 header the Living Notes DELIVERED pairing joins on. Hand-placing files without a drop leaves the deliverable unpaired and `unverified`.
+<!-- WHO/WHEN: written when the slice is created; whoever works the slice adds a section for each R as it's proven. A slice is NOT done until every R in SPEC.md's `## Requirements`
+     has a section here, its evidence under `proof/`. Studio's Work reads this file: it counts "N of M proven" from these
+     sections. See the `mission-slice-sop` skill and the conventions SSOT (`docs/reference/sdlc-conventions.md` in the repo,
+     `$OPENRIG_HOME/reference/sdlc-conventions.md` on an installed package).
 
-Closed by: <seat>   Date: <date>   Verdict: <pass | pass-with-residue | ...>
+     One section per R, headed exactly `## R<n>` (nothing after the number), with these fields on their own lines. For example:
+       ## R1
+       Verdict: Proven
+       Evidence:
+       - proof/booking-confirmed.png
+       How: A new visitor booked the 9:00 class and saw it under My bookings; checked on a phone-width window only.
+     The fields:
+       Verdict: Proven | Not yet | Changed | Dropped
+       Evidence:            then one `- ` line per file under proof/ (a relative path), URL or work item
+       How: what was observed, in a sentence a person can follow, then its limits and any engineering detail
+     A promise that changed keeps its R number: `Verdict: Changed`, a `Change:` block and `Now: Proven | Not yet`:
+       Change:
+         kind: what           (`how` for an implementation choice, which needs only its reason)
+         was: the promise as first planned
+         to: the promise now, also written in SPEC.md's R
+         why: the reason
+         agreed: the decision or direction that agreed it
+       Now: Proven
+     Put media under `proof/`, then attach it with the drop verb, not by hand:
+       rig proof add {{id}} --artifact-type qa --verdict PASS --candidate-sha <tip> --evidences "R1" --media "<file>"
+     Hand-placing files without a drop leaves them unpaired and `unverified`. -->
 
-## What this proves
+Closed by: [who closed the slice]   Date: [when]
 
-<1-3 sentences: the claim the slice made, now demonstrated>
+## Result
 
-## Artifacts (media in proof/)
-
-Dropped via `rig proof add … --evidences … --media …` (one drop per verdict; media attached, never only hand-listed):
-
-- proof/screenshot-01.png — <what it shows>
-- proof/capture-behavior.gif — <what it shows>
-- proof/command-output.txt — <what it proves>
+<!-- One or two sentences: what the person has now, with links to it. -->
 
 ## Residue / caveats (if any)
 
-<documented residue: what's not covered + where it's tracked>
+[What's not covered, and where it's tracked.]

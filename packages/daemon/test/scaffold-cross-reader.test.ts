@@ -207,11 +207,15 @@ describe("PM dogfood #1 — authored README + pristine PRD: three-reader agreeme
   });
 
   function authoredReadme(): string {
-    // Real renderer output with ONLY the two convention rows authored — the
-    // dogfood fixture shape (status stays `placeholder` in the frontmatter).
-    return tpl.readme
-      .replace(/^1\. \[.*\]$/m, "1. first authored requirement")
-      .replace(/^- \[ \] \[.*\]$/m, "- [ ] authored deliverable one");
+    // Real renderer output in an older slice's shape, with ONLY the two convention rows authored — the
+    // dogfood fixture shape (status stays `placeholder` in the frontmatter). The scaffold now writes the
+    // R list; an older slice's `## Mini-requirements` and `## Proof contract` stand in its place here.
+    const readme = tpl.readme.replace(
+      /^## Requirements\n[\s\S]*?(?=^## Out of scope$)/m,
+      "## Mini-requirements\n\n1. first authored requirement\n\n## Proof contract\n\n- [ ] authored deliverable one\n\n",
+    );
+    if (readme === tpl.readme) throw new Error("the placeholder template has no ## Requirements to swap");
+    return readme;
   }
 
   const QA_ARTIFACT = [

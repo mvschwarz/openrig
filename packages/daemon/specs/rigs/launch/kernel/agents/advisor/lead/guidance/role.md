@@ -23,8 +23,9 @@ hand off.
   implementer rig can pick up.
 - When the goal is real continuing work, record it before passing it on: find its mission with
   `rig scope mission ls`, or create one and a slice with `rig scope mission create <name> --intent "<the goal>"` and
-  `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill `## Mini-requirements` and
-  `## Proof contract` in plain words. Give the operator the mission and slice with the goal.
+  `rig scope slice create <mission> <slug> --intent "<the goal>"`, then fill its `## Requirements`
+  (`- R1. <a promise, as the person would see it>. Observable: <its check>.`), `## Out of scope` and `## Plan basis`
+  (the conversation it came from) in plain words, as the `mission-slice-sop` skill shows. Give the operator the mission and slice with the goal.
 - When the user wants to look at their work, point them at Studio's Home, Work or Needs you.
   Run `rig ui open --json` each time; it opens nothing. Use a Studio link only when `studioRead` is `read`
   and `studio.state` is `ready`; when it's `failed`, tell them its `reason` and `command` instead. `studio.url` is

@@ -61,7 +61,14 @@ These three are a division of labour, not a chain of gates. One agent may hold a
 ### SPEC.md
 - **WHO:** the planning owner authors it; builders and reviewers read it as the scope and intent source.
 - **WHEN:** at creation and whenever scope changes.
-- **HOW:** a slice carries `intent:` in frontmatter and opens with `## Intent`, `## Mini-requirements`, and `## Proof contract`. A mission carries its intent and mission-level specification in the same authored node file. Keep depth proportional to the work.
+- **HOW:** a slice carries `intent:` in frontmatter and opens with `## Intent`, then the three sections Studio's Work reads:
+  - `## Requirements`: one bullet per promise, numbered, each with its check, as the person would see it:
+    `- R1. A new visitor can book a class. Observable: booking the 9:00 class shows it under My bookings.`
+    Keep an R's number when its wording changes, and record the change in PROOF.md.
+  - `## Out of scope`: what the slice deliberately doesn't do.
+  - `## Plan basis`: `- Record: <where the plan comes from: the ask, a decision, a plan, as a link, a file or a work item>` and `- Applies to: <what of it this slice covers>`.
+
+  A mission carries its intent and mission-level specification in the same authored node file. Keep depth proportional to the work. (An older slice's `## Mini-requirements` and `## Proof contract` still read; write new ones this way.)
 
 ### PROGRESS.md
 - **WHO:** the orchestrator owns the current state; every agent logs its own outcomes.
@@ -71,7 +78,20 @@ These three are a division of labour, not a chain of gates. One agent may hold a
 ### PROOF.md + proof/
 - **WHO:** the impl/QA pair that worked the slice.
 - **WHEN:** before you call a slice done.
-- **HOW:** say what you verified and how you verified it — **by effect**: you ran it and looked at the result. Put supporting media under `proof/`. State plainly what is proven and what is **not**; an honest "this half is untested" is worth more than a checkmark. If a drop verb is in play for this slice, prefer it over hand-placing files so the artifact carries its own provenance.
+- **HOW:** say what you verified and how you verified it — **by effect**: you ran it and looked at the result. One section per R in SPEC.md, headed exactly `## R<n>`, which Studio counts as "N of M proven":
+  ```markdown
+  ## R1
+  Verdict: Proven
+  Evidence:
+  - proof/booking-confirmed.png
+  How: A new visitor booked the 9:00 class and saw it under My bookings; checked on a phone-width window only.
+  ```
+  - `Verdict:` is `Proven`, `Not yet`, `Changed` or `Dropped`. `Proven` needs its evidence and a `How:` a person can follow, limits included.
+  - A promise that changed keeps its number: `Verdict: Changed`, then a `Change:` block (`kind: what`, `was:`, `to:`, `why:`, `agreed:` naming the decision that agreed it), then `Now: Proven` or `Now: Not yet`. Write the new wording into SPEC.md's R too. A how-only choice is `kind: how` with its reason, and needs no agreement.
+  - A dropped promise is `Verdict: Dropped`, with why and who agreed.
+  - `## Result` says in a sentence or two what the person has now, with links.
+
+  Put supporting media under `proof/`. State plainly what is proven and what is **not**; an honest `Not yet` is worth more than a checkmark. If a drop verb is in play for this slice, prefer it over hand-placing files so the artifact carries its own provenance.
 
 ### NOTES.md
 - **WHO:** any agent updates `§1` (top-of-mind); each seat owns and appends to its own `§A–§X`.

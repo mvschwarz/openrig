@@ -131,6 +131,24 @@ export function parseProofContract(prdContent: string): string[] | null {
   return parseLogicalCheckboxes(lines.slice(start + 1, end).join("\n")).map((it) => it.rawText);
 }
 
+/**
+ * The R promises of a slice's `## Requirements` list (Studio's plan shape):
+ * one per bullet that starts `R<n>.` or `R<n>:`, as `{ id: "R1", text }` with
+ * the bullet's first line. A bracketed scaffold bullet (`- [R1. …]`) is not
+ * one. Null when the document has no such section.
+ */
+export function parseRequirementItems(doc: string): Array<{ id: string; text: string }> | null {
+  const lines = doc.split("\n");
+  const start = lines.findIndex((l) => /^##\s+Requirements\s*$/i.test(l.trim()));
+  if (start === -1) return null;
+  const items: Array<{ id: string; text: string }> = [];
+  for (let i = start + 1; i < lines.length && !/^##\s/.test(lines[i]!); i++) {
+    const m = /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?(R\d+)[.:]/.exec(lines[i]!);
+    if (m) items.push({ id: m[1]!.toUpperCase(), text: lines[i]!.replace(/^\s*[-*+]\s+/, "").trim() });
+  }
+  return items;
+}
+
 function isVideoFile(filePath: string): boolean {
   return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
@@ -244,7 +262,7 @@ checkboxes do not accept an item under the selected proof policy.
     .option("--body <text>", "Artifact body inline (mutually exclusive with --file)")
     .option("--name <filename>", "Markdown artifact filename in proof/ (defaults to the --file stem plus .md, else <artifact-type>-<verdict>-<UTC>.md)")
     .option("--replace", "Explicitly replace an existing Markdown artifact")
-    .option("--evidences <refs>", "D2 attestation: comma-separated proof-contract item refs this artifact covers (item text or 1-based index)")
+    .option("--evidences <refs>", "Comma-separated promises this artifact covers: R numbers from SPEC.md's ## Requirements (R1,R2), or older proof-contract items (item text or 1-based index)")
     .option("--self-check <text>", "D2 attestation: the agent's assertion that it LOOKED at the evidence and confirmed it shows the claim")
     .option("--media <refs>", "Corrective §3.4: comma-separated media refs (relative to the slice proof/ dir) this drop stands behind — appended to the artifact body as markdown refs so the composer curates them into delivered.items[].proof")
     .option("--json", "JSON output for agents")
@@ -421,7 +439,25 @@ checkboxes do not accept an item under the selected proof policy.
           ? null
           : parseProofContract(contractSource === "prd" ? prdDoc! : contractSource === "spec" ? specDoc! : readmeDoc!);
         if (contractItems) contractItems = contractItems.filter((it) => !isScaffoldPlaceholderText(it));
-        if (contractSource !== null && contractSource !== "spec") {
+        // A slice written in Studio's shape has no checkbox contract: its promises are SPEC.md's R list, and an evidences ref names one
+        // by its number ("R1"), its 1-based index or its exact text. PROOF.md's `## R<n>` sections stay the record Studio reads.
+        const requirementItems = contractSource === null && specDoc !== null ? parseRequirementItems(specDoc) : null;
+        if (requirementItems && requirementItems.length > 0) {
+          const covered: string[] = [];
+          for (const ref of evidences ?? []) {
+            const match = requirementItems.find((r) => r.id === ref.toUpperCase())
+              ?? (/^\d+$/.test(ref) ? requirementItems[Number.parseInt(ref, 10) - 1] : undefined)
+              ?? requirementItems.find((r) => r.text === ref);
+            if (match) covered.push(match.id);
+            else warns.push(`evidences ref '${ref}' matches no R in SPEC.md's ## Requirements (known: ${requirementItems.map((r) => r.id).join(", ")})`);
+          }
+          if (covered.length === 0) {
+            advisories.push(
+              `ADVISORY (advise-never-block): this drop names no R from SPEC.md's ## Requirements (--evidences R1,…). ` +
+              "Record each R's verdict in PROOF.md's ## R<n> section, which Studio's Work counts.",
+            );
+          }
+        } else if (contractSource !== null && contractSource !== "spec") {
           advisories.push(
             `contract source: SPEC.md has no authored ## Proof contract — ` +
               `the ${contractItems?.length ?? 0}-item contract derives from legacy ${contractSource === "prd" ? "IMPLEMENTATION-PRD.md" : "README.md"}. ` +
@@ -429,7 +465,7 @@ checkboxes do not accept an item under the selected proof policy.
           );
         } else if (contractSource === null) {
           advisories.push(
-            "contract source: no authored SPEC.md proof contract or readable legacy fallback — treated as no declared contract.",
+            "contract source: no authored SPEC.md ## Requirements R list or proof contract, or readable legacy fallback — treated as no declared contract.",
           );
         }
         let coveredItems: string[] = [];

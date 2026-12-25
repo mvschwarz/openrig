@@ -1,6 +1,6 @@
 // OPR.0.4.4.23 — the scaffold emits the SDLC convention sections for EVERY
 // SliceTemplateKind (the Rev-2 exhaustive contract): a slice that doesn't
-// carry `## Intent` / `## Mini-requirements` / `## Proof contract` doesn't
+// carry `## Intent` / `## Requirements` / `## Out of scope` / `## Plan basis` (the plan shape Studio's Work reads) doesn't
 // expose the one scope convention, whatever its template kind. The tests
 // ENUMERATE the exported kind set, so a future kind added to
 // SLICE_TEMPLATE_KINDS fails here until its template carries the sections.
@@ -25,8 +25,9 @@ import {
 import { MISSION_TEMPLATE_KINDS, SLICE_TEMPLATE_KINDS } from "../src/lib/scope/types.js";
 import { validateWorkspaceFrontmatter } from "../../daemon/src/domain/workspace/frontmatter-validator.js";
 import { renderMissionTemplate } from "../src/lib/scope/templates.js";
+import { classifyScopeItem } from "../src/lib/scope/scope-audit.js";
 
-const CONVENTION_SECTIONS = ["## Intent", "## Mini-requirements", "## Proof contract"] as const;
+const CONVENTION_SECTIONS = ["## Intent", "## Requirements", "## Out of scope", "## Plan basis"] as const;
 const SSOT_POINTER = "docs/reference/sdlc-conventions.md";
 
 // aa922842 — the dual-context pointer contract.
@@ -146,6 +147,22 @@ describe("OPR.0.4.4.23 convention scaffold — exhaustive over SliceTemplateKind
     }
   });
 
+  // A fresh scaffold is a plan not yet written: the audit says so at LOW (never flipping its exit), and counts no R from the placeholder.
+  it("a fresh scaffold of every kind audits as unplanned at LOW, never above", () => {
+    for (const kind of SLICE_TEMPLATE_KINDS) {
+      const rendered = renderSliceTemplate(kind, RENDER_OPTS);
+      const { findings } = classifyScopeItem({
+        id: null, path: "/w/missions/m/slices/99-conventions-probe",
+        readmeFrontmatterRaw: "id: OPR.0.4.4.99\nstatus: draft\nintent: probe\ndepends_on: []",
+        progressFileExists: true, readmeOnlyMarker: false, isActiveRelease: true, level: "slice",
+        readmeContent: rendered.replace(/^---[\s\S]*?\n---\n/, ""), implementationPrdExists: false, implementationPrdContent: null,
+      });
+      const lists = findings.filter((f) => f.kind === "mini_requirements_missing_or_malformed" || f.kind === "proof_contract_missing_or_malformed");
+      expect(lists.map((f) => f.kind), `kind "${kind}"`).toEqual(["mini_requirements_missing_or_malformed", "proof_contract_missing_or_malformed"]);
+      expect(lists.every((f) => f.severity === "low"), `kind "${kind}" list findings above LOW`).toBe(true);
+    }
+  });
+
   it("the convention sections come FIRST — kind-specific body sits below them", () => {
     for (const kind of SLICE_TEMPLATE_KINDS) {
       const rendered = renderSliceTemplate(kind, RENDER_OPTS);
@@ -154,10 +171,10 @@ describe("OPR.0.4.4.23 convention scaffold — exhaustive over SliceTemplateKind
         rendered.slice(firstSectionIdx).startsWith("## Intent"),
         `template kind "${kind}" does not open its sections with ## Intent`,
       ).toBe(true);
-      const miniIdx = rendered.indexOf("## Mini-requirements");
-      const proofIdx = rendered.indexOf("## Proof contract");
-      expect(firstSectionIdx, `kind "${kind}" section order broken`).toBeLessThan(miniIdx);
-      expect(miniIdx, `kind "${kind}" section order broken`).toBeLessThan(proofIdx);
+      const at = CONVENTION_SECTIONS.map((section) => rendered.indexOf(`${section}\n`));
+      for (let i = 1; i < at.length; i++) expect(at[i - 1], `kind "${kind}" section order broken`).toBeLessThan(at[i]!);
+      // The scaffold's R is a bracketed placeholder: no template ships an authored-looking `- R1.` bullet.
+      expect(rendered, `kind "${kind}" ships an authored R`).not.toMatch(/^\s*[-*+]\s+R\d+[.:]/m);
     }
   });
 

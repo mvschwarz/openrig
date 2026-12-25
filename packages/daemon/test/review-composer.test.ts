@@ -930,3 +930,19 @@ describe("qitem-render-driver B — proof-contract continuation joins into one l
     expect(extractProofContract(contract("- [ ] [One promised deliverable]\n      [with a placeholder continuation]"))).toEqual([]);
   });
 });
+
+describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
+  const spec = (requirements: string) => `---\nid: OPR.T.20\n---\n\n# Fixture\n\n## Intent\n\nThe person's words.\n\n## Requirements\n\n${requirements}\n\n## Out of scope\n\n- [What this slice deliberately doesn't do.]\n`;
+
+  it("reads its R list as the authored plan, shown as the concise text", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- R1. Book a class. Observable: it shows under My bookings.") }));
+    expect(r.phase).toBe("spec");
+    expect(r.plan.concise.text).toContain("R1. Book a class.");
+  });
+
+  it("leaves the pristine scaffold's bracketed R unauthored", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- [R1. What the person gets, in their words. Observable: what someone could see.]") }));
+    expect(r.phase).toBe("intent");
+    expect(r.plan.concise.text).toBeNull();
+  });
+});
