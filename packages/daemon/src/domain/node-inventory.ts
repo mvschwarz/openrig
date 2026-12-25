@@ -60,6 +60,8 @@ import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { powershellQuote } from "../adapters/windows-launch.js";
 import { providerRecoveryCommand } from "./provider-recovery-command.js";
+import { parseClaudeLaunchRecord } from "./claude-launch-record.js";
+import { daemonRigCli, SEAT_RIG_NOT_RECORDED, seatRigCliState, type DaemonRigCli, type SeatRigCliState } from "./seat-rig-cli.js";
 
 // -- Row types for SQL results --
 
@@ -120,6 +122,8 @@ interface InventoryRow {
   session_community_harness?: string | null;
   session_community_runner?: number | null;
   session_community_hooks?: string | null;
+  /** The newest session's Claude launch record (JSON), read for the rig command its launch gave it. */
+  session_claude_launch?: string | null;
   intentionally_stopped: number | null;
   stop_attempt: string | null;
   startup_status: string | null;
@@ -968,6 +972,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatRig: SeatRigBuildContext = { versions: new Map() };
 
   const rows = nodeId === undefined
     ? queryInventoryRows(db, rigId)
@@ -985,6 +990,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatRig,
     }),
   );
 }
@@ -1020,6 +1026,7 @@ interface InventorySchemaCacheEntry {
   rigColumns: Set<string>;
   keepAliveBudget: boolean;
   hasSessionStopAttempt: boolean;
+  hasSessionClaudeLaunch: boolean;
 }
 
 const inventorySchemaCache = new WeakMap<Database.Database, InventorySchemaCacheEntry>();
@@ -1035,9 +1042,10 @@ function getInventorySchemaFlags(db: Database.Database): InventorySchemaCacheEnt
     .map((row) => (row as { name?: string }).name)
     .filter((name): name is string => typeof name === "string"));
   const keepAliveBudget = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'node_keep_alive_budget'").get();
-  const hasSessionStopAttempt = (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>)
-    .some((column) => column.name === "stop_attempt");
-  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt };
+  const sessionColumns = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const hasSessionStopAttempt = sessionColumns.some((column) => column.name === "stop_attempt");
+  const hasSessionClaudeLaunch = sessionColumns.some((column) => column.name === "claude_launch");
+  const entry = { schemaVersion, nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt, hasSessionClaudeLaunch };
   inventorySchemaCache.set(db, entry);
   return entry;
 }
@@ -1047,7 +1055,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
   // and the rig name
   // Older databases predate some node columns. Select NULL for a missing one so
   // the projection keeps its pre-column behaviour instead of failing the read.
-  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt } = getInventorySchemaFlags(db);
+  const { nodeColumns, rigColumns, keepAliveBudget, hasSessionStopAttempt, hasSessionClaudeLaunch } = getInventorySchemaFlags(db);
   const nodeColumnOrNull = (name: string) => nodeColumns.has(name) ? `n.${name}` : "NULL";
   const rigColumnOrNull = (name: string) => rigColumns.has(name) ? `r.${name}` : "NULL";
   const codexConfigProfileSelect = nodeColumnOrNull("codex_config_profile");
@@ -1110,6 +1118,7 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       ${sessionCommunityHarnessSelect(db)} as session_community_harness,
       ${sessionCommunityRunnerSelect(db)} as session_community_runner,
       ${sessionActivityHooksSelect(db)} as session_community_hooks,
+      ${hasSessionClaudeLaunch ? "s.claude_launch" : "NULL"} as session_claude_launch,
       s.intentionally_stopped,
       ${sessionStopAttemptSelect} as stop_attempt,
       s.startup_status,
@@ -1181,6 +1190,31 @@ interface InventoryBuildContext {
   /** Per-inventory-build cache of each rig's fresh-occupant relation (`readFreshOccupantRelations`), so a rig's stopped
    *  seats share one read per build instead of each reading and parsing the rig's whole fresh-launch history. */
   freshOccupantRelationsByRig: Map<string, Record<string, string | null>>;
+  /** Per-inventory-build: the daemon's own rig command, read once when the first running agent seat needs it, and each
+   *  CLI's version, read once per build. */
+  seatRig: SeatRigBuildContext;
+}
+
+interface SeatRigBuildContext {
+  daemon?: DaemonRigCli;
+  versions: Map<string, string | null>;
+}
+
+/** A running agent seat's rig command against the daemon's (seat-rig-cli.ts), from the rig link its newest session's
+ *  Claude launch recorded. Only the database and file metadata are read here, never a process: a seat with no such record
+ *  (a Codex or Pi seat, or one launched before this was recorded) reads unknown, and `rig doctor` reads it live. */
+function seatRigOf(row: InventoryRow, ctx: SeatRigBuildContext): SeatRigCliState {
+  const recordedCli = parseClaudeLaunchRecord(row.session_claude_launch)?.rigCli;
+  // Nothing to compare: the daemon's own rig isn't read for it.
+  if (!recordedCli) return { state: "unknown", why: SEAT_RIG_NOT_RECORDED };
+  const daemon = (ctx.daemon ??= daemonRigCli());
+  return seatRigCliState({
+    seat: { logicalId: row.logical_id, rigName: row.rig_name, runtime: row.runtime },
+    recordedCli,
+    daemonCli: daemon.cli,
+    openrigHome: daemon.openrigHome,
+    versions: ctx.versions,
+  });
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1210,6 +1244,7 @@ function buildInventoryItem(
     customPolicyCache,
     launchSnapshotByRig,
     freshOccupantRelationsByRig,
+    seatRig: seatRigContext,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1294,6 +1329,7 @@ function buildInventoryItem(
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
   const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, restore);
+  const seatRig = sessionStatus === "running" && deriveNodeKind(row.runtime) === "agent" ? seatRigOf(row, seatRigContext) : undefined;
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     ...(row.runtime === "claude-code" && recordedLaunch?.statusLineDecision
@@ -1394,6 +1430,7 @@ function buildInventoryItem(
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
     ...(conversationUnverified ? { conversationUnverified } : {}),
+    ...(seatRig ? { seatRig } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };
@@ -1510,6 +1547,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatRig: SeatRigBuildContext = { versions: new Map() };
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1523,6 +1561,7 @@ function buildInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]):
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatRig,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }

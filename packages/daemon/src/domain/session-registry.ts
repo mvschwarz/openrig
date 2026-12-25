@@ -1151,6 +1151,23 @@ export class SessionRegistry {
     return null;
   }
 
+  /** Adds `rigCli`, the CLI a running Claude's own rig link points to (read from its environment by `rig doctor`), to the
+   *  launch record of the node's newest session, only when that record names this process (pid and start time) and names
+   *  no rig command yet. Only that one path is written; the rest of the record is kept as stored. False when nothing was
+   *  written. */
+  recordClaudeLaunchRigCli(nodeId: string, process: { pid: number; startedAt: string }, rigCli: string): boolean {
+    if (!this.hasClaudeLaunchColumn() || !rigCli) return false;
+    const row = this.db.prepare("SELECT id, claude_launch FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { id: string; claude_launch: string | null } | undefined;
+    const record = parseClaudeLaunchRecord(row?.claude_launch);
+    if (!row?.claude_launch || !record || record.rigCli || record.pid !== process.pid || record.startedAt !== process.startedAt) return false;
+    let stored: Record<string, unknown>;
+    try { stored = JSON.parse(row.claude_launch) as Record<string, unknown>; } catch { return false; }
+    // Written only over the record just read, so a launch recorded meanwhile is never overwritten.
+    return this.db.prepare("UPDATE sessions SET claude_launch = ? WHERE id = ? AND claude_launch = ?")
+      .run(JSON.stringify({ ...stored, rigCli }), row.id, row.claude_launch).changes > 0;
+  }
+
   /** #4488: the node's most recent Claude launch record, on any of its rows: the start path its next launch reuses. */
   latestClaudeLaunch(nodeId: string): ClaudeLaunchRecord | null {
     if (!this.hasClaudeLaunchColumn()) return null;

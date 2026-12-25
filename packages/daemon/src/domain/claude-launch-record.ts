@@ -39,6 +39,10 @@ export interface ClaudeLaunchRecord {
   /** Which path recorded it: a startup launch (classic, managed, restore, fork) or an in-place restart's relaunch. */
   by: "startup" | "restart_in_place";
   recordedAt: string;
+  /** The real path of the OpenRig CLI that this process's `rig` link pointed to, read from the process's own environment
+   *  (seat-rig-cli.ts): what `rig ps --nodes` and `rig doctor` compare with the daemon's own CLI. Absent when it couldn't
+   *  be read, or for a launch recorded before this was kept. */
+  rigCli?: string;
 }
 
 export function parseClaudeLaunchRecord(json: string | null | undefined): ClaudeLaunchRecord | null {
@@ -56,6 +60,7 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
       ...(typeof value.versionNote === "string" ? { versionNote: value.versionNote } : {}),
       by: value.by === "restart_in_place" ? "restart_in_place" : "startup",
       recordedAt: typeof value.recordedAt === "string" ? value.recordedAt : "",
+      ...(typeof value.rigCli === "string" && value.rigCli ? { rigCli: value.rigCli } : {}),
     };
   } catch { return null; }
 }

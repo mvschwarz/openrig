@@ -151,6 +151,18 @@ export function seatRigReachPaths(env: Readonly<Record<string, string | undefine
     tmpdir: env.TMPDIR ?? process.env.TMPDIR ?? os.tmpdir() };
 }
 
+/** The real path of the CLI paired with this daemon: the file every rig link this daemon's launches make points to.
+ *  Null when there's no paired CLI here. */
+export function pairedRigCliPath(): string | null {
+  try { return realpathSync(pairedCli().rig); } catch { return null; }
+}
+
+/** The rig link a seat launch makes in OpenRig home `home` for the CLI at `cli` (a real path), as rigBin names it: one
+ *  folder per CLI, so a later install's launches never retarget an earlier one's link. */
+export function seatRigLinkPath(home: string, cli: string, platform: string = process.platform): string {
+  return path.join(rigAliasDirectory(home, cli, process.cwd(), platform), "rig");
+}
+
 /** The same alias path is inspected by the advisory and created by the actual launch. */
 function rigAliasDirectory(home: string, cli: string, cwd = process.cwd(), platform: string = process.platform): string {
   const identity = createHash("sha256").update(cli);

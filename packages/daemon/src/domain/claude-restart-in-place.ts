@@ -31,6 +31,7 @@ import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, type LastRestart, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory, whileRestartInFlight,
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
+import { launchedRigCli } from "./seat-rig-cli.js";
 
 /**
  * #3766 — restart ONE Claude Code seat in place (revision 3 on the issue): stop Claude in the seat's own pane and start it
@@ -991,6 +992,15 @@ export class ClaudeInPlaceRestart {
     // started from is the one whose version was read, unchanged since.
     // A custom launcher script's answer is a prediction: the replacement's version is its own file's, read once it's observed.
     let recordedVersion: string | null = null;
+    // The rig command the replacement's own PATH leads to (seat-rig-cli.ts), read once per launched process before its
+    // record is written. Only that one path is kept from the environment.
+    let rigCliRead: { pid: number; startedAt: string; cli: string | null } | null = null;
+    const readRigCli = async (launched: ClaudeLaunchedProcess): Promise<void> => {
+      const known = rigCliRead as { pid: number; startedAt: string; cli: string | null } | null;
+      if (known && known.pid === launched.pid && known.startedAt === launched.startedAt) return;
+      const env = await this.io.readEnvironment(launched.pid).catch(() => null);
+      rigCliRead = { pid: launched.pid, startedAt: launched.startedAt, cli: launchedRigCli(env) };
+    };
     const recordLaunch = (launched: ClaudeLaunchedProcess, versionNote?: string, observedVersion?: string | null) => {
       const now = this.io.statFile(launchRecord.executable);
       const unchanged = !!launchRecord.stamp && !!now && now.ino === launchRecord.stamp.ino && now.size === launchRecord.stamp.size
@@ -999,11 +1009,13 @@ export class ClaudeInPlaceRestart {
         versionNote = "the custom launcher script's answer is a prediction, and the replacement's own file wasn't read";
       }
       recordedVersion = observedVersion !== undefined ? observedVersion : unchanged && !versionNote ? launchRecord.version : null;
+      const read = rigCliRead as { pid: number; startedAt: string; cli: string | null } | null;
+      const rigCli = read && read.pid === launched.pid && read.startedAt === launched.startedAt ? read.cli : null;
       try {
         this.deps.sessionRegistry.recordClaudeLaunch(target.sessionId, { pid: launched.pid, startedAt: launched.startedAt, launcher: launchRecord.launcher,
           launcherHow: launchRecord.launcherHow, ...(launchRecord.launcherReconstructed ? { launcherReconstructed: true } : {}),
           executable: launchRecord.executable, version: recordedVersion, ...(versionNote ? { versionNote } : {}),
-          by: "restart_in_place", recordedAt: this.now().toISOString() });
+          by: "restart_in_place", recordedAt: this.now().toISOString(), ...(rigCli ? { rigCli } : {}) });
       } catch { /* unrecorded: a later restart reports this one's version as unknown */ }
     };
     const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
@@ -1022,7 +1034,10 @@ export class ClaudeInPlaceRestart {
       const proved = identity.ok ? identity.nativeProcess : undefined;
       const another = !!launched && !!proved && (proved.pid !== launched.pid || (!!proved.startedAt && proved.startedAt !== launched.startedAt));
       // The launch is recorded for the launched process, as before, unless the pane check proved another one.
-      if (launched && !another) recordLaunch(launched);
+      if (launched && !another) {
+        await readRigCli(launched);
+        recordLaunch(launched);
+      }
       if (!launched || !identity.ok || another) {
         if (attempt < polls) { await this.timing.sleep(this.timing.pollMs); continue; }
         return { ...report, outcome: "native_unknown",

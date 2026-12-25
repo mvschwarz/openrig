@@ -1165,6 +1165,13 @@ export interface NodeInventoryEntry {
    *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
    *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
   conversationUnverified?: { since: string; detail: string };
+  /** A running agent seat's `rig` command against the daemon's own (seat-rig-cli.ts): `stale` when the seat's rig link
+   *  points to another CLI than the daemon's (a seat launched before an upgrade keeps its old link), `broken` when that
+   *  link or the CLI it points to is gone, `current` when it is the daemon's, and `unknown` when OpenRig can't tell (its
+   *  launch recorded no link, which `rig doctor` reads live, or the daemon's own CLI can't be found). Read from the newest
+   *  session's Claude launch record and file metadata only.
+   *  Absent for a seat that isn't a running agent. Report only: nothing is refused or repointed. */
+  seatRig?: import("./seat-rig-cli.js").SeatRigCliState;
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;
