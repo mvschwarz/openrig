@@ -34,3 +34,21 @@ test("no apps yet, or an app that can't show here: a small centred block, not a 
   const { placeTpl } = await import("../web/places/apps/index.mjs");
   assert.match(toHtml(placeTpl({ apps: [], href: () => "" })), /<div class="ap-none"><p class="v2-sub">[^<]+<\/p><\/div>/);
 });
+
+// On a phone with an app open, the app's bar is the only top row (seen at 390x844 with Writing open): the
+// shell draws no header (the kit's narrow-headless), ☰ comes first in the bar and opens the shell's folded sidebar with the network chooser,
+// and the app's height follows the visual viewport, so an iPhone keyboard doesn't cover its lower part.
+test("a phone with an app open: one top row with ☰, the shell headless, the height from the visual viewport, and the keyboard takes the bar", () => {
+  const src = fs.readFileSync(new URL("../web/places/apps/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /<header class="ap-head"><button class="ap-menu" type="button" data-app-menu aria-label=\$\{AWORDS\.menu\} aria-expanded="false">/, "☰ first in the bar");
+  assert.match(src, /sh\?\.setAttribute\("narrow-headless", ""\)/, "the shell draws no header while the bar is up");
+  assert.match(src, /sh\?\.toggleRail\?\.\(\)/, "☰ opens the shell's folded sidebar");
+  assert.match(rule(".ap-menu"), /display:none/, "wide: no ☰");
+  assert.match(rule("openrig-shell[narrow] .ap-menu"), /display:inline-flex/);
+  assert.match(rule("openrig-shell[narrow][narrow-headless] .ap-head"), /position:sticky;top:0/);
+  assert.match(rule("openrig-shell[narrow][narrow-headless] .ap-open"), /height:calc\(var\(--ors-vvh, 100dvh\) - 72px/);
+  assert.match(rule("openrig-shell[narrow][narrow-headless][keyboard] .ap-open"), /height:calc\(var\(--ors-vvh, 100dvh\) - 16px\)/);
+  const shell = fs.readFileSync(new URL("../web/shell/app.mjs", import.meta.url), "utf8");
+  assert.match(shell, /if \(!\(place\.id === "apps" && route\.app\)\) sh\.removeAttribute\("narrow-headless"\);/, "anywhere else, the header is back");
+  assert.match(shell, /!mainEl\.querySelector\("\[data-app-menu\]"\)\) sh\.removeAttribute\("narrow-headless"\)/, "and on an app route that drew no bar");
+});

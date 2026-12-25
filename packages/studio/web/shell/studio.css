@@ -911,6 +911,16 @@ openrig-shell[narrow] .ap-more{display:inline-block}
 /* On a phone the app takes the screen between the top bar and the tool bar: an explicit height, so it never depends on the narrow grid's rows. */
 #studio > openrig-shell[narrow]:has(.ap-open)::part(frame){padding-top:0}
 openrig-shell[narrow] .ap-open{flex:none;height:calc(100dvh - var(--or-topbar) - 72px - env(safe-area-inset-bottom, 0px))}
+/* A phone with an app open (the kit shell's narrow-headless, kit 1.36.0): the app's bar is the only top row, ☰ first, which opens the
+   shell's folded sidebar with the network chooser at its top. It stays at the top in the page's colour (Safari colours the status bar from
+   it, as the kit's narrow header does). The app gets the visual viewport's height (--ors-vvh, which shrinks for an iPhone keyboard where
+   100dvh doesn't), less the bottom bar; while the keyboard is up the bar is gone too (the shell's keyboard state). */
+.ap-menu{display:none}
+openrig-shell[narrow] .ap-menu{display:inline-flex;flex:none;align-items:center;justify-content:center;width:40px;height:40px;margin:0 0 0 -8px;padding:0;border:0;border-radius:var(--or-radius-sm,6px);background:none;color:var(--or-text);cursor:pointer}
+openrig-shell[narrow] .ap-menu:focus-visible{outline:2px solid var(--or-focus);outline-offset:-2px}
+openrig-shell[narrow][narrow-headless] .ap-head{position:sticky;top:0;z-index:25;min-height:48px;background:var(--or-base)}
+openrig-shell[narrow][narrow-headless] .ap-open{height:calc(var(--ors-vvh, 100dvh) - 72px - env(safe-area-inset-bottom, 0px))}
+openrig-shell[narrow][narrow-headless][keyboard] .ap-open{height:calc(var(--ors-vvh, 100dvh) - 16px)}
 openrig-shell[narrow] .ap-grid{grid-template-columns:minmax(0,1fr)}
 /* A location's resources when its OpenRig is too old to report them: the figure is a sentence, so it wraps (the kit's figure is nowrap for
    numbers). At 390 it ran 11 px past the page and was cut off. */
@@ -1068,6 +1078,9 @@ a.gc-node:hover{box-shadow:inset 0 0 0 1px var(--or-muted);background:var(--or-r
 .v2a-composer .box.v2a-cbox{display:flex;flex-direction:column;align-items:stretch;gap:0;border-radius:12px;background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line);transition:box-shadow .15s ease}
 .v2a-composer .box.v2a-cbox:focus-within{box-shadow:inset 0 0 0 1px var(--or-muted),0 0 0 3px color-mix(in srgb,var(--or-signal) 18%,transparent)}
 .v2a-composer .v2a-cbox textarea{flex:none;width:100%;min-height:44px;max-height:240px;field-sizing:content;padding:12px 16px 4px;border:0;border-radius:12px 12px 0 0;background:none;box-shadow:none;resize:none;color:var(--or-text);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+/* On a phone, a box under 16px makes iOS zoom the page on focus, and it stays zoomed after Done. The conversation's box and the
+   first-message box take 16px there, as the kit's own boxes do (components.css). */
+@media (max-width: 767px){.v2a-composer .v2a-cbox textarea,.v2a-firstsend textarea{font-size:16px}}
 .v2a-composer .v2a-cbox textarea:focus,.v2a-composer .v2a-cbox textarea:focus-visible{outline:none;box-shadow:none}
 .v2a-cbar{display:flex;align-items:center;gap:12px;padding:4px 8px 8px 16px}
 .v2a-chint{margin-left:auto;min-width:0;text-align:right;color:var(--or-placeholder);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}

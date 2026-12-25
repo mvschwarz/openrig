@@ -15,6 +15,7 @@ export const emptyTpl = (ctx) => { const lead = typeof ctx?.lead === "string" &&
   return html`<div class="ap-empty" data-apps-empty><span class="ap-empty-ic" aria-hidden="true"><or-icon name="apps" size="22"></or-icon></span><h2 class="ap-empty-t">${AWORDS.emptyTitle}</h2><p class="v2-sub">${AWORDS.emptyLede}</p>${
     lead ? html`<a class="or-btn small" href=${ctx.href({ agent: lead })} data-apps-ask>${AWORDS.askTitle(name)}</a>` : nothing}</div>`; };
 export const AWORDS = Object.freeze({
+  menu: "Menu",
   // Studio's own apps (Sign in, the terminals) sit here too, so the lede doesn't say every one was built by your agents.
   title: "Apps", lede: "Small apps here, from OpenRig and from your agents",
   count: (/** @type {number} */ n, /** @type {number} */ groups) => `${n} app${n === 1 ? "" : "s"}${groups > 1 ? ` in ${groups} groups` : ""}`,
@@ -230,7 +231,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       ? html`<p class="ap-note">Blank, or asking you to sign in? <a class="or-link" href=${back} data-app-signin>Sign in to ${a.name}</a> and you’ll come back here, or <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`
       : html`<p class="ap-note">Blank, or asking you to sign in? Open it in its own tab once, then <button class="or-btn small" type="button" data-app-reload>Reload</button></p>`)(authReturnHref(a, location.origin)) : "";
     const by = a.by ? short(a.by) : "";
-    fresh(el, html`<div class="ap-open"><header class="ap-head"><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
+    fresh(el, html`<div class="ap-open"><header class="ap-head"><button class="ap-menu" type="button" data-app-menu aria-label=${AWORDS.menu} aria-expanded="false"><or-icon name="menu" size="20"></or-icon></button><div class="ap-headtext"><nav class="or-crumbs" aria-label="Breadcrumb"><ol><li><a href=${ctx.href({ app: "" })}>${AWORDS.title}</a></li><li><span>${folderOf(a)}</span></li></ol></nav><h1 class="ap-title"><span class="ap-mark">${appMark(a, 20)}</span><span id="apptitle">${a.name}</span></h1><p class="ap-sub"><span class="ap-part" id="appcrumb">${a.sub ?? ""}</span>${
       by ? html`<span class="ap-part">${AWORDS.keptBy(by)}</span>` : nothing}${a.url ? html`<span class="ap-part ap-url">${shownAddress(a.url)}</span>` : nothing}<span class="ap-part" id="archstate">${a.archived ? AWORDS.isArchived : ""}</span></p></div><div class="ap-actions"><span class="ap-appacts" id="appactions" role="group" aria-label=${`${a.name} actions`}></span>${
       a.readme === true ? html`<a class="or-btn small" href=${ctx.href({ app: route.app, peek: { kind: "app-about", ref: a.id } })} data-app-about=${a.id}>${AWORDS.about}</a>` : nothing}${
       by ? html`<a class="or-btn small" href=${ctx.href({ agent: a.by })} data-app-talk>${AWORDS.talk(by)}</a>` : nothing}${
@@ -240,6 +241,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
         by ? html`<a role="menuitem" href=${ctx.href({ agent: a.by })} data-app-talk-menu>${AWORDS.talk(by)}</a>` : nothing}<button role="menuitem" type="button" id="archbtn2">${a.archived ? AWORDS.restore : AWORDS.archive}</button></div></details></or-menu>`}</div></header>${
       // The box owner's one-line note for the preview (why this Studio has two apps; the host passes it as a.note), plain text.
       a.note ? html`<p class="ap-note" data-app-note>${a.note}</p>` : ""}${signin}<div class="ap-frame">${a.frame ? html`<iframe title=${a.name} src=${frameAt(a.frame)} allow=${a.own ? "clipboard-read; clipboard-write" : nothing} style="flex:1;border:0;width:100%;min-height:0;background:var(--bg);color-scheme:normal"></iframe>` : html`<p class="v2-sub ap-empty">${a.url ? AWORDS.ownTab : AWORDS.gone}</p>`}</div><span class="ap-msg" id="archmsg" role="status"></span><button class="or-btn small ap-recheck" type="button" id="archcheck">Check again</button></div>`);
+    // On a phone the app's bar is Studio's only top row (the shell draws no header while it's open: narrow-headless): ☰ first, which opens
+    // the shell's folded sidebar with the network chooser at its top, then the name and ⋯ as at every width. ☰ shows on a phone only.
+    { const sh = /** @type {any} */ (el.closest?.("openrig-shell")), menu = el.querySelector("[data-app-menu]");
+      sh?.setAttribute("narrow-headless", "");
+      menu?.addEventListener("click", () => { sh?.toggleRail?.(); menu.setAttribute("aria-expanded", String(!!sh?.hasAttribute("rail-open"))); });
+      sh?.addEventListener("openrig-shell-rail-toggle", (/** @type {any} */ e) => menu?.setAttribute("aria-expanded", String(!!e.detail?.open)), signal ? { signal } : undefined); }
     el.querySelector("[data-app-reload]")?.addEventListener("click", () => { const f = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe")); if (f) { f.style.colorScheme = "normal"; f.src = frameAt(a.frame); } });
     const btn = /** @type {HTMLButtonElement | null} */ (el.querySelector("#archbtn")), msg = el.querySelector("#archmsg");
     const frame = /** @type {HTMLIFrameElement | null} */ (el.querySelector("iframe"));
