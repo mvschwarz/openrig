@@ -103,6 +103,11 @@ describe("the fleet's composer check under the lease (#3766 fleet)", () => {
     // Two banners, a relaunch over an older one: the lower is the running one.
     plain = banner("2.1.300") + banner("2.1.330") + framed("❯ ");
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.330" });
+    // A sentence's full stop isn't part of the version; the recorded one with a full stop is still the recorded one.
+    plain = "● You're on Claude Code v2.1.300.\n\n" + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ ...unread, unrecordedVersion: "2.1.300" });
+    plain = "● You're on Claude Code v2.1.296.\n\n" + framed("❯ ");
+    expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual(unread);
     // The recorded version's banner, and a box that isn't recognized for another reason, name no version.
     plain = banner("2.1.296") + framed("❯ ");
     expect(await transport.claudeComposerEmpty("worker@my-rig")).toEqual({ empty: true, detail: "the input box reads empty" });

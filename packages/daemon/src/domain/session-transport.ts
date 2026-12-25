@@ -5273,8 +5273,8 @@ export class SessionTransport {
    *  can read a pane idle from its mode footer with a draft in the box above it; this reads the box itself. Claude's faint
    *  prompt suggestion is an empty box (one capture with styling, as the classifier reads it); a typed, unreadable or
    *  unrecognised box is not empty. Used by the fleet's idle check and the continuation after a sign-in: sends classify as
-   *  before. `unrecordedVersion` is the Claude version the pane names when that's why the box wasn't read (#5480); with two
-   *  banners in view, the lower one's. */
+   *  before. `unrecordedVersion` is the Claude version the pane names when that's why the box wasn't read (#5480): the lowest
+   *  one in view that isn't recorded, without punctuation the text put after it. */
   async claudeComposerEmpty(sessionName: string): Promise<{ empty: boolean; detail: string; unrecordedVersion?: string }> {
     const meta = this.getSessionMeta(sessionName);
     const target = meta.pane ?? sessionName;
@@ -5290,7 +5290,8 @@ export class SessionTransport {
       }
     }
     if (reading === "empty") return { empty: true, detail: "the input box reads empty" };
-    const unrecordedVersion = plain ? otherClientVersions(plain, "claude-code").at(-1) : undefined;
+    const unrecordedVersion = otherClientVersions(plain ?? "", "claude-code").map((version) => version.replace(/[.+-]+$/, ""))
+      .filter((version) => !RECORDED_CLIENT_VERSIONS["claude-code"].test(version)).at(-1);
     return { empty: false, detail: `the input box doesn't read empty (${reading})`, ...(unrecordedVersion ? { unrecordedVersion } : {}) };
   }
 
