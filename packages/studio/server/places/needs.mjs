@@ -1316,8 +1316,12 @@ async function landedReceipt(c, { id, it, row, convo, machine, judging, notNotif
     ...(judging ? { toConversation: true, ...(notNotified ? { notNotified: true } : {}) } : {}), ...(passedTo ? { passedOn: true } : {}) };
 }
 async function answer(c, body, { daemon, json, res }) {
-  const { id, revision, choices, text, operationId } = body;
+  const { id, revision, choices, text, textFor, operationId } = body;
   if (!(typeof id === "string" && ID.test(id))) return json(res, 400, { ok: false, why: "Which item?" });
+  // The person's words beside their pick (textFor: the question they're for). Core holds an option OR words per question, so the words
+  // answer that question, after its pick's label when it has one ("Change: <words>"): typed words are never dropped from an answer.
+  const wordsFor = typeof textFor === "string" && textFor ? textFor : null;
+  if (wordsFor !== null && !(typeof text === "string" && text.trim() && text.length <= 4000)) return json(res, 400, { ok: false, outcome: "refused", why: "Write your answer first." });
   if (!(typeof operationId === "string" && OP.test(operationId))) return json(res, 400, { ok: false, why: "An answer needs its operation id." });
   if (typeof daemon.post !== "function") return json(res, 503, { ok: false, outcome: "refused", why: "Answering isn't set up on this machine." });
   // An item on another of the person's machines names it; the answer is forwarded there by home's Core (hostId).
@@ -1337,7 +1341,12 @@ async function answer(c, body, { daemon, json, res }) {
   const sentWords = typeof text === "string" && text.trim() ? text.trim()
     : firstChoice ? it.ask?.questions?.find((q) => q.id === firstChoice[0])?.options.find((o) => o.id === firstChoice[1])?.label ?? null : null;
   // A question in parts settles with the whole set, one "<question>: <option label>" line per part, as a person's ask writes it.
+  const wordsQ = wordsFor !== null ? it.ask?.questions?.find((q) => q.id === wordsFor) ?? null : null;
+  const wordsLabel = wordsQ && choices && typeof choices === "object" ? wordsQ.options.find((o) => o.id === choices[wordsFor])?.label ?? null : null;
+  const forWords = wordsQ ? (wordsLabel ? `${wordsLabel}: ${String(text).trim()}` : String(text).trim()) : null;
   const setWords = choices && typeof choices === "object" && !Array.isArray(choices) ? (it.ask?.questions ?? []).map((q) => {
+    // Core's own line for typed words on a question (work-rules formatHumanAnswers).
+    if (wordsQ && q.id === wordsFor) return `Typed reply to ${JSON.stringify(q.question)}: ${forWords}`;
     const o = choices[q.id] ?? it.ask?.answers?.[q.id]; const label = q.options.find((x) => x.id === o)?.label;
     return label ? `${q.question}: ${label}` : null; }).filter(Boolean).join("\n") : "";
   const toPerson = typeof now.row?.destinationSession === "string" && (PERSON_ADDR.test(now.row.destinationSession) || now.row.destinationSession === personAddress(c.person));
@@ -1411,15 +1420,25 @@ async function answer(c, body, { daemon, json, res }) {
   // (a verified person answers as themselves). Anyone else answers as the card's person, recorded with who they are.
   const actor = convo && mine.answerAs && !c.verified ? mine.answerAs : writerFor(c, mine);
   const calls = [];
-  if (choices && typeof choices === "object" && !Array.isArray(choices) && Object.keys(choices).length) {
+  if (wordsFor !== null) {
+    if (!wordsQ) return json(res, 400, { ok: false, outcome: "refused", why: "That question isn't one this item asks." });
+    // Checked before anything is sent: words for a question that's answered already would go nowhere, so nothing goes and they stay.
+    // These very words already there are this answer landing (a re-send after an unconfirmed one): not sent again, never a refusal.
+    const stored = (it.ask.answers ?? {})[wordsFor];
+    if (stored != null && !(typeof stored === "object" && typeof stored.text === "string" && stored.text.trim() === forWords))
+      return json(res, 409, { ok: false, outcome: "refused", why: "That question has an answer already, so nothing was sent. Your words are still here." });
+  }
+  if ((choices && typeof choices === "object" && !Array.isArray(choices) && Object.keys(choices).length) || wordsFor !== null) {
     const qs = it.ask.questions ?? [], answered = it.ask.answers ?? {};
-    for (const [qid, oid] of Object.entries(choices)) {
+    for (const [qid, oid] of Object.entries(choices && typeof choices === "object" && !Array.isArray(choices) ? choices : {})) {
       const q = qs.find((x) => x.id === qid);
       if (!q || !q.options.some((o) => o.id === oid)) return json(res, 400, { ok: false, outcome: "refused", why: "That option isn't one this item offers." });
-      // A question Core already holds an answer for isn't sent again.
-      if (answered[qid] !== undefined) continue;
+      // A question Core already holds an answer for isn't sent again; the words' question goes as words, last, below.
+      if (answered[qid] !== undefined || qid === wordsFor) continue;
       calls.push({ questionId: qid, optionId: oid, op: `${operationId}-${qid}` });
     }
+    // Last, so they complete the set when the picks leave only their question open (the ask then returns to its asker with all of it).
+    if (wordsFor !== null && (it.ask.answers ?? {})[wordsFor] == null) calls.push({ questionId: wordsFor, decision: forWords, op: `${operationId}-${wordsFor}` });
     if (!calls.length) return json(res, 200, { ok: true, outcome: "already", item: it, sentTo: it.from?.address ?? null });
   } else if (typeof text === "string" && text.trim() && text.length <= 4000) {
     // The person's own words answer the whole ask. Since Core 0.7.28 typed words on an ask with several questions answer only the first

@@ -138,3 +138,4 @@ openrig-shell[narrow] .nd-page .ask-card .hd b.ttl > .chev{display:none}
 .ask-card .nd-more-in[hidden]{display:none}
 /* On a phone, while the chat is open, the path line and the tags fold so the answers stay near it. */
 @media (max-width:600px){.ask-card.nd-chatting .path,.ask-card.nd-chatting .tagline{display:none}}
+.ask-card .nd-more-in[inert]{opacity:.55}

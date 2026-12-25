@@ -42,15 +42,11 @@ test("a row parked on the person on another machine says where to answer it", ()
   assert.equal(NEXT_WORDS.parkedOpen, "Answer it in its work →");
 });
 
-test("Decide sends the picked options when there are any; the person's own words go when nothing is picked, and both is said", async () => {
+test("Decide: Sending… on a press that sends at once; picks and words both go", async () => {
   const fs = await import("node:fs");
   const page = fs.readFileSync(new URL("../web/places/needs/index.mjs", import.meta.url), "utf8");
-  assert.match(page, /const picked = Object\.keys\(ch\)\.length > 0;\n\s+pressed\(t\); await act\(\(\) => answer\(i, picked \? \{ choices: ch \} : \{ text: own \}, picked && own \? \{ wordsKept: own \} : \{\}\)\); return;/);
   assert.match(page, /const pressed = \(t\) => \{ t\.disabled = true; t\.setAttribute\?\.\("aria-busy", "true"\); t\.textContent = ANSWER_WORDS\.sending; \};/, "Sending… at once");
-  // The words that weren't sent stay on the card, to copy (the box is cleared once the answer is recorded).
-  assert.match(page, /data-words-kept>\$\{DECIDED_WORDS\.wordsKept\}<\/span><blockquote class="nd-unsent">\$\{n\.wordsKept\}<\/blockquote><button class="or-link" type="button" data-copy=\$\{n\.wordsKept\}>\$\{NWORDS\.copyAnswer\}<\/button>/, "as an unsent answer's words show elsewhere");
-  const { DECIDED_WORDS } = await import("../web/places/needs/index.mjs");
-  assert.equal(DECIDED_WORDS.wordsKept, "Your choice was sent. Your own words weren't sent with it.");
+  assert.doesNotMatch(page, /wordsKept/, "the person's words are never kept back from an answer");
   // A parked row on another machine links to its own work there, never to a home conversation.
   assert.match(page, /: i\.parked && i\.machine \? html`<p class="muted" data-parked-there>\$\{NEXT_WORDS\.parkedThere\(nameIn\(i\.assignee, named, whoWords\(i\.assignee\)\), i\.machineName \?\? i\.machine\)\} <a class="lnk" href=\$\{seatWorkHref\(i\.machine, i\.assignee\.address, i\.id\)\}>/);
 });

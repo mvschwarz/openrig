@@ -63,16 +63,8 @@ test("A on an open card: held at once with Undo; nothing at 4999 ms; one send at
   assert.equal(s.posts.length, 1, "never a second send");
 });
 
-test("the option the person chose goes, not the recommendation", async (t) => {
-  fake(t);
-  const id = "qitem-hold-chosen", s = studio("v-chosen", [decision(id)]);
-  const e = await s.open({ open: id });
-  await click(e, { opt: id, q: "q1", o: "no" });
-  pressA(e, id); await settle();
-  t.mock.timers.tick(5000); await settle();
-  assert.equal(s.posts.length, 1);
-  assert.deepEqual(s.posts[0].choices, { q1: "no" });
-});
+// A answers only a one-question card with a recommendation (recOf), and every such card that can be answered here presses (onePressOf): its
+// A is the recommended option's press, tested below ("A on a one-press card presses the recommended option").
 
 test("Undo: nothing is sent, and the card is as it was", async (t) => {
   fake(t);
@@ -168,14 +160,14 @@ test("which open cards answer in one press: one question with options; never two
   }
 });
 
-// A shut "More ways to answer" with words in it: a press sends the choice alone, the words stay on the card, and the card says so, by the row
-// and on the hold line; A sends the same as a press of the recommended option.
+// A shut "More ways to answer" with words in it: a press keeps them and the card says so, by the row and on the hold line; A sends the same
+// as a press of the recommended option.
 const WORDS = "Only on weekdays";
 const withWords = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; },
   querySelector: (/** @type {string} */ s) => (s.startsWith("textarea[data-own=") ? { value: WORDS, focus() {} } : null) });
 const shutWithWords = async (s, id) => { const e = await s.open({ open: id }, withWords()); await click(e, { moreFold: id }); await settle(); return e; };   // words in it open it; one press of its link shuts it
 
-test("a shut fold with words: the row says what goes with a press, the hold line says it again; the choice goes alone, the words kept", async (t) => {
+test("a shut fold with words: the row says what goes with a press, the hold line says it again, and the words go", async (t) => {
   fake(t);
   const id = "qitem-fold-words", s = studio("v-fold-words", [decision(id)]);
   const e = await shutWithWords(s, id);
@@ -184,10 +176,10 @@ test("a shut fold with words: the row says what goes with a press, the hold line
   await click(e, { press: id, q: "q1", o: "no" }); await settle();
   assert.match(e.innerHTML, new RegExp(`data-held-with>· ${MORE_WORDS.words}\\.</span>`), "and on the hold line");
   t.mock.timers.tick(5000); await settle();
-  assert.deepEqual(s.posts[0].choices, { q1: "no" }); assert.equal(s.posts[0].text, undefined, "the words stay here");
+  assert.deepEqual({ choices: s.posts[0].choices, text: s.posts[0].text, textFor: s.posts[0].textFor }, { choices: { q1: "no" }, text: WORDS, textFor: "q1" });
 });
 
-test("A on a one-press card sends what a press of the recommended option sends, words kept the same way", async (t) => {
+test("A on a one-press card sends what a press of the recommended option sends, words and all", async (t) => {
   fake(t);
   const a = studio("v-a-same", [decision("qitem-a-same")]), p = studio("v-p-same", [decision("qitem-p-same")]);
   const ea = await shutWithWords(a, "qitem-a-same"), ep = await shutWithWords(p, "qitem-p-same");
@@ -196,5 +188,26 @@ test("A on a one-press card sends what a press of the recommended option sends, 
   t.mock.timers.tick(5000); await settle();
   const strip = (b) => ({ ...b, id: undefined, operationId: undefined, view: undefined, revision: undefined, viewKey: undefined });
   assert.equal(a.posts.length, 1); assert.deepEqual(strip(a.posts[0]), strip(p.posts[0]));
-  assert.equal(a.posts[0].text, undefined);
+  assert.equal(a.posts[0].text, WORDS);
+});
+
+test("A on a one-press card presses the recommended option, never a restored pick the card doesn't show", async (t) => {
+  fake(t);
+  const id = "qitem-a-rec", s = studio("v-a-rec", [decision(id)]);
+  const e = await s.open({ open: id });
+  await click(e, { opt: id, q: "q1", o: "no" });   // as a draft's choice from the full form comes back: kept, never drawn here
+  pressA(e, id); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.deepEqual(s.posts.map((b) => b.choices), [{ q1: "yes" }]);
+});
+
+test("while a press is held, More ways to answer is locked: what the hold line says is what goes", async (t) => {
+  fake(t);
+  const id = "qitem-fold-locked", s = studio("v-fold-locked", [decision(id)]);
+  const e = await s.open({ open: id });
+  assert.doesNotMatch(e.innerHTML, /data-more-in="qitem-fold-locked"[^>]*inert/, "open to change before a press");
+  await click(e, { press: id, q: "q1", o: "no" }); await settle();
+  assert.match(e.innerHTML, /data-more-in="qitem-fold-locked"[^>]*inert/, "locked while held");
+  await click(e, { undo: id }); await settle();
+  assert.doesNotMatch(e.innerHTML, /data-more-in="qitem-fold-locked"[^>]*inert/, "and open again after Undo");
 });

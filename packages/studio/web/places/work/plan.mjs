@@ -847,7 +847,7 @@ export function releasePage(d, ctx) {
   return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}${
     sh.statusWords ? html`<p>${chip(sh.statusWords, k)}</p>` : ""}</div></div>${progressHtml(d)}${phases}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
 }
-/** How far a mission has got, one rule wherever it's drawn (the mission page's Progress, a release's progress line): Core's execution view
+/** How far a release has got, for its progress line: Core's execution view (the numbers the mission page's Progress draws too)
  *  when the host read it (outcomes complete of total, the TUI's own numbers); otherwise each slice's own records, as the slice table and the
  *  board read them (whereWords: Proven or Done is done). A slice whose place can't be read makes the count Not known, never a guess.
  *  Proposals stay outside the totals. null: nothing to count. @param {any} d */
