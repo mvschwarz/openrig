@@ -543,8 +543,9 @@ export function decisionOf(i, notes, ch = {}) {
 }
 /** How far a Standing decision applies. The names are read on demand, only when an open card
  *  is Standing (GET /api/places/decisions/names?project=&mission=&slice=, from the records' files, kept a minute; never on the
- *  Needs items, which poll), and kept in notes as dnames:<key> = { names, reaches (narrowest first) }. Only the levels in reaches with a
- *  name are offered; the default is the mission, else the widest. null until read, or when nothing can be named (no project: no line). */
+ *  Needs items, which poll), and kept in notes as dnames:<key> = { names, reaches (narrowest first), reach (the default) }. Only the
+ *  levels in reaches with a name are offered; the default is the server's, else the mission, else the widest. null until read, or when
+ *  nothing can be named (no area and no asker: no line). */
 export function reachOf(i, notes) {
   const got = notes?.get?.(`dnames:${keyOf(i)}`);
   if (!got || typeof got !== "object") return null;
@@ -554,7 +555,8 @@ export function reachOf(i, notes) {
   // against what the person ticked, nor with a reach they weren't shown.
   if (!levels.length) return got.reach === "rig" && typeof n.rig === "string" && n.rig.trim() ? { level: "rig", levels: ["rig"], names: n } : null;
   const picked = notes?.get?.(`dreach:${keyOf(i)}`);
-  const level = levels.includes(picked) ? picked : levels.includes("mission") ? "mission" : levels[levels.length - 1];
+  // The default is the server's (askReach, the function the Decide saves with): the mission, else the project.
+  const level = levels.includes(picked) ? picked : levels.includes(got.reach) ? got.reach : levels.includes("mission") ? "mission" : levels[levels.length - 1];
   return { level, levels, names: n };
 }
 /** Read the names for a Standing card once; a failed read, or an ask with no project and no asker's area, shows no line. @returns {Promise<boolean>} drawn-worthy */
@@ -569,9 +571,9 @@ async function reachNames(i, notes, ctx) {
   // An ask with no work tags of its own is named by its asker's open work, the area its Decide records (decision-area.mjs on the server).
   const from = typeof i.from?.address === "string" ? i.from.address : "";
   const asker = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/.test(from) && !from.endsWith("@external") ? from : "";
-  if (!i.project && !asker) { notes.set(k, "none"); return false; }
-  const q = i.project ? new URLSearchParams({ project: i.project, ...(i.mission ? { mission: i.mission } : {}), ...(i.slice ? { slice: i.slice } : {}) })
-    : new URLSearchParams({ asker });
+  // A mission with no project (a kernel's asks) is an area too; the server picks the area the same way the Decide does (askReach).
+  if (!i.project && !i.mission && !asker) { notes.set(k, "none"); return false; }
+  const q = new URLSearchParams({ ...(i.project ? { project: i.project } : {}), ...(i.mission ? { mission: i.mission } : {}), ...(i.mission && i.slice ? { slice: i.slice } : {}), ...(asker ? { asker } : {}) });
   const read = Promise.resolve(ctx.api(`/api/places/decisions/names?${q}`)).catch(() => null).then((r) => { notes.set(k, namesNote(r)); });
   notes.set(k, read);
   await read;
@@ -581,7 +583,7 @@ async function reachNames(i, notes, ctx) {
  *  asker has no tagged work). The note used to keep only names and reaches, so reachOf never saw reach "rig" and the line never
  *  showed. @returns {{ names: Record<string, string>, reaches: string[], reach?: "rig" } | "none"} */
 export const namesNote = (r) => (r?.ok === true && r.names && Array.isArray(r.reaches)
-  ? { names: r.names, reaches: r.reaches, ...(r.reach === "rig" ? { reach: "rig" } : {}) } : "none");
+  ? { names: r.names, reaches: r.reaches, ...(["rig", "slice", "mission", "project"].includes(r.reach) ? { reach: r.reach } : {}) } : "none");
 const REACH_WORDS = { slice: (/** @type {string} */ x) => `Only ${x}`, mission: (/** @type {string} */ x) => `All of ${x}`, project: (/** @type {string} */ x) => `All of ${x}`,
   rig: (/** @type {string} */ x) => `all of the ${x} rig's work` };
 /** What Decide will save, above it: a switch, "Agents follow this from now on" (with "Applies to: <name> · Change" when on, whose Change

@@ -686,3 +686,45 @@ test("via Change: making a no-area decision Standing needs reach 'rig'; with it,
   assert.equal(shown.code, 200, JSON.stringify(shown.body));
   assert.deepEqual([recOfId(core, shown.body.decision.id).kind, recOfId(core, shown.body.decision.id).scope], ["standing", { rig: "greystone" }]);
 });
+
+// A kernel's asks carry a mission (and slice) tag but no project. A mission with no project is still an area: the card offers the
+// mission or the slice, defaulting to the mission, and the save keeps the reach the card showed, so "from now on" reaches the team's next
+// slice. Card and save get it from one function (askReach), so a reach the person wasn't shown is never saved.
+import { covers } from "../server/places/lib/decision-record.mjs";
+test("a kernel ask (a mission and slice, no project): the card offers mission or slice, mission by default, and the save keeps that reach", async () => {
+  for (const [sent, want] of [[{}, { mission: "m1-import", rig: "greystone" }], [{ reach: "slice" }, { mission: "m1-import", slice: "s1-tests", rig: "greystone" }], [{ reach: "project" }, { mission: "m1-import", rig: "greystone" }]]) {
+    const core = fakeCore(), cfg = cfgOf();
+    untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+    core.rows.set(ASK, { ...core.rows.get(ASK), tags: ["mission:m1-import", "slice:s1-tests"] });
+    const names = await call(decisions, core.d, cfg, { p: "/names?mission=m1-import&slice=s1-tests&asker=dev-review%40greystone" });
+    assert.equal(names.code, 200, JSON.stringify(names.body));
+    assert.deepEqual(names.body.reaches, ["slice", "mission"]);
+    assert.equal(names.body.reach, "mission", "the card's default is the mission");
+    assert.equal(names.body.names.mission, "m1-import");
+    const r = await decideInNeeds(core, cfg, sent);
+    assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+    const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+    assert.equal(rec.kind, "standing");
+    assert.deepEqual(rec.scope, want, JSON.stringify(sent));
+    if (!want.slice) {
+      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "greystone" }), true, "the team's next slice is covered");
+      assert.equal(covers(rec.scope, { mission: "m1-import", slice: "s2-next", rig: "elsewhere" }), false, "a mission with no project is the rig's own");
+    }
+  }
+});
+
+test("an untagged ask whose asker's open rows carry a mission and no project (a kernel's): that mission is the area", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
+  assert.deepEqual(names.body.area, { mission: "m1-import", slice: "s1-tests" });
+  assert.deepEqual(names.body.reaches, ["slice", "mission"]); assert.equal(names.body.reach, "mission");
+  const r = await decideInNeeds(core, cfg);
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.deepEqual(rec.scope, { mission: "m1-import", rig: "greystone" });
+  assert.deepEqual(rec.askedIn, { mission: "m1-import", slice: "s1-tests" }, "the area is kept, so Work can narrow it to the slice later");
+  // Rows that mix a project and none agree on no area: the rig, as before.
+  const c2 = fakeCore(), cfg2 = cfgOf();
+  untaggedAsk(c2, [["mission:m1-import"], ["project:importer", "mission:m1-import"]]);
+  assert.equal((await call(decisions, c2.d, cfg2, { p: "/names?asker=dev-review%40greystone" })).body.reach, "rig");
+});

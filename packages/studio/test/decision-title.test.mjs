@@ -101,3 +101,13 @@ test("a long title is cut at a word boundary with an ellipsis, never mid-word; a
   assert.equal(clip("Pick the menu typeface for the website", 30), "Pick the menu typeface for…", "never mid-word ('the w…')");
   assert.equal(clip("x".repeat(70) + ": " + "y".repeat(80), 120).length, 120, "one long word: cut at the cap");
 });
+
+// A kernel's ask: a mission and slice, no project. The card keeps the server's reach (askReach, the one the Decide saves with) and starts there.
+test("namesNote keeps the server's default reach, and reachOf starts on it (a kernel's mission, no project)", () => {
+  const names = { mission: "Booking", slice: "Classes page" };
+  const note = namesNote({ ok: true, names, reaches: ["slice", "mission"], reach: "mission" });
+  assert.deepEqual(note, { names, reaches: ["slice", "mission"], reach: "mission" });
+  const notes = new Map(), i = { id: "queue:qitem-20261123044100-aaaaaaaa", mission: "m1", slice: "s1" };
+  notes.set(`dnames:${i.id}`, namesNote({ ok: true, names, reaches: ["slice", "mission", "project"], reach: "slice" }));
+  assert.equal(reachOf(i, notes)?.level, "slice", "the server's default, not the card's own");
+});
