@@ -141,17 +141,32 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     return;
   }
 
+  const sequenceThresholdTag = rawThreshold?.sequenceSince
+    ? `${RESTORE_THRESHOLD_TAG}:${rawThreshold.sequenceSince}`
+    : RESTORE_THRESHOLD_TAG;
+  const hasSequenceThreshold = (item: QueueItem | null | undefined) =>
+    !!rawThreshold && (item?.tags ?? []).includes(sequenceThresholdTag);
+  const thresholdTagsToAdd = (item: QueueItem | null | undefined): string[] => {
+    const current = new Set(item?.tags ?? []);
+    const toAdd: string[] = [];
+    if (!current.has(RESTORE_THRESHOLD_TAG)) toAdd.push(RESTORE_THRESHOLD_TAG);
+    if (sequenceThresholdTag !== RESTORE_THRESHOLD_TAG && !current.has(sequenceThresholdTag)) {
+      toAdd.push(sequenceThresholdTag);
+    }
+    return toAdd;
+  };
+
   const failureClosedByOwnerWithoutThreshold = !!existingFailure
     && !OPEN_NOTICE_STATES.includes(existingFailure.state)
-    && !(existingFailure.tags ?? []).includes(RESTORE_THRESHOLD_TAG)
+    && !hasSequenceThreshold(existingFailure)
     && !(existingFailure.state === "done" && existingFailure.closureReason === "no-follow-on"
       && queue.closingTransition(failureId, existingFailure.state)?.actorSession === "system:compaction");
   const failureCanCarryThreshold = !!existingFailure
-    && (OPEN_NOTICE_STATES.includes(existingFailure.state) || (existingFailure.tags ?? []).includes(RESTORE_THRESHOLD_TAG));
+    && (OPEN_NOTICE_STATES.includes(existingFailure.state) || hasSequenceThreshold(existingFailure));
   const targetId = rawThreshold && (failureClosedByOwnerWithoutThreshold || (!escalatedFailure && !failureCanCarryThreshold))
     ? thresholdId : failureId;
   const existing = targetId === thresholdId ? existingThreshold : existingFailure;
-  const alreadyHasThresholdTag = (existing?.tags ?? []).includes(RESTORE_THRESHOLD_TAG);
+  const alreadyHasThresholdTag = hasSequenceThreshold(existing);
   const reopenedFromSystemDone = !!existing && !OPEN_NOTICE_STATES.includes(existing.state)
     && !delivered && existing.state === "done" && existing.closureReason === "no-follow-on"
     && queue.closingTransition(targetId, existing.state)?.actorSession === "system:compaction";
@@ -188,8 +203,9 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
       if (reopenedFromSystemDone) {
         queue.update({ qitemId: targetId, actorSession: "system:compaction", state: "pending", reopen: true, summary,
           transitionNote: `${summary}. ${thresholdNote}A re-owed sequence failed after this attempt's automatic completion; its earlier completion remains in the history.` });
-        if (threshold && !alreadyHasThresholdTag) {
-          queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags: [RESTORE_THRESHOLD_TAG] });
+        if (threshold) {
+          const tags = thresholdTagsToAdd(existing);
+          if (tags.length > 0) queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags });
         }
         settleSupersededThreshold();
       }
@@ -201,8 +217,9 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
       queue.update({ qitemId: targetId, actorSession: "system:compaction", summary: kept,
         transitionNote: `${kept}. ${thresholdNote}${possibleWriteHold}${lastDelivery.reason === "conversation_identity_unknown" ? identityRecovery : ""}`.trim() });
     }
-    if (threshold && !alreadyHasThresholdTag) {
-      queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags: [RESTORE_THRESHOLD_TAG] });
+    if (threshold) {
+      const tags = thresholdTagsToAdd(existing);
+      if (tags.length > 0) queue.addTags({ qitemId: targetId, actorSession: "system:compaction", tags });
     }
     settleSupersededThreshold();
     return;
@@ -221,7 +238,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
     qitemId: targetId, sourceSession: sessionName,
     destinationSession: recipient.session,
     summary: recipient.unresolved ? `${summary}${NO_CAPABLE_RECIPIENT}` : summary, wakeTrigger: "openrig",
-    tags: ["compaction", "restore-delivery", ...(threshold ? [RESTORE_THRESHOLD_TAG] : []), `attempt:${attemptId}`],
+    tags: ["compaction", "restore-delivery", ...(threshold ? thresholdTagsToAdd(null) : []), `attempt:${attemptId}`],
     evidenceRef: recipient.kind === "agent" ? failure.mapPath : null,
     body: recipient.kind === "human"
       ? `${summary}. ${recipient.note} ${humanLead} rig seat status ${seat} shows the seat. Do not issue another /compact. ${possibleWriteHold}${identityRecovery}To restore the seat yourself instead: read rig compact ${seat} --state first, then run rig compact ${seat} --cancel so OpenRig stops owing the remaining steps (a step it is already pasting at that moment can still land). Then send the seat a restore request naming the restore map --state showed. If it showed none, because this compaction skipped its map, ask the seat to restore from its restore-pending marker, or from its own transcript if the marker is missing.`

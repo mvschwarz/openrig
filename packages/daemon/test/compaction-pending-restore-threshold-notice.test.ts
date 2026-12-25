@@ -259,6 +259,7 @@ describe("pending restore step over threshold (#5231)", () => {
         usedPercentage: 43,
         thresholdPercent: 40,
         sampledAt: crossSampledAt,
+        sequenceSince: new Date(pendingStart).toISOString(),
       });
       const qitemId = `qitem-compaction-restore-threshold-${attemptId}`;
       const row = queue.getById(qitemId)!;
@@ -1078,6 +1079,123 @@ describe("pending restore step over threshold (#5231)", () => {
       expect(queue.getById(thresholdId)).toMatchObject({ state: "pending", destinationSession: OWNER });
       expect(queue.getById(thresholdId)?.tags).toContain("restore-threshold");
       expect(wakeSend).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports a re-owed sequence's threshold notice even when the reopened failure item keeps an earlier sequence's threshold tag", async () => {
+    const db = createAllMigrationsTestDb();
+    try {
+      const rigs = new RigRepository(db);
+      const sessions = new SessionRegistry(db);
+      const rig = rigs.createRig("reowed-sequence-threshold-tag");
+      const ownerNode = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+      const seatNode = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+      sessions.registerSession(ownerNode.id, OWNER);
+      sessions.updateBinding(ownerNode.id, { tmuxSession: OWNER });
+      sessions.registerSession(seatNode.id, SEAT);
+      rigs.addEdge(rig.id, ownerNode.id, seatNode.id, "delegates_to");
+      const queue = new QueueRepository(db, new EventBus(db), {
+        validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      });
+
+      const attemptId = "attempt-reowed-seq";
+      const mapPath = "/tmp/reowed-restore-map.md";
+      const seq1 = "2026-12-25T01:00:00.000Z";
+      const seq2 = "2026-12-25T03:00:00.000Z";
+      const failureId = `qitem-compaction-restore-${attemptId}`;
+
+      // Sequence 1: repeated delivery failure + threshold notice on the failure item, then system completion closes it.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T01:10:00.000Z", ok: false, reason: "draft_input_busy", failures: 2 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq1, pendingMs: 10 * 60_000, usedPercentage: 52, thresholdPercent: 40, sampledAt: "2026-12-25T01:10:00.000Z", sequenceSince: seq1 },
+      });
+      expect(queue.getById(failureId)?.tags).toEqual(expect.arrayContaining(["restore-threshold", `restore-threshold:${seq1}`]));
+
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "compliance_prompt", at: "2026-12-25T01:15:00.000Z", ok: true, reason: "delivered", failures: 0 },
+      }, { completed: true });
+      expect(queue.getById(failureId)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+
+      // Sequence 2: late report re-owes the sequence, delivery fails twice below threshold (reopening failureId with seq1's tag),
+      // then crosses threshold -> must update failureId with seq2's figures and tag rather than suppressing as duplicate.
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:05:00.000Z", ok: false, reason: "draft_input_busy", failures: 2 },
+      });
+      expect(queue.getById(failureId)?.state).toBe("pending");
+
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:20:00.000Z", ok: false, reason: "draft_input_busy", failures: 3 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq2, pendingMs: 20 * 60_000, usedPercentage: 67, thresholdPercent: 40, sampledAt: "2026-12-25T03:20:00.000Z", sequenceSince: seq2 },
+      });
+      const updated = queue.getById(failureId)!;
+      expect(updated.state).toBe("pending");
+      expect(updated.summary).toContain("pending for 20 minutes with context at 67%");
+      expect(updated.tags).toEqual(expect.arrayContaining([`restore-threshold:${seq1}`, `restore-threshold:${seq2}`]));
+
+      // A duplicate poll for sequence 2 is still suppressed by sequence 2's tag.
+      const beforeDup = updated.summary;
+      await reportRestoreDeliveryFailure(db, queue, {
+        sessionName: SEAT, attemptId, mapPath,
+        lastDelivery: { stage: "turn_boundary", at: "2026-12-25T03:25:00.000Z", ok: false, reason: "draft_input_busy", failures: 0 },
+        pendingOverThreshold: { stage: "turn_boundary", pendingSince: seq2, pendingMs: 25 * 60_000, usedPercentage: 71, thresholdPercent: 40, sampledAt: "2026-12-25T03:25:00.000Z", sequenceSince: seq2 },
+      });
+      expect(queue.getById(failureId)?.summary).toBe(beforeDup);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("opens an undeliverable notice after two retained restore sends (ok: true, outcome: retained) even below threshold", async () => {
+    const db = createAllMigrationsTestDb();
+    try {
+      const rigs = new RigRepository(db);
+      const sessions = new SessionRegistry(db);
+      const rig = rigs.createRig("retained-repeated-failure");
+      const ownerNode = rigs.addNode(rig.id, "owner", { runtime: "claude-code" });
+      const seatNode = rigs.addNode(rig.id, "writer", { runtime: "claude-code" });
+      sessions.registerSession(ownerNode.id, OWNER);
+      sessions.updateBinding(ownerNode.id, { tmuxSession: OWNER });
+      sessions.registerSession(seatNode.id, SEAT);
+      rigs.addEdge(rig.id, ownerNode.id, seatNode.id, "delegates_to");
+      const queue = new QueueRepository(db, new EventBus(db), {
+        validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      });
+
+      const h = makeHarness({
+        thresholdPercent: 40,
+        onRestoreDeliveryFailure: async (failure) => reportRestoreDeliveryFailure(db, queue, failure),
+      });
+      const enforcer = h.makeEnforcer("daemon-1");
+      await enforcer.maybeAutoCompact(h.sample(50));
+      await enforcer.maybeAutoCompact(h.sample(50));
+      const attemptId = enforcer.getPreparationState(SEAT)!.attemptId;
+
+      h.setSendOverride(async () => ({
+        ok: true,
+        sessionName: SEAT,
+        sent: false,
+        outcome: "retained",
+        reason: "draft_input_busy",
+      }));
+      clock += 60_000;
+      await enforcer.maybeAutoCompact(h.sample(20));
+      clock += 60_000;
+      await enforcer.maybeAutoCompact(h.sample(20));
+      await flushNotices();
+
+      const row = queue.getById(`qitem-compaction-restore-${attemptId}`)!;
+      expect(row).toBeDefined();
+      expect(row.state).toBe("pending");
+      expect(row.summary).toContain("turn_boundary undeliverable (draft_input_busy)");
+      expect(row.tags).not.toContain("restore-threshold");
     } finally {
       db.close();
     }

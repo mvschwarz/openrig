@@ -622,6 +622,8 @@ export interface RestorePendingThresholdExceeded {
   usedPercentage: number;
   thresholdPercent: number;
   sampledAt: string;
+  /** Identifies the owed restore sequence so a re-owed sequence after system completion is not deduped against an earlier sequence. */
+  sequenceSince?: string;
 }
 
 export interface RestoreDeliveryFailure {
@@ -1328,7 +1330,7 @@ export class ClaudeCompactionEnforcer {
     if (input.runtime === "claude-code" && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
     if (gated) return gated;
     if (input.runtime === "claude-code" && input.usedPercentage != null) this.reseedIfOwed(input.sessionName);
-    return this.withDeliveryGuard(input, (onDrain) => this.maybeAutoCompactUnchecked(input, onDrain), () => this.observeAutoCompact(input));
+    return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
   }
 
   private liveGeneration(session: string): string | null {
@@ -1528,11 +1530,11 @@ export class ClaudeCompactionEnforcer {
         || (!unsampled.sessionId && !!conversation && !!fallbackSessionId && fallbackSessionId !== conversation);
       return this.observePendingStageIdentity(unsampled, contrary);
     };
-    return this.withDeliveryGuard(unsampled, async (onDrain) => {
+    return this.withDeliveryGuard(unsampled, async () => {
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
       const policy = this.settingsStore.resolveClaudeCompactionPolicy();
       if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
-      return (await this.drainPendingStage(unsampled, policy, onDrain)) ?? { triggered: false, reason: "no_pending_stage" };
+      return (await this.drainPendingStage(unsampled, policy)) ?? { triggered: false, reason: "no_pending_stage" };
     }, observe);
   }
 
@@ -1644,20 +1646,12 @@ export class ClaudeCompactionEnforcer {
 
   private async withDeliveryGuard(
     input: EnforcerInput,
-    run: (onDrain: (target: { stage: PendingPostCompactStage; record: { file: string; record: CompactionRecord } | undefined; previous: RestoreDeliveryAttempt | undefined }) => void) => Promise<EnforcerOutcome>,
+    run: () => Promise<EnforcerOutcome>,
     observe?: () => EnforcerOutcome | undefined,
   ): Promise<EnforcerOutcome> {
     const stage = this.pendingPostCompactRestore.get(input.sessionName);
     const record = this.records.get(input.sessionName);
     const previous = record?.record.lastDelivery;
-    let activeStage = stage;
-    let activeRecord = record;
-    let activePrevious = previous;
-    const onDrain = (target: { stage: PendingPostCompactStage; record: { file: string; record: CompactionRecord } | undefined; previous: RestoreDeliveryAttempt | undefined }) => {
-      activeStage = target.stage;
-      activeRecord = target.record;
-      activePrevious = target.previous;
-    };
     const observeIfCurrent = (): EnforcerOutcome | undefined => {
       if ((input.isObservationCurrent && !input.isObservationCurrent())
         || (observe && (this.records.get(input.sessionName) !== record || this.pendingPostCompactRestore.get(input.sessionName) !== stage))) {
@@ -1667,7 +1661,7 @@ export class ClaudeCompactionEnforcer {
     };
     const runIfCurrent = (): Promise<EnforcerOutcome> => {
       const observed = observeIfCurrent();
-      return observed ? Promise.resolve(observed) : run(onDrain);
+      return observed ? Promise.resolve(observed) : run();
     };
     const guard = this.sessionTransport.deliveryGuard;
     let outcome: EnforcerOutcome | undefined;
@@ -1683,13 +1677,13 @@ export class ClaudeCompactionEnforcer {
       // Waiting for the seat's report of its compaction is no delivery: nothing was attempted, so nothing failed. Nor is an
       // attempt that ended boundary-unconfirmed (#5053): no restore is owed, so none failed.
       if (!outcome.triggered && outcome.reason !== "awaiting_compact_signal" && outcome.reason !== "no_compact_boundary"
-        && activeRecord?.record.lastDelivery === activePrevious) {
-        this.recordRestoreFailure(input.sessionName, activeStage, activeRecord, { ok: false, reason: outcome.reason });
+        && record?.record.lastDelivery === previous) {
+        this.recordRestoreFailure(input.sessionName, stage, record, { ok: false, reason: outcome.reason });
       }
       return outcome;
     } catch (error) {
       const effect = error && typeof error === "object" ? error as { inputWritten?: boolean; inputAttempted?: boolean } : undefined;
-      this.recordRestoreFailure(input.sessionName, activeStage, activeRecord, {
+      this.recordRestoreFailure(input.sessionName, stage, record, {
         ok: false, reason: error instanceof DeliveryGuardError ? error.code : "send_failed",
         ...(effect?.inputWritten ? { sent: true, inputPhase: "written" as const }
           : effect?.inputAttempted ? { inputPhase: "attempted" as const } : {}),
@@ -1702,16 +1696,16 @@ export class ClaudeCompactionEnforcer {
       throw error;
     } finally {
       // The awaited lifecycle has settled: notice work must not inherit its active lease.
-      const lastDelivery = activeRecord?.record.lastDelivery;
-      if (activeRecord?.record.phase === "done") {
+      const lastDelivery = record?.record.lastDelivery;
+      if (record?.record.phase === "done") {
         // Bookkeeping is best-effort: a storage failure cannot turn delivered input into a failed drain.
         try {
-          await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: activeRecord.record.attemptId,
-            mapPath: activeRecord.record.mapPath, lastDelivery: lastDelivery ?? { stage: "compliance_prompt", ok: true,
-              at: new Date(activeRecord.record.updatedAt).toISOString(), reason: "delivered", failures: 0 } });
+          await this.onRestoreDeliveryComplete?.({ sessionName: input.sessionName, attemptId: record.record.attemptId,
+            mapPath: record.record.mapPath, lastDelivery: lastDelivery ?? { stage: "compliance_prompt", ok: true,
+              at: new Date(record.record.updatedAt).toISOString(), reason: "delivered", failures: 0 } });
         } catch (error) {
           console.warn("[compaction] restore completion notice failed", { sessionName: input.sessionName,
-            attemptId: activeRecord.record.attemptId, errorClass: error instanceof Error ? error.name : typeof error });
+            attemptId: record.record.attemptId, errorClass: error instanceof Error ? error.name : typeof error });
         }
       }
       const deliveredUnreadable = lastDelivery?.reason === "delivered_over_unreadable_pane";
@@ -1719,32 +1713,30 @@ export class ClaudeCompactionEnforcer {
       // two consecutive unknown polls of this stage, and the busy, prompt, draft, typing and beforeWrite guards still apply.
       // Only a refusal once it was tried, or any other repeated failure, says the stage couldn't be delivered.
       const awaitingFallback = lastDelivery?.reason === "target_activity_unknown" && !lastDelivery.unknownAllowed;
-      const failureEscalation = !!lastDelivery && lastDelivery !== activePrevious
+      const failureEscalation = !!lastDelivery && lastDelivery !== previous
         && ((lastDelivery.failures >= 2 && !awaitingFallback) || deliveredUnreadable);
-      const pendingOverThreshold = this.pendingThresholdNotice(input, activeStage, activeRecord, outcome);
-      if (activeRecord && lastDelivery && (failureEscalation || pendingOverThreshold) && this.onRestoreDeliveryFailure) {
-        const targetRecord = activeRecord;
-        const targetStage = activeStage;
-        const attemptId = targetRecord.record.attemptId;
+      const pendingOverThreshold = this.pendingThresholdNotice(input, stage, record, outcome);
+      if (record && lastDelivery && (failureEscalation || pendingOverThreshold) && this.onRestoreDeliveryFailure) {
+        const attemptId = record.record.attemptId;
         void Promise.resolve().then(async () => {
           const current = this.records.get(input.sessionName);
-          if ((current !== targetRecord && !(deliveredUnreadable && !current && !this.pendingPostCompactRestore.has(input.sessionName)))
-            || targetRecord.record.lastDelivery !== lastDelivery
-            || (!deliveredUnreadable && this.pendingPostCompactRestore.get(input.sessionName) !== targetStage)) return false;
+          if ((current !== record && !(deliveredUnreadable && !current && !this.pendingPostCompactRestore.has(input.sessionName)))
+            || record.record.lastDelivery !== lastDelivery
+            || (!deliveredUnreadable && this.pendingPostCompactRestore.get(input.sessionName) !== stage)) return false;
           await this.onRestoreDeliveryFailure!({
-            sessionName: input.sessionName, attemptId, mapPath: targetRecord.record.mapPath,
+            sessionName: input.sessionName, attemptId, mapPath: record.record.mapPath,
             markerPath: path.join(this.openrigHome, "compaction", "restore-pending", `${sanitizeSessionKey(input.sessionName)}.json`),
             lastDelivery, ...(pendingOverThreshold ? { pendingOverThreshold } : {}),
           });
           return true;
         }).then((sent) => {
           if (sent && pendingOverThreshold
-            && this.records.get(input.sessionName) === targetRecord && targetRecord.record.attemptId === attemptId
-            && targetRecord.record.thresholdNoticeReportedAt === undefined) {
+            && this.records.get(input.sessionName) === record && record.record.attemptId === attemptId
+            && record.record.thresholdNoticeReportedAt === undefined) {
             this.persist(input.sessionName, attemptId, { thresholdNoticeReportedAt: this.now() });
           }
         }, error => {
-          if (this.records.get(input.sessionName) === targetRecord && targetRecord.record.lastDelivery === lastDelivery && this.pendingPostCompactRestore.get(input.sessionName) === targetStage) {
+          if (this.records.get(input.sessionName) === record && record.record.lastDelivery === lastDelivery && this.pendingPostCompactRestore.get(input.sessionName) === stage) {
             lastDelivery.noticeErrorClass = error instanceof Error ? error.name : typeof error;
             this.persist(input.sessionName, attemptId, { lastDelivery });
           }
@@ -1797,6 +1789,7 @@ export class ClaudeCompactionEnforcer {
       usedPercentage: input.usedPercentage,
       thresholdPercent,
       sampledAt: input.sampledAt,
+      sequenceSince: new Date(sequenceBaseline).toISOString(),
     };
   }
 
@@ -1854,17 +1847,12 @@ export class ClaudeCompactionEnforcer {
   private async drainPendingStage(
     input: EnforcerInput,
     policy: ClaudeCompactionPolicy,
-    onDrain?: (target: { stage: PendingPostCompactStage; record: { file: string; record: CompactionRecord } | undefined; previous: RestoreDeliveryAttempt | undefined }) => void,
   ): Promise<EnforcerOutcome | null> {
     this.noteTranscriptPath(input);
     this.reseedIfOwed(input.sessionName);
     // A missing or still-high sample need not show that /compact has finished. The newest idle
     // hook can predate it: require live readiness, then admit only unknown after two consecutive owed-stage polls.
     const pendingStage = this.pendingPostCompactRestore.get(input.sessionName);
-    if (pendingStage) {
-      const drainedRecord = this.records.get(input.sessionName);
-      onDrain?.({ stage: pendingStage, record: drainedRecord, previous: drainedRecord?.record.lastDelivery });
-    }
     const attempt = this.pendingPreCompactPrep.get(input.sessionName);
     const stageGen = this.pendingStageGeneration.get(input.sessionName);
     const attemptId = this.records.get(input.sessionName)?.record.attemptId;
@@ -2149,10 +2137,7 @@ export class ClaudeCompactionEnforcer {
     return undefined;
   }
 
-  private async maybeAutoCompactUnchecked(
-    input: EnforcerInput,
-    onDrain?: (target: { stage: PendingPostCompactStage; record: { file: string; record: CompactionRecord } | undefined; previous: RestoreDeliveryAttempt | undefined }) => void,
-  ): Promise<EnforcerOutcome> {
+  private async maybeAutoCompactUnchecked(input: EnforcerInput): Promise<EnforcerOutcome> {
     if (input.runtime !== "claude-code") {
       return { triggered: false, reason: "runtime_filter" };
     }
@@ -2175,7 +2160,7 @@ export class ClaudeCompactionEnforcer {
     await this.noteEndedPreparation(input, policy);
     // A trigger sample must not block work already owed to this occupant. Restore reads can
     // themselves exceed a low threshold; keep the same stage, authorization and idle gates.
-    const drained = await this.drainPendingStage(input, policy, onDrain);
+    const drained = await this.drainPendingStage(input, policy);
     if (drained) return drained;
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
