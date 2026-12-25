@@ -37,7 +37,7 @@ const ctx = {
   store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
   api: async (path, opts = {}) => {
     H.reads.push(path);
-    if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };
+    if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr, ...(H.herdr ? { installed: true, running: true, app: true } : {}) };   // the real Herdr installed and running, its app here
     if (path === "/api/studio/place") return { team: H.team };
     if (path === "/api/studio/terminal/open-all") { H.posts.push(clone(opts.body ?? null)); return { ok: true, opened: 2, absent: opts.body?.rig ? 1 : 0 }; }
     if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: clone(H.roster) };
@@ -228,12 +228,12 @@ window.harness.run = async () => {
   H.machines = listed; reset(); side().replaceChildren();
   H.agents["hosted-2"] = live; reset();
 
-  // 6. Herdr's 'Open all terminals' is for this machine's terminals: its Location and its rigs offer it; another machine's never does.
+  // 6. 'Open in Herdr' is for this machine's terminals: its Location and its rigs offer it; another machine's never does.
   H.herdr = "desktop";
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("here") })), fresh(), again());
   const herdrBtn = () => $$("#main .v2-head button").find((x) => x.textContent === `${HERDR_LABEL} ↗`);
   await until(() => !!herdrBtn());
-  check("on this computer's desktop, this machine's Location offers Open all terminals", !!herdrBtn());
+  check("on this computer's desktop, this machine's Location offers Open in Herdr", !!herdrBtn());
   herdrBtn()?.click(); await until(() => main().textContent.includes(HERDR_OPENED("harness")));
   check("it opens every rig here, and says so", JSON.stringify(H.posts.at(-1)) === "{}" && main().textContent.includes(HERDR_OPENED("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("here", "team") })), fresh(), again());
@@ -241,7 +241,7 @@ window.harness.run = async () => {
   check("a rig here opens that rig only", JSON.stringify(H.posts.at(-1)) === JSON.stringify({ rig: "team" }) && main().textContent.includes(HERDR_OPENED_SOME("harness")), JSON.stringify(H.posts));
   await place.main(main(), R(agentsLink({ scope: scopeKey.loc("m:laptop") })), fresh(), again());
   await until(() => !!$("#main [data-location]")); await wait(100);
-  check("another machine's Location offers no Open all terminals", !!$('#main [data-location="m:laptop"]') && !herdrBtn() && !main().textContent.includes(HERDR_LABEL));
+  check("another machine's Location offers no Open in Herdr", !!$('#main [data-location="m:laptop"]') && !herdrBtn() && !main().textContent.includes(HERDR_LABEL));
   await place.main(main(), R(agentsLink({ scope: scopeKey.rig("m:laptop", "team") })), fresh(), again());
   await until(() => tableIds().length > 0 || $$("#main article.or-agent-card").length > 0); await wait(100);
   check("nor does a rig on another machine", !main().textContent.includes(HERDR_LABEL));
@@ -250,6 +250,10 @@ window.harness.run = async () => {
   const teamLink = () => $$("#main .v2-head a").find((a) => a.textContent === `${HERDR_LABEL} ↗`);
   await until(() => !!teamLink());
   check("through this host, this machine's Location links to Herdr's /team/ in a new tab", teamLink()?.getAttribute("href") === "/team/" && teamLink()?.getAttribute("target") === "_blank");
+  // A rig's section offers nothing through /team/: a link can't open that one rig.
+  await place.main(main(), R(agentsLink({ scope: scopeKey.rig("here", "team") })), fresh(), again());
+  await until(() => tableIds().length > 0 || $$("#main article.or-agent-card").length > 0); await wait(150);
+  check("through this host, a rig's section offers no Herdr link (it couldn't open just that rig)", !$$("#main a").some((a) => a.getAttribute("href") === "/team/"));
   H.herdr = null; H.team = null;
 
   // 7. No other machines: nothing extra at all.

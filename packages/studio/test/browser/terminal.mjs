@@ -18,7 +18,7 @@ const makeCtx = () => {
     store: { get: (k, d) => (store.has(k) ? store.get(k) : d), set: (k, v) => store.set(k, v) },
     api: async (path, o = {}) => {
       if (path === "/api/studio/terminal/open-all" && o.method === "POST") { H.posts.push(path); return H.openAll; }
-      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr };   // the button's data source, its own endpoint
+      if (path === "/api/studio/terminal/herdr") return { herdr: H.herdr, ...(H.herdr ? { installed: true, running: true, app: true } : {}) };   // the real Herdr installed and running, its app here   // the button's data source, its own endpoint
       if (path === "/api/studio/agents") return { ok: true, canSend: true, agents: [{ id: ID, name: "builder", rig: "team", app: "claude-code", state: "running", pod: "dev",
         capabilities: { conversation: true, terminal: true, work: true } }] };
       if (path === `/api/studio/agents/${encodeURIComponent(ID)}/terminal`) return { watch: true, type: true, ws: "/fake-terminal-ws", session: ID, text: "", geometry: H.geometry };
@@ -149,13 +149,10 @@ window.harness.run = async () => {
     if (!(pr && rowText(4).startsWith("❯") && pr.top >= tb.top - 1 && pr.bottom <= seen + 1)) lost.push(`${w}x${h}: prompt at ${Math.round(pr?.top)}-${Math.round(pr?.bottom)}, visible ${Math.round(tb.top)}-${Math.round(seen)}`);
   }
   check("an inline app's prompt near the top of a tall pane (Claude Code after a resize) stays in view in a short box", lost.length === 0, lost.join("; "));
-  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it.
-  // 8. Open all terminals: only where Herdr can be carried and the apps runtime has it. The agent page's header draws its own
-  // rig-in-Herdr link from the same read, so the tab's link is told apart by its place in the terminal bar.
-  const barLink = () => main().querySelector('.v2a-termbar a[href="/team/"]');
-  await open({ herdr: "forwarded", team: "/team/" }); await until(barLink, 2000);
-  const a = barLink();
-  check("'Open all terminals' opens /team/ in a new tab", a && a.textContent.includes("Open all terminals") && a.target === "_blank" && a.rel.includes("noopener"), a?.outerHTML ?? "none");
+  // 8. Open in Herdr: only where the real Herdr runs here, its app is here, and Herdr opens from this browser. Through /team/ the
+  // Terminal tab offers nothing: a link can't open this rig on this agent's pane (the machine's Location offers that link).
+  await open({ herdr: "forwarded", team: "/team/" }); await sleep(300);
+  check("through /team/: the Terminal tab offers no Herdr link (it couldn't land on this agent)", !main().querySelector('.v2a-termbar a[href="/team/"]') && !main().querySelector(".herdr button"));
   // The offer follows /api/studio/terminal/herdr (the Agents page's own read), never the terminal info route (#5241): a later
   // opening whose read says no Herdr offers nothing.
   await open({ herdr: null, team: "/team/" }); await sleep(200);
@@ -163,10 +160,10 @@ window.harness.run = async () => {
   await open({ herdr: "forwarded", team: null }); await sleep(200);
   check("no Herdr on the machine: nothing offered", !main().querySelector('a[href="/team/"]') && !main().textContent.includes("Side-by-side"));
   // 9. The owner's own computer a button that asks Core to open Herdr here, and its result lines.
-  const herdrButton = () => [...main().querySelectorAll(".herdr button")].find((b) => b.textContent.includes("Open all terminals"));
+  const herdrButton = () => [...main().querySelectorAll(".herdr button")].find((b) => b.textContent.includes("Open in Herdr"));
   const clickAndRead = async () => { herdrButton().click(); await until(() => main().querySelector('.herdr [role="status"]'), 2000); return main().querySelector('.herdr [role="status"]')?.textContent ?? ""; };
   await open({ herdr: "desktop" }); await until(herdrButton, 2000);
-  check("on this computer: a button (no new tab), tooltip names the machine and Herdr's size", herdrButton() && !main().querySelector('a[href="/team/"]') && herdrButton().title === "Every agent's terminal side by side, in Herdr on harness. While Herdr is open, your agents' terminals take its size.");
+  check("on this computer: a button (no new tab), tooltip names the machine and Herdr's size", herdrButton() && !main().querySelector('a[href="/team/"]') && /^[^ ]+'s agents side by side, in Herdr on harness\. While Herdr is open, your agents' terminals take its size\.$/.test(herdrButton().title));
   H.posts = []; H.openAll = { ok: true, opened: 2, absent: 0 };
   check("it opens and says where: 'Opened in Herdr on harness.'", (await clickAndRead()) === "Opened in Herdr on harness." && H.posts.length === 1);
   await open({ herdr: "desktop" }); await until(herdrButton, 2000); H.openAll = { ok: true, opened: 1, absent: 1 };

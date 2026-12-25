@@ -156,12 +156,16 @@ export interface OpenViewResult {
   placement?: { mode: "core"; visibility: "unconfirmed"; core: { session: string; socket?: string }; viewId: string; host: string };
   /** An existing workspace that still showed this view live was focused instead of opening tiles (`opened` is empty). */
   reusedWorkspace?: { id: string; tabId: string; view: string };
+  /** The seat whose pane was focused, when the open asked for one (focusSeat) and the provider confirmed it. */
+  focusedSeat?: string;
 }
 
 /** How an open may treat a view that is already on screen. */
 export interface OpenViewOptions {
   /** Reuse a workspace that still shows every tile of this view, attached, instead of opening a copy. */
   reuseLive?: boolean;
+  /** After the view is on screen, focus this seat's pane (its canonical session name): an agent's own "Open in Herdr". */
+  focusSeat?: string;
 }
 
 /**

@@ -23,7 +23,7 @@ export const PWORDS = {
   now: (/** @type {string} */ t) => `Now: ${t}`,
   readingAgent: "Reading your agents…",
   popOut: "Pop out terminal ↗",
-  herdrRig: (/** @type {string} */ rig) => `${rig} rig in Herdr ↗`,
+  herdrRig: (/** @type {string} */ _rig) => "Open in Herdr",   // one name everywhere; the tooltip names what opens
   pin: "Pin", pinned: "Pinned", leadPinned: "Your lead stays pinned",
   // While the agent can't work until its coding agent is signed in: the head's one orange, and the chip's words (as the Sign-ins card says).
   signIn: "Sign in", needsSignIn: "Needs a sign-in",
@@ -309,8 +309,8 @@ export function followReturn(a, ctx, signal, onBack, /** @type {{ everyMs?: numb
   timer = setTimeout(read, everyMs);
 }
 
-/** Where Herdr opens for this viewer ('desktop', 'forwarded' or null), and whether this Studio lists the Herdr app (app: then
- *  "Open all terminals" opens it here, in Studio), read once per Studio and kept HERDR_KEEP_MS (every tab switch redrew the header and
+/** Where the real Herdr opens for this viewer ('desktop', 'forwarded' or null), whether this Studio lists the Herdr app, and show (both,
+ *  with Herdr running), read once per Studio and kept HERDR_KEEP_MS (every tab switch redrew the header and
  *  asked again, a status read of up to 3 s). A read that failed isn't kept. -> { at, app } @param {any} ctx */
 export const HERDR_KEEP_MS = 60_000;
 const herdrKept = new WeakMap();
@@ -319,12 +319,13 @@ export function herdrWhere(ctx) {
   if (k && Date.now() - k.at < HERDR_KEEP_MS) return k.p;
   const p = (async () => {
     const h = await ctx.api("/api/studio/terminal/herdr").catch(() => null);
-    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false }; }
-    const app = h.app === true;
-    if (h.herdr === "desktop") return { at: "desktop", app };
-    if (h.herdr !== "forwarded") return { at: null, app };
-    const place = await ctx.api("/api/studio/place").catch(() => null);
-    return { at: place?.team === "/team/" ? "forwarded" : null, app };
+    if (!h || h.ok === false) { herdrKept.delete(ctx); return { at: null, app: false, show: false }; }
+    // show: "Open in Herdr" appears only when the real Herdr is installed AND running on this machine, its Studio app is here,
+    // and the real Herdr opens from this browser (the owner's own computer, or /team/), every button alike. It never goes to Studio's app.
+    const app = h.app === true, running = h.running === true;
+    const at = h.herdr === "desktop" ? "desktop"
+      : h.herdr === "forwarded" && (await ctx.api("/api/studio/place").catch(() => null))?.team === "/team/" ? "forwarded" : null;
+    return { at, app, show: app && running && at !== null };
   })();
   herdrKept.set(ctx, { at: Date.now(), p });
   return p;
@@ -332,26 +333,27 @@ export function herdrWhere(ctx) {
 /** The Herdr app's address for a rig (and an agent in it): Studio's own page, so no new tab. */
 export const herdrAppHref = (/** @type {string} */ rig, /** @type {string} */ seat = "") =>
   `/apps/herdr#${new URLSearchParams({ ...(rig ? { rig } : {}), ...(seat ? { seat } : {}) })}`;
-/** The header's Pop out and '<Rig> rig in Herdr' actions, into el. herdr words come from index.mjs. @param {HTMLElement | null} el */
-export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ label: string, tip: string, appTip: string, desktopTip: (w: string) => string, opened: (w: string) => string, openedSome: (w: string) => string, down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
+/** The header's Pop out and "Open in Herdr" actions, into el. herdr words come from index.mjs. @param {HTMLElement | null} el */
+export async function headActions(el, /** @type {any} */ a, /** @type {any} */ ctx, /** @type {AbortSignal} */ signal, /** @type {{ label: string, tip: string, appTip: string, desktopTip: (w: string, rig?: string) => string, opened: (w: string) => string, openedSome: (w: string) => string, down: (w: string) => string, failed: (why: unknown) => string }} */ HW) {
   if (!el) return;
   const pop = a?.capabilities?.terminal ? html`<a class="or-btn small" data-pop-out href=${ctx.href({ agent: a.id, tab: "term" })} target="_blank" rel="noopener">${PWORDS.popOut}</a>` : nothing;
   render(pop, el);
   const rig = a?.about?.rigName || a?.rig || "";
   if (!rig || !a?.capabilities?.terminal) return;
-  const { at, app } = await herdrWhere(ctx); if (signal.aborted) return;
+  const { at, show } = await herdrWhere(ctx); if (signal.aborted) return;
   const where = ctx.workspace || "this computer";
-  // The Herdr app on this Studio: the rig's terminals here, on this agent. Herdr itself (the desktop or /team/) is no longer offered here.
-  if (app) { render(html`${pop}<a class="or-btn small" data-herdr-rig href=${herdrAppHref(rig, a.id)} title=${HW.appTip}>${PWORDS.herdrRig(rig)}</a>`, el); return; }
-  if (!at) return;
+  // Only when the real Herdr runs here, its app is here and Herdr opens from this browser (herdrWhere's show). Never Studio's app. And
+  // only where it can open this rig on this agent's pane: Core's open (the owner's own computer). Through /team/ a link can't add a
+  // workspace or focus a pane, so only the machine's Location offers that link.
+  if (!show || at !== "desktop") return;
   let busy = false, said = "";
-  const draw = () => render(html`${pop}${at === "forwarded"
-    ? html`<a class="or-btn small" data-herdr-rig href="/team/" target="_blank" rel="noopener" title=${HW.tip}>${PWORDS.herdrRig(rig)}</a>`
-    : html`<button class="or-btn small" type="button" data-herdr-rig title=${HW.desktopTip(where)} ?disabled=${busy} @click=${go}>${PWORDS.herdrRig(rig)}</button>`}${
+  const draw = () => render(html`${pop}${
+    html`<button class="or-btn small" type="button" data-herdr-rig title=${HW.desktopTip(where, rig)} ?disabled=${busy} @click=${go}>${PWORDS.herdrRig(rig)} ↗</button>`}${
     said ? html`<span class="v2a-said" role="status">${said}</span>` : nothing}`, el);
   async function go() {
     busy = true; said = ""; draw();
-    const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body: { rig } }).catch(() => null);
+    // This agent's rig, landing on this agent's own pane (its id is its seat's session name).
+    const r = await ctx.api("/api/studio/terminal/open-all", { method: "POST", body: { rig, ...(a?.id ? { seat: String(a.id) } : {}) } }).catch(() => null);
     busy = false; if (signal.aborted) return;
     said = r?.ok ? (r.absent > 0 ? HW.openedSome(where) : HW.opened(where)) : r?.kind === "herdr_down" ? HW.down(where) : HW.failed(r?.why);
     draw();

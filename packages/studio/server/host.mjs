@@ -2140,13 +2140,19 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) return false;
     return !Object.keys(req.headers).some((h) => h.startsWith("cf-") || h.startsWith("x-forwarded-") || h === "forwarded" || h === "via");
   };
+  /** Core's word on Herdr on this machine: installed (available) and running (alive); null when it can't be read. */
+  const herdrStatus = async () => {
+    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
+    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
+    // Core's status is a socket check: answering, Herdr is installed and running; silent, it may be stopped or not installed, so
+    // installed is unknown (null), never a false "not installed". The show rule reads running only.
+    return h ? { installed: h.status?.available ? true : null, running: Boolean(h.status?.available && h.liveness?.alive) } : st.status === 200 ? { installed: null, running: false } : null;
+  };
   const herdrDesktop = async (req) => {
     // Not "|| herdrForwarded(cfg)": a local Studio always has a direct SDK runtime, so it always looks able to carry /team/, yet its
     // SDK place offers no /team/ (team null), so that check would hide the desktop button.
     if (!ownComputer(req)) return false;
-    const st = await daemon("/api/terminal/status?provider=herdr", 3000);
-    const h = st.status === 200 && Array.isArray(st.body?.providers) ? st.body.providers.find((x) => x?.name === "herdr") : null;
-    return Boolean(h?.status?.available && h?.liveness?.alive);
+    return (await herdrStatus())?.running === true;
   };
   // A local socket (and the agent listener beside it) has no use without a sign-in: this Studio refuses both.
   if (cfg.localSocket) throw new Error(LOCAL_SOCKET_REFUSED);
@@ -3702,11 +3708,17 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         return json(res, 200, body);
       }
       // Where side-by-side terminals open for this viewer, for Everything's group actions (the Terminal tab learns it from its own
-      // read): 'desktop' (Herdr on this computer; one status read, only on the owner's own computer), 'forwarded' (Herdr's /team/ through
-      // this host; config only), or null.
+      // read): 'desktop' (Herdr on this computer, the viewer on the owner's own computer), 'forwarded' (Herdr's /team/ through this host),
+      // or null. One status read for every viewer: whether Herdr runs decides every button.
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
-        // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
-        return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+        // The one answer every "Open in Herdr" reads (show it only when Herdr is installed on this machine AND its Studio app is
+        // here). installed: Core says Herdr is on this machine, running or not, wherever the browser is; app: this Studio lists the Herdr
+        // app; herdr: where the real Herdr opens for this viewer ('desktop' on the owner's own computer while it runs, 'forwarded' through
+        // /team/, else null, when the app is the way in).
+        const st = await herdrStatus();
+        const desktop = ownComputer(req) && st?.running === true;
+        return json(res, 200, { herdr: desktop ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, installed: st ? st.installed : null, running: st?.running === true,
+          ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {
@@ -3715,15 +3727,20 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // rig and another tmux client on every agent.
         // { rig: <name> } opens that one rig (Everything's group action): its id from Core's own rig list, then Core's open of the
         // view rig:<id> (the canonical route the rig alias delegates to). The name is checked here and never passed through raw.
-        let one = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; } catch { one = null; }
+        // { rig, seat } (an agent's own button) also lands on that agent's pane: Core focuses the seat's pane once the view is on screen.
+        let one = null, seat = null;
+        try { const b = JSON.parse(await readBody(req, 1024) || "{}"); one = b && typeof b.rig === "string" ? b.rig : null; seat = b && typeof b.seat === "string" ? b.seat : null; } catch { one = null; }
         if (one !== null) {
           if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(one)) return json(res, 400, { ok: false, why: "That isn't a rig on this machine." });
           const ps = await daemon("/api/ps");
           const rig = (Array.isArray(ps.body) ? ps.body : []).find((e) => e && (e.rigName ?? e.name) === one && typeof e.rigId === "string" && e.rigId);
           if (!rig) return json(res, ps.status === 200 ? 404 : 503, { ok: false, why: ps.status === 200 ? "That isn't a rig on this machine." : "This machine's rigs couldn't be read just now." });
-          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true }, 30000);
+          // A seat is a session name; anything else is left out, and the rig still opens.
+          const focusSeat = seat !== null && AGENT_SEAT.test(seat) ? seat : null;
+          const v = await daemonPost("/api/terminal/open", { provider: "herdr", view: `rig:${rig.rigId}`, reuseLive: true, ...(focusSeat ? { focusSeat } : {}) }, 30000);
           if (v.status !== 200 || v.body?.ok !== true) return json(res, 200, { ok: false, why: String(v.body?.error ?? v.body?.code ?? "Core didn't answer").replace(/[\x00-\x1f]/g, " ").slice(0, 200) });
-          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0 });
+          return json(res, 200, { ok: true, opened: Array.isArray(v.body.opened) ? v.body.opened.length : 0, absent: Array.isArray(v.body.absent) ? v.body.absent.length : 0,
+            ...(focusSeat ? { focused: v.body.focusedSeat === focusSeat } : {}) });
         }
         const r = await daemonPost("/api/terminal/open-all", { provider: "herdr", reuseLive: true }, 30000);
         const rigs = Array.isArray(r.body?.rigs) ? r.body.rigs : [];

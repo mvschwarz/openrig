@@ -98,6 +98,8 @@ export interface OpenViewRequest {
   viewportColumns?: number;
   /** Reuse a workspace that still shows this view live instead of opening a copy (herdr). */
   reuseLive?: boolean;
+  /** Focus this seat's pane once the view is on screen (herdr): an agent's own "Open in Herdr". */
+  focusSeat?: string;
   /** The herdr-app client (its app home) for provider herdr-app. */
   herdrApp?: HerdrAppTarget;
   /** True only when previewing a rig for bulk `--all` open (partitions stopped/unbound/remote). */
@@ -542,7 +544,7 @@ export class TerminalService {
         absent: composedView.absent, degraded: composedView.degraded, notes,
       };
     }
-    const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true);
+    const tracked = await this.openTrackedHerdr(provider, composedView, planId, req.reuseLive, rigViewer, true, req.focusSeat);
     const result = tracked.result;
     notes.push(...tracked.extraNotes);
     // herdr-app opens in the client the request came from: its failure says why, never "attach by hand elsewhere".
@@ -565,9 +567,10 @@ export class TerminalService {
     reuseLive?: boolean,
     collectCreated = false,
     noteIncomplete = false,
+    focusSeat?: string,
   ): Promise<{ result: OpenViewResult; workspaceId?: string; extraNotes: string[] }> {
     const extraNotes: string[] = [];
-    const openOpts = reuseLive ? { reuseLive: true } : undefined;
+    const openOpts = reuseLive || focusSeat ? { ...(reuseLive ? { reuseLive: true } : {}), ...(focusSeat ? { focusSeat } : {}) } : undefined;
     if (collectCreated && provider instanceof HerdrAdapter) {
       const tracked = await provider.openViewTracked({ ...composed, planId }, openOpts, true);
       if (tracked.created && "workspaceId" in tracked.created && !tracked.result.reusedWorkspace) {
