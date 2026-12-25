@@ -10,7 +10,9 @@ import { Pane, T, bash, claude, claudePane, codexPane, codexTwoRowComposerAt, in
 describe("terminatePaneInPlace with the occupant's own exit (#3901)", () => {
   it("TERMs Claude Code itself, not the pane's shell, and reports graceful when it exits on it", async () => {
     const pane = claudePane();
-    const result = await terminatePaneInPlace(pane.tmux(), "%1", timing, "Retiree", "node-1", { runtime: "claude-code", listProcesses: pane.list });
+    const tmux = pane.tmux();
+    const result = await terminatePaneInPlace(tmux, "%1", timing, "Retiree", "node-1", { runtime: "claude-code", listProcesses: pane.list });
+    expect(tmux.signalPaneRuntime).toHaveBeenCalledWith("node-1", 200, "TERM", expect.any(Function), undefined, undefined);
     expect(result).toMatchObject({ ok: true, path: "graceful", detail: expect.stringMatching(/^Claude Code exited on TERM in \d+\.\d s\.$/) });
     // The pane is held first, the agent gets TERM, then the shell left at its prompt is ended with HUP. The shell never
     // gets the TERM it would ignore, and nothing is killed.

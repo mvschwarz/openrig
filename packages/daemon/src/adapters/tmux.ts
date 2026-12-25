@@ -716,6 +716,7 @@ type CreatedIdentity = { pane: string; session: string; server: { pid: string; s
 /** #3901: the terminal a pane is in: its session (name and immutable id) and the tmux server holding it (pid and start
  *  time). Names and ids repeat on a replaced server; the server's pid and start time don't. */
 export type PaneTerminal = { sessionName: string; sessionId: string; server: { pid: string; start: string } };
+export type ClosingPane = { panePid: number; paneStartedAt: string; targetStartedAt: string };
 /** The identity a capped new-session printed, or null when it printed something else (or nothing). */
 function createdIdentity(printed: string): CreatedIdentity | null {
   const m = /^(%\d+) (\$\d+) (\d+) (\d+)$/.exec(printed);
@@ -2895,9 +2896,12 @@ export class TmuxAdapter {
 
   /** #3901: the terminal `pane` is in now (killSession's own identity read), or null when it can't be read. A caller holds
    *  later effects on that pane to it: a replaced tmux server reuses session names and pane ids for other terminals, but
-   *  not its pid and start time. */
+   *  not its pid and start time. Its session is named as the seat names it, not by psmux's encoded name. */
   async paneTerminal(pane: string): Promise<PaneTerminal | null> {
-    try { return await this.readPaneTerminal(exactTarget(pane)); } catch { return null; }
+    try {
+      const terminal = await this.readPaneTerminal(exactTarget(pane));
+      return terminal && { ...terminal, sessionName: await this.observedSessionName(terminal.sessionName) };
+    } catch { return null; }
   }
 
   /** The session a seat's stop would end is the seat's own: every session OpenRig creates for a seat carries its node's
@@ -2949,7 +2953,7 @@ export class TmuxAdapter {
   protected nativePaneId(pane: string): string { return pane; }
 
   /** The address of a session id read from one of its panes (ids are unique on one server). */
-  protected sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
+  sessionIdAddress(_pane: string, sessionId: string): string { return sessionId; }
 
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   protected async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
@@ -3223,7 +3227,7 @@ export class TmuxAdapter {
 
   /** Signal one process by pid. signalPaneProcess signals the pane's root, which in a shell-backed pane is
    *  the shell, not the runtime running under it; signalPaneRuntime reaches the runtime. Unix `kill`, like signalPaneProcess. */
-  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL"): Promise<TmuxResult> {
+  async signalPid(pid: number, signal: "TERM" | "HUP" | "KILL", _closing?: ClosingPane): Promise<TmuxResult> {
     if (!Number.isInteger(pid) || pid <= 1) return { ok: false, code: "invalid_pid", message: `Refusing to signal pid ${pid}.` };
     try {
       await this.exec(`kill -${signal} ${pid}`);
@@ -3265,9 +3269,9 @@ export class TmuxAdapter {
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
    *  the same guard as signalPaneProcess. The target resolves to the seat's own pane; `stillThatProcess` then re-reads,
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
-   *  the guard's synchronous check runs last, right before the `kill`. */
+   *  the guard's synchronous check runs last, right before the `kill` or the Windows helper. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void, closing?: ClosingPane): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
@@ -3275,7 +3279,7 @@ export class TmuxAdapter {
       beforeWrite();
       // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
       onAttempt?.();
-      return this.signalPid(pid, signal);
+      return this.signalPid(pid, signal, closing);
     });
   }
 
