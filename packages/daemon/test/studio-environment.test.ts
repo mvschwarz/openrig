@@ -8,7 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localStudioComposition, type LocalStudioCompositionOptions } from "../src/domain/studio-local-composition.js";
-import { readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
+import { agentPortRefusal, LOCAL_SOCKET_MAX_BYTES, localSocketPath, readStudioEnvironment, type StudioEnvironment } from "../src/domain/studio-environment.js";
 import { helperPorts, serverHooksRefusal, startManagedStudio, StudioStaysOff } from "../src/domain/studio-startup.js";
 
 const options = (): LocalStudioCompositionOptions => ({
@@ -77,7 +77,7 @@ describe("reading the environment file", () => {
     return { dir, doorFile, write };
   };
   const quiet = { log: () => {} };
-  const refused = async (file: string, says: string, opts: { uid?: number } = {}) => {
+  const refused = async (file: string, says: string, opts: { uid?: number; home?: string } = {}) => {
     const error = await readStudioEnvironment(file, { ...quiet, ...opts }).then(() => null, (e) => e);
     expect(error).toBeInstanceOf(StudioStaysOff);
     expect(error.message).toContain(says);
@@ -219,6 +219,91 @@ describe("reading the environment file", () => {
     expect(plain.pressDuties).toBeUndefined();
     expect(localStudioComposition({ ...options(), environmentFile: plain }).uiConfig).not.toHaveProperty("pressDuties");
     for (const bad of ["false", 0, null, {}, []]) await refused(write({ door: doorFile, pressDuties: bad }), "a pressDuties that isn't true or false");
+  });
+});
+
+describe("the local socket and the agent port", () => {
+  const setup = () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-env-"));
+    const doorFile = join(dir, "door.mjs");
+    writeFileSync(doorFile, "export default () => ({ admission: { http() {}, upgrade() {} } });\n"); chmodSync(doorFile, 0o644);
+    const write = (value: unknown) => { const f = join(dir, "env.json"); writeFileSync(f, JSON.stringify(value)); return f; };
+    return { doorFile, write };
+  };
+  const home = "/home/owner";
+  const read = (file: string) => readStudioEnvironment(file, { log: () => {}, home });
+  const refused = async (file: string, says: string) => {
+    const error = await read(file).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(StudioStaysOff);
+    expect(error.message).toContain(says);
+    expect(error.message).toContain("so Studio stays off. Fix the file");
+  };
+
+  it("localSocket and agentPort are read into the env and on into the UI's config; unset, the UI's config carries neither", async () => {
+    const { doorFile, write } = setup();
+    const env = await read(write({ door: doorFile, localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 }));
+    expect(env).toMatchObject({ localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 });
+    expect(localStudioComposition({ ...options(), environmentFile: env }).uiConfig).toMatchObject({ door: env.door, localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 });
+    // A local socket alone is fine: the agent port needs the socket, not the other way round.
+    const alone = await read(write({ door: doorFile, localSocket: "/home/owner/s/l.sock" }));
+    expect(alone.agentPort).toBeUndefined();
+    expect(localStudioComposition({ ...options(), environmentFile: alone }).uiConfig).not.toHaveProperty("agentPort");
+    const plain = await read(write({ door: doorFile }));
+    const base = localStudioComposition({ ...options(), environmentFile: plain }).uiConfig as Record<string, unknown>;
+    expect(base).not.toHaveProperty("localSocket"); expect(base).not.toHaveProperty("agentPort");
+    // Without an environment file the UI's config has neither (and is 0.8.0's, above).
+    expect(localStudioComposition(options()).uiConfig).not.toHaveProperty("localSocket");
+  });
+
+  it("a localSocket that isn't an absolute path inside the home folder, short enough for a socket, with no control characters", async () => {
+    const { doorFile, write } = setup();
+    for (const bad of ["", "relative/local.sock", "~/.studio-ui/local.sock", "/home/owner/../owner/l.sock", "/home/owner//l.sock", "/home/owner/s/",
+      "/home/owner/a\u0000b", "/home/owner/a\nb", "/home/owner/a\u007fb", `/home/owner/${"x".repeat(LOCAL_SOCKET_MAX_BYTES)}`, "/", 42, null, true, { path: "/home/owner/l.sock" }])
+      await refused(write({ door: doorFile, localSocket: bad }), "has a localSocket that isn't an absolute path of at most 103 bytes");
+    // Exactly at the limit is fine; one byte over isn't (a multi-byte character counts its bytes).
+    const at = `/home/owner/${"x".repeat(LOCAL_SOCKET_MAX_BYTES - "/home/owner/".length)}`;
+    expect(localSocketPath(at)).toBe(at);
+    expect(localSocketPath(`${at.slice(0, -1)}\u00e9`)).toBeNull();
+    for (const outside of ["/tmp/studio/local.sock", "/home/ownerx/local.sock", "/home/local.sock"])
+      await refused(write({ door: doorFile, localSocket: outside }), "has a localSocket outside the home folder of the user Studio runs as (/home/owner)");
+  });
+
+  it("an agentPort that isn't a whole number from 1024 to 65535, or is one of the UI's own ports", async () => {
+    const { doorFile, write } = setup();
+    const sock = "/home/owner/.studio-ui/local.sock";
+    for (const bad of [0, 1023, 65536, 24450.5, -1, "24450", null, true, [24450]])
+      await refused(write({ door: doorFile, localSocket: sock, agentPort: bad }), "has an agentPort that isn't a whole number from 1024 to 65535");
+    await refused(write({ door: doorFile, localSocket: sock, port: 24440, agentPort: 24440 }), "has an agentPort that is the UI's own port 24440");
+    await refused(write({ door: doorFile, localSocket: sock, port: 24440, previews: [24491, 24492], agentPort: 24492 }), "has an agentPort that is one of its preview ports (24492)");
+    expect((await read(write({ door: doorFile, localSocket: sock, port: 24440, previews: [24491], agentPort: 24441 }))).agentPort).toBe(24441);
+  });
+
+  it("the combinations: an agentPort needs a localSocket, and neither is read without a door", async () => {
+    const { doorFile, write } = setup();
+    await refused(write({ door: doorFile, agentPort: 24450 }), "has an agentPort without a localSocket");
+    await refused(write({ localSocket: "/home/owner/.studio-ui/local.sock" }), "names no door");
+    await refused(write({ localSocket: "/home/owner/.studio-ui/local.sock", agentPort: 24450 }), "names no door");
+  });
+
+  it("at start, an agentPort that one of Studio's chosen ports or a declared port's default preview slots would take keeps Studio off", () => {
+    const env: StudioEnvironment = { file: "/e.json", door: "/d.mjs", origins: [], localSocket: "/home/owner/l.sock", agentPort: 24481 };
+    const own = { ui: 24440, sdk: 25550, previews: [24481, 24482, 24483, 24484] };
+    const said = (e: StudioEnvironment) => agentPortRefusal(e, own)?.message ?? null;
+    expect(said(env)).toBe("Studio's environment file (/e.json) has an agentPort that is one of the UI's preview ports (24481, beside its port 24440), so Studio stays off. Fix the file, or unset it to run the local Studio");
+    expect(said({ ...env, agentPort: 24440 })).toContain("has an agentPort that is the UI's own port 24440");
+    expect(said({ ...env, agentPort: 25551 })).toContain("has an agentPort that is one of the SDK's ports (25551)");
+    expect(said({ ...env, agentPort: 24450 })).toBeNull();
+    expect(said({ ...env, agentPort: undefined })).toBeNull();
+  });
+
+  it("Core chooses Studio's ports around the agent port: a pick near it is passed over, and a saved port near it moves once", async () => {
+    const free = async (port: number) => ({ port, close: async () => {} });
+    const picks = (...ports: number[]) => { let i = 0; return () => ports[i++ % ports.length]!; };
+    expect(await helperPorts(undefined, free, picks(25000, 25020, 26000, 27000), undefined, 25030)).toEqual({ ui: 26000, sdk: 27000 });
+    expect(await helperPorts(25000, free, picks(26000, 27000), undefined, 25041)).toEqual({ ui: 26000, sdk: 27000, moved: 25000 });
+    // A saved port with the agent port below it or past its children stays.
+    expect(await helperPorts(25000, free, picks(26000), undefined, 24999)).toEqual({ ui: 25000, sdk: 26000 });
+    expect(await helperPorts(25000, free, picks(26000), undefined, 25064)).toEqual({ ui: 25000, sdk: 26000 });
   });
 });
 

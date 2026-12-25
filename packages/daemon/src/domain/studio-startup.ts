@@ -8,10 +8,10 @@ import { localStudioComposition, localStudioInitialConfig, type LocalStudioCompo
 import { prepareStudioWorkspace, type StudioWorkspaceExplanation } from "./studio-workspace.js";
 import { startStudioRuntime, type StudioRuntime } from "./studio-runtime.js";
 import { studioTeamPlan } from "./studio-team-terminal.js";
-import { NO_SERVED_ORIGINS, type ServedOrigins } from "./studio-origins.js";
+import { NO_SERVED_ORIGINS, previewSlotPorts, type ServedOrigins } from "./studio-origins.js";
 import { studioMovedLine } from "./operator-guidance-notice.js";
 import type { AppDeps } from "../server.js";
-import type { StudioEnvironment } from "./studio-environment.js";
+import { agentPortRefusal, type StudioEnvironment } from "./studio-environment.js";
 
 type StudioEntry = NonNullable<AppDeps["studioEntry"]>;
 
@@ -99,8 +99,10 @@ const randomStudioPort = () => STUDIO_PORT_RANGE.low + Math.floor(Math.random() 
 // A fixed UI port (an environment file's `port`: a stable, declared endpoint a fixed tunnel or proxy points at) is never moved: taken,
 // it throws StudioStaysOff and Studio stays off saying so, where a saved port would move. Only that port is held for the UI (its Files
 // child is on a private socket now, not port + 1), and the SDK's pair is chosen away from it.
+// An environment file's agent port (`avoid`), which the UI listens on beside its own, is kept out of the ports and children chosen here: a
+// pick near it is passed over, and a saved UI port whose children would reach it moves once, as a taken one does.
 export async function helperPorts(preferred?: number, open: (port: number) => Promise<HeldPort> = holdLoopback,
-  pick: () => number = randomStudioPort, fixed?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
+  pick: () => number = randomStudioPort, fixed?: number, avoid?: number): Promise<{ ui: number; sdk: number; moved?: number }> {
   const held: HeldPort[] = [];
   const listen = async (port: number): Promise<number> => { const at = await open(port); held.push(at); return at.port; };
   const free = async (port: number): Promise<boolean> => {
@@ -111,6 +113,7 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
     for (let attempt = 0; attempt < 50; attempt++) {
       const first = pick();
       if (away !== undefined && Math.abs(first - away) < CHILD_SPAN) continue;
+      if (avoid !== undefined && Math.abs(first - avoid) < CHILD_SPAN) continue;
       if (await free(first) && await free(first + 1)) return first;
     }
     throw new Error("Could not allocate Studio's ports");
@@ -121,7 +124,8 @@ export async function helperPorts(preferred?: number, open: (port: number) => Pr
       return { ui: fixed, sdk: await pair(fixed) };
     }
     if (preferred !== undefined) {
-      if (await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
+      const clear = avoid === undefined || avoid < preferred || avoid >= preferred + CHILD_SPAN;
+      if (clear && await free(preferred) && await free(preferred + 1)) return { ui: preferred, sdk: await pair(preferred) };
       const ui = await pair();
       return { ui, sdk: await pair(ui), moved: preferred };
     }
@@ -277,7 +281,11 @@ export async function startManagedStudio(options: ManagedStudioOptions): Promise
   // Keep the browser origin through daemon restarts while its pair is free; a taken pair moves the UI once (helperPorts), and
   // the person is told the new address.
   const door = options.environmentFile;
-  const ports = await helperPorts(preferred, undefined, undefined, door?.port);
+  const ports = await helperPorts(preferred, undefined, undefined, door?.port, door?.agentPort);
+  // The agent port beside a declared UI port may still be one of the UI's default preview slots: said here, before anything starts.
+  const agentClash = door ? agentPortRefusal(door, { ui: ports.ui, sdk: ports.sdk,
+    previews: (door.previews ?? previewSlotPorts(ports.ui).map((port) => ({ port }))).map((s) => s.port) }) : undefined;
+  if (agentClash) throw agentClash;
   const moved = ports.moved !== undefined ? studioMovedLine(`http://127.0.0.1:${ports.ui}`) : undefined;
   if (moved) console.log(`[studio] ${moved} (its saved port ${ports.moved} was in use)`);
   // A new Studio also gets its writing folder among its roots; an existing one keeps the roots it has.

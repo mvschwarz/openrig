@@ -177,6 +177,8 @@ export function environmentFileUiConfig(env: StudioEnvironment): Record<string, 
     ...(env.invite ? { invite: env.invite } : {}),
     ...(env.doorTimeoutMs !== undefined ? { doorTimeoutMs: env.doorTimeoutMs } : {}),
     ...(env.pressDuties !== undefined ? { pressDuties: env.pressDuties } : {}),
+    ...(env.localSocket ? { localSocket: env.localSocket } : {}),
+    ...(env.agentPort !== undefined ? { agentPort: env.agentPort } : {}),
     noShell: true,
   };
 }
