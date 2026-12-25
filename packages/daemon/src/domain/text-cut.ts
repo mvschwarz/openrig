@@ -15,11 +15,13 @@ const EMOJI = /\p{Extended_Pictographic}/u;
 const SKIN_TONE = /\p{Emoji_Modifier}/u;
 const UNSHOWN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const UNSHOWN_ALL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-// A subdivision flag (Scotland, Wales): the black flag, its tag letters, then the cancel tag.
-const FLAG_TAGS = /^\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}$/u;
-/** An emoji grapheme as only its picture: a joiner between two pictographs (past a skin tone or variation selector) stays, and
- *  so does a subdivision flag's tag sequence. Every other control or format character in it reads as a space, so nothing invisible
- *  rides along with an emoji (tag characters spelling words, zero-width non-joiners, a joiner with no picture after it). */
+// The subdivision flags that exist: England, Scotland and Wales (the black flag, "gb" and "eng", "sct" or "wls" in tag letters, then
+// the cancel tag). Any other tag run could spell hidden text, so it reads as spaces.
+const FLAG_TAGS = /^\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}$/u;
+/** An emoji grapheme as only its picture: a joiner between two pictographs (past a skin tone or variation selector) stays, and so
+ *  does the tag sequence of a subdivision flag that exists (England, Scotland, Wales). Every other control or format character in
+ *  it reads as a space, so nothing invisible rides along with an emoji (tag characters spelling words, zero-width non-joiners, a
+ *  joiner with no picture after it). */
 function pictureOnly(grapheme: string): string {
   if (FLAG_TAGS.test(grapheme)) return grapheme;
   const points = [...grapheme];
