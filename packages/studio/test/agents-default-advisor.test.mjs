@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildModel, LWORDS } from "../web/places/agents/locations.mjs";
 import { cardMeta, treeTpl } from "../web/places/agents/views.mjs";
-import { projectNetworkAgents } from "../server/host.mjs";
+import { projectNetworkAgents, ownLocalOf } from "../server/host.mjs";
 import { toHtml } from "./browser/tpl-string.mjs";
 
 const ago = (/** @type {number} */ m) => new Date(Date.now() - m * 60000).toISOString();
@@ -40,4 +40,45 @@ test("a chat agent holding the role is marked too; a network that doesn't send t
 test("through the host: the page's network answer carries defaultAdvisor only when it's true", () => {
   const out = projectNetworkAgents([{ ...ADV }, { ...OTHER_ADV, defaultAdvisor: "yes" }]);
   assert.deepEqual(out.map((a) => a.defaultAdvisor), [true, undefined]);
+});
+
+// This computer's own Advisor as the network's default (the network leaves its own seats out of its agents, so the page is told
+// which local seat it is: ownDefaultAdvisor). Its row on this computer reads as every other Studio marks it.
+const seat = (/** @type {string} */ name, /** @type {string} */ rig, /** @type {string} */ pod) => ({ id: `${name}@${rig}`, name, rig, pod, app: "claude-code", state: "running",
+  capabilities: { conversation: true, terminal: true }, about: { activity: "idle", lastActivity: ago(30) } });
+test("this computer's own Advisor as the default: its local row is marked on the tree and the card; nothing else is", () => {
+  const here = [seat("advisor-lead", "kernel", "advisor"), seat("operator-agent", "kernel", "operator")];
+  const m = buildModel({ hereName: "north-box", agents: here, net: { ...net([OTHER_ADV]), ownDefaultAdvisor: "advisor-lead@kernel" }, owner: true });
+  const rows = m.locations.find((l) => l.key === "here").rows;
+  assert.deepEqual(rows.map((r) => [r.id, r.defaultAdvisor === true]), [["advisor-lead@kernel", true], ["operator-agent@kernel", false]]);
+  assert.match(cardMeta(rows[0], "north-box"), / · default Advisor$/); assert.doesNotMatch(cardMeta(rows[1], "north-box"), /default Advisor/);
+  const tree = toHtml(treeTpl(m, { scope: "", agent: "" }, { href: () => "#", go: () => {} }, {})).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.equal((tree.match(/default Advisor/g) ?? []).length, 1, "the one default");
+  // Without the field, or naming a seat that isn't here, nothing is marked.
+  const none = buildModel({ hereName: "north-box", agents: here, net: { ...net([]), ownDefaultAdvisor: "nobody@kernel" }, owner: true });
+  assert.ok(!none.rows.some((r) => r.defaultAdvisor));
+});
+
+test("the host maps the network's own default seat to this computer's session by the bindings (its hub seat, else its connection)", () => {
+  const bindings = [{ localSession: "advisor-lead@kernel", hubSeat: "advisor-lead@kernel@host-5d3c2b1a", connectionId: "con_adv" },
+    { localSession: "operator-agent@kernel", hubSeat: "operator-agent@kernel@host-5d3c2b1a", connectionId: "con_op" }, { localSession: "someone-else@x", hubSeat: "y@z@w", connectionId: "con_x" }];
+  const own = ownLocalOf(bindings, ["advisor-lead@kernel", "operator-agent@kernel"]);
+  assert.equal(own({ seat: "advisor-lead@kernel@host-5d3c2b1a" }), "advisor-lead@kernel");
+  assert.equal(own({ seat: "advisor-lead@kernel@moved", connection: "con_adv" }), "advisor-lead@kernel", "by its connection when the address moved");
+  assert.equal(own({ seat: "y@z@w", connection: "con_x" }), null, "never a seat that isn't this workspace's");
+  assert.equal(own(null), null);
+});
+
+// When the default is the Advisor of a machine this Studio is linked to: That machine's row (from its own roster) is
+// marked when its Core machine id is known and the network's default is that seat there; with no machine id known, nothing is guessed.
+test("a linked machine's Advisor as the default: its row under that machine is marked by its seat and machine id; no id, no mark", () => {
+  const linkedSeat = { id: "m:shop-b:advisor-lead@kernel", seat: "advisor-lead@kernel", name: "Advisor", rig: "kernel", pod: "advisor", app: "claude-code", state: "running",
+    capabilities: { conversation: true, terminal: true }, about: { activity: "idle", lastActivity: ago(30) } };
+  const m = buildModel({ hereName: "north-box", agents: [], others: [{ machine: { id: "shop-b", name: "Shop B", machineId: "host-5d3c2b1a" }, agents: [linkedSeat] }], net: net([ADV]), owner: true });
+  const row = m.locations.find((l) => l.key === "m:shop-b").rows[0];
+  assert.equal(row.defaultAdvisor, true); assert.match(cardMeta(row, "Shop B"), / · default Advisor$/);
+  const unknown = buildModel({ hereName: "north-box", agents: [], others: [{ machine: { id: "shop-b", name: "Shop B" }, agents: [linkedSeat] }], net: net([ADV]), owner: true });
+  assert.equal(unknown.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, undefined);
+  const other = buildModel({ hereName: "north-box", agents: [], others: [{ machine: { id: "shop-b", name: "Shop B", machineId: "host-9f8e7d6c" }, agents: [linkedSeat] }], net: net([ADV]), owner: true });
+  assert.equal(other.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, undefined, "another machine's Advisor isn't this one");
 });

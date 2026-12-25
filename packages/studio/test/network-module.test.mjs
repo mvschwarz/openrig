@@ -910,3 +910,13 @@ test("the network's default Advisor (rig_team defaultAdvisor: true) is carried; 
   assert.equal(r.agents.find((a) => a.name === "lead").defaultAdvisor, true);
   assert.equal(r.agents.filter((a) => "defaultAdvisor" in a).length, 1, "only the real true");
 });
+
+test("this Studio's own seat as the default Advisor: ownDefault names it, though it isn't one of the network's agents here", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, defaultAdvisor: true } : s)) };
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  const r = await createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [LEAD] }).agents();
+  assert.ok(!r.agents.some((a) => a.address === LEAD), "its own seat is this Studio's row, not a network agent");
+  assert.equal(r.ownDefault?.seat, LEAD);
+  const plain = await createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM) } }).fetchImpl, log: () => {}, ownSeats: () => [LEAD] }).agents();
+  assert.equal(plain.ownDefault, undefined);
+});

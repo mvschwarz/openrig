@@ -753,6 +753,16 @@ export function ownHubConnections(bindings, ownSessions) {
   const own = new Set(ownSessions);
   return list.filter((b) => b && own.has(b.localSession) && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
 }
+/** This workspace's session for one of its hub seats (the network's ownDefault: { seat, connection }), by the bindings: its hub seat, else its
+ *  connection (a seat the network lists under an address its binding doesn't hold). null for anything that isn't this workspace's. */
+export function ownLocalOf(bindings, ownSessions) {
+  const list = Array.isArray(bindings) ? bindings : bindings?.bindings, own = new Set(ownSessions), bySeat = new Map(), byConn = new Map();
+  for (const b of Array.isArray(list) ? list : []) if (b && own.has(b.localSession)) {
+    if (typeof b.hubSeat === "string" && b.hubSeat) bySeat.set(b.hubSeat, b.localSession);
+    if (typeof b.connectionId === "string" && b.connectionId) byConn.set(b.connectionId, b.localSession);
+  }
+  return (/** @type {any} */ d) => (!d || typeof d !== "object" ? null : (typeof d.seat === "string" ? bySeat.get(d.seat) : undefined) ?? (typeof d.connection === "string" ? byConn.get(d.connection) : undefined) ?? null);
+}
 export function ownHubSeats(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
   if (!Array.isArray(list)) return [];
@@ -1167,7 +1177,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // The hub seats of this workspace's own agents, refreshed before each network read (refreshOwnSeats below); the module calls ownSeats per
   // read. An unreadable bindings list leaves it empty: nothing folded, the list stays whole rather than guessed.
-  let ownSeatsCache = [], ownConnectionsCache = [];
+  let ownSeatsCache = [], ownConnectionsCache = [], ownLocalCache = ownLocalOf([], []);
   let net = network ?? null;
   if (network === undefined && cfg.network) {
     try { net = (await import(pathToFileURL(path.resolve(HERE, "..", cfg.network.module)).href)).default(cfg, { binding: cfg.network.binding, ownSeats: () => ownSeatsCache, ownConnections: () => ownConnectionsCache }); }
@@ -1697,6 +1707,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const [b, r] = await Promise.all([daemon("/api/network/bindings"), roster(viewer)]);
     ownSeatsCache = b.status === 200 ? ownHubSeats(b.body, r.agents.map((a) => a.id)) : [];
     ownConnectionsCache = b.status === 200 ? ownHubConnections(b.body, r.agents.map((a) => a.id)) : [];
+    ownLocalCache = ownLocalOf(b.status === 200 ? b.body : [], r.agents.map((a) => a.id));
   };
   // Core's nodes for the agents' rigs: GET /api/ps lists the rigs (or, tolerated, nodes or rigs carrying nodes); each wanted rig's nodes come
   // from GET /api/rigs/<rigId>/nodes. A failed list or wanted rig read is unqualified, so the last good enrichment stays available.
@@ -2069,7 +2080,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         const [bound, nodes, current] = await Promise.all([boundP, rigs.length ? nodesLast(JSON.stringify(rigs), () => localNodes(new Set(rigs))) : null, signin !== undefined ? signin : signinCurrent(cfg, { fetchImpl })]);
         const b = bound ?? { status: 0, body: null };
         const seats = await leadHubSeats(b);
-        if (b.status === 200) { ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id)); ownConnectionsCache = ownHubConnections(b.body, r.agents.map((a) => a.id)); }
+        if (b.status === 200) { ownSeatsCache = ownHubSeats(b.body, r.agents.map((a) => a.id)); ownConnectionsCache = ownHubConnections(b.body, r.agents.map((a) => a.id)); ownLocalCache = ownLocalOf(b.body, r.agents.map((a) => a.id)); }
         const leadNet = refreshLeadNetwork(seats, leadConnections(b));
         const bySession = new Map(); for (const n of nodes ?? []) for (const k of [n.canonicalSessionName, n.sessionName]) if (typeof k === "string" && k && !bySession.has(k)) bySession.set(k, n);
         await memberLabels(r.agents.map((a) => a.id).filter((id) => { const n = bySession.get(id); return !n || !Object.prototype.hasOwnProperty.call(n, "label"); }));
@@ -2980,7 +2991,9 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
             return json(res, 200, { network: { name: String(r?.network?.name ?? ""), ...(id ? { id } : {}) }, ...(sentAs ? { sentAs } : {}), ...(sentAsAddress ? { sentAsAddress } : {}), bounded: r?.bounded === true, ...(r?.membersIncomplete === true ? { membersIncomplete: true } : {}),
               ...(r?.ended && typeof r.ended === "object" ? { ended: { state: String(r.ended.state ?? "").slice(0, 20), at: iso(r.ended.at) } } : {}), ...(iso(r?.asOf) ? { asOf: iso(r.asOf) } : {}),
               // The hub couldn't be read: these are the last good read's agents, as of asOf (core.mjs lastGood), so the page greys them.
-              ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents) });
+              ...networkReadIssue(r, "agents"), ...(r?.stale === true && r?.why && iso(r?.asOf) ? { stale: true } : {}), agents: projectNetworkAgents(r?.agents),
+              // This computer's own seat that's the network's default Advisor (the module's ownDefault, by the bindings): Agents marks its row.
+              ...((d) => (d ? { ownDefaultAdvisor: d } : {}))(ownLocalCache(r?.ownDefault)) });
           }
           if (nm[1] && coreNet) { const t = await net.network(); if (t?.notSetUp === true) return json(res, 404, { ok: false, notSetUp: true, why: "Network agents aren't available in Studio yet." }); }
           if (nm[1] && req.method === "GET") { const r = await net.requests(nm[1]); return json(res, 200, { requests: (r?.requests ?? []).map((x) => ({ id: String(x.id), summary: String(x.summary ?? ""), ...(x.summaryTruncated === true ? { summaryTruncated: true } : {}), state: String(x.state ?? ""), direction: x.direction === "received" ? "received" : "sent", at: String(x.at ?? ""), claimedAt: iso(x.claimedAt), answeredAt: iso(x.answeredAt), closureReason: typeof x.closureReason === "string" && /^[a-z_]{1,40}$/.test(x.closureReason) ? x.closureReason : null, ...(x.addressOnly === true ? { addressOnly: true } : {}), ...(typeof x.text === "string" ? { text: x.text, textLength: Number.isSafeInteger(x.textLength) && x.textLength >= x.text.length ? x.textLength : x.text.length, textTruncated: x.textTruncated === true } : {}), ...(x.textUnavailable === true ? { textUnavailable: true } : {}), ...(x.textNotLoaded === true && x.textUnavailable !== true ? { textNotLoaded: true } : {}), ...(typeof x.answer === "string" ? { answer: x.answer, ...(Number.isSafeInteger(x.answerLength) && x.answerLength >= x.answer.length ? { answerLength: x.answerLength, answerTruncated: x.answerTruncated === true } : {}) } : {}) })), bounded: r?.bounded === true, ...networkReadIssue(r, "requests") }); }

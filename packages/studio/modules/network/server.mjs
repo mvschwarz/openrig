@@ -314,6 +314,7 @@ export default function createNetwork(cfg, deps = {}) {
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
       const ownNames = {}, ownConnectionNames = {}, listedNames = new Map();
+      let ownDefault = /** @type {{ seat: string, connection: string | null } | null} */ (null);
       for (const s of list) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
@@ -323,6 +324,8 @@ export default function createNetwork(cfg, deps = {}) {
         const session = onThisNetwork(s?.session) ? s.session : null;
         if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) {
           ownNames[session] = text(s.label, 200) || fallbackName(session);
+          // This Studio's own seat that's the network's default Advisor (as core.mjs names it): its local row is marked.
+          if (s.defaultAdvisor === true && !ownDefault) ownDefault = { seat: session, connection: memberConnection(s.connection) || null };
           // By its binding's connection too, for a seat listed under an address its binding doesn't hold (About finds it by either).
           const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[session];
         }
@@ -355,7 +358,7 @@ export default function createNetwork(cfg, deps = {}) {
         published = new Map(next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
         // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
         const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ownConnectionNames, ...(bounded ? { bounded: true } : {}), ...incomplete };
+        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...(bounded ? { bounded: true } : {}), ...incomplete };
       }
     },
 

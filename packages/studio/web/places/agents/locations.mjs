@@ -357,10 +357,13 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   };
   /** @type {Loc[]} */
   const locations = [];
+  // The network's default Advisor's address (the hub's defaultAdvisor), for a linked machine's own row of it.
+  const defaultAddresses = new Set((net && Array.isArray(net.agents) ? net.agents : []).filter((/** @type {any} */ a) => a?.defaultAdvisor === true && typeof a.address === "string").map((/** @type {any} */ a) => a.address));
   // A location named apart from its team keeps the team's name too.
   const place = hereLocation && hereLocation !== hereName ? hereLocation : hereName;
   locations.push({ key: "here", name: place, sub: hereSub, kind: "here", why: "", page: "", reach: null, readAt: null, ...(place !== hereName ? { team: hereName } : {}),
-    rows: agents.map((a) => local(a, "here", { machine: hereName, machineId: null }, a.id)) });
+    // This computer's own seat that's the network's default Advisor (the host's ownDefaultAdvisor): its row is marked as every other Studio marks it.
+    rows: agents.map((a) => { const r = local(a, "here", { machine: hereName, machineId: null }, a.id); return net?.ownDefaultAdvisor === a.id ? { ...r, defaultAdvisor: true } : r; }) });
   // A machine this one's Core paired (its host registry) is reached through this machine (a paired machine): it
   // nests under this machine as "<name> · through <this machine>", never "· your computer" (only this machine is) and never "Unnamed machine".
   for (const o of Array.isArray(others) ? others : []) {
@@ -374,8 +377,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
     locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy || o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
       readAt: linkWhy ? null : o.lastSeen ?? null, ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
-      rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
-        isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
+      // The network's default Advisor when it's this machine's seat (its address is the seat at this machine's Core id): marked here too.
+      rows: (o.agents ?? []).map((/** @type {any} */ x) => { const r = local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
+        isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id));
+        return typeof m.machineId === "string" && m.machineId && defaultAddresses.has(`${x.seat ?? x.id}@${m.machineId}`) ? { ...r, defaultAdvisor: true } : r; }),
       // Its services (terminal and infrastructure seats): in the tree as services, never in rows (counts, cards, Needs you, Ask).
       ...(Array.isArray(o.services) && o.services.length ? { services: o.services.map((/** @type {any} */ x) => ({ key: `${key}|${x.seat}`, name: String(x.name ?? x.seat),
         rig: String(x.rig ?? ""), pod: String(x.pod ?? ""), words: SERVICE_STATE[String(x.state)] ?? SERVICE_STATE.unknown, cls: x.state === "running" || x.state === "starting" ? "idle" : "offline" })) } : {}) });

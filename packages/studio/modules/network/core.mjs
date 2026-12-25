@@ -337,8 +337,12 @@ export default function createCoreNetwork(cfg, deps = {}) {
   // One roster as the page's list of network agents (a fresh read, or the last good one when the hub can't be read).
   function agentListOf(t) {
     const own = ownSeats(), conns = ownConnections(), ownNames = {}, ownConnectionNames = {}, agents = [];
+    // This computer's own seat that's the network's default Advisor: it isn't among the agents below (it's this computer's own row), so
+    // it's named here, for the host to mark that local row.
+    let ownDefault = /** @type {{ seat: string, connection: string | null } | null} */ (null);
     for (const s of membersOf(t.team)) if (ownSeat(own, conns, s.session, s.connection) || s.session === t.hubSeat) {
       ownNames[s.session] = text(s.label, 200) || fallbackName(s.session);
+      if (s.defaultAdvisor === true && !ownDefault) ownDefault = { seat: s.session, connection: memberConnection(s.connection) || null };
       // The same name by its binding's connection, for a seat listed under an address its binding doesn't hold (About finds it by either).
       const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[s.session];
     }
@@ -348,7 +352,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
       // A person's own seat (the hub's sender seat for a person: person-<16> for the owner, person-<16>-<6> for a member's membership,
       // the hub's connections code) is how agents reach that person, never an agent: the person is on People.
       if (PERSON_SEAT.test(session)) continue;
-      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, bounded: true }; }
+      if (agents.length >= AGENTS_MAX) { for (const a of agents) delete a._seat; return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), bounded: true }; }
       const checked = s.presence?.checkIn?.lastCheckInAt;
       agents.push({ id: memberId(session, memberConnection(s.connection)), address: session, ...placeOfMember(s), name: yoursName(s) || fallbackName(session), app: appOf(s), owner: ownerOfWhose(s.whose),
         // The network's default Advisor (the hub's rig_team says defaultAdvisor: true): Agents marks its row (locations.mjs). A hub without
@@ -365,7 +369,7 @@ export default function createCoreNetwork(cfg, deps = {}) {
     // page's to say (matchSeats places it).
     for (const a of agents) delete a._seat;
     const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...incomplete };
+    return { network: t.network, sentAs: t.listed.get(t.hubSeat) ?? fallbackName(t.hubSeat), sentAsAddress: t.hubSeat, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...incomplete };
   }
 
   return {

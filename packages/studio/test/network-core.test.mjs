@@ -1112,3 +1112,15 @@ test("the network's default Advisor: the module carries defaultAdvisor only when
   const plain = await createCoreNetwork({}, fakeCore().deps).agents();
   assert.ok(!plain.agents.some((a) => "defaultAdvisor" in a));
 });
+
+// This computer's own Advisor as the network's default. The module leaves its own seats out of the agents (they're this
+// computer's rows), so it says which own seat is the default (ownDefault), for the host to mark that local row.
+test("this computer's own seat as the network's default Advisor: ownDefault names it (its hub seat and connection); none when it isn't", async () => {
+  const team = { ...TEAM, seats: [entry(LEAD_HUB, "Advisor", { connection: "con_lead", defaultAdvisor: true }), entry(ANSWERER, "qa-answerer", { connection: "con_answerer" })] };
+  const r = await createCoreNetwork({}, fakeCore({ team }).deps).agents();
+  assert.deepEqual(r.agents.map((a) => a.address), [ANSWERER], "its own seat stays out of the network's agents");
+  assert.deepEqual(r.ownDefault, { seat: LEAD_HUB, connection: "con_lead" });
+  assert.equal((await createCoreNetwork({}, fakeCore().deps).agents()).ownDefault, undefined);
+  const yes = { ...TEAM, seats: [entry(LEAD_HUB, "Advisor", { connection: "con_lead", defaultAdvisor: "yes" })] };
+  assert.equal((await createCoreNetwork({}, fakeCore({ team: yes }).deps).agents()).ownDefault, undefined, "only a real true");
+});

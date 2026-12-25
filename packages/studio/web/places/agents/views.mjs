@@ -468,6 +468,10 @@ export function firstAction(model, lead) {
 const withMark = (/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ meta) => (r.defaultAdvisor === true ? [meta, LWORDS.defaultMark].filter(Boolean).join(" · ") : meta);
 /** A card's meta line: "<App> · <rig> · <location>", or a network agent's "<App> · <whose> chat agent" / "· on the internet". */
 export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
+  // The network's default Advisor, wherever it runs (another computer, this one, a chat app): its mark after the line.
+  return r.viewOnly ? cardLine(r, locName) : withMark(r, cardLine(r, locName));
+}
+function cardLine(/** @type {import("./locations.mjs").Row} */ r, /** @type {string} */ locName) {
   const app = appName(r.app);
   // A view-only agent: "<App> · <rig> · <its machine>" (a machine its primary reaches names that machine, not the primary).
   if (r.viewOnly) return [app, r.rig === KERNEL_RIG ? "" : r.rig, r.machine || locName].filter(Boolean).join(" · ");
@@ -476,7 +480,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   if (r.net) {
     const whose = r.whose === "yours" ? "yours" : r.whose === "shared" ? "shared" : r.whose ? `${r.whose}'s` : "";
     const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
-    return [app, what, r.defaultAdvisor === true ? LWORDS.defaultMark : ""].filter(Boolean).join(" · ");
+    return [app, what].filter(Boolean).join(" · ");
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
   // hosted · General team" on the card while the header read "Claude Code · General team").
