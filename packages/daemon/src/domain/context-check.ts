@@ -387,8 +387,10 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
     if (r.ok) continue;
     const teller = tellers[0]!;
     const text = teller.text ?? "";
-    // The line that names it, within the teller's checked text; its file line from the text's first line.
-    const lineInPiece = text.split("\n").findIndex((l) => l.includes(ref)) + 1;
+    // The line that runs the command, within the teller's checked text (IyK-Z: not an earlier line that only mentions the ref); its file
+    // line from the text's first line. A command the text spreads over lines falls back to the first line naming the ref.
+    const textLines = text.split("\n");
+    const lineInPiece = (textLines.findIndex((l) => l.includes(command)) + 1) || (textLines.findIndex((l) => l.includes(ref)) + 1);
     let repair: ContextRepair | undefined;
     let decide: string | undefined;
     const base = ref.split("#")[0]!;
@@ -398,8 +400,11 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
       if ("file" in src) {
         const fileText = read(src.file);
         const fixed = ref.replace(base, sameName[0]!);
+        // IyK-c: only a replacement that loads whole, its #heading included, is offered; else the person says which.
+        const loads = fixed === sameName[0] || env.resolveLibrary(fixed, /^rig context profile\b/.test(command) ? "profile" : "get").ok;
+        if (!loads) decide = `${sameName[0]} is the one file by that name in the pack, but ${fixed} doesn't load. Say which part it should load, or remove the line.`;
         const sourceLine = fileText === null ? null : teller.kind === "startup-text" ? lineInSource(fileText, ref, lineInPiece) : src.offset + lineInPiece;
-        if (fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
+        if (loads && fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
       } else decide = src.why;
     }
     if (!repair && !decide) decide = (r.candidates?.length ? `The pack has: ${r.candidates.slice(0, 8).join(", ")}. ` : "") + "Say which it should load, or remove the line.";

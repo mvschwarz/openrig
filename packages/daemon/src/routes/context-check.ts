@@ -31,6 +31,8 @@ function rigIdOf(db: Database.Database, rig: string): string | null {
 /** A seat named by its session name (dev1-impl@acme), or by its logical id within a named rig. */
 export function resolveSeatRef(db: Database.Database, seat: string, rig?: string | null): { rigId: string; logicalId: string } | null {
   // A session's stored name first: an adopted seat keeps the name it came with (my-existing-claude), which no rule derives (#5439).
+  // A rig named but not on this daemon finds nothing (IyK-i): never read as "any rig", so a same-named seat elsewhere isn't taken for it.
+  if (rig && !rigIdOf(db, rig)) return null;
   try {
     const rigId = rig ? rigIdOf(db, rig) : null;
     const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId FROM sessions s JOIN nodes n ON n.id = s.node_id
@@ -144,7 +146,7 @@ export function contextCheckRoutes(opts: { operatorToken?: string | null } = {})
     // agent is to propose it to a person (rig context repair propose).
     const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
     if (result.ok) return c.json(result);
-    const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
+    const status = result.code === "not_found" ? 404 : result.code === "write_failed" || result.code === "not_recorded" ? 500 : 409;
     return c.json({ error: result.code, message: result.message, ...(result.repair ? { repair: result.repair } : {}) }, status);
   });
 

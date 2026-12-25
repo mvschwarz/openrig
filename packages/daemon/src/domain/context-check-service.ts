@@ -155,7 +155,7 @@ export function readRepair(deps: Pick<CheckDeps, "openrigHome">, id: string): St
 
 export type ApplyResult =
   | { ok: true; repair: StoredRepair; gone: boolean; recheck: SeatCheckResult | null; takesEffect: string }
-  | { ok: false; code: "not_found" | "not_allowed" | "changed" | "line_moved" | "write_failed"; message: string; repair?: StoredRepair };
+  | { ok: false; code: "not_found" | "not_allowed" | "changed" | "line_moved" | "write_failed" | "not_recorded"; message: string; repair?: StoredRepair };
 
 /** Which files a repair may change: the seat's own guidance file outside OpenRig's blocks, and startup or block sources that
  *  aren't built into OpenRig. Never a file in OpenRig's assets, never a link, never a file outside what the seat's context names. */
@@ -193,19 +193,30 @@ function insideRewrittenBlock(ctx: SeatContext, file: string, line: number): boo
 
 /** Apply a kept repair: the person's accept is the authority; the file's hash, the allow list and the line guard it. */
 export function applyRepair(deps: CheckDeps, id: string, by: string | null = null): ApplyResult {
-  const result = applyRepairOnce(deps, id);
-  if (result.ok) {
+  const { changed, ...result } = applyRepairOnce(deps, id);
+  if (!result.ok) return result;
+  const record = { ...result.repair, refused: undefined, applied: result.repair.applied ?? { at: (deps.now?.() ?? new Date()).toISOString(), by, gone: result.gone } };
+  try {
+    fs.writeFileSync(nodePath.join(repairsDir(deps.openrigHome), `${id}.json`), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  } catch (e) {
+    // Undo finds a change by its applied record (IyK-P): an apply whose record can't be kept would report a change that undo then calls
+    // never applied. So the change this call made is taken back, and the answer says nothing changed.
+    const why = (e as Error).message;
+    if (!changed) return { ok: false, code: "not_recorded", message: `The change was already in ${result.repair.file}, but its record couldn't be kept (${why}), so undo can't find it.`, repair: result.repair };
+    let back: string | null = "the line isn't the one this repair wrote";
     try {
-      const file = nodePath.join(repairsDir(deps.openrigHome), `${id}.json`);
-      const record = { ...result.repair, refused: undefined, applied: result.repair.applied ?? { at: (deps.now?.() ?? new Date()).toISOString(), by, gone: result.gone } };
-      fs.writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-      result.repair = record;
-    } catch { /* the change is made; only its record of being applied isn't kept */ }
+      const lines = fs.readFileSync(result.repair.file, "utf8").split("\n");
+      if (lines[result.repair.line - 1] === result.repair.after) { lines[result.repair.line - 1] = result.repair.before; back = writeLines(result.repair.file, lines); }
+    } catch (r) { back = (r as Error).message; }
+    return { ok: false, code: "not_recorded", repair: result.repair, message: back === null
+      ? `This repair's record couldn't be kept (${why}), so its change was taken back. Nothing changed.`
+      : `This repair's record couldn't be kept (${why}), and its change couldn't be taken back (${back}): line ${result.repair.line} of ${result.repair.file} has the repaired text.` };
   }
-  return result;
+  return { ...result, repair: record };
 }
 
-function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult {
+/** changed: this call wrote the file (not only found the change already there). */
+function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult & { changed?: boolean } {
   const repair = readRepair(deps, id);
   if (!repair) return { ok: false, code: "not_found", message: "That repair isn't kept on this machine. Run the check again for a current one." };
   const ctx = readSeatContext(deps.db, repair.rigId, repair.logicalId, { ...(deps.home ? { home: deps.home } : {}), ...(deps.assetsRoot ? { assetsRoot: deps.assetsRoot } : {}) });
@@ -228,7 +239,7 @@ function applyRepairOnce(deps: CheckDeps, id: string): ApplyResult {
   const failed = writeLines(repair.file, lines);
   if (failed) return { ok: false, code: "write_failed", message: `${repair.file} can't be written: ${failed}`, repair };
   const recheck = checkSeat(deps, repair.rigId, repair.logicalId);
-  return { ok: true, repair, gone: !stillThere(recheck, repair), recheck, takesEffect: takesEffect(ctx, repair.file) };
+  return { ok: true, repair, gone: !stillThere(recheck, repair), recheck, takesEffect: takesEffect(ctx, repair.file), changed: true };
 }
 
 /** Write `lines` to `file` in one step (a temporary file beside it, then a rename), keeping its mode. */

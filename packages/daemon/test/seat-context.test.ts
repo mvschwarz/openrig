@@ -219,6 +219,22 @@ describe("buildSeatContext", () => {
     expect(note("Big")).toBe(false);
     expect(note("Small")).toBe(true);
   });
+
+  it("stops the fold at an empty or unreadable file, as a start does: it and every file after it are typed after the first input (IyK-g)", () => {
+    const f = fixture();
+    const identity = { type: "send_text", value: "OpenRig session identity:\n- rig: acme", phase: "after_files", appliesOn: ["fresh_start", "restore"], idempotent: true, builtin: "session_identity" } as const;
+    const one = path.join(f.root, "one.md"), empty = path.join(f.root, "empty.md"), gone = path.join(f.root, "gone.md"), last = path.join(f.root, "last.md");
+    fs.writeFileSync(one, "# One\nfirst"); fs.writeFileSync(empty, ""); fs.writeFileSync(last, "# Last\nshort");
+    const typed = (p: string) => ({ path: path.basename(p), absolutePath: p, ownerRoot: f.root, deliveryHint: "send_text" as const, required: true, appliesOn: ["fresh_start" as const] });
+    const build = (files: string[]) => buildSeatContext({ rigId: "r1", rigName: "acme", logicalId: "dev1.impl", session: null, runtime: "claude-code", cwd: f.cwd,
+      launchedAt: "2026-12-24T08:30:57.000Z", guidanceFile: f.guidanceFile, startupActions: [identity], projectionEntries: [], seatSkills: [], assetsRoot: f.assets, home: f.home, changedAt: () => null,
+      startupFiles: files.map(typed) });
+    const after = (ctx: ReturnType<typeof build>, file: string) => ctx.pieces.find((p) => p.file === file)!.notes.some((n) => n.startsWith("Typed after the first input"));
+    for (const stop of [empty, gone]) {
+      const ctx = build([one, stop, last]);
+      expect([after(ctx, one), after(ctx, stop), after(ctx, last)]).toEqual([false, true, true]);
+    }
+  });
 });
 
 describe("lastStartedAt", () => {

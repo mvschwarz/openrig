@@ -130,6 +130,10 @@ describe("/api/context", () => {
       const res = await app.request("/api/context/check", { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
       expect(res.status, JSON.stringify(body)).toBe(200);
     }
+    // A rig that isn't on this daemon is a 404, never "any rig": a same-named seat elsewhere isn't checked in its place (IyK-i).
+    const elsewhere = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope", seat: "my-existing-claude" }), headers: { "content-type": "application/json" } });
+    expect(elsewhere.status).toBe(404);
+    expect((await app.request("/api/context/seat?seat=my-existing-claude&rig=nope")).status).toBe(404);
     expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
     expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
   });

@@ -527,6 +527,8 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
     // The first file goes into the first input whatever its size, as the orchestrator takes it (#5439); a later one that doesn't fit
     // is typed after it, with every file after that.
     if (!typedAfter && content !== null && laterFile && used + bytes + 2 > TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES) typedAfter = true;
+    // An empty or unreadable file stops the fold too, as the orchestrator's does (IyK-g): it and every file after it are typed after.
+    if (!typedAfter && (content === null || content.length === 0)) typedAfter = true;
     if (typedAfter) pNotes.push("Typed after the first input, as its own message (the first input was full).");
     used += bytes + 2;
     laterFile = true;

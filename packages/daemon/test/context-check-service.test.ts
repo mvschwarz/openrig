@@ -90,6 +90,21 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
   });
 
+  it("an apply whose record can't be kept takes its change back and says so, so a later undo isn't told it was never applied (IyK-P)", () => {
+    const inRig = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!;
+    const before = fs.readFileSync(culture, "utf8");
+    const record = path.join(repairsDir(deps().openrigHome), `${inRig.repair!.id}.json`);
+    fs.chmodSync(record, 0o400);
+    try {
+      const applied = applyRepair(deps(), inRig.repair!.id);
+      expect(applied).toMatchObject({ ok: false, code: "not_recorded", message: expect.stringContaining("taken back") });
+      expect(fs.readFileSync(culture, "utf8")).toBe(before);
+    } finally { fs.chmodSync(record, 0o600); }
+    // With its record writable again, the same repair applies, and its undo finds it.
+    expect(applyRepair(deps(), inRig.repair!.id).ok).toBe(true);
+    expect(undoRepair(deps(), inRig.repair!.id).ok).toBe(true);
+  });
+
   it("says the gap is still there when the file it points to went away after the check", () => {
     const inSeat = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!;
     fs.renameSync(path.join(home, "notes", "archive", "today.md"), path.join(home, "notes", "archive", "today.old"));

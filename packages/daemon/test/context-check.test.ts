@@ -246,6 +246,27 @@ describe("checkSeatContext", () => {
     expect(f.at).toEqual({ file: s.guidanceFile, line: f.repair!.line });
   });
 
+  it("offers a replacement only when the whole replacement loads, its #heading included (IyK-c)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md#setup");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = (headingThere: boolean) => s.env({ resolveLibrary: (ref) => ref === "team/new/guide.md#setup" ? (headingThere ? { ok: true } : { ok: false, message: "no heading 'setup' in it." })
+      : ref.startsWith("team/old/") ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    expect(checkSeatContext(buildSeatContext(kept), env(true)).findings.find((x) => x.kind === "context-ref")!.repair?.after).toBe("First run rig context get team/new/guide.md#setup");
+    const f = checkSeatContext(buildSeatContext(kept), env(false)).findings.find((x) => x.kind === "context-ref")!;
+    expect(f.repair).toBeUndefined();
+    expect(f.decide).toContain("team/new/guide.md");
+  });
+
+  it("repairs the line that runs the command, not an earlier line that only mentions the ref (IyK-Z)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nThe guide (team/old/guide.md) moved.\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/old/guide.md" ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    expect(lines[f.repair!.line - 1]).toBe("First run rig context get team/old/guide.md");
+    expect(f.at).toEqual({ file: s.guidanceFile, line: f.repair!.line });
+  });
+
   it("says a path from another machine is a note, and a typo in this machine's tree is a gap", () => {
     const s = seat(({ home }) => `# dev1-impl\nOn the Mac: /Users/someone/code/x.md\nHere: ${home}/wrok/notes.md`);
     const f = checkSeatContext(buildSeatContext(s.input), s.env()).findings;
