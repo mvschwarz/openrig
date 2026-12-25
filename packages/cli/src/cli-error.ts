@@ -15,6 +15,7 @@ import { InvalidArgumentError } from "commander";
 import { DaemonHttpRefusalError, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
+import { DaemonGuardError } from "./daemon-reachability.js";
 
 /**
  * Commander option parser — a positive integer (>= 1). Rejects negative, zero,
@@ -83,6 +84,17 @@ export function printCommandError(message: string, code: string, json?: boolean,
   process.exitCode = exitCode;
 }
 
+/** A DaemonGuardError, printed as the shared daemon guard prints its refusal: under --json (the caller's, else the command
+ *  line's) one `{ ok: false, error: { code, outcome: "not_delivered", message, fact, consequence, action } }` object on
+ *  stdout; otherwise its three lines on stderr. Returns false for any other error, which the caller reports as before. */
+export function renderDaemonGuardError(e: unknown, json?: boolean, io?: { out: (l: string) => void; err: (l: string) => void }): boolean {
+  if (!(e instanceof DaemonGuardError)) return false;
+  const out = io?.out ?? ((l: string) => console.log(l)); const err = io?.err ?? ((l: string) => console.error(l));
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) out(JSON.stringify({ ok: false, error: { code: e.code, outcome: "not_delivered", message: e.guard.fact, ...e.guard } }));
+  else { err(`Error: ${e.guard.fact}`); err(`  ${e.guard.consequence}`); err(`  ${e.guard.action}`); }
+  return true;
+}
+
 /** Recursively give every command exitOverride so parse errors throw instead of exiting. */
 export function applyExitOverride(program: Command): void {
   const walk = (cmd: Command) => {
@@ -112,6 +124,7 @@ export function renderDaemonTransportError(
   e: unknown,
   io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
 ): boolean {
+  if (e instanceof DaemonGuardError) return renderDaemonGuardError(e, io.json || undefined, io);
   let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
   if (e instanceof DaemonHttpRefusalError) {
