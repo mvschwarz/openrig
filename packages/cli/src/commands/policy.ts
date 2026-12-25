@@ -26,6 +26,7 @@
 // — this surface must never bless a spec defect the daemon's own validation refuses.
 
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { parse as parseYaml } from "yaml";
 import fs from "node:fs";
 import path from "node:path";
@@ -277,8 +278,7 @@ function registerPermissionCommands(cmd: Command, getDeps: () => StatusDeps): vo
       try {
         raw = fs.readFileSync(resolvedTarget, "utf-8");
       } catch {
-        console.error(`Custom policy '${ref}' does not resolve: ${resolvedTarget} is missing or unreadable (anchored at ${anchor}). The advisory FLOOR would apply.`);
-        process.exitCode = 1;
+        printCommandError(`Custom policy '${ref}' does not resolve: ${resolvedTarget} is missing or unreadable (anchored at ${anchor}). The advisory FLOOR would apply.`, "policy_unresolved", opts.json);
         return;
       }
       const parsed = parsePolicySpec(raw);
