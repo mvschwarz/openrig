@@ -711,3 +711,19 @@ test("a send whose served row still says starting, while the agent has come up s
   const r = await post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "hello" }) });
   assert.equal(r.status, 200); assert.equal(posts.length, 1, "sent on the first try");
 });
+
+test("Core's own startup state for the node makes an up agent read as starting, also when the chat provider's roster doesn't pass it", async (t) => {
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: [{ ...AGENTS[0] }] }] }] : [200, { messages: [] }]) };
+  const fetchImpl = async (url) => {
+    const p = new URL(String(url)).pathname;
+    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-1", name: "team" }]), { status: 200 });
+    if (p === "/api/rigs/rig-1/nodes") return new Response(JSON.stringify([{ canonicalSessionName: AGENTS[0].seat, runtime: "claude-code", sessionStatus: "running", startupStatus: "pending" }]), { status: 200 });
+    return new Response("{}", { status: 404 });
+  };
+  const get = await serve(t, CFG, { boxChat: chat, fetchImpl });
+  let agents = [];
+  for (let i = 0; i < 20 && !agents.some((a) => a.about); i++) { agents = (await (await get("/api/studio/agents")).json()).agents ?? []; if (!agents.some((a) => a.about)) await new Promise((r) => setTimeout(r, 50)); }
+  const lead = agents.find((a) => a.id === AGENTS[0].seat);
+  assert.equal(lead?.about?.startupStatus, "pending", JSON.stringify(lead));
+  assert.equal(lead?.state, "starting");
+});

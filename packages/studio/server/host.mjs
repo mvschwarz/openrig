@@ -2149,7 +2149,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          // Core's own startup state for the node: an up seat whose startup is still pending reads as starting, also with a chat provider
+          // that doesn't pass startupStatus on its roster entry.
+          const starting = about.startupStatus === "pending" && ["running", "idle", "working", "waiting"].includes(a.state);
+          return { ...a, ...(starting ? { state: "starting" } : {}), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.
