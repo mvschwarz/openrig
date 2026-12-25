@@ -82,3 +82,29 @@ test("a linked machine's Advisor as the default: its row under that machine is m
   const other = buildModel({ hereName: "north-box", agents: [], others: [{ machine: { id: "shop-b", name: "Shop B", machineId: "host-9f8e7d6c" }, agents: [linkedSeat] }], net: net([ADV]), owner: true });
   assert.equal(other.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, undefined, "another machine's Advisor isn't this one");
 });
+
+// The host's lookup reads only this workspace's live bindings, by connection first (one binding holds a connection; a cached roster's
+// hub seat may since be another session's), and a linked computer's row keeps its Core machine id through the page's own reader.
+test("the own-seat lookup: an ended binding never wins over an active one for the same connection, and the connection is read before the hub seat", () => {
+  const A = { localSession: "advisor-lead@kernel", hubSeat: "advisor-lead@kernel@host-5d3c2b1a", connectionId: "con_adv", state: "active" };
+  const B = { localSession: "old-advisor@kernel", hubSeat: "old-advisor@kernel@host-5d3c2b1a", connectionId: "con_adv", state: "disconnected" };
+  const own = ownLocalOf([A, B], ["advisor-lead@kernel", "old-advisor@kernel"]);
+  assert.equal(own({ connection: "con_adv" }), "advisor-lead@kernel", "the active binding, though the ended one is listed later");
+  // A seat now bound to another session, the connection still A's: the connection decides.
+  const moved = ownLocalOf([A, { localSession: "other@kernel", hubSeat: "advisor-lead@kernel@host-5d3c2b1a", connectionId: "con_other", state: "active" }], ["advisor-lead@kernel", "other@kernel"]);
+  assert.equal(moved({ seat: "advisor-lead@kernel@host-5d3c2b1a", connection: "con_adv" }), "advisor-lead@kernel");
+  // Only ended bindings for it: still the one this workspace holds, so a reconnecting seat isn't lost.
+  assert.equal(ownLocalOf([B], ["old-advisor@kernel"])({ connection: "con_adv" }), "old-advisor@kernel");
+});
+
+test("a linked computer's Advisor as the default, through the page's machines reader: its Core machine id survives, and its row is marked", async () => {
+  const { otherMachinesAgents } = await import(`../web/places/agents/machines.mjs?case=default-advisor`);
+  const linked = { id: "advisor-lead@kernel", seat: "advisor-lead@kernel", name: "Advisor", rig: "kernel", pod: "advisor", app: "claude-code", state: "running",
+    capabilities: { conversation: true, terminal: true }, about: { activity: "idle", lastActivity: ago(30) } };
+  const ctx = { api: async (p) => p === "/api/places/machines/" ? { machines: [{ id: "shop-b", name: "Shop B", machineId: "host-5d3c2b1a", reach: "reachable" }] }
+    : { ok: true, agents: [linked], readAt: ago(1) } };
+  const others = await otherMachinesAgents(ctx, undefined);
+  assert.equal(others[0].machine.machineId, "host-5d3c2b1a");
+  const m = buildModel({ hereName: "north-box", agents: [], others, net: net([ADV]), owner: true });
+  assert.equal(m.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, true);
+});

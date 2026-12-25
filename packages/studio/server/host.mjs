@@ -753,15 +753,19 @@ export function ownHubConnections(bindings, ownSessions) {
   const own = new Set(ownSessions);
   return list.filter((b) => b && own.has(b.localSession) && typeof b.connectionId === "string" && b.connectionId).map((b) => b.connectionId.slice(0, 200));
 }
-/** This workspace's session for one of its hub seats (the network's ownDefault: { seat, connection }), by the bindings: its hub seat, else its
- *  connection (a seat the network lists under an address its binding doesn't hold). null for anything that isn't this workspace's. */
+/** This workspace's session for one of its hub seats (the network's ownDefault: { seat, connection }), by the bindings: its connection
+ *  first (one binding holds a connection, where a cached roster's hub seat may since be another session's), else its hub seat. An active
+ *  binding wins over an ended one for the same key, whatever order they're listed in; an ended one counts only when none is active. null
+ *  for anything that isn't this workspace's. */
 export function ownLocalOf(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings, own = new Set(ownSessions), bySeat = new Map(), byConn = new Map();
-  for (const b of Array.isArray(list) ? list : []) if (b && own.has(b.localSession)) {
+  const mine = (Array.isArray(list) ? list : []).filter((b) => b && own.has(b.localSession));
+  // Ended bindings first, so an active one set later takes the key.
+  for (const b of [...mine.filter((x) => x.state !== "active"), ...mine.filter((x) => x.state === "active")]) {
     if (typeof b.hubSeat === "string" && b.hubSeat) bySeat.set(b.hubSeat, b.localSession);
     if (typeof b.connectionId === "string" && b.connectionId) byConn.set(b.connectionId, b.localSession);
   }
-  return (/** @type {any} */ d) => (!d || typeof d !== "object" ? null : (typeof d.seat === "string" ? bySeat.get(d.seat) : undefined) ?? (typeof d.connection === "string" ? byConn.get(d.connection) : undefined) ?? null);
+  return (/** @type {any} */ d) => (!d || typeof d !== "object" ? null : (typeof d.connection === "string" ? byConn.get(d.connection) : undefined) ?? (typeof d.seat === "string" ? bySeat.get(d.seat) : undefined) ?? null);
 }
 export function ownHubSeats(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings;
