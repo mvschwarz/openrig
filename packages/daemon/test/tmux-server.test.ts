@@ -56,7 +56,21 @@ describe("the daemon's tmux server", () => {
   it("the stop command names the session exactly, and on native Windows by the name psmux holds it under", () => {
     setDaemonTmuxServer([]);
     // On tmux's default socket too, the stop names it, so a shell attached to another server can't act on a namesake there.
-    expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe(`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'`);
+    // I8G0c: the daemon chose tmux's standard directory at startup, so a TMUX_TMPDIR in the environment now (as CI sets one)
+    // doesn't move the path the stop names.
+    const tmpdir = process.env.TMUX_TMPDIR;
+    process.env.TMUX_TMPDIR = "/elsewhere/not-the-daemons";
+    try {
+      expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe(`tmux -S /tmp/tmux-${process.getuid!()}/default kill-session -t '=r01-dev1-impl:'`);
+      // I8G0Z: a named socket in that directory is named by its path too, not by -L, which the copying shell's TMUX_TMPDIR resolves.
+      setDaemonTmuxServer(["-L", "person"]);
+      expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe(`tmux -S /tmp/tmux-${process.getuid!()}/person kill-session -t '=r01-dev1-impl:'`);
+      setDaemonTmuxServer(["-S", "/srv/sockets/team"]);
+      expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe("tmux -S /srv/sockets/team kill-session -t '=r01-dev1-impl:'");
+      setDaemonTmuxServer([]);
+    } finally {
+      if (tmpdir === undefined) delete process.env.TMUX_TMPDIR; else process.env.TMUX_TMPDIR = tmpdir;
+    }
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     try {

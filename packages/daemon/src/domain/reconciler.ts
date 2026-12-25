@@ -154,12 +154,16 @@ export class Reconciler {
     const agentExited: NonNullable<ReconcileResult["agentExited"]> = [];
     const otherHome: NonNullable<ReconcileResult["otherHome"]> = [];
     const positive = opts?.absenceProof === "positive";
-    let table: Promise<ProcessTableRow[] | null> | null = null;
-    const processes = () => (table ??= this.readProcesses().catch(() => null));
+    // One sample of the table per reconcile: the recorded process and the pids hidden from this user (hidepid) are read from
+    // the same census, so a pid can't be hidden in one sample and absent from the other (I8G0a). Without a census reader
+    // (a test's own table), nothing is hidden.
+    let sample: Promise<ProcessTableCensus | null> | null = null;
+    const read = () => (sample ??= (this.readProcessCensus ? this.readProcessCensus()
+      : this.readProcesses().then((rows) => ({ rows, permissionHiddenPids: [] }))).catch(() => null));
+    const processes = () => read().then((c) => c?.rows ?? null);
     /** The seat's recorded process: still running, or, with `strict` (positive proof asked for, or a pending stop),
      *  unknowable because the process table couldn't be read while there was a recorded process to look for. */
-    let hidden: Promise<number[] | null> | null = null;
-    const hiddenPids = () => (hidden ??= this.readProcessCensus ? this.readProcessCensus().then((c) => c.permissionHiddenPids, () => null) : Promise.resolve([]));
+    const hiddenPids = () => read().then((c) => c?.permissionHiddenPids ?? null);
     const census = async (session: { nodeId: string; sessionName: string }, strict: boolean) => {
       let consulted = false;
       const running = await recordedProcessStillRunning(this.db, session, () => { consulted = true; return processes(); });

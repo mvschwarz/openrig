@@ -214,6 +214,17 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
     expect(status()).toBe("running");
   });
 
+  // I8G0a: the recorded process and the hidden pids come from one census. Here the table read first hides the seat's process
+  // and a later census shows it running: read separately, the seat read gone (nothing running, nothing hidden) and detached.
+  it("reads the recorded process and the hidden pids from one census, so a live seat isn't detached between two samples", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await new Reconciler({ db, sessionRegistry, eventBus, tmuxAdapter: tmux,
+      readProcesses: afterReboot, readProcessCensus: async () => ({ rows: await stillRunning(), permissionHiddenPids: [] }) } as never)
+      .reconcile(rigId, { home: path.join(homes, "b") });
+    expect(result).toMatchObject({ detached: 0 });
+    expect(status()).toBe("running");
+  });
+
   it.each([
     ["this home's", (b: string) => b],
     ["this home's, spelled through a symlink", (b: string) => { const link = `${b}-link`; if (process.platform !== "win32") fs.symlinkSync(b, link); return process.platform === "win32" ? b : link; }],
