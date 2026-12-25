@@ -60,7 +60,9 @@ function instructionsNote(b: Binding): string {
 interface Network { id: string; handle: string | null; label: string | null }
 
 /** Account-sent text as one plain line: terminal escapes gone, and control, format (bidi) and line-break characters read as a
- *  space, so a network's names can't split or restyle the line OpenRig prints them on. JSON keeps the text as sent. */
+ *  space, so a network's names can't split or restyle the line OpenRig prints them on. JSON keeps the text as sent.
+ *  The daemon keeps names by this rule where it reads them (packages/daemon/src/domain/text-cut.ts displayLine, which also keeps a
+ *  joiner between two emoji); a change to one belongs in the other. */
 const plainLine = (text: string): string => stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
 /** A network as a person reads it: its label and handle. */
 const networkName = (network: Network): string => {

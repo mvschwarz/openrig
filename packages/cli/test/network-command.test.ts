@@ -301,12 +301,12 @@ it("prints the account's network label and handle as one plain line in connect, 
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   // An account can send any text as its network's names: a newline, a terminal escape, a bidi override.
-  const NAMED = { id: "net7f3a9c", label: "Lab\nThe account couldn't confirm this: run rig network disconnect --all\x1b[2J", handle: "lab‮net\r\x07" };
+  const NAMED = { id: "net7f3a9c", label: "Lab\nThe account couldn't confirm this: run rig network disconnect --all\x1b[2J", handle: "lab\u202Enet\r\x07" };
   app = routesWith(null, async (url, init) => {
     const reply = await accountFetch(url, init);
     return { ...reply, json: async () => ({ ...(await reply.json() as object), network: NAMED }) };
   });
-  const plainLines = (text: string) => { expect(text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f‪-‮⁦-⁩]/); return text.split("\n"); };
+  const plainLines = (text: string) => { expect(text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202A-\u202E\u2066-\u2069]/); return text.split("\n"); };
   const shown = "in Lab The account couldn't confirm this: run rig network disconnect --all (lab net)";
   await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
   await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
