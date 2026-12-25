@@ -494,7 +494,7 @@ nodesRoutes.post("/launch-subset", async (c) => {
   }
   const result = body.plan === true
     ? restoreOrchestrator.planNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, nonTargetMode: body.nonTargetMode })
-    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, ...(await resumeLaunchOpts(c)) });
+    : await restoreOrchestrator.launchNodeSubset(rigId, seats, { holdReason: body.holdReason, snapshotId: body.snapshotId, namedSeats: true, ...(await resumeLaunchOpts(c)) });
   if (!result.ok) {
     return c.json({ ...result, ...ambiguity }, narrowLaunchErrorStatus(result.code));
   }
