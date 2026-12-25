@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
+import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { observeClaudePermission } from "../src/domain/permission-drift.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
@@ -966,6 +967,105 @@ describe("ClaudeResumeAdapter", () => {
       // The process the identity check proved is the launch's record of what it started (#1077).
       expect(result).toEqual({ ok: true, appliedLaunch: CLAUDE_FLOOR_EFFECT, launchedProcess: { pid: 1235, startedAt: "Sat Jan  1 12:00:00 2000" } });
     });
+
+    // The resume passes its frozen launch on Windows only (process.platform), so these run as on a Windows host.
+    const onWindows = async (body: () => Promise<void>) => {
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      try { await body(); } finally { Object.defineProperty(process, "platform", platform); }
+    };
+    it.each(["other executable", "selected script"])("keeps the frozen launch behind bash (%s)", mode => onWindows(async () => {
+      const script = mode === "selected script" ? "C:\\chosen\\cli.js" : undefined;
+      const executable = script ? "C:\\bin\\node.exe" : "C:\\chosen\\claude.exe";
+      const actual = script ? executable : "C:\\other\\claude.exe";
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "bash",
+        capturePaneContent: async () => script ? "" : "Restored conversation\n❯\n⏵⏵ bypass permissions on" });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: path.win32.basename(actual), executablePath: actual,
+            command: [actual, script, "--resume", "resume-id"].filter(Boolean).join(" "), startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockResolvedValue([10, 11]);
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject(script ? { ok: true, launchedProcess: { pid: 11 } } : { ok: false, code: "attention_required" });
+      } finally { consoleRead.mockRestore(); }
+    }));
+
+    // Red when the resume keeps asking a console that took 15 s to fail: its ready-screen check, then its shell check.
+    it("asks a slow failing console once", () => onWindows(async () => {
+      const node = "C:\\bin\\node.exe", script = "C:\\chosen\\cli.js";
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "bash",
+        capturePaneContent: async () => "Restored conversation\n❯\n⏵⏵ bypass permissions on" });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable: node, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: "node.exe", executablePath: node,
+            command: `${node} ${script} --resume resume-id`, startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      let clock = Date.now();
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject({ ok: false, code: "attention_required" });
+        expect(consoleRead).toHaveBeenCalledTimes(1);
+      } finally { consoleRead.mockRestore(); now.mockRestore(); }
+    }));
+
+    // Red when a console that couldn't be read is taken for another conversation's Claude: the operator then gets the
+    // generic report instead of the sign-in guidance, as for any pane whose Claude can't be identified.
+    it("gives the sign-in guidance when the console can't be read behind a tool label", () => onWindows(async () => {
+      const exe = "C:\\bin\\claude.exe";
+      const screen = fs.readFileSync(new URL("./fixtures/claude-login-resume-2.1.330.txt", import.meta.url), "utf8");
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => "git", capturePaneContent: async () => screen });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: "claude.exe", executablePath: exe,
+            command: `${exe} --permission-mode acceptEdits --resume retained-history --name worker`, startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      let clock = Date.now();
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+      try {
+        const result = await adapter.resume("worker", "claude_id", "retained-history", "/repo");
+        expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringMatching(/^The resumed Claude conversation's latest reply is Claude's login refusal /) });
+        expect(consoleRead).toHaveBeenCalled();
+      } finally { consoleRead.mockRestore(); now.mockRestore(); }
+    }));
+
+    // The login refusal's check of the launch's own Claude uses the launch's selected executable and script, as the
+    // resume's other checks do. Red when it doesn't: a Claude the launch didn't start, naming this conversation, gets the
+    // sign-in guidance, and a Node launch's own script is never checked on the pane's console.
+    it.each([
+      ["another executable naming this conversation", "claude", "C:\\chosen\\claude.exe", undefined, "C:\\other\\claude.exe",
+        /^Claude resume could not be verified; launch retained: /, false],
+      ["the launch's own Node and script behind a tool label", "git", "C:\\bin\\node.exe", "C:\\chosen\\cli.js", "C:\\bin\\node.exe",
+        /^The resumed Claude conversation's latest reply is Claude's login refusal /, true],
+    ] as const)("answers a login refusal with %s by the launch's selection", (_case, label, executable, script, actual, message, readsConsole) => onWindows(async () => {
+      const screen = fs.readFileSync(new URL("./fixtures/claude-login-resume-2.1.330.txt", import.meta.url), "utf8");
+      const tmux = mockTmux({ getPanePid: async () => 10, getPaneCommand: async () => label, capturePaneContent: async () => screen });
+      tmux.sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+      const prepare = async () => ({ executable, selectedScript: script, command: () => "launch", assertCurrent: () => {} });
+      const adapter = new ClaudeResumeAdapter(tmux, { pollMs: 0, maxWaitMs: 0, claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch,
+        listProcesses: () => [
+          { platform: "win32", pid: 10, ppid: 1, command: "bash", startedAt: "2026-01-01T00:00:00Z" },
+          { platform: "win32", pid: 11, ppid: 10, executableName: path.win32.basename(actual), executablePath: actual,
+            command: [actual, script, "--resume", "resume-id"].filter(Boolean).join(" "), startedAt: "2026-01-01T00:00:01Z" },
+        ] });
+      const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockResolvedValue([10, 11]);
+      try {
+        const result = await adapter.resume("seat@rig", "claude_id", "resume-id", "/repo", "floor", undefined, "acceptEdits", "node");
+        expect(result).toMatchObject({ ok: false, code: "attention_required", message: expect.stringMatching(message) });
+        if (readsConsole) expect(consoleRead).toHaveBeenCalledWith(10);
+      } finally { consoleRead.mockRestore(); }
+    }));
 
     // #2508: a classic resume whose launch subshell didn't exec Claude (an rc alias or function, or a launch whose
     // environment correction fell back) leaves the shell as the pane's label. Before Claude's prompt shows, a proven

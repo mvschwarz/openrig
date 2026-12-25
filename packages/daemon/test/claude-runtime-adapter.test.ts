@@ -14,6 +14,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { resolveReadinessTimeoutMs } from "../src/domain/readiness-timeout.js";
 import { claudeCommandSessionToken } from "../src/domain/native-process-lineage.js";
+import * as windowsFacts from "../src/domain/windows-process-facts.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInMessage } from "../src/domain/native-resume-probe.js";
 import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
@@ -2031,6 +2032,82 @@ describe("Claude Code runtime adapter", () => {
       const otherClaude = { ...claude, command: "claude --permission-mode acceptEdits --resume some-other-session --name other" };
       const booting = [{ ...pane, tpgid: 11 }, launchScript];
 
+      // "slow" turns red when a resume keeps asking a console that takes 15 s to fail.
+      it.each(["unavailable", "timeout", "slow", "one good read"])(
+        "keeps a slow Windows resume behind a child's label when the console read fails (%s)", async failure => {
+        const executablePath = "C:\\bin\\claude.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("git");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        if (failure !== "unavailable") vi.mocked(tmux.capturePaneContent).mockResolvedValue("Restored conversation\n❯\n  ⏵⏵ bypass permissions on");
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [
+            { pid: pane.pid, ppid: 1, command: "pwsh.exe", platform: "win32", startedAt: "2026-01-01T00:00:00Z" },
+            { pid: claude.pid, ppid: pane.pid, platform: "win32", executablePath, executableName: "claude.exe",
+              command: executablePath + " --resume abc-123", startedAt: "2026-01-01T00:00:01Z" },
+          ] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        let goodReads = failure === "one good read" ? 1 : 0;
+        const occupant = vi.spyOn(adapter as unknown as { paneOccupant: (...args: unknown[]) => Promise<string> }, "paneOccupant");
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => {
+          if (failure === "timeout") throw new Error("console timed out");
+          if (failure === "slow") clock += 15_000;
+          // The one good read shows this launch's own Claude under its drawn screen, as the quick window ends.
+          return occupant.mock.calls.length > 0 && goodReads-- > 0 ? [pane.pid, claude.pid] : null;
+        });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false, recovery: "attention_required" });
+          expect(tmux.capturePaneContent).toHaveBeenCalledTimes(31);
+          expect(consoleRead).toHaveBeenCalledWith(pane.pid);
+          if (failure === "slow") expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
+      // Red when the check for a return to the shell keeps asking a console that took 15 s to fail.
+      it("asks a slow failing console once while it checks for a return to a Windows shell", async () => {
+        const shellPath = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("pwsh");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [{ pid: pane.pid, ppid: 1, platform: "win32", executablePath: shellPath, executableName: "pwsh.exe",
+            command: `"${shellPath}" -NoLogo`, startedAt: "2026-01-01T00:00:00Z" }] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false, recovery: "attention_required" });
+          expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
+      // Red when the resume wait's Codex checks ask a console that took 15 s to fail again.
+      it("asks a slow failing console once while it checks for a Codex under a Windows shell", async () => {
+        const shellPath = "C:\\Program Files\\PowerShell\\7\\pwsh.exe", codexPath = "C:\\bin\\codex.exe";
+        const tmux = Object.assign(mockTmux(), { isNativeWindows: true });
+        vi.mocked(tmux.getPaneCommand).mockResolvedValue("pwsh");
+        vi.mocked(tmux.getPanePid).mockResolvedValue(pane.pid);
+        vi.mocked(tmux.listPanes).mockResolvedValue([{ id: "%1" }] as never);
+        const adapter = new ClaudeCodeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, readinessTimeoutMs: WAIT_MS,
+          listProcesses: () => [{ pid: pane.pid, ppid: 1, platform: "win32", executablePath: shellPath, executableName: "pwsh.exe",
+            command: `"${shellPath}" -NoLogo`, startedAt: "2026-01-01T00:00:00Z" },
+          { pid: 13, ppid: pane.pid, platform: "win32", executablePath: codexPath, executableName: "codex.exe",
+            command: `"${codexPath}" resume some-codex-session`, startedAt: "2026-01-01T00:00:01Z" }] });
+        let clock = Date.now();
+        const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+        const consoleRead = vi.spyOn(windowsFacts, "readWindowsConsoleProcesses").mockImplementation(async () => { clock += 15_000; return null; });
+        try {
+          const result = await adapter.launchHarness({ ...makeBinding(), tmuxPane: "%1" }, { name: "dev-impl@test-rig", resumeToken: "abc-123" });
+          expect(result).toMatchObject({ ok: false });
+          expect(consoleRead).toHaveBeenCalledTimes(1);
+        } finally { consoleRead.mockRestore(); now.mockRestore(); }
+      });
+
       it("a stable Codex under the shell is not waited for", async () => {
         const { result, reads } = await run({ rows: () => [...booting, codex] });
         expect(result).toEqual(timedOut);
@@ -2126,6 +2203,18 @@ describe("Claude Code runtime adapter", () => {
           expect(driven.result).toEqual(plain.result);
           expect(driven.reads).toBe(plain.reads);
           expect(driven.tmux.sendKeys).toHaveBeenCalledTimes(1);
+        });
+
+        // The occupant check can take seconds (a Windows console read, up to 15 s). Red when the key comes from the screen read
+        // before it: here Enter, sent to a prompt whose focus has moved to "No, exit".
+        it("takes no key from a screen that changed while the occupant was checked", async () => {
+          const onNo = "Accessing workspace:\n/fixture\n  1. Yes, I trust this folder\n❯ 2. No, exit";
+          let moved = false;
+          const { result, tmux } = await run({ autoDrive: true, rows: (read) => { if (read === 21) moved = true; return occupied; },
+            screen: (read) => (read < 20 ? "" : !moved ? trust : read < 25 ? onNo : tui) });
+          expect(result).toMatchObject({ ok: true });
+          // After the launch command's own Enter: only the fresh screen's Down.
+          expect((tmux.sendKeys as ReturnType<typeof vi.fn>).mock.calls.slice(1).map(call => call[1][0])).toEqual(["Down"]);
         });
 
         it("in the quick window is answered as before, whoever holds the pane", async () => {
