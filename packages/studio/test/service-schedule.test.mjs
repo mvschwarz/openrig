@@ -38,28 +38,51 @@ test("a duty in the template's pipe form (duty | trigger | its reminder's id | o
   assert.deepEqual(dutyLines(spec), { duties: [{ words: "Daily digest", jobId: ID1 }, { words: "Weekly report", jobId: null }], more: 0 });
 });
 
+test("the clock follows Core's own rule: anchored on the last evaluation, on the scan cadence when set, and a wake window paces it", () => {
+  const t = Date.parse("2026-12-25T12:00:00.000Z");
+  // A daily run due at 09:00 that was delivered on retry at 11:00: Core keeps 09:00 in lastEvaluationAt and schedules 09:00 tomorrow.
+  const retried = { state: "active", intervalSeconds: 86_400, lastEvaluationAt: "2026-12-25T09:00:00.000Z", lastFireAt: "2026-12-25T11:00:00.000Z", registeredAt: "2026-12-20T09:00:00.000Z" };
+  assert.equal(clockOf(retried, t).next, "2026-12-26T09:00:00.000Z");
+  // A scan interval is the cadence Core evaluates on.
+  const scanned = { ...retried, scanIntervalSeconds: 3_600, lastEvaluationAt: "2026-12-25T11:30:00.000Z" };
+  assert.deepEqual([clockOf(scanned, t).every, clockOf(scanned, t).next], ["Hourly", "2026-12-25T12:30:00.000Z"]);
+  // The epoch is Core's wake-now marker: due now, not 1970.
+  assert.deepEqual([clockOf({ ...retried, lastEvaluationAt: "1970-01-01T00:00:00.000Z" }, t).state, clockOf({ ...retried, lastEvaluationAt: "1970-01-01T00:00:00.000Z" }, t).next], ["on-schedule", new Date(t).toISOString()]);
+  // An active-wake window can skip a send, so no time is promised.
+  assert.deepEqual(clockOf({ ...retried, activeWakeIntervalSeconds: 21_600 }, t), { every: "Daily", next: null, state: "paced", pacedBy: "every 6 hours" });
+});
+
+test("an underscore inside a duty's name stays; Markdown marks go", () => {
+  assert.equal(dutyLines(`## Standing duties\n- Run backup_check weekly (watchdog ${ID1})\n- **Rotate** _old_ \`keys\`\n`).duties.map((d) => d.words).join(" / "), "Run backup_check weekly / Rotate old keys");
+});
+
+test("a SPEC.md that couldn't be read leaves the schedule unknown, never an empty list", async () => {
+  _resetDuties();
+  assert.deepEqual(await dutiesOf(null, async () => ({ status: 200 })), { list: [], more: 0, unread: true });
+});
+
 test("how often, in words", () => {
   assert.deepEqual([86_400, 604_800, 172_800, 3_600, 21_600, 1_800, 0].map(everyWords), ["Daily", "Weekly", "Every 2 days", "Hourly", "Every 6 hours", "Every 30 minutes", "Repeating"]);
 });
 
 test("a duty's clock: next is the last reminder plus the interval; late only past a grace; a stopped job says so", () => {
   const t = Date.parse("2026-12-25T09:00:00.000Z");
-  const job = { state: "active", intervalSeconds: 86_400, lastFireAt: "2026-12-25T08:00:00.000Z", registeredAt: "2026-12-20T08:00:00.000Z" };
+  const job = { state: "active", intervalSeconds: 86_400, lastEvaluationAt: "2026-12-25T08:00:00.000Z", lastFireAt: "2026-12-25T08:00:00.000Z", registeredAt: "2026-12-20T08:00:00.000Z" };
   assert.deepEqual(clockOf(job, t), { every: "Daily", next: "2026-12-26T08:00:00.000Z", state: "on-schedule" });
   // Before its first reminder: from the registration.
-  assert.equal(clockOf({ ...job, lastFireAt: null, registeredAt: "2026-12-25T08:30:00.000Z" }, t).next, "2026-12-26T08:30:00.000Z");
+  assert.equal(clockOf({ ...job, lastEvaluationAt: null, lastFireAt: null, registeredAt: "2026-12-25T08:30:00.000Z" }, t).next, "2026-12-26T08:30:00.000Z");
   // A daily clock's grace is 5% of a day (72 minutes): an hour past next is still on schedule, two hours is late.
   const due = Date.parse("2026-12-26T08:00:00.000Z");
   assert.equal(clockOf(job, due + 3_600_000).state, "on-schedule");
   assert.deepEqual(clockOf(job, due + 7_200_000), { every: "Daily", next: "2026-12-26T08:00:00.000Z", state: "late", lateSince: "2026-12-26T08:00:00.000Z" });
   // A short clock's grace is at least 10 minutes.
-  const quick = { ...job, intervalSeconds: 300, lastFireAt: "2026-12-25T09:00:00.000Z" };
+  const quick = { ...job, intervalSeconds: 300, lastEvaluationAt: "2026-12-25T09:00:00.000Z" };
   assert.equal(clockOf(quick, Date.parse("2026-12-25T09:14:00.000Z")).state, "on-schedule");
   assert.equal(clockOf(quick, Date.parse("2026-12-25T09:16:00.000Z")).state, "late");
   assert.deepEqual(clockOf({ ...job, state: "stopped" }, t), { every: "Daily", next: null, state: "stopped" });
   assert.equal(clockOf({ ...job, state: "terminal" }, t).state, "stopped", "an ended job is stopped too");
   // Times or an interval it can't read: unknown, never on schedule.
-  for (const odd of [{ lastFireAt: "not a time", registeredAt: null }, { intervalSeconds: 0 }, { intervalSeconds: "x" }])
+  for (const odd of [{ lastEvaluationAt: "not a time", registeredAt: null }, { intervalSeconds: 0 }, { intervalSeconds: "x" }])
     assert.deepEqual([clockOf({ ...job, ...odd }, t).state, clockOf({ ...job, ...odd }, t).next], ["unknown", null], JSON.stringify(odd));
 });
 
@@ -69,7 +92,7 @@ test("duties read Core's jobs once each, kept a minute; a missing job and an unr
   let clock = Date.parse("2026-12-25T09:00:00.000Z");
   const daemon = async (p) => {
     asked.push(p);
-    if (p.endsWith(ID1)) return { status: 200, body: { jobId: ID1, state: "active", intervalSeconds: 604_800, lastFireAt: "2026-12-21T04:00:00.000Z" } };
+    if (p.endsWith(ID1)) return { status: 200, body: { jobId: ID1, state: "active", intervalSeconds: 604_800, lastEvaluationAt: "2026-12-21T04:00:00.000Z", lastFireAt: "2026-12-21T04:00:00.000Z" } };
     if (p.endsWith(ID2)) return { status: 404, body: { error: "job_not_found" } };
     return { status: 503 };
   };
@@ -86,6 +109,19 @@ test("duties read Core's jobs once each, kept a minute; a missing job and an unr
   assert.equal(asked.length, 3, "kept for a minute");
   await dutiesOf(SPEC, daemon, { now: () => clock + 61_000 });
   assert.equal(asked.length, 6, "read again after it");
+});
+
+test("two pages asking at once share one read of each reminder", async () => {
+  _resetDuties();
+  let calls = 0, release;
+  const gate = new Promise((ok) => { release = ok; });
+  const daemon = async () => { calls++; await gate; return { status: 200, body: { jobId: ID1, state: "active", intervalSeconds: 86_400, lastEvaluationAt: "2026-12-25T08:00:00.000Z" } }; };
+  const spec = `## Standing duties\n- Check (watchdog ${ID1})\n`;
+  const both = Promise.all([dutiesOf(spec, daemon), dutiesOf(spec, daemon)]);
+  release();
+  const [a, b] = await both;
+  assert.equal(calls, 1);
+  assert.equal(a.list[0].state, b.list[0].state);
 });
 
 test("handled overnight: the agents' finished work in the last day, beside what waits on the person", () => {

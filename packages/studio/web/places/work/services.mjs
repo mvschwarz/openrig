@@ -118,7 +118,10 @@ export const SCHEDULE_WORDS = Object.freeze({
   head: "Schedule",
   duty: (every) => `${every} duty`.toUpperCase(),
   next: (when) => `next ${when}`,
-  state: { "on-schedule": "On schedule", late: "Late", stopped: "Stopped", missing: "Reminder not found", unknown: "Its schedule couldn't be read", unnamed: "No reminder named on its line" },
+  state: { "on-schedule": "On schedule", late: "Late", stopped: "Stopped", missing: "Reminder not found", unknown: "Its schedule couldn't be read", unnamed: "No reminder named on its line", paced: "Paced by its wake window" },
+  pacedBy: (w) => `at most ${w}`,
+  specUnread: "Its schedule couldn't be read: Studio couldn't read this service's SPEC.md.",
+  handledUnknown: "What it handled in the last day couldn't be counted: the work couldn't be read completely.",
   more: (n) => `${n} more ${n === 1 ? "duty isn't" : "duties aren't"} shown here.`,
   elsewhere: (machine) => `This service's schedule shows in ${machine}'s Studio.`,
   lateSince: (when) => `due ${when}`,
@@ -129,18 +132,20 @@ export const SCHEDULE_WORDS = Object.freeze({
 /** The service's schedule: each standing duty's clock (its reminder's), then what it handled in the last day. Exported for the tests. */
 export function scheduleHtml(s, now = Date.now()) {
   const duties = Array.isArray(s?.duties) ? s.duties : null;
-  if (!duties && !s?.handled) return "";
+  if (!duties && !s?.handled && !s?.scheduleUnread && !s?.handledUnknown && !s?.scheduleOn) return "";
   const chip = (/** @type {any} */ d) => d.state === "on-schedule" ? "ok" : d.state === "late" || d.state === "missing" ? "bad" : "";
   const row = (/** @type {any} */ d) => html`<div class="wduty" data-duty-state=${d.known ? d.state : "unknown"}><span class="sub">${SCHEDULE_WORDS.duty(d.every ?? "Standing")}</span>
     <b style="font-weight:500">${d.words}</b>${d.known === false ? html`<span class="sub">${SCHEDULE_WORDS.unread}</span>`
       : html`${d.next && d.state === "on-schedule" ? html` <span class="sub">${SCHEDULE_WORDS.next(nextWords(d.next, now))}</span>` : ""}${
-        d.state === "late" ? html` <span class="sub">${SCHEDULE_WORDS.lateSince(nextWords(d.lateSince, now))}</span>` : ""} <span class="chip ${chip(d)}">${SCHEDULE_WORDS.state[d.state] ?? d.state}</span>`}</div>`;
-  // "No reminder named" when no duty names one; a list where at least one does.
+        d.state === "late" ? html` <span class="sub">${SCHEDULE_WORDS.lateSince(nextWords(d.lateSince, now))}</span>` : ""}${
+        d.state === "paced" && d.pacedBy ? html` <span class="sub">${SCHEDULE_WORDS.pacedBy(d.pacedBy)}</span>` : ""} <span class="chip ${chip(d)}">${SCHEDULE_WORDS.state[d.state] ?? d.state}</span>`}</div>`;
+  // Every duty is listed (or counted past the first twelve), named or not; the setup note is added when none shown names a reminder.
   const named = duties?.some((d) => d.state !== "unnamed");
   return html`<h3 class="h3s">${SCHEDULE_WORDS.head}</h3>${s.scheduleOn ? html`<p class="sub">${SCHEDULE_WORDS.elsewhere(s.scheduleOn)}</p>`
-      : named ? html`<div class="wduties">${duties.map(row)}</div>${s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}`
-      : duties ? html`<p class="sub">${SCHEDULE_WORDS.none}</p>` : ""}${
-    s.handled ? html`<p class="sub" data-handled>${SCHEDULE_WORDS.handled(s.handled)}</p>` : ""}`;
+      : s.scheduleUnread ? html`<p class="sub" role="note">${SCHEDULE_WORDS.specUnread}</p>`
+      : duties ? html`${duties.length ? html`<div class="wduties">${duties.map(row)}</div>` : ""}${
+        s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}${!named ? html`<p class="sub">${SCHEDULE_WORDS.none}</p>` : ""}` : ""}${
+    s.handled ? html`<p class="sub" data-handled>${SCHEDULE_WORDS.handled(s.handled)}</p>` : s.handledUnknown ? html`<p class="sub" role="note">${SCHEDULE_WORDS.handledUnknown}</p>` : ""}`;
 }
 
 /** A service's health view. `plan`: the mission plan (its `service` and `slices`). */

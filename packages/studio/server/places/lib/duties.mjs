@@ -23,7 +23,8 @@ export function dutyLines(spec) {
     // The duty's own words: in the template's pipe form (duty | trigger | its reminder's id | where its output goes) its first field;
     // else the line without its list mark, the id and what only pointed at it ("watchdog", "reminder", "id").
     const bare = l.replace(/^\s*(?:[-*]|\d+\.)\s+/, ""), first = bare.split(/\s+\|\s+/)[0];
-    const words = (m ? first.replace(m[0], "") : first).replace(/[`*_]/g, "")
+    // Markdown marks only: backticks and asterisks, and underscores at a word's edge; an underscore inside a word (backup_check) stays.
+    const words = (m ? first.replace(m[0], "") : first).replace(/[`*]/g, "").replace(/(^|\s)_+/g, "$1").replace(/_+(?=\s|$)/g, "")
       .replace(/\(\s*(?:watchdog|reminder)?\s*(?:id)?\s*:?\s*\)/gi, "").replace(/\b(?:watchdog|reminder)\s*(?:id)?\s*:?\s*$/i, "")
       .replace(/[\s:;,—–-]+$/, "").trim();
     duties.push({ words: words.slice(0, 160) || "A standing duty", jobId: m ? m[0] : null });
@@ -43,15 +44,22 @@ export function everyWords(seconds) {
 }
 
 /**
- * One duty's clock from its job: { every, next, state: "on-schedule" | "late" | "stopped", lateSince? }. next is the last reminder (or the
- * registration, before the first) plus the interval. It's late once next is past by more than a grace (10 minutes, or 5% of the
- * interval when that's longer), since a reminder is evaluated on a scan, not to the second.
+ * One duty's clock from its job, by Core's own rule (daemon watchdog-due.ts nextDueAt): { every, next, state: "on-schedule" | "late" |
+ * "stopped" | "paced" | "unknown", lateSince?, pacedBy? }. The cadence is the scan interval when one is set, else the interval; next is the
+ * last evaluation (a scheduled run keeps its due time there even when delivery came later) plus the cadence, or the registration plus the
+ * cadence before the first. A last evaluation at the epoch is Core's "due now". It's late once next is past by more than a grace (10
+ * minutes, or 5% of the cadence when that's longer), since a reminder is evaluated on a scan, not to the second. A job with an active-wake
+ * window can skip a send inside that window, so its next reminder isn't a time Studio can promise: "paced", with the window.
  */
 export function clockOf(job, now = Date.now()) {
-  const every = everyWords(job?.intervalSeconds);
+  const cadence = job?.scanIntervalSeconds ?? job?.intervalSeconds;
+  const every = everyWords(cadence);
   if (job?.state !== "active") return { every, next: null, state: "stopped" };
-  const from = Date.parse(job.lastFireAt ?? job.registeredAt ?? "");
-  const iv = Number(job.intervalSeconds) * 1000;
+  if (job.activeWakeIntervalSeconds != null) return { every, next: null, state: "paced", pacedBy: everyWords(job.activeWakeIntervalSeconds).toLowerCase() };
+  const evaluated = job.lastEvaluationAt ? Date.parse(job.lastEvaluationAt) : null;
+  if (evaluated === 0) return { every, next: new Date(now).toISOString(), state: "on-schedule" };   // Core's wake-now marker: due now
+  const from = evaluated ?? Date.parse(job.registeredAt ?? "");
+  const iv = Number(cadence) * 1000;
   // A clock whose times or interval can't be read is unknown, never on schedule.
   if (!Number.isFinite(from) || !Number.isFinite(iv) || iv <= 0) return { every, next: null, state: "unknown" };
   const next = from + iv, grace = Math.max(600_000, iv * 0.05);
@@ -60,20 +68,27 @@ export function clockOf(job, now = Date.now()) {
 }
 
 const kept = new Map();   // jobId -> { at, job | null, unread? }
-export function _resetDuties() { kept.clear(); }
+const reading = new Map();   // jobId -> the read in flight, shared by every page asking at once
+export function _resetDuties() { kept.clear(); reading.clear(); }
 
 /** The service's duties with their clocks: { list: [{ words, jobId, known, every?, next?, state? }], more }, from the spec's lines and
  *  Core's jobs. A duty with no reminder named has state "unnamed". */
 export async function dutiesOf(spec, daemon, { now = Date.now } = {}) {
+  // A SPEC.md that couldn't be read (missing, too large, unreadable) isn't "no duties": the schedule is unknown.
+  if (typeof spec !== "string") return { list: [], more: 0, unread: true };
   const { duties, more } = dutyLines(spec);
   const list = await Promise.all(duties.map(async (d) => {
     if (!d.jobId) return { ...d, known: true, state: "unnamed" };
     let hit = kept.get(d.jobId);
     if (!hit || now() - hit.at > JOB_TTL) {
-      const r = await Promise.resolve(daemon(`/api/watchdog/${encodeURIComponent(d.jobId)}`)).catch(() => null);
-      hit = r?.status === 200 && r.body?.jobId === d.jobId ? { at: now(), job: r.body } : r?.status === 404 ? { at: now(), job: null } : { at: now(), job: null, unread: true };
-      if (kept.size > 500) kept.clear();
-      kept.set(d.jobId, hit);
+      if (!reading.has(d.jobId)) reading.set(d.jobId, (async () => {
+        const r = await Promise.resolve(daemon(`/api/watchdog/${encodeURIComponent(d.jobId)}`)).catch(() => null);
+        const got = r?.status === 200 && r.body?.jobId === d.jobId ? { at: now(), job: r.body } : r?.status === 404 ? { at: now(), job: null } : { at: now(), job: null, unread: true };
+        if (kept.size > 500) kept.clear();
+        kept.set(d.jobId, got);
+        return got;
+      })().finally(() => reading.delete(d.jobId)));
+      hit = await reading.get(d.jobId);
     }
     if (hit.unread) return { ...d, known: false };
     if (!hit.job) return { ...d, known: true, state: "missing" };

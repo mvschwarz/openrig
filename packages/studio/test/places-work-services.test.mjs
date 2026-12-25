@@ -298,7 +298,7 @@ test('a service page shows each standing duty\'s clock from its reminder, and wh
   const asked=[];let body;
   await handle({method:'GET',url:'http://x/api/places/work/plan?project=ops&mission=accounts'},{},{path:'/plan',viewer:{owner:true,entityId:'maya'},cfg,json:(_r,_s,b)=>{body=b;return true;},
     daemon:async p=>{const u=new URL(p,'http://fake');asked.push(u.pathname);
-      if(u.pathname===`/api/watchdog/${ID}`)return{status:200,body:{jobId:ID,state:'active',intervalSeconds:604800,lastFireAt:ago(24),registeredAt:ago(24*30)}};
+      if(u.pathname===`/api/watchdog/${ID}`)return{status:200,body:{jobId:ID,state:'active',intervalSeconds:604800,lastEvaluationAt:ago(24),lastFireAt:ago(24),registeredAt:ago(24*30)}};
       if(u.pathname==='/api/queue/list'){let r=ROWS;for(const t of u.searchParams.getAll('tag'))r=r.filter(x=>x.tags.includes(t));return{status:200,body:r};}return{status:200,body:[]};}});
   assert.equal(body.ok,true,body.why);
   const s=body.mission.service;
@@ -318,4 +318,12 @@ test('a service page shows each standing duty\'s clock from its reminder, and wh
   assert.match(htmlString(svc.scheduleHtml({duties:[{words:'Odd clock',known:true,every:'Daily',state:'unknown',next:null}],handled:{day:0,forYou:0}})),/Its schedule couldn't be read/);
   assert.match(htmlString(svc.scheduleHtml({duties:[{words:'A',known:true,every:'Daily',state:'on-schedule',next:ahead(2)}],dutiesMore:3,handled:{day:0,forYou:0}})),/3 more duties aren't shown here/);
   assert.match(htmlString(svc.scheduleHtml({scheduleOn:'north-box',handled:{day:1,forYou:0}})),/This service's schedule shows in north-box's Studio/);
+  // Duties none of which names a reminder are still drawn, with the setup note; the overflow shows on its own.
+  const unnamed=htmlString(svc.scheduleHtml({duties:[{words:'Answer account requests within a day',known:true,state:'unnamed'}],dutiesMore:2,handled:{day:0,forYou:0}}));
+  assert.match(unnamed,/Answer account requests within a day[\s\S]*No reminder named on its line/);assert.match(unnamed,/2 more duties aren't shown here/);assert.match(unnamed,/No standing duty here names its reminder yet/);
+  // An unread SPEC.md and an incomplete work read are said as unknown, never as no duties or 0 handled.
+  const unread=htmlString(svc.scheduleHtml({scheduleUnread:true,handledUnknown:true}));
+  assert.match(unread,/Studio couldn't read this service's SPEC\.md/);assert.match(unread,/couldn't be counted/);assert.doesNotMatch(unread,/0 handled|No standing duty/);
+  const paced=htmlString(svc.scheduleHtml({duties:[{words:'Paced duty',known:true,every:'Daily',state:'paced',pacedBy:'every 6 hours',next:null}]}));
+  assert.match(paced,/at most every 6 hours/);assert.match(paced,/Paced by its wake window/);assert.doesNotMatch(paced,/next /);
 });
