@@ -18,6 +18,9 @@ export interface Judgment {
   itemId: string; itemRevision: string; policyRevision: string; policySource: string;
   /** The policy's everyJudge when recorded (#3621). Receipts without it stay bound to the whole policy revision. */
   policyEveryJudge?: boolean;
+  /** "requirements" when the item is an R of SPEC.md's R list. A checkbox item's receipts carry none, so a checkbox and an R that
+   *  share an id ("R1") keep their own histories, and switching between the two shapes never masks the other's judgments. */
+  catalog?: "requirements";
   previous: string | null; actor: string; provenance: string; at: string;
   verdict: JudgmentVerdict; reason: string; evidence: Evidence[];
   subject: { kind: "artifact" | "commit" | "patch-equivalent"; ref: string; comparison?: string };
@@ -163,8 +166,9 @@ function ledger(dir: string, io: ScopeFsDeps): Judgment[] {
     const subject = mapping(obj.subject, name);
     if ([obj.scope, obj.itemId, obj.itemRevision, obj.policyRevision, obj.policySource, obj.actor, obj.operationId, obj.intent, obj.reason, obj.provenance, obj.at].some(v => typeof v !== "string" || !v.trim()) || !Number.isFinite(Date.parse(String(obj.at))) || !["artifact", "commit", "patch-equivalent"].includes(String(subject.kind)) || typeof subject.ref !== "string" || !subject.ref.trim() || (subject.comparison !== undefined && typeof subject.comparison !== "string") || obj.evidence.some(e => !e || typeof e !== "object" || typeof e.ref !== "string" || !e.ref || typeof e.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(e.sha256))) throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
     if (obj.policyEveryJudge !== undefined && typeof obj.policyEveryJudge !== "boolean") throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
+    if (obj.catalog !== undefined && obj.catalog !== "requirements") throw new JudgmentError("journal_invalid", `${home}/${name}: malformed judgment fields`);
     if (receipts.some(r => r.operationId === obj.operationId)) throw new JudgmentError("journal_conflict", `${home}/${name}: repeated operation identity`);
-    const prior = receipts.filter(r => r.itemId === obj.itemId).at(-1);
+    const prior = receipts.filter(r => r.itemId === obj.itemId && r.catalog === obj.catalog).at(-1);
     if (obj.previous !== (prior?.id ?? null)) throw new JudgmentError("journal_conflict", `${home}/${name}: conflicting correction lineage`);
     receipts.push(obj as unknown as Judgment);
   }
@@ -203,6 +207,22 @@ export function evidenceAt(root: string, dir: string, ref: string): Evidence {
   return { ref: path.relative(fs.realpathSync(root), target).split(path.sep).join("/") + (fragment ? `#${fragment}` : ""), sha256: createHash("sha256").update(addressed).digest("hex") };
 }
 
+/** An R of SPEC.md's R list carries its Observable check (null when it has none); a checkbox item has no such field. */
+const catalogOf = (item: object): "requirements" | undefined => "observable" in item ? "requirements" : undefined;
+
+/** The one item a judge's selector names, as `rig proof judge` selects it (packages/cli/src/commands/proof.ts keeps the same rule).
+ *  An R is named by its number, else by a position in range, else by the first R with that promise: each form alone, in that order,
+ *  as an evidence ref names it. A checkbox item is named by its id, its position or its text, and a selector that names two
+ *  different items those ways (a second row whose declared id is "1", say) is "ambiguous": the judge picks the form. */
+export function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
+  if (items.length && items.every(i => catalogOf(i))) {
+    const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
+    return items.find(i => i.id === selector) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+  }
+  const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
+  return named.size > 1 ? "ambiguous" : [...named][0] ?? null;
+}
+
 /** `root` (a selected catalog project's root) bounds the policy search and the scope identity; without it they derive
  *  from the nearest project.yaml, as for the selected workspace. `observe`, when given, is told each evidence path
  *  before its containment check (a watcher's dependency metadata); it changes nothing about the evaluation. */
@@ -223,7 +243,8 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
       const revisionAt = (policyRevision: string | null) => hash(observable === undefined ? [scope, p.id, p.text, policyRevision] : [scope, p.id, p.text, policyRevision, observable]);
       const revision = revisionAt(policy?.revision ?? null);
       // `judgment` stays the item's latest receipt from any judge: corrections chain on it.
-      const judgment = receipts.filter(r => r.itemId === p.id).at(-1) ?? null;
+      const own = receipts.filter(r => r.itemId === p.id && r.catalog === catalogOf(p));
+      const judgment = own.at(-1) ?? null;
       const evaluate = (j: Judgment): [ItemReadiness["state"], string] => {
         // #3621: the item binds to the policy revision it was judged under, so a policy edit that keeps the actor listed and
         // everyJudge as it was (adding a judge, say) leaves it current. Receipts that don't record everyJudge need the
@@ -247,9 +268,9 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
         return valid ? ["accepted", j.reason] : ["unknown", "Evidence missing or changed; inspect the retained judgment"];
       };
       const judges: JudgeReadiness[] = (policy?.judges ?? []).map(actor => {
-        const own = receipts.filter(r => r.itemId === p.id && r.actor === actor).at(-1);
-        const [state, reason] = own ? evaluate(own) : ["pending" as const, "No judgment from this judge"];
-        return { actor, state, reason, sequence: own?.sequence ?? null, decides: !!own && (policy!.everyJudge || own.id === judgment?.id) };
+        const latest = own.filter(r => r.actor === actor).at(-1);
+        const [state, reason] = latest ? evaluate(latest) : ["pending" as const, "No judgment from this judge"];
+        return { actor, state, reason, sequence: latest?.sequence ?? null, decides: !!latest && (policy!.everyJudge || latest.id === judgment?.id) };
       });
       let state: ItemReadiness["state"] = "pending", reason = "No current attributed judgment";
       if (policy?.everyJudge) {
@@ -306,8 +327,8 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
   if (!current.policy) throw new JudgmentError("policy_required", "Author proofPolicy.judges at the slice, mission or project before judging");
   if (!current.policy.judges.includes(actor)) throw new JudgmentError("actor_not_authorized", `${actor} is not a judge under ${current.policy.source}`, 403);
   if (current.issues.length) throw new JudgmentError("readiness_unavailable", current.issues.join("; "), 409);
-  // An exact id comes first: an item whose text happens to be another item's id ("R2") never takes that item's judgment.
-  const item = current.items.find(i => i.id === input.item) ?? current.items.find(i => String(i.index) === input.item || i.text === input.item);
+  const item = selectProofItem(current.items, input.item);
+  if (item === "ambiguous") throw new JudgmentError("item_ambiguous", `'${input.item}' names more than one item (one's id, another's position or text); select it another way from rig proof show`, 409);
   if (!item) throw new JudgmentError("item_missing", "Select one current item from rig proof show");
   if (!["accept", "reject", "withdraw"].includes(input.verdict) || !input.reason?.trim()) throw new JudgmentError("judgment_invalid", "Provide accept, reject or withdraw and the reason for that judgment");
   const evidence = input.evidence?.map(ref => evidenceAt(root, dir, ref)) ?? (input.verdict !== "accept" ? item.judgment?.evidence ?? [] : []);
@@ -330,9 +351,9 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
     if (priorOperation.intent !== intent) throw new JudgmentError("operation_conflict", "Operation identity already records different contents", 409);
     return { judgment: priorOperation, readiness: readSliceReadiness(dir, proofFs, defaultPolicyRead, projectRoot), replayed: true };
   }
-  const latest = receipts.filter(r => r.itemId === item.id).at(-1);
+  const catalog = catalogOf(item), latest = receipts.filter(r => r.itemId === item.id && r.catalog === catalog).at(-1);
   if (input.expectedRevision !== item.revision || input.expectedPrevious !== (latest?.id ?? null)) throw new JudgmentError("revision_conflict", "Item or correction changed; inspect rig proof show and judge the current evidence", 409);
-  const payload = { version: 1 as const, scope: path.relative(root, dir).split(path.sep).join("/"), sequence: receipts.length + 1, operationId, itemId: item.id, itemRevision: item.revision, policyRevision: current.policy.revision, policySource: path.relative(root, current.policy.source), policyEveryJudge: current.policy.everyJudge, previous: latest?.id ?? null, actor, provenance, at: new Date().toISOString(), verdict: input.verdict, reason: input.reason, evidence, subject, intent };
+  const payload = { version: 1 as const, scope: path.relative(root, dir).split(path.sep).join("/"), sequence: receipts.length + 1, operationId, itemId: item.id, itemRevision: item.revision, policyRevision: current.policy.revision, policySource: path.relative(root, current.policy.source), policyEveryJudge: current.policy.everyJudge, ...(catalog ? { catalog } : {}), previous: latest?.id ?? null, actor, provenance, at: new Date().toISOString(), verdict: input.verdict, reason: input.reason, evidence, subject, intent };
   const judgment: Judgment = { ...payload, id: hash(payload) };
   const home = contained(root, path.join(dir, "proof", "judgments"));
   fs.mkdirSync(home, { recursive: true });

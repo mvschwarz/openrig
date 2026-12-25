@@ -56,6 +56,7 @@ import {
   isScaffoldPlaceholderText,
   hasAuthoredNumberedItem,
   isPlaceholderOnlyBlock,
+  isAuthoredContractSection,
   isPristineScaffoldSection,
   selectProofContractBody,
 } from "../scope/scaffold-placeholder.js";
@@ -470,9 +471,9 @@ export function extractProofContractSelected(prd: string | null, readme: string 
   // source "prd" (authored) or null (nothing authored): the shipped behavior —
   // parse the PRD; a pristine/absent PRD yields its own (empty/placeholder)
   // item set, and `source` tells the caller which state it is in.
-  // A PRD with no contract section, or an empty one, authors no contract: the source is null, so a slice's R list can stand in.
-  const prdBody = extractSection(prd, "Proof contract");
-  const authoredPrd = prdBody !== null && prdBody.trim() !== "" && !isPristineScaffoldSection(prdBody);
+  // A PRD with no contract section, or an empty or comment-only one, authors no contract: the source is null, so a slice's R list can
+  // stand in. The same predicate as the selector's, so the judge, `rig proof add` and this composer agree.
+  const authoredPrd = isAuthoredContractSection(extractSection(prd, "Proof contract"));
   return { items: extractProofContract(prd), fromReadme: false, source: authoredPrd && prd !== null ? "prd" : null };
 }
 

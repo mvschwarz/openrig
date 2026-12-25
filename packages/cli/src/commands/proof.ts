@@ -135,6 +135,18 @@ export function parseProofContract(prdContent: string): string[] | null {
 // The R promises of SPEC.md's requirements list, read as Studio's Work reads them (one reader, twinned with the review composer's).
 export { parseRequirementItems } from "../lib/scope/requirement-items.js";
 
+/** The one item a judge's selector names: the daemon's selectProofItem rule (packages/daemon/src/domain/proof/judgments.ts), which
+ *  refuses the same selectors. An R (it carries `observable`) is named by its number, else a position in range, else the first R with
+ *  that promise. A checkbox item is named by its id, position or text, and a selector naming two different items is "ambiguous". */
+function selectProofItem<T extends { id: string; text: string; index: number }>(items: readonly T[], selector: string): T | "ambiguous" | null {
+  if (items.length && items.every(i => "observable" in i)) {
+    const position = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : 0;
+    return items.find(i => i.id === selector) ?? items.find(i => position > 0 && i.index === position) ?? items.find(i => i.text === selector) ?? null;
+  }
+  const named = new Set([items.find(i => i.id === selector), items.find(i => String(i.index) === selector), items.find(i => i.text === selector)].filter((i): i is T => !!i));
+  return named.size > 1 ? "ambiguous" : [...named][0] ?? null;
+}
+
 function isVideoFile(filePath: string): boolean {
   return VIDEO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
@@ -216,8 +228,8 @@ checkboxes do not accept an item under the selected proof policy.
         for (const ref of refs) query.append("evidence", ref);
         const c = client(), view = await response(await c.get(`/api/proof?${query}`), projectSelected(opts.project, scope));
         const items = view.items as Array<{ id: string; text: string; index: number; revision: string; judgment: { id: string } | null }> | undefined;
-        // An exact id comes first: an item whose text happens to be another item's id ("R2") never takes that item's judgment.
-        const item = selector ? items?.find(i => i.id === selector) ?? items?.find(i => i.text === selector || String(i.index) === selector) : items?.length === 1 ? items[0] : undefined;
+        const item = selector ? selectProofItem(items ?? [], selector) : items?.length === 1 ? items[0] : undefined;
+        if (item === "ambiguous") throw new Error(`'${selector}' names more than one item (one's id, another's position or text); select it another way from rig proof show`);
         if (!item) throw new Error("Select one current item with scope#item; rig proof show lists IDs, text and indices");
         const subjectAt = opts.subject?.indexOf(":") ?? -1;
         if (opts.subject && subjectAt < 1) throw new Error("--subject must be kind:ref");

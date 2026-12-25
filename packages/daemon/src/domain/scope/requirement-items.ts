@@ -9,7 +9,7 @@
 export interface RequirementItem {
   /** "R1": an R's number is a number, so `R01` is R1. */
   id: string;
-  /** The bullet's first line as written, label included ("R1. Book a class. Observable: it shows under My bookings."). */
+  /** The whole bullet as written, label included, wrapped lines joined ("R1. Book a class. Observable: it shows under My bookings."). */
   text: string;
   /** The promise as Work shows it: after the label, before "Observable:", wrapped lines joined ("Book a class."). */
   promise: string;
@@ -29,14 +29,14 @@ export interface RequirementItem {
 export function requirementsSection(doc: string): { items: RequirementItem[]; body: string } | null {
   let fence: string | null = null, inReq = false, found = false;
   const items: RequirementItem[] = [], body: string[] = [];
-  // The bullet being read: its first line as written, its whole text with wrapped lines joined, and its line number.
-  let open: { first: string; whole: string; line: number } | null = null;
+  // The bullet being read: its whole text with wrapped lines joined, and its line number.
+  let open: { whole: string; line: number } | null = null;
   const settle = () => {
     if (!open) return;
     const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(open.whole.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
     if (m) {
       const [promise, observable] = m[2]!.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i);
-      items.push({ id: `R${Number(m[1])}`, text: open.first, line: open.line, promise: promise!.trim(), observable: observable?.trim() || null });
+      items.push({ id: `R${Number(m[1])}`, text: open.whole, line: open.line, promise: promise!.trim(), observable: observable?.trim() || null });
     }
     open = null;
   };
@@ -73,7 +73,7 @@ export function requirementsSection(doc: string): { items: RequirementItem[]; bo
     }
     settle();
     const text = b[1]!.trim();
-    open = { first: text, whole: text, line: at[n]! };
+    open = { whole: text, line: at[n]! };
   }
   settle();
   return found ? { items, body: body.join("\n").trim() } : null;

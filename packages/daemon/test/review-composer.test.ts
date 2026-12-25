@@ -998,6 +998,20 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["Book a class.", false], ["Cancel it.", true]]);
   });
 
+  it("a Proof contract that holds only a comment authors nothing: the R list stays DELIVERED's promises", () => {
+    for (const prd of [null, "# Plan\n\n## Proof contract\n\n<!-- checkboxes go here -->\n"]) {
+      const readme = spec("- R1. Book a class. Observable: it shows.") + "\n## Proof contract\n\n<!-- checkboxes go here -->\n";
+      const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd, readme }));
+      expect(r.delivered.items.map((i) => i.promised.text), String(prd)).toEqual(["Book a class."]);
+    }
+  });
+
+  it("a number names the R at that position, even when another R's promise is that number", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["2"] })],
+      readme: spec("- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.") }));
+    expect(r.delivered.items.map((i) => [i.promised.text, i.verified === "missing"])).toEqual([["2", true], ["Cancel it.", false]]);
+  });
+
   it("an authored checkbox contract in a README.md beside the SPEC.md wins over the R list, as the judge and rig proof add read it", () => {
     const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, legacyReadme: "# Old\n\n## Proof contract\n\n- [ ] The form saves a booking.\n",
       readme: spec("- R1. Book a class. Observable: it shows.") }));

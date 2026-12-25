@@ -154,6 +154,22 @@ describe("scope-view projection (store-direct)", () => {
     expect(d.proofContract.map((c) => [c.id, c.text, c.paired])).toEqual([["R1", "R2", false], ["R2", "Cancel it.", true]]);
   });
 
+  it("a number names the R at that position only, even when another R's promise is that number", () => {
+    const R = "/root/slices/22-r-number";
+    const spec = "---\nid: OPR.T.22\n---\n\n# Fixture\n\n## Requirements\n\n- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.\n";
+    const files = { [`${R}/SPEC.md`]: spec, [`${R}/proof/qa.md`]: `---\nslice: OPR.T.22\nartifact_type: qa\nverdict: PASS\nevidences:\n  - "2"\n---\nbody` };
+    const d = projectSliceScope(fsFixture(files, ["/root", "/root/slices", R, `${R}/proof`]), R)!;
+    expect(d.proofContract.map((c) => [c.id, c.paired])).toEqual([["R1", false], ["R2", true]]);
+  });
+
+  it("a ref quoting a wrapped R bullet whole pairs with that R", () => {
+    const R = "/root/slices/23-r-wrapped";
+    const spec = "---\nid: OPR.T.23\n---\n\n# Fixture\n\n## Requirements\n\n- R1. Book a class.\n  Observable: it shows under My bookings.\n- R2. Cancel it. Observable: the place frees.\n";
+    const files = { [`${R}/SPEC.md`]: spec, [`${R}/proof/qa.md`]: `---\nslice: OPR.T.23\nartifact_type: qa\nverdict: PASS\nevidences:\n  - "R1. Book a class. Observable: it shows under My bookings."\n---\nbody` };
+    const d = projectSliceScope(fsFixture(files, ["/root", "/root/slices", R, `${R}/proof`]), R)!;
+    expect(d.proofContract.map((c) => [c.id, c.paired])).toEqual([["R1", true], ["R2", false]]);
+  });
+
   it("pairs a text evidence ref that YAML.stringify folded onto a continuation line", () => {
     // `rig proof add` writes the C1 header with YAML.stringify, which folds a long plain scalar.
     const folded = `---

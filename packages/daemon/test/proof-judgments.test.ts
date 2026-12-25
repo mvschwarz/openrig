@@ -101,6 +101,44 @@ describe("attributed proof judgments and derived readiness", () => {
     expect(readSliceReadiness(f.alpha).items.map((i) => i.id)).toEqual(["R1", "R2"]);
   });
 
+  it("a Proof contract that holds only a comment authors nothing: the slice's R list is what's judged", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n\n## Proof contract\n\n<!-- checkboxes go here -->\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => i.id)).toEqual(["R1"]);
+  });
+
+  it("a selector that names two checkbox items (one's id, another's position) is refused; each form alone still selects", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Proof contract\n- [ ] First promise.\n- [ ] Second promise. <!-- proof-item: 1 -->\n");
+    const [first, second] = readSliceReadiness(f.alpha).items;
+    const judge = (item: string, rev: string) => f.judge({ scope: "trial/slices/01-alpha", item, verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: rev, expectedPrevious: null });
+    expect(() => judge("1", second!.revision)).toThrow("names more than one item");
+    expect(judge("First promise.", first!.revision).judgment.itemId).toBe(first!.id);
+    expect(judge("2", second!.revision).judgment.itemId).toBe("1");
+  });
+
+  it("a number names the R at that position, even when an earlier R's promise is that number", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. 2 **Observable:** the number shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    const r2 = readSliceReadiness(f.alpha).items[1]!;
+    expect(f.judge({ scope: "trial/slices/01-alpha", item: "2", verdict: "accept", reason: "seen", evidence: ["proof/evidence.md"], expectedRevision: r2.revision, expectedPrevious: null }).judgment.itemId).toBe("R2");
+  });
+
+  it("a checkbox item and an R that share an id keep their own judgments: restoring the checkbox contract restores its acceptance", () => {
+    const f = fixture(), file = join(f.alpha, "SPEC.md");
+    const checkbox = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Proof contract\n- [ ] Book a class. <!-- proof-item: R1 -->\n";
+    f.write(file, checkbox);
+    f.judge();
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+    f.write(file, "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n");
+    const r = readSliceReadiness(f.alpha).items[0]!;
+    expect([r.id, r.judgment]).toEqual(["R1", null]);
+    f.judge({ ...f.input(), verdict: "reject", evidence: undefined });
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("rejected");
+    f.write(file, checkbox);
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+  });
+
   it("prepares the same evidence identity that judgments use in nested mission roots", async () => {
     const f = fixture(), nested = join(f.root, "work", "initiatives");
     fs.mkdirSync(join(f.root, "work"));

@@ -89,7 +89,7 @@ These three are a division of labour, not a chain of gates. One agent may hold a
   - `Verdict:` is `Proven`, `Not yet`, `Changed` or `Dropped`. `Proven` needs its evidence and a `How:` a person can follow, limits included.
   - A promise that changed keeps its number: `Verdict: Changed`, then a `Change:` block (`kind: what`, `was:`, `to:`, `why:`, `agreed:` naming the decision that agreed it), then `Now: Proven` or `Now: Not yet`. Write the new wording into SPEC.md's R too. A how-only choice is `kind: how` with its reason, and needs no agreement.
   - A dropped promise is `Verdict: Dropped`, then a `Change:` block with `why:` and `agreed:` inside it (`Change:` / `- why: no longer needed` / `- agreed: <the decision that agreed it>`). Studio reads `why:` and `agreed:` only inside that block.
-  - Studio's Work reads these Verdicts and the daemon doesn't: under a proof policy, an R recorded `Dropped` or `Changed` here still counts toward readiness in `rig proof show` and the review.
+  - Studio's Work reads these Verdicts and the daemon doesn't. Under a proof policy, when the slice has no authored checkbox `## Proof contract`, its Rs are the promises, and an R recorded `Dropped` or `Changed` here still counts toward readiness in `rig proof show` and the review. An authored checkbox contract's items govern readiness instead.
   - `## Result` says in a sentence or two what the person has now, with links.
 
   Put supporting media under `proof/`. State plainly what is proven and what is **not**; an honest `Not yet` is worth more than a checkmark. If a drop verb is in play for this slice, prefer it over hand-placing files so the artifact carries its own provenance.
