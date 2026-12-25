@@ -17,7 +17,7 @@ import { dayClock } from "../../shell/times.mjs";
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";
 import { recoveryOf, checkingLine } from "./recovery.mjs";
 import { notesTpl } from "./setup-notes.mjs";   // an agent that started without its setup notes: the line and its action
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
+import { stateChipTpl, aboutState } from "./state-chip.mjs";   // a header's state: the boards' mono chip   // a lead that needs a sign-in: the page's one orange is Sign in
 
 export const PWORDS = {
   now: (/** @type {string} */ t) => `Now: ${t}`,
@@ -153,7 +153,7 @@ export function promptRef(d, a) {
   return open.length === 1 ? String(open[0].reference?.ref ?? "") : "";
 }
 /** The agent's state in THE one set of words (locations.mjs stateOf, the cards' own): Working · t, Waiting at a prompt · t, Needs you · t,
- *  Idle for / Idle since, On, Offline. @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
+ *  Idle for / Idle since, On, Stopped, Stopped unexpectedly, Status unknown. @param {any} a @param {Map<string, { at: string | null }> | null} [asks] */
 export function headState(a, asks = null, now = Date.now()) {
   const at = new Map([...(asks ?? new Map())].map(([k, v]) => [k, v?.at ?? ""]));
   const r = rowOf(a, { machine: "", machineId: null, asks: at });
@@ -379,7 +379,7 @@ export function aboutRows(a, ctx, o) {
   ];
   const started = dayClock(ab.startedAt);   // Core's startupCompletedAt: "Today, 8:58 AM", "26 Nov, 4:20 PM"
   /** @type {[string, unknown][]} */
-  const state = [[AWORDS.state, html`<span class=${`or-status v2-state ${s.cls}`}><span class=${`or-dot ${s.cls}`} aria-hidden="true"></span>${s.detail || s.words}</span>`], [AWORDS.network, net],
+  const state = [[AWORDS.state, aboutState(s)], [AWORDS.network, net],
     ...(started ? /** @type {[string, unknown][]} */ ([[AWORDS.started, started]]) : [])];
   return { who, state };
 }

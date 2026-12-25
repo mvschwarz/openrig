@@ -2,7 +2,8 @@
 // Agents place: the explorer and the one agent view (Conversation / Terminal / Work / What it knows / About).
 // Every tab is drawn only for a capability the host reports for THIS agent ): no pretend terminal, no invented chat.
 // About is on every agent; a network agent never has a Terminal.
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { stateChipTpl, stateMark, stateNote } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { SEAT_WORDS, SEAT_KIND } from "./everything.mjs";
 import { namesOf } from "../../live-log.mjs";   // the one naming rule (Live's)
 import { qs } from "../../shell/html.mjs";
 import { busyTyping } from "../../shell/cache.mjs";
@@ -88,7 +89,7 @@ const oneLine = (v) => { const t = String(v ?? "").split(/\r?\n/)[0].trim(); ret
 export const APP = { "claude-code": "Claude Code", codex: "Codex", claude: "Claude app", chatgpt: "ChatGPT", pi: "Pi", openrig: "OpenRig" };
 const pi = appIcon;
 // One render root per container, kept while it's still there: a later render updates it in place; a new container gets a fresh one.
-export const stateWord = (a) => ({ running: "Running", starting: "Starting", detached: "Detached", exited: "Exited", working: "Working", waiting: "Waiting", idle: "Idle", stopped: "Stopped" }[a.state] ?? "Unknown");
+export const stateWord = (a) => { const seat = SEAT_KIND[a.state]; return seat ? SEAT_WORDS[seat] : { running: "Running", starting: "Starting", working: "Working", waiting: "Waiting", idle: "Idle" }[a.state] ?? "Unknown"; };
 // [id, label, capability]: a null capability is always drawn (About).
 // "What it knows", what the agent's seat knows (its lessons and recap), kept by the seat when the agent is replaced.
 const TABS = [["conv", "Conversation", "conversation"], ["term", "Terminal", "terminal"], ["work", "Work", "work"], ["knows", "What it knows", null], ["about", "About", null]];
@@ -337,7 +338,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const stopped = !need && canSend && OFFLINE_STATES.has(a.state);
     const draftContext = aboutOf(route), draftItem = draftContext?.item ?? (draftContext ? `${draftContext.kind}:${draftContext.folder.root}:${draftContext.folder.path}` : "");
     const draftKept = stopped ? String(kept(ctx).get("draft:" + JSON.stringify([a.id, draftItem]), "") ?? "") : "";
-    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
+    const extra = html`${stopped ? html`<div class="v2a-note" role="status" data-stopped><p>${STOPPED_WORDS.line(a.name)}${draftKept ? html` <span data-draft-kept>${STOPPED_WORDS.draft(a.name)}</span>` : nothing}</p><div class="v2a-row" data-restart-here></div><p class="sub" data-restart-said hidden></p></div>` : nothing}<div data-state-slot></div><div data-limit-slot></div>${a.why ? html`<p class="v2a-note" role="status">${a.why}</p>` : nothing}${
       !stopped ? html`<p class="v2a-note" role="status" data-restart-result hidden></p>` : nothing}${
       // While the host checks a sign-in it just acted on, the line says so and offers no Sign in.
       need && a.about?.signinChecking === true ? html`<p class="v2a-note" role="status" data-signin-hint data-signin-checking>${checkingLine(need, hereName(ctx))}</p>`
@@ -373,7 +374,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     drawTabs(); followCrumbs(el, a, ctx, signal); markShort(el.querySelector(".agentview"), signal);
     // The chip is its own render root (a render into a span the header's template owns would add a second chip), so
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
-    const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
+    const chip = () => { const c = el.querySelector("#achip"), n = el.querySelector("[data-state-slot]"); if (c) render(stateChip(a, asks), c); if (n) render(stateNote(headState(a, asks)), n); };
     chip();
     needs.then((d) => { if (signal.aborted || askRead > 0) return; asks = asksFrom(d); chip(); });
     // An inline answer or Later changes Needs you without leaving this page. Read its current result: an answer may leave another
@@ -495,7 +496,7 @@ export const WORKING_SIGN_MS = 3 * 60_000;
 export function workingSign({ messages, echoes, a, now = Date.now() }) {
   if (echoes.some((e) => e.phase === "failed" || e.phase === "unconfirmed" || e.phase === "sending")) return false;
   const st = a?.state, act = a?.about?.activity ?? a?.activity ?? null;
-  if (["offline", "stopped", "exited", "detached"].includes(st) || act === "needs-input") return false;
+  if (["offline", "stopped", "exited", "detached", "released"].includes(st) || act === "needs-input") return false;
   const sentEcho = echoes.filter((e) => e.phase === "sent").at(-1);
   // Any newer message that isn't the person's ends the wait: the agent's own reply is from "agent" (server/host.mjs), a notice "other".
   const last = [...(messages ?? [])].reverse().find((m) => typeof m?.from === "string");
@@ -1271,8 +1272,9 @@ export const startedWords = (/** @type {string | null | undefined} */ iso, now =
 export const liveTpl = (a, /** @type {Map<string, any> | null} */ asks = null, { live = true } = {}) => {
   const s = headState(a, asks), app = APP[a?.about?.runtime || a?.app] ?? "", dir = String(a?.about?.workdir ?? ""), started = startedWords(a?.about?.startedAt);
   // Live: the connection, never the agent's state again (the strip said "Idle for 1 min" under the header's "Needs
-  // you · 3 h"); its name and app are the header's too. Down: the state, which the overlay's words explain (Offline for a stopped seat).
-  const dot = html`<span class=${`or-dot ${live ? "working" : s.cls}`} aria-hidden="true"></span>`, head = live ? TWORDS.live : "";
+  // you · 3 h"); its name and app are the header's too. Down: the state, which the overlay's words explain.
+  // An unexpected stop's icon always has its words beside it.
+  const dot = live ? html`<span class="or-dot working" aria-hidden="true"></span>` : stateMark(s), head = live ? TWORDS.live : s.kind === "lost" ? s.words : "";
   if (!dir && !started) return html`${dot}${live ? head : s.words}`;
   const rest = [dir ? html`<span class="v2a-livedir" title=${dir}>${dir}</span>` : null, started ? html`<span class="v2a-livestart">${TWORDS.started(started)}</span>` : null].filter((x) => x !== null);
   return html`${dot}${head}${rest.map((x, n) => html`${n || head ? " · " : ""}${x}`)}`;
@@ -1300,7 +1302,7 @@ export function pairedTypedNow(key, onTerm) {
   else if (!key || !onTerm || typingVisit !== key) typingVisit = "";
   return !!key && typingVisit === key;
 }
-/** Core's states for a session that isn't running (everything.mjs reads them as Offline). */
+/** The states a Restart starts again from. Not released: `rig unclaim` let that session go, and it may still run. */
 const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
@@ -1453,7 +1455,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
         const relay = paired ? relayClose(Number(info?.code), { machine: paired.machine, agent: a.name, reason: String(info?.reason ?? "") }) : null;
         if (relay?.quiet && !quietTried) { quietTried = true; conn.reconnect(); return; }
         if (relay) {
-          // Core's close said its session is gone (machine-term.mjs relayClose stopped): the agent is Offline from here on, so the header's
+          // Core's close said its session is gone (machine-term.mjs relayClose stopped): the agent reads Stopped until its next state read says why, so the header's
           // chip and the line above never keep its old running state (the page and this tab hear 'agent-state').
           if (relay.stopped && !OFFLINE_STATES.has(a.state)) { a.state = "exited"; live(); el.dispatchEvent(new CustomEvent("agent-state", { bubbles: true })); }
           render(html`<span>${relay.words}</span>${relay.retry ? html`<button class="or-btn small" type="button" data-relay-retry @click=${retryPaired}>${TERM_DOWN.reconnect}</button>` : nothing}`, tdown);

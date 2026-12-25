@@ -5,7 +5,7 @@
 // Terminal where home's Core relays it (machine-term.mjs). Its conversation stays on that machine for now, and work for it goes through the
 // lead (Core forwards it).
 // The server side is server/places/machines.mjs (GET /api/places/machines/ and /<id>/agents).
-import { stateChipTpl } from "./state-chip.mjs";   // a header's state: the boards' mono chip
+import { stateChipTpl, stateNote, aboutState } from "./state-chip.mjs";   // a header's state: the boards' mono chip
 import { html, render, nothing, repeat, mount, appIcon, trusted } from "../../shell/tpl.mjs";
 import { waiting } from "../../kit/waiting.mjs";   // one way to say a view is waiting on a read
 import { drawSeatWork, pairedConversationApi, PAIRED_STATE_MS, TWORDS, askOutcome, SWORDS } from "./machine-seat.mjs";   // the seat's real Work and its Conversation's reads and send, through home's Core
@@ -65,6 +65,7 @@ export const MWORDS = {
   work: (/** @type {string} */ lead) => `To give it work, ask ${lead}: it can send work to agents on your other machines.`,
   // On the machine's own page: named when the name is known.
   signIn: (name) => (name ? `Sign in ${name}'s agents` : "Sign in this machine's agents"),
+  restart: "Restart",
   openOn: (/** @type {string} */ name) => `Open on ${name}`,   // another machine's agent's Restart and Remove are on its page
   // 'Add a machine'.
   add: "Add a machine",
@@ -190,6 +191,10 @@ async function machineGroup(el, m, route, ctx, signal, fresh = false) {
   return agents.length;
 }
 
+/** A stopped agent's Restart on its own machine's Studio, its confirm open (Core's restart doesn't forward from home); "" with no address.
+ *  @param {string | undefined} page @param {string} seat */
+export const restartThere = (page, seat) => (page ? `${page.replace(/\/+$/, "")}/agents/${encodeURIComponent(seat)}?restart=1` : "");
+
 /** One agent on another machine: its state and About, drawn into the place's main slot, and its Terminal as a tab where home's Core
  *  relays it (ui.terminal: index.mjs terminal()). */
 export async function machineAgent(el, route, ctx, signal, ui) {
@@ -236,12 +241,13 @@ export async function machineAgent(el, route, ctx, signal, ui) {
     const row = rowOf(a, { machine: name, machineId: machine, seen: typeof r.readAt === "string" ? r.readAt : undefined, asks });
     return stateOf({ kind: row.kind, last: row.last, askAt: row.ask, seen: !!row.seen, seenAt: row.seen });
   };
-  for (const row of rows) if (row[0] === "State") row[1] = stateNow().words;   // About's State row: the same words as the chip
+  for (const row of rows) if (row[0] === "State") row[1] = aboutState({ ...stateNow(), detail: "" });   // About's State row: the same words as the chip
   const chip = () => {
     const c = el.querySelector("[data-machine-chip]"); if (!c) return;
     const st = stateNow();
+    const again = (st.kind === "stopped" || st.kind === "lost") && !a.signinNeeded ? restartThere(r.machine?.page, a.seat) : "";
     // The boards' mono chip, as every header draws a state (state-chip.mjs).
-    render(stateChipTpl(st), c);
+    render(html`${stateChipTpl(st)}${stateNote(st)}${again ? html`<a class="or-btn small" data-restart-there href=${again} target="_blank" rel="noopener">${MWORDS.restart} ↗</a>` : nothing}`, c);
   };
   render(html`<div class="agentview"><div class="ahead2"><div class="row sb"><span class="who">${appIcon(a.app)}<span><b style="font-size:20px;line-height:24px">${a.name}</b><span class="sub" data-machine-sub>${sub}</span></span></span>${
     html`<span class="row" data-machine-chip></span>`}</div>${

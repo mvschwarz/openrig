@@ -28,7 +28,14 @@ test("the header's state is THE one set of words (stateOf, the cards' own): Runn
   assert.equal(headState(agent({}, { activity: "needs-input", lastActivity: ago(12) })).words, "Waiting at a prompt · 12 min");
   assert.equal(headState(agent({}, { activity: "working", lastActivity: ago(3) })).words, "Working · 3 min");
   assert.equal(headState(agent({}, { activity: "idle", lastActivity: ago(40) })).words, "Idle for 40 min");
-  assert.equal(headState(agent({ state: "stopped" })).words, "Offline");
+  for (const [state, words, tone] of [["stopped", "Stopped", ""], ["detached", "Stopped unexpectedly", " warn"], ["unreadable", "Status unknown", ""], ["released", "Status unknown", ""]]) {
+    const a = agent({ state }, { activity: "idle" }), o = { APP, appIcon: () => "", machine: "m", rigCount: null };
+    assert.equal(headState(a).words, words);
+    const chip = toHtml(stateChip(a)), about = toHtml(aboutRows(a, ctx(), o).state.find(([k]) => k === "State")[1]);
+    assert.ok(chip.includes(`v2a-chip${tone}"`), `${state}: ${chip}`);
+    for (const h of [chip, about]) { assert.ok(h.includes(words), state); assert.equal(h.includes("v2-lost"), state === "detached", `${state}: only an unexpected stop has the icon`); }
+    assert.equal(about.includes("Studio can't reach this computer's terminals to check."), state === "unreadable");
+  }
   assert.equal(headState(agent({}, { activity: null })).words, "Running", "a running session with no activity reported is Running");
   assert.equal(headState(agent({}, { activity: null })).detail, "Running · activity isn't reported", "with room, it says why it says no more");
   // An open ask to you in Needs you, while Core reports nothing else: Needs you, with the ask's age.

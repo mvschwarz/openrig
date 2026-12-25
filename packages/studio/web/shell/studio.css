@@ -624,7 +624,15 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-state.working{color:var(--or-ok)} .v2-state.waiting{color:var(--or-wait)} .v2-state.stuck{color:var(--or-danger)} .v2-state.idle,.v2-state.offline{color:var(--or-muted)}
 .v2-section{display:flex;flex-direction:column;gap:var(--or-space-3)}
 .v2-section + .v2-section{margin-top:var(--or-space-4)}
-/* The quiet Offline group at the end: a closed disclosure with a section head; open, its sub then the cards. */
+/* A seat that stopped unexpectedly: the kit's icon in the dot's place, in the warning colour. A state's muted line under it. */
+.v2-lost{display:inline-flex;align-items:center;flex:none;color:var(--or-wait)}
+.v2-lost::before{content:"\200b"}   /* a text baseline, so what follows the words lines up with them */
+:is(.v2a-head,[data-machine-chip]) .v2a-chip.v2a-chip:has(.v2-lost){color:var(--or-wait)}   /* a header's other states keep neutral words */
+.v2-treelost{display:flex;align-items:baseline;gap:6px;white-space:normal;color:var(--or-wait);font-size:var(--or-tag-size);line-height:var(--or-tag-lh)}
+.or-tree-row:has(.v2-treelost){height:auto;padding-block:4px}
+.or-agent-cards.small .or-agent-card:has(.v2-lost) .or-agent-card-links{display:flex}   /* its Restart shows at every size */
+.v2-statenote{display:block;color:var(--or-muted);font:400 var(--or-meta-size)/var(--or-meta-lh) var(--or-sans);white-space:normal}
+/* The quiet groups at the end, Stopped (open) and Offline (closed): a disclosure with a section head; open, its sub then the cards. */
 .v2-quiet > details > summary{display:flex;align-items:baseline;gap:var(--or-space-2);list-style:none;cursor:pointer;border-radius:var(--or-radius-control)}
 .v2-quiet > details > summary::-webkit-details-marker{display:none}
 .v2-quiet > details > summary::before{content:"";flex:none;align-self:center;width:6px;height:6px;margin-right:var(--or-space-1);border-right:1.5px solid var(--or-muted);border-bottom:1.5px solid var(--or-muted);transform:rotate(-45deg);transition:transform .15s}
@@ -632,6 +640,7 @@ openrig-shell[narrow] .v2-page{padding:var(--or-space-4)}
 .v2-quiet > details > summary .v2-sech{color:var(--or-text-2)}
 .v2-quiet > details > summary:hover .v2-sech{color:var(--or-text)}
 .v2-quiet > details > summary:focus-visible{outline:var(--or-focus);outline-offset:2px}
+.v2-quiet > details > .or-agent-cards{margin-top:var(--or-space-3)}
 .v2-quiet > details > .v2-sub{margin:var(--or-space-2) 0 var(--or-space-3);color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 @media (prefers-reduced-motion: reduce){ .v2-quiet > details > summary::before{transition:none} }   /* sections 32 apart (the page's 16 gap + 16) */
 .v2-sec{display:flex;align-items:baseline;gap:var(--or-space-2);min-width:0}
@@ -679,6 +688,8 @@ openrig-shell[narrow] .v2-table :is(.v2-where,.v2-doing,.v2-pod){display:none}
 openrig-shell[narrow] .v2-table{table-layout:fixed;width:100%}
 openrig-shell[narrow] .v2-table :is(td,th){overflow-wrap:anywhere}
 openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
+openrig-shell[narrow] .v2-table td:has([data-restart]){white-space:normal}   /* Restart wraps under a long state */
+.v2-table [data-restart]{white-space:nowrap}
 /* ---- An agent's page (web/places/agents/index.mjs, agent-page.mjs, agent-work.mjs, knows.mjs).
    The parts are the kit's (.or-crumbs, .or-chip.mono, .or-dot, .or-tabs and .segmented, .or-table, .or-split, .or-kv, .or-notice.band,
    .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */

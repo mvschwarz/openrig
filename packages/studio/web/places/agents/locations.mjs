@@ -6,8 +6,8 @@
 // Locations: this machine, each other machine, then the
 // network locations "Chat agents", "Coding agents", "Personal agents", "Other computers" and "Other agents", each only when it has agents. Under a machine: rig, then pod, then
 // seat. Every state word is Core's own report (everything.mjs rowOf), worded by stateOf below; stuck is never guessed.
-import { rowOf, sayOf, inFilter as rowFilter } from "./everything.mjs";
-import { machineRoute, isMachineAgent, hhmm, MWORDS } from "./machines.mjs";
+import { rowOf, sayOf, inFilter as rowFilter, SEAT_WORDS, SEAT_KIND } from "./everything.mjs";
+import { machineRoute, isMachineAgent, hhmm, MWORDS, restartThere } from "./machines.mjs";
 import { splitRosterName, pairedNameOf } from "./names.mjs";
 import { shownAddress } from "./address.mjs";   // a network agent's address, its card's line
 import { signinLine, checkingLine, NOTES_WORDS, limitLine } from "./recovery.mjs";   // "stopped working" vs "isn't signed in"
@@ -48,14 +48,16 @@ export const LWORDS = Object.freeze({
   talkTo: (/** @type {string} */ name, /** @type {string} */ team, rig = false) => team === KERNEL_RIG ? `Talk to ${name} →` : rig ? `Talk to ${name}, the ${team} rig's lead →`
     : `Talk to ${name}, your ${/\bteam$/i.test(team) ? `${team}'s` : `${team} team's`} lead →`,
   addFirstTeam: "Add a team to get started →",
-  offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Stopped on their machines, or disconnected for more than a day.",
+  stoppedGroup: (/** @type {number} */ n) => `Stopped · ${n}`,
+  offlineGroup: (/** @type {number} */ n) => `Offline · ${n}`, offlineSub: "Disconnected for more than a day.",
   showAll: (/** @type {number} */ n) => `Show all ${n}`, openPage: "Open its page",
   working: (/** @type {number} */ n) => `${n} working`,
   agents: (/** @type {number} */ n) => `${n} agent${n === 1 ? "" : "s"}`,
   seats: (/** @type {number} */ n) => `${n} seat${n === 1 ? "" : "s"}`,
   pods: (/** @type {number} */ n) => `${n} pod${n === 1 ? "" : "s"}`,
   needYou: (/** @type {number} */ n) => `${n} need${n === 1 ? "s" : ""} you`,
-  stuck: (/** @type {number} */ n) => `${n} stuck`, offline: (/** @type {number} */ n) => `${n} offline`, idle: (/** @type {number} */ n) => `${n} idle`,
+  stuck: (/** @type {number} */ n) => `${n} stuck`, offline: (/** @type {number} */ n) => `${n} offline`, stopped: (/** @type {number} */ n) => `${n} stopped`,
+  lost: (/** @type {number} */ n) => `${n} stopped unexpectedly`, idle: (/** @type {number} */ n) => `${n} idle`,
   more: (/** @type {number} */ n) => `+ ${n} more`,
   // A Location row whose own Studio answers elsewhere (another machine OpenRig hosts): its agents are on its own Studio.
   elsewhere: (/** @type {string} */ name) => `${name}'s agents are on its own Studio.`, openIt: "Open its Studio",
@@ -68,10 +70,10 @@ export const LWORDS = Object.freeze({
   netBounded: "Showing the first of more agents.",
   ownUnlisted: "This machine's own agents aren't listed here: conversations aren't set up on it. Meanwhile: run rig ps on it to see them.", rigsUnread: (/** @type {string[]} */ rigs) => `Agents in ${rigs.join(", ")} couldn't be read just now. They show as last seen.`,
 });
-export const FILTERS = Object.freeze(/** @type {const} */ (["all", "working", "needs", "stuck", "idle", "offline", "other"]));
-export const FILTER_WORDS = Object.freeze({ all: "All", working: "Working now", needs: "Needs you", stuck: "Stuck", idle: "Idle", offline: "Offline", other: "Other" });
+export const FILTERS = Object.freeze(/** @type {const} */ (["all", "working", "needs", "stuck", "idle", "stopped", "offline", "other"]));
+export const FILTER_WORDS = Object.freeze({ all: "All", working: "Working now", needs: "Needs you", stuck: "Stuck", idle: "Idle", stopped: "Stopped", offline: "Offline", other: "Other" });
 /** What Other holds, said on its chip's hover: the states Studio can't honestly call working or idle (they count under All only, as before). */
-export const OTHER_TITLE = "Running with no activity reported, connected without a call yet, active in a chat app, or last seen on a machine Studio can't reach";
+export const OTHER_TITLE = "Running with no activity reported, connected without a call yet, active in a chat app, status unknown, or last seen on a machine Studio can't reach";
 
 /** A place name a person reads as a computer's name: not a machine-made id (our host-, ws-, n-, con-; a provider's vps- or ip-; a run of six
  *  or more digits, or of hex with a digit) and not a host name's form (a ".local" name, or a dotted name like "box-02.lan"), which isn't
@@ -132,13 +134,13 @@ export function agoShort(/** @type {string | null | undefined} */ iso, now = Dat
 }
 /**
  * THE state words for an agent on the Agents pages (one set): "Working · <time>", "Needs you · <time>" or "Waiting at a
- * prompt · <time>", "Idle since <time>" (or "Idle"), "Offline", "Disconnected", "Running" (no activity reported). Every view (cards, table, tree dots, graph)
- * takes cls and words from here. A word says only what Studio knows: switched on with no reported activity is
+ * prompt · <time>", "Idle since <time>" (or "Idle"), "Stopped", "Stopped unexpectedly", "Status unknown", "Disconnected", "Running" (no activity reported). Every view (cards, table, tree dots, graph)
+ * takes cls and words from here (and note, the muted line under them). A word says only what Studio knows: switched on with no reported activity is
  * "Running" (All only, never Idle or Working; with room for it, "Running · activity isn't reported"); a connected network agent with no call yet
  * is "Connected"; an agent on a machine Studio can't reach is "Last seen <time>", greyed, never Offline or green.
  * Pi agents get the same words.
  * @param {{ kind: string, last?: string | null, checkedIn?: string | null, askAt?: string | null, seen?: boolean, seenAt?: string | null, net?: boolean, connection?: string | null, app?: string | null }} s
- * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "offline" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string }}
+ * @returns {{ kind: "working" | "prompt" | "asked" | "idle" | "stopped" | "lost" | "unreadable" | "disconnected" | "unknown" | "stale" | "active", cls: string, line: string, words: string, detail?: string, note?: string }}
  */
 export function stateOf(s, now = Date.now()) {
   const at = (/** @type {string} */ w, /** @type {any} */ iso) => { const a = agoShort(iso, now); return a ? `${w} · ${a}` : w; };
@@ -165,7 +167,11 @@ export function stateOf(s, now = Date.now()) {
     if (s.app === "openrig") return { kind: "disconnected", cls: "offline", line: "", words: `Last seen ${agoWords(t, now)}` };
     return { kind: "idle", cls: "idle", line: "", words: idleWords(new Date(t).toISOString(), new Date(now)) };
   }
-  if (s.kind === "offline") return { kind: "offline", cls: "offline", line: "", words: "Offline" };
+  if (s.kind === "stopped") return { kind: "stopped", cls: "offline", line: "", words: SEAT_WORDS.stopped };
+  // The one of these where something went wrong: the warning colour, and an icon in the dot's place (state-chip.mjs stateMark).
+  if (s.kind === "lost") return { kind: "lost", cls: "lost", line: "waiting", words: SEAT_WORDS.lost };
+  // A released session isn't tmux's fault, so it has no line saying so.
+  if (s.kind === "unreadable" || s.kind === "released") return { kind: "unreadable", cls: "unknown", line: "", words: SEAT_WORDS.unreadable, ...(s.kind === "unreadable" ? { note: SEAT_WORDS.unreadableWhy } : {}) };
   if (s.kind === "prompt") return { kind: "prompt", cls: "waiting", line: "", words: at("Waiting at a prompt", s.last) };
   if (s.kind === "asked") return { kind: "asked", cls: "waiting", line: "", words: at("Needs you", s.askAt) };
   if (s.kind === "working") return { kind: "working", cls: "working", line: "", words: at("Working", s.last) };
@@ -176,11 +182,12 @@ export function stateOf(s, now = Date.now()) {
 }
 
 /**
- * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string,
+ * @typedef {{ id: string, name: string, app: string, rig: string, pod: string, loc: string, cls: string, kind: string, words: string, detail?: string, note?: string, restart?: string,
  *   whatFor?: string, needsMe: boolean, stuck: boolean, line: string, says: string, log: { at: string, text: string }[], ask: string, askText: string, terminal: boolean, conversation: boolean,
  *   net: boolean, address?: string, whose: string, whoseId?: string, last: string | null, goneSince?: string | null, place?: string, viewOnly?: boolean, machine?: string, seat?: string,
  *   studio?: { page?: string, reachId?: string, hostId?: string, name: string } | null,
- *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  viewOnly: an agent the network lists on a machine this Studio
+ *   notes?: { continuable: boolean, here: boolean, why?: string } }} Row  note: a muted line under the state. restart: where a stopped
+ *   seat's Restart is ("here", or its own Studio's address). viewOnly: an agent the network lists on a machine this Studio
  *   isn't connected to (its own Studio holds its conversation): shown, never opened here. studio: where its machine's own Studio is (a Hosted
  *   machine's page, a rig's reach check, or the primary that reaches it, by hostId), for the row's one way in. notes: started without its
  *   setup notes (Core never delivered its held startup)
@@ -328,6 +335,9 @@ const introOnly = (/** @type {string} */ s) => {
  */
 export function buildModel({ hereName, hereLocation = "", hereSub = "", agents = [], others = [], othersPending = false, net = null, asks = new Map(), says = new Map(), roster = null }) {
   const askAt = new Map([...asks].map(([k, v]) => [k, v.at]));
+  /** Where a stopped seat's Restart is: "here" (its page, the confirm open) or its own Studio's address; "" where neither can.
+   *  @param {string} kind @param {any} a @param {any} where */
+  const restartOf = (kind, a, where) => (kind !== "stopped" && kind !== "lost" ? "" : where.machineId ? restartThere(where.page, a.seat) : roster?.canSend === true ? "here" : "");
   /** @returns {Row} */
   const local = (/** @type {any} */ a, /** @type {string} */ loc, /** @type {any} */ where, /** @type {string} */ id) => {
     const r = rowOf(a, { ...where, asks: askAt });
@@ -343,7 +353,8 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const held = signin === "claude" || signin === "codex" || st.kind === "prompt";
     const ask = held && !(open && r.last && Date.parse(String(open.at ?? "")) >= Date.parse(r.last)) ? undefined : open;
     return { id, name: String(a.name ?? a.seat ?? id), app: String(a.app ?? ""), rig: String(a.rig ?? ""), pod: String(a.pod ?? ""), loc, kind: st.kind,
-      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), line: st.line, needsMe: r.needsMe, stuck: false,
+      cls: st.cls, words: st.words, ...(st.detail ? { detail: st.detail } : {}), ...(st.note ? { note: st.note } : {}), line: st.line, needsMe: r.needsMe,
+      ...((href) => (href ? { restart: href } : {}))(signin ? "" : restartOf(st.kind, a, where)), stuck: false,
       // Core's current sign-in requirement takes precedence over an older conversation line, for home and paired agents alike.
       says: signin === "claude" || signin === "codex" ? ((a.signinChecking ?? a.about?.signinChecking) === true ? checkingLine(signin, where.machine) : signinLine(signin, (a.signinLost ?? a.about?.signinLost) === true))
         // Out of usage on its plan: why it stopped and when it resumes, over its last words (the kernel's background members too).
@@ -374,11 +385,11 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
     const rigsWhy = Array.isArray(o.unreadRigs) && o.unreadRigs.length ? LWORDS.rigsUnread(o.unreadRigs.map((/** @type {any} */ u) => String(u?.rig ?? u))) : "";
     locations.push({ key, name, ...(typeof m.machineId === "string" && m.machineId ? { machineId: m.machineId } : {}), sub: o.pending ? LWORDS.stillReading : linkWhy || o.lastSeen || o.why ? LWORDS.notReachable : hereName ? LWORDS.through(hereName) : "", kind: "machine", why: linkWhy || String(o.why ?? o.listWhy ?? "") || rigsWhy, page: m.page ?? "", reach: null,
       readAt: linkWhy ? null : o.lastSeen ?? null, ...(hereName ? { via: hereName } : {}), ...(typeof m.link === "string" ? { link: m.link } : {}),
-      rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, seen: o.lastSeen ?? undefined },
+      rows: (o.agents ?? []).map((/** @type {any} */ x) => local(x, key, { machine: name, machineId: m.id, page: m.page, seen: o.lastSeen ?? undefined },
         isMachineAgent(x.id) ? x.id : machineRoute(m.id, x.seat ?? x.id))),
       // Its services (terminal and infrastructure seats): in the tree as services, never in rows (counts, cards, Needs you, Ask).
       ...(Array.isArray(o.services) && o.services.length ? { services: o.services.map((/** @type {any} */ x) => ({ key: `${key}|${x.seat}`, name: String(x.name ?? x.seat),
-        rig: String(x.rig ?? ""), pod: String(x.pod ?? ""), words: SERVICE_STATE[String(x.state)] ?? SERVICE_STATE.unknown, cls: x.state === "running" || x.state === "starting" ? "idle" : "offline" })) } : {}) });
+        rig: String(x.rig ?? ""), pod: String(x.pod ?? ""), ...serviceState(x.state) })) } : {}) });
   }
   // The network's agents, by where they run.
   const netRows = { chat: /** @type {Row[]} */ ([]), coding: /** @type {Row[]} */ ([]), personal: /** @type {Row[]} */ ([]), elsewhere: /** @type {Row[]} */ ([]), internet: /** @type {Row[]} */ ([]) };
@@ -430,9 +441,14 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
 }
 
 /** A service on a paired machine (a terminal or infrastructure seat), as the tree shows it: its name, where it sits, its session state.
- *  @typedef {{ key: string, name: string, rig: string, pod: string, words: string, cls: string }} Svc */
-/** A service's state words, from Core's session state (machines.mjs nodeState). */
-export const SERVICE_STATE = Object.freeze({ running: "Running", starting: "Starting", detached: "Offline", exited: "Offline", stopped: "Stopped", unknown: "State not reported" });
+ *  @typedef {{ key: string, name: string, rig: string, pod: string, words: string, cls: string, kind: string }} Svc */
+/** A service's state (machines.mjs nodeState), in an agent's words when it isn't running. @param {unknown} state */
+function serviceState(state) {
+  const kind = SEAT_KIND[String(state)];
+  if (kind) { const s = stateOf({ kind }); return { words: s.words, cls: s.cls, kind: s.kind }; }
+  return state === "running" ? { words: "Running", cls: "idle", kind: "idle" } : state === "starting" ? { words: "Starting", cls: "idle", kind: "idle" }
+    : { words: "State not reported", cls: "offline", kind: "unknown" };
+}
 /** The machine-kind locations, as opposed to the network's own groups. */
 const MACHINE_KINDS = new Set(["here", "machine", "hosted", "rig"]);
 /**
@@ -498,30 +514,32 @@ export function podsOf(rows, _lead = null) {
 
 /** Which chips a row counts in: everything.mjs inFilter (the one rule; a Row carries stateOf's kind, needsMe and stuck), with a
  *  disconnected chat agent counted under Offline. @param {Row} r @param {string} f */
-export const inFilter = (r, f) => (f === "offline" ? r.kind === "offline" || r.kind === "disconnected"
+export const inFilter = (r, f) => (f === "offline" ? r.kind === "disconnected"
   // Other: every agent no other chip counts, so the chips add up to All ("Working 0 · Idle 0" against "All 10" says nothing).
-  : f === "other" ? !["working", "needs", "stuck", "idle", "offline"].some((x) => inFilter(r, x)) : rowFilter(r, /** @type {any} */ (f)));
-/** A network agent's lost connection counts as news for a day; after that it's simply offline. */
+  : f === "other" ? !["working", "needs", "stuck", "idle", "stopped", "offline"].some((x) => inFilter(r, x)) : rowFilter(r, /** @type {any} */ (f)));
+/** A lost connection, or a seat that stopped unexpectedly, counts as news for a day; after that a connection is simply offline. */
 export const LOST_RECENT_MS = 24 * 60 * 60 * 1000;
-/** Needs a look: waiting at a prompt, asked you, stuck (however old), or a network agent disconnected in the last day; shown first whatever
- *  the location. A row with no readable last time isn't recent. Plain offline seats and older disconnections go to the quiet Offline group
- *  instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
+/** Needs a look: waiting at a prompt, asked you, stuck (however old), or, in the last day, a network agent disconnected or a seat that stopped
+ *  unexpectedly; shown first whatever the location. A row with no readable last time isn't recent. A seat stopped on purpose and an older
+ *  disconnection go to the quiet groups at the end instead (on a busy Studio they buried the one agent that needed attention). @param {Row} r @param {number} [now] */
 export const needsLook = (r, now = Date.now()) => {
   if (r.needsMe || r.stuck) return true;
-  if (r.kind !== "disconnected") return false;
+  if (r.kind !== "disconnected" && r.kind !== "lost") return false;
   const t = Date.parse(r.last ?? "");
   return Number.isFinite(t) && now - t <= LOST_RECENT_MS;
 };
-/** The quiet Offline group: offline or disconnected, and not in Needs a look ("Last seen" machines Studio can't reach stay where they are). */
-export const quietOffline = (/** @type {Row} */ r, now = Date.now()) => (r.kind === "offline" || r.kind === "disconnected") && !needsLook(r, now);
+/** The quiet Offline group: disconnected, and not in Needs a look ("Last seen" machines Studio can't reach stay where they are). */
+export const quietOffline = (/** @type {Row} */ r, now = Date.now()) => r.kind === "disconnected" && !needsLook(r, now);
+/** The quiet Stopped group: stopped on purpose, with nothing waiting on the person. */
+export const quietStopped = (/** @type {Row} */ r) => r.kind === "stopped" && !needsLook(r);
 /** The worst state among rows, as a dot class, or "" (a rig's dot in the tree: needs you, then stuck). @param {Row[]} rows */
 export const worstOf = (rows) => (rows.some((r) => r.needsMe) ? "waiting" : rows.some((r) => r.stuck) ? "stuck" : "");
 /** "3 working · 1 needs you · 1 stuck · 1 offline": only the parts that aren't zero, working always. @param {Row[]} rows */
 export function stateCounts(rows) {
   const w = rows.filter((r) => r.kind === "working").length, n = rows.filter((r) => r.needsMe).length, s = rows.filter((r) => r.stuck).length,
-    o = rows.filter((r) => r.kind === "offline" || r.kind === "disconnected").length, i = rows.filter((r) => r.kind === "idle").length,
+    o = rows.filter((r) => r.kind === "disconnected").length, i = rows.filter((r) => r.kind === "idle").length,
     x = rows.filter((r) => inFilter(r, "other")).length;
-  return { working: w, needs: n, stuck: s, offline: o, idle: i, other: x };
+  return { working: w, needs: n, stuck: s, offline: o, stopped: rows.filter((r) => r.kind === "stopped").length, lost: rows.filter((r) => r.kind === "lost").length, idle: i, other: x };
 }
 
 /** The rows a scope shows. @param {{ locations: Loc[], rows: Row[] }} model @param {ReturnType<typeof parseScope>} scope @param {string[]} pins */

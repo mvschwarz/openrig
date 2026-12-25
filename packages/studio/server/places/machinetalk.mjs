@@ -233,7 +233,7 @@ export function createMachineTalk({ machines = machinesDefault, now = Date.now, 
       const agents = await machines.agents(get, mach.id).catch(() => null);
       if (!current(agents)) return false;
       const st = (agents.body?.agents ?? []).find((a) => a?.seat === seat)?.state;
-      return st === "detached" || st === "exited" || st === "stopped";
+      return st === "detached" || st === "exited" || st === "stopped" || st === "released";
     };
     /** Whether this Studio may type into the seat: "on", "off" (on its machine's protected list) or "unknown" (that list can't be read). */
     const typing = async () => { const g = protect ? await protect.state(mach.id, seat) : "open"; return g === "protected" ? "off" : g === "unknown" ? "unknown" : "on"; };

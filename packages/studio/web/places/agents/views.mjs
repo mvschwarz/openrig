@@ -16,13 +16,14 @@ import { layoutGraph, installCanvas } from "./graph-canvas.mjs";   // the Graph 
 import { sparkline } from "../../kit/sparkline.mjs";
 import { sinceWords, shortAsOf } from "../../shell/times.mjs";
 import { HOSTED_RIG } from "./agent-page.mjs";
-import { EWORDS } from "./everything.mjs";
+import { EWORDS, SEAT_WORDS } from "./everything.mjs";
+import { stateMark, stateNote } from "./state-chip.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
-import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
+import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, quietStopped, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
-import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
+import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, MWORDS } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
@@ -61,7 +62,7 @@ export const VWORDS = Object.freeze({
   // All agents with no agent anywhere: nothing is filtered, so it says what's true, by the location when there's one.
   noneYet: (/** @type {string} */ where) => (where ? `No agents on ${where} yet.` : "No agents yet."),
   legendLines: "a rig and its pods", selected: "Selected", zoom: "Zoom", zoomIn: "Zoom in", zoomOut: "Zoom out", fit: "Fit",
-  nRigs: (/** @type {number} */ n) => `${n} rig${n === 1 ? "" : "s"}`, legendStates: "working · needs you · stuck · idle · not reported · offline", lead: "Lead", graphLabel: "Your agents as a diagram: each rig, its lead and its pods", graphHint: "Drag to move · ⌘ scroll to zoom",
+  nRigs: (/** @type {number} */ n) => `${n} rig${n === 1 ? "" : "s"}`, legendStates: "working · needs you · stuck · stopped unexpectedly · idle · not reported or unknown · stopped or offline", lead: "Lead", graphLabel: "Your agents as a diagram: each rig, its lead and its pods", graphHint: "Drag to move · ⌘ scroll to zoom",
   // Add a location: three ways, in this order. A way that opens openrig.ai ends in " ↗" where it's drawn.
   addTitle: "Add a location", addLede: "Where should your next agents run?",
   addComputer: "Connect a computer you run", addComputerWhat: "Your Mac or a server with OpenRig. Its agents join this list.",
@@ -109,7 +110,16 @@ export const farRow = (level, x, spacer = true) => {
   return html`<div class=${`or-tree-row v2-far${x.stale ? " stale" : ""}`} data-level=${String(level)} data-key=${`x:${x.id}`}>${spacer ? html`<span class="or-tree-spacer"></span>` : nothing}<span class="or-tree-item" title=${[x.name, sub, t ? LWORDS.asOf(t) : ""].filter(Boolean).join(" · ")}>${
     treeIcon("computer")}<span class="or-tree-label">${x.name}</span>${short ? html`<span class="or-tree-meta">${LWORDS.asOf(short)}</span>` : nothing}</span></div>`;
 };
-const dotOf = (/** @type {string} */ cls) => (cls ? html`<span class="or-dot ${cls}" title=${DOT_WORDS[/** @type {keyof typeof DOT_WORDS} */ (cls)] ?? ""}></span>` : nothing);
+const dotWords = (/** @type {string} */ cls) => DOT_WORDS[/** @type {keyof typeof DOT_WORDS} */ (cls)] ?? "";
+const dotOf = (/** @type {string} */ cls) => (cls ? stateMark({ cls }, dotWords(cls), dotWords(cls)) : nothing);
+/** A seat's mark where its state's words aren't beside it: its title, and its words for a screen reader unless the row shows them (said).
+ *  @param {{ kind?: string, cls: string, words?: string }} s @param {boolean} [said] */
+const markOf = (s, said = false) => (!s.cls ? nothing : stateMark(s, seatWords(s) || dotWords(s.cls), said ? "" : s.words || dotWords(s.cls)));
+/** The words of a seat that isn't running or can't be checked, which its tree row's title says too; "" for any other. @param {{ kind?: string, words?: string }} s */
+const seatWords = (s) => (s.kind === "stopped" || s.kind === "lost" || s.kind === "unreadable" ? s.words ?? "" : "");
+/** A stopped seat's Restart: its page here with the confirm open, or its own Studio's. @param {import("./locations.mjs").Row} r @param {any} ctx @param {unknown} [cls] */
+const restartTpl = (r, ctx, cls = nothing) => (!r.restart ? nothing : r.restart === "here" ? html`<a class=${cls} data-restart href=${ctx.href({ agent: r.id, restart: "1" })}>${MWORDS.restart}</a>`
+  : html`<a class=${cls} data-restart href=${r.restart} target="_blank" rel="noopener">${MWORDS.restart} ↗</a>`);
 
 // ---- reach: a person's own computer, at its own address -------------------------------------------------
 /** @type {Map<string, import("../../shell/reach.mjs").Reach | { state: "checking" }>} */
@@ -268,17 +278,19 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
   const row = (level, r) => {
     const toggle = r.toggle === undefined ? nothing : r.toggle === null ? html`<span class="or-tree-spacer"></span>`
       : html`<button class="or-tree-toggle" type="button" data-key=${r.key} aria-expanded=${String(r.toggle)} aria-controls=${r.controls} aria-label=${r.text}></button>`;
-    const inner = html`${r.ic}<span class="or-tree-label">${r.label}${
+    // An unexpected stop says its words, on a line of their own under the name (beside it they'd push the name out of the row).
+    const lost = r.state?.kind === "lost";
+    const inner = html`${r.ic}<span class="or-tree-label">${r.label}${lost ? html`<span class="v2-treelost">${stateMark(r.state)}${r.state.words}</span>` : nothing}${
       r.sub ? html` <span class="or-tree-sub">· ${r.sub}</span>` : nothing}</span>${r.count !== undefined && r.count !== "" ? html`<span class="or-tree-count">${r.count}</span>` : nothing}${
-      r.meta ? html`<span class="or-tree-meta">${r.meta}</span>` : nothing}${dotOf(r.dot ?? "")}`;
+      r.meta ? html`<span class="or-tree-meta">${r.meta}</span>` : nothing}${lost ? nothing : r.state ? markOf(r.state, r.meta === r.state.words) : dotOf(r.dot ?? "")}`;
     // A view-only agent (no href) is plain text: nothing here opens it.
     return html`<div class="or-tree-row" data-level=${String(level)} data-key=${r.key}>${toggle}${r.href ? html`<a class="or-tree-item" href=${r.href} aria-current=${r.current ? "page" : nothing} title=${r.title ?? r.text}>${inner}</a>`
       : html`<span class="or-tree-item" data-view-only title=${r.title ?? r.text}>${inner}</span>`}</div>`;
   };
   const seatRow = (/** @type {number} */ level, /** @type {import("./locations.mjs").Row} */ r, meta = "", spacer = true) => row(level, { key: `a:${r.id}`, toggle: spacer ? null : undefined,
-    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : meta, dot: r.cls, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
-    // A network agent's tooltip is its name and its address.
-    ...(r.viewOnly ? { title: LWORDS.seenThrough } : r.address ? { title: `${r.name} · ${r.address}` } : {}) });
+    ic: treeMark(r.app), label: r.name, text: r.name, meta: r.viewOnly ? r.words : meta, state: r, href: r.viewOnly ? "" : agentHref(ctx, r.id), current: sel.agent === r.id,
+    // A network agent's tooltip is its name and its address; a stopped or unchecked seat's, its name and state.
+    ...(r.viewOnly ? { title: LWORDS.seenThrough } : r.address ? { title: `${r.name} · ${r.address}` } : seatWords(r) ? { title: `${r.name} · ${seatWords(r)}` } : {}) });
   const found = search(model, query);
   if (found) return html`<nav class="or-tree" aria-label=${label}>${found.length ? found.map((f) => f.type === "seat" ? seatRow(0, f.row, f.loc.name, false)
     : f.type === "rig" ? row(0, { key: `s:${f.loc.key}|${f.rig}`, ic: treeIcon("rig"), label: rigName(f.rig, f.loc), text: rigName(f.rig, f.loc), meta: f.loc.name, count: f.rows.length, href: agentsLink({ scope: scopeKey.rig(f.loc.key, f.rig) }) })
@@ -296,7 +308,7 @@ export function treeTpl(model, sel, ctx, { open = {}, pins = [], query = "", lab
   const draw = (node, b, at = {}) => {
     // A service (a terminal or infrastructure seat): shown where it sits with its state, not counted, and not opened as an agent.
     if (node.kind === "seat" && node.service) return row(b, { key: `v:${node.state.svc.key}`, toggle: null, ic: treeIcon("terminal"), label: node.name, text: node.name, href: nothing,
-      meta: TWORDS.service, dot: node.state.svc.cls, title: [node.name, TWORDS.service, node.state.svc.words].join(" · ") });
+      meta: TWORDS.service, state: node.state.svc, title: [node.name, TWORDS.service, node.state.svc.words].join(" · ") });
     if (node.kind === "seat") return seatRow(b, node.state, node.lead && node.state.rig !== KERNEL_RIG ? TWORDS.lead : "");
     // A network agent placed on a machine: whose it is, else its app (as the flat rows under a machine always said).
     if (node.kind === "agent" || node.kind === "app") return seatRow(b, node.state, node.state.whose || appName(node.state.app));
@@ -504,7 +516,8 @@ export function cardTpl(r, /** @type {any} */ ctx, /** @type {string} */ locName
   // Talk is the card's one clear action (Talk and Terminal weighed the same): first, and the accent
   // unless an ask to answer leads; Terminal follows, plain.
   const links = html`<div class="or-agent-card-links">${answer ? html`<a class="act" href=${answer}>${VWORDS.answer}</a>` : nothing}${
-    r.conversation || r.net ? html`<a class=${answer ? nothing : "act"} href=${agentHref(ctx, r.id)}>${VWORDS.talk}</a>` : nothing}${
+    restartTpl(r, ctx, r.kind === "lost" && !answer ? "act" : nothing)}${
+    r.conversation || r.net ? html`<a class=${answer || r.restart ? nothing : "act"} href=${agentHref(ctx, r.id)}>${VWORDS.talk}</a>` : nothing}${
     local && r.terminal ? html`<a href=${agentHref(ctx, r.id, "term")} target="_blank" rel="noopener">${VWORDS.terminal}</a>` : nothing}${
     size === "larger" || !(local && r.terminal) && !(r.conversation || r.net) ? html`<a class="end" href=${agentHref(ctx, r.id)}>${VWORDS.open}</a>` : nothing}</div>`;
   const log = size === "larger" && r.log.length ? html`<div class="or-agent-card-log"><div class="or-agent-card-kicker">${VWORDS.lastActivity}</div>${r.log.map((x) => html`<div><time>${hhmm(x.at)}</time><span>${x.text}</span></div>`)}</div>` : nothing;
@@ -512,7 +525,7 @@ export function cardTpl(r, /** @type {any} */ ctx, /** @type {string} */ locName
   // carries the address (the place's href).
   return html`<article class="or-agent-card ${cls}" data-agent=${r.id}><div class="or-agent-card-head">${cardMark(r.app)}<div class="or-agent-card-who"><a class="or-agent-card-name" href=${agentHref(ctx, r.id)}><span class="or-cover-text">${r.name}</span></a>${cardAddress(r.address)}<div class="or-agent-card-meta">${cardMeta(r, locName)}</div>${
     r.whatFor ? html`<div class="or-agent-card-for" data-what-for>${r.whatFor}</div>` : nothing}</div></div>${
-    html`<div class="or-agent-card-state ${r.line || r.cls}"><span class="or-dot ${r.cls}"></span>${r.detail || r.words}</div>`}${
+    html`<div class="or-agent-card-state ${r.line || r.cls}">${stateMark(r)}${r.detail || r.words}</div>${stateNote(r)}`}${
     // Its open ask to you, else only what the agent really said last (the latest read); with neither, no line at all (never filler words).
     text ? html`<p class="or-agent-card-says" ?data-ask=${!!r.askText}>${text}${r.notes ? html` ${notesAction(r, ctx)}` : nothing}</p>` : nothing}${log}${links}</article>`;
 }
@@ -532,9 +545,10 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
   if (!rows.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
   const now = Date.now();
   const look = scope.kind === "pod" ? [] : rows.filter((r) => needsLook(r, now));
-  // The All chip on a whole list (not a pod): offline agents outside Needs a look wait in one collapsed group at the end.
-  const quiet = whole && scope.kind !== "pod" ? rows.filter((r) => quietOffline(r, now)) : [];
-  const rest = rows.filter((r) => !look.includes(r) && !quiet.includes(r));
+  // The All chip on a whole list (not a pod): at the end, seats stopped on purpose in one open group, then offline agents outside Needs a
+  // look in a collapsed one.
+  const apart = whole && scope.kind !== "pod", stopped = apart ? rows.filter(quietStopped) : [], quiet = apart ? rows.filter((r) => quietOffline(r, now)) : [];
+  const rest = rows.filter((r) => !look.includes(r) && !stopped.includes(r) && !quiet.includes(r));
   const out = [];
   if (look.length) out.push(html`<section class="v2-section"><p class="v2-kicker v2-look">${LWORDS.needsLook(look.length)} <span>${LWORDS.always}</span></p>${gridTpl(look, ctx, locName, size)}</section>`);
   if (scope.kind === "all" || scope.kind === "pinned") {
@@ -560,6 +574,7 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
   } else if (scope.kind === "rig") {
     for (const p of podsOf(rest, ctx.lead)) out.push(html`<section class="v2-section">${secHead(html`<b>${p.pod || "—"}</b>`, `${LWORDS.agents(p.rows.length)} · ${LWORDS.working(stateCounts(p.rows).working)}`)}${gridTpl(p.rows, ctx, locName, size)}</section>`);
   } else if (rest.length) out.push(html`<section class="v2-section">${gridTpl(rest, ctx, locName, size)}</section>`);
+  if (stopped.length) out.push(html`<section class="v2-section v2-quiet" data-stopped-group><details open><summary class="v2-sec"><h2 class="v2-sech">${LWORDS.stoppedGroup(stopped.length)}</h2></summary>${gridTpl(stopped, ctx, locName, size)}</details></section>`);
   if (quiet.length) out.push(html`<section class="v2-section v2-quiet"><details><summary class="v2-sec"><h2 class="v2-sech">${LWORDS.offlineGroup(quiet.length)}</h2></summary><p class="v2-sub">${LWORDS.offlineSub}</p>${gridTpl(quiet, ctx, locName, size)}</details></section>`);
   return out;
 }
@@ -581,7 +596,7 @@ const teachKernel = () => {
 export function tableTpl(/** @type {any} */ model, /** @type {import("./locations.mjs").Row[]} */ rows, /** @type {ReturnType<typeof parseScope>} */ scope, /** @type {any} */ ctx) {
   const byKey = new Map(model.locations.map((/** @type {any} */ l) => [l.key, l]));
   if (!rows.length) return html`<p class="v2-none">${scope.kind === "pinned" ? VWORDS.pinnedNone : VWORDS.noneMatch}</p>`;
-  const state = (/** @type {any} */ r) => html`<span class="or-status v2-state ${r.line || r.cls}">${r.viewOnly && !r.cls ? nothing : html`<span class="or-dot ${r.cls}"></span>`}${r.words}</span>`;
+  const state = (/** @type {any} */ r) => html`<span class="or-status v2-state ${r.line || r.cls}">${r.viewOnly && !r.cls ? nothing : stateMark(r)}${r.words}</span>${r.restart ? html` ${restartTpl(r, ctx, "or-link")}` : nothing}${stateNote(r)}`;
   // A view-only agent's name is plain text (nothing here opens it), with where it's seen from on hover.
   const who = (/** @type {any} */ r) => html`<span class="v2-who">${cardMark(r.app)}${r.viewOnly ? html`<span data-view-only title=${LWORDS.seenThrough}>${r.name}</span>` : html`<a class="or-row-link" href=${agentHref(ctx, r.id)}>${r.name}</a>`}</span>`;
   const byPod = scope.kind === "rig" || scope.kind === "pod";
@@ -608,7 +623,7 @@ export function graphTpl(/** @type {any} */ model, /** @type {import("./location
     ...side.map((/** @type {any} */ l) => ({ key: l.key, title: l.name, sub: l.sub ?? "", rigs: [], loose: mine(l) }))];
   const lay = layoutGraph(regions, ctx.lead);
   const px = (/** @type {{ x: number, y: number, w?: number, h?: number }} */ b) => `left:${Math.round(b.x)}px;top:${Math.round(b.y)}px${b.w ? `;width:${Math.round(b.w)}px` : ""}${b.h ? `;height:${Math.round(b.h)}px` : ""}`;
-  const node = (/** @type {any} */ n, lead = false) => { const r = n.row, inner = html`<span class="gc-mark" aria-hidden="true">${trusted(markHtml(r.app, 14))}</span><span class="gc-name">${r.name}</span>${lead ? html`<span class="gc-leadtag">${VWORDS.lead}</span>` : nothing}${dotOf(r.cls)}`;
+  const node = (/** @type {any} */ n, lead = false) => { const r = n.row, inner = html`<span class="gc-mark" aria-hidden="true">${trusted(markHtml(r.app, 14))}</span><span class="gc-name">${r.name}</span>${lead ? html`<span class="gc-leadtag">${VWORDS.lead}</span>` : nothing}${markOf(r)}`;
     const cls = `gc-node${lead ? " lead" : ""}${r.cls === "waiting" ? " needs" : r.cls === "stuck" ? " stuck" : ""}`;
     return r.viewOnly ? html`<span class=${cls} style=${px(n)} data-graph-node=${`a:${r.id}`} data-view-only title=${LWORDS.seenThrough}>${inner}</span>`
       : html`<a class=${cls} style=${px(n)} href=${agentHref(ctx, r.id)} data-graph-node=${`a:${r.id}`} title=${`${r.name} · ${r.words ?? ""}`}>${inner}</a>`; };
@@ -627,7 +642,7 @@ export function graphTpl(/** @type {any} */ model, /** @type {import("./location
     lay.regions.map(region)}${lay.regions.map((/** @type {any} */ g) => g.rigs.map(rig))}<svg class="gc-edges" width=${Math.ceil(lay.w)} height=${Math.ceil(lay.h)} aria-hidden="true"><path d=${lay.edges.join("")}></path></svg>${
     lay.regions.map((/** @type {any} */ g) => html`${g.rigs.map((/** @type {any} */ r) => html`${r.lead ? node(r.lead, true) : nothing}${pods(r)}`)}${g.loose.map((/** @type {any} */ n) => node(n))}`)}</div></div>
     <div class="gc-ctl gc-zoom" role="group" aria-label=${VWORDS.zoom}><button type="button" data-gc-zoom="in" aria-label=${VWORDS.zoomIn}>${graphIcon("add")}</button><button type="button" data-gc-zoom="out" aria-label=${VWORDS.zoomOut}>${graphIcon("less")}</button><output data-gc-zoom-label>100%</output><button type="button" data-gc-zoom="fit">${VWORDS.fit}</button></div></div>
-    <div class="gc-legend"><span><span class="gc-leadkey"></span>${VWORDS.lead}</span><span>${dotOf("working")}${dotOf("waiting")}${dotOf("stuck")}${dotOf("idle")}${dotOf("unknown")}${dotOf("offline")} ${VWORDS.legendStates}</span><span class="gc-hint">${VWORDS.graphHint}</span></div>`;
+    <div class="gc-legend"><span><span class="gc-leadkey"></span>${VWORDS.lead}</span><span>${["working", "waiting", "stuck", "lost", "idle", "unknown", "offline"].map((cls) => markOf({ kind: cls, cls, words: cls === "lost" ? SEAT_WORDS.lost : "" }, true))} ${VWORDS.legendStates}</span><span class="gc-hint">${VWORDS.graphHint}</span></div>`;
 }
 
 /** The view switch and, for Cards, the size switch, as links (the address says what's shown). */
@@ -715,7 +730,8 @@ function watchResources(/** @type {any} */ l, /** @type {any} */ ctx, /** @type 
 export function agentsTile(rows) {
   const c = stateCounts(rows), rigs = new Set(rows.map((r) => r.rig).filter(Boolean)).size;
   const parts = [c.working ? html`<span class="v2-state working">${LWORDS.working(c.working)}</span>` : nothing, c.needs ? html`<span class="v2-state waiting">${LWORDS.needYou(c.needs)}</span>` : nothing,
-    c.stuck ? html`<span class="v2-state stuck">${LWORDS.stuck(c.stuck)}</span>` : nothing, c.offline ? html`<span>${LWORDS.offline(c.offline)}</span>` : nothing, c.idle ? html`<span>${LWORDS.idle(c.idle)}</span>` : nothing].filter((x) => x !== nothing);
+    c.stuck ? html`<span class="v2-state stuck">${LWORDS.stuck(c.stuck)}</span>` : nothing, c.lost ? html`<span class="v2-state waiting">${LWORDS.lost(c.lost)}</span>` : nothing,
+    c.stopped ? html`<span>${LWORDS.stopped(c.stopped)}</span>` : nothing, c.offline ? html`<span>${LWORDS.offline(c.offline)}</span>` : nothing, c.idle ? html`<span>${LWORDS.idle(c.idle)}</span>` : nothing].filter((x) => x !== nothing);
   return html`<div class="or-metric plain" data-metric=${VWORDS.agentsHere}><div class="or-metric-head">${VWORDS.agentsHere}</div><div class="or-metric-figure"><span class="or-metric-value">${rows.length}</span>${rigs ? html`<span class="or-metric-sub">${VWORDS.inRigs(rigs)}</span>` : nothing}</div><p class="v2-tileline">${parts.map((p, i) => html`${i ? " · " : ""}${p}`)}</p></div>`;
 }
 
@@ -849,7 +865,7 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     // Every location the sidebar lists counts, even one with no agents yet ("0 locations" beside a listed one).
     const sub = loading && !all.length ? "" : scope.kind === "all" ? LWORDS.allSub(all.length, model.locations.length, c.working)
       : scope.kind === "pinned" ? LWORDS.agents(all.length)
-      : html`${scope.kind === "rig" ? `${LWORDS.pods(new Set(all.map((r) => r.pod)).size)} · ` : ""}${LWORDS.seats(all.length)} · ${LWORDS.working(c.working)}${c.needs ? html` · <span class="v2-state waiting">${LWORDS.needYou(c.needs)}</span>` : nothing}${c.stuck ? html` · <span class="v2-state stuck">${LWORDS.stuck(c.stuck)}</span>` : nothing}${c.offline ? ` · ${LWORDS.offline(c.offline)}` : ""}`;
+      : html`${scope.kind === "rig" ? `${LWORDS.pods(new Set(all.map((r) => r.pod)).size)} · ` : ""}${LWORDS.seats(all.length)} · ${LWORDS.working(c.working)}${c.needs ? html` · <span class="v2-state waiting">${LWORDS.needYou(c.needs)}</span>` : nothing}${c.stuck ? html` · <span class="v2-state stuck">${LWORDS.stuck(c.stuck)}</span>` : nothing}${c.lost ? html` · <span class="v2-state waiting">${LWORDS.lost(c.lost)}</span>` : nothing}${c.stopped ? ` · ${LWORDS.stopped(c.stopped)}` : ""}${c.offline ? ` · ${LWORDS.offline(c.offline)}` : ""}`;
     const crumbs = scope.kind === "pinned" ? crumbsTpl([UP, { label: LWORDS.pinned }], true) : loc ? crumbsTpl([UP, { label: `${loc.name}${loc.sub ? ` · ${loc.sub}` : ""}`, href: agentsLink({ scope: scopeKey.loc(loc.key) }) },
       ...(scope.kind === "pod" ? [{ label: rigName(scope.rig ?? "", loc) || "—", href: agentsLink({ scope: scopeKey.rig(scope.loc, scope.rig ?? "") }) }] : []), { label: scope.kind === "rig" ? LWORDS.rig : LWORDS.pod }]) : nothing;
     const content = loading && !all.length ? trusted(waiting(VWORDS.reading)) : scope.kind === "all" && !all.length ? html`<p class="v2-none">${VWORDS.noneYet(model.locations.length === 1 ? model.locations[0].name : "")}</p>` : view === "table" ? tableTpl(model, rows, scope, ctx) : view === "graph" ? graphTpl(model, rows, scope, ctx, filter === "all") : cardsTpl(model, rows, scope, ctx, size, filter === "all");

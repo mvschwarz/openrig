@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { toHtml, fakeEl } from "./browser/tpl-string.mjs";
-import { buildModel, networkLocationOf, parseScope, rowsIn, LWORDS, inFilter, stateCounts, needsLook, quietOffline, LOST_RECENT_MS, asksFrom, pairedName } from "../web/places/agents/locations.mjs";
+import { buildModel, networkLocationOf, parseScope, rowsIn, LWORDS, inFilter, stateCounts, needsLook, quietOffline, quietStopped, LOST_RECENT_MS, asksFrom, pairedName } from "../web/places/agents/locations.mjs";
 import { treeTpl, tableTpl, cardsTpl, graphTpl, locationTpl, agentsMain, agentsLink, reachWords, reachHref, openComputer, VWORDS, scheduleLine, zoneWords, drillTop, drillTpl } from "../web/places/agents/views.mjs";
 import { forgetMachines } from "../web/places/agents/machines.mjs";
 import { reachState, NOT_REACHABLE, BLOCKED, OPEN_TO_CHECK } from "../web/shell/reach.mjs";
@@ -108,7 +108,7 @@ test("the tree: All agents, Pinned, Locations (the kit's one tree: machines by n
   assert.match(h, /title="harbor-box · 4 agents"[^>]*>[\s\S]*?<b>harbor-box<\/b><\/span><span class="or-tree-count">4<\/span>/, "a location: its name and count; its words are its hover");
   assert.match(h, /data-key="r:here\|desk"><button class="or-tree-toggle" type="button" data-key="r:here\|desk" aria-expanded="true"/, "the way to the selected agent is open");
   assert.match(h, /data-key="r:here\|research"><button class="or-tree-toggle" type="button" data-key="r:here\|research" aria-expanded="false"/, "other rigs start closed");
-  assert.match(h, /<span class="or-dot waiting" title="Needs you"><\/span>/, "a rig or pod with someone waiting on you carries the dot");
+  assert.match(h, /<span class="or-dot waiting" title="Needs you"><span class="vh">Needs you<\/span><\/span>/, "a rig or pod with someone waiting on you carries the dot");
   for (const never of ["Wall", "Everything", "Machines", "workspace", "Places"]) assert.ok(!h.includes(`>${never}<`), never);
   // No network agents: no network locations at all.
   assert.doesNotMatch(toHtml(treeTpl(model({ net: null }), { scope: "", agent: "" }, ctx, {})), /Chat agents|Other agents|Coding agents/);
@@ -257,9 +257,9 @@ test("card state lines use Core's activity in the boards' words; a disconnected 
   assert.equal(words.d, "Running", "no reported activity: Running, never Idle or On");
   assert.equal(words["ana-gemini"], "Disconnected"); assert.equal(sinceWords(yesterday.toISOString(), now), "yesterday");
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
-  assert.match(h, /<div class="or-agent-card-state stuck"><span class="or-dot offline"><\/span>Disconnected<\/div>/, "red words, the offline dot");
-  assert.match(h, /<div class="or-agent-card-state waiting"><span class="or-dot waiting"><\/span>Waiting at a prompt · 12 min<\/div>/);
-  assert.match(h, /<div class="or-agent-card-state working"><span class="or-dot working"><\/span>Working · now<\/div>/);
+  assert.match(h, /<div class="or-agent-card-state stuck"><span class="or-dot offline"[^>]*><\/span>Disconnected<\/div>/, "red words, the offline dot");
+  assert.match(h, /<div class="or-agent-card-state waiting"><span class="or-dot waiting"[^>]*><\/span>Waiting at a prompt · 12 min<\/div>/);
+  assert.match(h, /<div class="or-agent-card-state working"><span class="or-dot working"[^>]*><\/span>Working · now<\/div>/);
 });
 
 test("the frame's header is the kit's 52px (--or-topbar) and Agents' sidebar has no head (search first)", () => {
@@ -270,13 +270,13 @@ test("the frame's header is the kit's 52px (--or-topbar) and Agents' sidebar has
   assert.match(src("web/shell/frame.mjs"), /<span class="or-dot \$\{n === cur && !stale \? "working" : n\.connected \? "idle" : "hollow"\}"/, "the chooser's rows use the kit's status dot (hollow when not connected)");
 });
 
-test("the five chips always show; a 0 chip is greyed and can't be picked; Stuck only when something is stuck; Rigs stacks", async () => {
+test("the six chips always show; a 0 chip is greyed and can't be picked; Stuck only when something is stuck; Rigs stacks", async () => {
   const ROSTER0 = [{ id: "solo@desk", name: "solo", rig: "desk", app: "claude-code", pod: "lead", state: "idle", capabilities: { conversation: true, terminal: true, work: true } }];
   const quiet = ctxOf({ api: async (p) => p === "/api/studio/agents" ? { ok: true, agents: ROSTER0 } : p === "/api/places/machines/" ? { machines: [] } : p === "/api/places/needs/items" ? { items: [] } : {} });
   const h = await drawMain({ in: "", view: "cards", size: "" }, quiet);
   const chips = [...h.matchAll(/<button class="or-chip([^"]*)" type="button" data-filter="(\w+)"[^>]*?( disabled)?[^>]*>/g)].map((m) => [m[2], m[1].includes("v2-chip-zero"), !!m[3]]);
-  assert.deepEqual(chips.map(([f]) => f), ["all", "working", "needs", "idle", "offline", "other"], "the five, in order; no Stuck when nothing is stuck; Other only when it holds one (this agent reports no activity)");
-  assert.deepEqual(chips.filter(([, zero]) => zero).map(([f]) => f), ["working", "needs", "idle", "offline"], "every 0 chip is greyed (an agent with no activity reported is On, so not Idle)");
+  assert.deepEqual(chips.map(([f]) => f), ["all", "working", "needs", "idle", "stopped", "offline", "other"], "the six, in order; no Stuck when nothing is stuck; Other only when it holds one (this agent reports no activity)");
+  assert.deepEqual(chips.filter(([, zero]) => zero).map(([f]) => f), ["working", "needs", "idle", "stopped", "offline"], "every 0 chip is greyed (an agent with no activity reported is On, so not Idle)");
   assert.match(h, /data-filter="working" aria-pressed="false" disabled="">Working now <span class="or-chip-count">0<\/span>|data-filter="working" aria-pressed="false" disabled>Working now <span class="or-chip-count">0<\/span>/, "Working now 0 is said, and can't be picked");
   assert.match(src("web/places/agents/views.mjs"), /class="v2-panel v2-rigs"/, "the location's Rigs panel stacks by its own width (studio.css container query)");
   assert.match(src("web/shell/studio.css"), /@container \(max-width: 480px\)[\s\S]*?\.v2-rigs tr[^{]*\{ padding/);
@@ -306,7 +306,10 @@ test("ONE set of state words (stateOf), the same on cards, the table, the tree a
     [{ kind: "idle" }, "idle", "Idle"],
     [{ kind: "unknown", last: at(30) }, "unknown", "Running"],             // switched on, activity not reported (a Pi seat may be working)
     [{ kind: "unknown" }, "unknown", "Running"],
-    [{ kind: "offline", last: at(30) }, "offline", "Offline"],
+    [{ kind: "stopped", last: at(30) }, "offline", "Stopped"],
+    [{ kind: "lost", last: at(30) }, "lost", "Stopped unexpectedly"],
+    [{ kind: "unreadable", last: at(30) }, "unknown", "Status unknown"],
+    [{ kind: "released", last: at(30) }, "unknown", "Status unknown"],
     [{ kind: "working", seen: true, seenAt: at(90) }, "unknown", /^Last seen /],   // its machine can't be reached: what it had, greyed, never green
     [{ kind: "offline", seen: true }, "unknown", "Last seen"],
     [{ kind: "", net: true, connection: "disconnected" }, "offline", "Disconnected"],
@@ -336,7 +339,12 @@ test("ONE set of state words (stateOf), the same on cards, the table, the tree a
   // The card has room for the detail; the table keeps the short word.
   assert.match(views[0], /Running · activity isn't reported/); assert.match(views[1], />Running</);
   for (const v of views) { assert.match(v, /Working · now/); assert.doesNotMatch(v, />On</); }
-  assert.match(toHtml(treeTpl(m, { scope: "", agent: "" }, ctxOf(), {})), /data-key="a:p@r">[\s\S]*?<span class="or-dot unknown" title="Not reported">/, "the tree's dot follows it");
+  assert.match(toHtml(treeTpl(m, { scope: "", agent: "" }, ctxOf(), {})), /data-key="a:p@r">[\s\S]*?<span class="or-dot unknown" title="Not reported"><span class="vh">Running<\/span>/, "the tree's dot follows it");
+  // A dot's state is in its link's text too: its title doesn't reach the link's accessible name.
+  for (const [v, h] of [["tree", toHtml(treeTpl(m, { scope: "", agent: "" }, ctxOf(), {}))], ["graph", toHtml(graphTpl(m, m.rows, parseScope(""), ctxOf()))]]) {
+    assert.match(h, /"a:w@r"(?:(?!<\/a>)[\s\S])*<span class="vh">Working · now<\/span>/, `${v}: the words the card says`);
+    if (v === "graph") assert.doesNotMatch(h.slice(h.indexOf('class="gc-legend"')), /class="vh"/, "the legend's words are beside its dots");
+  }
 });
 
 test("no filler: an agent with no latest activity has no activity line on its card", () => {
@@ -344,7 +352,7 @@ test("no filler: an agent with no latest activity has no activity line on its ca
     says: new Map([["talker@r", { says: "Rewrote the setup guide's first page.", log: [] }]]) });
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
   const quiet = /<article class="or-agent-card [^"]*" data-agent="quiet@r">([\s\S]*?)<\/article>/.exec(h)[1];
-  assert.doesNotMatch(quiet, /or-agent-card-says/, "nothing read: no line"); assert.match(quiet, />Offline</);
+  assert.doesNotMatch(quiet, /or-agent-card-says/, "nothing read: no line"); assert.match(quiet, />Stopped</);
   assert.match(h, /<p class="or-agent-card-says">Rewrote the setup guide&#39;s first page\.<\/p>|<p class="or-agent-card-says">Rewrote the setup guide's first page\.<\/p>/);
   for (const f of ["views.mjs", "locations.mjs"]) assert.doesNotMatch(src(`web/places/agents/${f}`), /Working through the list/, f);
 });
@@ -398,10 +406,10 @@ test("connected chat agents read as the network side words them: Active (All onl
   assert.equal(by("ana-gemini").words, "Disconnected"); assert.equal(by("new-bot").words, "Connected");
   for (const f of ["working", "idle", "offline"]) assert.equal(inFilter(by("ana-chatgpt"), f), false, `Active isn't under ${f}`);
   assert.equal(inFilter(by("theo-claude"), "idle"), true); assert.equal(inFilter(by("ana-gemini"), "offline"), true); assert.equal(inFilter(by("new-bot"), "idle"), false);
-  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, idle: 1, other: 2 }, "Active and Connected are Other, so the chips add up to All");
+  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 1, stopped: 0, lost: 0, idle: 1, other: 2 }, "Active and Connected are Other, so the chips add up to All");
   assert.equal(inFilter(by("ana-chatgpt"), "other"), true); assert.equal(inFilter(by("new-bot"), "other"), true); assert.equal(inFilter(by("theo-claude"), "other"), false);
   const h = toHtml(cardsTpl(m, m.rows, parseScope(""), ctxOf(), "default"));
-  assert.match(h, /data-agent="net:n1">[\s\S]*?<div class="or-agent-card-state working"><span class="or-dot working"><\/span>Active · 2 minutes ago<\/div>/);
+  assert.match(h, /data-agent="net:n1">[\s\S]*?<div class="or-agent-card-state working"><span class="or-dot working"[^>]*><\/span>Active · 2 minutes ago<\/div>/);
   assert.doesNotMatch(h, /waiting for it/, "no partial count in Studio (only the network sees every ask)");
 });
 
@@ -590,30 +598,74 @@ test("a machine linked without Tailscale: refused or never connected is the reas
 // other offline or disconnected agent waits in one collapsed "Offline · N" group at the end.
 const qrow = (name, extra = {}) => ({ id: `${name}@r`, name, app: "claude-code", rig: "r", pod: "x", loc: "here", kind: "idle", cls: "idle", line: "", words: "Idle",
   needsMe: false, stuck: false, says: "", askText: "", ask: "", log: [], terminal: true, conversation: true, net: false, whose: "", last: null, ...extra });
-test("Needs a look narrows: needs-you and stuck however old; a disconnection only for a day; plain offline never", () => {
+test("Needs a look narrows: needs-you and stuck however old; a disconnection or an unexpected stop only for a day; a stop on purpose never", () => {
   const now = Date.parse("2026-12-06T12:00:00Z"), ago = (ms) => new Date(now - ms).toISOString();
-  assert.equal(needsLook(qrow("asks", { kind: "offline", needsMe: true, last: ago(9 * LOST_RECENT_MS) }), now), true, "an offline agent with a needs-you stays");
+  assert.equal(needsLook(qrow("asks", { kind: "stopped", needsMe: true, last: ago(9 * LOST_RECENT_MS) }), now), true, "a stopped agent with a needs-you stays");
   assert.equal(needsLook(qrow("stuck", { stuck: true, last: ago(9 * LOST_RECENT_MS) }), now), true, "stuck stays however old");
   assert.equal(needsLook(qrow("lost-now", { kind: "disconnected", net: true, last: ago(LOST_RECENT_MS - 60000) }), now), true, "lost within the day");
   assert.equal(needsLook(qrow("lost-old", { kind: "disconnected", net: true, last: ago(LOST_RECENT_MS + 60000) }), now), false, "lost more than a day ago");
   assert.equal(needsLook(qrow("lost-unknown", { kind: "disconnected", net: true, last: null }), now), false, "no readable time isn't recent");
   assert.equal(needsLook(qrow("lost-bad", { kind: "disconnected", net: true, last: "not a date" }), now), false);
-  assert.equal(needsLook(qrow("stopped", { kind: "offline", cls: "offline", words: "Offline" }), now), false, "a stopped seat is simply offline");
-  assert.equal(quietOffline(qrow("stopped", { kind: "offline" }), now), true);
+  assert.equal(needsLook(qrow("crashed", { kind: "lost", last: ago(LOST_RECENT_MS - 60000) }), now), true, "stopped unexpectedly within the day");
+  assert.equal(needsLook(qrow("crashed-old", { kind: "lost", last: ago(LOST_RECENT_MS + 60000) }), now), false);
+  assert.equal(needsLook(qrow("stopped", { kind: "stopped", last: ago(60000) }), now), false, "a seat stopped on purpose needs nobody, however recent");
+  assert.equal(quietStopped(qrow("stopped", { kind: "stopped" })), true); assert.equal(quietStopped(qrow("asks", { kind: "stopped", needsMe: true })), false);
+  assert.equal(quietStopped(qrow("crashed", { kind: "lost" })), false); assert.equal(quietOffline(qrow("stopped", { kind: "stopped" }), now), false);
   assert.equal(quietOffline(qrow("lost-old", { kind: "disconnected", last: ago(2 * LOST_RECENT_MS) }), now), true);
   assert.equal(quietOffline(qrow("seen", { kind: "stale", cls: "idle", words: "Last seen 3 Dec" }), now), false, "'Last seen' (unreachable) stays where it is");
-  assert.equal(quietOffline(qrow("asks", { kind: "offline", needsMe: true }), now), false, "never in both groups");
+  assert.equal(quietOffline(qrow("asks", { kind: "disconnected", needsMe: true }), now), false, "never in both groups");
 });
-test("Cards (All): the quiet Offline group comes last, collapsed, with its words; a filter chip or a pod shows no group", () => {
+test("Cards (All): the stopped seats come after the rest, in view, then the quiet Offline group, collapsed, with its words; a filter chip or a pod shows no group", () => {
   const rows = [qrow("busy", { kind: "working", cls: "working", words: "Working" }), qrow("asks", { needsMe: true, kind: "asked", cls: "waiting", words: "Needs you" }),
-    qrow("off-a", { kind: "offline", cls: "offline", words: "Offline" }), qrow("off-b", { kind: "offline", cls: "offline", words: "Offline" })];
+    qrow("off-a", { kind: "disconnected", cls: "offline", words: "Disconnected" }), qrow("off-b", { kind: "disconnected", cls: "offline", words: "Disconnected" }),
+    qrow("rests", { kind: "stopped", cls: "offline", words: "Stopped" })];
   const model = { locations: [{ key: "here", name: "harbor-box", kind: "here", rows }] };
   const h = toHtml(cardsTpl(model, rows, parseScope(""), ctxOf(), "default", true));
   assert.match(h, /Needs a look · 1 <span>always first, whatever location<\/span>/, "only the one that needs you");
-  assert.match(h, /<section class="v2-section v2-quiet"><details><summary class="v2-sec"><h2 class="v2-sech">Offline · 2<\/h2><\/summary><p class="v2-sub">Stopped on their machines, or disconnected for more than a day\.<\/p>/);
+  assert.match(h, /<section class="v2-section v2-quiet"><details><summary class="v2-sec"><h2 class="v2-sech">Offline · 2<\/h2><\/summary><p class="v2-sub">Disconnected for more than a day\.<\/p>/);
   assert.ok(h.lastIndexOf('data-agent="off-a@r"') > h.indexOf("Offline · 2"), "offline cards sit inside the group, after everything else");
+  assert.match(h, /<details open(="")?><summary class="v2-sec"><h2 class="v2-sech">Stopped · 1<\/h2><\/summary>/, "stopped work stays in view");
+  assert.ok(h.indexOf("Stopped · 1") > h.indexOf('data-agent="busy@r"') && h.indexOf("Stopped · 1") < h.indexOf("Offline · 2"));
+  assert.equal((h.match(/data-agent="rests@r"/g) ?? []).length, 1);
   assert.equal((h.match(/data-agent="off-a@r"/g) ?? []).length, 1, "never repeated under the location");
-  assert.doesNotMatch(toHtml(cardsTpl(model, rows.filter((r) => r.kind === "offline"), parseScope(""), ctxOf(), "default", false)), /v2-quiet/, "the Offline chip shows them plainly");
+  assert.doesNotMatch(toHtml(cardsTpl(model, rows.filter((r) => r.kind === "disconnected"), parseScope(""), ctxOf(), "default", false)), /v2-quiet/, "the Offline chip shows them plainly");
+});
+
+// A seat that isn't running, or can't be checked: the same words on every view, with Restart where it can be restarted.
+test("Stopped, Stopped unexpectedly and Status unknown read the same on the cards, the table, the tree and the graph", () => {
+  const seats = [agent("rests", "r", "p", { state: "stopped" }), agent("crashed", "r", "p", { state: "detached" }), agent("hidden", "r", "p", { state: "unreadable", about: { activity: "idle" } }), agent("freed", "r", "p", { state: "released" })];
+  const paired = { machine: { id: "shop-b", name: "Shop B", page: "https://shop-b.example/" }, agents: [{ id: "m:shop-b:far@shop", seat: "far@shop", name: "far", rig: "shop", pod: "p", app: "codex", state: "detached" }] };
+  const m = buildModel({ hereName: "h", agents: seats, others: [paired], roster: { canSend: true } }), c = { ...ctxOf(), href: (t) => `/agents/${encodeURIComponent(t.agent)}${t.restart ? `?restart=${t.restart}` : ""}` };
+  const words = { rests: "Stopped", crashed: "Stopped unexpectedly", hidden: "Status unknown", freed: "Status unknown", far: "Stopped unexpectedly" };
+  assert.deepEqual(Object.fromEntries(m.rows.map((r) => [r.name, r.words])), words);
+  const views = { cards: toHtml(cardsTpl(m, m.rows, parseScope(""), c, "default")), table: toHtml(tableTpl(m, m.rows, parseScope(""), c)), tree: toHtml(treeTpl(m, { scope: "", agent: "" }, c, {})), graph: toHtml(graphTpl(m, m.rows, parseScope(""), c)) };
+  const part = (v, name) => { const r = m.rows.find((x) => x.name === name), h = views[v], at = h.indexOf(v === "tree" || v === "graph" ? `"a:${r.id}"` : `data-agent="${r.id}"`); assert.ok(at >= 0, `${v} ${name}`);
+    return h.slice(at, h.indexOf(v === "cards" ? "</article>" : v === "table" ? "</tr>" : "</a>", at)); };
+  for (const v of Object.keys(views)) {
+    assert.doesNotMatch(views[v].replace(/<div class="gc-legend">[\s\S]*/, ""), /Offline|Detached|>Idle</, v);
+    for (const [name, w] of Object.entries(words)) {
+      const h = part(v, name);
+      assert.ok(h.replace(/<[^>]*>/g, "").includes(w) || new RegExp(`role="img" aria-label="${w}"`).test(h), `${v}: ${name} says ${w} in its text, not only in a title`);
+      assert.equal(h.includes('class="v2-lost"'), w === "Stopped unexpectedly", `${v}: only an unexpected stop has the icon (${name})`);
+      if (v === "cards" || v === "table") assert.equal(h.includes("reach this computer's terminals to check."), name === "hidden", `${v}: only an unread tmux says so (${name})`);
+    }
+  }
+  for (const v of ["cards", "table"]) {
+    for (const name of ["rests", "crashed"]) assert.match(part(v, name), new RegExp(`data-restart[^>]* href="/agents/${name}%40r\\?restart=1">Restart<`), `${v} ${name}`);
+    assert.match(part(v, "far"), /href="https:\/\/shop-b\.example\/agents\/far%40shop\?restart=1" target="_blank" rel="noopener">Restart ↗</, "its own Studio restarts it");
+    for (const name of ["hidden", "freed"]) assert.doesNotMatch(part(v, name), /Restart/, `${v} ${name}`);
+  }
+  assert.doesNotMatch(toHtml(cardsTpl(buildModel({ hereName: "h", agents: seats, roster: { canSend: false } }), m.rows.slice(0, 0).concat(buildModel({ hereName: "h", agents: seats, roster: { canSend: false } }).rows), parseScope(""), c, "default")), /Restart/, "a viewer who can't restart isn't offered it");
+  assert.deepEqual(stateCounts(m.rows), { working: 0, needs: 0, stuck: 0, offline: 0, stopped: 1, lost: 2, idle: 0, other: 2 });
+  assert.deepEqual(m.rows.filter((r) => inFilter(r, "stopped")).map((r) => r.name).sort(), ["crashed", "far", "rests"]);
+});
+test("an open ask keeps a seat under Needs you whatever its state; a prompt does while tmux can't be read", () => {
+  const asks = new Map(["stopped", "detached", "unreadable", "released"].map((s) => [`${s}@r`, { at: new Date().toISOString(), id: "q", text: "Which?" }]));
+  const m = buildModel({ hereName: "h", agents: [...asks.keys()].map((id) => agent(id.split("@")[0], "r", "p", { state: id.split("@")[0] })), asks });
+  for (const r of m.rows) { assert.equal(r.needsMe, true, r.name); assert.equal(needsLook(r), true, r.name); }
+  const prompt = (state) => buildModel({ hereName: "h", agents: [agent("a", "r", "p", { state, about: { activity: "needs-input" } })] }).rows[0];
+  assert.equal(prompt("unreadable").needsMe, true); assert.equal(prompt("unreadable").words, "Status unknown");
+  for (const s of ["stopped", "detached", "released"]) assert.equal(prompt(s).needsMe, false, `${s}: its prompt ended with its session`);
 });
 
 // The team's time zone: this machine's page says the daily schedule in the saved

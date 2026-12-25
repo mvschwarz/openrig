@@ -102,7 +102,8 @@ export function signinLostWithAccount(a, current) {
  * null when nothing holds it (working, idle, or not known).
  * @param {any} a a roster agent (home: a.about.*; another machine's: a.*)
  * @param {{ asked?: boolean }} [o] asked: an open ask from it to this person
- * @returns {null | { reason: "signin" | "stopped" | "limit" | "prompt" | "asked", provider: "claude" | "codex" | null, lost: boolean, checking?: true, resetsAt?: string | null }}
+ * @returns {null | { reason: "signin" | "stopped" | "limit" | "prompt" | "asked", provider: "claude" | "codex" | null, lost: boolean, checking?: true, onPurpose?: true, resetsAt?: string | null }}
+ *   onPurpose: a person stopped it, so its open work is paused but needs nobody
  */
 export function recoveryOf(a, { asked = false } = {}) {
   if (!a || typeof a !== "object") return null;
@@ -113,8 +114,8 @@ export function recoveryOf(a, { asked = false } = {}) {
     const checking = (a.signinChecking ?? a.about?.signinChecking) === true;
     return { reason: "signin", provider: signin, lost: !checking && (a.signinLost ?? a.about?.signinLost) === true, ...(checking ? { checking: true } : {}) };
   }
-  if (OFFLINE.has(a.state)) return { reason: "stopped", provider: null, lost: false };
-  if ((a.about?.activity ?? a.activity) === "needs-input") return { reason: "prompt", provider: null, lost: false };
+  if (OFFLINE.has(a.state)) return { reason: "stopped", provider: null, lost: false, ...(a.state === "stopped" ? { onPurpose: true } : {}) };
+  if ((a.about?.activity ?? a.activity) === "needs-input" && a.state !== "released") return { reason: "prompt", provider: null, lost: false };
   const limit = usageLimitOf(a);
   if (limit) return { reason: "limit", provider: null, lost: false, resetsAt: limit.resetsAt };
   return asked ? { reason: "asked", provider: null, lost: false } : null;
