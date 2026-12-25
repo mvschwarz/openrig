@@ -502,28 +502,34 @@ class HealthProbeTimeoutError extends Error {
   }
 }
 
+/** The recent lines of a daemon log, trimmed and without blanks: what the start-failure messages read. */
+function recentDaemonLogLines(logContent: string | null): string[] {
+  return (logContent ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-20);
+}
+
+/** A native module built for another Node version, the commonest reason a daemon won't start after a Node upgrade:
+ *  the cause and its fix, or null when the recent log doesn't show it. */
+function nativeModuleMismatch(recentLines: string[]): string | null {
+  const mismatch = /ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|compiled against a different Node\.js version/i;
+  const recentBlock = recentLines.join("\n");
+  if (!mismatch.test(recentBlock)) return null;
+  const moduleName = /better[-_]?sqlite3/i.test(recentBlock) ? "better-sqlite3" : "the daemon's native module";
+  const detail = recentLines.find((line) => mismatch.test(line)) ?? recentLines[recentLines.length - 1]!;
+  return [
+    `Daemon failed to start under Node ${process.version} (${process.execPath}).`,
+    `${moduleName} could not load because its native binary does not match the active Node runtime.`,
+    `Recent daemon log: ${detail}`,
+    "Fix: switch back to the Node version used when @openrig/cli was installed, or reinstall @openrig/cli under the current node, then retry `rig daemon start`.",
+  ].join(" ");
+}
+
 function summarizeDaemonStartFailure(healthzUrl: string, logContent: string | null): string {
   const generic = `Daemon failed to start: healthz at ${healthzUrl} not responding`;
-  const lines = (logContent ?? "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return generic;
+  const recentLines = recentDaemonLogLines(logContent);
+  if (recentLines.length === 0) return generic;
 
-  const recentLines = lines.slice(-20);
-  const recentBlock = recentLines.join("\n");
-
-  if (/ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|compiled against a different Node\.js version/i.test(recentBlock)) {
-    const moduleName = /better[-_]?sqlite3/i.test(recentBlock) ? "better-sqlite3" : "the daemon's native module";
-    const detail = recentLines.find((line) => /ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|compiled against a different Node\.js version/i.test(line))
-      ?? recentLines[recentLines.length - 1]!;
-    return [
-      `Daemon failed to start under Node ${process.version} (${process.execPath}).`,
-      `${moduleName} could not load because its native binary does not match the active Node runtime.`,
-      `Recent daemon log: ${detail}`,
-      "Fix: switch back to the Node version used when @openrig/cli was installed, or reinstall @openrig/cli under the current node, then retry `rig daemon start`.",
-    ].join(" ");
-  }
+  const native = nativeModuleMismatch(recentLines);
+  if (native) return native;
 
   const detail = [...recentLines].reverse().find((line) => /error|ERR_|failed|exception|cannot|disk full/i.test(line))
     ?? recentLines[recentLines.length - 1]!;
@@ -1094,8 +1100,11 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     const dbConflict = startupLog.match(/^(?:Error: )?(OPENRIG_DB_CONFLICT:[^\r\n]*)/m)?.[1];
     // The daemon's own listen-failure line already carries the port guidance for EADDRINUSE.
     const listenFailed = startupLog.match(/^(OPENRIG_LISTEN_FAILED [^\r\n]*)/m)?.[1];
+    // The timeout path's reading of the log names a native-module mismatch and its fix; say it here too.
+    const native = nativeModuleMismatch(recentDaemonLogLines(startupLog));
     const guidance = dbConflict ? ` ${dbConflict}` : listenFailed ? ` ${listenFailed}` : /\bEADDRINUSE\b/.test(startupLog)
       ? ` ${occupiedPortGuidance(port)}`
+      : native ? ` ${native}`
       : ` See ${LOG_FILE} for details.`;
     childFailure = new Error(`Daemon child ${child.pid ?? "unknown"} exited before startup completed (code ${code}, signal ${signal ?? "none"}).${guidance}`);
     rejectExit(childFailure);

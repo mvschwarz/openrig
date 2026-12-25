@@ -606,6 +606,39 @@ describe("Daemon Lifecycle", () => {
     expect(deps.kill).not.toHaveBeenCalled();
   });
 
+  it("start: a child that exits because its native module doesn't match this Node says so, with the fix", async () => {
+    vi.useFakeTimers();
+    let log = "Earlier daemon log\n";
+    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null, unref: vi.fn() });
+    const deps = mockDeps({
+      fetch: vi.fn().mockRejectedValue(new Error("refused")),
+      readFile: vi.fn((p: string) => p === LOG_FILE ? log : null),
+      spawn: vi.fn(() => {
+        setTimeout(() => {
+          log += [
+            "Error: The module '/opt/openrig/node_modules/better-sqlite3/build/Release/better_sqlite3.node'",
+            "was compiled against a different Node.js version using",
+            "NODE_MODULE_VERSION 127. This version of Node.js requires",
+            "NODE_MODULE_VERSION 141.",
+            "code: 'ERR_DLOPEN_FAILED'",
+          ].join("\n") + "\n";
+          child.exitCode = 1;
+          child.emit("exit", 1, null);
+        }, 1);
+        return child as unknown as ChildProcess;
+      }),
+    });
+    const pending = startDaemon({ port: 7433 }, deps).catch((error) => error as Error);
+    await vi.runAllTimersAsync();
+    const error = await pending;
+
+    expect(error.message).toMatch(/exited before startup completed \(code 1/);
+    expect(error.message).toContain("better-sqlite3 could not load because its native binary does not match the active Node runtime");
+    expect(error.message).toContain("Fix: switch back to the Node version used when @openrig/cli was installed");
+    expect(error.message).not.toContain("See ");
+    expect(deps.writeFile).not.toHaveBeenCalledWith(STATE_FILE, expect.anything());
+  });
+
   it("start: a child that exits with the daemon's listen-failure line reports that line", async () => {
     vi.useFakeTimers();
     let log = "Earlier daemon log\n";
