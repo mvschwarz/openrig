@@ -52,6 +52,19 @@ describe("attributed proof judgments and derived readiness", () => {
     expect(after.items.find((i) => i.id === "R2")!.state).toBe("pending");
   });
 
+  it("an exact R id selects that R, even when an earlier R's promise is that id: the judgment is recorded on R2, not R1", () => {
+    const f = fixture();
+    f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. R2 **Observable:** the alias shows.\n- R2. Cancel it. Observable: the place frees.\n");
+    const before = readSliceReadiness(f.alpha);
+    expect(before.items.map((i) => [i.id, i.text])).toEqual([["R1", "R2"], ["R2", "Cancel it."]]);
+    const r2 = before.items[1]!;
+    const { judgment } = f.judge({ scope: "trial/slices/01-alpha", item: "R2", verdict: "accept", reason: "Cancelled and saw it free", evidence: ["proof/evidence.md"], expectedRevision: r2.revision, expectedPrevious: null });
+    expect(judgment.itemId).toBe("R2");
+    const after = readSliceReadiness(f.alpha);
+    expect(after.items.find((i) => i.id === "R2")!.state).toBe("accepted");
+    expect(after.items.find((i) => i.id === "R1")!.state).toBe("pending");
+  });
+
   it("an R's citation is its own line in SPEC.md, never an earlier example (commented or fenced) that repeats it", () => {
     const f = fixture();
     const spec = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n<!-- For example:\n- R1. Book a class. Observable: it shows. -->\n```md\n- R2. Cancel it. Observable: the place frees.\n```\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n";

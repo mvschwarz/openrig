@@ -9,13 +9,16 @@ export interface EvidenceTarget {
   rId?: string;
 }
 
-/** Whether `ref` names `targets[index]`. An R is named by its number, its position ("01" is the first R) or its text, which covers
- *  only the first R written that way, so two Rs with one promise and different checks are never both covered by one ref. A
+/** Whether `ref` names `targets[index]`. An R is named by its number (which names that R alone), its position ("01" is the first
+ *  R) or its text, which covers only the first R written that way, so two Rs with one promise and different checks are never both covered by one ref. A
  *  checkbox item is named by its text or its 1-based position. */
 export function refMatches(ref: string, targets: readonly EvidenceTarget[], index: number): boolean {
   const trimmed = ref.trim();
   const p = targets[index]!;
   if (p.rId) {
+    // An R's id names that R only: an earlier R whose promise reads "R2" is never covered by the ref "R2".
+    const named = targets.findIndex((q) => q.rId !== undefined && q.rId === trimmed.toUpperCase());
+    if (named >= 0) return named === index;
     if (trimmed.toUpperCase() === p.rId || trimmed === String(index + 1) || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)) return true;
     const byText = (q: EvidenceTarget) => trimmed === q.text || trimmed === q.rawText;
     return byText(p) && targets.findIndex(byText) === index;

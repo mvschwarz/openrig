@@ -216,7 +216,8 @@ checkboxes do not accept an item under the selected proof policy.
         for (const ref of refs) query.append("evidence", ref);
         const c = client(), view = await response(await c.get(`/api/proof?${query}`), projectSelected(opts.project, scope));
         const items = view.items as Array<{ id: string; text: string; index: number; revision: string; judgment: { id: string } | null }> | undefined;
-        const item = selector ? items?.find(i => i.id === selector || i.text === selector || String(i.index) === selector) : items?.length === 1 ? items[0] : undefined;
+        // An exact id comes first: an item whose text happens to be another item's id ("R2") never takes that item's judgment.
+        const item = selector ? items?.find(i => i.id === selector) ?? items?.find(i => i.text === selector || String(i.index) === selector) : items?.length === 1 ? items[0] : undefined;
         if (!item) throw new Error("Select one current item with scope#item; rig proof show lists IDs, text and indices");
         const subjectAt = opts.subject?.indexOf(":") ?? -1;
         if (opts.subject && subjectAt < 1) throw new Error("--subject must be kind:ref");

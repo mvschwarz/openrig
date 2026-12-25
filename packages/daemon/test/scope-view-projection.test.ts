@@ -146,6 +146,14 @@ describe("scope-view projection (store-direct)", () => {
     expect(d.proof).toEqual({ paired: 3, total: 3 });
   });
 
+  it("an evidence ref that is an R's id names only that R, even when an earlier R's promise reads the same", () => {
+    const R = "/root/slices/21-r-alias";
+    const spec = "---\nid: OPR.T.21\n---\n\n# Fixture\n\n## Requirements\n\n- R1. R2 **Observable:** the alias shows.\n- R2. Cancel it. Observable: the place frees.\n";
+    const files = { [`${R}/SPEC.md`]: spec, [`${R}/proof/qa.md`]: `---\nslice: OPR.T.21\nartifact_type: qa\nverdict: PASS\nevidences:\n  - "R2"\n---\nbody` };
+    const d = projectSliceScope(fsFixture(files, ["/root", "/root/slices", R, `${R}/proof`]), R)!;
+    expect(d.proofContract.map((c) => [c.id, c.text, c.paired])).toEqual([["R1", "R2", false], ["R2", "Cancel it.", true]]);
+  });
+
   it("pairs a text evidence ref that YAML.stringify folded onto a continuation line", () => {
     // `rig proof add` writes the C1 header with YAML.stringify, which folds a long plain scalar.
     const folded = `---

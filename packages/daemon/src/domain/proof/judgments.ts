@@ -306,7 +306,8 @@ export function recordJudgment(missionsRoot: string, input: JudgeInput, actor: s
   if (!current.policy) throw new JudgmentError("policy_required", "Author proofPolicy.judges at the slice, mission or project before judging");
   if (!current.policy.judges.includes(actor)) throw new JudgmentError("actor_not_authorized", `${actor} is not a judge under ${current.policy.source}`, 403);
   if (current.issues.length) throw new JudgmentError("readiness_unavailable", current.issues.join("; "), 409);
-  const item = current.items.find(i => i.id === input.item || String(i.index) === input.item || i.text === input.item);
+  // An exact id comes first: an item whose text happens to be another item's id ("R2") never takes that item's judgment.
+  const item = current.items.find(i => i.id === input.item) ?? current.items.find(i => String(i.index) === input.item || i.text === input.item);
   if (!item) throw new JudgmentError("item_missing", "Select one current item from rig proof show");
   if (!["accept", "reject", "withdraw"].includes(input.verdict) || !input.reason?.trim()) throw new JudgmentError("judgment_invalid", "Provide accept, reject or withdraw and the reason for that judgment");
   const evidence = input.evidence?.map(ref => evidenceAt(root, dir, ref)) ?? (input.verdict !== "accept" ? item.judgment?.evidence ?? [] : []);
