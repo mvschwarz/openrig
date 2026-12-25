@@ -20,6 +20,7 @@
 // for display.
 
 import { Command } from "commander";
+import { printCommandError } from "../cli-error.js";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
@@ -1490,8 +1491,7 @@ this host's operator token.`;
       const deps: DoctorDeps = doctorDepsOverride ?? defaultDoctorDeps();
       const loaded = loadHostRegistry();
       if (!loaded.ok) {
-        console.error(loaded.error);
-        process.exitCode = 1;
+        printCommandError(loaded.error, loaded.missing ? "host_registry_not_found" : "host_registry_invalid", opts.json);
         return;
       }
       const resolved = resolveHost(loaded.registry, id);
