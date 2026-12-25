@@ -17,6 +17,8 @@ const q1 = { id: "q1", question: "Ship it?", options: [{ id: "yes", label: "Ship
 // Each test its own item and view: the page keeps a view's answers for the session.
 const decision = (id) => ({ id, title: "Ship the release?", revision: "dr-1", layer: "current", open: true, assignee: { kind: "you", address: "maya@external" },
   from: { kind: "agent", name: "dev-build", address: "dev-build@team" }, reference: { ref: "GEN-0042" }, ask: { intent: "decision", questions: [q1], answers: {} } });
+const q2 = { id: "q2", question: "Tell the beta list?", options: [{ id: "tell", label: "Tell them", recommended: true }, { id: "quiet", label: "Not yet" }] };
+const twoQuestions = (id) => ({ ...decision(id), ask: { intent: "decision", questions: [q1, q2], answers: {} } });
 const prompt = (id) => ({ ...decision(id), title: null, askedIn: "conversation", permission: { lead: "dev-build asks to run:", command: "npm test" },
   ask: { intent: "decision", questions: [{ id: "q1", question: "Allow?", options: [{ id: "allow", label: "Allow once", recommended: true }, { id: "deny", label: "Deny" }] }], answers: {} } });
 const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [], addEventListener(t, fn) { this.listeners[t] = fn; } });
@@ -130,4 +132,38 @@ test("unchanged: a permission pick and the full form's Decide send at once", asy
   const decided = click(e, { decide: id }); await settle(); await decided;
   assert.equal(d.posts.length, 1, "Decide sends at once");
   assert.deepEqual(d.posts[0].choices, { q1: "no" });
+});
+
+// An open card with one question answers in one press. The press holds its answer with Undo, as A does; Undo sends
+// nothing and lets go of the pressed option; a second press while one is held does nothing; once it sends, it's that option, once.
+test("one press: an option on the open card is the answer, held with Undo; Undo sends nothing; the press again sends it once", async (t) => {
+  fake(t);
+  const id = "qitem-one-press", d = studio("v-one-press", [decision(id)]);
+  const e = await d.open({ open: id });
+  assert.match(e.innerHTML, /class="btn pri nd-pressb" type="button" data-press="qitem-one-press" data-q="q1" data-o="yes"/, "the recommended option first, filled, as a press");
+  assert.doesNotMatch(e.innerHTML, /class="btn pri" type="button" data-decide=/, "no Decide in the main row");
+  assert.match(e.innerHTML, /data-more-fold="qitem-one-press" aria-expanded="false">More ways to answer</, "the rest folded");
+  assert.match(e.innerHTML, /data-more-in="qitem-one-press" hidden/, "and shut");
+  await click(e, { press: id, q: "q1", o: "no" }); await settle();
+  assert.match(e.innerHTML, heldRow(id));
+  assert.match(e.innerHTML, /data-o="no" aria-pressed="true"/, "the pressed option shows while it's held");
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  await click(e, { undo: id }); await settle();
+  t.mock.timers.tick(30_000); await settle();
+  assert.equal(d.posts.length, 0, "Undo: nothing sent, and the second press while held did nothing");
+  assert.doesNotMatch(e.innerHTML, /aria-pressed="true"/, "Undo lets go of the pressed option");
+  await click(e, { press: id, q: "q1", o: "yes" }); await settle();
+  t.mock.timers.tick(5000); await settle();
+  assert.deepEqual(d.posts.map((b) => b.choices), [{ q1: "yes" }], "that option, once");
+  assert.equal(d.posts[0].decision?.kind ?? "one-time", "one-time", "the fold was shut: never a standing decision saved unseen");
+});
+
+test("which open cards answer in one press: one question with options; never two questions, words only, or a permission prompt", async (t) => {
+  fake(t);
+  for (const [it, presses, why] of [[decision("qitem-r1"), true, "one question with options"], [twoQuestions("qitem-r2"), false, "two questions keep the form"],
+    [{ ...decision("qitem-r3"), ask: { intent: "decision", questions: [{ id: "q1", question: "Why?", options: [] }], answers: {} } }, false, "words only"],
+    [prompt("qitem-r4"), false, "a permission prompt answers on its pick already"]]) {
+    const e = await studio(`v-${it.id}`, [it]).open({ open: it.id });
+    assert.equal(/data-press=/.test(e.innerHTML), presses, why);
+  }
 });

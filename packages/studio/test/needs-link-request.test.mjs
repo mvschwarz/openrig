@@ -59,7 +59,8 @@ test("another machine's link request points to that machine's own Studio, not th
 
 test("an ordinary decision keeps its options and Send", async () => {
   const html = await draw([itemOf("qitem-plain", { evidence: null })], "qitem-plain");
-  assert.match(html, /data-opt="qitem-plain"/);
+  // One question with options: its options answer in one press; Decide sits under "More ways to answer".
+  assert.match(html, /data-press="qitem-plain"/);
   assert.match(html, /data-decide="qitem-plain"/);
   assert.doesNotMatch(html, /data-link-request/);
 });

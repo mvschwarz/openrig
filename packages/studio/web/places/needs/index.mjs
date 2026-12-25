@@ -107,6 +107,14 @@ const showAll = new Set();
 const isLong = (s) => s.split("\n").length > 16 || s.length > 1400;
 // The open folds of background, by card (kept across the view's draws).
 const bgOpen = new Set();
+// "More ways to answer", by card (kept across the view's draws): open or shut as the person last left it; until they touch it, open only when
+// the card has words of theirs (a draft back after a reload is never hidden). While it's shut, a one-press answer goes one-time (quick): the
+// standing switch is in the fold, so a standing decision is never saved unseen.
+const moreOpen = new Map();
+/** Whether a card's fold shows. @param {string} k @param {unknown} words */
+const foldShown = (k, words) => (moreOpen.has(k) ? moreOpen.get(k) === true : !!String(words ?? "").trim());
+// The option a press is holding, by card: drawn pressed while its answer is held, let go on Undo. Never the card's chosen options.
+const pressing = new Map();
 // Its body as safe Markdown (the shared renderer: no raw HTML, links checked); plain text if the renderer can't run.
 // markdown()'s escape-first HTML (a string, the one trusted part), or, if it fails, the plain text as a template.
 // A path that names no file here is left as it is written, never followed by "(not available)" (quiet).
@@ -675,6 +683,13 @@ export const answerableHere = (i, data, layer = "") => {
   return !linkRequestOf(i) && data?.canAnswer === true && !i?.readOnly && !decided && !answered
     && !i?.parked && !i?.inTerminal && !!i?.revision && i?.ask?.intent !== "update";
 };
+/** An open card answers in one press when it can be answered here, asks one question with options,
+ *  and isn't a seat's permission prompt (that one already answers on a press): its options press to answer, recommended first, each held with
+ *  Undo as the A key's is; its own words, the standing switch, Decide and Decline fold under "More ways to answer". Several
+ *  questions, words only, updates and the rest keep the whole form. @param {any} i @param {any} data */
+export const onePressOf = (i, data, layer = "") => { const qs = i?.ask?.questions;
+  return answerableHere(i, data, layer) && !isPromptPick(i) && Array.isArray(qs) && qs.length === 1 && Array.isArray(qs[0]?.options) && qs[0].options.length > 0; };
+export const MORE_WORDS = Object.freeze({ fold: "More ways to answer" });
 export function recOf(i, data, layer = "") {
   const qs = i?.ask?.questions, one = Array.isArray(qs) && qs.length === 1 ? qs[0] : null, rec = one ? one.options?.find((o) => o.recommended) : null;
   return rec && answerableHere(i, data, layer) ? { q: one.id, o: rec.id, label: rec.label } : null;
@@ -785,6 +800,17 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const opts = qsList === null ? html`<p class="muted">This item's options can't be read. You can still answer in your own words.</p>`
     : qsList.map((q) => html`${qsList.length > 1 ? html`<span class="lab">${q.question}</span>` : nothing}<div class="opts" role="group" aria-label=${q.question ?? ""}>${q.options.map((o) => html`<button class="opt" type="button" data-opt=${keyOf(i)} data-q=${q.id} data-o=${o.id} aria-pressed=${String(ch[q.id] === o.id)}><span class="radio"></span><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
       results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>`);
+  // One press (onePressOf): the options answer, recommended first; a press is held undoMs with Undo (the A key's hold). As one row under the
+  // reading and the chat, the recommended one filled; options that carry a line on what each leads to keep
+  // their full rows, since the line needs the room.
+  const onePress = onePressOf(i, data, r.layer);
+  const pressOrder = onePress ? [...qsList[0].options.filter((o) => o.recommended), ...qsList[0].options.filter((o) => !o.recommended)] : [];
+  const rowMode = onePress && !pressOrder.some((o) => results?.get(o.id));
+  const isPressed = (o) => String(!!held && pressing.get(keyOf(i)) === o.id);
+  const pressBtns = rowMode ? pressOrder.map((o) => html`<button class="btn ${o.recommended ? "pri" : "sec"} nd-pressb" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${!!held}>${o.label}${o.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`) : nothing;
+  const pressOpts = onePress && !rowMode ? html`<div class="opts nd-press" role="group" aria-label=${qsList[0].question ?? ""}>${pressOrder.map((o) => html`<button class="opt press" type="button" data-press=${keyOf(i)} data-q=${qsList[0].id} data-o=${o.id} aria-pressed=${isPressed(o)} ?disabled=${!!held}><span><b>${o.label}</b>${o.recommended ? html`<span class="rec">Recommended</span>` : nothing}${
+      results?.get(o.id) ? html`<span class="opt-res" data-opt-result>${results.get(o.id)}</span>` : nothing}</span></button>`)}</div>` : nothing;
+  const ownBox = html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`;
   // A parked item is an agent's row waiting on the person: it has no answer of its own here; the person replies in that agent's
   // conversation.
   const answered = !!i.ask?.recorded || !!qsList?.length && qsList.every((q) => !!i.ask?.answers?.[q.id]);
@@ -809,13 +835,17 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const askee = askeeOf(i, ctx.lead);
   const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
+  const declineBtn = !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing;
+  const withdrawBox = !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing;
+  const termLink = senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing;
+  const shownFold = foldShown(keyOf(i), notes.get(`own:${keyOf(i)}`));
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
     pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
-      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>${
+      : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${onePress ? pressOpts : html`${opts}${ownBox}`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
     note}${
@@ -825,8 +855,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
-    answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
-    answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    answerable && !promptPick && !onePress ? decisionBits(i, notes, ch) : nothing}<div class="row">${pressBtns}${
+    answerable && !onePress ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
     // Where conversations aren't set up, 'Ask … about this' opens the card's reply box, not a dead conversation.
@@ -836,11 +866,13 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     link ? nothing : owner ? (th?.open ? nothing : html`<button class="btn ghost" type="button" data-tstart=${keyOf(i)}>Ask ${owner.name}</button>`)
     : (noNetwork && (decided || i.open === false)) ? nothing : html`<button class="btn ghost" type="button" data-focusreply=${noNetwork ? keyOf(i) : nothing} data-ask=${noNetwork ? nothing : keyOf(i)}>${noNetwork ? "Add a note" : `Ask ${from?.kind === "agent" && !i.machine ? nameIn(from, named, from.name) : ctx.lead ? ctx.lead.split("@")[0] : "your lead"} about this`}</button>`}${
     // The board: Decline sits apart at the row's end, in words; it opens the reason box (a Decline tells whoever asked).
-    !link && canAct && canAnswer && r.layer === "current" && !i.inTerminal && !promptPick ? html`<button class="or-act nd-withdraw" type="button" data-more=${keyOf(i)} aria-expanded="false">Decline</button>` : nothing}</div>${
-    !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
+    !onePress ? declineBtn : html`<button class="btn ghost nd-ownwords" type="button" data-more-fold=${keyOf(i)} aria-expanded=${String(shownFold)}>${MORE_WORDS.fold}</button>`}</div>${
+    !onePress ? withdrawBox : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
-    senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
-  return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
+    !onePress ? termLink : nothing}${
+    // One press: everything else, under the row, behind "More ways to answer".
+    onePress ? html`<div class="nd-more-in" data-more-in=${keyOf(i)} ?hidden=${!shownFold}>${ownBox}${decisionBits(i, notes, ch)}<div class="row"><button class="btn sec" type="button" data-decide=${keyOf(i)}>${verb}</button>${declineBtn}</div>${withdrawBox}${termLink}</div>` : nothing}</div>`;
+  return html`<article class=${`ask-card open${th?.open ? " nd-chatting" : ""}`}>${head}${heldRow}${body}</article>`;
 }
 
 /** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
@@ -1722,8 +1754,28 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
         const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
+      // One press on an open card (onePressOf): the answer is held undoMs with Undo, as the A key's is, then sent. Words typed in the fold
+      // don't go with it (the card says so, as Decide does when picks and words are both given). One-time while the fold is shut.
+      if (ds.press) {
+        const it = find(ds.press); if (!it) return;
+        const k = keyOf(it), typed = String(/** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value ?? "").trim();
+        if (holds.has(k)) return;
+        const body = { choices: { [ds.q ?? ""]: ds.o ?? "" } }, quick = !foldShown(k, typed);
+        pressing.set(k, ds.o ?? "");
+        const send = () => act(() => answer(it, body, { quick, ...(typed ? { wordsKept: typed } : {}) }));
+        if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
+        return;
+      }
+      // "More ways to answer": opens or shuts the own words, the switch, Decide and Decline under the row; opened, the words box takes focus.
+      if (ds.moreFold !== undefined) {
+        const k = ds.moreFold, typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.value;
+        if (typeof typed === "string") notes.set(`own:${k}`, typed);
+        const open = !foldShown(k, notes.get(`own:${k}`)); moreOpen.set(k, open); draw();
+        if (open) /** @type {HTMLElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(k)}"]`))?.focus?.();
+        return;
+      }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
-      if (ds.undo) { if (unhold(ds.undo)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
+      if (ds.undo) { if (unhold(ds.undo)) { pressing.delete(ds.undo); draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
       // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
       if (ds.pick) {
         // One click answers: the closed card's choice goes as a one-time answer.
@@ -1863,7 +1915,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // Held undoMs with Undo before it sends (holdAnswer), the same answer; a navigation in the meantime doesn't drop it.
         // Triage moves on to the next card when it sends, if the person is still on its Undo (not when they've moved elsewhere meanwhile).
         if (rec && r.open === keyOf(i)) { e.preventDefault(); const k = keyOf(i), body = { choices: { [rec.q]: o } };
-          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: false })); };
+          const send = () => { if (globalThis.document?.activeElement?.matches?.(`[data-undo="${CSS.escape(k)}"]`)) triageFocus.set(d.viewKey, at); return act(() => answer(i, body, { quick: onePressOf(i, d, r.layer) && !foldShown(k, notes.get(`own:${k}`)) })); };
           if (holdAnswer(k, send)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); } }
         else if (rec) { e.preventDefault(); refocus = keyOf(i); ctx.go(ctx.href({ needs: { ...r, open: keyOf(i) } }), { replace: true }); }
       }

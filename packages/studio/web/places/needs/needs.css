@@ -121,3 +121,17 @@ openrig-shell[narrow] .nd-page .ask-card .hd b.ttl > .chev{display:none}
 .nd-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--or-space-2) var(--or-space-4)}
 .nd-tools > .nd-rows{flex:0 1 auto}
 .nd-tools > .nd-searchbar{flex:1 1 360px}
+/* One press: the options answer from one row under the reading and the chat, the recommended one
+   filled; "More ways to answer" ends the row and opens the own words, the switch, Decide and Decline under it. */
+.ask-card .nd-pressb{max-width:100%;white-space:normal;text-align:left;height:auto}
+.ask-card .nd-pressb .rec{margin-left:6px;color:inherit;opacity:.8;white-space:nowrap}
+.ask-card .nd-pressb[aria-pressed="true"]{box-shadow:0 0 0 2px var(--or-text,var(--ink))}
+.ask-card .nd-pressb:disabled:not([aria-pressed="true"]),.ask-card .opt.press:disabled:not([aria-pressed="true"]){opacity:.55}
+.ask-card .nd-ownwords{margin-left:auto}
+.ask-card .opt.press{cursor:pointer;text-align:left}
+.ask-card .opt.press:hover:not(:disabled),.ask-card .opt.press:focus-visible{box-shadow:inset 0 0 0 1px var(--muted)}
+.ask-card .nd-press .opt.press:has(.rec){box-shadow:inset 0 0 0 1px var(--accent-edge,var(--muted))}
+.ask-card .nd-more-in{display:flex;flex-direction:column;align-items:stretch;gap:12px;text-align:left}
+.ask-card .nd-more-in[hidden]{display:none}
+/* On a phone, while the chat is open, the path line and the tags fold so the answers stay near it. */
+@media (max-width:600px){.ask-card.nd-chatting .path,.ask-card.nd-chatting .tagline{display:none}}
