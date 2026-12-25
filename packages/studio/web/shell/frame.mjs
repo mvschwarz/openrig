@@ -6,6 +6,7 @@ import { icon } from "../kit/icons.mjs";
 import { SHELL_WORDS } from "../kit/shell-words.mjs";
 import { PEOPLE_WORDS, personSub } from "./people.mjs";
 import { shortAsOf, agoWords } from "./times.mjs";
+import { doorLink } from "./session.mjs";
 
 // The chrome's shared words (the header, the chooser, the account menu) are the kit's, one copy with openrig.ai's network shell
 // (kit/shell-words.mjs); the rest are Studio's own.
@@ -18,6 +19,8 @@ export const WORDS = Object.freeze({
   // openrig.ai out of reach: the networks as last known, and when.
   deskKept: (at) => (at ? `Couldn't reach openrig.ai. Showing your networks as of ${at}.` : "Couldn't reach openrig.ai."),
   atDesk: "At my desk", away: "Away", soon: "Coming soon", backToDefault: "Back to this browser's default", browserDefault: "this browser's default",
+  // Behind a door that names where people are invited (the host's info.invite).
+  invitePeople: "Invite people",
 });
 
 /** The header's label beside the O mark: "Studio · <machine>" on a machine's Studio, plain "Studio" when its name isn't known yet (openrig.ai,
@@ -154,12 +157,13 @@ export function siteLinks(info, desk = null) {
   }
   const withNet = (p) => (origin ? `${origin}${p}${net ? `${p.includes("?") ? "&" : "?"}n=${encodeURIComponent(net)}` : ""}` : "");
   // Plan & billing, Invite people and adding a hosted machine are openrig.ai's own pages, opened in this same tab, on the network's own
-  // page (openrig.ai picks it when the link names none).
+  // page (openrig.ai picks it when the link names none). Behind a door that names its own Invite people (info.invite), that is the link.
+  const invite = doorLink(info?.invite);
   // Help on every page: openrig.ai's help once openrig.ai's address is known; before that the Studio is self-hosted
   // OpenRig, whose public home is openrig.dev, so its docs index.
   // site and net: openrig.ai's origin and the network's id, for a page that builds its own link there (Add a location).
   return { account: info?.account?.href ? String(info.account.href) : "", help: withNet("/account?view=help") || OPENRIG_DOCS, networks: origin ? `${origin}/networks` : "",
-    plan: origin ? withNet("/account?view=plan") : "", invite: origin ? withNet("/account?view=people") : "", addHosted: origin ? withNet("/account?view=places") : "",
+    plan: origin ? withNet("/account?view=plan") : "", invite: invite || (origin ? withNet("/account?view=people") : ""), addHosted: origin ? withNet("/account?view=places") : "",
     site: origin, net: origin ? net : "" };
 }
 
@@ -179,16 +183,19 @@ export function peopleHtml({ people = [], state = "", cur = "", source = "", ids
 }
 
 /**
- * The account button and its menu: who (an e-mail, or the owner's name), then Account, Plan & billing and
- * All networks, each opening openrig.ai in this same tab; Viewing as (only with more than one person); Your mode (At my desk, Away coming
- * soon). The button is the kit's .or-avatar; the menu is the kit's <or-menu> over a plain <details>, as the network side's.
+ * The account button and its menu: who (an e-mail, or a name), then Account, Plan & billing and
+ * All networks, each opening openrig.ai in this same tab, and Invite people behind a door that names one; Viewing as (only with more than
+ * one person); Your mode (At my desk, Away coming soon); Sign out behind a door that names one. The button is the kit's .or-avatar; the
+ * menu is the kit's <or-menu> over a plain <details>, as the network side's.
+ * invite: the door's own Invite people link (info.invite), "" for none. signOut: whether the door names a sign-out (info.signOut).
  */
-export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false }) {
-  // Who: an e-mail when the host names one, else the owner's name (this Studio has no sign-in).
+export function accountHtml({ email = "", name = "", links = { account: "", help: "", networks: "", plan: "" }, choosable = false, viewing = "", mode = false, invite = "", signOut = false }) {
+  // Who: the admitted person's e-mail when the host names one (behind a door), else a name (this computer's owner, with no door).
   const who = String(email || name || "").trim(), first = (who[0] || "?").toUpperCase();
   const item = (href, words, extra = "") => (href ? `<a role="menuitem" href="${esc(href)}">${esc(words)}${extra}</a>` : "");
   const sep = `<div role="separator"></div>`;
-  const links1 = item(links.account, WORDS.account) + item(links.plan, WORDS.plan) + item(links.networks, WORDS.allNetworksMenu, `<span class="st-mend" aria-hidden="true">${icon("forward", { size: 14 })}</span>`);
+  const links1 = item(links.account, WORDS.account) + item(links.plan, WORDS.plan) + item(doorLink(invite), WORDS.invitePeople)
+    + item(links.networks, WORDS.allNetworksMenu, `<span class="st-mend" aria-hidden="true">${icon("forward", { size: 14 })}</span>`);
   return `<span slot="header-actions" class="ors-actions">`
     + `<or-menu label="${WORDS.yourAccount}"><details class="or-menu st-acct" data-account-menu>`
     + `<summary class="or-avatar" id="youbtn" aria-label="${WORDS.yourAccount}"${email ? ` title="Signed in as ${esc(email)}"` : ""}>${esc(first)}</summary>`
@@ -198,5 +205,6 @@ export function accountHtml({ email = "", name = "", links = { account: "", help
     + (choosable ? `<span class="st-mlab">${WORDS.viewingAs}</span><div class="st-mpeople" data-viewing-list>${viewing}</div>` : "")
     + (mode ? `<span class="st-mlab">${WORDS.mode}</span><div class="st-mmode"><div class="or-tabs segmented" role="group" aria-label="${WORDS.mode}" data-mode><button type="button" aria-pressed="true">${WORDS.atDesk}</button><button type="button" aria-pressed="false" disabled>${WORDS.away} <small>· ${WORDS.soon}</small></button></div></div>` : "")
     + (links.help ? `<a role="menuitem" class="ors-narrow-only" href="${esc(links.help)}">${WORDS.help}</a>` : "")
+    + (signOut ? `${sep}<button role="menuitem" type="button" data-signout>${WORDS.signOut}</button>` : "")
     + `</div></details></or-menu><span class="sub st-msg" id="youmsg" role="status"></span></span>`;
 }

@@ -124,6 +124,14 @@ export function accountLink(a) {
   if (typeof a.workspace === "string" && /^[a-z2-7]{16}$/.test(a.workspace)) u.searchParams.set("ws", a.workspace);
   return { href: u.href };
 }
+/** A link a door handles (config `signOut` and `invite`, from the daemon's Studio environment file): a path on this Studio's own origin
+ *  ("/…", never "//…"), or an https URL with no user name or password. Anything else (another scheme, a space, a backslash, a control
+ *  character, longer than 2048) is null: no link is offered. */
+export function doorLinkOf(v) {
+  if (typeof v !== "string" || !v || v.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(v)) return null;
+  if (v.startsWith("/")) return v.startsWith("//") ? null : v;
+  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password ? v : null; } catch { return null; }
+}
 /** The own computer's way back: with no account link in config, the openrig.ai this computer is enrolled with is Core's own record, GET /api/network/bindings installations[].site. Exactly one
  *  https site names it, and Studio's Account, Help and All networks lead there; none, or several different ones, name nobody (no guessed
  *  link). @param {any} body @returns {{ href: string } | null} */
@@ -303,6 +311,10 @@ export function loadConfig(file, env = process.env, { log = (line) => console.lo
     // The door: a server hooks module (the Studio SDK's contract/server-hooks.md, the same module Core gives the SDK) this host loads
     // and asks about every request and upgrade but /healthz (doorOf, loadDoor). Absent: no door, everything as before.
     door: doorOf(c.door),
+    // Behind a door: where the door signs a person out (POSTed from the account menu's Sign out) and where people are invited (the menu's
+    // Invite people). Each a same-origin path or an https URL (doorLinkOf); unset or unusable, the menu leaves that item out.
+    signOut: doorLinkOf(c.signOut),
+    invite: doorLinkOf(c.invite),
     // No shell Terminal on this machine: the person has no terminal here, so the page never offers a command to run in one; the
     // Terminal app is left out of the apps and /terminal/ answers that it isn't available here.
     noShell: c.noShell === true,
@@ -535,7 +547,12 @@ export function appListed(cfg, id, readFile = (f) => fs.readFileSync(f, "utf8"))
 // Everyone this host serves reached it on this computer, and inside there are no walls between people: `admitted`
 // is the only fact. `owner: true` is kept beside it, the same fact under the name older Apps' box-chat reads it by; it isn't a role, and
 // nothing here reads it.
+// Behind a door the viewer is the person it admitted, never this computer's owner: no owner name, and the principal's email as
+// admittedEmail. Their name is Core's name for the registered person the door named, which needs the people list, so the info answer
+// resolves it (`me`). The owner's name stays only for a Studio with no door.
 export function viewerOf(req, cfg) {
+  const p = req?.openrigPrincipal;
+  if (isPrincipal(p)) { const email = principalEmail(p); return { admitted: true, owner: true, name: null, ...(email ? { admittedEmail: email } : {}) }; }
   return { admitted: true, owner: true, name: cfg.owner?.name ? String(cfg.owner.name) : null };
 }
 
@@ -3010,7 +3027,15 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
         // A machine page has no lead of its own to ask (the lead lives in the account's Studio): no lead, and it says where home is.
         // home: false when this Studio has no folder for the Press (no Files root): Home stays hidden until the Press has something there.
         const account = await accountOf();
-        return json(res, 200, { ...UI, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me: { name: viewer.name }, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
+        // Who is viewing: behind a door, the admitted person (their email, and Core's name for the registered person the door named or
+        // whose email it is); else this computer's owner, as before.
+        const me = theDoor ? await (async () => { const id = (await actorOf(req).catch(() => null))?.id ?? null;
+          return { name: id ? list?.find((h) => h.id === id)?.name ?? null : null, email: viewer.admittedEmail ?? null }; })() : { name: viewer.name };
+        // A door's own links, offered only behind a door and only when configured: the page's Sign out and Invite people. door: true tells
+        // the page a door is in front, so it can read a door's refusal as being signed out.
+        const signOut = doorLinkOf(cfg.signOut), invite = doorLinkOf(cfg.invite);
+        const doorInfo = theDoor ? { door: true, ...(signOut ? { signOut } : {}), ...(invite ? { invite } : {}) } : {};
+        return json(res, 200, { ...UI, ...doorInfo, ...(exposed().length ? { exposed: { why: EXPOSED_WORDS.band } } : {}), ...(networkUnread.length ? { networkUnread } : {}), workspace: cfg.workspace, lead: !cfg.machinePage ? cfg.lead : null, owner: true, ...(cfg.machinePage ? { machinePage: cfg.machinePage, onMachinePage: true } : {}), me, person, choosable: (list?.length ?? 0) > 1, ...(account ? { account } : {}), ...(cfg.fleet ? { fleet: true } : {}), ...(pressDir(cfg).dir ? {} : { home: false }), ...(cfg.terminalWs === true ? { terminalWs: true } : {}), ...(cfg.noShell === true ? { noShell: true } : {}), ...(zoneOf(cfg) ? { teamZone: zoneOf(cfg) } : {}), ...(deskNet.known && !deskNet.none ? { network: true, networks: deskNetworks(deskNet.networks), ...(deskNet.stale ? { networksStale: true, networksAsOf: Number.isFinite(deskNet.asOf) ? new Date(deskNet.asOf).toISOString() : null } : {}),
           // The live binding (Core's, the one the roster reads) beside the enrollments: the header names it when no enrollment is connected
           // or the list is stale (old enrollments that read disconnected while the team's binding is live). The list stays as it is.
           // Only a binding read live now: a hub out of reach (stale: Core's last roster) adds nothing here, so the header says what the list

@@ -35,6 +35,8 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `origins` | Optional. The https addresses people open Studio at, each exactly `https://host` or `https://host:port`. Studio accepts them as Host and Origin. |
 | `previews` | Optional. The UI's preview slots, a list of 1 to 8: each a port from 1024 to 65535, or { port, origin } with the https origin a preview on that slot is reached at (your door's own name for it, through your tunnel). They're the loopback listeners Studio opens your team's running dev servers on, one per open preview, each on its own origin. Without it they're the UI port +41 to +44. |
 | `account`, `machinePage`, `network` | Optional. Passed into the UI's config as the UI reads them. |
+| `signOut` | Optional. Where your door signs a person out: a path on Studio's own address (`"/…"`, never `"//…"`) or an https URL. With it, the account menu offers **Sign out** (see below). Without it, there is no Sign out. |
+| `invite` | Optional. Where people are invited: an https URL or a path on Studio's own address. With it, the account menu offers **Invite people**, and People's Invite people opens it too. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
@@ -127,6 +129,40 @@ While your sign-in's issuer can't be reached, a door that checks each sign-in wi
 last saw signed in, until the principal's `exp`. So a sign-out, or a removal by the machine's owner, that happens during
 the outage takes effect only when the issuer answers again or the pass expires, whichever comes first. If you need a
 removal to reach running machines without the issuer, arrange that separately.
+
+### Who is viewing
+
+Behind a door, Studio shows the person it admitted, never the computer's owner. The account menu names them by the principal's
+`email`, else by the name OpenRig has for the registered person the principal names (`person`, or the registered person with that
+email). `GET /api/studio/info` answers `me: { name, email }` for them (either may be `null`), and `door: true`. Without a door, `me`
+is `{ name }`, this computer's owner, as before.
+
+### Sign out and Invite people
+
+Both appear only behind a door, and only when the environment file names them.
+
+- **Sign out** on a path, or an https URL at Studio's own address: the page sends a `POST` there from its own origin (the browser
+  sends the page's `Origin`; check it), without following a redirect, then opens `/`, which your door now answers with its sign-in.
+  If the `POST` fails (a network error, or a status of 400 or more), the menu says "Signing out didn't finish. Try again." and stays.
+  **Sign out** on an https URL at another address: the page opens it, and your page there signs the person out.
+- **Invite people** is a link to the address given.
+
+### When a sign-in ends while a page is open
+
+The page reads your door's answers to what it asks:
+
+- **Signed out.** A refusal the UI host marks `x-openrig-refused: door` with `401` or `403` (your door admitted no one), or a `401`
+  your door answers itself with JSON `{ "ok": false, "why": "Sign in…" }`, shows a band on every page: "You've been signed out of
+  this Studio. Sign in to answer anything here." with **Sign in**, which opens the same page again so your door can sign the person in
+  and bring them back. An answer the person had just written is kept: Needs you says it wasn't sent ("You've been signed out, so your
+  answer wasn't sent. It's still here. Sign in, then press Decide again.", and the same for a reply's Send), and its button reads
+  "Sign in to send" until the person is signed in again. The next good answer clears all of this. A `503` (your door not answering in
+  time) isn't read as signed out.
+- **Renew.** A `403` your door answers with `x-openrig-front-door: renew`, or a live connection it closes with code `4005`, reloads the
+  page once, so a top-level visit goes back through your door, which can sign the person in again without asking. The page reloads at
+  most once in 30 seconds, so a renew that doesn't work never loops; nothing refused is sent again.
+
+A Studio with no door never sees these answers, so it never shows any of this.
 
 ### In each process
 

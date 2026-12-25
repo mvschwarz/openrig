@@ -22,6 +22,7 @@ import { addressAfter } from "../agents/address-view.mjs";   // the asker's netw
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
+import { SIGNED_OUT, isSignedOut, session } from "../../shell/session.mjs";
 import { NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
 export { kindOf };
 
@@ -364,6 +365,7 @@ const replyState = (n, /** @type {string} */ agent = "") => !n ? nothing : n.out
   : n.outcome === "sent" ? html`<p class="muted" role="status">${n.kind === "resumed" ? PARK_WORDS.resumed(agent || "the agent") : "Sent"} · ${when(n.at)}</p>`
   : n.outcome === "uncertain" ? html`<p class="warn" role="status">Not confirmed. Check this card before sending again.</p>`
   : n.outcome === "changed" ? html`<p class="warn" role="status">${n.why ?? "This changed since you opened it, so your reply wasn't sent."}</p>`
+  : n.outcome === "signedout" ? html`<p class="warn" role="status" data-signed-out-note><b>${SIGNED_OUT.leadReply}</b> ${SIGNED_OUT.rest("Send")} <button class="btn sec sm" type="button" data-signin>${SIGNED_OUT.signIn}</button></p>`
   : n.outcome === "failed" ? html`<p class="warn" role="status">Didn't send: ${String(n.why ?? "it wasn't taken").replace(/[.\s]+$/, "")}. <button class="or-link" type="button" data-resend=${n.id}>Retry</button></p>` : nothing;
 // Ask the owner inside the card: the owner is the agent holding the item (as "Ask … about this" always chose: the parked row's agent,
 // else the asker). Our question goes through the agent's own conversation with the item's reference line (the host's send route), and the
@@ -410,7 +412,7 @@ function threadHtml(i, th, o, ctx, draft, activity = null) {
     : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
       : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
     box ? html`<label class="own"><span class="vh">Your question for ${o.name}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${o.name}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
-    box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`
+    box ? (isSignedOut() ? html`<button class="btn sec sm" type="button" data-signin>${SIGNED_OUT.send}</button>` : html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`)
       : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
       // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
       answered && !box && !["working", "needs-input"].includes(activity ?? "") ? html`<button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}<a class="lnk" href=${ctx.href({ agent: o.address, tab: "conv" })}>Open the conversation →</a></div>${
@@ -443,7 +445,7 @@ function replyBox(i, from, answered, draft = "", asking = false, named = pageNam
   // A refused or unconfirmed send keeps the words in the editor. live(): a newer read never overwrites what
   // the person is typing (the input listener keeps the draft, so it matches the box).
   // Where Ask can't open a thread, the card's note is never called Ask: "Add a note to this request" / "Add note".
-  return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row"><button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button></div>`;
+  return html`<label class="own"><span class=${asking ? "sub" : "vh"}>${asking ? "Add a note to this request" : "Your reply"}</span><textarea rows="2" data-keep=${keyOf(i)} data-reply=${keyOf(i)} maxlength="4000" placeholder=${asking ? "" : answered ? `Add a note for ${agent}…` : `Reply to ${agent}…`} .value=${live(draft)}></textarea></label><div class="row">${isSignedOut() ? html`<button class="btn sec sm" type="button" data-signin>${SIGNED_OUT.send}</button>` : html`<button class="btn sec sm" type="button" data-send=${keyOf(i)}>${asking ? "Add note" : "Send"}</button>`}</div>`;
 }
 // The attribution stands as its own sentence after the answer ("Green."), so it reads "Answered as
 // you." / "Answered by you, in Slack." / "For Sam · answered as you.", never a lowercase fragment ("Green. as you." / "Green. you.").
@@ -816,8 +818,10 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const promptTerminal = promptPick && !i.machine && typeof (i.asker ?? i.from)?.address === "string" && (i.asker ?? i.from).address
     ? ctx.href({ agent: (i.asker ?? i.from).address, tab: "term" }) : "";
   const verb = kindOf(i) === "Decide" ? "Decide" : "Send";
-  // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
-  const note = n?.outcome === "ended" ? endedLine(n, ctx)
+  // A send the door refused (signed out) says so above the buttons, with Sign in; the words stay in the box.
+  const note = n?.outcome === "signedout" ? html`<p class="warn" role="status" data-signed-out-note><b>${SIGNED_OUT.lead}</b> ${SIGNED_OUT.rest(verb)} <button class="btn sec sm" type="button" data-signin>${SIGNED_OUT.signIn}</button></p>`
+    // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
+    : n?.outcome === "ended" ? endedLine(n, ctx)
     : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>` : nothing;
   const long = why && isLong(sp ? sp.mainText : why), full = showAll.has(keyOf(i));
   const noNetwork = !!ctx.has && !ctx.has("network");
@@ -841,10 +845,11 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
     !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
       ? html`<div data-note-box=${keyOf(i)} ?hidden=${answerable && !notes.get(`ask-open:${keyOf(i)}`) && !String(notes.get(`draft:${keyOf(i)}`) ?? "").trim()}>${
-        replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
+        replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed", "signedout"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
     answerable && !promptPick ? decisionBits(i, notes, ch) : nothing}<div class="row">${
-    answerable ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    // Signed out (session.mjs): the box still takes words (kept as a draft), and the button signs in instead of sending.
+    answerable ? (isSignedOut() ? html`<button class="btn pri" type="button" data-signin>${SIGNED_OUT.send}</button>` : html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>`) : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
     // Where conversations aren't set up, 'Ask … about this' opens the card's reply box, not a dead conversation.
@@ -876,7 +881,7 @@ function restoreDrafts({ notes, chosen, restored }, items) {
 }
 let pruned = false;
 /** A failed read's words: the read's own why, as the server words it. */
-const whyOf = (d) => d?.why;
+const whyOf = (d) => (d?.signedOut === true ? SIGNED_OUT.read : d?.why);
 
 // The sidebar is drawn again in place when the view asks (ctx.refreshSidebar), so it keeps one render root per slot.
 const roots = new WeakMap();
@@ -1480,11 +1485,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // too (the write emptied the shared cache), and the card and its words would go with it.
     // A fresh root, so a button the click changed ("Sending…", disabled) comes back as drawn.
     const keepHere = () => { if (signal.aborted) return; root = mount(el); draw(); };
+    // Signed in or out (session.mjs): Decide and Send follow it in place, and a draft being written stays. Signed in again (another tab,
+    // say): a card's "You've been signed out" line goes, its words stay, and Decide is back.
+    session.addEventListener("change", () => {
+      if (signal.aborted) return;
+      if (!isSignedOut()) for (const [k, n] of [...notes]) if (n?.outcome === "signedout") notes.delete(k);
+      draw();
+    }, { signal });
     // After an answer, the card changes in place (no blank list and no wait on a fresh read from Core before it shows): a fresh
     // root, so the pressed button comes back as drawn, the card drawn from what the answer recorded, then a quiet re-read behind it (reread
     // draws in place and never over a newer write).
     let nextOpen = /** @type {string | null} */ (null);
-    const act = async (fn) => { const res = await fn(); fresh(); keepHere();
+    const act = async (fn) => { const res = await fn(); if (res === "signedout") { keepHere(); return res; } fresh(); keepHere();
       // The next card opens (its body is read on entry); with none left, the answered one just closes, in place.
       if (nextOpen !== null && !signal.aborted) { const k = nextOpen; nextOpen = null; if (k) { reenter(ctx.href({ needs: { ...r, open: k } })); return res; } filterTo({ open: "" }); }
       void reread(); return res; };
@@ -1509,6 +1521,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     else if (r.open && !notes.get(`thread:${r.open}`)) threadPeek(r.open);
     // A confirmed move changes one card. Keep its siblings (and their drafts) mounted while the sidebar/counts refresh.
     const moved = async (button, id, res) => {
+      if (res?.signedOut === true) { keepHere(); return; }   // nothing moved; the band says Sign in
       fresh();
       if (signal.aborted) return;
       const card = button.closest(".ask-card");
@@ -1588,6 +1601,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
             typed: typeof body.text === "string" && body.text.trim() ? body.text.trim() : (Object.keys(body.choices ?? {}).length ? words : "") }
         : res.ok && !res.item ? { outcome: "unknown", answerUnconfirmed: true, title: i.title, layer: r.layer, workstream: i.workstream, why: again ? NOT_SAVED : CHECKING }
         : res.ok ? { outcome: "partial", why: res.outcome === "already" ? "That was already answered. The rest still waits on you." : "Recorded. The rest still waits on you." }
+        // The door refused it (signed out). It never ran; the words and choice stay, and the card says so.
+        : res.signedOut === true ? { outcome: "signedout" }
         : (() => { const outcome = res.outcome ?? (res.status === 0 || res.status >= 500 ? "unknown" : res.status === 409 ? "changed" : res.status === 404 ? "gone" : "refused");
           // An unconfirmed answer (unknown, or a timeout) keeps its receipt too, so if Core closed the item, the warning
           // and Check stay after the next list read drops it.
@@ -1714,12 +1729,13 @@ export default /** @satisfies {import("../../types").Place} */ ({
         const cur = notes.get(`reply:${id}`);
         const own = cur?.attempt === attempt || (confirmed && cur?.op === op);
         const keepSent = cur?.op === op && cur.outcome === "sent" && !confirmed;
-        if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : uncertain ? { outcome: "uncertain" }
+        if (own && !keepSent) notes.set(`reply:${id}`, { id, op, attempt: cur?.attempt ?? attempt, text, ...(confirmed ? { outcome: "sent", at: res.at, kind: res.kind } : res.signedOut === true ? { outcome: "signedout" } : uncertain ? { outcome: "uncertain" }
           : res.outcome === "changed" ? { outcome: "changed", why: res.why } : { outcome: "failed", why: res.why }) });
         if (own && confirmed && notes.get(`draft:${id}`) === text) notes.delete(`draft:${id}`);
         if (!uncertain && ctx.store.get(k) === op && (confirmed || cur?.attempt === attempt)) ctx.store.set(k, null);   // only an unconfirmed send keeps its id for a retry; never retire another's
         // If the person has left this view, don't redraw (or remount) the page they're on now.
         if (signal.aborted) { fresh(); return; }
+        if (res.signedOut === true) { keepHere(); return; }   // the reply stays in its box, with Sign in
         fresh(); ctx.go(location.pathname + location.search, { replace: true }); return;
       }
       if (ds.retryRead !== undefined) { fresh(); ctx.go(location.pathname + location.search, { replace: true }); return; }
@@ -1765,12 +1781,12 @@ export default /** @satisfies {import("../../types").Place} */ ({
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
-      if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
+      if (ds.layer) { t.disabled = true; const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.id)?.id ?? ds.id, layer: ds.layer, viewKey: viewOf(find(ds.id)), ...(find(ds.id)?.machine ? { machine: find(ds.id).machine } : {}) } }); if (res.ok === false && !res.signedOut) notes.set(ds.id, { outcome: "refused", why: res.why }); await moved(t, ds.id, res); return; }
       if (ds.more) { const w = el.querySelector(`[data-wd="${CSS.escape(ds.more)}"]`); w.hidden = !w.hidden; t.setAttribute("aria-expanded", String(!w.hidden)); if (!w.hidden) w.querySelector("input")?.focus(); return; }
       if (ds.withdraw) { const reason = /** @type {HTMLInputElement | null} */ (el.querySelector(`input[data-reason="${CSS.escape(ds.withdraw)}"]`))?.value.trim(); t.disabled = true;
         // The line shows at once while the asker is told (no line for 2.5 s), then says what happened.
         notes.set("declined:last", { key: ds.withdraw, title: find(ds.withdraw)?.title ?? "", layer: r.layer, at: Date.now(), words: NWORDS.declining }); draw();
-        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
+        const res = await writeApi("/api/places/needs/layer", { method: "POST", body: { id: find(ds.withdraw)?.id ?? ds.withdraw, layer: "withdrawn", reason, viewKey: viewOf(find(ds.withdraw)), ...(find(ds.withdraw)?.machine ? { machine: find(ds.withdraw).machine } : {}) } }); if (res.ok === false) { notes.delete("declined:last"); if (!res.signedOut) notes.set(ds.withdraw, { outcome: "refused", why: res.why }); } else { const it = find(ds.withdraw), f = it?.from;
         notes.set("declined:last", { key: ds.withdraw, title: it?.title ?? "", layer: r.layer, at: Date.now(),
           words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
@@ -1806,6 +1822,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // The agent page's outcomes (agents/index.mjs): unconfirmed, waiting on a choice in its terminal, refused, or sent.
         const out = s.unknown || (s.ok === false && (s.status === 0 || s.status >= 500)) || (s.ok !== false && typeof s.delivered !== "boolean")
           ? { status: `Sent. ${o.name} hasn't confirmed it got your question yet.`, warn: false }
+          : s.ok === false && s.signedOut === true ? { status: `${SIGNED_OUT.leadQuestion} ${SIGNED_OUT.rest("Ask")}`, warn: true }   // the band says Sign in
           : s.ok === false && s.waiting ? { status: `Not sent. ${o.name} is waiting on a choice in its terminal. Answer it there, then ask again.`, warn: true, term: true }
           : s.ok === false ? { status: `${o.name} couldn't take your question. ${s.why ? String(s.why).replace(/[.\s]+$/, "") + ". " : ""}Try again, or open the conversation.`, warn: true }
           : { status: null, warn: false, sent: true };
