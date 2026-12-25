@@ -244,21 +244,25 @@ export function attemptAllows(method: string, path: string): boolean {
 
 /** why: this machine's own daemon's reason for refusing the attempt's pair request (such as no registered person to approve it), so the
  *  person who ran dial-home reads the fix, not only the outcome word. With outcome "unreached" (the connection never opened, so nothing
- *  reached the home and the link command is unused) or "turned-down" (the home answered, but didn't take this link command), what answered
- *  instead and what to do (attemptRefusal). */
+ *  reached the home and the link command is unused) or "not-opened" (something answered, maybe the home, and whether the link command was
+ *  used isn't known), what answered instead and what to do (attemptRefusal). */
 export interface AttemptDialResult { outcome: string; hostId?: string; code?: string; why?: string }
 
 /** Why an attempt's connection never opened, from one plain GET of the same address: never followed, and with only the door's pass the
- *  attempt was given (a plain GET can't use an attempt: the home's own route answers it 426). The home itself answering 426 means it's
- *  reachable and turned this link command down; anything else is what stood in front of it. */
-export async function attemptRefusal(opts: { homeUrl: string; attempt: string; headers?: Record<string, string>; signal?: AbortSignal; fetchImpl?: typeof fetch }): Promise<{ outcome: "unreached" | "turned-down"; why: string }> {
+ *  attempt was given, minus hop-by-hop headers (a plain GET can't use an attempt: the home's own route answers it 426, before any claim).
+ *  "unreached" only when nothing reached the home: no answer, a sign-in door's own 401, a redirect, or a refusal a CDN marks as its own.
+ *  Anything else is "not-opened": something answered, maybe the home itself, so whether the link command was used isn't known. */
+export async function attemptRefusal(opts: { homeUrl: string; attempt: string; headers?: Record<string, string>; signal?: AbortSignal; fetchImpl?: typeof fetch }): Promise<{ outcome: "unreached" | "not-opened"; why: string }> {
   const base = opts.homeUrl.replace(/\/$/, "");
   let origin = base; try { origin = new URL(base).origin; } catch { /* as given */ }
   const unreached = (what: string, next: string) => ({ outcome: "unreached" as const,
     why: `${what}. Nothing reached the home, so this link command is still unused. ${next}, then run the same command again while it's under 10 minutes old.` });
+  const notOpened = (why: string) => ({ outcome: "not-opened" as const, why });
+  // Only end-to-end headers: an upgrade or connection header from a headers file would make this GET a socket request that claims the attempt.
+  const headers = Object.fromEntries(Object.entries(opts.headers ?? {}).filter(([k]) => !HOP_BY_HOP.has(k.toLowerCase())));
   let r: Response;
   try {
-    r = await (opts.fetchImpl ?? fetch)(`${base}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, { headers: { ...(opts.headers ?? {}) }, redirect: "manual",
+    r = await (opts.fetchImpl ?? fetch)(`${base}/api/reverse-channel/attempt/${encodeURIComponent(opts.attempt)}`, { headers, redirect: "manual",
       signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000) });
   } catch (e) {
     const cause = (e as { cause?: { code?: unknown } }).cause?.code;
@@ -266,15 +270,21 @@ export async function attemptRefusal(opts: { homeUrl: string; attempt: string; h
       "Check the address, or try from another network");
   }
   void r.body?.cancel().catch(() => {});
-  if (r.status === 426) return { outcome: "turned-down", why: "The home answered, but didn't take this link command: it's been used, it expired, or it was made for another machine. Make a new one on the home." };
+  // The home answers any plain GET here 426, valid attempt or not: it's reachable, but that doesn't say why the connection didn't open.
+  if (r.status === 426) return notOpened("The home answered, but the link's connection didn't open. This link command may have been used or expired (make a new one on the home), or something in front of the home doesn't pass WebSocket connections (ask whoever runs it).");
   if (r.status === 401 && r.headers.has("x-openrig-front-door")) return unreached(`A sign-in door in front of ${origin} refused the connection (HTTP 401)`, "Give its pass with --headers-file, or ask whoever runs that machine");
   if (r.status >= 300 && r.status < 400) {
     let to = ""; try { to = new URL(r.headers.get("location") ?? "", base).host; } catch { /* no usable location */ }
     return unreached(`${origin} sent the connection elsewhere (HTTP ${r.status}${to ? ` to ${to}` : ""}), often a sign-in page in front of it`, "Not followed. Ask whoever runs that machine, or give the door's pass with --headers-file");
   }
-  const cloudflare = (r.headers.get("server") ?? "").toLowerCase() === "cloudflare" || r.headers.has("cf-ray");
-  return unreached(`${origin} refused the connection (HTTP ${r.status}${cloudflare ? " from Cloudflare" : ""})`, "Try from another network, or ask whoever runs that machine");
+  if ((r.headers.get("server") ?? "").toLowerCase() === "cloudflare" || r.headers.has("cf-ray")) {
+    return unreached(`${origin} refused the connection (HTTP ${r.status} from Cloudflare)`, "Try from another network, or ask whoever runs that machine");
+  }
+  // Another answer may be the home's own: an older OpenRig without the link route (404), or one failing.
+  return notOpened(`${origin} answered HTTP ${r.status} instead of the home's link, so the connection didn't open, and whether this link command was used isn't known. ${r.status === 404 ? "Check that OpenRig on the home is current" : "Ask whoever runs that machine"}, then try the same command again while it's under 10 minutes old, or make a new one on the home.`);
 }
+const HOP_BY_HOP = new Set(["upgrade", "connection", "host", "keep-alive", "transfer-encoding", "te", "trailer", "proxy-connection",
+  "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol"]);
 
 /** Dials an attempt and serves the home's pair client from this machine's own daemon; resolves with the outcome (and, approved, the
  *  machine's id at the home). `onCode` hears the pairing code the person approves on this machine. */

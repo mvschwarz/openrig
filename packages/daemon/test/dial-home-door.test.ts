@@ -43,7 +43,7 @@ describe("dial-home through a home's sign-in door", () => {
   it("the attempt's socket carries the door's pass (and nothing when none is given, as before)", async () => {
     const home = await homeDoor();
     const r = await runAttemptDial({ homeUrl: home.url, attempt: ATTEMPT, localUrl: "http://127.0.0.1:1", headers: { "Openrig-Door-Pass": "pass-1" }, deadlineMs: 3_000 });
-    expect(r.outcome).toBe("unreached");   // the upgrade was refused, so nothing reached the home (dial-home-unreached.test.ts)
+    expect(r.outcome).toBe("not-opened");   // the upgrade was refused, and this stand-in's plain 401 carries no door mark (dial-home-unreached.test.ts)
     expect(home.urls[0]).toBe(`/api/reverse-channel/attempt/${ATTEMPT}`);
     expect(home.upgrades[0]?.["openrig-door-pass"]).toBe("pass-1");
     await runAttemptDial({ homeUrl: home.url, attempt: ATTEMPT, localUrl: "http://127.0.0.1:1", deadlineMs: 3_000 });

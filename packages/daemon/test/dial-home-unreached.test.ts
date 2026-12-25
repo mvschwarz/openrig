@@ -34,16 +34,21 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(f.gets).toEqual([`/api/reverse-channel/attempt/${ATTEMPT}`]);
   });
 
-  it("any other refusal names its status, without claiming Cloudflare", async () => {
+  it("another answer may be the home's own, so it never claims nothing reached it; a 404 asks whether the home is current", async () => {
     const f = await front(403, { status: 403 });
-    expect((await dial(f.url)).why).toContain(`${f.url} refused the connection (HTTP 403). Nothing reached the home`);
+    const r = await dial(f.url);
+    expect(r.outcome).toBe("not-opened");
+    expect(r.why).toBe(`${f.url} answered HTTP 403 instead of the home's link, so the connection didn't open, and whether this link command was used isn't known. Ask whoever runs that machine, then try the same command again while it's under 10 minutes old, or make a new one on the home.`);
+    expect(r.why).not.toContain("Nothing reached the home");
+    const old = await front(404, { status: 404 });
+    expect((await dial(old.url)).why).toContain("answered HTTP 404 instead of the home's link, so the connection didn't open, and whether this link command was used isn't known. Check that OpenRig on the home is current");
   });
 
-  it("the home itself answering (426 to a plain GET) turned this link command down: used, expired, or for another machine", async () => {
+  it("the home answering a plain GET 426 says only that it's reachable: used or expired, or something in front not passing WebSocket connections", async () => {
     const f = await front(401, { status: 426 });
     const r = await dial(f.url);
-    expect(r.outcome).toBe("turned-down");
-    expect(r.why).toBe("The home answered, but didn't take this link command: it's been used, it expired, or it was made for another machine. Make a new one on the home.");
+    expect(r.outcome).toBe("not-opened");
+    expect(r.why).toBe("The home answered, but the link's connection didn't open. This link command may have been used or expired (make a new one on the home), or something in front of the home doesn't pass WebSocket connections (ask whoever runs it).");
   });
 
   it("a sign-in door's own 401 asks for its pass; a redirect is named and never followed", async () => {
@@ -73,5 +78,19 @@ describe("dial-home: a link whose connection never opened says what answered ins
     expect(seen).toHaveLength(1);
     expect(seen[0]?.["openrig-door-pass"]).toBe("pass-1");
     expect(seen[0]?.authorization).toBeUndefined();
+  });
+
+  it("the check drops hop-by-hop headers, so a headers file's upgrade can never make it a socket request that claims the attempt", async () => {
+    const seen: http.IncomingHttpHeaders[] = [];
+    const server = http.createServer((req, res) => { seen.push(req.headers); res.writeHead(426); res.end(); });
+    servers.push(server);
+    const url = await new Promise<string>((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)));
+    await attemptRefusal({ homeUrl: url, attempt: ATTEMPT, headers: { "Openrig-Door-Pass": "pass-1", Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "x", Host: "elsewhere.example" } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.upgrade).toBeUndefined();
+    expect(seen[0]?.["sec-websocket-key"]).toBeUndefined();
+    expect(String(seen[0]?.connection ?? "")).not.toMatch(/upgrade/i);
+    expect(seen[0]?.host).not.toBe("elsewhere.example");
+    expect(seen[0]?.["openrig-door-pass"]).toBe("pass-1");
   });
 });
