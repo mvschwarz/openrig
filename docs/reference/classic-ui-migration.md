@@ -54,7 +54,7 @@ After the merge:
 ## Rebuilding your changes in Studio
 
 The classic UI will be removed in a later release (see below), so plan where each of your changes goes. You build for
-Studio with the Studio SDK, the `@openrig/studio` npm package, at the exact version OpenRig pins (`0.9.0-pre.5`). A change
+Studio with the Studio SDK, the `@openrig/studio` npm package, at the exact version OpenRig pins (`0.9.0-pre.6`). A change
 can become a Studio app, or a surface in Studio.
 
 Until a change is rebuilt, keep running your fork at the classic UI's address.
