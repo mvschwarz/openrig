@@ -20,6 +20,9 @@ import { renderCaughtTransportError } from "../cli-error.js";
 import { daemonMayAnswer } from "../daemon-reachability.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
+import { DaemonGuardError } from "../daemon-reachability.js";
+import { statusGuardCode } from "../daemon-lifecycle.js";
+import { renderDaemonGuardError } from "../cli-error.js";
 
 interface AgentImageEntryWire {
   id: string;
@@ -119,7 +122,7 @@ Examples:
     const status = await getDaemonStatus(deps.lifecycleDeps);
     if (!daemonMayAnswer(status)) {
       // B8-1b: epistemic-matched language via the one helper (down ≠ busy).
-      const gm = statusGuardMessage(status); throw new Error(`${gm.fact} ${gm.action}`);
+      throw new DaemonGuardError(statusGuardMessage(status), statusGuardCode(status));
     }
     return deps.clientFactory(getDaemonUrl(status));
   }
@@ -148,7 +151,7 @@ Examples:
           console.log(`${e.name.padEnd(28)} v${String(e.version).padEnd(6)} ${e.runtime.padEnd(12)} forks: ${String(e.stats.forkCount).padStart(3)}  ~${String(e.derivedEstimatedTokens).padStart(6)} tokens  ${e.sourceType}${pinned}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -185,7 +188,7 @@ Examples:
           console.log(`  ${entry.notes.replaceAll("\n", "\n  ")}`);
         }
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
@@ -213,7 +216,7 @@ Examples:
         console.log("# Starter snippet (paste into agent.yaml):");
         console.log(preview.starterSnippet);
       } catch (err) {
-        console.error((err as Error).message);
+        if (!renderDaemonGuardError(err)) console.error((err as Error).message);
         process.exitCode = 1;
       }
     });
