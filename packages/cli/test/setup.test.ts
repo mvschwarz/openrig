@@ -514,12 +514,17 @@ describe("rig setup", () => {
   describe("offering rig's folder for the login shell", () => {
     const BIN = "/home/ada/.npm-global/bin";
     const LINE = `export PATH="${BIN}:$PATH"`;
-    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null }) => {
+    const run = async (opts: { shell?: string; files?: Record<string, string>; answer?: boolean | "no-ask"; unreadable?: boolean; unwritable?: boolean; otherInstall?: boolean | null; partial?: boolean; restoreFails?: boolean }) => {
       const files: Record<string, string> = { ...(opts.files ?? {}) };
       const said: string[] = [], asked: string[] = [];
       await offerLoginPath({ shell: opts.shell ?? "bash", home: "/home/ada", binDir: BIN,
         readFile: (p) => opts.unreadable ? null : files[p] ?? null,
-        appendFile: (p, c) => { if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c; },
+        appendFile: (p, c) => {
+          // A write that gets part of the line in before it fails (EFBIG under a file-size limit, say).
+          if (opts.partial) { files[p] = (files[p] ?? "") + c.slice(0, 8); throw new Error("EFBIG: file too large"); }
+          if (opts.unwritable) throw new Error("EACCES: permission denied"); files[p] = (files[p] ?? "") + c;
+        },
+        restore: (p, original) => { if (opts.restoreFails) throw new Error("EROFS"); if (original === null) delete files[p]; else files[p] = original; },
         exists: (p) => p in files, say: (l) => said.push(l), ...(opts.otherInstall ? { sameInstall: false } : opts.otherInstall === null ? { sameInstall: null } : {}),
         ...(opts.answer === "no-ask" ? {} : { ask: async (q: string) => { asked.push(q); return opts.answer === true; } }) });
       return { files, said, asked };
@@ -546,6 +551,17 @@ describe("rig setup", () => {
       expect(files).toEqual({ "/home/ada/.profile": "# mine\n" });
       expect(said).toEqual(["Couldn't write /home/ada/.profile (EACCES: permission denied), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
     });
+    // I88Mh: a write that changed part of the profile before it failed puts the profile back as it was, and says it's unchanged
+    // only once it reads back as it was; otherwise it says to check it.
+    it("a write that fails partway puts the profile back, and says it's unchanged only when it reads so", async () => {
+      const kept = await run({ answer: true, partial: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(kept.files).toEqual({ "/home/ada/.profile": "# mine\n" });
+      expect(kept.said).toEqual(["Couldn't write /home/ada/.profile (EFBIG: file too large), so it wasn't changed. To add it yourself, put this line in it:", `  ${LINE}`]);
+      const made = await run({ answer: true, partial: true });
+      expect(made.files).toEqual({});
+      const left = await run({ answer: true, partial: true, restoreFails: true, files: { "/home/ada/.profile": "# mine\n" } });
+      expect(left.said).toEqual([`Couldn't write /home/ada/.profile (EFBIG: file too large), and it may now end with part of the line: check its end, and remove anything after "# mine". To add it yourself, put this line in it:`, `  ${LINE}`]);
+    });
     it("on a yes, appends only the line, after a newline when the profile doesn't end with one", async () => {
       const { files } = await run({ answer: true, files: { "/home/ada/.profile": "# mine" } });
       expect(files["/home/ada/.profile"]).toBe(`# mine\n${LINE}\n`);
@@ -567,9 +583,16 @@ describe("rig setup", () => {
     });
     // Only an active PATH entry naming this exact folder counts as already there: a commented-out line, or a folder that
     // only starts with this one's name, doesn't.
-    it.each([[`# export PATH="${BIN}:$PATH"\n`], [`export PATH="${BIN}-old:$PATH"\n`]])("still offers when the profile only mentions it: %j", async (profile) => {
+    // I88Mf: another variable naming it, or a comment after a PATH line, isn't a PATH entry either.
+    it.each([[`# export PATH="${BIN}:$PATH"\n`], [`export PATH="${BIN}-old:$PATH"\n`], [`MANPATH="${BIN}"\n`], [`export PATH="$PATH" # ${BIN}\n`],
+      [`echo PATH=${BIN}\n`]])("still offers when the profile only mentions it: %j", async (profile) => {
       const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
       expect(asked).toHaveLength(1);
+    });
+    it.each([[`PATH="${BIN}:$PATH"\n`], [`export PATH=${BIN}:$PATH\n`], [`  export PATH="$HOME/x:${BIN}" # mine\n`], [`PATH+=":${BIN}"\n`]])(
+      "counts an active PATH assignment naming it: %j", async (profile) => {
+      const { asked } = await run({ answer: false, files: { "/home/ada/.profile": profile } });
+      expect(asked).toHaveLength(0);
     });
     // The rig this terminal finds isn't the install that's running (rig setup run by another path): its folder isn't the one
     // to add, so nothing is asked or written, and doctor's own fix names the right one.

@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, truncateSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { homedir, userInfo } from "node:os";
 import { shellQuote } from "../cross-host-executor.js";
@@ -911,12 +911,29 @@ export function sameInstallOf(ownDir: string, rigPath: string, readText: (p: str
   } catch { return null; }
 }
 
+/** A profile line's PATH value when the line assigns PATH (`PATH=…`, `PATH+=…`, with or without `export`), without a comment
+ *  after it (a `#` outside quotes that starts a word); null for any other line: a comment, another variable, a command. */
+export function pathAssignmentValue(line: string): string | null {
+  let quote: string | null = null, end = line.length;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]!;
+    if (quote) { if (c === quote) quote = null; else if (c === "\\" && quote === '"') i++; continue; }
+    if (c === "\\") { i++; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]!))) { end = i; break; }
+  }
+  const m = /^\s*(?:export\s+)?PATH\+?=(.*)$/.exec(line.slice(0, end));
+  return m ? m[1]!.trim() : null;
+}
+
 /** After a per-user npm prefix, a login shell (what an app such as Claude Desktop asks) may not find rig. On bash, offer to add
  *  rig's folder to the login profile, and append it only on the person's yes; with no yes, or no way to ask, print the line to
  *  add. The profile is the person's own file: it's only ever appended to, and one that exists but can't be read isn't touched.
  *  A profile that already has that folder on PATH is left alone. Other shells aren't offered yet (unverified there). */
 export async function offerLoginPath(input: { shell: string; home: string; binDir: string; readFile: (p: string) => string | null;
   appendFile: (p: string, c: string) => void; exists: (p: string) => boolean; ask?: (question: string) => Promise<boolean>; say: (line: string) => void;
+  /** Puts the profile back as it was (`original`, or no file for null) after an append that failed partway. */
+  restore?: (p: string, original: string | null) => void;
   /** false: the rig this terminal finds isn't the install running setup (doctor's same check); null: setup couldn't tell.
    *  Either way its folder isn't offered. */
   sameInstall?: boolean | null }): Promise<void> {
@@ -933,9 +950,10 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
   const read = input.readFile(profile);
   if (read === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
   const current = read ?? "";
-  // Only an active PATH line naming exactly this folder counts: not a comment, nor a folder that only starts with its name.
+  // Only a PATH assignment naming exactly this folder counts: not a comment, another variable, a comment after a PATH line, nor
+  // a folder that only starts with its name.
   const folder = new RegExp(`(^|[:="'\\s])${input.binDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[:"'\\s])`);
-  if (current.split("\n").some((l) => { const t = l.trim(); return !t.startsWith("#") && /PATH/.test(t) && folder.test(t); })) {
+  if (current.split("\n").some((l) => { const value = pathAssignmentValue(l); return value !== null && folder.test(value); })) {
     // Doctor warned anyway (that's why this runs): the folder is there, so something else is missing.
     input.say(`${profile} already puts ${input.binDir} on PATH, yet a login shell still can't find or start rig: rig doctor's fix says what's missing (node's folder, say).`);
     return;
@@ -946,7 +964,19 @@ export async function offerLoginPath(input: { shell: string; home: string; binDi
     const latest = input.readFile(profile);
     if (latest === null && input.exists(profile)) return byHand(`Couldn't read ${profile}`);
     try { input.appendFile(profile, `${latest && !latest.endsWith("\n") ? "\n" : ""}${line}\n`); }
-    catch (e) { return byHand(`Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`); }
+    catch (e) {
+      // A write can change part of the file before it fails (EFBIG, ENOSPC): put it back, and say it's unchanged only once it
+      // reads back as it was.
+      const why = `Couldn't write ${profile} (${(e as Error).message.split("\n")[0]})`;
+      try { input.restore?.(profile, latest); } catch { /* checked below */ }
+      let now: string | null = null;
+      try { now = input.readFile(profile); } catch { now = null; }
+      if (latest === null ? !input.exists(profile) : now === latest) return byHand(why);
+      const tail = (latest ?? "").trimEnd().split("\n").at(-1)?.trim().slice(0, 60);
+      input.say(`${why}, and it may now end with part of the line: check its end, and remove anything after ${tail ? `"${tail}"` : "what was there"}. To add it yourself, put this line in it:`);
+      input.say(`  ${line}`);
+      return;
+    }
     input.say(`Added this line to ${profile}:`);
     input.say(`  ${line}`);
     input.say("It takes effect in new login shells. To check that one finds rig and can start it (node too), run rig doctor in a new terminal.");
@@ -1133,6 +1163,8 @@ tmux scrollback:
         const sameInstall = sameInstallOf(import.meta.dirname, rigPath, readText, realpathSync);
         await offerLoginPath({ shell: path.basename(env["SHELL"] ?? ""), home: env["HOME"] ?? homedir(), binDir: path.dirname(rigPath), sameInstall,
           readFile: deps.readFile, appendFile: (p, c) => appendFileSync(p, c, "utf-8"), exists: deps.exists, say,
+          // An append only adds bytes, so cutting the file back to its earlier length restores it; a file the append made goes.
+          restore: (p, original) => { if (original === null) unlinkSync(p); else truncateSync(p, Buffer.byteLength(original, "utf-8")); },
           ...(canAsk && process.stdin.isTTY && process.stdout.isTTY ? { ask: askYesNo } : {}) });
       };
 
