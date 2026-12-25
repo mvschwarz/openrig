@@ -127,7 +127,11 @@ export function citesOf(all, run = rig, incomplete = null) {
 // This work's own decisions: those made on the row or on a row it was handed on from, and those cited on any of them. The link is the
 // record's own (its source row, or a citation), so it travels with the work through handoffs and never reaches unrelated work by area.
 // An answer to an ask of yours is listed apart (askedOnly) until you cite it on the row it was for.
-const mine = (d, w, cites) => w.chain.includes(d.source?.qitemId) || w.chain.some((row) => cites?.get(d.id)?.has(row));
+// A Standing decision applies to its area, so it's this work's own only where its area covers the work: one changed to apply elsewhere
+// isn't listed for a row outside it. A row whose area is unknown (no project, mission or slice tag) keeps it, so unknown never hides it.
+const linked = (d, w, cites) => w.chain.includes(d.source?.qitemId) || w.chain.some((row) => cites?.get(d.id)?.has(row));
+const known = (s = {}) => !!(s.project || s.mission || s.slice);
+const mine = (d, w, cites) => linked(d, w, cites) && (d.kind !== "standing" || !known(w.scope) || covers(d.scope, w.scope));
 
 /** For each piece of work: its own active decisions, then the area's active Standing ones that aren't already its own. */
 export function forWork(all, work, cites = new Map()) {

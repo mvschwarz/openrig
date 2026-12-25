@@ -176,7 +176,7 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
   // counted as not told (`skipped`), never read one by one inside the request.
   const all = [...new Set(cites.map((c) => c.qitemId))].filter((q) => QITEM.test(q)), rows = all.slice(0, max);
   let told = 0, missed = 0;
-  const seen = new Set();
+  const seen = new Set(), unread = new Set();
   for (const cited of rows) {
     // A cited row handed on since is followed to the open row that carries its work now (8 hops at most), so the seat holding the
     // work, not the one that handed it on, is told; work done under the old version came with it.
@@ -190,9 +190,13 @@ export async function noticeCiters(daemon, cites, text, actor, opBase, subject =
       if (!next) break;
       q = next; one = await daemon(`/api/queue/${encodeURIComponent(q)}`);
     }
+    // A row is set aside as seen only once it's read: one that couldn't be read is counted as not told (once), and another citation
+    // that reaches it is still tried.
+    if (one.status !== 200) { if (!unread.has(q)) { unread.add(q); missed++; } continue; }
     if (seen.has(q)) continue;
     seen.add(q);
-    if (one.status !== 200 || !["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
+    if (unread.delete(q)) missed--;
+    if (!["pending", "in-progress", "blocked"].includes(one.body?.state)) continue;
     const own = (typeof forRow === "function" && forRow(one.body)) || null, rowText = own?.text ?? text, rowSubject = own?.subject ?? subject;
     const a = await daemon.post("/api/mission-control/action", { verb: "annotate", qitemId: q, actorSession: actor, annotation: rowText, auditNotes: { operationId: `${opBase}-${q}`.slice(0, 80) } });
     const owner = typeof one.body.destinationSession === "string" ? one.body.destinationSession : "";

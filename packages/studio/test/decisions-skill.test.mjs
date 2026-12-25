@@ -280,3 +280,16 @@ test("show after an incomplete read says its status may be out of date, in text 
     assert.equal(j.id, NOTES.id); assert.equal(j.incomplete.length, 1);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+// A Standing decision linked to a row (made or cited there) is that work's own only where its area covers the work; a row with no area
+// tag keeps it, so an unknown area never hides it.
+test("a Standing decision linked to a row outside its area isn't that work's own; a row with no area keeps it", () => {
+  const ELSE = rec({ id: "decision-20261123-0600-pages", title: "Pages: one file", scope: { project: "other" }, source: { qitemId: "qitem-here" } });
+  const all = readAll(fakeRig({ items: [item(ELSE)] }));
+  const w = (scope) => ({ row: "qitem-here", chain: ["qitem-here"], scope: { rig: "bakery", ...scope } });
+  const [outside, untagged, inside] = forWork(all, [w({ project: "importer" }), w({}), w({ project: "other" })]);
+  assert.deepEqual(outside.own.map((d) => d.id), []);
+  assert.deepEqual(outside.area.map((d) => d.id), []);
+  assert.deepEqual(untagged.own.map((d) => d.id), [ELSE.id]);
+  assert.deepEqual(inside.own.map((d) => d.id), [ELSE.id]);
+});

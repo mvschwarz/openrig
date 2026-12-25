@@ -55,3 +55,19 @@ test("the first replacement written stands: a later rival is never the successor
   assert.equal(map.get(old.id).replacedBy, first.id);
   assert.equal(map.get(rival.id).status, "retired");
 });
+
+test("a row that couldn't be read is counted as not told, and another citation reaching it is still tried", async () => {
+  let fails = 1;
+  const { d: base, posts } = fakeDaemon({
+    "qitem-a": { state: "handed-off", destinationSession: "dev-build@bakery", successors: [{ qitemId: "qitem-c", destinationSession: "dev-review@bakery", state: "in-progress", via: "handedOffFrom" }] },
+    "qitem-c": { state: "in-progress", destinationSession: "dev-review@bakery", summary: "Booking page" },
+  });
+  // The first read of qitem-c fails; the next one (through the second citation) succeeds.
+  const d = Object.assign(async (p) => (p.endsWith("qitem-c") && fails-- > 0 ? { status: 503, body: null } : base(p)), { post: base.post });
+  const r = await noticeCiters(d, [{ qitemId: "qitem-a" }, { qitemId: "qitem-c" }], "Pages: one file.", "owner@external", "op", "Decision changed: Pages");
+  assert.deepEqual(posts.filter((p) => p.path === "/api/queue/create").map((p) => p.body.destinationSession), ["dev-review@bakery"]);
+  assert.deepEqual(r, { told: 1, missed: 0 });
+  // Unreadable every time: one row not told, counted once.
+  const { d: gone } = fakeDaemon({});
+  assert.deepEqual(await noticeCiters(gone, [{ qitemId: "qitem-x" }, { qitemId: "qitem-x" }], "t", "owner@external", "op"), { told: 0, missed: 1 });
+});
