@@ -242,7 +242,7 @@ test("every module the app imports is served as JavaScript", async (t) => {
     }
   }
   const roots = [...seen].filter((f) => path.dirname(f) === web).map((f) => path.basename(f));
-  assert.ok(roots.includes("who.mjs") && roots.includes("live.mjs"), `the walk reaches the shared root modules: ${roots.join(", ")}`);
+  assert.ok(roots.includes("live.mjs") && roots.includes("live-log.mjs"), `the walk reaches the shared root modules: ${roots.join(", ")}`);
   for (const file of seen) {
     const url = "/" + path.relative(web, file).split(path.sep).join("/");
     const r = await get(url);
