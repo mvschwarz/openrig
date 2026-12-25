@@ -70,6 +70,22 @@ test("a mission whose slices are all planned (none started, none done) gets the 
   });
 });
 
+test("a mission Core's execution view shows underway is not new, even while its slice rows still read Planned", () => {
+  // Work not tied to a slice yet: the slice rows say Planned, but the execution view has work now (or a slice done).
+  const planned = [{ key: "01-a", title: "First issue" }, { key: "02-b", title: "Second issue" }];
+  assert.equal(plan.missionUnstarted({ mission: scaffold, slices: planned }), true, "control: all planned, nothing recorded");
+  assert.equal(plan.missionUnstarted({ mission: { ...scaffold, execution: { now: [{ key: "01-a" }], complete: 0 } }, slices: planned }), false, "work now");
+  assert.equal(plan.missionUnstarted({ mission: { ...scaffold, execution: { now: [], complete: 1 } }, slices: planned }), false, "a slice done");
+});
+
+test("the new-mission lesson has its own key: having seen the missions line elsewhere, the first new mission still opens it", () => {
+  const seen = memory();
+  seen.setItem("openrig.studio.work.missions-taught", "1");
+  withStorage(seen, () => {
+    assert.match(page({ mission: scaffold, slices: [] }), /<details class="wk-teach[^"]*"[^>]* open[^>]*>/, "the new mission's lesson folded because the missions line was seen");
+  });
+});
+
 test("progress in plain words: '<done> of <total> slices done', then working and waiting only when there are any; never 'proof unknown'", () => {
   const x = { complete: 0, total: 3, working: 0, waiting: 0, proofUnknown: 3 };
   assert.equal(plan.EXEC_WORDS.progressLine(x), "0 of 3 slices done");
