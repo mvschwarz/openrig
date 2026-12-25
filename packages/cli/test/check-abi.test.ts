@@ -63,7 +63,9 @@ describe("postinstall ABI check", () => {
     expect(result.message).toContain("nvm install 22");
   });
 
-  it("fails with ABI mismatch error when native addon throws on supported version", () => {
+  // better-sqlite3 13 is Node-API with one prebuilt binary per platform and no install script: `npm rebuild` does
+  // nothing for it, so a load failure points at reinstalling, and the error itself rides in the detail.
+  it("reports a package that fails to load with reinstall advice, never npm rebuild", () => {
     const result = checkAbi({
       nodeVersion: "v22.22.1",
       loadNativeAddon: () => {
@@ -74,9 +76,11 @@ describe("postinstall ABI check", () => {
       },
     });
     expect(result.ok).toBe(false);
-    expect(result.message).toContain("native binary does not match");
-    expect(result.message).toContain("npm rebuild better-sqlite3");
+    if (result.ok) return;
+    expect(result.message).toContain("better-sqlite3 failed to load");
+    expect(result.message).toContain("reinstall @openrig/cli with the tool you installed it");
     expect(result.message).toContain("NODE_MODULE_VERSION");
+    expect(result.message).not.toContain("npm rebuild");
   });
 
   it("reports generic native-load-failure for MODULE_NOT_FOUND (not ABI-mismatch text)", () => {
@@ -89,12 +93,10 @@ describe("postinstall ABI check", () => {
       },
     });
     expect(result.ok).toBe(false);
-    // Should NOT say "native binary does not match" — that's ABI-specific
-    expect(result.message).not.toContain("native binary does not match");
-    // Should say generic addon-load-failure
-    expect(result.message).toContain("native addon failed to load");
+    expect(result.message).toContain("better-sqlite3 failed to load");
     expect(result.message).toContain("Cannot find module");
-    expect(result.message).toContain("npm rebuild better-sqlite3");
+    expect(result.message).toContain("reinstall @openrig/cli");
+    expect(result.message).not.toContain("npm rebuild");
   });
 
   it("reports generic native-load-failure for filesystem permission errors", () => {
@@ -105,8 +107,7 @@ describe("postinstall ABI check", () => {
       },
     });
     expect(result.ok).toBe(false);
-    expect(result.message).not.toContain("native binary does not match");
-    expect(result.message).toContain("native addon failed to load");
+    expect(result.message).toContain("better-sqlite3 failed to load");
     expect(result.message).toContain("EACCES");
   });
 
@@ -150,9 +151,69 @@ describe("postinstall ABI check", () => {
     });
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.message).toContain("could not open a database");
+    expect(result.message).toContain("better-sqlite3 loaded but could not open a database");
     expect(result.message).toContain("SIGSEGV");
-    expect(result.message).toContain("npm rebuild better-sqlite3");
+    expect(result.message).toContain("reinstall @openrig/cli");
+    expect(result.message).not.toContain("npm rebuild");
+  });
+
+  // better-sqlite3 13 loads its binary lazily, on the first open, so these all pass "load" and fail "open". The child's
+  // error code tells them apart; none of them loaded, so none may say "loaded".
+  const binaryMissing = { ok: false as const, code: "MODULE_NOT_FOUND",
+    detail: "Cannot find module '/x/better-sqlite3/build/Release/better_sqlite3.node'" };
+
+  it("names the platform when its prebuilt binary is missing from the install", () => {
+    const result = checkAbi({ nodeVersion: "v22.22.1", loadNativeAddon: () => {}, openNativeDatabase: () => binaryMissing,
+      platform: "linux", arch: "x64" });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toContain("The native binary for linux-x64 is missing from");
+    expect(result.message).toContain("reinstall @openrig/cli with the tool you installed it");
+    expect(result.message).toContain("better_sqlite3.node");
+    expect(result.message).not.toContain("loaded");
+    expect(result.message).not.toContain("npm rebuild");
+  });
+
+  it("says no binary exists for a platform better-sqlite3 13 ships none for, without reinstall advice", () => {
+    const result = checkAbi({ nodeVersion: "v22.22.1", loadNativeAddon: () => {}, openNativeDatabase: () => binaryMissing,
+      platform: "linux", arch: "riscv64" });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toContain("better-sqlite3 13 has no binary for linux-riscv64");
+    expect(result.message).toContain("Linux, macOS and Windows on x64");
+    expect(result.message).not.toContain("reinstall");
+    expect(result.message).not.toContain("loaded");
+  });
+
+  it("says a binary that can't be loaded is damaged or for another system", () => {
+    const result = checkAbi({ nodeVersion: "v22.22.1", loadNativeAddon: () => {}, platform: "darwin", arch: "arm64",
+      openNativeDatabase: () => ({ ok: false, code: "ERR_DLOPEN_FAILED", detail: "/x/prebuilds/darwin-arm64.node: invalid ELF header" }) });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toContain("The native binary for darwin-arm64 in better-sqlite3");
+    expect(result.message).toContain("damaged, or built for another system");
+    expect(result.message).toContain("reinstall @openrig/cli");
+    expect(result.message).toContain("invalid ELF header");
+    expect(result.message).not.toContain("loaded but");
+  });
+
+  it("keeps the could-not-open message for a missing module that isn't the binary", () => {
+    const result = checkAbi({ nodeVersion: "v22.22.1", loadNativeAddon: () => {}, platform: "linux", arch: "x64",
+      openNativeDatabase: () => ({ ok: false, code: "MODULE_NOT_FOUND", detail: "Cannot find module 'bindings'" }) });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.message).toContain("better-sqlite3 loaded but could not open a database");
+  });
+
+  it("keeps every failure line inside the box, even for long platform names", () => {
+    const opens = [binaryMissing, { ok: false as const, code: "ERR_DLOPEN_FAILED", detail: "x" }, { ok: false as const, detail: "x" }];
+    for (const open of opens) {
+      for (const [platform, arch] of [["linux", "x64"], ["freebsd", "loong64"], ["android", "mips64el"]]) {
+        const result = checkAbi({ nodeVersion: "v22.22.1", loadNativeAddon: () => {}, openNativeDatabase: () => open, platform, arch });
+        if (result.ok) throw new Error("expected a failure");
+        for (const line of result.message.split("\n").filter((l) => l.includes("║"))) expect(line.length, line).toBe(66);
+      }
+    }
   });
 
   // A Codex sandbox refused the check's child process (spawnSync /usr/bin/node EPERM); the rebuild advice sent the agent
@@ -205,6 +266,12 @@ describe("openInChildProcess", () => {
     expect(openInChildProcess("/x/better-sqlite3", refused("EACCES"))).toMatchObject({ ok: false, notRun: true });
     const timedOut = openInChildProcess("/x/better-sqlite3", refused("ETIMEDOUT"));
     expect(timedOut).toEqual({ ok: false, detail: "spawnSync /usr/bin/node ETIMEDOUT" });
+  });
+
+  it("reads the child's marked error line, so the error code survives", () => {
+    const stderr = "check-abi-error " + JSON.stringify({ code: "ERR_DLOPEN_FAILED", message: "/x/linux-x64.node: invalid ELF header" }) + "\n";
+    expect(openInChildProcess("/x/better-sqlite3", fake({ status: 1, stderr })))
+      .toEqual({ ok: false, code: "ERR_DLOPEN_FAILED", detail: "/x/linux-x64.node: invalid ELF header" });
   });
 
   it("passes the resolved addon path to a fresh Node process", () => {

@@ -24,15 +24,28 @@ const box = (lines) =>
 
 const FIX_INSTALL = "Fix:  nvm install 22 && npm install -g @openrig/cli";
 
+// better-sqlite3 13 is a Node-API addon with one prebuilt binary per platform and no install script, so
+// `npm rebuild` does nothing for it: a missing or damaged binary comes back by reinstalling the package.
+const FIX_REINSTALL = [
+  "Fix:  reinstall @openrig/cli with the tool you installed it",
+  "      with (for npm: npm install -g @openrig/cli).",
+];
+
+// The platforms better-sqlite3 13 ships a prebuilt binary for (its prebuilds/ folder; musl Linux included).
+const PREBUILT_PLATFORMS = ["linux", "darwin", "win32"];
+const PREBUILT_ARCHS = ["x64", "arm64"];
+
 /**
  * @param {{
  *   nodeVersion: string,
  *   loadNativeAddon: () => void,
- *   openNativeDatabase?: () => { ok: true } | { ok: false, detail: string, notRun?: boolean },
+ *   openNativeDatabase?: () => { ok: true } | { ok: false, detail: string, notRun?: boolean, code?: string },
+ *   platform?: string,
+ *   arch?: string,
  * }} deps
  * @returns {{ ok: true, warning?: string } | { ok: false, message: string }}
  */
-export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase }) {
+export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase, platform = process.platform, arch = process.arch }) {
   // Phase 1: version-range check. Runs before any native code is loaded.
   const match = nodeVersion.match(/^v?(\d+)/);
   const major = match ? parseInt(match[1], 10) : 0;
@@ -92,34 +105,21 @@ export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase }) {
         "passed, but other behavior on this Node is unverified.",
       ]);
 
-  // Phase 2: load the native addon (ABI / packaging / permission problems).
+  // Phase 2: load the package (packaging / permission problems). better-sqlite3 13 loads its native binary
+  // lazily, on the first database open, so this step can't see a missing or damaged binary: phase 3 does.
   try {
     loadNativeAddon();
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    const isAbiMismatch = detail.includes("NODE_MODULE_VERSION");
-
     return {
       ok: false,
       message:
-        box(
-          isAbiMismatch
-            ? [
-                "better-sqlite3 native binary does not match this Node.",
-                `Current: ${nodeVersion}`,
-                "",
-                "Fix:  npm rebuild better-sqlite3",
-                " or:  nvm install 22 && npm install -g @openrig/cli",
-              ]
-            : [
-                "better-sqlite3 native addon failed to load.",
-                `Current: ${nodeVersion}`,
-                "",
-                "Fix:  npm rebuild better-sqlite3",
-                "If that fails, reinstall with a supported Node version:",
-                "      nvm install 22 && npm install -g @openrig/cli",
-              ],
-        ) + `  Detail: ${detail}\n`,
+        box([
+          "better-sqlite3 failed to load.",
+          `Current: ${nodeVersion}`,
+          "",
+          ...FIX_REINSTALL,
+        ]) + `  Detail: ${detail}\n`,
     };
   }
 
@@ -139,18 +139,22 @@ export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase }) {
       return { ok: true, warning: box(lines) + `  Detail: ${opened.detail}\n` };
     }
     if (!opened.ok) {
-      return {
-        ok: false,
-        message:
-          box([
-            "better-sqlite3 loaded but could not open a database.",
-            `Current: ${nodeVersion}`,
-            "",
-            "Fix:  npm rebuild better-sqlite3",
-            "If that fails, reinstall with Node 22 or 24:",
-            "      nvm install 22 && npm install -g @openrig/cli",
-          ]) + `  Detail: ${opened.detail}\n`,
-      };
+      const target = `${platform}-${arch}`;
+      const prebuilt = PREBUILT_PLATFORMS.includes(platform) && PREBUILT_ARCHS.includes(arch);
+      let lines;
+      if (opened.code === "MODULE_NOT_FOUND" && opened.detail.includes("better_sqlite3.node")) {
+        lines = prebuilt
+          ? [`The native binary for ${target} is missing from`, "better-sqlite3, so the install is incomplete.", "", ...FIX_REINSTALL]
+          : [`better-sqlite3 13 has no binary for ${target}:`, "it ships them for Linux, macOS and Windows on x64",
+            "and arm64, and OpenRig needs one of those."];
+      } else if (opened.code === "ERR_DLOPEN_FAILED") {
+        lines = [`The native binary for ${target} in better-sqlite3`, "could not be loaded (damaged, or built for another system).",
+          "", ...FIX_REINSTALL];
+      } else {
+        lines = ["better-sqlite3 loaded but could not open a database.", `Current: ${nodeVersion}`, "", ...FIX_REINSTALL,
+          "If that fails, use Node 22 or 24."];
+      }
+      return { ok: false, message: box(lines) + `  Detail: ${opened.detail}\n` };
     }
   }
 
@@ -162,12 +166,21 @@ export function checkAbi({ nodeVersion, loadNativeAddon, openNativeDatabase }) {
  * (e.g. SIGSEGV) is observed as a signal instead of killing this script.
  * @param {string} addonPath absolute path resolved from this package
  */
+const PROBE_ERROR = "check-abi-error ";
+
 export function openInChildProcess(addonPath, spawnSync) {
+  // An error thrown in the child is reported on one marked stderr line with its code, which tells a missing
+  // binary (MODULE_NOT_FOUND) from one that can't be loaded (ERR_DLOPEN_FAILED); a crash still shows as a signal.
   const probe =
+    `try {` +
     `const Database = require(${JSON.stringify(addonPath)});` +
     `const db = new Database(":memory:");` +
     `db.prepare("select sqlite_version() as v").get();` +
-    `db.close();`;
+    `db.close();` +
+    `} catch (e) {` +
+    `process.stderr.write(${JSON.stringify(PROBE_ERROR)} + JSON.stringify({ code: e && e.code, message: String(e && e.message || e).split("\\n")[0] }) + "\\n");` +
+    `process.exit(1);` +
+    `}`;
   const result = spawnSync(process.execPath, ["-e", probe], {
     encoding: "utf8",
     timeout: 30_000,
@@ -180,6 +193,13 @@ export function openInChildProcess(addonPath, spawnSync) {
   }
   if (result.signal) return { ok: false, detail: `database open was killed by ${result.signal}` };
   if (result.status !== 0) {
+    const marked = (result.stderr || "").split("\n").find((line) => line.startsWith(PROBE_ERROR));
+    if (marked) {
+      try {
+        const { code, message } = JSON.parse(marked.slice(PROBE_ERROR.length));
+        return { ok: false, ...(typeof code === "string" ? { code } : {}), detail: String(message) };
+      } catch { /* Not our line after all: fall through to the stderr tail. */ }
+    }
     const stderr = (result.stderr || "").trim().split("\n").slice(-3).join(" ");
     return { ok: false, detail: `database open exited ${result.status}${stderr ? `: ${stderr}` : ""}` };
   }
