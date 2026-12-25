@@ -1032,9 +1032,9 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
       attention: svcItems.filter((i) => i.open && ((i.assignee?.kind === "you" && !i.fyi) || i.stuck)).slice(0, 20)
         .map((i) => ({ id: i.id, title: i.title, kind: i.stuck ? "stuck" : "you", stuck: i.stuck ?? null, from: i.from ?? null, createdAt: i.createdAt, area: areaOf(i) })),
       docs: dir ? [] : await docsAt(roots, mdir.real, SERVICE_DOCS),   // The project list (dir) never shows them
-      // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names (this machine's Core holds
-      // those jobs, so a paired machine's service leaves it out), and what its agents finished in the last day.
-      ...(dir ? {} : { handled: handledOf(svcItems), ...(onMachine ? {} : { duties: await dutiesOf(mspec.text, daemon) }) }) };
+      // Its schedule, on its own page: each standing duty's clock from the reminder whose id SPEC.md names, and what its agents finished
+      // in the last day. A paired machine's Core holds its own jobs (this read doesn't relay watchdog reads), so its page names that machine.
+      ...(dir ? {} : { handled: handledOf(svcItems), ...(onMachine ? { scheduleOn: onMachine } : await dutiesOf(mspec.text, daemon).then((d) => ({ duties: d.list, ...(d.more ? { dutiesMore: d.more } : {}) }))) }) };
   }
   // Each slice as OpenRig projects it (Core's scopes view: stage, status, proof-contract pairing), and who's on it from the queue (owner,
   // next step and who it waits on, last movement, "No one on this"). Work's mission table, overview and sidebar read these.

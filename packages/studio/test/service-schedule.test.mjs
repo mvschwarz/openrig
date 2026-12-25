@@ -20,15 +20,17 @@ workshape: service
 - Not a duty ${"01DDDDDDDDDDDDDDDDDDDDDDDD"}
 `;
 
-test("the duties are the Standing duties lines that name a reminder, in their own words, and nothing past the section", () => {
-  assert.deepEqual(dutyLines(SPEC), [
+test("the duties are the Standing duties list lines, in their own words, a line with no reminder kept without one, nothing past the section", () => {
+  assert.deepEqual(dutyLines(SPEC), { duties: [
     { words: "Backup restore test, weekly", jobId: ID1 },
     { words: "Nightly backup check", jobId: ID2 },
+    { words: "Answer restore requests within a day", jobId: null },
     { words: "Rotate the old copies", jobId: ID3 },
-  ]);
-  assert.deepEqual(dutyLines("# A service\n\nNo duties here."), []);
+  ], more: 0 });
+  assert.deepEqual(dutyLines("# A service\n\nNo duties here."), { duties: [], more: 0 });
+  // Past MAX_DUTIES, the rest are counted, never dropped silently.
   const many = `## Standing duties\n${Array.from({ length: 20 }, (_, i) => `- duty ${i} 01${String(i).padStart(24, "A").replace(/[ILOU]/g, "A")}`).join("\n")}`;
-  assert.equal(dutyLines(many).length, MAX_DUTIES);
+  assert.deepEqual([dutyLines(many).duties.length, dutyLines(many).more], [MAX_DUTIES, 20 - MAX_DUTIES]);
 });
 
 test("how often, in words", () => {
@@ -50,6 +52,10 @@ test("a duty's clock: next is the last reminder plus the interval; late only pas
   assert.equal(clockOf(quick, Date.parse("2026-12-25T09:14:00.000Z")).state, "on-schedule");
   assert.equal(clockOf(quick, Date.parse("2026-12-25T09:16:00.000Z")).state, "late");
   assert.deepEqual(clockOf({ ...job, state: "stopped" }, t), { every: "Daily", next: null, state: "stopped" });
+  assert.equal(clockOf({ ...job, state: "terminal" }, t).state, "stopped", "an ended job is stopped too");
+  // Times or an interval it can't read: unknown, never on schedule.
+  for (const odd of [{ lastFireAt: "not a time", registeredAt: null }, { intervalSeconds: 0 }, { intervalSeconds: "x" }])
+    assert.deepEqual([clockOf({ ...job, ...odd }, t).state, clockOf({ ...job, ...odd }, t).next], ["unknown", null], JSON.stringify(odd));
 });
 
 test("duties read Core's jobs once each, kept a minute; a missing job and an unreadable one are said apart", async () => {
@@ -62,10 +68,12 @@ test("duties read Core's jobs once each, kept a minute; a missing job and an unr
     if (p.endsWith(ID2)) return { status: 404, body: { error: "job_not_found" } };
     return { status: 503 };
   };
-  const d = await dutiesOf(SPEC, daemon, { now: () => clock });
+  const { list: d, more } = await dutiesOf(SPEC, daemon, { now: () => clock });
+  assert.equal(more, 0);
   assert.deepEqual(d.map((x) => [x.words, x.known, x.state ?? null, x.next ?? null]), [
     ["Backup restore test, weekly", true, "on-schedule", "2026-12-28T04:00:00.000Z"],
     ["Nightly backup check", true, "missing", null],
+    ["Answer restore requests within a day", true, "unnamed", null],
     ["Rotate the old copies", false, null, null],
   ]);
   assert.deepEqual(asked, [`/api/watchdog/${ID1}`, `/api/watchdog/${ID2}`, `/api/watchdog/${ID3}`]);

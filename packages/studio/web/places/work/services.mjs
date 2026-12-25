@@ -108,7 +108,6 @@ const stateChipOf = (i) => { const w = i.stateWords ?? i.state ?? ""; const k = 
   return w ? html`<span class="chip ${k}">${w}</span>` : ""; };
 const itemLink = (i, ctx) => html`<a href="${ctx.href({ item: i.id })}"><b style="font-weight:500">${i.title ?? "(no summary)"}</b></a>`;
 
-/** A service's health view. `plan`: the mission plan (its `service` and `slices`). */
 /** A time as the viewer reads a schedule: "Fri 9:00 AM" this week, "Tue 6 Jan 9:00 AM" further out. */
 export function nextWords(iso, now = Date.now()) {
   const d = new Date(iso ?? ""); if (Number.isNaN(d.getTime())) return "";
@@ -119,7 +118,9 @@ export const SCHEDULE_WORDS = Object.freeze({
   head: "Schedule",
   duty: (every) => `${every} duty`.toUpperCase(),
   next: (when) => `next ${when}`,
-  state: { "on-schedule": "On schedule", late: "Late", stopped: "Stopped", missing: "Reminder not found" },
+  state: { "on-schedule": "On schedule", late: "Late", stopped: "Stopped", missing: "Reminder not found", unknown: "Its schedule couldn't be read", unnamed: "No reminder named on its line" },
+  more: (n) => `${n} more ${n === 1 ? "duty isn't" : "duties aren't"} shown here.`,
+  elsewhere: (machine) => `This service's schedule shows in ${machine}'s Studio.`,
   lateSince: (when) => `due ${when}`,
   unread: "Its reminder couldn't be read just now.",
   handled: (h) => `${h.day} handled in the last day · ${h.forYou} for you`,
@@ -129,15 +130,20 @@ export const SCHEDULE_WORDS = Object.freeze({
 export function scheduleHtml(s, now = Date.now()) {
   const duties = Array.isArray(s?.duties) ? s.duties : null;
   if (!duties && !s?.handled) return "";
-  const chip = (d) => d.state === "on-schedule" ? "ok" : d.state === "late" || d.state === "missing" ? "bad" : "";
+  const chip = (/** @type {any} */ d) => d.state === "on-schedule" ? "ok" : d.state === "late" || d.state === "missing" ? "bad" : "";
   const row = (/** @type {any} */ d) => html`<div class="wduty" data-duty-state=${d.known ? d.state : "unknown"}><span class="sub">${SCHEDULE_WORDS.duty(d.every ?? "Standing")}</span>
     <b style="font-weight:500">${d.words}</b>${d.known === false ? html`<span class="sub">${SCHEDULE_WORDS.unread}</span>`
       : html`${d.next && d.state === "on-schedule" ? html` <span class="sub">${SCHEDULE_WORDS.next(nextWords(d.next, now))}</span>` : ""}${
         d.state === "late" ? html` <span class="sub">${SCHEDULE_WORDS.lateSince(nextWords(d.lateSince, now))}</span>` : ""} <span class="chip ${chip(d)}">${SCHEDULE_WORDS.state[d.state] ?? d.state}</span>`}</div>`;
-  return html`<h3 class="h3s">${SCHEDULE_WORDS.head}</h3>${duties?.length ? html`<div class="wduties">${duties.map(row)}</div>` : duties ? html`<p class="sub">${SCHEDULE_WORDS.none}</p>` : ""}${
+  // "No reminder named" when no duty names one; a list where at least one does.
+  const named = duties?.some((d) => d.state !== "unnamed");
+  return html`<h3 class="h3s">${SCHEDULE_WORDS.head}</h3>${s.scheduleOn ? html`<p class="sub">${SCHEDULE_WORDS.elsewhere(s.scheduleOn)}</p>`
+      : named ? html`<div class="wduties">${duties.map(row)}</div>${s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}`
+      : duties ? html`<p class="sub">${SCHEDULE_WORDS.none}</p>` : ""}${
     s.handled ? html`<p class="sub" data-handled>${SCHEDULE_WORDS.handled(s.handled)}</p>` : ""}`;
 }
 
+/** A service's health view. `plan`: the mission plan (its `service` and `slices`). */
 export function servicePage(plan, ctx) {
   const m = plan.mission, s = m.service ?? { known: false }, project = m.project ?? null;
   const areas = (plan.slices ?? []).filter((x) => !x.proposed && x.area);

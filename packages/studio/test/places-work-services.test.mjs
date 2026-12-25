@@ -302,15 +302,20 @@ test('a service page shows each standing duty\'s clock from its reminder, and wh
       if(u.pathname==='/api/queue/list'){let r=ROWS;for(const t of u.searchParams.getAll('tag'))r=r.filter(x=>x.tags.includes(t));return{status:200,body:r};}return{status:200,body:[]};}});
   assert.equal(body.ok,true,body.why);
   const s=body.mission.service;
-  assert.equal(s.duties.length,1);
+  assert.equal(s.duties.length,2);
   assert.deepEqual([s.duties[0].words,s.duties[0].every,s.duties[0].state,s.duties[0].next],['Weekly usage check','Weekly','on-schedule',new Date(Date.parse(ago(24))+604800e3).toISOString()]);
+  assert.deepEqual([s.duties[1].words,s.duties[1].state],['Answer account requests within a day','unnamed'],'a duty with no reminder is listed, not dropped');
   assert.ok(asked.includes(`/api/watchdog/${ID}`));
   assert.equal(typeof s.handled.day,'number');
   const h=htmlString(svc.servicePage(body,ctx));
   assert.match(h,/WEEKLY DUTY/);assert.match(h,/Weekly usage check/);assert.match(h,/On schedule/);assert.match(h,/handled in the last day · \d+ for you/);
+  assert.match(h,/Answer account requests within a day[\s\S]*No reminder named on its line/);
   // A stopped reminder and a service with no duty naming one are said plainly.
   const stopped=htmlString(svc.scheduleHtml({duties:[{words:'Weekly usage check',known:true,every:'Weekly',state:'stopped',next:null}],handled:{day:0,forYou:0}}));
   assert.match(stopped,/Stopped/);
   assert.match(htmlString(svc.scheduleHtml({duties:[],handled:{day:3,forYou:1}})),/No standing duty here names its reminder yet[\s\S]*3 handled in the last day · 1 for you/);
   assert.equal(svc.scheduleHtml({}),'','a page with neither (the project list) draws nothing');
+  assert.match(htmlString(svc.scheduleHtml({duties:[{words:'Odd clock',known:true,every:'Daily',state:'unknown',next:null}],handled:{day:0,forYou:0}})),/Its schedule couldn't be read/);
+  assert.match(htmlString(svc.scheduleHtml({duties:[{words:'A',known:true,every:'Daily',state:'on-schedule',next:ahead(2)}],dutiesMore:3,handled:{day:0,forYou:0}})),/3 more duties aren't shown here/);
+  assert.match(htmlString(svc.scheduleHtml({scheduleOn:'north-box',handled:{day:1,forYou:0}})),/This service's schedule shows in north-box's Studio/);
 });
