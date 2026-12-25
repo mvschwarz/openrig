@@ -357,8 +357,9 @@ export class SeatActivityService {
       seat.expiryOwed = false;
     }
     // A clear that only an expiry made (no dialog seen gone, no hook) says so: it isn't the person's answer.
+    // The marker is reset only once the record lands: a failed one stays marked, so the next sweep's retry is still recorded
+    // as expired, and the debt is settled when it lands.
     const expired = !confirmed && seat.permissionExpired === true;
-    seat.permissionExpired = false;
     try {
       if (expired) this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified, "expired");
       else this.permissionPromptChanged?.(seat.sessionName, confirmed, runtime, verified);
@@ -366,6 +367,8 @@ export class SeatActivityService {
       if (expired) seat.expiryOwed = true;
       throw error;
     }
+    if (expired) seat.expiryOwed = false;
+    seat.permissionExpired = false;
     seat.permissionVerifiedRecorded = confirmed ? verified : undefined;
   }
 

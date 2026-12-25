@@ -267,6 +267,26 @@ describe("Claude permission episodes share the permission poller", () => {
     expect(recorded).toEqual([[false, "expired"], [true, undefined]]);
   });
 
+  // The likelier recovery: the next sweep retries the failed clear before any new request. It's still recorded as expired,
+  // and only once: no answered wait is credited, and no extra record follows the next confirmation.
+  it("a failed expiry record retried by the next sweep is still recorded as expired, once", async () => {
+    const subject = fixture();
+    subject.visible(false);
+    subject.hook();
+    await subject.tick(0);
+    const recorded: Array<[boolean, string | undefined]> = [];
+    let failNext = true;
+    subject.changed.mockImplementation((_s: string, confirmed: boolean, _r: string, _v: boolean, ended?: string) => {
+      if (!confirmed && failNext) { failNext = false; throw new Error("database is locked"); }
+      recorded.push([confirmed, ended]);
+    });
+    await subject.tick(5 * 60_000 + 1_000).catch(() => {});
+    await subject.tick(1_000);
+    subject.hook();
+    await subject.tick(1_000);
+    expect(recorded).toEqual([[false, "expired"], [true, undefined]]);
+  });
+
   // A dialog recognized on the pane is positive evidence: it holds however long it stays up.
   it("holds a request whose dialog the pane keeps showing, however long", async () => {
     const subject = fixture();
