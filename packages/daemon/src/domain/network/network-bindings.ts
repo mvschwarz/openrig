@@ -394,14 +394,19 @@ export class NetworkBindingStore {
     // A local seat under a hosted member's name while that member's binding is active: the member's own requests would go
     // out through the seat's binding, as the seat. Only while that binding is known to be active; a read that fails proceeds.
     if (nodeId !== memberKey(session)) {
-      let member: { id: string } | undefined;
-      try {
-        member = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active' /* a hosted member's binding under a seat's name */")
-          .get(memberKey(session)) as { id: string } | undefined;
-      } catch { member = undefined; }
-      if (member) {
-        throw new NetworkBindingError("member_binding_active", `${session} is also a hosted member's name here, and that member's network binding ${member.id} `
-          + `is active. Disconnect it first (rig network disconnect ${member.id}), then connect ${session}.`, 409);
+      // By the name given, and by the seat's current name (bindingSeat): an older session name still finds the node.
+      let current: string | null = null;
+      try { current = bindingSeat(this.db, nodeId); } catch { current = null; }
+      for (const name of new Set([session, ...(current ? [current] : [])])) {
+        let member: { id: string } | undefined;
+        try {
+          member = this.db.prepare("SELECT id FROM network_bindings WHERE node_id = ? AND state = 'active' /* a hosted member's binding under a seat's name */")
+            .get(memberKey(name)) as { id: string } | undefined;
+        } catch { member = undefined; }
+        if (member) {
+          throw new NetworkBindingError("member_binding_active", `${name} is also a hosted member's name here, and that member's network binding ${member.id} `
+            + `is active. Disconnect it first (rig network disconnect ${member.id}), then connect ${name}.`, 409);
+        }
       }
     }
     return { session, nodeId };

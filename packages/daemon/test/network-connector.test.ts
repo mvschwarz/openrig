@@ -6439,8 +6439,15 @@ describe("network connector", () => {
         message: `${seat} is also a hosted member's name here, and that member's network binding ${b.id} is active. Disconnect it first `
           + `(rig network disconnect ${b.id}), then connect ${seat}.` }));
       expect(memberBindings.ofSeat(seat)).toBeNull();
-      // With the member's binding gone, the seat connects under its name.
-      memberBindings.disconnect(b.id);
+      // By an older session name of the same seat (still its node's, through its session history): the same stop, naming the
+      // seat's current name.
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('s-trip-older', ?, 'trip-older@my-rig', 'exited', '2026-01-01 00:00:00')").run(node.id);
+      expect(() => memberBindings.create({ session: "trip-older@my-rig", hubUrl: "https://hub.example/mcp", hubSeat: `${seat}@${SELF}`, token: "tok-older",
+        connection: "conn-older", network: IDS.network })).toThrow(expect.objectContaining({ code: "member_binding_active", status: 409,
+        message: `${seat} is also a hosted member's name here, and that member's network binding ${b.id} is active. Disconnect it first `
+          + `(rig network disconnect ${b.id}), then connect ${seat}.` }));
+      // A member binding waiting for a new key (awaiting reconnect) isn't active: the seat connects under its name.
+      memberBindings.awaitReconnect(b.id, "refused");
       expect(connectSeat()).toMatchObject({ localSession: seat, nodeId: node.id, state: "active" });
       // Unknown (the member's bindings can't be read just now): the connect proceeds, as before this stop.
       const other = "trip-guide@my-rig";
@@ -6457,6 +6464,19 @@ describe("network connector", () => {
         expect(memberBindings.create({ session: other, hubUrl: "https://hub.example/mcp", hubSeat: `${other}@${SELF}`, token: "tok-guide",
           connection: "conn-guide-seat", network: IDS.network })).toMatchObject({ localSession: other, nodeId: guide.id, state: "active" });
       } finally { spy.mockRestore(); }
+    });
+
+    it("a question whose id is shaped like a person's address doesn't promise the work back", async () => {
+      hub.requesterQuestions = true;
+      const b = bindMember();
+      fromPeer("hub-venue", "Book the hall", "Book the hall; ask me which venue.");
+      await memberPass(b.id);
+      const work = memberRuns("hub-venue")[0]!;
+      memberRepo.claim({ qitemId: work.qitemId, destinationSession: MEMBER });
+      // The answer's release looks for another key than the work's blocker, so no return is promised (a limit of this change).
+      const personShaped = await originateNetworkRequest(memberDeps, memberBindings.get(b.id)!, { requesterOf: work.qitemId, requestId: "lee@external", body: "Which venue?" });
+      expect(personShaped.message).not.toContain(`its answer returns ${work.qitemId}`);
+      expect(personShaped.message).toContain(`${work.qitemId} waits on this question, but its id lee@external has a person's address shape, so its answer won't return ${work.qitemId} to ${MEMBER}: release ${work.qitemId} by hand once the answer is in, or ask under a plain id. No separate waiting task is recorded.`);
     });
 
     it("asks its requester: one question on the hub, the work waits on it with no separate waiting row, and the answer returns the work to it with a ring", async () => {

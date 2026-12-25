@@ -566,7 +566,11 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     const workWaiting = state !== "refused" && asked?.state === "blocked" && asked.blockedOn === receipt.local_qitem_id;
     const hint = !wait && work && bindingMember(receipt.node_id) !== null
       ? workWaiting
-        ? ` ${work} waits on this question: its answer returns ${work} to ${bindingMember(receipt.node_id)} pending, to claim again and finish. No separate waiting task is recorded.`
+        // A question id shaped like a person's address is released under another key, so its answer doesn't return the work
+        // (a limit of this change): say so, never promise it.
+        ? deps.queueRepo.isPersonAddress(receipt.local_qitem_id)
+          ? ` ${work} waits on this question, but its id ${receipt.local_qitem_id} has a person's address shape, so its answer won't return ${work} to ${bindingMember(receipt.node_id)}: release ${work} by hand once the answer is in, or ask under a plain id. No separate waiting task is recorded.`
+          : ` ${work} waits on this question: its answer returns ${work} to ${bindingMember(receipt.node_id)} pending, to claim again and finish. No separate waiting task is recorded.`
         : ` ${work} isn't waiting on this question now, so this question won't return ${work} to ${bindingMember(receipt.node_id)}. Read this request's outcome, and ${work} itself, before going on. No separate waiting task is recorded.`
       : !wait ? " No automatic continuation is recorded for this request; rig network request --help shows the manual wait."
       : wait.state === "blocked" && wait.blockedOn !== networkContinuationBlocker(receipt.local_qitem_id, receipt.hub_qitem_id, id => deps.queueRepo.isPersonAddress(id))
