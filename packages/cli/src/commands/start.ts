@@ -367,15 +367,17 @@ ever run). Left-out rigs don't change the exit code.
           console.error("Cannot proceed to rig restore without a working kernel.");
           // A running daemon boots its kernel only when it starts, so after a failed boot a rerun alone meets the same failure.
           // A boot that started some seats keeps the kernel rig, and a daemon start doesn't boot a kernel that already exists,
-          // so those seats come back with `rig up kernel --existing`. A rig list that can't be read keeps the restart.
+          // so those seats come back with `rig up kernel --existing`, which refuses while any of them runs (rig_not_stopped): then
+          // each seat that doesn't run comes back with its own launch. A rig list that can't be read keeps the restart.
           const kernelRigKept = terminalFailure && await client.get<RigSummary[]>("/api/rigs/summary")
             .then((res) => res.status === 200 && Array.isArray(res.data) && res.data.some((rig) => rig?.name === "kernel"))
             .catch(() => false);
           console.error(!terminalFailure ? "Fix: resolve the kernel issue, then rerun: rig start"
             : kernelRigKept
-              ? "Fix: deal with the kernel's reason above, then check its seats with `rig ps --nodes --rig kernel` and bring them back with "
-                + "`rig up kernel --existing` (its rig is still there, and a kernel that already exists comes back that way, not with a "
-                + "daemon restart), and rerun: rig start"
+              ? "Fix: deal with the kernel's reason above, then check its seats with `rig ps --nodes --rig kernel`. If none of them runs, "
+                + "bring them back with `rig up kernel --existing` (its rig is still there, and a kernel that already exists comes back that "
+                + "way, not with a daemon restart). If some run, that restores nothing while they do: bring back each seat that doesn't run "
+                + "with `rig launch kernel <seat>`, one seat per command. Then rerun: rig start"
               : `Fix: deal with the kernel's reason above, then restart the daemon to boot the kernel again (${DAEMON_RESTART_HINT}), and rerun: rig start`);
           process.exitCode = 1;
           return;

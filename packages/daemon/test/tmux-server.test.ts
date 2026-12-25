@@ -6,7 +6,8 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { exactTarget, setDaemonTmuxServer, tmuxAttachCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
+import { exactTarget, setDaemonTmuxServer, tmuxAttachCommand, tmuxKillSessionCommand, tmuxServerArgs, tmuxUnsetWindowSizeCommand } from "../src/adapters/tmux-server.js";
+import { bindNativeSessionName } from "../src/domain/terminal/native-session-name.js";
 import { composeView, type ViewMemberInput } from "../src/domain/terminal/view-composer.js";
 import { tmuxFixtureName } from "../../../test/tmux-fixture-sweep.js";
 
@@ -48,6 +49,23 @@ describe("the daemon's tmux server", () => {
     expect(tmuxServerArgs({ TMUX: "/srv/sockets/team ,9,1" }, 501)).toEqual(["-S", "/srv/sockets/team "]);
     expect(tmuxServerArgs({ TMUX: "/srv/sockets/team,shared,9,1" }, 501)).toEqual(["-S", "/srv/sockets/team,shared"]);
     expect(tmuxServerArgs({ TMUX: "/tmp/tmux-501/person,123,0" }, 502)).toEqual(["-S", "/tmp/tmux-501/person"]);
+  });
+
+  // The stop command for a duplicate session names it exactly, as the attach command does: on native Windows that's the physical
+  // name psmux holds it under, not the logical one, so copying it stops the session it named.
+  it("the stop command names the session exactly, and on native Windows by the name psmux holds it under", () => {
+    setDaemonTmuxServer([]);
+    expect(tmuxKillSessionCommand("r01-dev1-impl")).toBe("tmux kill-session -t '=r01-dev1-impl:'");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      const logical = "openrig-native-v1-foo@bar";
+      const physical = bindNativeSessionName(logical).physical;
+      expect(physical).not.toBe(logical);
+      const command = tmuxKillSessionCommand(logical);
+      expect(command).toContain(`kill-session -t =${physical}`);
+      expect(command).not.toContain(`=${logical}`);
+    } finally { Object.defineProperty(process, "platform", platform); }
   });
 
   it("keeps the attach command unchanged on the default server, and adds the server otherwise", () => {

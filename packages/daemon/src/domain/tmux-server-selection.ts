@@ -302,7 +302,7 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
   }
   const executionArgs = mode === "isolated" || migrationPending ? ["-S", socketPath] : [];
   // A home that would only now isolate itself starts as it would have without it, inheriting, when it can't set up that
-  // server: its socket's folder can't be made, or its record can't be written. Isolation a person chose, or one this home
+  // server: its socket's folder can't be made or can't take the socket, or its record can't be written. Isolation a person chose, or one this home
   // already runs on, still stops the start.
   const newlyAutomatic = !!automatic && !previous?.automatic;
   if (executionArgs.length > 0 && !windows) {
@@ -311,8 +311,11 @@ export async function selectTmuxServer(options: SelectionOptions): Promise<TmuxS
     if (Buffer.byteLength(socketPath) >= socketLimit) {
       throw new Error("The selected tmux socket path is too long. Use a shorter TMUX_TMPDIR before first enabling isolation.");
     }
-    try { fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 }); }
-    catch (error) {
+    try {
+      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+      // A folder that's already there can still refuse a new file (mkdir succeeds on it): tmux couldn't create the socket.
+      if (newlyAutomatic) fs.accessSync(path.dirname(socketPath), fs.constants.W_OK | fs.constants.X_OK);
+    } catch (error) {
       // No pin marker or record has been written yet.
       if (newlyAutomatic) return selectTmuxServer({ ...options, modeIsDefault: false });
       throw error;

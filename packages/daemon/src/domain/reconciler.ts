@@ -208,6 +208,8 @@ export class Reconciler {
 
       let alive: boolean;
       let provenGone: boolean;
+      // Set when tmux shows another home's session under this seat's name: that isn't proof this seat's session is gone.
+      let namesake = false;
       try {
         // Boot-time reconciliation against a dead tmux server must still
         // detach stale rows: transport-absence is treated as detachable HERE,
@@ -223,6 +225,7 @@ export class Reconciler {
           const started = await tmuxSessionHome((key) => this.tmuxAdapter.getSessionEnv(session.sessionName, key), opts.home);
           if (started.owner === "other") {
             alive = false;
+            namesake = true;
             otherHome.push({ sessionId: session.id, sessionName: session.sessionName, home: started.home });
           }
         }
@@ -258,9 +261,9 @@ export class Reconciler {
         // A session this server doesn't show isn't gone while its seat's recorded process still runs: the daemon is
         // looking at a different tmux server. Detaching it would have the kernel relaunch duplicates and supersede the
         // live seats. Without that evidence (after a reboot nothing recorded is running), it detaches as before. With
-        // positive proof asked for, or for a pending stop (confirmed only on proof), a process table that couldn't be
-        // read proves nothing either.
-        const recorded = await census(session, positive || requested);
+        // positive proof asked for, for a pending stop (confirmed only on proof), or behind another home's namesake (which
+        // doesn't show this seat gone), a process table that couldn't be read proves nothing either.
+        const recorded = await census(session, positive || requested || namesake);
         if (recorded.running) {
           unseen.push({ sessionId: session.id, sessionName: session.sessionName, ...recorded.running });
           continue;

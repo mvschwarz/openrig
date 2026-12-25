@@ -193,6 +193,16 @@ describe("startup reconcile: another OpenRig home's session under this seat's na
     expect(status()).toBe("running");
   });
 
+  // Another home's namesake isn't proof this seat is gone: with the process table unreadable, nothing shows this seat's
+  // process either way, so the row stays as it was, reported undetermined, rather than detached for good.
+  it("isn't this seat, and a process table that can't be read leaves this seat's row as it was, undetermined", async () => {
+    const { tmux } = serverWith(() => path.join(homes, "a"));
+    const result = await reconcile(tmux, async () => { throw new Error("ps failed"); });
+    expect(result).toMatchObject({ detached: 0, otherHome: [{ sessionId, home: path.join(homes, "a") }],
+      undetermined: [{ sessionId, cause: "the process table couldn't be read" }] });
+    expect(status()).toBe("running");
+  });
+
   it.each([
     ["this home's", (b: string) => b],
     ["this home's, spelled through a symlink", (b: string) => { const link = `${b}-link`; if (process.platform !== "win32") fs.symlinkSync(b, link); return process.platform === "win32" ? b : link; }],

@@ -167,6 +167,20 @@ describe.skipIf(process.platform === "win32")("a new home's first kernel boot be
     expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
   });
 
+  // A folder that's already there but can't take a new file (0500) lets mkdir succeed, yet tmux couldn't create its socket.
+  // (Root writes anywhere, so the check is skipped there.)
+  it.skipIf(process.getuid?.() === 0)("a home whose socket folder exists but can't take its socket starts inheriting, with no pin left behind", async () => {
+    const perUser = path.join(root, "tmux-1000");
+    fs.mkdirSync(perUser, { mode: 0o500 });
+    try {
+      const started = await firstStart(vi.fn(async () => ({ session: "advisor-lead@kernel", home: otherHome })));
+      expect(started).toMatchObject({ mode: "inherit", executionArgs: [], migrationPending: false });
+      expect(started).not.toHaveProperty("automatic");
+      expect(record()).toMatchObject({ mode: "inherit", pinned: false });
+      expect(fs.existsSync(path.join(home, "tmux-server.initialized"))).toBe(false);
+    } finally { fs.chmodSync(perUser, 0o700); }
+  });
+
   it("a home that can't make its own socket's folder starts inheriting; isolation a person chose, or one kept, still stops the start", async () => {
     // tmux's per-user folder is a file here, so the isolated socket's folder can't be made.
     const perUser = path.join(root, "tmux-1000");

@@ -26,8 +26,7 @@ import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import { tmuxSessionHome } from "./tmux-session-home.js";
-import { tmuxAttachCommand, tmuxOnDaemonServer } from "../adapters/tmux-server.js";
-import { shellQuote } from "../adapters/shell-quote.js";
+import { tmuxAttachCommand, tmuxKillSessionCommand } from "../adapters/tmux-server.js";
 
 import type { Session, Binding } from "./types.js";
 
@@ -550,7 +549,7 @@ async function existingSessionMessage(tmux: TmuxAdapter, name: string, home: str
   const started = home ? await tmuxSessionHome((key) => tmux.getSessionEnv(name, key), home) : { owner: "unknown" as const };
   const lead = `tmux session "${name}" already exists on this daemon's tmux server`;
   const look = `Look at it with \`${tmuxAttachCommand(name)}\`; if it isn't needed, stop it with `
-    + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}:`)}\`, then try again.`;
+    + `\`${tmuxKillSessionCommand(name)}\`, then try again.`;
   // psmux, on native Windows, has no server of a home's own, so the isolation step isn't offered there.
   const isolate = "run `rig config set terminal.tmux_server isolated`, then restart this home's daemon";
   if (started.owner === "other") {
