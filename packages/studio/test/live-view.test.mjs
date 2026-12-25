@@ -172,3 +172,11 @@ test("an answer whose step doesn't say who answered reads a neutral Answered, ne
     assert.equal(text({ k: "answer" }, nm), "Answered “Pick a date”.", "no by: nobody is credited");
   assert.match(text({ k: "answer", by: "rosa@external" }, feedNames([], liveWho({ known: true, address: "rosa@external" }))), /^You answered /, "the viewer's own still says You");
 });
+
+test("Work's Live levels drop the last viewer when a later open read fails, so a switch to another person never keeps the first one's 'you'", async () => {
+  const { heard, viewerNow } = await import("../web/places/work/live-work.mjs");
+  heard({ events: [], viewer: { known: true, address: "rosa@external" }, people: { "rosa@external": "Rosa" } });
+  assert.equal(viewerNow().person("rosa@external"), "you");
+  heard(null);   // the next view's read failed
+  assert.equal(viewerNow().known, false); assert.equal(viewerNow().person("rosa@external"), "a person");
+});

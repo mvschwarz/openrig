@@ -58,7 +58,7 @@ export function usualOf(r, usual) {
  *  agent is quiet is Core's judgement (a stalled claim; parked work is rightly quiet), so there's no line of Live's own for it.
  *  live: the stream is up and the page isn't paused; whole: the recent history was read whole (no failed or capped page, no catch-up
  *  under way). Otherwise the last hour isn't known, so nothing is called quiet.
- *  @param {any} state @param {number} now @param {any} usual @param {any[]} recent @param {{ live?: boolean, whole?: boolean, stuck?: Map<string, any> | null }} [o] */
+ *  @param {any} state @param {number} now @param {any} usual @param {any[]} recent @param {{ live?: boolean, whole?: boolean, stuck?: Map<string, any> | null, who?: any }} [o] */
 export function worthALook(state, now, usual, recent, { live = true, whole = true, stuck = null, who = null } = {}) {
   const out = [], open = [...state.requests.values()].filter((r) => r.st !== "done");
   const nm = feedNames(open.map((r) => [null, r]), who);   // two agents with one short name read apart, as the feed and the drawer name them

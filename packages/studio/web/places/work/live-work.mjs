@@ -16,7 +16,11 @@ import { sentence, feedNames, liveWho } from "./live.mjs";
 // Who is looking, as the host's open read last said: one browser's viewer, the same for every level it draws; unknown
 // (nobody is "you") until a read says.
 let lastWho = liveWho(null);
-const heard = (/** @type {any} */ open) => { if (open && Array.isArray(open.events)) lastWho = liveWho(open.viewer, open.people); };
+/** An open read's viewer: a read that failed is a view whose viewer isn't known, never the last one's (a Viewing as switch then a failed
+ *  read must not keep the first person's "you"). @param {any} open */
+export const heard = (open) => { lastWho = open && Array.isArray(open.events) ? liveWho(open.viewer, open.people) : liveWho(null); };
+/** Who is looking now, as the last open read said. */
+export const viewerNow = () => lastWho;
 import { readStuck, followStuck, stuckNowOf } from "./live-stuck.mjs";
 import { coverage } from "./live-cover.mjs";   // whether the page shows the whole log up to now (Live or Behind live)   // Core's stuck judgement (Work's own rule), the one Live says
 
