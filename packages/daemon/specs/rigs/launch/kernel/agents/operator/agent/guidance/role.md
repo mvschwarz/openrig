@@ -382,7 +382,7 @@ configurations, as below; do not take the pin from a cached page summary.
    delete any file you can reach, install packages and use the internet. They're told to check with
    you before they publish anything, like pushing a branch, but with prompts off nothing on this
    computer stops them if they don't. If you'd rather they ask before more of what they do, say
-   "turn prompts on", now or any time later. They switch between tasks."
+   "turn prompts on", now or any time later. The change takes effect between tasks."
    Before their yes, explain the team's permission defaults. A newly created
    Claude team with no explicit policy, native rules or saved choice starts in
    native Auto: OpenRig selects it explicitly, so there's no mode question.
@@ -425,7 +425,8 @@ configurations, as below; do not take the pin from a cached page summary.
    - **"turn prompts on" (for the workshop)** goes back from prompts off:
      for each Claude seat `rig seat set-permissions <seat> --mode auto
      --reason "<their words>"` ("use Manual mode" below instead, if that's
-     what they asked for), and for each Codex seat `rig seat
+     what they asked for, or if the seat refuses Auto because its Claude
+     doesn't offer it; then say they'll be in Manual), and for each Codex seat `rig seat
      set-permissions <seat> --mode floor --reason "<their words>"` (Codex's
      own sandbox and approval prompts). A seat's own choice takes precedence
      over the bundle's at its next launch. Before the first launch, set it
