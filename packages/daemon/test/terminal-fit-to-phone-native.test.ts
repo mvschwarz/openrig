@@ -82,13 +82,15 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       // and a missed lease
       expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
       await until(async () => (await size("fit-noclient")) === "120x40");
+      await until(async () => phone.last()?.holder === null);
       expect(phone.last()).toEqual({ holder: null, you: false });
     } finally { await b.dispose(); }
   });
 
   it("only an explicit fit takes over: connecting, typing and renewing never do; a missed lease gives the size back", async () => {
     await nativeSession("fit-lease");
-    const b = broker("fit-lease", { fitLeaseMs: 300 }), phone = viewer(), desk = viewer();
+    // A lease well over the 150 ms renewals, so a loaded machine can't lapse it between two of them.
+    const b = broker("fit-lease", { fitLeaseMs: 900 }), phone = viewer(), desk = viewer();
     try {
       await b.attach(phone.sub);
       await b.fitTo(phone.sub, 50, 30, "phone");
@@ -102,7 +104,8 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       expect(await size("fit-lease")).toBe("50x30");
       // Then the phone goes quiet (iOS suspended it, with no close): the lease lapses and the size comes back.
       await until(async () => (await size("fit-lease")) === "150x45");
-      expect(await record("fit-lease")).toBe("");
+      await until(async () => (await record("fit-lease")) === "");   // the record goes just after the size comes back
+      await until(async () => desk.last()?.holder === null);
       expect(desk.last()).toEqual({ holder: null, you: false });
     } finally { await b.dispose(); }
   });
@@ -134,7 +137,7 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       await b.fitTo(phone.sub, 44, 30, "phone");
       b.detach(phone.sub);
       await until(async () => (await size("fit-gone")) === "150x45");
-      expect(desk.last()?.holder).toBe(null);
+      await until(async () => desk.last()?.holder === null);
     } finally { await b.dispose(); }
     await nativeSession("fit-idle");
     const c = broker("fit-idle", { fitIdleMs: 100 }), p2 = viewer();
@@ -171,6 +174,67 @@ describe.skipIf(!available)("Fit to my phone (real tmux)", () => {
       await expect(b.fitTo(phone.sub, 5, 30, "phone")).rejects.toMatchObject({ code: "fit_bad_size" });
       expect(await size("fit-manual")).toBe("113x31");
       expect(await record("fit-manual")).toBe("");
+    } finally { await b.dispose(); }
+  });
+  it("a page whose lease lapsed can't give back the fit another viewer took since; only \"Give the size back\" releases someone else's", async () => {
+    // The case: A fits, locks the phone (the lease lapses), B fits, A comes back and leaves Type. A's leave must not undo B's width.
+    await tmux("new-session", "-d", "-s", "fit-lapsed", "-x", "120", "-y", "40");
+    const b = broker("fit-lapsed", { fitLeaseMs: 200 }), a = viewer(), other = viewer();
+    try {
+      await b.attach(a.sub); await b.attach(other.sub);
+      expect(await b.fitTo(a.sub, 46, 30, "A")).toBe(true);
+      await until(async () => a.last()?.holder === null);           // A's lease lapsed: given back
+      expect(await b.fitTo(other.sub, 50, 20, "B")).toBe(true);
+      for (let i = 0; i < 3; i++) { await sleep(60); b.renewFit(other.sub); }
+      expect(await b.releaseFit(a.sub, "released")).toBe(false);    // A leaving Type: its own fit only, and it has none
+      expect(await size("fit-lapsed")).toBe("50x20");
+      expect(other.last()).toEqual({ holder: "B", you: true });
+      expect(await b.releaseFit(a.sub, "given-back")).toBe(true);    // A choosing "Give the size back": a person's explicit act
+      expect(await size("fit-lapsed")).toBe("120x40");
+      await until(async () => other.last()?.holder === null);
+    } finally { await b.dispose(); }
+  });
+
+  it("a viewer joining is told the fit state, nobody included, so a reconnected page stops saying it's fitted", async () => {
+    await tmux("new-session", "-d", "-s", "fit-join", "-x", "120", "-y", "40");
+    const b = broker("fit-join"), late = viewer();
+    try {
+      await b.attach(late.sub);
+      expect(late.fits).toEqual([{ holder: null, you: false }]);
+    } finally { await b.dispose(); }
+  });
+
+  it("a fit that moves to another window gives the first window back first: no pin or phone size left behind", async () => {
+    await tmux("new-session", "-d", "-s", "fit-move", "-x", "120", "-y", "40");
+    const first = await tmux("display-message", "-p", "-t", "=fit-move:", "#{window_id}");
+    const b = broker("fit-move"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 46, 30, "phone")).toBe(true);
+      await tmux("new-window", "-t", "=fit-move:");                  // the session's current window changes
+      expect(await b.fitTo(phone.sub, 44, 28, "phone")).toBe(true);
+      expect(await record(first)).toBe("");
+      expect(await ownSizing(first)).toBe("");
+      expect(await size(first)).toBe("120x40");
+      await b.releaseFit(phone.sub, "released");
+    } finally { await b.dispose(); }
+  });
+
+  it("after a daemon crashed mid-fit, the next fit's give-back restores the size that fit recorded, not the phone's", async () => {
+    await tmux("new-session", "-d", "-s", "fit-crash", "-x", "120", "-y", "40");
+    // What a crash leaves: the window pinned at the phone's size, its record naming a holder that's gone, and the recorded size.
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "window-size", "manual");
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "@openrig-window-size-prior", "inherit 999999.1");
+    await tmux("set-option", "-w", "-t", "=fit-crash:", "@openrig-fit-before", "120x40");
+    await tmux("resize-window", "-t", "=fit-crash:", "-x", "46", "-y", "30");
+    const b = broker("fit-crash"), phone = viewer();
+    try {
+      await b.attach(phone.sub);
+      expect(await b.fitTo(phone.sub, 50, 20, "phone")).toBe(true);
+      expect(await b.releaseFit(phone.sub, "released")).toBe(true);
+      expect(await size("fit-crash")).toBe("120x40");
+      expect(await record("fit-crash")).toBe("");
+      expect(await tmux("show-options", "-q", "-w", "-v", "-t", "=fit-crash:", "@openrig-fit-before")).toBe("");
     } finally { await b.dispose(); }
   });
 });

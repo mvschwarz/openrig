@@ -204,7 +204,8 @@ export function registerTerminalWs(
       catch { return c.json({ error: "image_write_failed" }, 500); }
       // The path at the prompt, with a space after it so the person's next words don't run into it; no Enter.
       const type = async () => {
-        const r = await tmux.sendText(sessionName, `${file} `);
+        // Spaces escaped as a terminal's own drag-and-drop does, so a state folder with a space still reads as one path.
+        const r = await tmux.sendText(sessionName, `${file.replace(/([\\ ])/g, "\\$1")} `);
         if (!r.ok) throw Object.assign(new Error(r.message ?? "not typed"), { code: r.code });
       };
       try {
@@ -264,15 +265,25 @@ export function registerTerminalWs(
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] }, subscriber ?? undefined);
           } else if (msg.type === "text" && typeof msg.text === "string") {
-            await target.input({ type: "text", text: msg.text }, subscriber ?? undefined);
+            // submit: the composer's words then Enter, as one guarded write (Enter only once the words landed).
+            await target.input({ type: "text", text: msg.text, ...(msg.submit === true ? { submit: true } : {}) }, subscriber ?? undefined);
           } else if (msg.type === "fit" && subscriber && typeof msg.cols === "number" && typeof msg.rows === "number") {
             // FR-7's one exception, "Fit to my phone": an explicit request by this viewer (the person chose it), held on a lease.
-            await target.fitTo(subscriber, msg.cols, msg.rows, typeof msg.label === "string" ? msg.label : "");
+            // A refusal goes back to the asker as a fit frame with why, so the page can say it in words.
+            try { await target.fitTo(subscriber, msg.cols, msg.rows, typeof msg.label === "string" ? msg.label : ""); }
+            catch (error) {
+              const why = (error as { code?: unknown })?.code;
+              if ((why === "fit_unavailable" || why === "fit_bad_size") && subscriber.fit) { subscriber.fit(target.fitHolder(), false, why); return; }
+              throw error;
+            }
           } else if (msg.type === "fit-renew" && subscriber) {
             target.renewFit(subscriber);
           } else if (msg.type === "fit-release" && subscriber) {
-            // Leaving Type, or any viewer choosing "Give the size back": both a person's explicit act.
+            // This viewer letting its own fit go (leaving Type, closing): never someone else's.
             await target.releaseFit(subscriber, "released");
+          } else if (msg.type === "fit-give-back" && subscriber) {
+            // Any viewer choosing "Give the size back": a person's explicit act, so it gives back whoever holds it.
+            await target.releaseFit(subscriber, "given-back");
           } else if (msg.type === "scroll" && typeof msg.offset === "number") {
             // OPR.0.4.0.39: per-subscriber scroll-back (tmux capture-pane window).
             // offset = lines above the live bottom; 0 = live. Per-connection so each
@@ -308,8 +319,8 @@ export function registerTerminalWs(
               try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "geometry", cols, rows }))); } catch { /* closed socket */ }
             };
             // Who holds "Fit to my phone", in the same binary JSON frames as the geometry (never mixed into terminal text).
-            sub.fit = (holder: string | null, you: boolean) => {
-              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you }))); } catch { /* closed socket */ }
+            sub.fit = (holder: string | null, you: boolean, why?: string) => {
+              try { ws.send(new TextEncoder().encode(JSON.stringify({ type: "fit", holder, you, ...(why ? { why } : {}) }))); } catch { /* closed socket */ }
             };
           }
           subscriber = sub;

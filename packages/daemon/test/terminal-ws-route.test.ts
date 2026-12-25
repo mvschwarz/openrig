@@ -865,9 +865,11 @@ describe("terminal WebSocket pane size (?geometry=1)", () => {
     try {
       const got = await framesAt(`ws://127.0.0.1:${s.port}/api/terminal/sized@rig?token=${TOKEN}&geometry=1`);
       const binary = got.filter((f): f is ArrayBuffer => typeof f !== "string");
-      expect(binary).toHaveLength(1);
+      // The size first, then who holds "Fit to my phone" (nobody), so a page that reconnected stops saying it's fitted.
+      expect(binary).toHaveLength(2);
       expect(got[0]).toBe(binary[0]);
       expect(JSON.parse(new TextDecoder().decode(binary[0]))).toEqual({ type: "geometry", cols: 132, rows: 41 });
+      expect(JSON.parse(new TextDecoder().decode(binary[1]))).toEqual({ type: "fit", holder: null, you: false });
     } finally {
       s.close();
     }

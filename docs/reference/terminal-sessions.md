@@ -168,17 +168,26 @@ lines back.)
 - **One holder at a time:** the viewer that asked last. Nothing else takes a fit over: not a viewer connecting, not input, not
   output, and not a renewal.
 - **Leased:** the holder sends `{"type":"fit-renew"}` every few seconds while it types. A missed renewal gives the size back (a
-  phone's suspended page sends nothing and never closes cleanly), and so do `{"type":"fit-release"}` (leaving Type, or any viewer
-  choosing "Give the size back"), the holder disconnecting, and ten minutes without input from it. The lease is 12 seconds against a
+  phone's suspended page sends nothing and never closes cleanly), and so do `{"type":"fit-release"}` (the holder leaving Type or
+  closing: it releases only the sender's own fit, so a page whose lease lapsed can never undo a fit another viewer took since),
+  `{"type":"fit-give-back"}` (any viewer choosing "Give the size back", a person's explicit act, which releases whoever holds it),
+  the holder disconnecting, and ten minutes without input from it. The lease is 12 seconds against a
   3-second renewal, so a lossy network can drop a few renewals without the width changing. A page whose lease lapsed doesn't ask again
   by itself; the person chooses Fit again. A desktop viewer typing doesn't take the size back by typing: they choose "Give the size back".
 - **Shown:** viewers that connected with `?geometry=1` get a binary frame `{"type":"fit","holder":"<label>"|null,"you":bool}` on every
-  change and when they join. Every other viewer can say who holds the size.
+  change and when they join, nobody holding included (a page that reconnected after its fit was given back hears it). A refused fit
+  comes back to the asker as the same frame with `"why":"fit_unavailable"` or `"why":"fit_bad_size"`. Every other viewer can say who holds the size.
 - **Given back safely:** each fit has a generation, so a stale holder's lease, renewal or release never undoes a newer one. The
   give-back goes through the pin record, so a newer pin keeps the window. With `terminal.fixed_geometry` on, the window returns to its
   90 by 27. A window fixed by a person, or pinned by a Herdr tile (a `manual` window with no OpenRig pin record), isn't fitted:
   the request answers `fit_unavailable`.
 - **Size range:** 20 to 300 columns and 5 to 200 rows (`fit_bad_size` otherwise).
+- **The size given back** is the pane's size from when the fit began. It's also written beside the pin record
+  (`@openrig-fit-before`), so after a daemon crash mid-fit the next fit on that window gives back the real size, not the phone's. A fit
+  that moves to another window (the session's current window changed) gives the first window back first.
+
+A `{"type":"text","text":"…","submit":true}` frame writes the words and then presses Enter in the same guarded write, never Enter
+alone when the words didn't land. Studio's terminal composer sends its words this way.
 
 Kept writable 0.7.8/0.7.9 viewers can retain an old `ignore-size` attach, kept
 writable 0.7.10 viewers (every writable Herdr viewer from before the pin) size

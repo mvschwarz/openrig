@@ -51,7 +51,7 @@ export interface TerminalSubscriber {
   geometry?(cols: number, rows: number): void;
   /** Present only for a viewer that asked for geometry: who holds "Fit to my phone" now (null: nobody) and whether it's this
    *  viewer. Told on every change. */
-  fit?(holder: string | null, you: boolean): void;
+  fit?(holder: string | null, you: boolean, why?: string): void;
 }
 
 /**
@@ -115,12 +115,20 @@ export interface BrokerOptions {
 
 /** The smallest and largest pane a fit asks for (a phone is about 40-60 columns; a tablet more). */
 export const FIT_MIN_COLS = 20, FIT_MAX_COLS = 300, FIT_MIN_ROWS = 5, FIT_MAX_ROWS = 200;
+/** A window user option a fit writes beside the pin record: the pane's size from before the fit ("<cols>x<rows>"). A fit whose
+ *  daemon crashed leaves the window pinned at the phone's size with nobody to put it back; the next fit on that window reads this, so
+ *  its own give-back restores the real size, not the phone's. Cleared when a fit gives the size back. */
+export const FIT_BEFORE_OPTION = "@openrig-fit-before";
+function parseFitSize(v: string | null | undefined): { width: number; height: number } | null {
+  const m = /^(\d{1,4})x(\d{1,4})$/.exec(String(v ?? "").trim());
+  return m && Number(m[1]) > 0 && Number(m[2]) > 0 ? { width: Number(m[1]), height: Number(m[2]) } : null;
+}
 export const DEFAULT_FIT_LEASE_MS = 12_000, DEFAULT_FIT_IDLE_MS = 10 * 60_000;   // 12 s: four 3 s renewals, so a lossy phone network losing two or three doesn't flip the width
 
 /** Client-driven input. There is deliberately NO resize message (FR-7); "Fit to my phone" is its own request (fitTo). */
 export type TerminalInputMessage =
   | { type: "keys"; keys: string[] }
-  | { type: "text"; text: string };
+  | { type: "text"; text: string; submit?: boolean };   // submit: Enter after the words, only once they were written
 
 /** ANSI 1-based absolute cursor move (terminal coords are 1-based; tmux is 0-based). */
 export function cursorPositionEscape(x: number, y: number): string {
@@ -360,8 +368,9 @@ export class TerminalSessionBroker {
       return;
     }
     this.subscribers.add(sub);
-    // A viewer joining while someone holds "Fit to my phone" is told who, so it can say "Sized for <label>".
-    if (this.fit && sub.fit) { try { sub.fit(this.fit.label, false); } catch { /* closed */ } }
+    // A viewer joining is told who holds "Fit to my phone", or that nobody does: a page that reconnected after its fit was
+    // given back must hear it, or it would keep saying "Fitted" and renewing a lease nobody holds.
+    if (sub.fit) { try { sub.fit(this.fit ? this.fit.label : null, false); } catch { /* closed */ } }
     if (!this.tailStarted) {
       this.tailStarted = true;
       this.startTail();
@@ -395,6 +404,12 @@ export class TerminalSessionBroker {
           ? await this.tmux.sendKeys(this.sessionName, msg.keys)
           : await this.tmux.sendText(this.sessionName, msg.text);
         if (!result.ok) throw Object.assign(new Error(result.message ?? "Terminal input was not sent."), { code: result.code });
+        // The composer's Enter belongs to its words: pressed in the same guarded write, and never when the words didn't land
+        // (an Enter on its own would submit whatever else sits at the prompt).
+        if (msg.type === "text" && msg.submit === true) {
+          const enter = await this.tmux.sendKeys(this.sessionName, ["Enter"]);
+          if (!enter.ok) throw Object.assign(new Error(enter.message ?? "Enter was not sent."), { code: enter.code });
+        }
       };
       if (this.tmux.humanInput) await this.tmux.humanInput(this.sessionName, write);
       else await write();
@@ -783,8 +798,6 @@ export class TerminalSessionBroker {
     return this.teardownPromise;
   }
 
-  /** Let go of the pinned window, once: drop this broker from its holders, and when no live holder is left, give back
-   *  the `window-size` it had before the first pin. */
   // ---- "Fit to my phone" -----------------------------------------------------------------------------------------------
 
   /** Who holds a fit now, for a viewer that asked for geometry: a binary frame `{"type":"fit","holder":<label>|null,"you":bool}`.
@@ -811,6 +824,9 @@ export class TerminalSessionBroker {
     const shown = String(label).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40) || "a phone";
     const window = (await this.tmux.readWindow?.(this.sessionName, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.id ?? null;
     if (!window) throw Object.assign(new Error("The window can't be read, so it can't be fitted."), { code: "fit_unavailable" });
+    // The session's current window changed since this broker's fit began: give that window back first, so its pin and
+    // phone size never stay behind when the fit moves to another window.
+    if (this.fit && this.fit.window !== window) await this.dropFit();
     const held = await withWindowPin(window, async () => {
       if (gen !== this.fitGen || this.torndown || !this.subscribers.has(sub)) return false;   // a newer request, or gone
       let holder = this.fit?.window === window ? this.fit.holder : null;
@@ -819,12 +835,20 @@ export class TerminalSessionBroker {
         const sizing = await readPinSizing(this.tmux, window);
         if (!sizing) return false;
         if (sizing.live === "manual" && !(await this.tmux.readWindow?.(window, WINDOW_SIZE_PRIOR_OPTION).catch(() => null))?.userOption.trim()) return false;
-        // A window already manual under OpenRig's pin (a fixed-geometry broker) gets its size back from that pin's holder.
-        const pane = sizing.live === "manual" ? null : await this.tmux.getPaneCursorPosition(this.sessionName).catch(() => null);
-        before = pane ? { width: pane.width, height: pane.height } : null;
+        if (sizing.live !== "manual") {
+          const pane = await this.tmux.getPaneCursorPosition(this.sessionName).catch(() => null);
+          before = pane ? { width: pane.width, height: pane.height } : null;
+        } else if (sizing.holders.length === 0) {
+          // Pinned by holders that are gone (a daemon that crashed mid-fit): the pane is still at the phone's size, so the size to
+          // give back is the one that fit recorded.
+          before = parseFitSize((await this.tmux.readWindow?.(window, FIT_BEFORE_OPTION).catch(() => null))?.userOption);
+        } else {
+          before = null;   // a live pin (a fixed-geometry broker) holds it: that holder gives the size back
+        }
         holder = newPinHolder();
         if (!(await recordPin(this.tmux, sizing, holder))) return false;
         await this.tmux.setWindowOption(window, "window-size", "manual").catch(() => {});
+        if (before) await this.tmux.setWindowOption(window, FIT_BEFORE_OPTION, `${before.width}x${before.height}`).catch(() => {});
       }
       if (gen !== this.fitGen) return false;
       await this.tmux.resizeWindow(window, cols, rows).catch(() => {});
@@ -859,16 +883,22 @@ export class TerminalSessionBroker {
     if (Date.now() - this.fit.lastInputAt > this.fitIdleMs) void this.releaseFit(this.fit.sub, "idle");
   }
 
+  /** Who holds a fit now (its label), or null. */
+  fitHolder(): string | null { return this.fit ? this.fit.label : null; }
+
   /**
    * Give a fit's size back. `by`: the holder (leaving Type, a missed lease, idle, disconnect), or any viewer that chose
-   * "Give the size back" (an explicit person's act). It acts only on the fit current when it was called: a later fit by
+   * "Give the size back" (reason "given-back", an explicit person's act). It acts only on the fit current when it was called: a later fit by
    * someone else is never undone. The fit's pin record is let go through releasePin, so a newer pin (a readable capture, a
    * fixed-geometry broker) keeps the window; with this broker's own fixed geometry, the window goes back to that size.
    */
-  async releaseFit(by: TerminalSubscriber, reason: "released" | "lease" | "idle" | "disconnected" = "released"): Promise<boolean> {
+  async releaseFit(by: TerminalSubscriber, reason: "given-back" | "released" | "lease" | "idle" | "disconnected" = "released"): Promise<boolean> {
     const f = this.fit;
     if (!f) return false;
-    if (reason !== "released" && f.sub !== by) return false;
+    // Only "Give the size back" (a person's explicit act, from any viewer) releases someone else's fit. Everything automatic,
+    // a page leaving Type or closing included, releases only the sender's own: a page whose lease lapsed while it was hidden
+    // must never undo the fit another viewer took since.
+    if (reason !== "given-back" && f.sub !== by) return false;
     const gen = f.gen;
     const done = await withWindowPin(f.window, async () => {
       if (!this.fit || this.fit.gen !== gen) return false;   // superseded meanwhile
@@ -901,9 +931,14 @@ export class TerminalSessionBroker {
    *  clients then follows them again; one with none (an agent nobody has attached to) would otherwise keep the phone's width. */
   private sizeBack(f: { window: string; before: { width: number; height: number } | null }): (() => Promise<void>) | undefined {
     const before = f.before;
-    return before ? async () => { await this.tmux.resizeWindow(f.window, before.width, before.height).catch(() => {}); } : undefined;
+    return async () => {
+      if (before) await this.tmux.resizeWindow(f.window, before.width, before.height).catch(() => {});
+      await this.tmux.restoreWindowOption?.(f.window, FIT_BEFORE_OPTION, null).catch(() => {});
+    };
   }
 
+  /** Let go of the pinned window, once: drop this broker from its holders, and when no live holder is left, give back
+   *  the `window-size` it had before the first pin. */
   private async restoreWindowSize(): Promise<void> {
     await this.dropFit();
     const window = this.pinnedWindow;
