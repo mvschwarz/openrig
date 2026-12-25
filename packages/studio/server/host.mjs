@@ -759,13 +759,15 @@ export function ownHubConnections(bindings, ownSessions) {
  *  for anything that isn't this workspace's. */
 export function ownLocalOf(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings, own = new Set(ownSessions), bySeat = new Map(), byConn = new Map();
-  const mine = (Array.isArray(list) ? list : []).filter((b) => b && own.has(b.localSession));
-  // Ended bindings first, so an active one set later takes the key.
-  for (const b of [...mine.filter((x) => x.state !== "active"), ...mine.filter((x) => x.state === "active")]) {
+  const rows = (Array.isArray(list) ? list : []).filter((b) => b && typeof b.localSession === "string");
+  // Ended bindings first, so an active one set later takes the key. Every binding takes part: the key's active holder decides first, and
+  // only then whether it's a session listed here, so an ended binding never stands in for an active holder whose rig couldn't be read.
+  for (const b of [...rows.filter((x) => x.state !== "active"), ...rows.filter((x) => x.state === "active")]) {
     if (typeof b.hubSeat === "string" && b.hubSeat) bySeat.set(b.hubSeat, b.localSession);
     if (typeof b.connectionId === "string" && b.connectionId) byConn.set(b.connectionId, b.localSession);
   }
-  return (/** @type {any} */ d) => (!d || typeof d !== "object" ? null : (typeof d.connection === "string" ? byConn.get(d.connection) : undefined) ?? (typeof d.seat === "string" ? bySeat.get(d.seat) : undefined) ?? null);
+  const holder = (/** @type {any} */ d) => (!d || typeof d !== "object" ? null : (typeof d.connection === "string" ? byConn.get(d.connection) : undefined) ?? (typeof d.seat === "string" ? bySeat.get(d.seat) : undefined) ?? null);
+  return (/** @type {any} */ d) => { const s = holder(d); return typeof s === "string" && own.has(s) ? s : null; };
 }
 export function ownHubSeats(bindings, ownSessions) {
   const list = Array.isArray(bindings) ? bindings : bindings?.bindings;

@@ -313,7 +313,7 @@ export default function createNetwork(cfg, deps = {}) {
       const key = keyOf(); if (!key) return { agents: [], why: WHY.setup };
       const t = await team(key, Date.now() + budgetMs); if (t.why) return { agents: [], why: t.why };
       const list = membersOf(t.team);
-      const next = new Map(), agents = [], own = scope ? seatSet(scope.ownSeats) : ownSeats(), conns = scope ? connectionSet(scope.ownConnections) : ownConnections();
+      const own = scope ? seatSet(scope.ownSeats) : ownSeats(), conns = scope ? connectionSet(scope.ownConnections) : ownConnections();
       // ownNames (About 'On a network: <network>, as <listed name>'): each folded own seat's listed name, the
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
@@ -334,36 +334,41 @@ export default function createNetwork(cfg, deps = {}) {
           const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[session];
         }
       }
-      for (const s of list) {
-        const session = onThisNetwork(s?.session) ? s.session : null;
-        if (!session) continue;
-        if (session === b.seat) continue;   // this participant's own seat
-        if (ownMember(own, conns, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
-        if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
-        if (agents.length >= AGENTS_MAX) return finish(true);
-        const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
-        const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
-          // The network's default Advisor, as core.mjs carries it (rig_team's defaultAdvisor: true only).
-          ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
-          checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
-          connection: CAVEAT_STATES[s.caveat] ?? null,
-          // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
-          label: text(s.label, 200) || null,
-          capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
-          useWhen: text(s.useWhen, 300) || null,
-          caveat: text(s.caveat, 300) || null,
-          // The seat's last MCP call on the hub (presence, not pickup); null when the hub shows none.
-          lastCallAt: iso(s.presence?.lastCallAt) });
-      }
-      return finish(false);
-      function finish(bounded) {
-        seats = next; seatsAt = Date.now();
-        published = new Map(next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
-        // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
-        const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...(bounded ? { bounded: true } : {}), ...incomplete };
-      }
+      // The list once per own-seat view: the answer by this request's snapshot, and what's published for later lookups (matchSeats, idFor,
+      // addressFor) by the shared values as they stand now the hub has answered, as before. One request's snapshot never decides the
+      // mappings another request reads.
+      const listFor = (/** @type {Set<string>} */ ownSet, /** @type {Set<string>} */ connSet) => {
+        const next = new Map(), agents = [];
+        for (const s of list) {
+          const session = onThisNetwork(s?.session) ? s.session : null;
+          if (!session) continue;
+          if (session === b.seat) continue;   // this participant's own seat
+          if (ownMember(ownSet, connSet, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
+          if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
+          if (agents.length >= AGENTS_MAX) return { next, agents, bounded: true };
+          const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
+          const checked = s.presence?.checkIn?.lastCheckInAt;
+          agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+            // The network's default Advisor, as core.mjs carries it (rig_team's defaultAdvisor: true only).
+            ...(s.defaultAdvisor === true ? { defaultAdvisor: true } : {}),
+            checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
+            connection: CAVEAT_STATES[s.caveat] ?? null,
+            // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
+            label: text(s.label, 200) || null,
+            capabilities: Array.isArray(s.capabilities) ? s.capabilities.filter((c) => typeof c === "string").slice(0, 8).map((c) => text(c, 300)).filter(Boolean) : [],
+            useWhen: text(s.useWhen, 300) || null,
+            caveat: text(s.caveat, 300) || null,
+            // The seat's last MCP call on the hub (presence, not pickup); null when the hub shows none.
+            lastCallAt: iso(s.presence?.lastCallAt) });
+        }
+        return { next, agents, bounded: false };
+      };
+      const answer = listFor(own, conns), shared = scope ? listFor(ownSeats(), ownConnections()) : answer;
+      seats = shared.next; seatsAt = Date.now();
+      published = new Map(shared.next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
+      // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
+      const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
+      return { network: { name: text(t.team.rig.displayName, 120) || null }, agents: answer.agents, ownNames, ownConnectionNames, ...(ownDefault ? { ownDefault } : {}), ...(answer.bounded ? { bounded: true } : {}), ...incomplete };
     },
 
     async requests(agentId) {

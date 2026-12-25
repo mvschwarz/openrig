@@ -357,8 +357,10 @@ export function buildModel({ hereName, hereLocation = "", hereSub = "", agents =
   };
   /** @type {Loc[]} */
   const locations = [];
-  // The network's default Advisor's address (the hub's defaultAdvisor), for a linked machine's own row of it.
-  const defaultAddresses = new Set((net && Array.isArray(net.agents) ? net.agents : []).filter((/** @type {any} */ a) => a?.defaultAdvisor === true && typeof a.address === "string").map((/** @type {any} */ a) => a.address));
+  // The network's default Advisor's address (the hub's defaultAdvisor), for a linked machine's own row of it. Only from a current read: the
+  // last good list, served while the hub can't be read, can't say who holds the role now, so a linked row shows no mark from it.
+  const netCurrent = !!net && net.ok !== false && net.stale !== true && Array.isArray(net.agents);
+  const defaultAddresses = new Set((netCurrent ? net.agents : []).filter((/** @type {any} */ a) => a?.defaultAdvisor === true && typeof a.address === "string").map((/** @type {any} */ a) => a.address));
   // A location named apart from its team keeps the team's name too.
   const place = hereLocation && hereLocation !== hereName ? hereLocation : hereName;
   locations.push({ key: "here", name: place, sub: hereSub, kind: "here", why: "", page: "", reach: null, readAt: null, ...(place !== hereName ? { team: hereName } : {}),

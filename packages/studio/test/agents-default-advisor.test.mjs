@@ -108,3 +108,28 @@ test("a linked computer's Advisor as the default, through the page's machines re
   const m = buildModel({ hereName: "north-box", agents: [], others, net: net([ADV]), owner: true });
   assert.equal(m.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, true);
 });
+
+// The active holder decides the lookup before "is it on this computer's list": a rig that couldn't be read hides the active binding's
+// session, and an ended binding for the same connection must not take the mark in its place.
+test("the own-seat lookup: an active holder that isn't listed here blocks an ended binding of a listed session; no row is marked", () => {
+  const ACTIVE = { localSession: "advisor-lead@kernel", hubSeat: "advisor-lead@kernel@host-5d3c2b1a", connectionId: "con_adv", state: "active" };
+  const ENDED = { localSession: "old-advisor@kernel", hubSeat: "old-advisor@kernel@host-5d3c2b1a", connectionId: "con_adv", state: "disconnected" };
+  const own = ownLocalOf([ACTIVE, ENDED], ["old-advisor@kernel"]);
+  assert.equal(own({ connection: "con_adv" }), null, "the active holder isn't listed here, so nothing is marked");
+  assert.equal(own({ seat: "advisor-lead@kernel@host-5d3c2b1a" }), null);
+  // With no active holder, the ended binding this computer holds still counts (a reconnecting seat isn't lost).
+  assert.equal(ownLocalOf([ENDED], ["old-advisor@kernel"])({ connection: "con_adv" }), "old-advisor@kernel");
+});
+
+// A linked machine's row takes the mark only from a network read that's current: the last good list, served while the hub can't be read,
+// can't say who holds the role now, so the linked row shows none (the network's own rows still show that list, greyed, as of its time).
+test("a linked machine's Advisor: no mark from a stale network list; the mark comes back with a current read", () => {
+  const linkedSeat = { id: "m:shop-b:advisor-lead@kernel", seat: "advisor-lead@kernel", name: "Advisor", rig: "kernel", pod: "advisor", app: "claude-code", state: "running",
+    capabilities: { conversation: true, terminal: true }, about: { activity: "idle", lastActivity: ago(30) } };
+  const others = [{ machine: { id: "shop-b", name: "Shop B", machineId: "host-5d3c2b1a" }, agents: [linkedSeat] }];
+  const staleNet = { ...net([ADV]), stale: true, asOf: ago(10), why: "The network isn't reachable right now." };
+  const m = buildModel({ hereName: "north-box", agents: [], others, net: staleNet, owner: true });
+  assert.equal(m.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, undefined);
+  const fresh = buildModel({ hereName: "north-box", agents: [], others, net: net([ADV]), owner: true });
+  assert.equal(fresh.locations.find((l) => l.key === "m:shop-b").rows[0].defaultAdvisor, true);
+});

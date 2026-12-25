@@ -938,3 +938,14 @@ test("agents(scope) lists by the request's own-seat snapshot, not by the shared 
   const plain = await createNetwork({}, { binding: binding(), fetchImpl, log: () => {}, ownSeats: () => shared }).agents();
   assert.ok(plain.agents.some((a) => a.address === LEAD), "without a snapshot, as before: the getter's seats at listing time");
 });
+
+// The request's snapshot shapes only that request's answer. What the module publishes for later lookups (matchSeats, idFor, addressFor)
+// follows the shared own-seat values read after the hub returned, as before, so one late read can't drop another agent's mapping.
+test("agents(scope): the answer follows the snapshot, the published lookups follow the shared values after the hub read", async () => {
+  const hub = fakeHub({ tools: { rig_team: ok(TEAM) } });
+  const n = createNetwork({}, { binding: binding(), fetchImpl: hub.fetchImpl, log: () => {}, ownSeats: () => [] });
+  // A snapshot that counts Tomas's seat as this Studio's own (another request's bindings, older or newer than the shared values).
+  const r = await n.agents({ ownSeats: [TOMAS], ownConnections: [] });
+  assert.ok(!r.agents.some((a) => a.address === TOMAS), "the answer leaves the snapshot's own seat out");
+  assert.equal(n.matchSeats([TOMAS]).ids.length, 1, "the lookups still know Tomas's agent, by the shared values");
+});
