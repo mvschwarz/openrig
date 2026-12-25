@@ -247,8 +247,8 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
   It appends a `not-received` gap from the next number, for anything the connector may have sent that didn't arrive,
   then `run.outcome` with `outcome: "unknown"` and `endedBy: "daemon"`, and the stream ends. The old connector's later
   batches are refused (`run_ended`). It means the same for a connector that's still there: park a row while its agent
-  works, and the run's stream ends, though the agent may work on. A run whose row stays claimed stays open until someone acts on the row, since its
-  connector may still be running: `rig exec status` says when a connector is gone.
+  works, and the run's stream ends, though the agent may work on. A run whose row stays claimed stays open until someone
+  acts on the row, since its connector may still be running: `rig exec status` says when a connector is gone.
 
 **What's kept:**
 
@@ -280,13 +280,13 @@ an app credential that has the run-read grant ([Core app](core-app.md#run-read-g
   its connection can't be called back. The transcript files aren't touched.
 
 **How the connector reports:** it sends batches to `POST /api/exec/runs/<runId>/events` with the seat's own client,
-once the run holds its row; a run that never held it reports nothing. Each batch names the claim the run took (the row's `claimedAt`). The daemon accepts it only
-from the seat holding the run's row, and only while that claim stands, so a report held up past a release isn't taken
-under a later claim, even by the same seat. A run whose first report comes too late is never recorded, and reads as a run
-never seen. A seat's runtime switch keeps the claim. While the daemon is away the connector keeps up to 1,000 events and
-tries again; whatever it has to drop is reported as `not-received`, never skipped silently (`mixed`, once events next to
-it are trimmed). At the run's end it waits a few seconds at most for what's left, so a run never hangs on its report. An
-event's number can be 1,000,000,000 at most.
+once the run holds its row; a run that never held it reports nothing. Each batch names the claim the run took (the row's
+`claimedAt`). The daemon accepts it only from the seat holding the run's row, and only while that claim stands, so a
+report held up past a release isn't taken under a later claim, even by the same seat. A run whose first report comes too
+late is never recorded, and reads as a run never seen. A seat's runtime switch keeps the claim. While the daemon is away
+the connector keeps up to 1,000 events and tries again; whatever it has to drop is reported as `not-received`, never
+skipped silently (`mixed`, once events next to it are trimmed). At the run's end it waits a few seconds at most for
+what's left, so a run never hangs on its report. An event's number can be 1,000,000,000 at most.
 
 ## Limits
 
@@ -296,8 +296,8 @@ event's number can be 1,000,000,000 at most.
 
 ## OpenRig as an agent in ACP apps
 
-The other direction: `rig acp serve`. An app that speaks ACP and can launch a custom agent command can offer your OpenRig team as its agent. The app starts
-`rig acp serve` and talks to it on stdin and stdout:
+The other direction: `rig acp serve`. An app that speaks ACP and can launch a custom agent command can offer your
+OpenRig team as its agent. The app starts `rig acp serve` and talks to it on stdin and stdout:
 
 ```sh
 rig acp serve --to <member@rig>

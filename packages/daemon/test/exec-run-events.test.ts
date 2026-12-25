@@ -943,6 +943,21 @@ describe("exec run events: a reader slower than the run", () => {
       .toEqual(["chunk 2", "chunk 3", "4-57 trimmed", "chunk 58", "chunk 59", "chunk 60", "run.outcome"]);
   });
 
+  it("is told each number once, in order, when more is stored while it's behind and after a gap", async () => {
+    const f = fixture(); await f.claimed("qitem-a");
+    const told = (sent: Array<{ event: string; data: any }>) => sent.map((e) => e.event === "gap" ? `${e.data.fromSeq}-${e.data.toSeq}` : e.data.update?.content.text ?? e.event);
+    await f.post("run-a", { qitemId: "qitem-a", events: [state(1, "started"), update(2), update(5)], lost: [{ fromSeq: 3, toSeq: 4 }] });
+    const take = slow(await f.get("run-a"));
+    await settled();
+    // The connection has the first two; the gap and 5 still wait when this is stored.
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(6)], lost: [{ fromSeq: 7, toSeq: 8 }] });
+    expect(told(await take(6))).toEqual(["run.state", "chunk 2", "3-4", "chunk 5", "chunk 6", "7-8"]);
+    await settled();
+    // The last thing it was sent is a gap: the next read starts after it.
+    await f.post("run-a", { qitemId: "qitem-a", events: [update(9), { seq: 10, type: "run.outcome", at: NOW, data: { outcome: "completed" } }] });
+    expect(told(await take(10))).toEqual(["chunk 9", "run.outcome"]);
+  });
+
   for (const how of ["its grant is revoked", "the run is erased"]) {
     it(`is let go at once when ${how}, though it takes nothing`, async () => {
       const f = fixture(); await f.claimed("qitem-a");
