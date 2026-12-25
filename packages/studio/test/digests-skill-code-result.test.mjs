@@ -29,3 +29,14 @@ test("the tests flags become the manifest's tests record: counts, the command an
     { "--tests-passed": "1", "--tests-failed": "0", "--tests-command": "x".repeat(201) }, { "--tests-passed": "1", "--tests-failed": "0", "--tests-failing": Array(21).fill("t").join(",") }])
     assert.throws(() => testsFrom(opt(bad), at), /tests/, JSON.stringify(bad));
 });
+
+test("the closing answer links the change in Studio, its repo written as the Press writes it", async () => {
+  const { changeHref } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/code-result.mjs");
+  const b = "a".repeat(40), r = "b".repeat(40);
+  assert.equal(changeHref("https://github.com/demo/app.git", b, r), `/work/change/github.com/demo/app@${b}..${r}`);
+  assert.equal(changeHref("git@gitlab.com:demo/app.git", b, r), `/work/change/gitlab.com/demo/app@${b}..${r}`);
+  assert.equal(changeHref("/home/me/work/pantry", b, r), `/work/change/pantry@${b}..${r}`);
+  const { changeLink } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
+  for (const repo of ["https://github.com/demo/app.git", "/home/me/work/pantry"])
+    assert.equal(changeHref(repo, b, r), `/work/change/${changeLink({ repo, base: b, revision: r }).target}`, "the same target the Press uses");
+});

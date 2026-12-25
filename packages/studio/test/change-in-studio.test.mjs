@@ -175,3 +175,12 @@ test("the tests a delivery recorded with its code result come with the change, f
   const again = await readChange(target, { roots: { work: r.root } });
   assert.equal(again.change.tests.passed, 12, "a kept change still gets tests recorded after it was first read");
 });
+
+test("an agent's text links a change in Studio (Work's How it ended, a Needs you card), and nothing that only looks like one", async () => {
+  const { FALLBACK_PATH } = await import("../web/shell/markdown.mjs");
+  const b = "a".repeat(40), r = "b".repeat(40);
+  for (const ok of [`/work/change/github.com/demo/app@${b}..${r}`, `/work/change/pantry@${r}`, `/work/change/pantry@abcdef1..1234567#tests`, `/work/change/pantry@abcdef1?machine=host-1`])
+    assert.match(ok, FALLBACK_PATH, ok);
+  for (const bad of ["/work/change/pantry", "/work/change/@abcdef1", "/work/change/pantry@xyz", "/work/changes/pantry@abcdef1"])
+    assert.doesNotMatch(bad, FALLBACK_PATH, bad);
+});

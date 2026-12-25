@@ -44,6 +44,14 @@ export function testsFrom(opt, now = () => new Date().toISOString()) {
   if (failing && (failing.length > 20 || failing.some((x) => x.length > 200))) throw new Error("--tests-failing names at most 20 short tests");
   return { passed, failed, ...(skipped !== undefined ? { skipped } : {}), ...(command ? { command } : {}), ...(failing?.length ? { failing } : {}), at: now() };
 }
+/** The change's Studio link, /work/change/<repo>@<base>..<revision>, with repo written as the Press writes it (digests.mjs changeLink): a
+ *  hosted repo as host/owner/name, a local one by its folder name. The item's closing answer links it, so the change opens in Studio. */
+export function changeHref(repo, base, revision) {
+  const r = String(repo ?? "");
+  const m = /^[a-z][\w+.-]*:\/\/(?:[^@/]+@)?([\w.-]+)(?::\d+)?\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(r) || /^[\w.-]+@([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(r);
+  const name = m ? `${m[1].toLowerCase()}/${m[2]}/${m[3]}` : path.basename(r || "repo").replace(/\.git$/, "");
+  return `/work/change/${name}@${base}..${revision}`;
+}
 /** One plain path segment (a project, a slice, a row id): no '/', no '..', nothing hidden, so the manifest stays under its folder. */
 export const plainSegment = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/.test(s) && !s.includes("..");
 // The rest runs only as a script (tests import the two checks above).
@@ -101,8 +109,9 @@ fs.mkdirSync(path.dirname(file), { recursive: true });
 fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
 
 if (!flag("--close")) { console.log(file); process.exit(0); }
-const note = opt("--note") || `Delivered ${path.basename(repo).replace(/\.git$/, "")} ${revision.slice(0, 12)} (from ${base.slice(0, 12)}, ${paths.length} files).`;
-run(RIG, ["queue", "update", row, "--state", "done", "--closure-reason", opt("--closure-reason") || "no-follow-on", "--evidence-ref", file, "--note", note]);
+const note = opt("--note") || `Delivered [${path.basename(repo).replace(/\.git$/, "")} ${revision.slice(0, 12)}](${changeHref(repo, base, revision)}) (from ${base.slice(0, 12)}, ${paths.length} files${
+  tests ? `; tests ${tests.passed} passed, ${tests.failed} failed` : ""}).`;
+run(RIG, ["queue", "update", row, "--state", "done", "--closure-reason", opt("--closure-reason") || "no-follow-on", "--evidence-ref", file, "--note", note, "--resolution", note]);
 const back = rigJson(["queue", "artifact", row]);
 if (!back.codeResult) fail(`row closed, but the daemon didn't read a code result back: ${back.codeResultIssue || back.unavailable || "no codeResult"}`);
 console.log(`${row} closed with ${file}: ${back.codeResult.revision.slice(0, 12)}, ${back.codeResult.paths.length} files`);
