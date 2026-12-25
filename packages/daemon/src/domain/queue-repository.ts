@@ -1,3 +1,4 @@
+import { registerAnswerQuestion, checkAnswerQuestionRetry, type AnswerConversation, type AnswerConversationCaller, type AnswerConversationFollowUp } from "./queue-answer-conversation.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { queueDisplayText, QUEUE_DISPLAY_PREFIX_UNITS } from "./queue-display.js";
 import { erasedIdKind, erasedStagedCreateMessage } from "./queue-erased-id.js";
@@ -18,7 +19,7 @@ import { loadRelayProfiles, type LoadRelayProfilesResult } from "./gateway/relay
 import { relayStatePaths, validateRelayOutboundEnvelope, type RelayPayloadCarry } from "./gateway/relay-outbound.js";
 import { SeenStore } from "./gateway/slack/state-store.js";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { readSharedChannelAddresses, sharedChannelAddresses } from "./gateway/participants.js";
+import { readSharedChannelAddresses, resolveDefaultPerson, sharedChannelAddresses } from "./gateway/participants.js";
 import { resolveExternal } from "./gateway/external-admission.js";
 import type { AgentActivity, PersistedEvent } from "./types.js";
 import {
@@ -107,11 +108,12 @@ import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } fr
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
-import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
-import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
+import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type RemoteBlockerObservation, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
+import { hostBlockerRef, isTypedGateBlocker, parseHostBlockerRef, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
+import type { RemoteBlockerItem } from "./remote-blocker.js";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
-import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope, type PersonDiscovery } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
@@ -205,7 +207,7 @@ import { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, isHandoffKeptStat
 export { QUEUE_STATES, TERMINAL_QUEUE_STATES, isTerminalState, HANDOFF_KEPT_STATES, isHandoffKeptState, ACTIVE_QUEUE_STATES,
   isBlockerLive, type QueueState } from "@openrig/work-rules/queue-states";
 import { blockerReleasesWaiters, closureFieldsRefusal, CORE_CLAIM_POLICY, decideBlocker, decideBlockerClosed, decideClaim,
-  decideCreate, reopenRefusal } from "@openrig/work-rules/queue-decisions";
+  decideCreate, reopenRefusal, type WorkItem } from "@openrig/work-rules/queue-decisions";
 import { WORK_ITEM_COLUMNS, workItemOf, workItemOfRow, type WorkItemRow } from "./work-rules-item.js";
 
 function appendClosingResolution(previous: string | null, outcome: string | undefined): string | null {
@@ -250,6 +252,15 @@ const WAKE_TRIGGER_OPENRIG_TAG = "queue:wake-trigger:openrig";
 const CLAIM_OVERRIDDEN_WAKE_PREFIX = `${WAKE_INTENT_PREFIX}claim-overridden-`;
 /** The first id after every such wake's, so a range on the outbox's primary key finds them all and nothing else. */
 const CLAIM_OVERRIDDEN_WAKE_END = `${WAKE_INTENT_PREFIX}claim-overridden.`;
+/** Byte-identical to the WHEREs of migration 240's partial indexes, so a read that includes one walks only those rows. */
+const PENDING_WAKE_INTENT = "delivery_state = 'pending' AND substr(outbox_id, 1, 12) = 'wake-intent-'";
+const OPEN_CLAIM_OVERRIDDEN_WAKE = "delivery_state IN ('pending','failed','indeterminate') AND substr(outbox_id, 1, 29) = 'wake-intent-claim-overridden-'";
+const WAKE_DRAIN_INDEXES = ["idx_outbox_entries_pending_wake_intent", "idx_outbox_entries_open_claim_overridden_wake",
+  "idx_outbox_entries_audit_pointer", "idx_queue_items_state"];
+/** One page of open wake intents after the drain's cursor, up to its horizon. */
+const OPEN_WAKE_INTENT_PAGE = `o.rowid > ? AND o.rowid <= ? AND substr(o.outbox_id, 1, ?) = ?
+          AND o.delivery_state IN ('pending','failed','indeterminate')
+          AND json_extract(o.guard_delivery,'$.runner') IS NULL AND json_extract(o.guard_delivery,'$.nativeRequestId') IS NULL`;
 /** A reroute's wake: `wake-intent-fallback-<transitionId>`, keyed on the reroute's transition (routeToFallback). When
  *  another entry already holds that id (a row created with the id `fallback-<transitionId>` has it as its create wake),
  *  the wake is `wake-intent-fallback-<transitionId>:<k>`, the first such id the outbox doesn't hold. */
@@ -953,6 +964,7 @@ export interface QueueCreateInput {
   writerRuntime?: string;
   /** Explicit opt-in by the local authenticated adapter, bound to its grant's registered person. */
   lateAnswerRecipient?: string;
+  answerConversation?: AnswerConversation;
   /** The conversation a person chose to answer this goal from, already resolved by the create route (return-route.ts),
    *  and how it was established. A cancel-and-replace successor (handedOffFrom) without one keeps the original's. */
   returnRoute?: string | null;
@@ -1746,14 +1758,20 @@ export function gatesOfTags(tags: string | null | undefined): { gates: string[] 
 export class QueueRepository {
   readonly db: Database.Database;
   readonly deliveryDrains: RigDeliveryDrainStore;
+  /** What this daemon last read of each `host:` blocker it checks, by reference (remote-blocker.ts). Memory only. */
+  readonly remoteBlockerObservations = new Map<string, RemoteBlockerObservation>();
+  /** A host those checks couldn't reach: its consecutive failures and when it is read again (ms). Memory only. */
+  readonly remoteBlockerHostBackoff = new Map<string, { failures: number; dueAt: number }>();
   readonly transitionLog: QueueTransitionLog;
   private readonly eventBus: EventBus;
   readonly destinationAdvisory: (sessionRef: string) => QueueDestinationAdvisory | null;
   private readonly validateRig: (sessionRef: string) => boolean;
   private readonly canRecordDestination: (sessionRef: string) => boolean;
   private readonly hasLateAnswers: boolean;
+  private readonly hasAnswerConversations: boolean;
   /** Whether migration 226's owed held-sender notice index exists here; read once, on the first owed-notice page. */
   private owedHeldNoticeIndexed: boolean | undefined;
+  private wakeDrainIndexed: boolean | undefined;
   private transport: QueueNudgeTransport | undefined;
   /** W1 (transactional closure): the durable wake-intent store. A terminal act
    *  (handoff / handoff-and-complete) stages an outbox intent row INSIDE its
@@ -1901,6 +1919,7 @@ export class QueueRepository {
     this.validateRig = opts?.validateRig ?? (() => true);
     this.canRecordDestination = opts?.canRecordDestination ?? this.validateRig;
     this.hasLateAnswers = detectTable(db, "queue_late_answers");
+    this.hasAnswerConversations = detectTable(db, "queue_answer_questions");
     this.destinationAdvisory = opts?.destinationAdvisory ?? (() => null);
     if (opts?.transport) this.attachTransport(opts.transport);
     this.workflowFrontierPredicate = opts?.workflowFrontierPredicate;
@@ -2351,11 +2370,28 @@ export class QueueRepository {
   }
 
   /** #2895 (a): the envelope meta for a sender `rig send` can't reach; empty (today's bytes) otherwise or when unwired. */
-  private senderReach(sender: string | undefined): { senderReachable?: false; senderRegistered?: false; senderIssuedConversation?: true } {
+  private senderReach(sender: string | undefined): { senderReachable?: false; senderRegistered?: false; senderIssuedConversation?: true; personDiscovery?: PersonDiscovery } {
     if (sender && this.isIssuedConversation(sender)) return { senderIssuedConversation: true };
     // #3268: an @external sender's reply is a queue row to it, so name that command only when the queue would accept it.
     if (sender?.endsWith("@external") && this.knownUnregistered(sender)) return { senderRegistered: false };
-    return sender && this.isSenderSendable && !this.isSenderSendable(sender) ? { senderReachable: false } : {};
+    if (!sender || !this.isSenderSendable || this.isSenderSendable(sender)) return {};
+    const personDiscovery = this.personDiscovery();
+    return personDiscovery ? { senderReachable: false, personDiscovery } : { senderReachable: false };
+  }
+
+  /** Who the person registry offers, for teaching text only: the default person's address (resolveDefaultPerson, the
+   *  rule escalations use), "none-registered" when nobody is, undefined when the registry can't be read or several people
+   *  have no default. It never reroutes work or registers anyone. */
+  private personDiscovery(): PersonDiscovery | undefined {
+    try {
+      const loaded = this.readHumanRegistry();
+      if (!loaded.ok) return loaded.noHumans === true ? "none-registered" : undefined;
+      if (loaded.entities.length === 0) return "none-registered";
+      const person = resolveDefaultPerson(loaded.entities).person;
+      return person ? { defaultAddress: person.address } : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** #3268: true only when one read of the person registry and one of the participant file both succeeded, that
@@ -3072,9 +3108,11 @@ export class QueueRepository {
       }
     }
     // Retire never-attempted obsolete notifications without materializing historical intents.
-    if (!opts?.eligible) tally.failed += this.db.prepare(`UPDATE outbox_entries AS o SET delivery_state = 'failed',
-      tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'queue:wake-superseded')
-      WHERE delivery_state = 'pending' AND rowid <= ? AND substr(outbox_id, 1, ?) = ?
+    const indexed = this.wakeDrainIndexed ??= WAKE_DRAIN_INDEXES.every((name) =>
+      !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(name));
+    if (!opts?.eligible) tally.failed += this.db.prepare(`UPDATE outbox_entries AS o${indexed ? " INDEXED BY idx_outbox_entries_pending_wake_intent" : ""}
+      SET delivery_state = 'failed', tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'queue:wake-superseded')
+      WHERE ${PENDING_WAKE_INTENT} AND rowid <= ? AND substr(outbox_id, 1, ?) = ?
         AND substr(outbox_id, 1, ?) != ?
         AND NOT EXISTS (SELECT 1 FROM queue_items q WHERE q.qitem_id = o.audit_pointer
           AND q.state = 'pending' AND q.destination_session = o.destination_session)`)
@@ -3093,14 +3131,28 @@ export class QueueRepository {
     };
     let cursor = 0;
     for (;;) {
-      const pending = this.db.prepare(`SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o
-        JOIN queue_items q ON q.qitem_id = o.audit_pointer AND (q.state = 'pending' OR substr(o.outbox_id, 1, ?) = ?)
-          AND q.destination_session = o.destination_session
-        WHERE o.rowid > ? AND o.rowid <= ? AND substr(o.outbox_id, 1, ?) = ?
-          AND o.delivery_state IN ('pending','failed','indeterminate')
-          AND json_extract(o.guard_delivery,'$.runner') IS NULL AND json_extract(o.guard_delivery,'$.nativeRequestId') IS NULL ORDER BY o.rowid LIMIT ?`)
-        .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, cursor, horizon, WAKE_INTENT_PREFIX.length,
-          WAKE_INTENT_PREFIX, BATCH) as Array<{ id: number; outbox_id: string }>;
+      // The open wake intents of pending queue rows, and the open claim-override wakes of rows in any state: the two
+      // halves of one condition. With migration 240 each half is read from its own small side (the pending rows; the
+      // claim-override index), held there by CROSS JOIN and INDEXED BY because, left to choose, SQLite walks every open
+      // outbox entry through the delivery-state index. Without it, the one unindexed read as before.
+      const pending = (indexed
+        ? this.db.prepare(`SELECT id, outbox_id FROM (
+            SELECT o.rowid AS id, o.outbox_id FROM queue_items q INDEXED BY idx_queue_items_state
+              CROSS JOIN outbox_entries o INDEXED BY idx_outbox_entries_audit_pointer
+                ON o.audit_pointer = q.qitem_id AND o.destination_session = q.destination_session
+            WHERE q.state = 'pending' AND ${OPEN_WAKE_INTENT_PAGE}
+            UNION
+            SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o INDEXED BY idx_outbox_entries_open_claim_overridden_wake
+              CROSS JOIN queue_items q ON q.qitem_id = o.audit_pointer AND q.destination_session = o.destination_session
+            WHERE ${OPEN_CLAIM_OVERRIDDEN_WAKE.replace(/\b(delivery_state|outbox_id)\b/g, "o.$1")} AND ${OPEN_WAKE_INTENT_PAGE}
+          ) ORDER BY id LIMIT ?`).all(cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX,
+            cursor, horizon, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, BATCH)
+        : this.db.prepare(`SELECT o.rowid AS id, o.outbox_id FROM outbox_entries o
+            JOIN queue_items q ON q.qitem_id = o.audit_pointer AND (q.state = 'pending' OR substr(o.outbox_id, 1, ?) = ?)
+              AND q.destination_session = o.destination_session
+            WHERE ${OPEN_WAKE_INTENT_PAGE} ORDER BY o.rowid LIMIT ?`)
+          .all(CLAIM_OVERRIDDEN_WAKE_PREFIX.length, CLAIM_OVERRIDDEN_WAKE_PREFIX, cursor, horizon, WAKE_INTENT_PREFIX.length,
+            WAKE_INTENT_PREFIX, BATCH)) as Array<{ id: number; outbox_id: string }>;
       if (pending.length === 0) break;
       for (const intent of pending) {
         if (opts?.stopRequested?.()) return result();
@@ -4263,6 +4315,10 @@ export class QueueRepository {
         this.markLateAnswerQueued(late);
         followUpEvents = this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), { ...late, queued: 1 }, true);
       }
+      const stoppedQuestion = input.answerConversation ? this.lateAnswerRecord("question_id", created.qitemId) : undefined;
+      if (stoppedQuestion?.stopped) {
+        followUpEvents.push(...this.reconcileLateAnswer(this.getByIdOrThrow(created.qitemId), stoppedQuestion, true).followUpEvents);
+      }
       if (this.outbox && input.nudge !== false && !startsBlocked) {
         try {
           // A savepoint removes any partial intent when staging fails, while
@@ -4312,6 +4368,7 @@ export class QueueRepository {
             });
           }
           if (repeat.kind === "existing") {
+            checkAnswerQuestionRetry(this.db, existing.qitemId, input);
             const late = this.lateAnswerRecord("question_id", existing.qitemId);
             if (input.lateAnswerRecipient !== undefined && (late?.principal !== input.identityPrincipal
               || late?.recipient !== input.lateAnswerRecipient)) {
@@ -4517,6 +4574,7 @@ export class QueueRepository {
     this.persistReturnRoute(id, input.returnRoute ?? replaced?.returnRoute ?? null,
       input.returnRoute ? input.returnRouteBasis ?? null : replaced?.returnRouteBasis ?? null);
     if (input.lateAnswerRecipient !== undefined) this.registerLateAnswer(id, input, input.lateAnswerRecipient);
+    registerAnswerQuestion(this.db, id, input);
     this.persistMintingGeneration(id, input.sourceSession);
     const notification = this.classifyOwnerNotification({
       action: "create",
@@ -4613,6 +4671,16 @@ export class QueueRepository {
       && this.originalLateAnswerClose(item.qitemId, late.answer_transition_id) ? item.resolution : null;
   }
 
+  /** Read only words supplied by this close, checking lead provenance for late answers. No answer text is copied. */
+  conversationAnswerResolution(item: QueueItem, closing: QueueTransition): string | null {
+    const late = this.lateAnswerRecord("question_id", item.qitemId);
+    if (late && (item.destinationSession !== late.lead || closing.actorSession !== late.lead
+      || (closing.identityProvenance !== "transport:v1" && closing.identityProvenance !== "principal:v1"))) return null;
+    const answer = this.db.prepare<[string, number], { answer_resolution_start: number; answer_resolution_end: number }>(`SELECT answer_resolution_start, answer_resolution_end
+      FROM queue_answer_questions WHERE question_id = ? AND answer_transition_id = ?`).get(item.qitemId, closing.transitionId);
+    return answer && item.resolution !== null ? item.resolution.slice(answer.answer_resolution_start, answer.answer_resolution_end) : null;
+  }
+
   private lateAnswerDelivery(late: LateAnswerRecord, answer: string | null, recipient: LateAnswerRecipientStatus) {
     const id = late.delivery_id;
     if (!late.queued || answer === null || this.getById(id, { waiting: false })?.body !== answer) {
@@ -4663,6 +4731,53 @@ export class QueueRepository {
     this.notifyCommitted(followUpEvents);
     this.notifyLateAnswer(staged);
     return this.lateAnswerStatus(item);
+  }
+
+  /** Internal wakeup only; callers publish after committing the change readers will observe. */
+  notifyAnswerConversationChanged(key: string): void {
+    this.eventBus.publishTransient({ type: "queue.answer_conversation_changed", conversationKey: key, summary: null });
+  }
+
+  /** One durable stop contains every eligible member's recovery intent before any subscriber or transport sees it. */
+  stopAnswerConversation(key: string, owner: AnswerConversationCaller, recipient: string | undefined,
+    confirmWithinTransaction: () => void): AnswerConversationFollowUp[] {
+    const result = this.db.transaction(() => {
+      const conversation = this.db.prepare("SELECT 1 FROM queue_answer_conversations WHERE conversation_key = ? AND principal = ? AND caller = ?")
+        .get(key, owner.principal, owner.caller);
+      if (!conversation) throw new QueueRepositoryError("qitem_not_found", "No answer conversation for this caller.");
+      confirmWithinTransaction();
+      const remaining = this.db.prepare<[string], LateAnswerRecord>(`SELECT l.* FROM queue_answer_questions q
+        JOIN queue_late_answers l ON l.question_id = q.question_id
+        WHERE q.conversation_key = ? AND q.confirmed_answer_id IS NULL AND q.confirmed_attention_id IS NULL ORDER BY q.position`).all(key);
+      const eligible = remaining.filter(late => late.principal === owner.principal
+        && this.getById(late.question_id)?.sourceSession === owner.caller);
+      if (recipient !== undefined && eligible.some(late => late.recipient !== recipient)) {
+        throw new QueueRepositoryError("answer_conversation_refused", "The recipient must match each opted-in question.");
+      }
+      this.db.prepare("UPDATE queue_answer_conversations SET stopped = 1 WHERE conversation_key = ?").run(key);
+      const events: PersistedEvent[] = [];
+      const staged: Array<ReturnType<QueueRepository["stageLateAnswer"]>> = [];
+      const followUps: AnswerConversationFollowUp[] = [];
+      for (const late of eligible) {
+        this.db.prepare("UPDATE queue_late_answers SET stopped = 1 WHERE question_id = ?").run(late.question_id);
+        try {
+          const recovery = this.reconcileLateAnswer(this.getByIdOrThrow(late.question_id), { ...late, stopped: 1 }, true);
+          events.push(...recovery.followUpEvents);
+          staged.push(recovery.staged);
+          followUps.push({ qitemId: late.question_id, followUp: "recorded" });
+        } catch (error) {
+          // Retention may erase this member's earlier follow-up. Preserve that tombstone without losing other members.
+          if (!(error instanceof QueueRepositoryError) || error.code !== "qitem_erased"
+            || erasedIdKind(this.db, `${late.delivery_id}-follow-up`) === undefined) throw error;
+          followUps.push({ qitemId: late.question_id, followUp: "unconfirmed" });
+        }
+      }
+      return { followUps, events, staged };
+    })();
+    this.notifyCommitted(result.events);
+    for (const update of result.staged) this.notifyLateAnswer(update);
+    this.notifyAnswerConversationChanged(key);
+    return result.followUps;
   }
 
   private lateAnswerFollowUp(late: LateAnswerRecord): QueueItem | null {
@@ -6140,6 +6255,17 @@ export class QueueRepository {
   }
 
   /** Internal read-only audit pointer for non-state receipts. Never search past a state write. */
+  /** The blocker an update of `qitem` leaves it waiting on: the one the update names, else the row's own. A claimed item
+   *  has no current gate, but re-parking without --blocked-on retains the previous park's gate, as it did before claim
+   *  cleared the row. Read-only: the route checks a park's blocker on another host with it before the write. */
+  effectiveBlockedOn(qitem: QueueItem, input: { state?: QueueState; blockedOn?: string | null }): string | null {
+    const previousClaimBlocker = input.state === "blocked" && qitem.state === "in-progress"
+      && input.blockedOn == null && qitem.blockedOn == null
+      ? this.retainedClaimBlocker(qitem.qitemId)
+      : null;
+    return input.blockedOn ?? qitem.blockedOn ?? previousClaimBlocker ?? null;
+  }
+
   retainedClaimBlocker(qitemId: string): string | undefined {
     const latest = this.transitionLog.listForQitem(qitemId).at(-1);
     // Explicit state writes do not carry this non-closure audit pointer. Do not
@@ -6396,13 +6522,7 @@ export class QueueRepository {
     // enforcement is here at the write path — the `rig queue block` verb and
     // raw `update --state blocked` hit the same validator (no verb-only
     // enforcement). Blocking on another qitem requires nothing new (BR-1).
-    // A claimed item has no current gate, but re-parking without --blocked-on
-    // retains the previous park's gate, as it did before claim cleared the row.
-    const previousClaimBlocker = input.state === "blocked" && qitem.state === "in-progress"
-      && input.blockedOn == null && qitem.blockedOn == null
-      ? this.retainedClaimBlocker(input.qitemId)
-      : null;
-    const effectiveBlockedOn = input.blockedOn ?? qitem.blockedOn ?? previousClaimBlocker ?? null;
+    const effectiveBlockedOn = this.effectiveBlockedOn(qitem, input);
     if (input.state === "blocked" && effectiveBlockedOn && this.getById(effectiveBlockedOn)?.humanIntent === "update") {
       throw new QueueRepositoryError("invalid_human_notification", "An informational update is not an approval dependency. Create a separate decision request if a human decision is needed.");
     }
@@ -6628,13 +6748,20 @@ export class QueueRepository {
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
-    if (this.hasLateAnswers && nextResolution !== null && qitem.resolution === null && input.state === "done"
+    if (this.hasAnswerConversations && input.state === "done" && input.closureReason === "no-follow-on"
+      && isBlockerLive(qitem.state) && input.resolution?.trim() && nextResolution !== null) {
+      this.db.prepare(`UPDATE queue_answer_questions SET answer_transition_id = ?, answer_resolution_start = ?, answer_resolution_end = ? WHERE question_id = ?`)
+        .run(transition.transitionId, nextResolution.length - input.resolution.length, nextResolution.length, qitem.qitemId);
+    }
+    if (this.hasLateAnswers && input.state === "done"
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
       const late = this.lateAnswerRecord("question_id", qitem.qitemId);
-      if (late?.lead === input.actorSession && late.answer_transition_id === null
-        && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
-        this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+      if (late?.lead === input.actorSession) {
+        if (nextResolution !== null && qitem.resolution === null && late.answer_transition_id === null
+          && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
+          this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+        }
       }
     }
     if (parkWake) {
@@ -6958,66 +7085,145 @@ export class QueueRepository {
       const outcome = closed && waiting
         ? decideBlockerClosed({ closed: { ...closed, state: input.terminalState as QueueState }, waiting, successors })
         : { kind: "release" as const };
-      const successor = outcome.kind === "rebind" ? { qitemId: outcome.to } : null;
-      if (successor) {
-        // Onward custody is a changed blocker. Returning to the waiting owner
-        // below is the result arrival that actually resumes its continuation.
-        const oldWake = this.wakeRepo.getStatus(r.qitem_id);
-        this.db.prepare("UPDATE queue_items SET blocked_on = ?, ts_updated = ? WHERE qitem_id = ?")
-          .run(successor.qitemId, input.ts, r.qitem_id);
-        const rebound = this.transitionLog.append({ qitemId: r.qitem_id, state: "blocked", actorSession: input.actorSession,
-          transitionNote: `blocker custody moved from ${input.qitemId} to ${successor.qitemId}`,
-          identityProvenance: input.identityProvenance });
-        const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
-        const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, successor.qitemId);
-        if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
-        this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",
-          kind: retainedTimer ? "timer" : "blocker", ref: retainedTimer ? oldWake!.ref : successor.qitemId, deliveryStatus: null });
-        const event = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: r.qitem_id,
-          fromState: "blocked", toState: "blocked", closureReason: null, closureTarget: null,
-          actorSession: input.actorSession, summary: this.getById(r.qitem_id)?.summary ?? null });
-        this.eventBus.registerPersistedWithinActiveEnvelope(event);
-        dependentEvents.push(event);
-        continue;
-      }
-      this.db
-        .prepare("UPDATE queue_items SET state = 'pending', blocked_on = NULL, ts_updated = ? WHERE qitem_id = ?")
-        .run(input.ts, r.qitem_id);
-      const resumeTransition = this.transitionLog.append({
-        qitemId: r.qitem_id,
-        state: "pending",
-        actorSession: input.actorSession,
-        transitionNote: `auto-unparked: blocker ${input.qitemId} reached terminal state '${input.terminalState}'`,
-      });
-
-      // OPR.0.5.8.1 S1b — AUTO-UNPARK. A row parked with `--on X --wake-after 20m`
-      // carries BOTH a blocker and a timer; when X completes this unparks the row
-      // directly, so without this the blocker did its job and the timer still fired
-      // afterwards at a row that was no longer parked.
-      this.retireParkGeneratedTimer(r.qitem_id, "park_ended:auto-unparked");
-      const wakeIntentId = this.stageAutoUnparkWakeIntent({
-        qitemId: r.qitem_id,
-        destinationSession: r.destination_session,
-        fromSession: input.actorSession,
-        identityProvenance: input.identityProvenance,
-        blockerQitemId: input.qitemId,
-        resumeTransitionId: resumeTransition.transitionId,
-      });
-      if (wakeIntentId) this.deliverWakeIntentAfterCommit(wakeIntentId);
-      const dependentEvent = this.eventBus.persistWithinTransaction({
-        type: "queue.updated",
-        qitemId: r.qitem_id,
-        fromState: "blocked",
-        toState: "pending",
-        closureReason: null,
-        closureTarget: null,
-        actorSession: input.actorSession,
-        summary: this.getById(r.qitem_id)?.summary ?? null,
-      });
-      this.eventBus.registerPersistedWithinActiveEnvelope(dependentEvent);
-      dependentEvents.push(dependentEvent);
+      dependentEvents.push(this.releaseOrRebindWaiter(r, { closedRef: input.qitemId, expectBlockedOn: dependency, terminalState: input.terminalState,
+        rebindTo: outcome.kind === "rebind" ? outcome.to : null, keepBackstop: false, actorSession: input.actorSession,
+        identityProvenance: input.identityProvenance, ts: input.ts }));
     }
     return dependentEvents;
+  }
+
+  /** One waiting row's end of a wait whose blocker (`closedRef`) closed: moved on to `rebindTo`, or released to pending.
+   *  The propagation above and a remote blocker's close (applyRemoteBlockerOutcome) both end a wait here, inside their
+   *  own transaction; the row changes only while it still waits on `expectBlockedOn`. `keepBackstop`: a moved wait keeps
+   *  the wake its owner armed (a remote blocker's close is read, never an event this daemon can arm on). */
+  private releaseOrRebindWaiter(r: { qitem_id: string; destination_session: string }, input: {
+    closedRef: string;
+    expectBlockedOn: string;
+    terminalState: string;
+    rebindTo: string | null;
+    keepBackstop: boolean;
+    actorSession: string;
+    identityProvenance: string | null;
+    ts: string;
+  }): PersistedEvent {
+    const fenced = (sql: string, ...args: unknown[]): void => {
+      if (this.db.prepare(`${sql} WHERE qitem_id = ? AND state = 'blocked' AND blocked_on = ?`).run(...args, r.qitem_id, input.expectBlockedOn).changes !== 1) {
+        throw new QueueRepositoryError("qitem_state_changed", `qitem ${r.qitem_id} no longer waits on ${input.expectBlockedOn}; nothing was written`);
+      }
+    };
+    if (input.rebindTo !== null) {
+      // Onward custody is a changed blocker. Returning to the waiting owner
+      // below is the result arrival that actually resumes its continuation.
+      const oldWake = this.wakeRepo.getStatus(r.qitem_id);
+      fenced("UPDATE queue_items SET blocked_on = ?, ts_updated = ?", input.rebindTo, input.ts);
+      const rebound = this.transitionLog.append({ qitemId: r.qitem_id, state: "blocked", actorSession: input.actorSession,
+        transitionNote: `blocker custody moved from ${input.closedRef} to ${input.rebindTo}`,
+        identityProvenance: input.identityProvenance });
+      const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
+      const retainedTimer = oldWake?.kind === "timer" && retargetQueueWait(this.db, jobs, oldWake.ref, input.rebindTo);
+      if (!input.keepBackstop) {
+        if (!retainedTimer) this.retireParkGeneratedTimer(r.qitem_id, "blocker_custody_moved");
+        this.wakeRepo.record({ transitionId: rebound.transitionId, qitemId: r.qitem_id, phase: "armed",
+          kind: retainedTimer ? "timer" : "blocker", ref: retainedTimer ? oldWake!.ref : input.rebindTo, deliveryStatus: null });
+      }
+      const event = this.eventBus.persistWithinTransaction({ type: "queue.updated", qitemId: r.qitem_id,
+        fromState: "blocked", toState: "blocked", closureReason: null, closureTarget: null,
+        actorSession: input.actorSession, summary: this.getById(r.qitem_id)?.summary ?? null });
+      this.eventBus.registerPersistedWithinActiveEnvelope(event);
+      return event;
+    }
+    fenced("UPDATE queue_items SET state = 'pending', blocked_on = NULL, ts_updated = ?", input.ts);
+    const resumeTransition = this.transitionLog.append({
+      qitemId: r.qitem_id,
+      state: "pending",
+      actorSession: input.actorSession,
+      transitionNote: `auto-unparked: blocker ${input.closedRef} reached terminal state '${input.terminalState}'`,
+    });
+
+    // OPR.0.5.8.1 S1b — AUTO-UNPARK. A row parked with `--on X --wake-after 20m`
+    // carries BOTH a blocker and a timer; when X completes this unparks the row
+    // directly, so without this the blocker did its job and the timer still fired
+    // afterwards at a row that was no longer parked.
+    this.retireParkGeneratedTimer(r.qitem_id, "park_ended:auto-unparked");
+    const wakeIntentId = this.stageAutoUnparkWakeIntent({
+      qitemId: r.qitem_id,
+      destinationSession: r.destination_session,
+      fromSession: input.actorSession,
+      identityProvenance: input.identityProvenance,
+      blockerQitemId: input.closedRef,
+      resumeTransitionId: resumeTransition.transitionId,
+    });
+    if (wakeIntentId) this.deliverWakeIntentAfterCommit(wakeIntentId);
+    const dependentEvent = this.eventBus.persistWithinTransaction({
+      type: "queue.updated",
+      qitemId: r.qitem_id,
+      fromState: "blocked",
+      toState: "pending",
+      closureReason: null,
+      closureTarget: null,
+      actorSession: input.actorSession,
+      summary: this.getById(r.qitem_id)?.summary ?? null,
+    });
+    this.eventBus.registerPersistedWithinActiveEnvelope(dependentEvent);
+    return dependentEvent;
+  }
+
+  /**
+   * A waiting row's blocker on another host (`expectBlockedOn`, `host:<hostId>/<qitemId>`) was read closed (`remote`).
+   * The wait ends or moves as a local blocker's close would (decideBlockerClosed, the rule the hub shares): onto the one
+   * live successor the handoff made on that host when someone else holds it, else released. A handoff to another host
+   * names its successor there (`onward`): one on this daemon is checked here as a local successor would be; one on another
+   * registered host is waited on in turn, and read by the next check. A successor on that host that was handed off again
+   * or canceled is waited on too: the next check reads it, and follows its own. One on this daemon that is held for a transfer to another
+   * host keeps the wait where it is: the transfer closes that copy without ending the waits on it. Written only while the row still waits on the ref
+   * that was read, in the park it was in when the read went out (`parkTransitionId`, its newest transition then), and isn't
+   * held for a transfer to another host, in one transaction: a second application, a claim, a resolve, a new park in
+   * between (on the same ref too) or a transfer writes nothing.
+   */
+  applyRemoteBlockerOutcome(input: { qitemId: string; expectBlockedOn: string; parkTransitionId: number; remote: RemoteBlockerItem;
+    onward?: { localId: string } | { ref: string } | null; actorSession?: string }): { applied: boolean } {
+    const ref = parseHostBlockerRef(input.expectBlockedOn);
+    // A handoff decides nothing without the rows it made on that host (the read gives them, or null when that host didn't).
+    if (!ref || isBlockerLive(input.remote.state) || (input.remote.state === "handed-off" && !input.remote.successors)) return { applied: false };
+    const events: PersistedEvent[] = [];
+    const applied = this.db.transaction(() => {
+      const row = this.getById(input.qitemId, { waiting: false });
+      if (!row || row.state !== "blocked" || row.blockedOn !== input.expectBlockedOn
+        || this.newestTransitionId(row.qitemId) !== input.parkTransitionId || this.transferFence(row.qitemId)) return false;
+      // A session on another host is another seat: that host's sessions are named with it (`<session>@<host>`, as a
+      // cross-host handoff target is), so none of them is ever the waiting row's owner here.
+      const work = (item: { qitemId: string; state: string; destinationSession: string; handedOffTo?: string | null }, host?: string): WorkItem => ({
+        id: item.qitemId, state: item.state as QueueState, source: "", destination: host ? `${item.destinationSession}@${host}` : item.destinationSession,
+        body: "", blockedOn: null, closureReason: null, closureTarget: null,
+        handedOffTo: item.handedOffTo && host ? `${item.handedOffTo}@${host}` : item.handedOffTo ?? null, handedOffFrom: null, claimedBy: null });
+      const decide = (closed: WorkItem, successors: WorkItem[]) => decideBlockerClosed({ closed, waiting: work(row), successors,
+        isPerson: (id) => this.isPersonAddress(id) });
+      // A successor there that was handed off again, or canceled (as a finished queue transfer closes its copy), is waited
+      // on: the next check reads that row, which says whether the work went on. The only row the handoff made is its
+      // successor, even when a destination fallback moved it to another session.
+      const made = (input.remote.successors ?? [])
+        .map((s) => work(s.state === "handed-off" || s.state === "canceled" ? { ...s, state: "pending" } : s, ref.hostId));
+      const closed = work(input.remote, ref.hostId);
+      const onSameHost = decide(made.length === 1 ? { ...closed, handedOffTo: made[0]!.destination } : closed, made);
+      let rebindTo = onSameHost.kind === "rebind" ? hostBlockerRef(ref.hostId, onSameHost.to) : null;
+      const onward = input.onward;
+      if (!rebindTo && onward && "ref" in onward) rebindTo = onward.ref;
+      else if (!rebindTo && onward && "localId" in onward) {
+        if (this.transferFence(onward.localId)) return false;
+        const local = this.getById(onward.localId, { waiting: false });
+        // A handoff to this host names the session here it went to: compared as one of this host's. The row was identified
+        // by its chain of record, so it is the handoff's successor even when a destination fallback moved it to another
+        // session; whether it is live and held by someone else is still the shared rule's to decide.
+        const here = local ? decide({ ...work(input.remote), handedOffTo: local.destinationSession }, [work(local)]) : null;
+        rebindTo = here?.kind === "rebind" ? here.to : null;
+      }
+      events.push(this.releaseOrRebindWaiter({ qitem_id: row.qitemId, destination_session: row.destinationSession }, {
+        closedRef: input.expectBlockedOn, expectBlockedOn: input.expectBlockedOn, terminalState: input.remote.state, rebindTo,
+        keepBackstop: true, actorSession: input.actorSession ?? "daemon@kernel", identityProvenance: null, ts: new Date().toISOString() }));
+      return true;
+    })();
+    for (const event of events) this.eventBus.notifySubscribers(event);
+    return { applied };
   }
 
   getParkWakeStatus(qitemId: string): ParkWakeStatus | null {
@@ -8839,6 +9045,7 @@ export class QueueRepository {
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
       isSelfRoutedConversation: selfRoutedConversation,
+      personDiscovery: () => this.personDiscovery(),
     });
   }
 
@@ -10555,6 +10762,14 @@ export class QueueRepository {
     if (view?.blocker?.owner === OPENRIG_SENDER) {
       const networkWait = this.networkWaitFor(view.blocker.ref);
       if (networkWait) view.blocker.networkWait = networkWait;
+    }
+    // A blocker on another host's item: what this daemon last read of it. Its state and owner only when it was read.
+    const remoteRef = view?.blocker ? parseHostBlockerRef(view.blocker.ref) : null;
+    if (view?.blocker && remoteRef) {
+      const { owner, ...seen } = this.remoteBlockerObservations.get(view.blocker.ref) ?? { status: "unknown" as const, reason: "unchecked" as const,
+        state: null, owner: null, lastObservedState: null, observedAt: null, checkedAt: null, nextCheckAt: null };
+      view.blocker.remote = { ...remoteRef, ...seen };
+      if (seen.status === "observed") Object.assign(view.blocker, { state: seen.state, owner });
     }
     if (view && ["pending", "in-progress"].includes(view.state)) {
       // #514 — the unclaimed sweep skips a pending ask already posted to its human in the current
