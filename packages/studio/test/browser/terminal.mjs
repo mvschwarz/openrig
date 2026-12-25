@@ -51,6 +51,8 @@ async function open({ geometry = { cols: 132, rows: 40 }, width = 1100, height =
   ctrl?.abort(); main().replaceChildren();
   Object.assign(H, { geometry, size: null, herdr, team, stream, sent: [] });
   main().style.width = `${width}px`; main().style.height = `${height}px`;
+  // A phone's width is the shell's narrow state (its breakpoint, 760 px), as in Studio: the header keeps only the phone's parts.
+  document.querySelector("openrig-shell")?.toggleAttribute("narrow", width < 760);
   ctrl = new AbortController();
   await place.main(main(), { agent: ID, tab: "term" }, makeCtx(), ctrl.signal);
   await until(() => rows().length > 0 && (stream.length === 0 || rows().some((r) => r.textContent.trim())));

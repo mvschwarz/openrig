@@ -244,6 +244,15 @@ export function modelOf(ctx, d) {
   return buildModel({ hereName: hereName(ctx), hereLocation: hereLocationOf(ctx, hereName(ctx)), hereSub: hereSubOf(ctx), agents, others: others ?? [], othersPending: others == null, net,
     asks: asksFrom(d.needs), says: said, roster });
 }
+/** The tree's model for another part of the same page (an agent page's switcher on a phone, phone-nav.mjs): drawn now from what has answered
+ *  (the last answers stand in), and again as each read lands, until the page is left. The same reads as the tree (one set per page, keyed
+ *  by its reader), never a second list. @param {any} ctx @param {AbortSignal} signal @param {(model: ReturnType<typeof modelOf>) => void} draw */
+export function followModel(ctx, signal, draw) {
+  const d = dataOf(ctx);
+  const f = () => { if (!signal.aborted) draw(modelOf(ctx, d)); };
+  listeners.add(f); signal.addEventListener("abort", () => listeners.delete(f), { once: true });
+  f();
+}
 /** @type {{ roster: any, others: any, net: any }} */
 const last = { roster: null, others: null, net: null };
 /** Tests: forget the last answers, as a reload does. */

@@ -33,6 +33,7 @@ import { watchKeys, WATCH_WORDS } from "./watch-hint.mjs";   // typing in Watch 
 import { knowsView } from "./knows.mjs";   // the What it knows tab
 import { isNotSignedInBanner, SIGNIN_HINT, signedInNow, bannerWords } from "./signin-banner.mjs";   // the Conversation points to Accounts under that banner
 import { signinLine, signinEvidence, signinLostWithAccount, checkingLine, followLimit } from "./recovery.mjs";
+import { phoneNav } from "./phone-nav.mjs";   // a phone's way back to Agents and to another agent, at the top of the header
 import { NWORDS } from "./network-words.mjs";   // the network through Core's binding (who a send is from, the wrong network)
 import { threadEntries, threadMessage, dmsLine, dmsOf, dmsAnsweredNone, UNREAD_DMS, READING_DMS } from "./network-messages.mjs";
 import { ADDRESS_WORDS, shownAddress } from "./address.mjs";   // a network agent's address: its key and the one name a person sees for it
@@ -324,7 +325,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const slow = setTimeout(() => { try { if (!signal.aborted && el.childElementCount === 0) render(html`<div class="pad">${trusted(waiting(PWORDS.readingAgent))}</div>`, mount(el)); } catch { /* no DOM (tests) */ } }, 150);
     const { agents, why, unreadRigs, canSend } = await roster(ctx, signal); clearTimeout(slow); if (signal.aborted) return;
     if (route.agent.startsWith("net:")) return networkAgent(el, route.agent.slice(4), route, ctx, signal);
-    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed });
+    if (isMachineAgent(route.agent)) return machineAgent(el, route, ctx, signal, { APP, stateWord, missing, terminal, conversation, tabsLabel: PWORDS.tabs, typed, phoneNav });
     const a = agents.find((x) => x.id === route.agent);
     if (!a) { const unavailable = why || unreadRigs?.find((g) => g.rig === route.agent.split("@")[1])?.why; render(html`<div class="pad"><h2 class="t">${route.agent}</h2><p class="muted">${unavailable || "This Studio doesn't list this agent."}</p><p><a class="lnk" href="/agents">See every agent</a></p></div>`, mount(el)); return; }
     const pins = pinsOf(ctx), pinned = pins.includes(a.id);
@@ -377,6 +378,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     }
     const drawTabs = () => render(tabsFor(a).map(([id, lab]) => html`<a href=${ctx.href({ agent: a.id, tab: id, about: route.about, folder: route.folder, kind: route.kind, ref: route.ref, title: route.title })} data-tab=${id} aria-current=${tab === id ? "page" : nothing}>${lab}</a>`), el.querySelector("#atabs"));
     drawTabs(); followCrumbs(el, a, ctx, signal); markShort(el.querySelector(".agentview"), signal);
+    phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: a.id, name: a.name }, loc: "here", tab });
     // The chip is its own render root (a render into a span the header's template owns would add a second chip), so
     // when the Now read finds Core's state moved, the chip follows, and the open tab hears it (the Terminal's LIVE line).
     const chip = () => { const c = el.querySelector("#achip"); if (c) render(stateChip(a, asks), c); };
@@ -1883,7 +1885,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const where = networkLocationOf(app?.id ?? a.app ?? null), st = stale ? stateOf({ kind: "", seen: true, seenAt: list.asOf })
     : stateOf({ kind: "", last: a.lastCallAt || null, checkedIn: a.checkedInAt || null, net: true, connection: a.connection ?? null, app: a.app ?? null });
   // Its location: where the network's agents are listed.
-  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li class="v2-phone-only"><a href="/agents">${PWORDS.agents}</a></li><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
+  const crumbs = html`<nav class="or-crumbs v2a-crumbs" aria-label="Breadcrumb"><ol><li><a href=${agentsLink({ scope: scopeKey.loc(where) })}>${NET_LOC[where]}</a></li><li aria-current="page" data-crumb-agent>${name}</li></ol></nav>`;
   const title = html`<h1 class="v2a-title"><span class="v2a-mark" aria-hidden="true">${pi(app?.id ?? a.app)}</span><span class="v2a-name">${name}</span>${stateChipTpl({ kind: st.kind, cls: st.cls, words: st.words, line: st.line }, { net: true })}</h1>`;
   const netTabs = NET_TABS.map(([t, lab]) => html`<a href=${ctx.href({ agent: "net:" + id, tab: t })} data-tab=${t} aria-current=${tab === t ? "page" : nothing}>${lab}</a>`);
   // The same agent's page on openrig.ai, on the same tab: only with openrig.ai's own https address (the account link or an enrollment).
@@ -1892,7 +1894,7 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   const back = networkAgentLink({ network: netPage, seat: a.address ?? "", label: NWORDS.onOpenrig, section: tab });
   // The page names the agent by its address (data-agent-page; its state stays keyed by its id), and its head shows the address under the
   // title, muted monospace.
-  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext">${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
+  render(html`<div class="agentview v2a" data-agent-page=${a.address ?? id}><header class="v2a-head"><div class="v2a-headtext"><div class="v2a-phonenav v2-phone-only" data-phone-nav></div>${crumbs}${title}${addressLine(a.address)}<p class="v2a-sub" data-subline>${sub.charAt(0).toUpperCase() + sub.slice(1)}</p>${html`<p class="v2a-note" role="status" data-stale ?hidden=${!stale}>${stale ? NWORDS.asOf(String(list.why), list.asOf ? hhmm(list.asOf) : "") : ""}</p>`}</div>${back ? html`<div class="v2a-actions">${trusted(back)}</div>` : nothing}</header><nav class="or-tabs v2a-tabs" aria-label=${PWORDS.tabs}>${netTabs}</nav><div id="nb" class="v2a-body"></div></div>`, mount(el));
   // The page follows the roster while it's open, on every tab: the head's stale note and state chip ("Disconnected" stayed 80 s after the
   // agent reconnected and answered) and, renamed, everything that names it by its address (followAddress). networkList is the page's
   // shared read, re-read at most every 15 s, so this adds no extra load. Conversation also updates its own lines from the same read
@@ -1923,6 +1925,8 @@ export async function networkAgent(el, key, route, ctx, signal, opts = {}) {
   let headTimer; const followHead = async () => { if (signal.aborted) return; await followRoster().catch(() => {}); if (!signal.aborted) headTimer = setTimeout(followHead, 2000); };
   headTimer = setTimeout(followHead, 2000); signal.addEventListener("abort", () => clearTimeout(headTimer), { once: true });
   const body = el.querySelector("#nb");
+  // On a phone: back to where the network's agents are listed, and the switch to another of them (phone-nav.mjs).
+  phoneNav(el.querySelector("[data-phone-nav]"), { ctx, signal, current: { id: "net:" + id, name }, loc: where, tab });
   if (tab === "about") { render(aboutTable(networkAboutRows(a, { network: networkName }), name), body); return; }
   if (tab === "work") {
     const rows = netReadOf(reqs).rows ? (reqs.requests ?? []).filter((q) => q.direction === "sent") : [];

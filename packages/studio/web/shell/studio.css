@@ -698,7 +698,6 @@ openrig-shell[narrow] .v2-table .v2-state{white-space:normal}
    .or-card.urgent, .or-ref, .or-search, .or-btn); this is the page's own layout, and the messages and composer the kit doesn't have yet. ---- */
 .vmain .agentview.v2a{display:flex;flex-direction:column;flex:1;min-height:0}
 .v2a-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px;padding:4px 28px 8px}
-openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:none}
 .v2a-headtext{min-width:0;flex:1 1 360px;display:flex;flex-direction:column;gap:4px}
 .v2a-crumbs{margin-bottom:4px}
 .v2a-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0;color:var(--or-text);font:600 var(--or-title-size)/var(--or-title-lh) var(--or-sans);letter-spacing:var(--or-title-track)}
@@ -809,9 +808,20 @@ openrig-shell:not([narrow]) .v2a-crumbs li.v2-phone-only + li::before{content:no
 .v2a-aboutacts{display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
 .v2a-remove{margin-left:16px}
 .v2a-confirm{margin:0;max-width:560px}
-/* Phone: "‹ Agents › rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header actions. */
+/* Phone: "‹ Agents" and Switch agent (phone-nav.mjs), "rig › pod", the name, then the chip with "<App> · <location>"; the tabs scroll; no header
+   actions. The row is the phone's way back and across (no sidebar), so a short page keeps it (data-short below hides only the crumbs): a
+   44px tap target each, the select over its own words so the phone's picker opens from a tap anywhere on them. */
 .v2a-break{flex-basis:100%;height:0}
 openrig-shell[narrow] .v2a-desk-only{display:none}
+openrig-shell[narrow] .v2a-crumbs li.v2a-desk-only + li::before{content:none}   /* the location is the computer's; the rig leads here */
+.v2a-phonenav{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:-8px -8px -4px}
+.v2a-up{display:inline-flex;align-items:center;gap:6px;min-width:44px;min-height:44px;padding:0 8px;border-radius:var(--or-radius-control);color:var(--or-text);text-decoration:none;font:500 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2a-up > span{font-size:var(--or-agent-title-size);line-height:1;margin-top:-2px}
+.v2a-switch{position:relative;display:inline-flex;align-items:center;min-width:44px;min-height:44px;padding:0 8px;border-radius:var(--or-radius-control);color:var(--or-text-2);font:400 var(--or-body-size)/var(--or-body-lh) var(--or-sans)}
+.v2a-switchface{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.v2a-switch select{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;font-size:var(--or-list-title-size);cursor:pointer;-webkit-appearance:none;appearance:none}   /* 16px: iOS zooms into a smaller field */
+.v2a-switch:hover{color:var(--or-text)}
+.v2a-up:focus-visible,.v2a-switch:has(select:focus-visible){outline:var(--or-focus);outline-offset:-2px}
 openrig-shell[narrow] .v2a-head{padding:12px 16px 4px}
 openrig-shell[narrow] .v2a-title{font-size:var(--or-subhead-size);line-height:var(--or-subhead-lh);gap:6px 8px}
 openrig-shell[narrow] :is(.v2a-sub,.v2a-now,.v2a-actions){display:none}
