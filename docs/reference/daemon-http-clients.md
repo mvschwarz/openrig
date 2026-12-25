@@ -593,7 +593,9 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `{"ok":true,"session":"<session>","stage":"preparing","attemptId":"<id>"}` once the daemon admits
   your attempt. The receipt confirms admission to preparation only. Use the returned session in
   `GET /api/compaction/state?session=<session>` and match `preparation.attemptId` to follow that attempt
-  and see whether `/compact` was submitted. A concurrent request refused as `409 already_in_progress`
+  and see whether `/compact` was submitted. If the attempt ends with no confirmed compaction (no report from the
+  seat and no compaction boundary in its transcript), `preparation` no longer holds it: the same ID is in
+  `unconfirmedCompaction.attemptId`, with `reason` `no_compact_boundary`, so match the ID there too. A concurrent request refused as `409 already_in_progress`
   receives no attempt ID. If the 202 response is lost, the request may still be running. Inspect state
   and the seat before taking further action. Do not retry automatically or assume a new ID in seat state
   belongs to the lost request. Omitting `earlyAck` or sending `false` uses the blocking response.
@@ -716,7 +718,7 @@ Detail reads remain separate; clients need not fetch every body just to label co
   `scopeIgnored` when a scope wasn't applied. The instance keeps `rootObjective`, which every instance read returns
   (`/api/workflow/list`, `/api/workflow/<id>` and its `trace`). An instance started before it was kept reads `null`.
 - **A workflow step's label.** A spec step can carry an optional `label`, a short name for a person ("QA pass"). `GET /api/workflow/<id>` returns it in `startedSpec.spec.steps[].label`, the spec the run started with. Match it by step id: the instance's `currentStepId`, each `frontierPackets[].stepId`, or a trace entry's `stepId`. A step without a label, or a step the started spec doesn't list (the run's file was edited or its graph revised since it started), shows its `id`. A label is display only: the step's `objective` stays its instruction. A daemon from before labels refuses a labelled spec with `spec_unknown_key`.
-- **`GET /api/workflow/list`** accepts exact `project`, `mission`, `slice`, `rig` (the bound rig), and `name` (the workflow name) filters, repeatable `tag` filters on the instance's free-form scope tags, and `limit` from 1 to 10,000. Filters combine with AND and apply before the limit; results keep their existing oldest-first order. Instances without the requested scope or binding do not match. Without these filters, existing list behavior is unchanged.
+- **`GET /api/workflow/list`** accepts exact `project`, `mission`, `slice`, `rig` (the bound rig), and `name` (the workflow name) filters, repeatable `tag` filters on the instance's free-form scope tags, and `limit` from 1 to 10,000. Filters combine with AND and apply before the limit; results keep their existing oldest-first order. Instances without the requested scope or binding do not match. Without these filters, existing list behavior is unchanged. `finished=counts` returns `{ counts, instances }` instead of an array: `counts` has `total` and one number per status for every match, and `instances` leaves out completed and aborted ones, which the daemon then doesn't inspect. It combines with the filters, and `limit` bounds only `instances`. A daemon from before it ignores the parameter and returns the array.
 - **`GET /api/provider/usage`** returns `{ hostUsage }`, this host's usage rows (`host: "local"`, a `provider`
   and a `state`). A Claude row's `windows` are the seats' status-line readings, one entry per reading, each with
   its `window`, `usedPercent`, `resetsAt`, `asOf` and `seatSession`. A Codex row has `windows: []`. Treating the
@@ -817,10 +819,32 @@ These routes use the existing terminal bearer token.
    Neither home selection proves an authenticated account; `accountHome.authentication` remains
    `"unconfirmed"`. A `daemon_environment` home is the daemon fallback, not a seat setting;
    `native_default` means the runtime default.
+
+   When the snapshot saved more than one possible conversation for the seat (a capture after a reboot, when
+   none was running), name one of them. `historySessionId` must be one of the candidates it saved for this seat,
+   the same session-row IDs a launch plan lists for it; any other row answers `history_not_candidate`, naming the
+   candidates. Nothing else picks one: the history list, its validation and the ordinary review still answer
+   `source_unavailable`. The ID is OpenRig's saved session row, not the native conversation ID.
+
+   The preview also returns `savedSettings`: for `model`, `effort`, `cwd` and `codexProfile`, the value the
+   snapshot saved for the seat (`saved`), the value this resume passes (`applied`) and whether they match (`matches`), with
+   `allMatch`. It compares OpenRig's saved records (`basis: "snapshot_seat_record"`), not what the original
+   process ran. For `model`, `effort` and `codexProfile`, `null` passes none, so the runtime's default applies.
+   The applied `cwd` is never `null`. A seat with no cwd resumes in `"."`, the daemon's own working directory, which the
+   seat's terminal starts in, and the resume passes `"."` to the runtime. `cwd.saved` stays the saved record, `null`
+   when the snapshot saved none. `cwd.matches` treats an absent cwd as `"."` and otherwise compares the recorded folder
+   strings, so a seat with no cwd saved and none now matches, and a different saved folder cleared since doesn't.
+   `settingsSource.cwd` names the seat's own cwd, `null` when it has none. The runtime home stays under `settingsSource`.
+
+   Add `keepModel=<model>` to launch a model for this attempt only, such as the one the original process ran. The
+   preview then reports `settingsSource.model` as `{ "value": <model>, "source": "kept_for_this_launch",
+   "insteadOf": <seat's model> }`, and its `revision` covers it.
 2. POST to the same `/original` path, without query fields, with `action: "resume"`, `snapshotId`,
    `historySessionId`, that `revision`, an `operationId` UUID, and `expectedOriginal` containing the banked
    `nodeId`, `sessionName`, `runtime` (`claude-code` or `codex`) and `nativeId`.
    Keep native conversation IDs in the private bank and request body. They are not returned in diagnostics.
+   Send the same `keepModel` the preview had. A revision reviewed without it doesn't stand for a request with it,
+   or the other way round. The result reports `keptModel: { model, insteadOf }`; the seat's saved model doesn't change.
 
 It resumes only while the seat's recorded session still names the banked conversation. A `/clear`, `/resume`
 or new conversation in that seat normally records a different one, and so does a changed resume type or
@@ -835,13 +859,17 @@ present agent. An unknown one is reported, not refused, and its diagnostics carr
 `source_unavailable`, also naming `rig snapshot <rig>`, and a resume request returns a partial
 `original_changed` result.
 
-The operation keeps the current model, cwd, effort and permission choices. The reviewed
+The operation keeps the current model (or the reviewed `keepModel`, for this attempt only), cwd, effort and
+permission choices. The reviewed
 `settingsSource.runtimeHome.uses` plan can first apply the selected original's recorded home as a new
 revision before launch, rather than using the current home reported by `settingsSource.accountHome`.
 Its original-only native effect uses the retained history and existing selected-history ownership checks.
 A positively established matching original already running returns `code: "already_running_original"`
-and `nativeEffect: false`. A confirmed resume returns
-`code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
+and `nativeEffect: false`. A retry of the same operation (same `operationId` and input) gets just that. Any other
+request also gets `review`: `"current"` when it matches the current review, `"changed"` with a `message` when it doesn't,
+or `"unknown"` with a `message` when it can't be checked because the seat's record, such as its permission choice,
+can't be read.
+A confirmed resume returns `code: "resumed"`, with `sourceSessionId`, `resultSessionId` and `operationId`.
 
 An unavailable source, changed selection, different occupant, restoring-only result or unconfirmed native
 identity returns a partial result. Existing occupants stay in place. This selected operation never substitutes
@@ -856,8 +884,15 @@ the check does not borrow another home's copy or change the running process's ac
 
 Retain the operation ID after a timeout. Repeating that same request first reconciles current native identity;
 it reports a matching running original or `operation_unconfirmed`, and never dispatches that operation again.
+If an earlier attempt with that review wrote the selected original's recorded home to the seat, and that write is still
+the seat's latest home record, `operation_unconfirmed` names it in `runtimeHome.written` (`home`, `revision`) with
+`notPutBack: "outcome_unknown"`. If the seat's home record can't be read, `runtimeHome.written` is `"unknown"`.
 The correlation survives daemon restart. An operation ID reused with different input returns
 `operation_conflict`. Inspect the recorded operation and seat before selecting any new attempt.
+A request that gets as far as reserving its operation ID keeps that ID, even if a later check refuses it. Different
+input under a reserved ID returns `operation_conflict`. Repeating the same input never starts a second launch: it may
+repeat the earlier selection or identity refusal, find the original already running, or return `operation_unconfirmed`.
+Inspect the operation and the seat before choosing a new attempt with a new UUID.
 
 A source-level fixture pass establishes the tested ownership, selection and reporting paths. Actual native
 conversation usefulness and authenticated-account continuity need a qualified runtime observation.

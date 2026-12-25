@@ -694,7 +694,9 @@ describe("a retried create keeps its identity across a change of delivery mode",
     }
   });
 
-  it("sender: a retry names its entry by exact id before another entry's hostId, as the normal resolver does", async () => {
+  // --host resolves its token alias-first; a destination's location is a machine id instead (0.8.2), the next test, which
+  // queue-network-row-address.test.ts also covers for the same collision.
+  it("sender: a --host retry names its entry by exact id before another entry's hostId, as the normal resolver does", async () => {
     const registry: HostRegistry = {
       hosts: [{ id: "box", transport: "http", url: "http://box:7433", queue_delivery: "pull" }],
       pullReceivers: [{ id: "laptop", hostId: "box", queue_delivery: "pull" }],
@@ -703,13 +705,34 @@ describe("a retried create keeps its identity across a change of delivery mode",
     try {
       const send = () => as("host-sender", () => side.app.request("/api/queue/create", {
         method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig-a" },
-        body: JSON.stringify({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "b", hostId: "box", qitemId: "qitem-exact" }),
+        body: JSON.stringify({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "b", hostId: "box", hostExplicit: true, qitemId: "qitem-exact" }),
       }));
       expect(await (await send()).json()).toMatchObject({ staged: true, receiver: "box" });
       delete (registry.hosts[0] as { queue_delivery?: string }).queue_delivery; // the operator clears pull on box
       const retry = await send();
       expect(retry.status).toBe(202);
       expect(await retry.json()).toMatchObject({ qitemId: "qitem-exact", staged: true, receiver: "box" });
+      expect(side.fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      side.db.close();
+    }
+  });
+
+  it("sender: a destination's location is staged for the receiver whose machine id it is; an older CLI's --host, with no flag, for the entry it names", async () => {
+    const registry: HostRegistry = {
+      hosts: [{ id: "box", transport: "http", url: "http://box:7433", queue_delivery: "pull" }],
+      pullReceivers: [{ id: "laptop", hostId: "box", queue_delivery: "pull" }],
+    };
+    const side = makeSide(registry);
+    try {
+      const send = (qitemId: string, flag: Record<string, unknown>) => as("host-sender", () => side.app.request("/api/queue/create", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig-a" },
+        body: JSON.stringify({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "b", hostId: "box", qitemId, ...flag }),
+      }));
+      // Control: this passed before the change too (a location was staged for laptop, the machine box).
+      expect(await (await send("qitem-location", { hostExplicit: false })).json()).toMatchObject({ staged: true, receiver: "laptop" });
+      // Red before: read as a location, the older CLI's --host box was staged for laptop.
+      expect(await (await send("qitem-older", {})).json()).toMatchObject({ staged: true, receiver: "box" });
       expect(side.fetchSpy).not.toHaveBeenCalled();
     } finally {
       side.db.close();

@@ -1,5 +1,5 @@
 import { inputReadDiagnostic, type InputReadDiagnostic } from "./input-read-diagnostic.js";
-import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress } from "./session-registry.js";
+import { hasOtherSeatHistory, isStoppedSeatPredecessor, resolveCurrentSessionAddress, type SessionRegistry } from "./session-registry.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
@@ -700,6 +700,15 @@ export class SeatDeliveryGuard {
       && (composerContainsOwnedText(input, left.text) || !!left.collapsedPaste && input.cursorAtEnd && input.collapsedPaste === left.collapsedPaste);
   }
 
+  /** The preflight recognized our withheld-Enter paste. Transport must let it reach the adapter's existing recovery
+   * check instead of treating it as a person's draft. This is not permission to press Enter: the adapter rechecks
+   * ownership and this delivery's checks immediately before that key. */
+  recognizedOwnLeftover(name: string): boolean {
+    if (!this.needsInputCheck(name)) return false;
+    const target = this.target(name);
+    return this.scope.getStore()?.get(target.nodeId)?.ownLeftover === "recognized";
+  }
+
   /** Whether this delivery submitted a paste the guard had left unsubmitted, so its result can say so. */
   submittedOwnLeftover(name: string): boolean {
     const target = this.maybeTarget(name);
@@ -818,4 +827,24 @@ export function resolveExternalCliNode(db: Database.Database, name: string): { n
 /** An external-CLI seat's newest occupant generation by its external session name (see resolveExternalCliNode). */
 export function resolveExternalCliOccupant(db: Database.Database, name: string): string | null {
   return resolveExternalCliNode(db, name)?.occupant ?? null;
+}
+
+export function watchdogTargetNameCarried(db: Database.Database, sessions: Pick<SessionRegistry, "carriesSessionName">, name: string): boolean {
+  return sessions.carriesSessionName(name) || resolveAddressedNode(db, name) !== null;
+}
+
+/** Generation of the addressed seat, shared by watchdog selection and dispatch. Lookup errors remain errors. */
+export function resolveAddressedOccupantGeneration(db: Database.Database, sessions: Pick<SessionRegistry, "currentOccupantTenure">, name: string): string | null {
+  const target = resolveAddressedNode(db, name);
+  // Preserve address selection, but read the tenure and newest session's unknown mark in one snapshot.
+  return target ? sessions.currentOccupantTenure(target.nodeId)?.generationUuid ?? null : null;
+}
+
+/** The ledger's last generation can disprove an older job's target, but cannot identify an unknown occupant. */
+export function resolveAddressedLastRecordedGeneration(db: Database.Database, name: string): string | null {
+  return resolveAddressedNode(db, name)?.occupant ?? null;
+}
+
+function resolveAddressedNode(db: Database.Database, name: string) {
+  return resolveGuardTarget(db, name) ?? resolveExternalCliNode(db, name);
 }

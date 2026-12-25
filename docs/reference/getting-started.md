@@ -51,9 +51,9 @@ Don't copy credentials into a project to get around them.
 > **What OpenRig changes on your machine**
 > - **Install:** `@openrig/cli` goes in globally with npm.
 > - **Setup:** `rig setup` adds an OpenRig block to `~/.tmux.conf`. It can install tmux (with Homebrew on macOS), and
->   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs, checks both
->   Claude Code and Codex and may install a missing one; `rig setup --providers claude` (or `codex`) limits it to
->   yours.
+>   Herdr unless you pass `--no-herdr`. Plain `rig setup`, which is what the one-command install runs unless you give it
+>   `--providers`, checks both Claude Code and Codex and may install a missing one; `rig setup --providers claude`
+>   (or `codex`), or the same option on the one-command install, limits it to yours.
 > - **Starting OpenRig, for the coding agent you use** (paths are the usual defaults):
 >   - Codex: hooks, workspace trust and team-selected config fragments (including MCP) in the selected
 >     `CODEX_HOME/config.toml`, default `~/.codex/config.toml`. These affect other Codex sessions using that home.
@@ -114,7 +114,7 @@ that same install where it is, then stop and start its daemon, or use `OPENRIG_R
 `node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
 of updating. A warning there gives the daemon step, the line for your
 shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
-Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
+Reconnect): Claude Code before 2.1.345 doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -225,18 +225,21 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.0/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.8.4/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.8.0` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.8.4` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
+
+skills.sh may show a rating or an install count while it installs. Neither is a trust check, good or bad: check that
+the source is `github.com/mvschwarz/openrig` at the release tag in the commands above.
 
 If OpenRig is already installed, use the release tag matching your installed `rig --version` instead: replace the tag
 after `tree/` with it, including its `v` prefix. `rig --version` prints the version and a commit, for example
@@ -259,20 +262,21 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 preview prints what the script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.0/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.8.4/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
-present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
-Codex and may install a missing one, as described below. A failed step prints
+present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. On its own,
+`rig setup` checks both Claude Code and Codex and may install a missing one, as described below. To set up only the
+selected providers, add `--providers claude` (or `codex`, or `claude,codex`) after `sh -s --`, with or without
+`--dry-run`; the script passes it to both setup steps, and setup skips the providers not selected. A failed step prints
 `FAILED [n/4] <command or check> (exit <code>)` for steps 1–3. If step 4 is not ready, it reports
 `INSTALLED, SETUP NOT COMPLETE` and points to the details from `rig setup` above. Follow that output and any Fix, then rerun
-`rig setup`; the CLI does not need reinstalling. If the only remaining failures are provider
-sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
-[Start the kernel](#start-the-kernel-and-check-its-state). To install only what the selected providers need, go step
-by step instead:
+`rig setup` with the same `--providers`, if you gave one; the CLI does not need reinstalling. If the only remaining
+failures are provider sign-ins, the install steps finished: sign in to each selected provider as below, then continue at
+[Start the kernel](#start-the-kernel-and-check-its-state). To run each step yourself instead:
 
 ### Choose your providers
 
@@ -280,7 +284,7 @@ Ask: **“Which working account do you want this team to use: Claude Code, Codex
 or both?”** Reuse an explicit choice already made. Recommend the account the
 user already has working; a second subscription is not a prerequisite.
 
-Install OpenRig (`npm install -g @openrig/cli`) and check `tmux -V`. With npm 11 or later, an `npm warn install-scripts` line for `@openrig/cli` is expected: only the postinstall Node.js and SQLite check was skipped, and `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"` runs it. Check **only the selected providers**:
+Install OpenRig (`npm install -g @openrig/cli`) and check `tmux -V`. With npm 11 or later, `npm warn install-scripts` lines for `@openrig/cli` mean npm skipped its postinstall check, so none of its three checks ran: that the Node.js version is supported (Node.js 22, 22.14.0 or newer, or 24), that the native SQLite module loads, and that it can open a database. Run them with `node "$(npm root -g)/@openrig/cli/scripts/check-abi.mjs"`, which prints nothing when all three pass. Check **only the selected providers**:
 
 - Claude Code: `claude --version` and `claude auth status`. If sign-in is missing,
   ask once: “Please run `claude auth login` in your launch environment.”
@@ -398,8 +402,38 @@ startup or missing-seat problems.
 `rig setup` itself does not start the daemon. Preserve a daemon and kernel that
 already exist: daemon startup does not boot a second kernel when one is managed,
 and `OPENRIG_NO_KERNEL=1` (`--no-kernel`) skips automatic kernel startup,
-including the restore below. If neither runtime is authenticated, kernel boot
-reports `auth_blocked`.
+including the restore below. If no runtime you selected at setup is signed in,
+kernel boot reports `auth_blocked`. When Claude is selected and its sign-in check
+can't decide, Claude doesn't count as signed out: the kernel starts Claude, and
+`rig daemon start --wait-for-kernel`, `rig start` and `rig status` say the kernel
+started but its Claude seats' sign-in isn't confirmed. That's the case for Claude
+signed in with `CLAUDE_CODE_OAUTH_TOKEN` when Claude Code runs `rig daemon start`:
+Claude Code doesn't pass the token to the commands it runs, so the daemon can't
+see it. The kernel's seats start in new terminals that run your shell's startup
+files, so a token exported there reaches them (unless a tmux `default-command`
+skips those files, as described above for Codex tool commands), and a token set
+only in the terminal you started Claude Code from doesn't. Those commands then
+list each Claude seat: one that failed a turn on its sign-in needs attention, one
+that finished a turn is signed in, and one that hasn't finished a turn yet can't
+be told either way, so look at it with `rig capture <seat>`. Once every Claude
+seat has finished a turn, the commands stop saying the sign-in is unconfirmed.
+`rig status` and `rig daemon start --wait-for-kernel` then show the kernel's own
+state: `ready` only when every seat is ready, so a Codex seat that isn't ready
+leaves it `partial_ready`. `rig start` says the kernel is ready in both cases, so
+check `rig status` for which. An unconfirmed sign-in
+doesn't change their exit status. `rig ps --nodes --rig kernel` flags a seat that
+isn't signed in only after a turn has failed on it.
+
+A seat whose turn failed on its sign-in (`rig status` lists it as needing
+attention with `provider_auth_error`) needs a new terminal for a token exported in
+your shell's startup files: `rig seat continue`, `rig seat restart` and a daemon
+restart keep its old terminal, which that token doesn't reach. Once the login is
+in place, start that seat again with
+`rig seat launch <seat> --fresh --stop --reason "Claude sign-in"`, which opens
+it in a new terminal that reads the login; `rig status` prints the command for
+each such seat. It replaces the seat's conversation, so don't use it for a seat
+that's only "not confirmed": that seat may be signed in and still on its first
+turn.
 
 Daemon startup restores one existing kernel by itself: a managed kernel whose
 seats are all `detached` and still bound to their newest session, which is what
@@ -779,14 +813,14 @@ provider. After launch, confirm the actual native model before assigning work.
 ```sh
 cd <your-repository>
 rig specs preview starter --kind rig
-rig up starter --cwd . --plan
-rig up starter --cwd .
+rig up starter --plan
+rig up starter
 rig status
 rig ps --nodes --rig starter
 ```
 
-Preview the selected seats, models and resources. Plan checks resolution and
-preflight for the working directory. The kernel is already your entry point; this step starts the chosen project
+Preview the selected seats, models and resources. The team starts in the folder you run `rig up` from (add
+`--cwd <folder>` to pick another), and plan checks resolution and preflight for that folder. The kernel is already your entry point; this step starts the chosen project
 team. Read readiness for the project seats, not only daemon health. Have the person answer a named authentication, trust, hook-review or
 permission prompt before giving that seat work; a launch default, or their answer for another seat, isn't their answer to this one. When the person works through their own agent, the `rigs` skill tells that agent to bring each trust, hook-review or permission prompt to them as a question and to send their choice itself, rather than have them open that seat's terminal or type into it; a sign-in still needs the person. When a seat stops at such a prompt, `rig up` reports
 `Status: partial`, prints `Startup attention (<seat>): <reason>` and exits 1;
@@ -1046,12 +1080,16 @@ What it costs:
 ## Stop your teams
 
 `rig down <rig-name>` ends that rig's agent sessions and work in progress.
-A terminal OpenRig didn't start, such as a seat joined with `rig attach --self`
-from a tmux pane, is left running: `rig down` names it with the commands to stop it by hand, and
-exits 2.
+A terminal OpenRig didn't start, such as a seat `rig attach --self` recorded as a tmux pane, is left running as its
+owner's: `rig down` releases its seat, as `rig unclaim` does, and names it ("Released, not stopped"). A seat recorded
+as an external CLI (joined outside tmux, or from a pane whose tmux details OpenRig couldn't read) is left running and
+keeps its claim ("Not stopped"); `rig unclaim` releases it.
 Read `rig ps --nodes --rig <rig-name>` first so you can see who will stop;
 `rig down` also prints the rig's recorded agent sessions and their activity
-before stopping them.
+before stopping them, then what still depends on those seats: open rows routed or
+addressed to them, the receiving agent, and escalations that go to them, each with
+a possible action. That part only reports; the stop goes ahead either way, and
+`rig doctor` shows the same for seats already stopped ([edge types](edge-types.md)).
 For example, to stop starter:
 
 ```sh

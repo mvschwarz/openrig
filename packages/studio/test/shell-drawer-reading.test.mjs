@@ -40,6 +40,9 @@ test("opening or closing a reading changes only the drawer: the page and its sid
   const pageOf = new Function("location", `${app.match(/const pageOf = [^\n]+/)[0]}; return pageOf;`)({ origin: "http://x" });
   assert.equal(pageOf("http://x/work/mission/m?project=p&peek=file%3Awork%3Aa"), "/work/mission/m?project=p");
   assert.equal(pageOf("http://x/work/mission/m?project=p"), "/work/mission/m?project=p");
+  assert.equal(pageOf("http://x/work/project/p?as=agents&live=1"), pageOf("http://x/work/project/p?live=1&as=agents&peek=live-slice%3Ap%2Fm%2Fs"), "the same page keeps its replay when link generation reorders different keys");
+  assert.notEqual(pageOf("http://x/work?tag=a&tag=b"), pageOf("http://x/work?tag=b&tag=a"), "repeated values keep their order and meaning");
+  assert.notEqual(pageOf("http://x/work?filter=a"), pageOf("http://x/work?filter=b"), "other query state stays part of page identity");
 });
 test("a page redraw never stops the same reading half way (a slow file can't stay empty)", () => {
   assert.match(app, /if \(peek && cur\?\.isOpen && cur\.dataset\.peek === k && S\.peekKey === k\) return;/);

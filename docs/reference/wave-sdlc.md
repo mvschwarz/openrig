@@ -17,8 +17,9 @@ proof, verify-by-effect, honest receipts); rounds happen per-wave.
 
 ## The mechanics
 
-1. **PLAN:** wave entries in the plan of record; the planner shapes specs; the plan
-   authority locks them. Every slice gets a real workspace or proof has no home.
+1. **PLAN:** wave entries in the plan of record (the mission's `mission.yaml`
+   `arrangement.waves`, set with `rig scope mission set --wave <id> --slices <ids>`);
+   the planner shapes specs; the plan authority locks them. Every slice gets a real workspace or proof has no home.
 2. **DISPATCH:** batons fan out with EXCLUSIVE file territories. THE BRIEF IS THE
    UNIT: every assignment carries the goal, the acceptance criteria, the complete
    context routes (exact paths), the territory — and this standing grant: "Navigate

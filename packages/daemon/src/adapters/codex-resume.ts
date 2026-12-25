@@ -1,4 +1,4 @@
-import { codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
+import { codexTeamWorkspaceRoots, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
 import type { CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,12 +10,28 @@ import { verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessLister }
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { shellQuote } from "./shell-quote.js";
 import { codexPostureArg } from "./yolo-mode.js";
-import { observeCodexSandbox } from "../domain/permission-drift.js";
-import { codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
+import { observeCodexSandbox, type AppliedLaunchObservation } from "../domain/permission-drift.js";
+import { codexMemberEnvelope, codexMemberLaunch, withSeatGitDirs, type CodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
-import { codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import { codexNetworkDefaultApplies, codexNetworkDefaultArg, readCodexGuidanceIfNeeded, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import type { CodexGuidanceObservation } from "../domain/codex-guidance-budget.js";
+import { codexResumeEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
+import { codexRetiredUntrusted, codexReviewerArg, codexUntrustedRetiredRefusal, type CodexLaunchApproval } from "../domain/codex-approvals.js";
+import {
+  codexLaunchVersionFact,
+  codexPrereleaseNote,
+  codexResumeKeepsSavedRoots,
+  unknownCodexVersionAddDirWarning,
+  type CodexVersionProbeResult,
+} from "../domain/codex-version.js";
+import {
+  codexOmittedRootsWarning,
+  codexRequestedPolicy,
+  codexResumePolicyWarning,
+  inspectCodexThreadSavedRoots,
+  type CodexThreadSavedRoots,
+} from "../domain/codex-thread-roots.js";
 
 const CODEX_TYPES = new Set(["codex_id", "codex_last"]);
 const SHELL_COMMANDS = new Set(["bash", "fish", "nu", "sh", "tmux", "zsh"]);
@@ -33,6 +49,8 @@ interface CodexResumeOptions {
   codexHome?: string;
   pollMs?: number;
   maxWaitMs?: number;
+  /** How long a resume must still show Codex's screen before it counts (#5016). Default 1500 ms. */
+  resumeSettleMs?: number;
   sleep?: (ms: number) => Promise<void>;
   exec?: (cmd: string) => Promise<string>;
   /** #69: whether the installed Codex supports --no-daemon; absent keeps the existing invocation. */
@@ -52,7 +70,20 @@ interface CodexResumeOptions {
   listProcesses?: NativeProcessLister;
   /** The launch override that leaves the person's conversation plugin out of the resumed seat, for the Codex home it
    *  resumes in (`CodexRuntimeAdapter.conversationPluginOff`). Absent: none is added. */
-  conversationPluginOff?: (codexHome: string | undefined, seat: { cwd: string; profile?: string }) => Promise<{ arg: string; notes: string[] }>;
+  conversationPluginOff?: (
+    codexHome: string | undefined,
+    seat: { cwd: string; profile?: string },
+    codexVersion?: CodexVersionProbeResult,
+  ) => Promise<{ arg: string; notes: string[] }>;
+  /** Installed Codex version for the seat's own binary and launch environment (#5016). */
+  codexVersion?: (seat?: { cwd: string; codexHome?: string; launchWrapper?: readonly string[] }) => Promise<string | CodexVersionProbeResult | undefined>;
+  /** The argument naming the person as the approvals reviewer, from the config files Codex loads for the seat
+   *  (`CodexRuntimeAdapter.approvalsReviewerArg`). Absent: the floor and on-request name the person without that read. */
+  approvalsReviewerArg?: (
+    codexHome: string | undefined,
+    seat: { cwd: string; profile?: string },
+    approval: CodexLaunchApproval | undefined,
+  ) => string;
 }
 
 export class CodexResumeAdapter {
@@ -151,23 +182,62 @@ export class CodexResumeAdapter {
 
     const profileArg = codexConfigProfile ? ` -p ${shellQuote(codexConfigProfile)}` : "";
     const choice = permissions ? codexMemberLaunch(permissions) : undefined;
-    const posture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
+    const rawPosture = choice ? profileArg + choice.args : codexPostureArg(profileArg, process.env, resolvedPosture);
     const unverifiedGuidance = wrapped ? "the launch wrapper can change the effective configuration"
-      : profileArg && (choice || posture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
+      : profileArg && (choice || rawPosture === profileArg) ? `the launch selects Codex profile ${codexConfigProfile}`
       : undefined;
     if (codexGuidance && unverifiedGuidance) codexGuidance.configuration = { reason: unverifiedGuidance };
-    const appliedLaunch = choice ? choice.observation : observeCodexSandbox(posture);
+    const appliedLaunch = choice ? choice.observation : observeCodexSandbox(rawPosture);
     if (policyWarning) appliedLaunch.reason = policyWarning;
-    const conversationPlugin = await this.options.conversationPluginOff?.(codexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }) ?? { arg: "", notes: [] };
+    const resolvedAccountHome = (accountHome || undefined)
+      ?? (nodeId ? this.options.seatLaunchEnvironment?.accountHome?.(nodeId, "codex") : undefined);
+    const effectiveCodexHome = resolvedAccountHome ?? codexHome;
+    const rawVersion = this.options.codexVersion
+      ? await this.options.codexVersion({
+          cwd,
+          codexHome: effectiveCodexHome,
+          ...(wrapped ? { launchWrapper: wrapped } : {}),
+        }).catch((error: unknown): CodexVersionProbeResult => ({
+          error: (error instanceof Error ? error.message : String(error)).split("\n")[0],
+        }))
+      : undefined;
+    const codexVersionResult: CodexVersionProbeResult = typeof rawVersion === "string"
+      ? { value: rawVersion }
+      : (rawVersion ?? {});
+    const omitResumeAddDirs = codexResumeKeepsSavedRoots(codexVersionResult.value);
+    // Codex 0.149.0 and later refuse untrusted in any form, so the resume says so instead of stopping at Codex's argument check.
+    if (permissions?.approval === "untrusted" && codexRetiredUntrusted(codexVersionResult.value)) {
+      return { ok: false, code: "resume_failed", message: codexUntrustedRetiredRefusal(codexVersionResult.value!.trim()) };
+    }
+    const workspaceWriteMember = permissions && !("filesystem" in permissions) && permissions.sandbox === "workspace-write"
+      ? permissions : undefined;
+    // #5016, as the managed resume: on Codex >= 0.178.0 an envelope with no writable roots of its own (stored [] or left
+    // out) leaves the key out, so Codex restores the conversation's saved roots; a nonempty list replaces them.
+    const posture = omitResumeAddDirs && workspaceWriteMember
+      ? profileArg + codexResumeEnvelopeArgs(codexMemberEnvelope(workspaceWriteMember)) : rawPosture;
+    const explicitResumeRoots = omitResumeAddDirs && workspaceWriteMember?.writable_roots?.length
+      ? [...workspaceWriteMember.writable_roots] : undefined;
+    const conversationPlugin = await this.options.conversationPluginOff?.(
+      codexHome,
+      { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) },
+      this.options.codexVersion ? codexVersionResult : undefined,
+    ) ?? { arg: "", notes: [] };
+    // The floor and on-request name the person as the approvals reviewer, unless the seat's Codex config names one.
+    const approval: CodexLaunchApproval | undefined = permissions ? permissions.approval
+      : codexNetworkDefaultApplies(appliedLaunch) ? "floor" : undefined;
+    const reviewerArg = this.options.approvalsReviewerArg
+      ? this.options.approvalsReviewerArg(effectiveCodexHome, { cwd, ...(codexConfigProfile ? { profile: codexConfigProfile } : {}) }, approval)
+      : codexReviewerArg(approval, []);
     const postureArg = posture + operationalLaunchArg("codex", choice ? { nonInterruptive }
-      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg;
+      : { kernelAuthority, teamPermissionDefault, nonInterruptive, launchPosture: resolvedPosture }) + conversationPlugin.arg + reviewerArg;
     const readNetworkDefault = this.options.readNetworkDefault;
     const networkArg = choice ? "" : await codexNetworkDefaultArg(readNetworkDefault,
       appliedLaunch, cwd, tmuxSessionName, unverifiedGuidance ? undefined : codexGuidance, seatCodexHome);
     await readCodexGuidanceIfNeeded(codexGuidance, { cwd, codexHome, launchPath: this.options.launchPath });
-    const workspaceArg = !choice && teamPermissionDefault && !codexConfigProfile?.trim()
+    const teamWorkspaceRoots = !choice && teamPermissionDefault && !codexConfigProfile?.trim()
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
-      ? codexTeamWorkspaceArg(this.options.prepareTeamWorkspace, tmuxSessionName) : "";
+      ? codexTeamWorkspaceRoots(this.options.prepareTeamWorkspace, tmuxSessionName).roots : [];
+    const workspaceArg = teamWorkspaceRoots.map((root) => ` --add-dir ${shellQuote(root)}`).join("");
     // The seat's own writable roots, as a launch gets them: its git metadata dirs (so it can still commit) and its topology
     // folder (its LEARNED.md and recap). Only on the plain workspace-write floor: a named profile here isn't checked for
     // read-only, and Codex refuses a writable root under one, so it gets none. After the conversation id, so the resume
@@ -176,17 +246,44 @@ export class CodexResumeAdapter {
     const plainFloor = !codexConfigProfile?.trim() && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write";
     const ownRoots = plainFloor
       ? [...(await this.options.resolveGitAddDirs?.(cwd) ?? []), this.options.prepareSeatFolder?.(tmuxSessionName)] : [];
+    const expectedAddDirs = [...teamWorkspaceRoots, ...ownRoots].filter((root): root is string => !!root);
+    const threadId = resumeType === "codex_id" ? resumeToken?.trim() || undefined : undefined;
+    const prerelease = expectedAddDirs.length > 0 ? codexPrereleaseNote("resume", codexVersionResult.value) : undefined;
+    const resumeWarnings: string[] = prerelease ? [prerelease] : [];
+    if (omitResumeAddDirs) {
+      const codexVersion = codexVersionResult.value ?? "0.178.0";
+      // codex_last resumes whichever conversation Codex picks for --last, so what it restores isn't checked here.
+      const saved: CodexThreadSavedRoots = wrapped
+        ? { state: "unavailable", reason: "launch_wrapper may change the effective CODEX_HOME" }
+        : !threadId
+          ? { state: "unavailable", reason: "Codex itself picks the conversation --last resumes" }
+          : inspectCodexThreadSavedRoots(
+              threadId,
+              effectiveCodexHome ?? this.options.seatLaunchEnvironment?.codexProbeContext?.().codexHome ?? resolveCodexFilesystemHome(),
+              cwd,
+            );
+      const missingRootsNote = codexOmittedRootsWarning({ codexVersion, threadId, cwd, expectedRoots: expectedAddDirs, saved,
+        ...(explicitResumeRoots ? { replacedBy: explicitResumeRoots } : {}) });
+      if (missingRootsNote) resumeWarnings.push(missingRootsNote);
+      const policyNote = threadId ? codexResumePolicyWarning({ codexVersion, threadId, saved, requested: codexRequestedPolicy(postureArg + networkArg) }) : undefined;
+      if (policyNote) resumeWarnings.push(policyNote);
+    } else if (this.options.codexVersion) {
+      const unknownVersionNote = unknownCodexVersionAddDirWarning("resume", codexVersionResult, {
+        keptAddDirs: expectedAddDirs.length > 0,
+      });
+      if (unknownVersionNote) resumeWarnings.push(unknownVersionNote);
+    }
     const cmd = buildCodexResumeCore(
       resumeToken ?? "",
       codexConfigProfile,
       resumeType === "codex_last",
-      workspaceArg.trim() || undefined,
+      omitResumeAddDirs ? undefined : workspaceArg.trim() || undefined,
       resolvedPosture,
       model,
       `${postureArg}${networkArg}${this.options.codexLoginShell?.() ? "" : codexNonLoginShellArg}`,
       daemonSupport?.kind === "supported",
       effort,
-    ) + ` -C ${shellQuote(cwd)}` + ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join("");
+    ) + ` -C ${shellQuote(cwd)}` + (omitResumeAddDirs ? "" : ownRoots.filter((root): root is string => !!root).map((root) => ` --add-dir ${shellQuote(root)}`).join(""));
 
     const launchEnv = [this.options.launchPath !== undefined ? `PATH=${shellQuote(this.options.launchPath)}` : "", codexHome ? `CODEX_HOME=${shellQuote(codexHome)}` : ""].filter(Boolean);
     let correctionWarning: string | undefined;
@@ -205,11 +302,32 @@ export class CodexResumeAdapter {
     }
 
     const result = await this.verifyResume(tmuxSessionName);
-    const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut: daemonSupport.kind === "supported" } : appliedLaunch;
-    const notes = [...(policyWarning ? [policyWarning] : []), ...(correctionWarning ? [correctionWarning] : []), ...conversationPlugin.notes];
+    // The same launch facts the managed launch records for a printed recovery command: daemon choice, the plain floor's
+    // network decision and this binary's version. No probe, no fact.
+    const networkDecided = !choice && readNetworkDefault !== undefined && codexNetworkDefaultApplies(appliedLaunch);
+    const launchFacts: AppliedLaunchObservation = { ...appliedLaunch,
+      ...(daemonSupport ? { daemonOptOut: daemonSupport.kind === "supported" } : {}),
+      ...(networkDecided ? { networkOverride: networkArg !== "" } : {}), ...codexLaunchVersionFact(codexVersionResult) };
+    const notes = [...(policyWarning ? [policyWarning] : []), ...(correctionWarning ? [correctionWarning] : []), ...conversationPlugin.notes, ...resumeWarnings];
     if (result.ok) return { ...result, appliedLaunch: launchFacts, ...(notes.length ? { warnings: notes } : {}) };
     // A resume that didn't complete (such as one held at the hook review an older Codex can't skip) keeps the launch's notes.
     return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
+  }
+
+  /** #5016: Codex 0.178.0 and later draw their header and composer before their pre-resume checks, then print a refusal
+   *  ("Cannot confirm --add-dir in the current workspace before resuming.") and exit: 0.5 to 0.7 s later on Linux. A
+   *  resume counts only when Codex still shows its screen after the settle time; a pane back at its shell doesn't. */
+  private async stillResumed(tmuxSessionName: string, sleepFn: (ms: number) => Promise<void>): Promise<boolean> {
+    await sleepFn(this.options.resumeSettleMs ?? 1_500);
+    const command = await this.tmux.getPaneCommand(tmuxSessionName);
+    const content = (await this.tmux.capturePaneContent(tmuxSessionName, 40)) ?? "";
+    const settled = assessNativeResumeProbe({ runtime: "codex", paneCommand: command, paneContent: content });
+    if (settled.status === "resumed") return true;
+    if (!command || SHELL_COMMANDS.has(command)) return false;
+    const process = await verifyCodexPaneProcess({ target: tmuxSessionName,
+      tmux: this.tmux as { getPanePid(target: string): Promise<number | null> }, listProcesses: this.options.listProcesses });
+    return Boolean(process) && assessNativeResumeProbe({ runtime: "codex", paneCommand: command, paneContent: content,
+      codexProcessVerified: true }).status === "resumed";
   }
 
   // Mirrors ClaudeResumeAdapter.verifyResume: poll the pane, run the native
@@ -271,7 +389,8 @@ export class CodexResumeAdapter {
       }
 
       if (probe.status === "resumed") {
-        return { ok: true };
+        if (await this.stillResumed(tmuxSessionName, sleepFn)) return { ok: true };
+        continue;
       }
 
       if (attempt < attempts - 1) {

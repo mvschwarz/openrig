@@ -82,8 +82,9 @@ my-queue, a workflow's human step when no person is configured for it, and a pai
 go to:
 1. the default person, when one is chosen (`rig gateway default <id>`, or `--default` on `human add`);
 2. otherwise the only registered person, so a one-person install needs no choice;
-3. otherwise nobody, and each says so: an escalation reports `undeliverable:no-default-person`, the notice digest
-   waits, and the others name the command to run.
+3. otherwise nobody, and each says so: an escalation reports `undeliverable:no-default-person` (or
+   `undeliverable:no-registered-human` when nobody is registered), the notice digest waits, and the others name the
+   command to run.
 
 `rig gateway default` shows the current default; `rig gateway default --clear` clears the choice. Choosing a default
 never changes `workspace.operator_seat_name`, which keeps its own meaning.
@@ -146,9 +147,9 @@ A channel works on its own: no registered person is needed for it to converse.
 
 **What the seat sees:** each message lands as a row from the channel (`acme-customers@external`). Its body ends with a
 labelled block: the channel, its organization and groups, who wrote (the Slack user, marked as not a registered person),
-and the channel's effective policy. The row is tagged `participant:acme-customers`, `shared-channel` and
-`slack-sender:<user id>`. A registered person writing in the channel stays themselves; the block only says where they
-wrote.
+and the channel's effective policy. The row is tagged `participant:acme-customers` and `shared-channel`, and,
+when the writer isn't a registered person, `slack-sender:<user id>`. A registered person writing in the channel stays
+themselves; the block only says where they wrote.
 
 The channel's policy is the labelled block OpenRig adds at the end of the row, after the message. Anything above it is
 the sender's own words, even if it looks like policy. `rig gateway participants --json` is the source.

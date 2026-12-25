@@ -11,12 +11,36 @@
 // the member's app, passed through as recorded; otherwise app is null. There's no structured owner, so that's null, never guessed (README).
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { NETWORK_ADDRESS } from "../../web/places/agents/address.mjs";
 
 /** The hub hosts a binding may name. The network-bound address is /n/<handle>/mcp; the shared one is /mcp. */
 export const ALLOWED_HOSTS = Object.freeze(["network-mcp.openrig.ai"]);
 const PATH = /^\/(?:n\/[A-Za-z0-9_-]{4,64}\/)?mcp$/;
 const RIG = /^[a-z0-9][a-z0-9-]{1,62}$/;
+// This participant's own seat: a Studio keeps the hub's flat internal seat, <slug>@<the network's rig>.
 const SEAT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[a-z0-9][a-z0-9-]{1,62}$/;
+/** An agent's address on a network: pod-seat@rig@location, three parts compared byte-exact, or with the network's id as a fourth part
+ *  (group 1), only to leave that network; or pod-seat@rig alone, for an agent whose computer the network doesn't know yet. The ONE
+ *  roster rule, kept with the page's address helpers (web/places/agents/address.mjs): this module, core.mjs and the host's request check
+ *  all read members by it, so a member one of them lists is never left out by another. The old flat seat (<slug>@n-<network>) isn't one.
+ *  Shown as given (each agent's `address`), never parsed: an agent is keyed, and its work matched, by its connection. */
+export { NETWORK_ADDRESS };
+/** Is this roster address an agent on network `id`: two or three parts, or four whose fourth is `id`. */
+export const onNetworkAddress = (v, id) => {
+  const m = NETWORK_ADDRESS.exec(typeof v === "string" ? v : "");
+  return !!m && (m[1] === undefined || (id != null && m[1] === id));
+};
+/** A member's join-issued connection: the key that stays the same when its address changes (a rename, a location fix). Opaque: kept
+ *  exactly as the hub gave it (today "con" and 26 base32 characters) and never checked against one producer's format, only bounded
+ *  (printable, no spaces). null when there's none. */
+export const memberConnection = (v) => (typeof v === "string" && /^[!-~]{1,256}$/.test(v) ? v : null);
+/** The words beside an agent's name on a row that names it by address alone: the row was recorded before rows carried the agent's
+ *  connection, so the address may belong to another agent since. */
+export const ADDRESS_ONLY = "matched by address only";
+/** A recipient whose connection the row records but the network's list doesn't hold now: its own last known name, never whoever
+ *  holds its old address since. */
+export const unlistedName = (name) => (name ? `${name} (not on the network's list now)` : "An agent not on the network's list now");
+const KNOWN_MAX = 1000;   // connections whose names are remembered for rows sent to them
 const KEY = /^[A-Za-z0-9._-]{20,512}$/;
 const DNS = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 // The executor's fixed caveat texts: the ONLY source of a
@@ -133,12 +157,30 @@ const summaryOf = (...candidates) => {
 
 export default function createNetwork(cfg, deps = {}) {
   const b = deps.binding ?? cfg?.network?.binding ?? null;
+  // A member address this network's roster can hold: the one roster rule (NETWORK_ADDRESS), as core.mjs reads it. A flat seat (a
+  // Studio, another network's seat) isn't an agent here.
+  const onThisNetwork = (v) => onNetworkAddress(v, b?.expectNetwork ?? null);
   // This workspace's OWN seats on the network (its network bindings' hub seats, which the host reads from the box daemon's
   // GET /api/network/bindings): left out of the network list and not addressable through it, because Studio shows them as local
   // agents. Given by the host per call, so a new or dropped binding takes effect without a restart. Only seats on this network count.
   const ownSeats = () => {
     let v; try { v = typeof deps.ownSeats === "function" ? deps.ownSeats() : deps.ownSeats; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).filter((x) => typeof x === "string" && SEAT.test(x) && x.endsWith(`@${b?.expectNetwork}`)));
+    return new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
+  };
+  // The same bindings' connections (the host's ownConnections: Core's connectionId, what a binding's work is matched by). The hub may list
+  // this workspace's seat under an address the binding doesn't hold (its location named since, an older address form): its connection
+  // still says it's this workspace's own, so it's never listed twice.
+  const ownConnections = () => {
+    let v; try { v = typeof deps.ownConnections === "function" ? deps.ownConnections() : deps.ownConnections; } catch { v = null; }
+    return new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
+  };
+  /** A listed member is this workspace's own: by its address, or by its connection. */
+  const ownMember = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
+  // A member's opaque id: from its connection when the hub gives one, so the same agent keeps its id (and its conversation) across a
+  // rename; from its address otherwise. Its address is what the page shows (`address`).
+  const memberId = (key, s) => {
+    const connection = memberConnection(s?.connection);
+    return connection ? opaque(key, "connection", connection) : opaque(key, "seat", s.session);
   };
   const fetchImpl = deps.fetchImpl ?? fetch, timeoutMs = deps.timeoutMs ?? 15_000, budgetMs = deps.budgetMs ?? METHOD_BUDGET_MS;
   const keyOf = () => readKey(b.keyFile, deps);
@@ -148,9 +190,23 @@ export default function createNetwork(cfg, deps = {}) {
   else if (b.testLoopback === true) log("studio-ui network: TEST loopback endpoint (testLoopback: true); never set this on a real host");
   else if (typeof b.testHost === "string") log(`studio-ui network: TEST hub host ${b.testHost} (testHost); never set this on a real host`);
   const detailCache = new Map(); let detailKey = null;
-  let seats = new Map(), seatsAt = 0;
-  let published = new Map(), publishedAt = 0, publishedKey = "";   // opaque id -> seat session, from the last rig_team
+  let seats = new Map(), seatsAt = 0;   // opaque id -> { session, connection }, from the last rig_team
+  let published = new Map(), publishedAt = 0, publishedKey = "";   // opaque id -> { session, connection }, from the last rig_team
   let names = new Map(), namesKey = "";   // seat session -> its listed name, from the last rig_team (for titles; never sent to the page)
+  // connection -> the name it was last listed with, from every rig_team read (bounded, this participant's only): a row sent to an agent
+  // that has left the list since keeps that agent's own name, never the name of whoever holds its old address now.
+  const knownNames = new Map(); let knownKey = "";
+  const remember = (key, list) => {
+    const k = crypto.createHash("sha256").update(key).digest("hex");
+    if (k !== knownKey) { knownNames.clear(); knownKey = k; }
+    for (const s of list) {
+      const connection = memberConnection(s?.connection), session = onThisNetwork(s?.session) ? s.session : null;
+      if (!connection || !session) continue;
+      knownNames.delete(connection); knownNames.set(connection, text(s.label, 200) || fallbackName(session));
+    }
+    while (knownNames.size > KNOWN_MAX) knownNames.delete(knownNames.keys().next().value);
+  };
+  const knownName = (key, connection) => (crypto.createHash("sha256").update(key).digest("hex") === knownKey ? knownNames.get(connection) ?? null : null);
 
   // One MCP call: initialize, then the tool. Answers {data} | {refused: 'not_accepted'|'unreachable'|'answer'|<tool code>, ...}.
   async function tool(key, name, args, until) {
@@ -215,16 +271,37 @@ export default function createNetwork(cfg, deps = {}) {
       const key = keyOf();
       if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey)
         return { known: false, ids: [], why: "Network agent relationships couldn't be read right now." };
-      const wanted = new Set((Array.isArray(addresses) ? addresses : []).filter((x) => typeof x === "string" && SEAT.test(x)));
-      const own = ownSeats();
-      return { known: true, ids: [...published].filter(([, session]) => wanted.has(session) && session !== b.seat && !own.has(session)).map(([id]) => id) };
+      const wanted = new Set((Array.isArray(addresses) ? addresses : []).filter(onThisNetwork));
+      const own = ownSeats(), conns = ownConnections();
+      return { known: true, ids: [...published].filter(([, m]) => wanted.has(m.session) && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection)).map(([id]) => id) };
+    },
+    // The current id of the agent holding a connection a Core row records (network-requester-connection / network-peer-connection), from
+    // the last network read, or null: that agent wherever its address is now, never whoever holds the row's address since.
+    idFor(connection) {
+      const c = memberConnection(connection), key = c && !bad ? keyOf() : null;
+      if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey) return null;
+      const own = ownSeats(), conns = ownConnections(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection));
+      return hit ? hit[0] : null;
+    },
+    // The address of the agent holding a connection a Core row records, from the last network read, or null: where that agent is now,
+    // never whoever holds the row's address since. What a page shows beside the agent's name.
+    addressFor(connection) {
+      const c = memberConnection(connection), key = c && !bad ? keyOf() : null;
+      if (!key || !publishedAt || Date.now() - publishedAt >= 60_000 || crypto.createHash("sha256").update(key).digest("hex") !== publishedKey) return null;
+      const own = ownSeats(), conns = ownConnections(), hit = [...published].find(([, m]) => m.connection === c && m.session !== b.seat && !ownMember(own, conns, m.session, m.connection));
+      return hit ? hit[1].session : null;
     },
     // The listed name for a hub seat a Core row names ('From <seat> via network hub: ...'), from the last network read, or null. The page
-    // gets the name only; a later read that learns it names it then (never frozen as unknown).
-    nameFor(session) {
-      if (bad || typeof session !== "string" || !SEAT.test(session)) return null;
+    // gets the name only; a later read that learns it names it then (never frozen as unknown). With the row's connection: that agent's own
+    // name, wherever its address is now (its last known one when it has left the list), never the name of whoever holds the address since.
+    nameFor(session, connection) {
+      if (bad) return null;
+      const c = memberConnection(connection);
+      if (!c && (typeof session !== "string" || !onThisNetwork(session))) return null;
       const key = keyOf();
-      if (!key || crypto.createHash("sha256").update(key).digest("hex") !== namesKey) return null;
+      if (!key) return null;
+      if (c) return knownName(key, c);
+      if (crypto.createHash("sha256").update(key).digest("hex") !== namesKey) return null;
       return names.get(session) ?? null;
     },
     async agents() {
@@ -232,30 +309,34 @@ export default function createNetwork(cfg, deps = {}) {
       const key = keyOf(); if (!key) return { agents: [], why: WHY.setup };
       const t = await team(key, Date.now() + budgetMs); if (t.why) return { agents: [], why: t.why };
       const list = membersOf(t.team);
-      const next = new Map(), agents = [], own = ownSeats();
+      const next = new Map(), agents = [], own = ownSeats(), conns = ownConnections();
       // ownNames (About 'On a network: <network>, as <listed name>'): each folded own seat's listed name, the
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
-      const ownNames = {}, listedNames = new Map();
+      const ownNames = {}, ownConnectionNames = {}, listedNames = new Map();
       for (const s of list) {
-        const session = typeof s?.session === "string" && SEAT.test(s.session) ? s.session : null;
-        if (session && session.endsWith(`@${b.expectNetwork}`) && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
+        const session = onThisNetwork(s?.session) ? s.session : null;
+        if (session && !listedNames.has(session)) listedNames.set(session, text(s.label, 200) || fallbackName(session));
       }
-      names = listedNames; namesKey = crypto.createHash("sha256").update(key).digest("hex");
+      names = listedNames; namesKey = crypto.createHash("sha256").update(key).digest("hex"); remember(key, list);
       for (const s of list) {
-        const session = typeof s?.session === "string" && SEAT.test(s.session) ? s.session : null;
-        if (session && own.has(session) && !Object.hasOwn(ownNames, session)) ownNames[session] = text(s.label, 200) || fallbackName(session);
+        const session = onThisNetwork(s?.session) ? s.session : null;
+        if (session && ownMember(own, conns, session, s.connection) && !Object.hasOwn(ownNames, session)) {
+          ownNames[session] = text(s.label, 200) || fallbackName(session);
+          // By its binding's connection too, for a seat listed under an address its binding doesn't hold (About finds it by either).
+          const c = memberConnection(s.connection); if (c && conns.has(c)) ownConnectionNames[c] = ownNames[session];
+        }
       }
       for (const s of list) {
-        const session = typeof s?.session === "string" && SEAT.test(s.session) ? s.session : null;
-        if (!session || !session.endsWith(`@${b.expectNetwork}`)) continue;
+        const session = onThisNetwork(s?.session) ? s.session : null;
+        if (!session) continue;
         if (session === b.seat) continue;   // this participant's own seat
-        if (own.has(session)) continue;   // this workspace's own agent (its lead's binding): Studio shows it as local
+        if (ownMember(own, conns, session, s.connection)) continue;   // this workspace's own agent (its binding, by address or connection): Studio shows it as local
         if (s.caveat === STUDIO_CAVEAT) continue;   // another person's Studio: not an agent
         if (agents.length >= AGENTS_MAX) return finish(true);
-        const id = opaque(key, "seat", session); next.set(id, session);
+        const id = memberId(key, s); next.set(id, { session, connection: memberConnection(s.connection) });
         const checked = s.presence?.checkIn?.lastCheckInAt;
-        agents.push({ id, name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
+        agents.push({ id, address: session, ...((m) => (m && !/@/.test(m) ? { place: m } : {}))(text(s?.runsOn?.machine, 80)), name: text(s.label, 200) || fallbackName(session), app: participantField(s, "app"), owner: null,
           checkedInAt: typeof checked === "string" && !Number.isNaN(Date.parse(checked)) ? checked : null,
           connection: CAVEAT_STATES[s.caveat] ?? null,
           // The roster's own words for the seat, verbatim: never parsed into an app, owner or pickup mode.
@@ -272,7 +353,7 @@ export default function createNetwork(cfg, deps = {}) {
         published = new Map(next); publishedAt = seatsAt; publishedKey = crypto.createHash("sha256").update(key).digest("hex");
         // Core's hostedMembersNote (a roster it couldn't read): the list may be missing hosted members, so say so.
         const incomplete = typeof t.team.hostedMembersNote === "string" && t.team.hostedMembersNote ? { membersIncomplete: true } : {};
-        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ...(bounded ? { bounded: true } : {}), ...incomplete };
+        return { network: { name: text(t.team.rig.displayName, 120) || null }, agents, ownNames, ownConnectionNames, ...(bounded ? { bounded: true } : {}), ...incomplete };
       }
     },
 
@@ -287,8 +368,14 @@ export default function createNetwork(cfg, deps = {}) {
       if (!rows) return { requests: [], why: WHY.answer };
       // rig_queue_list is compact on the real hub: body is elided. Read only the selected conversation's newest visible
       // paired items, with one shared method deadline, bounded parallelism and a short bounded cache. No other-party detail is read.
-      const direction = (q) => q?.sourceSession === b.seat && q.destinationSession === seat.session ? "sent"
-        : q?.destinationSession === b.seat && q.sourceSession === seat.session ? "received" : null;
+      // The other side is this agent by the connection the row records (so the conversation keeps its rows across a rename, and a later
+      // holder of its old address never gets them), by its address only when the row records none (it's from before rows carried
+      // connections), which the row then says (addressOnly) when this agent has a connection to match by. This participant's own side is
+      // its own flat seat, which doesn't change.
+      const peer = (session, connection) => { const c = memberConnection(connection); return c ? c === seat.connection : session === seat.session; };
+      const direction = (q) => q?.sourceSession === b.seat && peer(q.destinationSession, q.destinationConnection) ? "sent"
+        : q?.destinationSession === b.seat && peer(q.sourceSession, q.sourceConnection) ? "received" : null;
+      const byAddress = (q) => !!seat.connection && !memberConnection(direction(q) === "sent" ? q.destinationConnection : q.sourceConnection);
       const paired = rows.slice(0, REQUESTS_MAX).filter((q) => direction(q) && typeof q.qitemId === "string" && !hubNotice(q))
         .sort((a, c) => (Date.parse(c.tsUpdated ?? c.tsCreated) || 0) - (Date.parse(a.tsUpdated ?? a.tsCreated) || 0));
       const selected = paired.slice(0, DETAILS_MAX);
@@ -313,6 +400,7 @@ export default function createNetwork(cfg, deps = {}) {
         out.push({ id: opaque(key, "item", q.qitemId), ...(summaryOf(detail?.summary, q.summary, fullText.split("\n")[0], q.displayText) ?? { summary: "" }),
           ...(detail ? { text: message, textLength, textTruncated: message.length < textLength } : details.tried.has(q.qitemId) ? { textUnavailable: true } : { textNotLoaded: true }),
           state: text(q.state, 40), direction: dir, at: typeof q.tsCreated === "string" ? q.tsCreated : null, claimedAt: iso(q.claimedAt), closureReason: reasonOf(q),
+          ...(byAddress(q) ? { addressOnly: true } : {}),
           ...(fullAnswer ? { answer, answerLength: fullAnswer.length, answerTruncated: answer.length < fullAnswer.length } : {}) });
       }
       // 'bounded' means only that the hub LIST was cut (it answered a full REQUESTS_MAX page, so there may be more). Older rows
@@ -330,20 +418,43 @@ export default function createNetwork(cfg, deps = {}) {
       const key = keyOf(); if (!key) return { sent: [], why: WHY.setup };
       const until = Date.now() + budgetMs;
       const t = await team(key, until); if (t.why) return { sent: [], why: t.why };
-      const own = ownSeats(), listed = new Map(), studios = new Set();
-      for (const s of membersOf(t.team)) {
-        const session = typeof s?.session === "string" && SEAT.test(s.session) ? s.session : null;
-        if (!session || !session.endsWith(`@${b.expectNetwork}`)) continue;
-        if (s.caveat === STUDIO_CAVEAT) { studios.add(session); continue; }
-        listed.set(session, { agentId: opaque(key, "seat", session), agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app") });
+      // Recipients by connection (a renamed agent keeps its row's name and id) and, for a row that records none, by address.
+      const own = ownSeats(), conns = ownConnections(), listed = new Map(), listedConnections = new Map(), studios = new Set(), studioConnections = new Set();
+      const members = membersOf(t.team); remember(key, members);
+      for (const s of members) {
+        const session = onThisNetwork(s?.session) ? s.session : null;
+        if (!session) continue;
+        const connection = memberConnection(s.connection);
+        if (s.caveat === STUDIO_CAVEAT) { studios.add(session); if (connection) studioConnections.add(connection); continue; }
+        const who = { agentId: memberId(key, s), agentAddress: session, agentName: text(s.label, 200) || fallbackName(session), agentApp: participantField(s, "app"), connection };
+        listed.set(session, who); if (connection) listedConnections.set(connection, who);
       }
+      // A row that records its recipient's connection is that agent's: listed, or not on the list now (its last known name, no link). It
+      // never falls back to whoever holds the row's address since. Only a row with no connection is matched by its address, and when that
+      // finds an agent the network keys by connection, its name says it was matched by address only.
+      // This workspace's own seat, found by either lookup (its connection is the binding's): the row keeps its name but gets no link,
+      // since resolve() refuses that id and the link would open on "This network agent isn't available here."
+      const linked = (who, shown) => ownMember(own, conns, who.agentAddress, who.connection)
+        ? { agentId: null, agentName: shown.agentName, agentApp: null, ...(shown.addressOnly ? { addressOnly: true } : {}) } : shown;
+      const recipientOf = (q) => {
+        const c = memberConnection(q.destinationConnection);
+        if (c) { const who = listedConnections.get(c); return who ? linked(who, { ...who }) : { agentId: null, agentName: unlistedName(knownName(key, c)), agentApp: null }; }
+        const who = listed.get(q.destinationSession);
+        if (!who) return null;
+        return linked(who, who.connection ? { ...who, agentName: `${who.agentName} (${ADDRESS_ONLY})`, addressOnly: true } : { ...who });
+      };
       const r = await tool(key, "rig_queue_list", { mine: true, all: true, limit: REQUESTS_MAX }, until);
       if (r.refused) return { sent: [], why: words(r) };
       const rows = Array.isArray(r.data) ? r.data : Array.isArray(r.data?.items) ? r.data.items : Array.isArray(r.data?.qitems) ? r.data.qitems : null;
       if (!rows) return { sent: [], why: WHY.answer };
+      // A row to an agent: at an address the roster rule takes, or at an old flat seat from before the address change that records the
+      // agent's connection, which is what it's matched by (its recipient by connection, below).
       const mine = rows.slice(0, REQUESTS_MAX).filter((q) => q?.sourceSession === b.seat && typeof q.qitemId === "string" && !hubNotice(q)
-        && typeof q.destinationSession === "string" && SEAT.test(q.destinationSession) && q.destinationSession.endsWith(`@${b.expectNetwork}`)
-        && q.destinationSession !== b.seat && !own.has(q.destinationSession) && !studios.has(q.destinationSession))
+        && (onThisNetwork(q.destinationSession) || (!!memberConnection(q.destinationConnection) && typeof q.destinationSession === "string" && q.destinationSession.includes("@")))
+        // A request to one of this workspace's own seats at the address its binding holds is left out, as in agents(). One sent to the seat
+        // under an address the binding doesn't hold stays: it's listed without a link (linked(), above).
+        && q.destinationSession !== b.seat && !own.has(q.destinationSession)
+        && !(memberConnection(q.destinationConnection) ? studioConnections.has(q.destinationConnection) : studios.has(q.destinationSession)))
         .sort((a, c) => (Date.parse(c.tsCreated) || 0) - (Date.parse(a.tsCreated) || 0));
       // The 12 newest sent rows get a summary from the same bounded detail read requests() uses (one
       // shared deadline, DETAIL_CONCURRENCY, the shared cache, the id/session checks, only items this seat sent). A summary the list
@@ -352,7 +463,7 @@ export default function createNetwork(cfg, deps = {}) {
       const details = await readDetails(key, selected.filter((q) => !text(q.summary, 200)), until, (item) => item.sourceSession === b.seat);
       let answerBudget = ANSWERS_MAX;
       const sent = mine.map((q) => {
-        const who = listed.get(q.destinationSession) ?? { agentId: null, agentName: fallbackName(q.destinationSession), agentApp: null };
+        const { connection: _c, ...who } = recipientOf(q) ?? { agentId: null, agentName: fallbackName(q.destinationSession), agentApp: null };
         const fullAnswer = answerText(q.resolution), answer = shortenAnswer(fullAnswer, Math.min(ANSWER_MAX, answerBudget));
         answerBudget -= answer.length;
         const detail = details.get(q.qitemId);
@@ -366,6 +477,7 @@ export default function createNetwork(cfg, deps = {}) {
       return { sent, ...(rows.length >= REQUESTS_MAX ? { bounded: true } : {}) };
     },
 
+    // The one send: to the agent an opaque id names (its page's composer).
     async send(agentId, { text: body, about } = {}) {
       if (bad) return { ok: false, why: WHY.setup };
       const key = keyOf(); if (!key) return { ok: false, why: WHY.setup };
@@ -374,7 +486,8 @@ export default function createNetwork(cfg, deps = {}) {
       const until = Date.now() + budgetMs;
       const seat = await resolve(key, agentId, until); if (seat.why) return { ok: false, why: seat.why };
       const qitemId = `qitem-${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}-${crypto.randomBytes(8).toString("hex")}`;
-      const args = { destination: seat.session, body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request,
+      // Sent to the agent's connection when the hub gave one: exactly that agent, never whoever holds its address later.
+      const args = { destination: seat.connection ?? seat.session, body: about ? `${request}\n\nAbout: ${text(about, 300)}` : request,
         summary: text(request.split("\n")[0], 120), qitemId };
       // Three outcomes, never more than the hub said:
       // - written: the answer names THIS qitemId;
@@ -434,13 +547,13 @@ export default function createNetwork(cfg, deps = {}) {
     if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) return { why: WHY.unknownAgent };
     if (!(seats.has(id) && Date.now() - seatsAt < 60_000)) {
       const t = await team(key, until); if (t.why) return { why: t.why };
-      const next = new Map();
-      for (const s of membersOf(t.team)) {
-        if (typeof s?.session === "string" && SEAT.test(s.session) && s.session.endsWith(`@${b.expectNetwork}`) && s.caveat !== STUDIO_CAVEAT) next.set(opaque(key, "seat", s.session), s.session);
+      const next = new Map(), members = membersOf(t.team); remember(key, members);
+      for (const s of members) {
+        if (onThisNetwork(s?.session) && s.caveat !== STUDIO_CAVEAT) next.set(memberId(key, s), { session: s.session, connection: memberConnection(s.connection) });
       }
       seats = next; seatsAt = Date.now();
     }
-    const session = seats.get(id);
-    return session && session !== b.seat && !ownSeats().has(session) ? { session } : { why: WHY.unknownAgent };
+    const m = seats.get(id);
+    return m && m.session !== b.seat && !ownMember(ownSeats(), ownConnections(), m.session, m.connection) ? { session: m.session, connection: m.connection } : { why: WHY.unknownAgent };
   }
 }
