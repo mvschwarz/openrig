@@ -920,3 +920,21 @@ test("this Studio's own seat as the default Advisor: ownDefault names it, though
   const plain = await createNetwork({}, { binding: binding(), fetchImpl: fakeHub({ tools: { rig_team: ok(TEAM) } }).fetchImpl, log: () => {}, ownSeats: () => [LEAD] }).agents();
   assert.equal(plain.ownDefault, undefined);
 });
+
+// One network read, one snapshot of this Studio's own seats (as core.mjs): the host hands the route's bindings read to agents(scope), so
+// an overlapping request that empties the shared values while the hub read is under way can't list this Studio's own seat as a network
+// agent or drop the default Advisor's mark.
+test("agents(scope) lists by the request's own-seat snapshot, not by the shared getter an overlapping refresh emptied mid-read", async () => {
+  const team = { ...TEAM, seats: TEAM.seats.map((s) => (s.session === LEAD ? { ...s, defaultAdvisor: true } : s)) };
+  const shared = [LEAD];
+  const hub = fakeHub({ tools: { rig_team: ok(team) } });
+  // Another request's refresh (its bindings read failed) empties the shared seats while this read waits on the hub.
+  const fetchImpl = async (...a) => { shared.length = 0; return hub.fetchImpl(...a); };
+  const n = createNetwork({}, { binding: binding(), fetchImpl, log: () => {}, ownSeats: () => shared });
+  const r = await n.agents({ ownSeats: [LEAD], ownConnections: [] });
+  assert.ok(!r.agents.some((a) => a.address === LEAD), "its own seat stays this Studio's row");
+  assert.equal(r.ownDefault?.seat, LEAD, "and its mark stays");
+  shared.push(LEAD);
+  const plain = await createNetwork({}, { binding: binding(), fetchImpl, log: () => {}, ownSeats: () => shared }).agents();
+  assert.ok(plain.agents.some((a) => a.address === LEAD), "without a snapshot, as before: the getter's seats at listing time");
+});

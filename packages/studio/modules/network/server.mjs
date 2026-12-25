@@ -163,16 +163,18 @@ export default function createNetwork(cfg, deps = {}) {
   // This workspace's OWN seats on the network (its network bindings' hub seats, which the host reads from the box daemon's
   // GET /api/network/bindings): left out of the network list and not addressable through it, because Studio shows them as local
   // agents. Given by the host per call, so a new or dropped binding takes effect without a restart. Only seats on this network count.
+  const seatSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
   const ownSeats = () => {
     let v; try { v = typeof deps.ownSeats === "function" ? deps.ownSeats() : deps.ownSeats; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).filter(onThisNetwork));
+    return seatSet(v);
   };
   // The same bindings' connections (the host's ownConnections: Core's connectionId, what a binding's work is matched by). The hub may list
   // this workspace's seat under an address the binding doesn't hold (its location named since, an older address form): its connection
   // still says it's this workspace's own, so it's never listed twice.
+  const connectionSet = (/** @type {unknown} */ v) => new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
   const ownConnections = () => {
     let v; try { v = typeof deps.ownConnections === "function" ? deps.ownConnections() : deps.ownConnections; } catch { v = null; }
-    return new Set((Array.isArray(v) ? v : []).map((x) => memberConnection(x)).filter(Boolean));
+    return connectionSet(v);
   };
   /** A listed member is this workspace's own: by its address, or by its connection. */
   const ownMember = (own, conns, session, connection) => own.has(session) || (!!memberConnection(connection) && conns.has(memberConnection(connection)));
@@ -304,12 +306,14 @@ export default function createNetwork(cfg, deps = {}) {
       if (crypto.createHash("sha256").update(key).digest("hex") !== namesKey) return null;
       return names.get(session) ?? null;
     },
-    async agents() {
+    // A request's own snapshot of this workspace's seats (scope: the bindings it read, as core.mjs takes it) wins over the shared getters,
+    // which another request may refresh while this one waits on the hub.
+    async agents(/** @type {{ ownSeats?: unknown, ownConnections?: unknown } | null} */ scope = null) {
       if (bad) return { agents: [], why: WHY.setup };
       const key = keyOf(); if (!key) return { agents: [], why: WHY.setup };
       const t = await team(key, Date.now() + budgetMs); if (t.why) return { agents: [], why: t.why };
       const list = membersOf(t.team);
-      const next = new Map(), agents = [], own = ownSeats(), conns = ownConnections();
+      const next = new Map(), agents = [], own = scope ? seatSet(scope.ownSeats) : ownSeats(), conns = scope ? connectionSet(scope.ownConnections) : ownConnections();
       // ownNames (About 'On a network: <network>, as <listed name>'): each folded own seat's listed name, the
       // same text an agent's name would be. Names only, keyed by the hubSeats the host passed in, so nothing new reaches it. Its own pass
       // over the whole roster, so the AGENTS_MAX cut below never drops one.
