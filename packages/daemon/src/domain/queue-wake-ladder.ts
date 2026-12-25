@@ -489,7 +489,7 @@ function idleRetriedDraftHold(row: HeldRowFacts & { destinationSession: string }
 }
 
 /** #5196: what became of a held row's wake when its seat no longer confirms the hold (folded into a later held message from
- *  the same sender, retired, not on record, or unreadable); null while a wake of it is held there. */
+ *  the same sender, retired, followed by a newer wake, not on record, or unreadable); null while a wake of it is held there. */
 function heldWords(db: Database.Database, row: { qitemId: string; destinationSession: string }): string | null {
   return unheldWakeWords(rowWakeAtSeat(db, row.qitemId, row.destinationSession), row.qitemId, row.destinationSession);
 }

@@ -305,6 +305,52 @@ describe("#5196: a queue wake folded into a later one stays listed while its tas
     }
   });
 
+  it("reads a task's wake by its newest wake at the seat, of any state: a later one delivered, under way, failed or unconfirmed isn't folded", async () => {
+    const { db, outbox, make, hold } = setup();
+    try {
+      const a = await make(), b = await make(), c = await make();
+      hold(a); hold(b); // the same sender's later wake folds a's into itself (#2430)
+      expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "folded", into: `wake-intent-${b}` });
+      const wake = db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+        VALUES (?, 'lead@rig', 'seat-a@rig', 'wake again', ?, ?, ?)`);
+      const later = new Date(Date.now() + 1000).toISOString();
+      // a is woken again at the seat. Whatever that wake's state, it's a's newest there: a's wake isn't the folded one now,
+      // which is also why the held messages' folded list leaves a out.
+      wake.run(`wake-intent-${a}-again`, a, "pending", later);
+      for (const delivery of ["pending", "sending", "delivered", "failed", "indeterminate"] as const) {
+        db.prepare("UPDATE outbox_entries SET delivery_state = ? WHERE outbox_id = ?").run(delivery, `wake-intent-${a}-again`);
+        expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "newest", delivery });
+        expect(rowWakeStillHeld(db, a, "seat-a@rig")).toBe(false);
+        expect(outbox.heldForNode("seat-a", 100).foldedWakes).toBeUndefined();
+      }
+      // A delivery state OpenRig doesn't write can't be read as any of those.
+      db.prepare("UPDATE outbox_entries SET delivery_state = 'bogus' WHERE outbox_id = ?").run(`wake-intent-${a}-again`);
+      expect(rowWakeAtSeat(db, a, "seat-a@rig")).toEqual({ state: "unknown", error: `unrecognised delivery state "bogus"` });
+      // A wake of the task still held at the seat is a hold, whatever came after it.
+      wake.run(`wake-intent-${b}-again`, b, "delivered", later);
+      expect(rowWakeAtSeat(db, b, "seat-a@rig")).toEqual({ state: "held" });
+      expect(rowWakeStillHeld(db, b, "seat-a@rig")).toBe(true);
+      // A task with only a delivered wake on record there has a wake on record.
+      wake.run(`wake-intent-${c}`, c, "delivered", later);
+      expect(rowWakeAtSeat(db, c, "seat-a@rig")).toEqual({ state: "newest", delivery: "delivered" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a task whose newest wake at the seat isn't held or retired is told what that wake did, with no foldedWakes pointer", () => {
+    for (const [delivery, did] of [["pending", "is under way"], ["sending", "is under way"], ["delivered", "was delivered"], ["failed", "failed"],
+      ["indeterminate", "may have been delivered"]] as const) {
+      const at = { state: "newest", delivery } as const;
+      expect(unheldWakeWords(at, "qitem-a", "seat-a@rig")).toBe(`the newest wake for qitem-a at seat-a@rig ${did}, so its hold isn't confirmed `
+        + "and it's treated as unclaimed work (rig queue show qitem-a)");
+      const claimed = unheldWakeWords(at, "qitem-a", "seat-a@rig", true);
+      expect(claimed).toBe(`the newest wake for qitem-a at seat-a@rig ${did}, so its hold isn't confirmed; seat-a@rig keeps its claim on it `
+        + "(rig queue show qitem-a)");
+      expect(claimed).not.toMatch(/unclaimed|folded/);
+    }
+  });
+
   it("a claimed row whose wake isn't held keeps its claim in the words, with no unclaimed wait or foldedWakes pointer", () => {
     for (const at of [{ state: "folded", into: "wake-intent-x" }, { state: "retired" }, { state: "none" }, { state: "unknown", error: "locked" }] as const) {
       const words = unheldWakeWords(at, "qitem-a", "seat-a@rig", true) ?? "";

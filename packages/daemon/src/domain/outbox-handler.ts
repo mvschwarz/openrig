@@ -60,25 +60,36 @@ const coalescibleSender = (sender: string | null | undefined): sender is string 
 
 /** #5196: what became of a queue row's held wakes at a seat. Each wake points at its own row, so one folded into a later held
  *  message from the same sender (#2430) leaves its row with a held result while nothing at the seat names it.
- *  `held`: one of the row's wakes is still retained there, the one state that confirms a hold. `folded`: its newest was
- *  coalesced into the held message `into`. `retired`: retired another way (by hand). `none`: no wake of the row is on record
- *  there. `unknown`: the outbox couldn't be read. Only `held` is custody; the others leave the row's held result unconfirmed. */
-export type RowWakeAtSeat = { state: "held" } | { state: "folded"; into: string } | { state: "retired" } | { state: "none" } | { state: "unknown"; error: string };
+ *  `held`: one of the row's wakes is still retained there, the one state that confirms a hold. Otherwise the row's newest wake
+ *  there, of any state, decides (the rule OutboxHandler.foldedOpenWakes lists by): `folded`: it was coalesced into the held
+ *  message `into`. `retired`: retired another way (by hand). `newest`: it isn't held or retired but `delivery` (delivered,
+ *  under way, failed or unconfirmed), so the row isn't folded either. `none`: no wake of the row is on record there.
+ *  `unknown`: the outbox couldn't be read, or its newest wake there has a delivery state OpenRig doesn't write. Only `held`
+ *  is custody; the others leave the row's held result unconfirmed. */
+export type RowWakeAtSeat = { state: "held" } | { state: "folded"; into: string } | { state: "retired" }
+  | { state: "newest"; delivery: NewestWakeDelivery } | { state: "none" } | { state: "unknown"; error: string };
+type NewestWakeDelivery = Exclude<OutboxDeliveryState, "retained" | "retired">;
+/** What unheldWakeWords says a row's newest wake at its seat did, by its delivery state. */
+const NEWEST_WAKE_WORDS: Record<NewestWakeDelivery, string> = { pending: "is under way", sending: "is under way", delivered: "was delivered",
+  failed: "failed", indeterminate: "may have been delivered" };
 export function rowWakeAtSeat(db: Database.Database, qitemId: string, destinationSession: string): RowWakeAtSeat {
   let rows: Array<{ delivery_state: string; retired_by: string | null; retirement_reason: string | null }>;
   try {
     rows = db.prepare(`SELECT delivery_state, retired_by, retirement_reason FROM outbox_entries
-      WHERE audit_pointer = ? AND destination_session = ? AND substr(outbox_id, 1, ?) IN (?, ?) AND delivery_state IN ('retained', 'retired')
+      WHERE audit_pointer = ? AND destination_session = ? AND substr(outbox_id, 1, ?) IN (?, ?)
       ORDER BY ts_dispatched DESC, rowid DESC`)
       .all(qitemId, destinationSession, ROW_WAKE_PREFIX_LENGTH, WAKE_INTENT_PREFIX, GUARD_NUDGE_PREFIX) as typeof rows;
   } catch (error) { return { state: "unknown", error: readError(error) }; }
   if (rows.some(r => r.delivery_state === "retained")) return { state: "held" };
   const newest = rows[0];
   if (!newest) return { state: "none" };
-  if (newest.retired_by === COALESCE_ACTOR && newest.retirement_reason?.startsWith(COALESCED_INTO)) {
-    return { state: "folded", into: newest.retirement_reason.slice(COALESCED_INTO.length) };
+  if (newest.delivery_state === "retired") {
+    return newest.retired_by === COALESCE_ACTOR && newest.retirement_reason?.startsWith(COALESCED_INTO)
+      ? { state: "folded", into: newest.retirement_reason.slice(COALESCED_INTO.length) } : { state: "retired" };
   }
-  return { state: "retired" };
+  const delivery = newest.delivery_state as NewestWakeDelivery;
+  return Object.hasOwn(NEWEST_WAKE_WORDS, delivery) ? { state: "newest", delivery }
+    : { state: "unknown", error: `unrecognised delivery state ${JSON.stringify(newest.delivery_state).slice(0, 80)}` };
 }
 const readError = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 /** What to tell a reader about a row whose held result `seat` no longer confirms, or null while a wake of it is held there.
@@ -89,6 +100,8 @@ export function unheldWakeWords(at: RowWakeAtSeat, qitemId: string, seat: string
     if (at.state === "folded") return `its wake was folded into ${at.into}, a later held message from the same sender, so nothing held at ${seat} `
       + `names ${qitemId}; ${seat} keeps its claim on it (rig queue show ${qitemId})`;
     if (at.state === "retired") return `its held wake was retired at ${seat}, and ${seat} keeps its claim on ${qitemId} (rig queue show ${qitemId})`;
+    if (at.state === "newest") return `the newest wake for ${qitemId} at ${seat} ${NEWEST_WAKE_WORDS[at.delivery]}, so its hold isn't confirmed; `
+      + `${seat} keeps its claim on it (rig queue show ${qitemId})`;
     if (at.state === "none") return `no held wake for ${qitemId} is on record at ${seat}, so its hold isn't confirmed; ${seat} keeps its claim on it `
       + `(rig queue show ${qitemId})`;
     if (at.state === "unknown") return `whether a wake for ${qitemId} is still held at ${seat} couldn't be read (${at.error}); ${seat} keeps its `
@@ -98,6 +111,8 @@ export function unheldWakeWords(at: RowWakeAtSeat, qitemId: string, seat: string
   if (at.state === "folded") return `its wake was folded into ${at.into}, a later held message from the same sender, so nothing held at ${seat} `
     + `names ${qitemId}; it still waits there unclaimed (rig seat held-messages ${seat} lists it under foldedWakes; rig queue show ${qitemId})`;
   if (at.state === "retired") return `its held wake was retired at ${seat}, and ${qitemId} still waits there unclaimed (rig queue show ${qitemId})`;
+  if (at.state === "newest") return `the newest wake for ${qitemId} at ${seat} ${NEWEST_WAKE_WORDS[at.delivery]}, so its hold isn't confirmed and `
+    + `it's treated as unclaimed work (rig queue show ${qitemId})`;
   if (at.state === "none") return `no held wake for ${qitemId} is on record at ${seat}, so its hold isn't confirmed and it's treated as unclaimed `
     + `work (rig queue show ${qitemId})`;
   if (at.state === "unknown") return `whether a wake for ${qitemId} is still held at ${seat} couldn't be read (${at.error}), so it's treated as `

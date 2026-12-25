@@ -353,7 +353,9 @@ ID and the held message it was folded into, even after that message is read or r
 `--limit` and `--offset` as the held messages; `foldedTotal` and `foldedTruncated` describe it, while `total` and
 `truncated` stay the held messages' own. A list that can't be read is reported in `foldedWakesError`. The task is no
 longer held at the seat, so the stuck sweep treats it as unclaimed work again, and the queue's wait and escalation
-messages say where its wake went, in the past tense. A task whose last wake result reads held only counts as held while
+messages say where its wake went, in the past tense. A task woken again at the seat since goes by its newest wake
+there instead: it isn't listed, and those messages say that wake was delivered, is under way, failed or may have been
+delivered. A task whose last wake result reads held only counts as held while
 its wake is on record as held at the seat: with no such record, or one that can't be read, it stays eligible for the
 stuck sweep, and its wait view says so. Nothing is delivered or replayed because of it. Coalescing is unchanged: quota
 and delivery work as above.

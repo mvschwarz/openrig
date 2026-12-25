@@ -10703,17 +10703,20 @@ export class QueueRepository {
         // An auto-unpark returns a row to pending with its claim kept: such a row keeps its claim, not waits unclaimed.
         const claimed = Boolean((inHand ?? this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as
           { claimed_at: string | null } | undefined)?.claimed_at);
-        const unheld = unheldWakeWords(rowWakeAtSeat(this.db, qitemId, view.owner), qitemId, view.owner, claimed);
+        const wake = rowWakeAtSeat(this.db, qitemId, view.owner);
+        const unheld = unheldWakeWords(wake, qitemId, view.owner, claimed);
+        // A newer wake of the row may have been typed since its hold, so the note doesn't say nothing was.
+        const lead = wake.state === "newest" ? `Held earlier by ${view.owner}'s typing guard` : `Nothing was typed into ${view.owner}`;
         if (unheld && claimed) {
           // #5196: its wake isn't held any more, and the sweep's unclaimed rule skips a claimed row: its stalled-pickup rule
           // is the backstop, on the pickup threshold from the row's last meaningful change, as for work in progress.
           const from = view.lastMeaningfulChange?.at;
           view.nextBackstop = { ...view.nextBackstop, mechanism: "queue-stuck-sweep:pickup (activity checked at detection)",
             dueAt: from ? new Date(Date.parse(from) + resolvePickupThresholdMinutes() * 60_000).toISOString() : null,
-            note: `Nothing was typed into ${view.owner}: ${unheld}.` };
+            note: `${lead}: ${unheld}.` };
         } else if (unheld) {
           // #5196: its wake isn't held any more, so the ordinary backstop above stands; say what became of the wake.
-          view.nextBackstop = { ...view.nextBackstop, note: `Nothing was typed into ${view.owner}: ${unheld}.` };
+          view.nextBackstop = { ...view.nextBackstop, note: `${lead}: ${unheld}.` };
         } else {
           // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a
           // deliberate step.
