@@ -11,6 +11,9 @@ import type { HubDecision, HubSession } from "./hub-client.js";
 export interface DecisionStream { emit(input: StreamEmitInput): unknown }
 
 const PAGE = 200;
+// The most pages one pass reads (10,000 decisions); the next pass goes on from the cursor.
+const MAX_PAGES = 50;
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 // The last decision's time each network was read up to, per stream: a daemon's first pass reads them all, which is safe (each write is
 // idempotent), and the next reads only newer ones.
 const cursors = new WeakMap<DecisionStream, Map<string, string>>();
@@ -23,7 +26,8 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
   let byNetwork = cursors.get(stream);
   if (!byNetwork) cursors.set(stream, byNetwork = new Map());
   let read = 0;
-  for (let since = byNetwork.get(networkId) ?? ""; live();) {
+  for (let since = byNetwork.get(networkId) ?? "", pages = 0; live(); pages++) {
+    if (pages === MAX_PAGES) { log?.(`network decisions from ${networkId}: ${MAX_PAGES} pages read this pass; the rest come next pass`); break; }
     const page: HubDecision[] = await hub.decisions(since || undefined);
     for (const decision of page) {
       // A record that names another network isn't this one's to keep (a hub answers only its own; this holds that).
@@ -46,8 +50,13 @@ export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick
       }
       read++;
     }
-    if (page.length) byNetwork.set(networkId, since = page[page.length - 1]!.at);
+    // The cursor moves only to a later ISO time. A full page that doesn't move it (a hub that ignores since, or answers from the start)
+    // would read the same page forever: stop, and say so once.
+    const last = page.length ? page[page.length - 1]!.at : "";
+    const moved = ISO.test(last) && last > since;
+    if (moved) byNetwork.set(networkId, since = last);
     if (page.length < PAGE) break;
+    if (!moved) { log?.(`network decisions from ${networkId}: the hub's page didn't move past ${since || "the start"}, so reading stopped this pass`); break; }
   }
   return read;
 }

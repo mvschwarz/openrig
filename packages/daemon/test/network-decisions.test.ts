@@ -82,6 +82,30 @@ describe("a network's decisions in this machine's stream", () => {
     expect(lines).toHaveLength(1);
   });
 
+  it("stops when a full page doesn't move past the cursor, and reads at most 50 pages a pass", async () => {
+    const lines: string[] = [];
+    const same = Array.from({ length: 200 }, (_, n) => record(0, { id: `decision-20261225-1000-s${n}` }));
+    let calls = 0;
+    const stuck = { decisions: async () => { calls++; return same; } };
+    expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, stuck, () => true, (l) => lines.push(l))).toBe(400);
+    expect(calls).toBe(2);   // the first page moves the cursor; the second, the same page again, doesn't
+    expect(lines).toEqual([`network decisions from ${NET}: the hub's page didn't move past ${record(0).at}, so reading stopped this pass`]);
+    // A hub with more than 50 full pages, each moving on: 50 pages this pass, then it stops and says so.
+    let page = 0;
+    const endless = { decisions: async () => { page++; return Array.from({ length: 200 }, (_, n) => record(0, { id: `decision-20261225-1000-p${page}-${n}`, at: new Date(Date.UTC(2026, 0, 1) + page * 1000 + n).toISOString() })); } };
+    const other = new StreamStore(db, new EventBus(db)), more: string[] = [];
+    await syncNetworkDecisions(other, { networkId: NET, localSession: "s@r" }, endless, () => true, (l) => more.push(l));
+    expect(page).toBe(50);
+    expect(more).toEqual([`network decisions from ${NET}: 50 pages read this pass; the rest come next pass`]);
+  });
+
+  it("never takes a time that isn't ISO as its cursor", async () => {
+    const hub = hubOf([record(1, { at: "yesterday" })]);
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hub);
+    await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, hub);
+    expect(hub.asked).toEqual([undefined, undefined]);
+  });
+
   it("does nothing without a network id, or with a hub that doesn't offer decisions", async () => {
     expect(await syncNetworkDecisions(stream, { networkId: null, localSession: "s@r" }, hubOf([record(1)]))).toBe(0);
     expect(await syncNetworkDecisions(stream, { networkId: NET, localSession: "s@r" }, {})).toBe(0);
