@@ -128,6 +128,7 @@ export const SCHEDULE_WORDS = Object.freeze({
   unread: "Its reminder couldn't be read just now.",
   handled: (h) => `${h.day} handled in the last day · ${h.forYou} for you`,
   none: "No standing duty here names its reminder yet. A duty on a schedule shows here once its SPEC.md line names its reminder's id.",
+  noneShown: "None of the duties shown here names its reminder yet. A duty on a schedule shows its clock once its SPEC.md line names its reminder's id.",
 });
 /** The service's schedule: each standing duty's clock (its reminder's), then what it handled in the last day. Exported for the tests. */
 export function scheduleHtml(s, now = Date.now()) {
@@ -144,7 +145,7 @@ export function scheduleHtml(s, now = Date.now()) {
   return html`<h3 class="h3s">${SCHEDULE_WORDS.head}</h3>${s.scheduleOn ? html`<p class="sub">${SCHEDULE_WORDS.elsewhere(s.scheduleOn)}</p>`
       : s.scheduleUnread ? html`<p class="sub" role="note">${SCHEDULE_WORDS.specUnread}</p>`
       : duties ? html`${duties.length ? html`<div class="wduties">${duties.map(row)}</div>` : ""}${
-        s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}${!named ? html`<p class="sub">${SCHEDULE_WORDS.none}</p>` : ""}` : ""}${
+        s.dutiesMore ? html`<p class="sub">${SCHEDULE_WORDS.more(s.dutiesMore)}</p>` : ""}${!named ? html`<p class="sub">${s.dutiesMore ? SCHEDULE_WORDS.noneShown : SCHEDULE_WORDS.none}</p>` : ""}` : ""}${
     s.handled ? html`<p class="sub" data-handled>${SCHEDULE_WORDS.handled(s.handled)}</p>` : s.handledUnknown ? html`<p class="sub" role="note">${SCHEDULE_WORDS.handledUnknown}</p>` : ""}`;
 }
 

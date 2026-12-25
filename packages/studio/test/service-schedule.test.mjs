@@ -48,8 +48,11 @@ test("the clock follows Core's own rule: anchored on the last evaluation, on the
   assert.deepEqual([clockOf(scanned, t).every, clockOf(scanned, t).next], ["Hourly", "2026-12-25T12:30:00.000Z"]);
   // The epoch is Core's wake-now marker: due now, not 1970.
   assert.deepEqual([clockOf({ ...retried, lastEvaluationAt: "1970-01-01T00:00:00.000Z" }, t).state, clockOf({ ...retried, lastEvaluationAt: "1970-01-01T00:00:00.000Z" }, t).next], ["on-schedule", new Date(t).toISOString()]);
-  // An active-wake window can skip a send, so no time is promised.
-  assert.deepEqual(clockOf({ ...retried, activeWakeIntervalSeconds: 21_600 }, t), { every: "Daily", next: null, state: "paced", pacedBy: "every 6 hours" });
+  // A wake window shorter than the cadence never skips the next send: a daily reminder with a 6-hour window keeps its normal clock.
+  assert.deepEqual(clockOf({ ...retried, activeWakeIntervalSeconds: 21_600 }, t), { every: "Daily", next: "2026-12-26T09:00:00.000Z", state: "on-schedule" });
+  // A window reaching past the next due time can skip that send, so no time is promised.
+  const hourly = { ...retried, intervalSeconds: 3_600, lastEvaluationAt: "2026-12-25T11:30:00.000Z", lastFireAt: "2026-12-25T11:30:00.000Z" };
+  assert.deepEqual(clockOf({ ...hourly, activeWakeIntervalSeconds: 21_600 }, t), { every: "Hourly", next: null, state: "paced", pacedBy: "every 6 hours" });
 });
 
 test("an underscore inside a duty's name stays; Markdown marks go", () => {

@@ -1,6 +1,7 @@
 // A service's schedule: each standing duty's clock, read from the reminder the running-a-service skill registers for it. The skill writes
 // the reminder's watchdog id beside the duty in the service's SPEC.md ("## Standing duties"); Core serves the job (GET /api/watchdog/<id>:
-// state, intervalSeconds, lastFireAt, registeredAt). Nothing new is recorded: Studio reads what's already there.
+// state, intervalSeconds, scanIntervalSeconds, activeWakeIntervalSeconds, lastEvaluationAt, lastFireAt, registeredAt). Nothing new is
+// recorded: Studio reads what's already there.
 //
 // Light on the daemon: at most MAX_DUTIES jobs per service, read together, each answer kept JOB_TTL. A job that can't be read says so.
 
@@ -49,13 +50,13 @@ export function everyWords(seconds) {
  * last evaluation (a scheduled run keeps its due time there even when delivery came later) plus the cadence, or the registration plus the
  * cadence before the first. A last evaluation at the epoch is Core's "due now". It's late once next is past by more than a grace (10
  * minutes, or 5% of the cadence when that's longer), since a reminder is evaluated on a scan, not to the second. A job with an active-wake
- * window can skip a send inside that window, so its next reminder isn't a time Studio can promise: "paced", with the window.
+ * window skips a send only while the last send is closer than the window (daemon watchdog-policy-engine.ts), so it's "paced", with no
+ * time promised, only when the last send plus the window reaches past next; otherwise its clock is the normal one.
  */
 export function clockOf(job, now = Date.now()) {
   const cadence = job?.scanIntervalSeconds ?? job?.intervalSeconds;
   const every = everyWords(cadence);
   if (job?.state !== "active") return { every, next: null, state: "stopped" };
-  if (job.activeWakeIntervalSeconds != null) return { every, next: null, state: "paced", pacedBy: everyWords(job.activeWakeIntervalSeconds).toLowerCase() };
   const evaluated = job.lastEvaluationAt ? Date.parse(job.lastEvaluationAt) : null;
   if (evaluated === 0) return { every, next: new Date(now).toISOString(), state: "on-schedule" };   // Core's wake-now marker: due now
   const from = evaluated ?? Date.parse(job.registeredAt ?? "");
@@ -63,6 +64,9 @@ export function clockOf(job, now = Date.now()) {
   // A clock whose times or interval can't be read is unknown, never on schedule.
   if (!Number.isFinite(from) || !Number.isFinite(iv) || iv <= 0) return { every, next: null, state: "unknown" };
   const next = from + iv, grace = Math.max(600_000, iv * 0.05);
+  const sent = Date.parse(job.lastFireAt ?? ""), window = Number(job.activeWakeIntervalSeconds) * 1000;
+  if (job.activeWakeIntervalSeconds != null && Number.isFinite(sent) && Number.isFinite(window) && sent + window > next)
+    return { every, next: null, state: "paced", pacedBy: everyWords(job.activeWakeIntervalSeconds).toLowerCase() };
   return now > next + grace ? { every, next: new Date(next).toISOString(), state: "late", lateSince: new Date(next).toISOString() }
     : { every, next: new Date(next).toISOString(), state: "on-schedule" };
 }
