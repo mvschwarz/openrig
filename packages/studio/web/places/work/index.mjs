@@ -27,8 +27,8 @@ import { NWORDS } from "../agents/network-words.mjs";   // the outage line on Se
 import { addressAfter, nameWithAddress } from "../agents/address-view.mjs";   // a network agent's address: after its name, or in its tooltip
 import { markdown } from "../../shell/markdown.mjs";
 import { servicesOverview, servicePage, areaPage, missionsOverview, serviceRows, servicesTable, flagDot } from "./services.mjs";
-import { decisionsMain, decisionPeek } from "./decisions.mjs";
-import { changeMain, changePeek } from "./change.mjs";   // Work › Change: a code result's change, read from a checkout here; and in the drawer   // Work › Decisions; a decision in the one drawer
+import { decisionsMain, decisionPeek } from "./decisions.mjs";   // Work › Decisions; a decision in the one drawer
+import { changeMain, changePeek } from "./change.mjs";   // Work › Change: a code result's change, read from a checkout here; and in the drawer
 import { libraryHome, libraryMission, libraryThread, sessionPeek, followLibrary } from "./library.mjs";   // a person's library: cited lines, Not right?, a session
 import { teachMissions, teachMissionsOpen, TEACH_MISSIONS } from "./teaching.mjs";
 export { TEACH_MISSIONS, teachMissionsOpen } from "./teaching.mjs";

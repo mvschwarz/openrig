@@ -98,12 +98,12 @@ export function codeResultOf(read: FileRead): { codeResult: CodeResult } | { cod
   if (fetch !== undefined && !(isRecord(fetch) && typeof fetch.remote === "string" && fetch.remote.trim() && typeof fetch.ref === "string" && fetch.ref.trim())) {
     return issue("fetch must name a remote and a ref");
   }
+  // A malformed tests record never costs the delivery its evidence: the code result stands without it (as Studio reads it).
   const t = tests === undefined ? null : testsOf(tests);
-  if (t && "why" in t) return issue(t.why);
   return { codeResult: {
     repo: doc.repo, base: doc.base as string, revision: doc.revision as string, paths: (paths as string[] | undefined) ?? [],
     ...(typeof branch === "string" ? { branch } : {}),
     ...(isRecord(fetch) ? { fetch: { remote: fetch.remote as string, ref: fetch.ref as string } } : {}),
-    ...(t ? { tests: t.tests } : {}),
+    ...(t && "tests" in t ? { tests: t.tests } : {}),
   } };
 }

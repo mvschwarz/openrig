@@ -35,14 +35,14 @@ describe("a code result in an item's artifact", () => {
     }
   });
 
-  it("carries the tests the work ran when the manifest records them, and says why a malformed record isn't read", () => {
+  it("carries the tests the work ran when the manifest records them, and keeps the code result without a malformed tests record", () => {
     const tests = { command: "npm test", passed: 480, failed: 1, skipped: 4, failing: ["adds an item"], at: "2026-12-25T06:34:00.000Z" };
     expect(codeResultOf(manifest({ tests }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [], tests } });
     expect(codeResultOf(manifest({ tests: { passed: 3, failed: 0 } }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [], tests: { passed: 3, failed: 0 } } });
     for (const bad of [{ passed: -1, failed: 0 }, { passed: 1.5, failed: 0 }, { passed: "3", failed: 0 }, { failed: 0 }, { passed: 1, failed: 0, failing: "x" },
       { passed: 1, failed: 0, failing: Array(21).fill("x") }, { passed: 1, failed: 0, command: "x".repeat(201) }, "all passed", []]) {
-      const parsed = codeResultOf(manifest({ tests: bad }));
-      expect(parsed && "codeResultIssue" in parsed ? parsed.codeResultIssue : parsed).toMatch(/tests/);
+      // The delivery's evidence stands; only the tests it can't read are left out.
+      expect(codeResultOf(manifest({ tests: bad }))).toEqual({ codeResult: { repo: "/work/app", base: BASE, revision: REVISION, paths: [] } });
     }
   });
 

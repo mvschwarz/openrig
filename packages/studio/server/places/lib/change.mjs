@@ -3,10 +3,11 @@
 //
 // Read-only and bounded:
 //   - Only known folders are looked in: this Studio's Files roots and their top-level folders, and this daemon's seats' launch folders.
-//     A folder is used only when it holds both commits; nothing is fetched, written or checked out.
+//     A folder is used only when it holds both commits; nothing is written or checked out, and with git 2.45 or newer nothing is fetched
+//     either (GIT_NO_LAZY_FETCH keeps a partial clone from fetching a missing object from its promisor remote; older git ignores it).
 //   - git runs with its external diff, text conversion and fsmonitor off, so a repository's own config can't run a program here.
-//   - The diff is read up to CAPS.totalBytes (each file to CAPS.fileBytes, at most CAPS.files files), and says when it was cut.
-//   - Commits never change, so an answer is kept per change (KEEP answers) and a folder found for a revision is remembered.
+//   - The diff is read up to CAPS.totalBytes (each file to CAPS.fileBytes, at most CAPS.files files), and says where it was cut.
+//   - Commits never change, so an answer is kept per change (KEEP answers).
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +25,7 @@ export function git(dir, args, { max = 1 << 20, ms = CAPS.gitMs } = {}) {
     let p;
     try {
       p = spawn("git", ["-C", dir, ...SAFE, ...args], { stdio: ["ignore", "pipe", "ignore"],
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_NOSYSTEM: "1" } });
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_LAZY_FETCH: "1" } });
     } catch { return finish({ ok: false }); }
     const t = setTimeout(() => { p.kill("SIGKILL"); finish({ ok: false, timedOut: true }); }, ms);
     p.stdout.on("data", (b) => {
@@ -52,17 +53,20 @@ export function candidates({ roots = {}, seatDirs = [] } = {}, repo = "", { read
   return name ? [...out.filter((d) => path.basename(d) === name), ...out.filter((d) => path.basename(d) !== name)] : out;
 }
 
-const COMMIT_OK = (dir, rev, run) => run(dir, ["cat-file", "-e", `${rev}^{commit}`], { max: 1024, ms: 3000 }).then((r) => r.ok);
+const commitIn = (dir, rev, run) => run(dir, ["cat-file", "-e", `${rev}^{commit}`], { max: 1024, ms: 3000 });
 
-/** The first folder that holds the commits (base too, when there is one), or null. */
+/** The first folder that holds the commits (base too, when there is one): { dir }, or { dir: null, timedOut } when none does. timedOut says a
+ *  folder couldn't be checked in time, so "it isn't here" isn't known. */
 export async function findCheckout(dirs, { base, revision }, { run = git } = {}) {
+  let timedOut = false;
   for (const d of dirs) {
-    if (!(await COMMIT_OK(d, revision, run))) continue;
-    if (base && !(await COMMIT_OK(d, base, run))) continue;
+    const r = await commitIn(d, revision, run);
+    if (!r.ok) { timedOut ||= r.timedOut === true; continue; }
+    if (base) { const b = await commitIn(d, base, run); if (!b.ok) { timedOut ||= b.timedOut === true; continue; } }
     const top = await run(d, ["rev-parse", "--show-toplevel"], { max: 4096, ms: 3000 });
-    return top.ok && top.out.trim() ? top.out.trim() : d;
+    return { dir: top.ok && top.out.trim() ? top.out.trim() : d };
   }
-  return null;
+  return { dir: null, timedOut };
 }
 
 /** git diff --numstat -z output -> [{ path, from?, added, removed, binary }]. */
@@ -78,18 +82,18 @@ export function parseNumstat(out) {
   return files;
 }
 
-/** A whole diff -> { [path]: { text, cut } }: each file's hunks, cut at fileBytes. */
-export function splitDiff(out, fileBytes = CAPS.fileBytes) {
-  const by = {};
-  for (const chunk of String(out ?? "").split(/^(?=diff --git )/m)) {
-    if (!chunk.startsWith("diff --git ")) continue;
-    const plus = /^\+\+\+ b\/(.*)$/m.exec(chunk)?.[1], head = /^diff --git a\/.* b\/(.*)$/m.exec(chunk)?.[1];
-    const p = plus && plus !== "/dev/null" ? plus : head;
-    if (!p) continue;
+const toLineEnd = (text, max) => { const t = text.slice(0, max), nl = t.lastIndexOf("\n"); return nl >= 0 ? t.slice(0, nl + 1) : ""; };
+/** A whole diff -> [{ text, cut }], one per file in git's order (the same order as --numstat with the same options, so files are matched by
+ *  place, never by parsing a path git may quote). Each file's hunks are cut at fileBytes; when the whole read was cut (totalCut), the last
+ *  file is the one in progress: it's marked cut and trimmed to its last full line. */
+export function splitDiff(out, fileBytes = CAPS.fileBytes, { totalCut = false } = {}) {
+  const chunks = String(out ?? "").split(/^(?=diff --git )/m).filter((c) => c.startsWith("diff --git "));
+  return chunks.map((chunk, i) => {
     const at = chunk.search(/^@@ /m), body = at < 0 ? "" : chunk.slice(at);
-    by[p] = body.length > fileBytes ? { text: body.slice(0, body.lastIndexOf("\n", fileBytes) + 1 || fileBytes), cut: true } : { text: body, cut: false };
-  }
-  return by;
+    const last = totalCut && i === chunks.length - 1;
+    if (body.length > fileBytes) return { text: toLineEnd(body, fileBytes), cut: true };
+    return last ? { text: toLineEnd(body, body.length), cut: true } : { text: body, cut: false };
+  });
 }
 
 // The tests a delivery recorded with its code result (openrig.code-result/v1 tests, written by code-result.mjs --tests-*): found by the
@@ -144,8 +148,8 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   // The diff never changes, so it's kept; the tests are looked up each time, since a delivery may record them after a first look.
   const withTests = (a) => { const t = a.ok ? testsFor(a.change.revision, where?.roots) : null; return t ? { ...a, change: { ...a.change, tests: t } } : a; };
   if (kept.has(target)) return withTests(kept.get(target));
-  const dir = await findCheckout(candidates(where, c.repo, fsx), c, { run });
-  if (!dir) return { ok: false, why: "This change isn't in any folder this Studio reads.", forge: c.href };
+  const found = await findCheckout(candidates(where, c.repo, fsx), c, { run }), dir = found.dir;
+  if (!dir) return { ok: false, why: found.timedOut ? "This change couldn't be read just now." : "This change isn't in any folder this Studio reads.", forge: c.href };
   // A single commit is its own change from its parent; a short id is expanded so the page names the exact commits.
   const full = async (rev) => (await run(dir, ["rev-parse", "--verify", `${rev}^{commit}`], { max: 200, ms: 3000 })).out?.trim() || rev;
   const revision = await full(c.revision);
@@ -153,15 +157,16 @@ export async function readChange(target, where, { run = git, fsx = {} } = {}) {
   const base = c.base ? await full(c.base) : parent?.ok ? parent.out.trim() : null;
   const range = base ? [base, revision] : ["--root", revision];
   const ns = await run(dir, ["diff", "--no-ext-diff", "--no-textconv", "-M", "--numstat", "-z", ...range], { max: 2 << 20 });
-  if (!ns.ok) return { ok: false, why: "This change couldn't be read just now." };
+  if (!ns.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href };
   const all = parseNumstat(ns.out);
   const files = all.slice(0, CAPS.files);
   const d = await run(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U3", ...range], { max: CAPS.totalBytes });
-  if (!d.ok) return { ok: false, why: "This change couldn't be read just now." };
-  const hunks = splitDiff(d.out);
-  const shown = files.map((f) => {
-    const h = f.binary ? null : hunks[f.path];
-    return { ...f, ...(h ? { diff: h.text, ...(h.cut ? { cut: true } : {}) } : f.binary ? {} : { diff: null, ...(d.cut ? { cut: true } : {}) }) };
+  if (!d.ok) return { ok: false, why: "This change couldn't be read just now.", forge: c.href };
+  const hunks = splitDiff(d.out, CAPS.fileBytes, { totalCut: d.cut === true });
+  // A file past where the whole read was cut has no diff, and says it was cut; a binary file never has one.
+  const shown = files.map((f, i) => {
+    const h = f.binary ? null : hunks[i];
+    return { ...f, ...(h ? { diff: h.text, ...(h.cut ? { cut: true } : {}) } : f.binary ? {} : { diff: null, ...(d.cut && i >= hunks.length ? { cut: true } : {}) }) };
   });
   const answer = { ok: true, change: {
     repo: c.host ? `${c.host}/${c.repo}` : c.repo, base, revision, forge: c.href,

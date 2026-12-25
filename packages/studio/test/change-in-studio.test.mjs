@@ -80,13 +80,65 @@ test("a target that isn't a change is refused before git runs", async () => {
   assert.equal(ran, 0);
 });
 
-test("the diff is bounded: a file past its cap and a change past the total are cut and say so", () => {
+test("a file past its own cap is cut at a line end and says so", () => {
   const big = `diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n${"+line\n".repeat(50_000)}`;
-  const one = splitDiff(big, 1000).x;
+  const [one] = splitDiff(big, 1000);
   assert.equal(one.cut, true);
   assert.ok(one.text.length <= 1000);
   assert.ok(one.text.endsWith("\n"), "cut at a line end");
   assert.ok(CAPS.totalBytes >= CAPS.fileBytes && CAPS.files > 0 && CAPS.folders > 0);
+});
+
+test("a change past the total: the file in progress is marked cut at its last full line, and files past it say they were cut", async () => {
+  _resetChanges();
+  const r = repo();
+  const real = (await import("../server/places/lib/change.mjs")).git;
+  // git as it is, except the whole diff, which comes back cut in the middle of the second file's last line.
+  const run = async (dir, args, o) => {
+    if (args[0] !== "diff" || args.includes("--numstat")) return real(dir, args, o);
+    const full = await real(dir, args, { ...o, max: 1 << 20 });
+    const cutAt = full.out.indexOf("+export const list") + 10;
+    return { ok: true, out: full.out.slice(0, cutAt), cut: true };
+  };
+  const a = await readChange(`pantry@${r.base}..${r.revision}`, { roots: { work: r.root } }, { run });
+  assert.equal(a.ok, true, a.why);
+  assert.equal(a.change.cut, true);
+  const files = a.change.files.filter((f) => !f.binary);
+  const inProgress = files.find((f) => f.path === "pantry.mjs");
+  assert.equal(inProgress.cut, true, "the file being read when the total was reached is marked cut");
+  assert.ok(inProgress.diff === "" || inProgress.diff.endsWith("\n"), "never a half line");
+  assert.doesNotMatch(inProgress.diff, /\+export const list/, "the cut line isn't shown");
+  for (const f of files.slice(files.indexOf(inProgress) + 1)) assert.deepEqual([f.diff, f.cut], [null, true], f.path);
+});
+
+test("files are matched to their diff by place, so a path git quotes still shows its lines", () => {
+  const out = 'diff --git "a/caf\\303\\251 menu.md" "b/caf\\303\\251 menu.md"\n--- "a/caf\\303\\251 menu.md"\n+++ "b/caf\\303\\251 menu.md"\n@@ -1 +1 @@\n-tea\n+coffee\n'
+    + "diff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1 @@\n-x\n+y\n";
+  const parts = splitDiff(out);
+  assert.equal(parts.length, 2);
+  assert.match(parts[0].text, /\+coffee/);
+  assert.match(parts[1].text, /\+y/);
+});
+
+test("when it can't tell, it says so and keeps the forge link: a commit check that timed out, a diff that failed", async () => {
+  _resetChanges();
+  const t = `github.com/demo/pantry@${"a".repeat(40)}..${"b".repeat(40)}`;
+  const slow = async () => ({ ok: false, timedOut: true });
+  const a = await readChange(t, { roots: {}, seatDirs: ["/srv/one"] }, { run: slow });
+  assert.equal(a.why, "This change couldn't be read just now.", "never 'isn't in any folder' when a folder couldn't be checked");
+  assert.equal(a.forge, `https://github.com/demo/pantry/compare/${"a".repeat(40)}...${"b".repeat(40)}`);
+  _resetChanges();
+  const diffFails = async (dir, args) => (args[0] === "cat-file" ? { ok: true } : args[0] === "rev-parse" ? { ok: true, out: `${dir}\n` } : { ok: false });
+  const b = await readChange(t, { roots: {}, seatDirs: ["/srv/one"] }, { run: diffFails });
+  assert.deepEqual([b.ok, b.why, !!b.forge], [false, "This change couldn't be read just now.", true]);
+});
+
+test("git runs with lazy fetching off, so a partial clone can't fetch a missing object (git 2.45 and newer honour it)", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../server/places/lib/change.mjs", import.meta.url), "utf8");
+  assert.match(src, /GIT_NO_LAZY_FETCH: "1"/);
+  const { git: run } = await import("../server/places/lib/change.mjs");
+  const late = await run("/", ["--version"], { ms: 0 });
+  assert.equal(late.ok, false, "a git call past its time comes back not ok");
 });
 
 test("numstat: renames, binaries and plain files, NUL-separated", () => {
@@ -115,7 +167,8 @@ test("a folder with only the revision but not the base isn't used", async () => 
     if (args[0] === "rev-parse") return { ok: true, out: `${dir}\n` };
     return { ok: false };
   };
-  assert.equal(await findCheckout(["/a", "/b"], { base: "base", revision: "rev" }, { run }), "/b");
+  assert.deepEqual(await findCheckout(["/a", "/b"], { base: "base", revision: "rev" }, { run }), { dir: "/b" });
+  assert.deepEqual(await findCheckout(["/a"], { base: "base", revision: "rev" }, { run }), { dir: null, timedOut: false });
 });
 
 test("the route answers GET /api/places/change/?target=…, refuses a missing target, and is no other route's", async () => {

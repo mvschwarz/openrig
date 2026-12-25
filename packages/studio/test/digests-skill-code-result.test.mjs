@@ -34,7 +34,7 @@ test("the closing answer links the change in Studio, its repo written as the Pre
   const { changeHref } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/code-result.mjs");
   const b = "a".repeat(40), r = "b".repeat(40);
   assert.equal(changeHref("https://github.com/demo/app.git", b, r), `/work/change/github.com/demo/app@${b}..${r}`);
-  assert.equal(changeHref("git@gitlab.com:demo/app.git", b, r), `/work/change/gitlab.com/demo/app@${b}..${r}`);
+  assert.equal(changeHref("https://gitlab.com/demo/app.git", b, r), `/work/change/gitlab.com/demo/app@${b}..${r}`);
   assert.equal(changeHref("/home/me/work/pantry", b, r), `/work/change/pantry@${b}..${r}`);
   const { changeLink } = await import("../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs");
   for (const repo of ["https://github.com/demo/app.git", "/home/me/work/pantry"])

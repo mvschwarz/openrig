@@ -15,11 +15,12 @@ export const CHANGE_WORDS = Object.freeze({
   fileCut: "The rest of this file's change is cut.",
   binary: "A binary file: no lines to show.",
   noLines: "No line changes (a rename or a mode change).",
+  notShown: "This file's lines couldn't be shown here.",
   renamed: (from) => `from ${from}`,
   tests: "Tests",
   testsLine: (t) => [`${t.passed} passed`, `${t.failed} failed`, ...(t.skipped ? [`${t.skipped} skipped`] : [])].join(", "),
   testsFailing: "Failing:",
-  noTests: "No tests were recorded with this change.",
+  noTests: "Studio found no tests recorded with this change.",
 });
 
 /** The tests recorded with the change (its code result's tests), or a line saying none were. Exported for the tests. */
@@ -89,7 +90,7 @@ export function changeView(c) {
       <h3 class="chg-name"><span class="mono">${f.path}</span>${f.from ? html` <span class="muted">${CHANGE_WORDS.renamed(f.from)}</span>` : nothing}</h3>
       ${f.binary ? html`<p class="muted">${CHANGE_WORDS.binary}</p>`
         : f.diff ? html`<pre class="chg-diff" tabindex="0" aria-label=${`Changes in ${f.path}`}>${diffLines(f.diff).map((l) => html`<span class=${`l ${l.kind}`}>${l.text}\n</span>`)}</pre>`
-        : html`<p class="muted">${f.cut ? CHANGE_WORDS.cut : CHANGE_WORDS.noLines}</p>`}
+        : html`<p class="muted">${f.cut ? CHANGE_WORDS.cut : f.added === 0 && f.removed === 0 ? CHANGE_WORDS.noLines : CHANGE_WORDS.notShown}</p>`}
       ${f.cut && f.diff ? html`<p class="chg-note">${CHANGE_WORDS.fileCut}</p>` : nothing}
     </section>`)}
     ${c.more ? html`<p class="chg-note">${CHANGE_WORDS.more(c.more)}</p>` : nothing}
