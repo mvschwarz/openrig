@@ -438,4 +438,68 @@ describe("a linked computer takes its home's forwarded act for a person the home
     expect(ret!.body).toContain(`Whole reply from ${SAID}, closing the ask`);
     expect(ret!.body).not.toContain(`Whole reply from ${PERSON}`);
   });
+
+  // Each answer keeps the home's words it was given with: one person answering two questions, once through a visitor and once
+  // themselves, is named for each answer as the home reported that one, never with the later answer's words on the earlier.
+  it("one person's two answers in a shared set each keep the home's words they were given with", async () => {
+    const THREE = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] },
+      { id: "where", question: "Where?", options: [{ id: "here", label: "Here" }, { id: "there", label: "There" }] }];
+    const sams = await ask("sam@external", { humanQuestions: THREE });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes",
+      auditNotes: vouch({ operationId: "op-v1", actedBy: "visitor@example.com" }) })).status).toBe(200);
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "when", optionId: "monday",
+      auditNotes: vouch({ operationId: "op-v2" }) })).status).toBe(200);
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "sam@external", questionId: "where", optionId: "here",
+      auditNotes: { operationId: "op-v3" } }, null)).status).toBe(200);
+    const [reply] = replies(sams.qitemId);
+    expect(reply!.body).toContain(`Who answered: "Ship the draft?": visitor@example.com for ${SAID}; "When?": ${SAID}; "Where?": sam@external`);
+  });
+
+  // Architecture finding: a person registered here answers on the ordinary path, and the home's words are only ever the ones the
+  // admission wrote. Words a request supplies in its own audit notes are never kept or read back as the home's.
+  it("words a request supplies as the home's are never kept, and never name anyone", async () => {
+    expect(addHumanFragment({ entityId: "maya", class: "human", displayName: "maya", address: PERSON,
+      connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "vault://slack/maya", role: "primary", handle: "UMAYA" }],
+      prefs: { deliveryClass: "B" } }, home)).toMatchObject({ ok: true });
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const sams = await ask("sam@external", { humanQuestions: TWO });
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes",
+      auditNotes: vouch({ operationId: "op-c1", vouchedBy: "The board, as the home reported", answered: "when" }) })).status).toBe(200);
+    const notes = db.prepare("SELECT audit_notes_json FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?").all(sams.qitemId, PERSON) as { audit_notes_json: string }[];
+    expect(notes.length).toBeGreaterThan(0);
+    for (const n of notes) expect(JSON.parse(n.audit_notes_json)).not.toHaveProperty("vouchedBy");
+    expect((await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "sam@external", questionId: "when", optionId: "now",
+      auditNotes: { operationId: "op-c2" } }, null)).status).toBe(200);
+    const [reply] = replies(sams.qitemId);
+    expect(reply!.body).toContain(`Who answered: "Ship the draft?": ${PERSON}; "When?": sam@external`);
+    expect(reply!.body).not.toContain("The board");
+  });
+
+  // A partial answer the home's person gave before the ask's first relay keeps the home's words when the journal takes it over.
+  it("a partial answer from the home's person before the first relay keeps the home's words in the completed return", async () => {
+    const TWO = [...SHIP, { id: "when", question: "When?", options: [{ id: "now", label: "Now" }, { id: "monday", label: "Monday" }] }];
+    const relayed = await ask("sam@external", { humanQuestions: TWO });
+    expect((await act({ verb: "answer", qitemId: relayed.qitemId, actorSession: PERSON, questionId: "when", optionId: "monday", auditNotes: vouch({ operationId: "op-p1" }) })).status).toBe(200);
+    repo.writeRelayedAnswer({ qitemId: relayed.qitemId, actorSession: "reviewer@team", relay: { attributedTo: "sam@external", text: "Yes", channel: "meeting", questionId: "ship", optionId: "yes" } });
+    const ret = replies(relayed.qitemId).find((r) => r.tags?.includes("relayed-answer"));
+    expect(ret!.body).toMatch(new RegExp(`Direct answer: .*Monday \\(from ${SAID.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)`));
+    expect(repo.getById(relayed.qitemId)!.relayedAnswers!.directAnswers?.find((a) => a.questionId === "when")).toMatchObject({ by: PERSON, reportedAs: SAID });
+  });
+
+  // The asked person's own reply, marked as from this computer's home with no record of the home vouching for it, closes named that
+  // way too: never as a plain direct reply.
+  it("the asked person's tagged reply with no record of the home's vouch closes named for what's known", async () => {
+    expect(addHumanFragment({ entityId: "pat", class: "human", displayName: "pat", address: "pat@external",
+      connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "vault://slack/pat", role: "primary", handle: "UPAT" }],
+      prefs: { deliveryClass: "B" } }, home)).toMatchObject({ ok: true });
+    const sams = await ask("sam@external");
+    const old = await repo.create({ qitemId: humanAnswerId(sams.qitemId), sourceSession: "sam@external", destinationSession: ASKER, body: "Ship it", summary: "old", nudge: false } as never);
+    db.prepare("UPDATE queue_items SET tags = ?, reply_to = ? WHERE qitem_id = ?").run(JSON.stringify(["human-answer", LINKED_HOME_TAG]), sams.qitemId, old.qitemId);
+    const res = await act({ verb: "answer", qitemId: sams.qitemId, actorSession: "pat@external", decision: "Hold it", auditNotes: { operationId: "op-own" } }, null);
+    expect(res.status, JSON.stringify(res.body)).toBeLessThan(500);
+    const note = last(sams.qitemId).transition_note;
+    expect(note).toContain("sam@external");
+    expect(note).toContain("marked as from this computer's home with no record of the home vouching for it");
+    expect(note).not.toContain("not answered by sam@external");
+  });
 });

@@ -3927,12 +3927,16 @@ export class QueueRepository {
   }
   /** The home's words for this person's admitted answer on this ask (Mission Control's answer record, route linked-home), "" when
    *  the record has none, or null when there's no such record. Only an answer counts: an annotation's notes were the caller's own
-   *  on an older daemon, and the person was admitted only for an answer. */
-  private homeVouchedWords(askId: string, actor: string): string | null {
+   *  on an older daemon, and the person was admitted only for an answer. With a question, only the record of the answer that took
+   *  that question counts (its `answered` note, written once the answer was recorded), so one person's answers each keep their own
+   *  words. The words and the question are only ever OpenRig's: a request's own notes never supply them. */
+  private homeVouchedWords(askId: string, actor: string, questionId?: string): string | null {
     this.hasMissionControlActions ??= !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mission_control_actions'").get();
     if (!this.hasMissionControlActions) return null;
     const row = this.db.prepare(`SELECT json_extract(audit_notes_json, '$.vouchedBy') AS words FROM mission_control_actions WHERE qitem_id = ? AND actor_session = ?
-      AND action_verb = 'answer' AND json_extract(audit_notes_json, '$.route') = 'linked-home' ORDER BY acted_at DESC LIMIT 1`).get(askId, actor) as { words: unknown } | undefined;
+      AND action_verb = 'answer' AND json_extract(audit_notes_json, '$.route') = 'linked-home'
+      ${questionId === undefined ? "" : "AND json_extract(audit_notes_json, '$.answered') = ?"} ORDER BY acted_at DESC LIMIT 1`)
+      .get(...(questionId === undefined ? [askId, actor] : [askId, actor, questionId])) as { words: unknown } | undefined;
     return row ? (typeof row.words === "string" ? row.words : "") : null;
   }
   /** Who gave each recorded answer of an ask, by question: the person whose click or words recorded it last, with the home's words for
@@ -3945,7 +3949,7 @@ export class QueueRepository {
       let questionId: unknown;
       try { questionId = (JSON.parse(note.slice("human-answer-recorded: ".length)) as { questionId?: unknown }).questionId; } catch { continue; }
       if (typeof questionId !== "string") continue;
-      const words = this.homeVouchedWords(askId, t.actorSession);
+      const words = this.homeVouchedWords(askId, t.actorSession, questionId);
       out.set(questionId, { actor: t.actorSession, ...(words ? { vouchedBy: words } : {}) });
     }
     return out;
@@ -4139,7 +4143,10 @@ export class QueueRepository {
             const note = transition.transitionNote ?? "";
             const answer = choices.get(note)
               ?? (transitions.slice(index + 1).some(later => later.transitionNote === note) ? undefined : typedAnswers.get(note));
-            return answer ? [{ ...answer, by: transition.actorSession, at: transition.ts }] : [];
+            if (!answer) return [];
+            // A person the home vouched for keeps the home's words for that answer, as an answer made after the first relay does.
+            const reportedAs = answer.questionId ? this.homeVouchedWords(ask.qitemId, transition.actorSession, answer.questionId) : null;
+            return [{ ...answer, by: transition.actorSession, at: transition.ts, ...(reportedAs ? { reportedAs } : {}) }];
           }) };
         }
         journal = { ...journal, relays: [...journal.relays, { kind: "relayed-answer", by: relay.attributedTo, at,
@@ -7890,6 +7897,8 @@ export class QueueRepository {
     const vouchedFor = vouched ? `${vouched} (${actor})` : actor;
     let transitionNote = vouched !== null && asked === actor ? `direct human reply received from ${vouchedFor}, a person this computer's home vouched for`
       : vouched !== null ? `reply from ${vouchedFor}, a person this computer's home vouched for, on ${asked}'s ask; not answered by ${asked}`
+      // A reply marked as from the home with no record of its vouch is named that way, the asked person's own as well.
+      : unconfirmedHome && asked === actor ? `direct human reply received from ${actor}, marked as from this computer's home with no record of the home vouching for it`
       : asked === actor ? "direct human reply received"
       : unconfirmedHome ? `reply from ${actor}, marked as from this computer's home with no record of the home vouching for it, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser && actor === UNATTRIBUTED_ACTOR

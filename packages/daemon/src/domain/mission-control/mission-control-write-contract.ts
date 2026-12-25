@@ -81,6 +81,10 @@ const shortLine = (v: unknown): string | null => {
 /** "<name> on <home>, as <home> reported", or "<visitor> for <name> on <home>, as …" when an admitted visitor acted for them: the
  *  computer records the home's word, which it can't check itself. */
 export const vouchedWords = (v: HomeVouch): string => `${v.actedBy ? `${v.actedBy} for ${v.name}` : v.name} on ${v.home}, as ${v.home} reported`;
+/** A vouched person's act once its answer is recorded: its audit notes name the question it took, so the home's words for that answer
+ *  are read back for that answer alone (QueueRepository.answerContributors), never another answer by the same person. */
+const answeredQuestion = (input: MissionControlActionInput, questionId: string | undefined): MissionControlActionInput =>
+  input.vouched && questionId ? { ...input, auditNotes: { ...input.auditNotes, answered: questionId } } : input;
 /** The verbs a home person's act may be: what the home's Studio sends: answer, resolve, annotate. Anything else is refused. */
 const LINKED_HOME_VERBS = new Set<MissionControlVerb>(["answer", "resolve", "annotate"]);
 /** A person's address as a home forwards it: <entity>@external, never a seat, a shared channel or the unnamed terminal user. */
@@ -865,6 +869,7 @@ export class MissionControlWriteContract {
             throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`,
               { qitemId: input.qitemId, reason: recorded.reason });
           }
+          input = answeredQuestion(input, recorded.questionId);
           const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
           return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
@@ -891,6 +896,7 @@ export class MissionControlWriteContract {
       }
       // An already-complete set (an interrupted return) comes back without a write.
       wrote = JSON.stringify(recorded.answers) !== JSON.stringify(ask.humanAnswers ?? {});
+      input = answeredQuestion(input, recorded.questionId);
       const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
       if (!recorded.complete) {
         return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
@@ -1048,6 +1054,7 @@ export class MissionControlWriteContract {
             throw (now && this.alreadyAnswered(now)) ?? new MissionControlWriteContractError("answer_not_recorded",
               `The answer wasn't recorded: ${recorded.reason}.`, { qitemId: input.qitemId, reason: recorded.reason });
           }
+          input = answeredQuestion(input, recorded.questionId);
           if (!recorded.complete) {
             const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
             return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, { outcome: "recorded",
@@ -1357,6 +1364,12 @@ export class MissionControlWriteContract {
    * member's request is admitted again by its room as it is now (admitMember), whatever its seat's binding is.
    */
   private asActor(input: MissionControlActionInput, asked: string | null, item: QueueItem): { input: MissionControlActionInput; note: string } {
+    // The home's words for a person, and the question an answer of theirs took, are OpenRig's own notes: the admission below writes
+    // the words, and the answer path writes the question once it's recorded. A request's own notes never supply either.
+    if (input.auditNotes && ("vouchedBy" in input.auditNotes || "answered" in input.auditNotes)) {
+      const { vouchedBy: _words, answered: _question, ...own } = input.auditNotes;
+      input = { ...input, auditNotes: own };
+    }
     if (input.auditNotes?.route === NETWORK_MEMBER_ROUTE) this.admitMember(input, item);
     // A person this computer's home vouches for acts as themselves, named as the home names them, with no local person record.
     if (input.auditNotes?.route === LINKED_HOME_ROUTE) {
