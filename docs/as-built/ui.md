@@ -19,7 +19,9 @@ last-updated: 2026-10-08
 
 This single-file UI monolith was split into a folder of independently-loadable,
 frontmatter-tagged thematic modules (slice-08, `context-architecture-v1`). The
-canonical as-built description of the shipped operator UI now lives in `ui/`.
+canonical as-built description of the classic UI (`packages/ui`, served under
+`/classic/` since 0.8.0, while Studio is the main UI; see
+`docs/reference/classic-ui-migration.md`) now lives in `ui/`.
 This stub is a forwarding pointer so old references still resolve.
 
 **Start here:**
