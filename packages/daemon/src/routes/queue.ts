@@ -1817,10 +1817,18 @@ export function queueRoutes(opts: {
         const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A proven local create: a client on this machine that named its seat in the sender header, not a forwarded create
+      // (the cross-host tag) or one whose sender names another host. Read here for the fallback, and below for its sender.
+      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
+      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
+      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
+      const namedHost = transportSenderSession(c)?.split("@")[2];
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
       // The order is a named route, then the work the caller holds, then a fallback the caller asks for: `self`
       // takes its own address when that's an agent's queue address and no person's (a front door's seat, which lists its
-      // items). Anything else leaves the create with no route, as before; the fallback never refuses.
-      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && isRouteAddress(sourceSession)) {
+      // items), and only for a proven local create: a pushed or forwarded create's bare sender could name another team's
+      // same-named seat here. Anything else leaves the create with no route, as before; the fallback never refuses.
+      if (requestedRoute === undefined && !route && body.returnRouteFallback === "self" && provenLocal && isRouteAddress(sourceSession)) {
         let person = true;
         try { person = repo.isHumanDestination(sourceSession); } catch { /* unreadable registry: no fallback */ }
         if (!person) route = { address: sourceSession, basis: "caller" };
@@ -1837,11 +1845,6 @@ export function queueRoutes(opts: {
       // row, so a pull of the same item from the same sender later is matched to it. Anything else is unknown (null): a
       // request marked origin-unknown, whoever relayed it, a forward that reached this machine through a tunnel (it carries
       // the cross-host tag), or a bare body claim.
-      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
-      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
-      // A session naming another host than this one (a create through a loopback tunnel, say) isn't this host's own.
-      const namedHost = transportSenderSession(c)?.split("@")[2];
-      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && !(namedHost && namedHost !== getSelfHostId());
       // A relay that carries origin-unknown provenance without the flag, or claimed provenance (a relay of a relay, where
       // the relay names only the last hop), has no known sender either.
       const carriedProvenance = c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim();

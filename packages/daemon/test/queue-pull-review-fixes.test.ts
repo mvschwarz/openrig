@@ -606,6 +606,27 @@ describe("a pulled create keeps the sender's fallback route, as a pushed one doe
   });
 });
 
+// The create route's fallback (`returnRouteFallback: "self"`, a front door's seat) is for a create this machine's own client
+// sent. A pushed or forwarded create's bare sender would name a seat of this machine with the same name, possibly another
+// team's, so it's created unrouted, as before the fallback.
+describe("the create route's self fallback is only for a proven local create", () => {
+  const create = (extra: Record<string, unknown>, headers: Record<string, string>, env: unknown) => as("host-laptop", () =>
+    laptop.app.request("/api/queue/create", { method: "POST", headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ sourceSession: "claude-app@team", destinationSession: "dev@rig-b", body: "Report back", nudge: false,
+        returnRouteFallback: "self", ...extra }) }, env));
+  const routeOf = async (res: Response) => { const json = await res.json() as { qitemId?: string; returnRoute?: string | null };
+    return laptop.repo.getById(json.qitemId!)?.returnRoute ?? null; };
+  it("a local client naming its seat: the fallback is its own seat", async () => {
+    expect(await routeOf(await create({}, { "X-OpenRig-Session": "claude-app@team" }, LOCAL))).toBe("claude-app@team");
+  });
+  it("a forwarded create (the cross-host tag) with a bare sender: unrouted", async () => {
+    expect(await routeOf(await create({ tags: ["cross-host"] }, { "X-OpenRig-Session": "claude-app@team" }, LOCAL))).toBeNull();
+  });
+  it("a pushed create from another machine with a bare sender: unrouted", async () => {
+    expect(await routeOf(await create({}, { "X-OpenRig-Session": "claude-app@team" }, { incoming: { socket: { remoteAddress: "203.0.113.7" } } }))).toBeNull();
+  });
+});
+
 describe("the accept route's configuration finding says what happened to the item", () => {
   const fromX = (body: string) => {
     const payload = payloadFor({ ...BASE, body, qitemId: "qitem-cf" });
