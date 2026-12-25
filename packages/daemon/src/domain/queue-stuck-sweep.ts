@@ -581,6 +581,16 @@ function custodyVerifiedTargets(db: Database.Database, qitemId: string, targets:
   return verified;
 }
 
+/** A row's history since it was last reopened (a transition to an open state right after a closed one), from history in
+ *  transition order: the current closure's part, for a row that's closed now. Shared by the retirement's custody read and the
+ *  cross-host close that writes the custody note (routes/queue.ts), so both take the same closure as current. */
+export function sinceLastReopen<T extends { state: string }>(rows: readonly T[]): T[] {
+  const closed = (state: string) => isTerminalState(state) || isHandoffKeptState(state);
+  let from = 0;
+  for (let i = 1; i < rows.length; i++) if (!closed(rows[i]!.state) && closed(rows[i - 1]!.state)) from = i;
+  return rows.slice(from);
+}
+
 /** The row's custody notes since its last reopen, from the active and archived history in order (the LIKE above matches
  *  the prefix in any ASCII case, and so does this). */
 function custodyNotesSinceLastReopen(db: Database.Database, qitemId: string): TransitionNoteRow[] {
@@ -592,10 +602,7 @@ function custodyNotesSinceLastReopen(db: Database.Database, qitemId: string): Tr
        ORDER BY transition_id`,
     )
     .all(qitemId, qitemId) as Array<TransitionNoteRow & { state: string }>;
-  const closed = (state: string) => isTerminalState(state) || isHandoffKeptState(state);
-  let from = 0;
-  for (let i = 1; i < rows.length; i++) if (!closed(rows[i]!.state) && closed(rows[i - 1]!.state)) from = i;
-  return rows.slice(from).filter((row) => row.transition_note?.toLowerCase().startsWith(CUSTODY_VERIFIED_PREFIX));
+  return sinceLastReopen(rows).filter((row) => row.transition_note?.toLowerCase().startsWith(CUSTODY_VERIFIED_PREFIX));
 }
 
 /** Default registry view for the proof-at-write arm: the operator's hosts.yaml, read
