@@ -340,10 +340,16 @@ export function takeStartParam() {
   return want;
 }
 /** Whether Sign-ins shows a service's card: every service but Claude and Codex; those two only where the machine's team uses them, or
- *  they're signed in here. @param {any} id @param {any} d */
+ *  they're signed in here, or the card still has something to manage. @param {any} id @param {any} d */
 export const shownProvider = (id, d) => (id !== "claude" && id !== "codex") || used(id, d) || d?.signin?.current?.[id]?.signedIn === true || seatSaysIn(d, id)
   // A seat here waiting on that provider's sign-in: the team uses it, whatever its runtime reads.
-  || (Array.isArray(d?.roster?.agents) && d.roster.agents.some((/** @type {any} */ a) => a?.about?.signinNeeded === id));
+  || (Array.isArray(d?.roster?.agents) && d.roster.agents.some((/** @type {any} */ a) => a?.about?.signinNeeded === id))
+  // Part of the team unread this time: its agents may use either provider, so neither card is judged unused.
+  || (Array.isArray(d?.roster?.unreadRigs) && d.roster.unreadRigs.length > 0)
+  // Saved accounts the Sign in app still reports: their Sign out stays reachable whatever the team uses now.
+  || (Array.isArray(d?.signin?.accounts?.[id]) && d.signin.accounts[id].length > 0)
+  // An attempt the Sign in app accepted and hasn't finished (its code entry, Replace and Cancel stay until it reports an outcome).
+  || ((a) => a?.status === "waiting" || a?.status === "verifying")(latest(d?.signin?.attempts, id));
 /** Whether this machine's agents use the provider (unknown roster: assumed, so nothing is hidden). @param {"claude" | "codex"} p @param {any} d */
 export const used = (p, d) => { const u = providersUsed(d?.roster); return !u || u.includes(p); };
 /** Sign-ins' order: the providers this machine's agents use first, in that order; then an urgent card; then the page's order.
@@ -640,7 +646,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (!unset && !off && !noPy) cards.splice(0, cards.length, ...signinOrder(cards, d));
       // Only the coding providers this machine's team uses: a Claude team never reads "Codex isn't signed in here". One
       // that's signed in anyway still shows, and so does every provider while the team isn't known yet.
-      cards.splice(0, cards.length, ...cards.filter((c) => shownProvider(c.id, d)));
+      // A card whose action result is still on it (a sign-out that didn't finish, and how to finish it) stays until that result is cleared.
+      cards.splice(0, cards.length, ...cards.filter((c) => shownProvider(c.id, d) || !!st.notes[c.id]));
       side.head = headOf(ctx); side.rows = cards.map((c) => ({ id: c.id, name: c.name, state: c.state })); drawSide();
       const notice = off ? html`<div class="or-notice" role="note" data-accounts-off>${W.accountsOff}</div>`
         : noPy ? html`<div class="or-notice" role="note" data-signin-no-python>${W.noPython}</div>`

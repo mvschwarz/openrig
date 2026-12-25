@@ -45,7 +45,7 @@ export const LWORDS = Object.freeze({
   kernelGroup: "Kernel (Manager)",
   /** A team's name for a rig: the kernel's, Core's launch teams by their names (never the spec's rig id: "Starter team", not "starter"), or a
    *  team a person named as it is. @param {string} rig */
-  team: (rig) => (rig === KERNEL_RIG ? "Kernel (Manager)" : LAUNCH_TEAMS[rig] ?? rig),
+  team: (rig) => (rig === KERNEL_RIG ? "Kernel (Manager)" : Object.hasOwn(LAUNCH_TEAMS, rig) ? LAUNCH_TEAMS[rig] : rig),
   /** The kernel members folded off the first view (the Queue worker). @param {string[]} names */
   kernelMore: (names) => `Also in your team: ${names.join(", ")}`,
   kernelTeachSummary: "What are they?",

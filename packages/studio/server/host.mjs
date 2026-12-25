@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { randomUUID, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stripVTControlCharacters as stripVT } from "node:util";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { resolveFileReference } from "./file-reference.mjs";
+import { resolveFileReference, referenceKind } from "./file-reference.mjs";
 import { HOST_ID as MACHINE_ID, machineRootOf } from "./places/machinefiles.mjs";   // a paired machine's id and shared-folder id: one rule
 import { splitRosterName } from "../web/places/agents/names.mjs";
 import { shownAddress } from "../web/places/agents/address.mjs";
@@ -1147,7 +1147,7 @@ export function deliveredBlocks(text, { person = null } = {}) {
 }
 
 /** markNotices' bounds: rows read per conversation read, each read's time, and ids remembered. */
-const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000;
+const NOTICE_READS = 20, NOTICE_READ_MS = 2000, NOTICE_CACHE = 2000, NOTICE_UNMARKED_MS = 60_000;
 export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files = null, network = undefined, places = null, now = Date.now, configFile = null, reloader = null, addHuman: addHumanOpt = null, onRoots = null, fullName: fullNameOpt = null } = {}) {
   // A new lead, customer seat, owner or set of human principals in the config file applies without a restart (configReloader).
   const reloadConfig = reloader ?? configReloader(cfg, configFile, { onRoots });
@@ -2371,25 +2371,41 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
    *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
    *  tags and summary never change), a few at a time, within a budget. */
   const noticeRows = new Map();
-  /** Core's nudge Summary for a row's summary (queue-nudge-text.ts boundSummary: whitespace flattened, cut with "…"), matched to what the
-   *  pane shows. @param {string} shown @param {unknown} summary */
-  const sameSummary = (shown, summary) => {
-    const flat = String(summary ?? "").replace(/\s+/g, " ").trim(), t = String(shown ?? "").trim();
-    return !!t && (t === flat || (t.endsWith("\u2026") && t.length > 1 && flat.startsWith(t.slice(0, -1).trimEnd())));
+  /** Core's nudge Summary for a row's summary, exactly as queue-nudge-text.ts boundSummary writes it: control, format and separator
+   *  characters become spaces, whitespace is flattened, and a summary over 120 code points is cut to 119 with "…". The pane's Summary
+   *  must equal it, so a shortened prefix of a summary Core would send whole never matches. @param {string} shown @param {unknown} summary */
+  const NUDGE_SUMMARY_MAX = 120;
+  const boundSummary = (/** @type {unknown} */ summary) => {
+    const flat = String(summary ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+    const chars = Array.from(flat);
+    return chars.length <= NUDGE_SUMMARY_MAX ? flat : `${chars.slice(0, NUDGE_SUMMARY_MAX - 1).join("").trimEnd()}\u2026`;
   };
+  const sameSummary = (shown, summary) => { const t = String(shown ?? "").trim(); return !!t && t === boundSummary(summary); };
   const markKnown = (messages) => messages.map((m) => {
     const { envelopeFrom, ...rest } = m ?? {};
     const row = typeof m?.qitemId === "string" ? noticeRows.get(m.qitemId) : null;
     return row?.kind && m.from === "other" && m.sender === "OpenRig" && m.handoff && envelopeFrom === "daemon@kernel" && sameSummary(m.text, row.summary) ? { ...rest, notice: row.kind } : rest;
   });
-  const markNotices = async (messages) => {
-    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !noticeRows.has(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
+  /** Reads the rows of the notices among these messages that aren't known yet, into noticeRows. */
+  const fillNotices = async (messages) => {
+    // A notice's row stays known; an unmarked one is read again after a minute (Core lets a row's tags be added later), and a read that
+    // started before the kept one never replaces it.
+    const fresh = (/** @type {string} */ id) => { const k = noticeRows.get(id); return !!k && (!!k.kind || now() - k.at < NOTICE_UNMARKED_MS); };
+    const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !fresh(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
     await Promise.all(ids.map(async (id) => {
-      const r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
-      if (r.status === 200 && r.body) noticeRows.set(id, { kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
-      else if (r.status === 404) noticeRows.set(id, { kind: null, summary: "" });
+      const at = now(), r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.at <= at) { noticeRows.delete(id); noticeRows.set(id, { ...v, at }); } };
+      if (r.status === 200 && r.body) keep({ kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
+      else if (r.status === 404) keep({ kind: null, summary: "" });
     }));
     while (noticeRows.size > NOTICE_CACHE) noticeRows.delete(noticeRows.keys().next().value);
+  };
+  const markNotices = async (messages) => { await fillNotices(messages); return markKnown(messages); };
+  /** The card's latest read marks its notices as the conversation does: their rows are read within what's left of the batch's budget, and
+   *  any read that outlives it finishes for the next one. */
+  const markWithin = async (/** @type {any[]} */ messages, /** @type {number} */ deadline) => {
+    const fill = fillNotices(messages).catch(() => {});
+    try { await within(fill, left(deadline)); } catch { /* over budget: marked as far as known; the read finishes in the background */ }
     return markKnown(messages);
   };
   const chatMessages = (list, labels = null) => (Array.isArray(list) ? list : []).filter((x) => x?.native?.kind !== "context")
@@ -2534,7 +2550,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     // never single-consumer. A removed binding's reads are never served (pruneLate marks or deletes them).
     const done = kept && !kept.invalidated ? (!kept.expired && usable(kept.result) ? kept : kept.prev) : null;
     if (done && done.inc === incOf(key) && done.cursor && done.cursor !== had && now() - done.at < LATE_KEEP_MS)
-      return { ...base, chat: { cursor: done.cursor, changed: true, messages: markKnown(chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP)), unavailable: null } };
+      return { ...base, chat: { cursor: done.cursor, changed: true, messages: await markWithin(chatMessages(done.result.c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     if (kept?.expired && kept.pending) return slow();   // The expired SDK call still owns the binding; a fresh prior snapshot above stays shared.
     // A generation-record read can take over a second, so the
     // meta cursor read above used up the whole batch budget, and the tile returned 'slow' without ever starting its bound read; every batch
@@ -2547,7 +2563,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       const r = await within(entry.flight, left(deadline));
       const { c } = r;
       if (entry.invalidated || entry.inc !== incOf(key) || !usable(r)) return { ...base, chat: { cursor: had ?? null, changed: false, messages: null, unavailable: "unreadable", why: String(c?.why || c?.reason || "This agent's chat couldn't be read completely.").slice(0, 300) } };
-      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: markKnown(chatMessages(c.messages, labels).slice(-LATEST_KEEP)), unavailable: null } };
+      return { ...base, chat: { cursor: entry.cursor ?? null, changed: true, messages: await markWithin(chatMessages(c.messages, labels).slice(-LATEST_KEEP), deadline), unavailable: null } };
     } catch { return slow(); }
   };
   const latestRead = async (viewer, ids, cursors, labels = null) => {
@@ -3936,8 +3952,11 @@ export function filesBridge(cfg, internalPort, fetchImpl = fetch, { timeoutMs = 
     if (v === "roots") return json(res, 200, { roots: Object.keys(cfg.roots).filter((id) => fs.existsSync(cfg.roots[id])).map((id) => ({ id, name: id })), writes: cfg.writes === true });
     if (v === "resolve") {
       if (req.method !== "GET") return json(res, 405, { ok: false });
-      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry: url.searchParams.get("entry") === "1" });
-      return file ? json(res, 200, { file }) : json(res, 404, { ok: false });
+      const entry = url.searchParams.get("entry") === "1";
+      const file = resolveFileReference(cfg.roots, url.searchParams.get("target"), { root, path: rel, entry });
+      // Asked as an entry (a name the page took for a folder), the answer says what it found, so a file with no extension opens as a file.
+      const kind = file && entry ? referenceKind(cfg.roots, file) : null;
+      return file ? json(res, 200, { file: kind ? { ...file, kind } : file }) : json(res, 404, { ok: false });
     }
     // Search one of this machine's own folders by file name. studio-host bounds it (60 hits, about 2 s of walking, saying when it stopped
     // early) and this bridge bounds the wait. Paths come back relative to the folder; another machine's folders aren't searched here.

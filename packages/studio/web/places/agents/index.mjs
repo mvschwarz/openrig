@@ -244,7 +244,7 @@ export function rigGroups(agents, lead) {
 // Pins and unsent drafts are kept per workspace in THIS browser (localStorage), so they survive reload, new tabs and the
 // wall's drawer switches. The tab store (sessionStorage) is still read once, so an older tab's draft or pins aren't lost.
 export const kept = (ctx) => {
-  const k = (key) => `studio:${ctx.workspace || "-"}:agents:${key}`;
+  const k = (key) => `studio:${(ctx.workspaceKey ?? ctx.workspace) || "-"}:agents:${key}`;
   return {
     get(key, d) { try { const v = localStorage.getItem(k(key)); if (v !== null) return JSON.parse(v); } catch { /* storage off: the tab store */ } return ctx.store.get(key, d); },
     set(key, v) { try { if (v === "" || v === null || v === undefined) localStorage.removeItem(k(key)); else localStorage.setItem(k(key), JSON.stringify(v)); } catch { /* storage off */ } ctx.store.set(key, v); },

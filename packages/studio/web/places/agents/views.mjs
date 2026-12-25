@@ -24,7 +24,7 @@ import { kernelNameOf } from "./kernel-team.mjs";
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
-import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines } from "./machines.mjs";
+import { otherMachinesAgents, hereName, addMachineView, hhmm, forgetMachines, parseMachineAgent } from "./machines.mjs";
 import { incomingLinks, forgetSlot } from "./link.mjs";   // a Studio asking to link this machine: its confirm; Forget a linked one
 import { SIGNIN_CHANNEL, SIGNIN_KEY } from "./signin-banner.mjs";   // a sign-in anywhere reads the roster again
 import { networkList, netRowKeeper, noNetwork, pinsOf, kept, distinctNames, HERDR_LABEL, HERDR_TIP, HERDR_APP_TIP, HERDR_DESKTOP_TIP, HERDR_OPENED, HERDR_OPENED_SOME, HERDR_DOWN, herdrFailed } from "./index.mjs";
@@ -435,8 +435,9 @@ function drillRows(model) {
 /** A Hosted box's generic rig (agent-page.mjs HOSTED_RIG, "hosted") is never shown as a name: it reads as its machine's ("General team").
  *  @param {string} rig @param {any} l */
 const rigName = (rig, l) => (rig === HOSTED_RIG && (l?.team || l?.name) ? String(l.team || l.name) : LWORDS.team(rig));
-/** The kernel's Queue worker: part of the person's team, but off the first view (it sorts requests in the background). @param {any} r */
-const isQueueWorker = (r) => r?.rig === KERNEL_RIG && (r?.a?.about?.logicalId === "queue.worker" || kernelNameOf(r?.id) === "Queue worker");
+/** The kernel's Queue worker: part of the person's team, but off the first view (it sorts requests in the background). A paired machine's
+ *  row carries its machine in the id (m:<machine>:<seat>), so the seat is read from it. @param {any} r */
+export const isQueueWorker = (r) => r?.rig === KERNEL_RIG && (r?.a?.about?.logicalId === "queue.worker" || kernelNameOf(parseMachineAgent(r?.id)?.seat ?? r?.id) === "Queue worker");
 /** An added machine's own page (the host's onMachinePage): it adds no location of its own. @param {any} ctx */
 const onMachinePage = (ctx) => typeof ctx?.has === "function" && ctx.has("onMachinePage");
 export function drillTop(/** @type {any} */ model, /** @type {string[]} */ pins, onMachine = false) {

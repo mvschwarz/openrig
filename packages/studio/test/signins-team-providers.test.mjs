@@ -24,3 +24,13 @@ test("a team whose agents run another runtime uses neither Claude nor Codex: no 
   assert.deepEqual(providersUsed({ agents: [{ id: "a@t", app: "gemini-cli", about: { thisMachine: true } }] }), []);
   assert.equal(providersUsed({ agents: [{ id: "a@t", about: { thisMachine: true } }] }), null);
 });
+
+test("a Claude team's Codex card still shows while part of the team is unread, saved accounts remain, or an attempt is open", () => {
+  const d = team("claude-code");
+  assert.equal(shownProvider("codex", { ...d, roster: { ...d.roster, unreadRigs: [{ rig: "other" }] } }), true, "an unread rig may use Codex");
+  assert.equal(shownProvider("codex", { ...d, signin: { current: {}, accounts: { codex: [{ id: "acct-1" }] } } }), true, "saved accounts keep their Sign out");
+  for (const status of ["waiting", "verifying"]) {
+    assert.equal(shownProvider("codex", { ...d, signin: { current: {}, attempts: [{ provider: "codex", status, createdAt: "2026-12-25T10:00:00Z" }] } }), true, status);
+  }
+  assert.equal(shownProvider("codex", { ...d, signin: { current: {}, attempts: [{ provider: "codex", status: "failed", createdAt: "2026-12-25T10:00:00Z" }], accounts: { codex: [] } } }), false, "nothing left to manage");
+});

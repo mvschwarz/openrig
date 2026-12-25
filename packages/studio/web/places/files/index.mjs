@@ -74,7 +74,7 @@ export function sizeWords(n) {
 }
 
 // Pinned folders, per browser and per machine (as the Agents page keeps its pins): [{ root, path }].
-const pinKey = (/** @type {any} */ ctx) => `studio:${ctx?.workspace || "-"}:files:pins`;
+const pinKey = (/** @type {any} */ ctx) => `studio:${(ctx?.workspaceKey ?? ctx?.workspace) || "-"}:files:pins`;
 /** @returns {{ root: string, path: string }[]} */
 export function pinsOf(/** @type {any} */ ctx) {
   try { const v = JSON.parse(globalThis.localStorage?.getItem(pinKey(ctx)) ?? "null"); if (Array.isArray(v)) return v.filter((p) => p && typeof p.root === "string" && typeof p.path === "string"); } catch { /* storage off */ }

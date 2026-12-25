@@ -47,3 +47,33 @@ test("a post (studioLinks): Home's own /home/<date>/… route stays as written; 
   const ws = await markdown("Workstreams: /home/workstreams", { ctx: folderCtx, pathLinks: true, studioLinks: true });
   assert.match(ws, /\/home\/workstreams/, "Home's workstreams route too");
 });
+
+test("a link written with its own words keeps them beside the same path written bare; only the bare one reads by its name", async () => {
+  const out = await markdown("See /home/ana/seed-swap/index.html or [open the preview](/home/ana/seed-swap/index.html)", { ctx, pathLinks: true });
+  assert.match(out, />index\.html in Seed swap<\/a>/, "the bare path reads by its name");
+  assert.match(out, />open the preview<\/a>/, "the written words stay");
+});
+
+test("an extensionless file (a Dockerfile) opens its preview; a folder opens in Files, as the server found them", async () => {
+  const fileCtx = { href: (t) => (t.file ? `/files/${t.file.root}/${t.file.path}` : "#"),
+    api: async (url) => { const q = new URL(url, "http://x").searchParams; const target = q.get("target");
+      if (target === "/home/ana/project/Dockerfile") return { ok: true, file: { root: "project", path: "Dockerfile", kind: "file" } };
+      if (target === "/home/ana/project/site") return q.get("entry") === "1" ? { ok: true, file: { root: "project", path: "site", kind: "folder" } } : { ok: false };
+      return { ok: false }; } };
+  const toFile = (f) => `/peek/${f.root}/${f.path}`;
+  const out = await markdown("Build with /home/ana/project/Dockerfile and serve /home/ana/project/site", { ctx: fileCtx, toFile, pathLinks: true });
+  assert.match(out, /href="\/peek\/project\/Dockerfile"/, "the file's preview");
+  assert.match(out, /href="\/files\/project\/site"/, "the folder in Files");
+});
+
+test("the server says whether a reference is a folder or a file", async () => {
+  const fs = (await import("node:fs")).default, os = (await import("node:os")).default, path = (await import("node:path")).default;
+  const { resolveFileReference, referenceKind } = await import("../server/file-reference.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ref-")); fs.mkdirSync(path.join(dir, "site")); fs.writeFileSync(path.join(dir, "Dockerfile"), "FROM node");
+  try {
+    const roots = { p: dir };
+    assert.equal(referenceKind(roots, resolveFileReference(roots, path.join(dir, "Dockerfile"), { entry: true })), "file");
+    assert.equal(referenceKind(roots, resolveFileReference(roots, path.join(dir, "site"), { entry: true })), "folder");
+    assert.equal(referenceKind(roots, { root: "p", path: "gone" }), null);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

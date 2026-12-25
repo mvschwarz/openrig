@@ -104,6 +104,9 @@ function ctxFor(place, read = S.read ?? cache.reader()) {
     // The team's saved time zone (studio-ui.json owner.timeZone): its daily schedule follows it. null when none was saved.
     get teamZone() { return typeof S.info.teamZone === "string" ? S.info.teamZone : null; },
     get workspace() { return workspaceName(); },
+    // The workspace as configured (a name or a folder path): the stable key for what this browser keeps per workspace (pins, drafts, open
+    // rows). Never shown; the shown name above can change its wording without moving what's kept.
+    get workspaceKey() { return String(S.info.workspace || ""); },
     // What this Studio has set up, from the host's info (network): a place skips a read the Studio can't answer, so nothing 404s.
     has: (k) => S.info?.[k] === true,
     store: {

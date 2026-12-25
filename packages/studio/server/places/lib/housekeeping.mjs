@@ -46,7 +46,7 @@ const NOTICE_LINES = Object.freeze(["OpenRig: your guidance has just changed.", 
 const HUB_ITEM = /^network-hub-item:qitem-netout-[0-9a-z]{8,64}$/;
 const NETWORK_INSTRUCTIONS = /^qitem-network-instructions-[0-9a-f]{16}-[0-9a-f]{8}$/;
 /** The organize-work kit's notices to a seat (its update, install and remove tells), sent through Core's notice path: a row from daemon@kernel
- *  with exactly one of these tags (exact keys, never a prefix). */
+ *  with one of these tags (exact keys, never a prefix) and a summary in OpenRig's notice words. */
 const KIT_TAGS = Object.freeze(["openrig-notice:kit-updated", "openrig-notice:kit-installed", "openrig-notice:kit-removed"]);
 /** Which bookkeeping kinds are OpenRig's notices TO an agent, for the agent's Conversation (index.mjs folds them out of the person's words):
  *  "instructions" for the ones that change what the agent reads (guidance, standing instructions, the kit), "notice" for the rest. */
@@ -71,7 +71,10 @@ export function workBookkeeping(row, who = {}) {
   if (kernel && (tags.some((t) => NOTICE_TAGS.includes(t))
     || (row.destinationSession === "operator-agent@kernel" && NOTICE_LINES.includes(String(row.summary ?? ""))))) return "operator-notice";
   if (kernel && NETWORK_INSTRUCTIONS.test(id) && tags.includes("openrig-notice:network-instructions")) return "network-instructions";
-  if (kernel && tags.some((t) => KIT_TAGS.includes(t))) return "kit-notice";
+  // The kit's tell: its tag AND a summary in OpenRig's own notice words ("OpenRig: Organize my work was updated."). A row's summary is fixed
+  // when it's created and its tags can be added later, so a tag added to an ordinary row never makes it bookkeeping (it stays work in
+  // Latest, the queue counts and a stopped agent's restart card).
+  if (kernel && tags.some((t) => KIT_TAGS.includes(t)) && /^OpenRig: \S/.test(String(row.summary ?? ""))) return "kit-notice";
   if (row.destinationSession === "daemon@kernel" && tags.includes("network-direction:outbound") && tags.some((t) => HUB_ITEM.test(t))
     && tags.some((t) => t.startsWith("network-peer:person:"))) return "relay";
   if (tags.includes("studio-correction") && String(row.summary ?? "").startsWith("Not right: ")) return "correction";

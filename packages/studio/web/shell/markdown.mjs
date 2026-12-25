@@ -141,7 +141,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
       })());
       const found = await cache.get(key);
       if (found === SLOW) cache.delete(key);   // not kept: a later render checks again
-      links.set(href, found === SLOW ? { text: true } : !found && studioPath ? { studio: href } : { file: found });
+      // The file as Files names it (root and path), and what the server found it to be (a folder or a file), kept beside it.
+      links.set(href, found === SLOW ? { text: true } : !found && studioPath ? { studio: href } : { file: found ? { root: found.root, path: found.path } : found, kind: found?.kind });
     }
   }));
   if (signal?.aborted) return "";
@@ -157,8 +158,11 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
     // quiet (Needs you's cards): a reference to nothing here reads as written, with no "(not available)" after it.
     if (!resolved?.file) return quiet || bare.has(String(href)) ? label : unavailable(label);
     // A bare path that names the person's file reads by its name, never the server path ("Pottery site").
-    if (bare.has(String(href))) label = esc(pathLabel(String(href)));
-    let dest = isFolder(href) ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
+    // Only the link made from the bare path, whose words are the path itself: a link written with its own words to the same place keeps them.
+    if (bare.has(String(href)) && (label === String(href) || label === esc(String(href)))) label = esc(pathLabel(String(href)));
+    // A folder opens in Files; a file opens its preview. What the server found decides; a guess from the name only when it didn't say.
+    const folder = resolved.kind === "folder" || resolved.kind === "file" ? resolved.kind === "folder" : isFolder(href);
+    let dest = folder ? ctx.href({ file: resolved.file }) : toFile(resolved.file);
     const anchor = fragmentOf(String(href));
     if (anchor) { const u = new URL(dest, "https://studio.invalid"); u.searchParams.set("anchor", anchor); dest = u.pathname + u.search; }
     return `<a class="lnkin" href="${esc(dest)}">${label}</a>`;
