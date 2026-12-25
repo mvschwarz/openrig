@@ -44,8 +44,10 @@ function setup() {
   vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
   const mcp = { mcpServers: { existing: { command: "never-run-this-fixture" } } };
   // Pre-trust the fixture so ordinary onboarding writes don't obscure MCP isolation.
+  const projects = { [root]: { hasTrustDialogAccepted: true } };
+  if (process.platform === "win32") projects[root.replaceAll("\\", "/")] = projects[root]!;
   const shared = new Map([
-    [path.join(home, ".claude.json"), JSON.stringify({ ...mcp, projects: { [root]: { hasTrustDialogAccepted: true } }, hasCompletedOnboarding: true })],
+    [path.join(home, ".claude.json"), JSON.stringify({ ...mcp, projects, hasCompletedOnboarding: true })],
     [path.join(root, ".mcp.json"), JSON.stringify(mcp) + "\n"],
   ]);
   for (const [file, bytes] of shared) fs.writeFileSync(file, bytes);
