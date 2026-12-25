@@ -281,10 +281,13 @@ export function saysOf(/** @type {any[] | null | undefined} */ messages) {
   // nothing before it in this read (a window that opens mid-turn) has an unknown start, so it stays. Its lines are the agent's own work log ("Batch A is back. I'll load the filing skill…", an organizer at its pool), which the
   // Conversation shows; the card takes them only when one is for the person after all: a question, a link, or a failure.
   const starter = (/** @type {number} */ i) => { for (let j = i - 1; j >= 0; j--) if (ms[j].from !== "agent") return ms[j]; return null; };
+  // After a notice Core marked (m.notice), the Conversation's fold decides: only a reply it folded is upkeep here, so a mixed or meaningful
+  // reply it keeps ("I read the row. Your site is ready; please approve…") stays on the card too.
+  const marked = (/** @type {any} */ m) => !!m?.notice;
   const ownRun = (/** @type {any} */ m, /** @type {number} */ i) => { const s = starter(i); return m.from === "agent" && !!s && (notice(s) || folded.has(s) || (s.from === "other" && s.sender === "OpenRig" && !s.handoff))
-    && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !TOOL_NEWS.test(String(m.text)); };
+    && (!marked(s) || folded.has(m)) && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !TOOL_NEWS.test(String(m.text)); };
   const upkeep = (/** @type {any} */ m, /** @type {number} */ i) => folded.has(m) || notice(m) || isUpkeepLine(m.text) || opening(m, i) || ownRun(m, i)
-    || (m.from === "agent" && notice(ms[i - 1]) && String(m.text).length <= 300 && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !NEWS.test(String(m.text)));
+    || (m.from === "agent" && notice(ms[i - 1]) && (!marked(ms[i - 1]) || folded.has(m)) && String(m.text).length <= 300 && !/\?|\]\(|https?:\/\//.test(String(m.text)) && !NEWS.test(String(m.text)));
   const shown = ms.filter((m, i) => !upkeep(m, i));
   const last = shown.filter((m) => m.from === "agent").at(-1);
   return { says: last ? sayOf(last.text) : "", log: shown.slice(-3).reverse().map((m) => ({ at: String(m.at ?? ""), text: sayOf(m.text) })) };

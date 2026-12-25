@@ -217,3 +217,58 @@ test("a bare 'Done.' after a notice, while the person's ask is waiting, is the a
   assert.deepEqual(shown([me("Deploy it."), agent("Deployed."), notice, agent("Done.")]), ["Deploy it.", "Deployed."]);
   assert.deepEqual(shown([notice, agent("Noted.")]), []);
 });
+
+test("'Nothing needs your attention.' while the person's ask waits is the answer to them: it shows; with no one waiting it folds", () => {
+  const notice = from("OpenRig: your standing instructions for the network Acme (acme)", { notice: "instructions" });
+  const shown = (ms) => foldEntries(ms, keys(ms)).filter((e) => e.m).map((e) => e.m.text);
+  assert.deepEqual(shown([me("Check whether anything needs my attention."), notice, agent("Nothing needs your attention.")]), ["Check whether anything needs my attention.", "Nothing needs your attention."]);
+  assert.deepEqual(shown([notice, agent("Nothing needs your attention.")]), []);
+});
+
+test("a folded notice-only reply doesn't answer the person: a later 'Done.' after another notice still shows while their ask waits", () => {
+  const notice = from("OpenRig: your standing instructions for the network Acme (acme)", { notice: "instructions" });
+  const shown = (ms) => foldEntries(ms, keys(ms)).filter((e) => e.m).map((e) => e.m.text);
+  assert.deepEqual(shown([me("Deploy the site."), notice, agent("I've closed the notice."), notice, agent("Done.")]), ["Deploy the site.", "Done."]);
+  // A real answer before the notice: the later acknowledgement folds, as before.
+  assert.deepEqual(shown([me("Deploy the site."), agent("Deployed."), notice, agent("Done.")]), ["Deploy the site.", "Deployed."]);
+});
+
+test("the card's line keeps a mixed reply after a marked kit notice, as the conversation does; a notice-only reply stays off both", async () => {
+  const { saysOf } = await import("../web/places/agents/locations.mjs");
+  const kit = from("OpenRig: Organize my work was updated.", { notice: "instructions", at: "2026-12-25T10:00:00Z" });
+  const mixed = { ...agent("I read the row. Your pottery site is ready; please approve the import before I publish."), at: "2026-12-25T10:01:00Z" };
+  assert.equal(foldEntries([kit, mixed], ["0", "1"]).length, 2, "the conversation keeps it");
+  const card = saysOf([kit, mixed]);
+  assert.match(card.says, /pottery site is ready/, "the card keeps it too");
+  assert.ok(card.log.some((l) => /pottery site/.test(l.text)));
+  const only = { ...agent("I've closed the notice."), at: "2026-12-25T10:02:00Z" };
+  assert.equal(saysOf([kit, only]).says, "", "a reply the conversation folds stays off the card");
+});
+
+test("two overlapping reads of one notice's row in the same millisecond: the one that started first never replaces the newer answer", async (t) => {
+  const http = (await import("node:http")).default;
+  const { createHost } = await import("../server/host.mjs");
+  const AGENTS = [{ key: "agent-aaa", seat: "advisor@kernel", runtime: "claude-code", available: true, conversation: "c1", state: "running" }];
+  const id = "qitem-kit-overlap-0123456789abcdef", summary = "OpenRig: Organize my work was updated.";
+  const text = `[from daemon@kernel]\nFrom: daemon@kernel\nTo: advisor@kernel\n---\nQueue handoff: ${id} - check your queue. Summary: ${summary}\n---\n↩ Sent by OpenRig itself, not by an agent.`;
+  const chat = { handle: async (req, verb) => (verb === "roster" ? [200, { groups: [{ agents: AGENTS }] }] : verb === "agent-aaa" ? [200, { messages: [{ from: "user", text, at: "2026-12-25T10:00:00Z" }] }] : [403, {}]) };
+  // The first read answers late and unmarked (the tag not yet added); the second answers at once, marked.
+  let n = 0; const release = []; const row = (tags) => new Response(JSON.stringify({ qitemId: id, sourceSession: "daemon@kernel", tags, summary }), { status: 200 });
+  const fetchImpl = async (url) => {
+    if (!/\/api\/queue\//.test(String(url))) return new Response("{}", { status: 404 });
+    const mine = ++n;
+    if (mine === 1) return new Promise((r) => release.push(() => r(row([]))));
+    return row(["openrig-notice:kit-updated"]);
+  };
+  const cfg = { port: 0, daemon: "http://daemon.invalid", bearer: "", workspace: "W", lead: "advisor@kernel", customer: "maya@team", owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [] };
+  const h = await createHost(cfg, { boxChat: chat, fetchImpl, now: () => 1_767_000_000_000 }); const s = http.createServer(h);
+  await new Promise((r) => s.listen(0, "127.0.0.1", r)); t.after(() => s.close()); cfg.port = s.address().port;
+  const get = () => fetch(`http://127.0.0.1:${cfg.port}/api/studio/agents/advisor%40kernel/conversation`).then((r) => r.json());
+  const first = get();
+  while (!release.length) await new Promise((r) => setTimeout(r, 5));
+  const second = await get();
+  assert.equal(second.messages.find((m) => m.from === "other")?.notice, "instructions", "the newer read: marked");
+  release[0](); await first;
+  const after = await get();
+  assert.equal(after.messages.find((m) => m.from === "other")?.notice, "instructions", "the older read didn't replace it");
+});

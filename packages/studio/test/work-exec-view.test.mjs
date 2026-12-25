@@ -95,8 +95,16 @@ test("one slice reads '1 slice'; a slice not in this read is named by its folder
   assert.equal(EXEC_WORDS.nextWords("dependency eligibility unknown"), "");
   assert.equal(EXEC_WORDS.nextWhy("next eligibility unknown"), "");
   assert.equal(EXEC_WORDS.nextWhy("outcomes complete; release decision separate"), "Every slice is done.");
-  const src = (await import("node:fs")).readFileSync(new URL("../web/places/work/plan.mjs", import.meta.url), "utf8");
-  assert.ok(src.includes('return sl ? link(sl) : n.dir ? sliceName(n.dir) : "a slice"; };'), "never n.id (OPR.99.0.1.1)");
+  // Rendered: a slice with work that isn't in this read is named by its folder, never Core's dotted id; one with no folder is "a slice".
+  const ctx = { href: (t) => JSON.stringify(t) };
+  const slices = [{ key: "01-menu", id: "M.1", title: "Menu" }, { key: "03-fonts", id: "M.3", title: "Fonts" }];   // "02-prices" (M.2) isn't here
+  const glanceOf = (execution) => { const h = toHtml(plan.executionHtml({ mission: { id: "m", title: "Menu", project: "p", execution }, slices }, ctx));
+    return h.slice(h.indexOf("wk-xglance"), h.indexOf("</div>", h.indexOf(EXEC_WORDS.now)) + 6).replace(/<[^>]*>/g, " ").replace(/\s+/g, " "); };
+  const x = reduceExecution(ROW);
+  const named = glanceOf(x);
+  assert.match(named, /Prices/i, "by its folder's name"); assert.doesNotMatch(named, /M\.2/, "never the dotted id");
+  const noFolder = glanceOf({ ...x, now: x.now.map((n) => (n.id === "M.2" ? { ...n, dir: undefined } : n)) });
+  assert.match(noFolder, /a slice/); assert.doesNotMatch(noFolder, /M\.2/);
 });
 
 test("a card's After names the slices it comes after, with the id only where the mission has no slice by it", () => {

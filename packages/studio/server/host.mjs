@@ -2373,6 +2373,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
    *  and the page folds it out of the person's words (fold.mjs). A row that can't be read stays as it was. Rows are read once per id (their
    *  tags and summary never change), a few at a time, within a budget. */
   const noticeRows = new Map();
+  let noticeReadSeq = 0;
   /** Core's nudge Summary for a row's summary, exactly as queue-nudge-text.ts boundSummary writes it: control, format and separator
    *  characters become spaces, whitespace is flattened, and a summary over 120 code points is cut to 119 with "…". The pane's Summary
    *  must equal it, so a shortened prefix of a summary Core would send whole never matches. @param {string} shown @param {unknown} summary */
@@ -2395,8 +2396,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const fresh = (/** @type {string} */ id) => { const k = noticeRows.get(id); return !!k && (!!k.kind || now() - k.at < NOTICE_UNMARKED_MS); };
     const ids = [...new Set(messages.filter((m) => m?.from === "other" && m.sender === "OpenRig" && m.handoff && m.envelopeFrom === "daemon@kernel" && typeof m.qitemId === "string" && !fresh(m.qitemId)).map((m) => m.qitemId))].slice(-NOTICE_READS);
     await Promise.all(ids.map(async (id) => {
-      const at = now(), r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
-      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.at <= at) { noticeRows.delete(id); noticeRows.set(id, { ...v, at }); } };
+      const at = now(), seq = ++noticeReadSeq, r = await daemon(`/api/queue/${encodeURIComponent(id)}`, NOTICE_READ_MS);
+      // Ordered by when each read started, by a sequence (two reads in one millisecond still have an order): a read that started before
+      // the kept one never replaces it.
+      const keep = (/** @type {any} */ v) => { const k = noticeRows.get(id); if (!k || k.seq < seq) { noticeRows.delete(id); noticeRows.set(id, { ...v, at, seq }); } };
       if (r.status === 200 && r.body) keep({ kind: conversationNotice(r.body), summary: r.body.summary ?? "" });
       else if (r.status === 404) keep({ kind: null, summary: "" });
     }));
