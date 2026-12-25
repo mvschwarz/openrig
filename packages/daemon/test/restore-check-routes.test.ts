@@ -10,6 +10,7 @@ import { createApp } from "../src/server.js";
 import type { RigRepository } from "../src/domain/rig-repository.js";
 import type { SessionRegistry } from "../src/domain/session-registry.js";
 import type { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { BootstrapRepository } from "../src/domain/bootstrap-repository.js";
 import { createRestoreCheckService } from "../src/routes/restore-check.js";
 import {
   RestoreCheckService,
@@ -355,6 +356,32 @@ profiles:
       expect(spec.evidence).toContain(path.join(sharedDocs, "rigs", "outside-rig", "rig.yaml"));
       expect(body.counts.red).toBe(0);
       expect(body.verdict).toBe("restorable_with_caveats");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([["present", "green"], ["gone", "yellow"]] as const)("checks the spec a rig was launched from when it is %s (#5271)", async (state, status) => {
+    // A shared-docs spec under the same rig name must not stand in for the recorded one.
+    const sharedDocs = path.join(openRigHome, "shared-docs");
+    fs.mkdirSync(path.join(sharedDocs, "rigs", "launched-rig"), { recursive: true });
+    fs.writeFileSync(path.join(sharedDocs, "rigs", "launched-rig", "rig.yaml"), "name: launched-rig\n");
+    vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", sharedDocs);
+    try {
+      const rig = rigRepo.createRig("launched-rig");
+      const source = path.join(openRigHome, "project", "rig.yaml");
+      if (state === "present") {
+        fs.mkdirSync(path.dirname(source));
+        fs.writeFileSync(source, "name: launched-rig\n");
+      }
+      const bootstrapRepo = new BootstrapRepository(db);
+      bootstrapRepo.updateRunStatus(bootstrapRepo.createRun("rig_spec", source).id, "completed", { rigId: rig.id });
+
+      const body = await (await app.request("/api/restore-check?rig=launched-rig&noQueue=true&noHooks=true")).json();
+      const spec = body.checks.find((c: { check: string }) => c.check === "rig.launched-rig.spec-present");
+      expect(spec.status).toBe(status);
+      expect(spec.evidence).toContain(source);
+      expect(spec.evidence).not.toContain(sharedDocs);
     } finally {
       vi.unstubAllEnvs();
     }
