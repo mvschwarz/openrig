@@ -172,15 +172,23 @@ function requesterPrior(tags: readonly string[] | null | undefined): { state: st
  *  so does an owner's own park in between (on another blocker, or on this question again): a park arms a wake, which a
  *  note-only update or a timer's fire never does. The network's own restore of an earlier wait (a later question refused
  *  first) is passed over like its wait. */
-function ownRequesterWaits(queueRepo: QueueRepository, workId: string): Set<string> {
+function ownRequesterWaits(queueRepo: QueueRepository, workId: string, visited: Set<string> = new Set()): Set<string> {
   const ownWaits = new Set<string>();
+  visited.add(workId);
   const transitions = queueRepo.listTransitions(workId);
   while (transitions.at(-1)?.state === "handed-off") transitions.pop();
-  for (const transition of transitions.reverse()) {
+  let i = transitions.length - 1;
+  for (; i >= 0; i--) {
+    const transition = transitions[i]!;
     if (transition.state !== "blocked") break;
     if (transition.transitionNote === REQUESTER_WAIT_NOTE && transition.wake?.kind === "blocker") ownWaits.add(transition.wake.ref);
-    else if (transition.wake?.phase === "armed" && !transition.transitionNote?.startsWith(REQUESTER_REFUSED_NOTE)) break;
+    else if (transition.wake?.phase === "armed" && !transition.transitionNote?.startsWith(REQUESTER_REFUSED_NOTE)) return ownWaits;
   }
+  // The run reaches back to the item's creation by a handoff that kept the work's wait (a carry, the only handoff that
+  // creates an item already parked): the run goes on in the item it was handed from, so a refusal can walk back through
+  // every question that was open across the carry, not only the one the work waited on when it moved.
+  const from = i === 0 && transitions.length > 1 && ownWaits.size > 0 ? queueRepo.getById(workId)?.handedOffFrom : null;
+  if (from && !visited.has(from)) for (const wait of ownRequesterWaits(queueRepo, from, visited)) ownWaits.add(wait);
   return ownWaits;
 }
 

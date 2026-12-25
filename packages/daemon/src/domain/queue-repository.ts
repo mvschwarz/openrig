@@ -10415,7 +10415,9 @@ export class QueueRepository {
     // scheduler reads as due now, moves a millisecond on.
     const due = wake.phase === "fired" ? Math.min(Date.parse(job.lastFireAt ?? new Date().toISOString()), Date.now())
       : nextJobDueAt(job) ?? Date.now();
-    const started = new Date(due - job.intervalSeconds * 1000);
+    // A due time past any date is checked first: one interval back from it can be a date, but the timer's due (that start
+    // plus the interval) can't, and saying it would stop the move.
+    const started = Number.isNaN(new Date(due).getTime()) ? new Date(NaN) : new Date(due - job.intervalSeconds * 1000);
     const startedAt = Number.isNaN(started.getTime()) ? job.lastEvaluationAt ?? job.registeredAt : new Date(started.getTime() || 1).toISOString();
     return { kind: "replace", reason, intervalSeconds: job.intervalSeconds, startedAt };
   }

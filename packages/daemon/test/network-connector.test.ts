@@ -6431,6 +6431,27 @@ describe("network connector", () => {
 
       // Red before: a start counted back to exactly the epoch was stored as the new timer's last run, and the scheduler reads
       // that as due now, so a timer the carry said was due in 2033 was due at once.
+      // A scan cadence whose next run no date can hold, though one interval back from it can: the carry still moves the work,
+      // with the timer counted from the watchdog's last run, never stopping on that out-of-range date.
+      it("work parked with a watchdog whose next run is past any date is carried with a timer counted from its last run", async () => {
+        const { held, oldNode, lab, local } = await heldSeat();
+        const jobs = new WatchdogJobsRepository(db);
+        const interval = 2_000_000_000;
+        const lastRun = "2026-12-24T12:00:00.000Z";
+        const due = 8.64e15 + 1e12; // past the last date JavaScript holds, by half an interval
+        const watchdog = jobs.register({ policy: "periodic-reminder", specYaml: `policy: periodic-reminder\ntarget:\n  session: ${OLD}\nmessage: Check the vendor's answer.\n`,
+          targetSession: OLD, intervalSeconds: interval, scanIntervalSeconds: (due - Date.parse(lastRun)) / 1000, registeredBySession: OLD });
+        jobs.recordEvaluation(watchdog.jobId, lastRun, false);
+        await repo.update({ qitemId: local, actorSession: OLD, state: "blocked", blockedOn: "external:vendor-approval", wakeWatchdogId: watchdog.jobId });
+        relaunchRenamed(lab, oldNode);
+        const carried = await carry(NEW, held.id);
+        expect(carried.status).toBe(200);
+        const [moved] = carried.body.carried.moved as Array<{ from: string; to: string; wake?: string }>;
+        expect(repo.getById(moved!.to)).toMatchObject({ state: "blocked", blockedOn: "external:vendor-approval", destinationSession: NEW });
+        const timer = jobs.getById(repo.getParkWakeStatus(moved!.to)!.ref)!;
+        expect(nextDueAt(timer)).toBe(Date.parse(lastRun) + interval * 1000);
+      });
+
       it("work parked with a watchdog due exactly one of its intervals after the epoch is carried with a timer due when the watchdog was, not at once", async () => {
         const { held, oldNode, lab, local } = await heldSeat();
         const jobs = new WatchdogJobsRepository(db);
@@ -6638,6 +6659,33 @@ describe("network connector", () => {
         await pass(reader.id);
         expect(repo.getById("q-unconfirmed")).toMatchObject({ state: "failed" });
         expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "check-first", destinationSession: NEW });
+      });
+
+      // Two questions to the requester open at once when the work is carried, the earlier refused first: the later one's refusal
+      // walks back through the earlier one, in the history from before the carry, to the item still open.
+      it("work carried while two of its questions to its requester wait unconfirmed, both later refused, earlier first, waits on the item it waited on before them", async () => {
+        const { reader, oldNode, lab } = await validSeat();
+        hub.requesterQuestions = true;
+        const ASKS = "hub-asks-twice";
+        hub.add(ASKS, "Summarize the release notes", `${VALID}@${HOST}`, READER);
+        Object.assign(hub.items.get(ASKS)!, { sourceSession: PEER, sourceConnection: PEER_CONNECTION });
+        expect(await pass(reader.id)).toMatchObject({ taken: 1 });
+        const [work] = runs(ASKS);
+        await repo.create({ qitemId: "check-before", sourceSession: VALID, destinationSession: "dev-helper@lab", body: "Check the numbers first.", nudge: false });
+        await repo.update({ qitemId: work!.qitemId, actorSession: VALID, state: "blocked", blockedOn: "check-before" });
+        hub.refuseCreate = () => new HubError("unavailable", "The hub couldn't be reached: socket hang up");
+        expect((await originateNetworkRequest(deps, bindings.get(reader.id)!, { requesterOf: work!.qitemId, requestId: "q-first", body: "Which audience?" })).state).toBe("unknown");
+        expect((await originateNetworkRequest(deps, bindings.get(reader.id)!, { requesterOf: work!.qitemId, requestId: "q-second", body: "Which format?" })).state).toBe("unknown");
+        expect(repo.getById(work!.qitemId)).toMatchObject({ state: "blocked", blockedOn: "q-second" });
+        hub.refuseCreate = null;
+        relaunchRenamed(lab, oldNode);
+        const successor = (await carry(NEW, reader.id)).body.carried.moved[0]!.to;
+        expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "q-second", destinationSession: NEW });
+        hub.refuseCreate = (input) => (input.requesterOf ? new HubError("refused", "This item already waits on a question to its requester.", "question_open") : null);
+        await pass(reader.id);
+        expect(repo.getById("q-first")).toMatchObject({ state: "failed" });
+        expect(repo.getById("q-second")).toMatchObject({ state: "failed" });
+        expect(repo.getById(successor)).toMatchObject({ state: "blocked", blockedOn: "check-before", destinationSession: NEW });
       });
 
       // Controlled: the carry runs while the account hasn't answered a list sent for the seat before it was carried, and the
