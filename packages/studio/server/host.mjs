@@ -1236,6 +1236,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && typeof b.destinationSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.destinationSession)
     && typeof b.sourceSession === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(b.sourceSession)
     && typeof b.body === "string" && b.body.length >= 1 && b.body.length <= 4000 && typeof b.summary === "string" && b.summary.length <= 120;
+  // A question asked inside a Needs you card on another machine: that same Ask row with one card:<the card's row id> tag last
+  // (machineask.mjs cardTag), so the card's thread is these rows. Everything before that tag is held to studioAsk unchanged.
+  const CARD_TAG = /^card:[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/;
+  const studioCardAsk = (p, b) => !!b && typeof b === "object" && Array.isArray(b.tags) && b.tags.length >= 2
+    && typeof b.tags[b.tags.length - 1] === "string" && CARD_TAG.test(b.tags[b.tags.length - 1]) && studioAsk(p, { ...b, tags: b.tags.slice(0, -1) });
   // "Not right?" on a line in a person's library (places/library.mjs checks the line against the library's own files, and finds the
   // Operator through Core's catalog first): one queue row to that Operator, in exactly this shape: tag studio-correction with only the
   // line's project, mission and slice tags beside it, routine, a summary that starts "Not right: ", and no other field.
@@ -1317,7 +1322,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     && b.summary.length <= (personNotice(b.peer) ? OWNER_NOTICE_SUMMARY_MAX : 120);
   const daemonPost = async (p, body, timeoutMs = 15000) => {
     const talk = studioTalk(p, body), decide = linkDecide(p, body);
-    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
+    if (!DAEMON_WRITES.has(p) && !DECISION_WRITE.test(p) && !decisionNotice(p, body) && !studioAsk(p, body) && !studioCardAsk(p, body) && !studioCorrection(p, body) && !talk && !linkStart(p, body) && !linkAttempt(p, body) && !decide && !linkForget(p, body) && !linkFeed(p, body) && !linkAccept(p, body) && !networkRequest(p, body)) return { status: 403, body: { error: "not a write this machine makes" } };
     const bearer = p.startsWith("/api/terminal/") || talk ? (cfg.terminalBearer || cfg.bearer) : cfg.bearer;
     const sent = talk ? { host: body.host, session: body.session, text: body.text, readsBack: true } : decide ? { request: body.request, decision: body.decision } : body;
     const session = talk ? body.author : decide ? body.author : undefined;

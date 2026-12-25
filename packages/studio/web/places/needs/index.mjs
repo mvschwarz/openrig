@@ -22,6 +22,7 @@ import { addressAfter } from "../agents/address-view.mjs";   // the asker's netw
 import { icon } from "../../kit/icons.mjs";
 import { pairedMachines, hasPaired } from "../../shell/paired.mjs";
 import { seatWorkHref } from "../work/fleet.mjs";
+import { remoteAskeeOf, cardThreadUrl, cardAskUrl, rowsOfLines, threadWhy, peekWhy, askOutcome } from "./card-thread.mjs";   // a card on another machine
 import { NWORDS, KINDS, kindOf, kindKey, isNew, passes, facets, sortItems, activeFilters, fewToFilter, findRef, searchHit, anyPriority, liveChips, rowWorthShowing, choseWords, sourceOf, doneAt, unseen, agentName, conversationAnsweredLine, needsPollMs, NEEDS_POLL_MS, NEEDS_IDLE_MS, NEEDS_IDLE_POLL_MS } from "./filters.mjs";
 export { kindOf };
 
@@ -399,8 +400,9 @@ export const threadDelay = (th, now = Date.now()) => { const age = now - (th?.si
 // Ask goes through the lead).
 export const ownerOf = (i) => { if (i?.machine) return null; const from = i?.asker ?? i?.from; return i?.assignee?.kind === "agent" ? i.assignee : from?.kind === "agent" ? from : null; };
 // Who Ask talks to in the card: home's owning agent, else this Studio's lead, who can answer
-// or pull in whoever knows. Another machine's card keeps the route (through the lead's conversation), so it gets no in-card thread.
-export const askeeOf = (i, lead) => i?.machine ? null : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: lead.split("@")[0], address: lead } : null);
+// or pull in whoever knows. A card on another machine is asked there, inside the card too: its owner on that machine, through an Ask row
+// tagged with the card (card-thread.mjs), so another machine's cards get the same in-card thread.
+export const askeeOf = (i, lead) => i?.machine ? remoteAskeeOf(i) : ownerOf(i) ?? (typeof lead === "string" && /^[^\s@]{1,120}@[^\s@]{1,120}$/.test(lead) ? { kind: "agent", name: lead.split("@")[0], address: lead } : null);
 export function threadOf(messages, item) {
   const list = Array.isArray(messages) ? messages : [];
   // There's no correlated reply, so an agent's message belongs to the question just before it: once we ask the same agent about another
@@ -418,23 +420,34 @@ const clock = (at) => { const d = new Date(at); return Number.isFinite(d.getTime
 function threadHtml(i, th, o, ctx, draft, activity = null) {
   const row = (m) => (m.from === "me"
     ? html`<div class="tmsg me"><span class="tl">You${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.text}</div></div>`
-    : html`<div class="tmsg"><span class="tl"><b>${o.name}</b>${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.html ? (typeof m.html === "string" ? trusted(m.html) : m.html) : m.text}</div></div>`);
-  const msgs = th.msgs ?? null, last = msgs?.at(-1), waitingOn = last?.from === "me", answered = last?.from === "agent";
+    // A teammate's question (a card on another machine: everyone's questions about it), by name; a note says what happened to a question
+    // with no answer, and one closed without an answer offers it again.
+    : m.from === "person" ? html`<div class="tmsg me"><span class="tl">${m.by}${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.text}</div></div>`
+    : m.from === "note" ? html`<p class="muted tnote" role="status">${m.text}${m.again ? html` <button class="or-link" type="button" data-tagain=${keyOf(i)} data-q=${m.q ?? ""}>Ask again?</button>` : nothing}</p>`
+    : html`<div class="tmsg"><span class="tl"><b>${m.by ?? o.name}</b>${m.at ? ` · ${clock(m.at)}` : ""}</span><div class="tx">${m.html ? (typeof m.html === "string" ? trusted(m.html) : m.html) : m.text}</div></div>`);
+  const msgs = th.msgs ?? null, last = msgs?.at(-1), waitingOn = last?.from === "me" || last?.from === "person" || last?.waiting === true, answered = last?.from === "agent";
   const box = th.canSend !== false && (!answered || th.follow === true);
   return html`<div class="thread" role="group" aria-label=${`Your questions for ${o.name} about this`}>${
     th.why ? html`<p class="muted">${th.why}</p>` : msgs === null ? trusted(waiting(`Loading your conversation with ${o.name}…`)) : msgs.map(row)}${
+    // A read that failed after a good one: what was read stays, with why it couldn't be read again underneath.
+    th.stale && msgs?.length ? html`<p class="muted" role="status">${th.stale}</p>` : nothing}${
     // The question was delivered, then the agent stopped at a permission prompt,
     // before answering or after an interim line ("The files are under seats/ai-helper…"); the thread said "Waiting…" for ten minutes, or
     // showed the interim line as the answer. The roster Needs you already reads each poll says so (activity needs-input / working).
     !th.status && (waitingOn || answered) && activity === "needs-input" ? html`<p class="warn" role="status">${o.name} is waiting on a choice in its terminal and can't carry on until you answer it there. Your question is still with it. <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a></p>`
     : !th.status && answered && activity === "working" ? html`<p class="muted" role="status">${o.name} is still working on it…</p>`
     : waitingOn && !th.status ? (th.idle ? html`<p class="muted" role="status">Still waiting. <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button></p>`
-      : html`<p class="muted" role="status">Waiting for ${o.name} to answer…</p>`) : nothing}${
+      : html`<p class="muted" role="status">Waiting for ${last?.who ?? o.name} to answer…</p>`) : nothing}${
     box ? html`<label class="own"><span class="vh">Your question for ${o.name}</span><textarea rows="2" data-keep=${keyOf(i)} data-tq=${keyOf(i)} maxlength="3800" placeholder=${`Ask ${o.name}…`} .value=${live(draft)}></textarea></label>` : nothing}<div class="row">${
-    box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>`
+    box ? html`<button class="btn sec sm" type="button" data-tsend=${keyOf(i)} ?disabled=${th.pending === true}>${th.pending ? "Sending…" : "Ask"}</button>${
+        // Not confirmed: the words say Check again shows whether it arrived, so it's here, beside Ask.
+        typeof th.unsure === "string" && !th.pending ? html` <button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}`
       : th.canSend !== false && answered ? html`<button class="or-link" type="button" data-tfollow=${keyOf(i)}>Ask a follow-up</button>` : nothing}${
       // Not while the agent is still working or at a terminal choice: the line above says so, and the thread keeps reading.
-      answered && !box && !["working", "needs-input"].includes(activity ?? "") ? html`<button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}<a class="lnk" href=${ctx.href({ agent: o.address, tab: "conv" })}>Open the conversation →</a></div>${
+      answered && !box && !["working", "needs-input"].includes(activity ?? "") ? html`<button class="or-link" type="button" data-tcheck=${keyOf(i)}>Check again</button>` : nothing}${
+      // A card on another machine: its agent's work there (the thread is kept on those rows), at this card only when that agent holds it;
+      // here, the agent's own conversation.
+      o.machine ? html`<a class="lnk" href=${seatWorkHref(o.machine, o.address, i.assignee?.address === o.address ? i.id : "")}>Open ${o.name}'s work →</a>` : html`<a class="lnk" href=${ctx.href({ agent: o.address, tab: "conv" })}>Open the conversation →</a>`}</div>${
     th.status ? html`<p class=${th.warn ? "warn" : "muted"} role="status">${th.status}${th.term ? html` <a class="lnk" href=${ctx.href({ agent: o.address, tab: "term" })}>Open its terminal →</a>` : nothing}</p>` : nothing}</div>`;
 }
 // The path on the card (the server's walk of the queue's own record; no line when it isn't known).
@@ -853,24 +866,33 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   // A pick that reached the prompt after it ended: said, with its terminal as the way that may still work (never a silent no-op).
   const note = n?.outcome === "ended" ? endedLine(n, ctx)
     : n && n.outcome !== "recorded" ? html`<p class=${n.outcome === "unknown" || n.outcome === "refused" || n.outcome === "unread" ? "warn" : "muted"} role="status">${n.why ?? ""}${n.outcome === "unknown" ? html` <button class="or-link" type="button" data-check=${keyOf(i)}>Check</button>` : nothing}</p>` : nothing;
+  // A refused, unconfirmed or unread answer is said where "Answering in 5 s" was, under the title: after the hold the page shows the card's
+  // top, and a line at the foot of a long card read as if nothing had happened.
+  const atTop = !held && (n?.outcome === "refused" || n?.outcome === "unknown" || n?.outcome === "unread");
+  const topNote = atTop ? note : nothing, bodyNote = atTop ? nothing : note;
+  // Another machine that refused someone here because it doesn't know them: said on its other cards before anyone chooses.
+  const unknownHere = i.machine && !decided && notes.get(`unknownon:${i.machine}`) ? html`<p class="warn" role="status" data-unknown-person>${NWORDS.unknownPerson(i.machineName ?? i.machine)}</p>` : nothing;
   const long = why && isLong(sp ? sp.mainText : why), full = showAll.has(keyOf(i));
   const noNetwork = !!ctx.has && !ctx.has("network");
   // A Studio-in-Core has no `network` module, yet Core serves its agents' conversations, so
   // the thread is offered there too (the owner, else the lead); Ask checks the conversation on click and, where it can't be read, opens the
   // card's note instead, and the card stops calling it Ask. A closed card there keeps no Ask, as before.
   const askee = askeeOf(i, ctx.lead);
-  const owner = noNetwork && (decided || i.open === false || (askee && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
+  // Home's no-conversation note is about home's agent: it never takes Ask from another machine's agent with the same address.
+  const owner = noNetwork && (decided || i.open === false || (askee && !askee.machine && notes.get(`noconv:${askee.address}`))) ? null : askee, th = owner ? notes.get(`thread:${keyOf(i)}`) : null;
   const clipped = long && !full;
   const body = html`<div class="bd">${why ? html`<div class="why${clipped ? " clip" : ""}" data-clip=${clipped ? keyOf(i) : nothing}>${typeof mainHtml === "string" ? trusted(mainHtml) : mainHtml ?? textHtml(sp ? sp.mainText : why)}</div>${
       long ? html`<button class="lnk" type="button" data-full=${keyOf(i)} aria-expanded=${String(full)} style="align-self:flex-start">${full ? "Show less" : "Show all"}</button>` : nothing}${
       sp?.background ? html`<details class="nd-bg" .open=${bgOpen.has(keyOf(i))}><summary data-bg=${keyOf(i)}><span class="bgchev" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5 10.5 8 6 12.5"/></svg></span>Background <span class="sub" style="display:inline">· ${sp.folded.join(", ")}</span></summary><div class="why">${typeof sp.background === "string" ? trusted(sp.background) : sp.background}</div></details>` : nothing}` : nothing}${
     evidenceHtml ? html`<div class="why evidence">${typeof evidenceHtml === "string" ? trusted(evidenceHtml) : evidenceHtml}</div>` : nothing}${
-    pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), notes.get("activity")?.get?.(owner.address) ?? null) : nothing}${
+    pathLine(i.path, true, named)}${mailLine(i)}${th?.open ? threadHtml(i, th, owner, ctx, String(notes.get(`tdraft:${keyOf(i)}`) ?? ""), owner.machine ? null : notes.get("activity")?.get?.(owner.address) ?? null)
+      // A card on another machine whose machine couldn't be read on opening: said, so nobody takes it for a card no one asked about.
+      : owner?.machine && notes.get(`peekwhy:${keyOf(i)}`) ? html`<p class="muted" role="status" data-peek-why>${notes.get(`peekwhy:${keyOf(i)}`)}</p>` : nothing}${
     decided ? html`${i.answeredIn ? conversationAnswerHtml(i, named) : recordedAnswerHtml(i, named)}${resumedHtml(i, ctx, named)}${workAtLink(i)}` : i.inTerminal ? inTerminalHtml(i, ctx) : link ? html`<p class="muted" data-link-request-note>${linkHref ? html`Accept or refuse this link on its own page, which says what the other Studio could then do on this machine. <a class="lnk" href=${linkHref} data-link-request>Open the link request →</a>`
       : `This link request is for ${i.machineName ?? i.machine}. Open ${i.machineName ?? i.machine}'s own Studio to accept or refuse it.`}</p>` : answerable ? html`${opts}${stepsOnly(i) ? nothing : html`<label class="own"><span class="sub">Or answer in your own words</span><textarea rows="1" data-keep=${keyOf(i)} data-own=${keyOf(i)} maxlength="4000" .value=${live(String(notes.get(`own:${keyOf(i)}`) ?? ""))}></textarea></label>`}${
       promptTerminal ? html`<p><a class="lnk" data-answer-there href=${promptTerminal}>${NWORDS.answerThere}</a></p>` : nothing}` : !canAnswer ? html`<p class="muted">${data.answerWhy ?? data.readOnlyWhy ?? "This can't be answered from here right now."}</p>` : i.parked && i.machine ? html`<p class="muted" data-parked-there>${NEXT_WORDS.parkedThere(nameIn(i.assignee, named, whoWords(i.assignee)), i.machineName ?? i.machine)} <a class="lnk" href=${seatWorkHref(i.machine, i.assignee.address, i.id)}>${NEXT_WORDS.parkedOpen}</a></p>`
       : i.parked ? html`<p class="muted" data-park-line>${PARK_WORDS.line(nameIn(i.assignee, named, whoWords(i.assignee)))} <a class="lnk" href=${ctx.href({ agent: i.assignee.address })}>${PARK_WORDS.talk(nameIn(i.assignee, named, whoWords(i.assignee)))}</a></p>` : i.ask?.intent === "update" ? html`<p class="muted">This is an update; it doesn't need an answer.</p>` : html`<p class="muted">This item can't be answered here. Ask ${nameIn(from, named, whoWords(from))} about it instead.</p>`}${
-    note}${
+    unknownHere}${bodyNote}${
     // UX10:17: a decision's answer and question are separate. Ask reveals its note editor; a kept draft stays visible after kind changes.
     // Core takes notes only on OPEN rows; closed cards have neither the editor nor a no-network Ask button.
     !link && !decided && i.open !== false && !i.inTerminal && !promptPick && data.canAnswer === true && data.canWrite !== false
@@ -893,7 +915,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     !link && canAct && canAnswer && !i.inTerminal && !promptPick ? html`<div class="withdraw" data-wd=${keyOf(i)} hidden><label><span class="sub">${withdrawWords(from, named)}</span><input type="text" maxlength="300" data-keep=${keyOf(i)} data-reason=${keyOf(i)}></label><div class="row"><button class="btn sec sm" type="button" data-withdraw=${keyOf(i)}>Decline</button></div></div>` : nothing}${
     // The sender's terminal: another way to answer, below the card's own (it used to sit between the reading and the answers).
     senderHref && !i.inTerminal && !promptTerminal ? html`<p class="muted nd-term" data-sender-terminal><a class="lnk" href=${senderHref}>${NWORDS.senderTerminal(agentName(from, named))}</a></p>` : nothing}</div>`;
-  return html`<article class="ask-card open">${head}${heldRow}${body}</article>`;
+  return html`<article class="ask-card open">${head}${heldRow}${topNote}${body}</article>`;
 }
 
 /** A card's kept draft comes back the first time this page draws it (after a reload or a sign-in): its words into the own-words box and its
@@ -1490,6 +1512,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const threadRead = async (id) => {
       const i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`;
       if (!o || !notes.get(k)?.open) return false;
+      if (o.machine) return remoteRead(i, o, k);
       const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { fresh: true, signal })).catch(() => null);
       const cur = notes.get(k);
       if (signal.aborted || !cur?.open) return false;
@@ -1508,10 +1531,40 @@ export default /** @satisfies {import("../../types").Place} */ ({
         ...(canSend ? {} : { status: res.why ?? "Sending to agents isn't turned on for this machine.", warn: false }) });
       return true;
     };
+    // A card on another machine: its Ask rows for this card (card-thread.mjs), each question then its answer, drawn like the conversation's.
+    const rmd = new Map();   // its answers drawn as that machine's (its own cache, never a home-drawn copy of the same words)
+    const remoteRead = async (i, o, k) => {
+      const res = await Promise.resolve(ctx.api(cardThreadUrl(o, i.id), { fresh: true, signal })).catch(() => null);
+      const cur = notes.get(k);
+      if (signal.aborted || !cur?.open) return false;
+      const why = threadWhy(res, i.machineName ?? i.machine);
+      if (why) {
+        // What was read stays on screen; the line says this read failed. Alone only when nothing has been read yet.
+        if (cur.msgs?.length) { const stale = threadWhy(res, i.machineName ?? i.machine, true) ?? why; if (cur.stale === stale) return false; notes.set(k, { ...cur, stale }); return true; }
+        if (cur.why === why) return false; notes.set(k, { ...cur, why }); return true;
+      }
+      const msgs = rowsOfLines(res.lines, o.name), key = JSON.stringify(msgs);
+      if (key === cur.key && !cur.why && !cur.stale && typeof cur.unsure !== "string") return false;
+      for (const m of msgs) {
+        if (m.from !== "agent" || rmd.has(m.text)) continue;
+        // That machine's paths: never looked up in home's Files (remoteBodyHtml, as the card's own body is drawn).
+        rmd.set(m.text, await remoteBodyHtml(m.text, ctx, signal)); if (signal.aborted) return false;
+      }
+      // Not confirmed when sent, and now in the thread: it arrived, so its words leave the box (a second press would ask it twice).
+      const id = keyOf(i), now = notes.get(k), arrived = typeof now?.unsure === "string" && res.lines.some((l) => l?.mine && String(l.q ?? "").trim() === now.unsure);
+      if (arrived && String(notes.get(`tdraft:${id}`) ?? "").trim() === now.unsure) notes.set(`tdraft:${id}`, "");
+      notes.set(k, { ...now, msgs: msgs.map((m) => (m.from === "agent" ? { ...m, html: rmd.get(m.text) } : m)), key, why: null, stale: null, canSend: true,
+        ...(arrived ? { unsure: null, status: null } : {}) });
+      return true;
+    };
     let threadTimer = /** @type {any} */ (null);
+    /** The thread's last row ends the wait: an answer, or a question closed without one or passed on. */
+    const settled = (m) => m?.from === "agent" || (m?.from === "note" && m.waiting !== true);
     /** The thread's agent is still working, or at a choice in its terminal (the roster's last read; unknown counts as not busy). */
-    const ownerBusy = (id) => { const i = d?.items?.find((x) => keyOf(x) === id), o = i ? askeeOf(i, ctx.lead) : null;
+    // Home's roster says what home's agents are doing; another machine's agent (a same-named seat here is someone else) is never read from it.
+    const ownerBusy = (id) => { const i = d?.items?.find((x) => keyOf(x) === id), o0 = i ? askeeOf(i, ctx.lead) : null, o = o0?.machine ? null : o0;
       return ["working", "needs-input"].includes(o ? notes.get("activity")?.get?.(o.address) : null); };
+    const remoteCard = (/** @type {string | null | undefined} */ id) => { const i = id ? d?.items?.find((x) => keyOf(x) === id) : null; return !!(i && askeeOf(i, ctx.lead)?.machine); };
     const threadPoll = () => {
       clearTimeout(threadTimer);
       threadTimer = setTimeout(async () => {
@@ -1521,7 +1574,10 @@ export default /** @satisfies {import("../../types").Place} */ ({
         if (globalThis.document?.visibilityState !== "hidden" && await threadRead(r.open) && !signal.aborted) draw();
         // The agent has replied and isn't still working or at a choice in its terminal: stop. A new question (or Check again) starts the
         // reads again. An interim line ("The files are under…") between tool calls isn't the end of the answer.
-        if (notes.get(k)?.msgs?.at(-1)?.from === "agent" && !ownerBusy(r.open)) return;
+        // So is a question closed without an answer or passed on (a "note" that isn't still waiting). Another machine's card keeps reading
+        // while it's open (backing off, within the 10 minutes): a teammate's question asked in another Studio shows up, and a "couldn't be
+        // reached" clears once the machine is back, without Check again.
+        if (settled(notes.get(k)?.msgs?.at(-1)) && !ownerBusy(r.open) && !remoteCard(r.open)) return;
         if (!signal.aborted) threadPoll();
       }, threadDelay(r.open ? notes.get(`thread:${r.open}`) : null));
       threadTimer?.unref?.();
@@ -1535,7 +1591,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       notes.set(`thread:${id}`, { ...(th ?? { msgs: null }), open: true, until: keep ? th.until : Date.now() + THREAD_FOR_MS, since: keep ? th.since : Date.now(), idle: false });
       draw();
       if (await threadRead(id) && !signal.aborted) draw();
-      if (!signal.aborted && (notes.get(`thread:${id}`)?.msgs?.at(-1)?.from !== "agent" || ownerBusy(id))) threadPoll();   // answered and done: nothing to wait for
+      if (!signal.aborted && (!settled(notes.get(`thread:${id}`)?.msgs?.at(-1)) || ownerBusy(id) || remoteCard(id))) threadPoll();   // answered and done: nothing to wait for (another machine's card keeps reading)
     };
     // A refused send is drawn again here, from this page's read, never by entering the view again: a fresh read could be refused
     // too (the write emptied the shared cache), and the card and its words would go with it.
@@ -1562,7 +1618,18 @@ export default /** @satisfies {import("../../types").Place} */ ({
     const threadPeek = async (id) => {
       if (peeked.has(id)) return; peeked.add(id);
       const i = find(id), o = i ? askeeOf(i, ctx.lead) : null;
-      if (!o || notes.get(`noconv:${o.address}`)) return;
+      if (!o || (!o.machine && notes.get(`noconv:${o.address}`))) return;   // home's no-conversation never hides another machine's same-named agent
+      // A card on another machine shows its saved thread when it has one (every teammate's questions about it, and their answers).
+      if (o.machine) {
+        const rt = await Promise.resolve(ctx.api(cardThreadUrl(o, i.id), { signal })).catch(() => null);
+        if (signal.aborted || notes.get(`thread:${id}`)) return;
+        // Its machine can't be read: said on the card (a teammate would otherwise take it for a card nobody asked about, and ask again).
+        const why = peekWhy(rt, i.machineName ?? i.machine);
+        if (why) { notes.set(`peekwhy:${id}`, why); draw(); return; }
+        notes.delete(`peekwhy:${id}`);
+        if (!rowsOfLines(rt.lines).length) return;
+        threadGo(id); return;
+      }
       const res = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { signal })).catch(() => null);
       if (signal.aborted || !res || res.ok === false || notes.get(`thread:${id}`)) return;
       if (!threadOf(res.messages, i.id).length) return;   // never asked about here: nothing to show, and no box is opened
@@ -1620,6 +1687,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
       // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
+      // That machine doesn't know who answered: remembered for this visit, so its other cards say so before anyone chooses.
+      if (sent?.unknownPerson === true && i.machine) notes.set(`unknownon:${i.machine}`, true);
       const recheck = again || notes.get(keyOf(i))?.answerUnconfirmed === true;
       const res = recheck && sent?.outcome === "unread" ? { ...sent, outcome: "unknown" } : sent;
       const allSteps = step && stepsOnly(i) ? `${NWORDS.stepsAll(stepsOf(i).length)}.` : null;
@@ -1863,7 +1932,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
           words: res.tell?.told === false ? String(res.tell.why ?? "") : WITHDRAW.told(nameIn(f, pageNamed, f?.kind === "agent" ? f.name ?? whoWords(f) : whoWords(f))) }); } await moved(t, ds.withdraw, res); return; }
       if (ds.tstart) {
         const id = ds.tstart;
-        if (ctx.has && !ctx.has("network")) {   // no network module: only where the conversation can actually be read
+        if (ctx.has && !ctx.has("network") && !askeeOf(find(id), ctx.lead)?.machine) {   // no network module: only where the conversation can actually be read (another machine's card asks through an Ask row there)
           const o = askeeOf(find(id), ctx.lead);
           const probe = o ? await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/conversation`, { fresh: true, signal })).catch(() => null) : null;
           if (signal.aborted) return;
@@ -1883,12 +1952,27 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (ds.dcancel) { titleDone(ds.dcancel, false); return; }
       if (ds.dreachopen) { notes.set(`dreachopen:${ds.dreachopen}`, true); draw(); el.querySelector(`input[data-dreach="${CSS.escape(ds.dreachopen)}"]:checked`)?.focus(); return; }
       if (ds.dreachdone) { notes.delete(`dreachopen:${ds.dreachdone}`); draw(); el.querySelector(`[data-dreachopen="${CSS.escape(ds.dreachdone)}"]`)?.focus(); return; }
+      // "Ask again?" under a question closed without an answer: that question back in the box, ready to edit and send (the box was already
+      // open, so focusing it alone changed nothing a person could see). Words already typed there stay: it fills only an empty box.
+      if (ds.tagain) { const id = ds.tagain, typed = String(/** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value ?? notes.get(`tdraft:${id}`) ?? "");
+        const text = typed.trim() ? typed : String(ds.q ?? "");
+        notes.set(`tdraft:${id}`, text); notes.set(`thread:${id}`, { ...notes.get(`thread:${id}`), follow: true, status: null }); draw();
+        const box = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`)); if (box) { box.value = text; box.focus(); box.setSelectionRange?.(text.length, text.length); } return; }
       if (ds.tfollow) { const id = ds.tfollow; notes.set(`thread:${id}`, { ...notes.get(`thread:${id}`), follow: true, status: null }); draw(); el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`)?.focus(); return; }
       if (ds.tsend) {
         const id = ds.tsend, i = find(id), o = askeeOf(i, ctx.lead), k = `thread:${id}`; if (!o) return;
         const text = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-tq="${CSS.escape(id)}"]`))?.value.trim() ?? "";
         if (!text) { notes.set(k, { ...notes.get(k), status: "Write your question first.", warn: true }); draw(); return; }
         notes.set(k, { ...notes.get(k), pending: true, status: null }); draw();
+        if (o.machine) {
+          // Another machine's card: an Ask row there tagged with this card (machineask). Maybe sent: the words stay until the thread shows them.
+          const rs = await Promise.resolve(ctx.api(cardAskUrl(o), { method: "POST", body: { seat: o.address, text, card: i.id } })).catch(() => ({ outcome: "unknown" }));
+          const ro = askOutcome(rs, o.name);
+          if (ro.sent && String(notes.get(`tdraft:${id}`) ?? "").trim() === text) notes.set(`tdraft:${id}`, "");
+          notes.set(k, { ...notes.get(k), pending: false, status: ro.status, warn: ro.warn, term: false, unsure: !ro.sent && !ro.warn ? text : null, ...(ro.sent ? { follow: false } : {}) });
+          if (signal.aborted) return;
+          await threadGo(id); return;
+        }
         const s = await Promise.resolve(ctx.api(`/api/studio/agents/${encodeURIComponent(o.address)}/send`,
           { method: "POST", body: { text, about: { item: i.id, ref: i.reference?.ref ?? null, title: i.title ?? "" } } })).catch(() => ({ unknown: true }));
         // The agent page's outcomes (agents/index.mjs): unconfirmed, waiting on a choice in its terminal, refused, or sent.

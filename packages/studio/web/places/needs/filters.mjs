@@ -8,6 +8,9 @@
 
 /** The words. */
 export const NWORDS = {
+  // Another machine refused an answer from here with Core's answer_not_recorded, most often because it doesn't know the person. Home's
+  // Core relays only the code (not which of its reasons), so its other cards hedge it.
+  unknownPerson: (/** @type {string} */ m) => `${m} may not know you as a person yet: if your answer there is refused, whoever runs ${m} can add you.`,
   // Nobody chosen: everything that needs anyone on the team, each card for its person; picking a name puts theirs first.
   everyoneLine: "These need someone on your team. To see yours first, pick your name:",
   everyoneNone: "Nothing needs anyone right now.",
