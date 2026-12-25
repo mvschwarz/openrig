@@ -150,6 +150,23 @@ describe("web UI default off (ui.enabled)", () => {
     expect((await app.request(drive, { method: "POST", headers: auth, body: "{}" })).status).toBe(503);
   });
 
+  it("never follows a redirect from Studio: a door's sign-in elsewhere never receives OpenRig's key or the seat", async () => {
+    const elsewhere: Array<{ key?: string | string[]; seat?: string | string[] }> = [];
+    const signin = http.createServer((req, res) => { elsewhere.push({ key: req.headers["x-openrig-daemon-key"], seat: req.headers["x-openrig-session"] }); res.writeHead(200); res.end("{}"); });
+    const signinPort = await new Promise<number>((r) => signin.listen(0, "127.0.0.1", () => r((signin.address() as { port: number }).port)));
+    cleanups.push(() => signin.close());
+    // Studio behind a door that answers with a redirect to its sign-in, on another origin.
+    const studio = http.createServer((_req, res) => { res.writeHead(302, { location: `http://127.0.0.1:${signinPort}/signin` }); res.end(); });
+    const port = await new Promise<number>((r) => studio.listen(0, "127.0.0.1", () => r((studio.address() as { port: number }).port)));
+    cleanups.push(() => studio.close());
+    const app = createApp(fixture({ webUiEnabled: true, missionControlBearerToken: TOKEN, studioDaemonKey: "k-daemon",
+      studioEntry: { state: "ready", url: "http://studio.example", upstream: `http://127.0.0.1:${port}` } }));
+    const r = await app.request("http://127.0.0.1/api/studio/apps/quickstart/drive", { method: "POST", headers: { "X-OpenRig-Session": "dev-impl@team", "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(502);
+    expect(((await r.json()) as { why: string }).why).toMatch(/sent the agent's request elsewhere/);
+    expect(elsewhere).toEqual([]);
+  });
+
   it("rig studio's route refuses a runtime switch's retired or not-yet-committed occupant, as the seat's queue writes do", async () => {
     let reached = 0;
     const studio = http.createServer((req, res) => {

@@ -47,7 +47,9 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
     title, decision: decision.slice(0, 600), reason: oneLine(edit?.reason ?? "").slice(0, 600), kind,
-    "decided-by": name, "decided-by-id": person.entityId, at: new Date(now).toISOString(), "asked-by": asker, source: it.id,
+    // Who decided, within the record's 120 characters: a long admitted email is shortened, never a reason to lose the decision after Core
+    // has the answer.
+    "decided-by": ((n) => (Array.from(n).length > 120 ? `${Array.from(n).slice(0, 119).join("")}\u2026` : n))(String(name ?? "")), "decided-by-id": person.entityId, at: new Date(now).toISOString(), "asked-by": asker, source: it.id,
     project: scope.project, mission: scope.mission, slice: scope.slice, "asked-in": areaKey(area),
     rig: asker ? asker.split("@")[1] : undefined, words: chosen.length ? (typeof text === "string" ? text : "") : "",
   }, actor);

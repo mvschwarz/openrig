@@ -2911,6 +2911,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       }
       return json(res, 403, { ok: false, why: "This machine isn't open here." });
     }
+    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: past the exposure and Funnel checks above,
+    // and before the human door, as without a door. The key shows it came through OpenRig, so it never meets a door's sign-in (or its
+    // redirect, which would carry the key away).
+    { const p0 = new URL(req.url ?? "/", "http://x").pathname;
+      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
     // The door decides every request past this point: static files, Studio's API and the apps alike. Only /healthz is answered before it.
     if (theDoor) {
       const principal = await admitHttp(theDoor, req, res, doorMs);
