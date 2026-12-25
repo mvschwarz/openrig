@@ -1044,13 +1044,18 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const permissionPromptEvidence = findPatternEvidence(promptScanLines, PERMISSION_PROMPT_PATTERNS);
   // A complete later empty composer with a recognized Claude bar makes the preceding question history.
   // Keep draft handling and selectors without this dialog boundary unchanged.
-  const selectionLines = claudeComposer?.framed &&
+  const claudeHistoryQuestion = claudeComposer?.framed &&
       CLAUDE_ANCHORED_MODE_FOOTER.test(claudeComposer.bar) &&
       IDLE_PROMPT_PATTERNS.some(pattern => pattern.test(claudeComposer.text)) &&
-      oldQuestionEnd >= 0 && oldQuestionEnd < promptScanLines.length - 1
+      oldQuestionEnd >= 0 && oldQuestionEnd < promptScanLines.length - 1;
+  const codexSelectionLines = !claudeHistoryQuestion && options.runtime === "codex" && !permissionPromptEvidence
+    ? codexCurrentSelectionLines(paneContent) : null;
+  // #5088: an empty Codex box with no turn-status line has nothing current, so a numbered choice in history is
+  // neither a live selection nor mid-work evidence below.
+  const codexNoCurrentChoice = codexSelectionLines !== null && codexSelectionLines.length === 0;
+  const selectionLines = claudeHistoryQuestion
     ? promptScanLines.slice(oldQuestionEnd + 1)
-    : options.runtime === "codex" && !permissionPromptEvidence
-      ? codexCurrentSelectionLines(paneContent) ?? promptScanLines : promptScanLines;
+    : codexSelectionLines ?? promptScanLines;
   const currentComposer = options.currentClaudeDialogueOnly && options.runtime === "claude-code"
     ? composerRegion(paneContent, "claude-code")
     : null;
@@ -1146,7 +1151,8 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   }
 
   const midWorkEvidence = findPatternEvidence(recentLines, [
-    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS),
+    ...(idlePromptLine ? MID_WORK_PATTERNS_UNDER_IDLE_PROMPT : MID_WORK_PATTERNS)
+      .filter(pattern => !(codexNoCurrentChoice && pattern === COMPOSER_SELECTION_SCAN_PATTERN)),
     CLAUDE_LIVE_STATUS_PATTERN,
     ...(options.timerlessStatusIsLive ? [CLAUDE_TIMERLESS_STATUS_PATTERN] : []),
   ]);
