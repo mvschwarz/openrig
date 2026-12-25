@@ -136,7 +136,7 @@ export function readProofContract(dir: string, io: ScopeFsDeps) {
     // reader as `rig proof add` and the review composer (requirement-items), so all three name the same promises Work shows.
     const spec = contents.spec ?? null;
     if (selected.source || spec === null) return [];
-    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, index: index + 1,
+    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, observable: r.observable, index: index + 1,
       source: { file: files.spec, line: r.line } }));
   }
   const file = files[selected.source], section = resolveAddress(contents[selected.source]!, ["proof-contract"]);
@@ -217,7 +217,11 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
     if (new Set(promises.map(p => p.id)).size !== promises.length) throw new JudgmentError("item_ambiguous", "Repeated item identity; give distinct promises explicit <!-- proof-item: id --> markers");
     items = promises.map(p => {
       const scope = path.relative(scopeRoot, dir).split(path.sep).join("/");
-      const revision = hash([scope, p.id, p.text, policy?.revision ?? null]);
+      // An R binds to its Observable check too, so changing what counts as proof asks for a new judgment. A checkbox item has none, and
+      // keeps the revision it always had.
+      const observable = (p as { observable?: string | null }).observable;
+      const revisionAt = (policyRevision: string | null) => hash(observable === undefined ? [scope, p.id, p.text, policyRevision] : [scope, p.id, p.text, policyRevision, observable]);
+      const revision = revisionAt(policy?.revision ?? null);
       // `judgment` stays the item's latest receipt from any judge: corrections chain on it.
       const judgment = receipts.filter(r => r.itemId === p.id).at(-1) ?? null;
       const evaluate = (j: Judgment): [ItemReadiness["state"], string] => {
@@ -225,7 +229,7 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
         // everyJudge as it was (adding a judge, say) leaves it current. Receipts that don't record everyJudge need the
         // whole revision unchanged, as before.
         const policyBound = !!policy && (j.policyRevision === policy.revision || j.policyEveryJudge === policy.everyJudge);
-        if (!policy || !policyBound || j.scope !== scope || j.itemRevision !== hash([scope, p.id, p.text, j.policyRevision])) return ["unknown", "Scope, item or policy changed; record a judgment on the current revision"];
+        if (!policy || !policyBound || j.scope !== scope || j.itemRevision !== revisionAt(j.policyRevision)) return ["unknown", "Scope, item or policy changed; record a judgment on the current revision"];
         if (!policy.judges.includes(j.actor)) return ["unknown", "Judgment actor is outside the selected policy"];
         if (j.verdict !== "accept") return [j.verdict === "reject" ? "rejected" : "withdrawn", j.reason];
         const valid = j.evidence.length > 0 && j.evidence.every(e => {

@@ -304,6 +304,21 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(errs.join("\n")).not.toContain("matches no R");
   });
 
+  it("a blank proof contract heading in IMPLEMENTATION-PRD.md authors nothing: the R list stands, and an unknown R still warns", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.22\n---\n# s\n## Requirements\n- R1. Book a class. Observable: it shows.\n");
+    fs.writeFileSync(path.join(sliceDir, "IMPLEMENTATION-PRD.md"), "# Plan\n\n## Proof contract\n\n## Approach\n\nA form.\n");
+    await run(baseArgs(["--evidences", "R1,R7"]));
+    const out = errs.join("\n");
+    expect(out).toContain("evidences ref 'R7' matches no R in SPEC.md's ## Requirements (known: R1)");
+    expect(out).not.toContain("evidences ref 'R1'");
+  });
+
+  it("a comment inside a wrapped bold R label is removed as Work removes it, so the R still counts", async () => {
+    fs.writeFileSync(path.join(sliceDir, "SPEC.md"), "---\nid: OPR.X.23\n---\n# s\n## Requirements\n- **R1. Book <!-- a note\nover two lines -->a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.\n");
+    await run(baseArgs(["--evidences", "R1,R2"]));
+    expect(errs.join("\n")).not.toContain("matches no R");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");
@@ -364,9 +379,11 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(echo.contractItemsDeclared).toBe(0);
   });
 
-  it("source: a present-but-empty ## Proof contract => contractSource 'prd', zero items (authored-empty, distinct from null)", async () => {
+  // A blank heading authors no contract: it reads as no section at all (source null), so the next source or a slice's R list stands,
+  // as the daemon's judge and review read it.
+  it("source: a present-but-empty ## Proof contract => contractSource null, zero items (a blank heading authors nothing)", async () => {
     const echo = await jsonEcho("# PRD\n## Proof contract\n\n## Next\n- [ ] later\n", "", "qa-empty.md");
-    expect(echo.contractSource).toBe("prd");
+    expect(echo.contractSource).toBeNull();
     expect(echo.contractItemsDeclared).toBe(0);
   });
 });

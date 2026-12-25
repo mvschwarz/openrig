@@ -113,7 +113,8 @@ export function selectProofContractBody(args: {
   specBody: string | null;
   readmeBody: string | null;
 }): { source: "prd" | "spec" | "readme" | null; body: string | null } {
-  const authored = (b: string | null): boolean => b !== null && !isPristineScaffoldSection(b);
+  // A blank section (a heading with nothing under it) authors no contract, so the next source, or a slice's R list, stands.
+  const authored = (b: string | null): boolean => b !== null && b.trim() !== "" && !isPristineScaffoldSection(b);
   if (authored(args.specBody)) return { source: "spec", body: args.specBody };
   if (authored(args.prdBody)) return { source: "prd", body: args.prdBody };
   if (authored(args.readmeBody)) return { source: "readme", body: args.readmeBody };

@@ -13,6 +13,8 @@ export interface RequirementItem {
   text: string;
   /** The promise as Work shows it: after the label, before "Observable:", wrapped lines joined ("Book a class."). */
   promise: string;
+  /** Its Observable check (after "Observable:"), or null when it has none. A judgment binds to it as well as to the promise. */
+  observable: string | null;
   /** The bullet's 1-based line in the document as given, so a citation points at the authored R, never an example that repeats it. */
   line: number;
 }
@@ -32,12 +34,23 @@ export function requirementsSection(doc: string): { items: RequirementItem[]; bo
   const settle = () => {
     if (!open) return;
     const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(open.whole.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
-    if (m) items.push({ id: `R${Number(m[1])}`, text: open.first, line: open.line,
-      promise: m[2]!.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i)[0]!.trim() });
+    if (m) {
+      const [promise, observable] = m[2]!.split(/\*Observable:\*|\*\*Observable:\*\*|_Observable:_|(?<=[.!?])\s+Observable:/i);
+      items.push({ id: `R${Number(m[1])}`, text: open.first, line: open.line, promise: promise!.trim(), observable: observable?.trim() || null });
+    }
     open = null;
   };
-  // HTML comments become blank lines rather than vanishing, so every line keeps its number.
-  const lines = doc.replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, "")).split(/\r?\n/);
+  // HTML comments are removed as Work removes them (a wrapped line after one still joins its bullet); each remaining line keeps the
+  // number of the line it starts on in the document as given.
+  const lines: string[] = [], at: number[] = [];
+  { let text = "", line = 1, start = 1;
+    const push = () => { lines.push(text.replace(/\r$/, "")); at.push(start); text = ""; };
+    for (const part of doc.split(/(<!--[\s\S]*?(?:-->|$))/)) {
+      if (part.startsWith("<!--")) { line += (part.match(/\n/g) ?? []).length; continue; }
+      const rows = part.split("\n");
+      rows.forEach((row, i) => { if (i > 0) { push(); line += 1; start = line; } text += row; });
+    }
+    push(); }
   for (let n = 0; n < lines.length; n++) {
     const line = lines[n]!;
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -60,11 +73,10 @@ export function requirementsSection(doc: string): { items: RequirementItem[]; bo
     }
     settle();
     const text = b[1]!.trim();
-    open = { first: text, whole: text, line: n + 1 };
+    open = { first: text, whole: text, line: at[n]! };
   }
   settle();
-  // A multi-line comment's blank lines collapse, so the body reads as it did with the comment removed.
-  return found ? { items, body: body.join("\n").replace(/\n{3,}/g, "\n\n").trim() } : null;
+  return found ? { items, body: body.join("\n").trim() } : null;
 }
 
 /** Just the R items, or null when the document has no requirements section. */

@@ -524,9 +524,14 @@ export function derivePhase(s: PhaseSignals): ReviewPhase {
 function refMatches(ref: string, promised: PromisedItem[], index: number): boolean {
   const trimmed = ref.trim();
   const p = promised[index]!;
-  // An R is also named by its position as `rig proof add` reads it ("01" is the first R), so the drop it accepted is joined here too.
-  return trimmed === p.text || trimmed === String(index + 1) || (!!p.rId && (trimmed.toUpperCase() === p.rId || trimmed === p.rawText
-    || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)));
+  if (p.rId) {
+    // An R is named as `rig proof add` names it: its number, its position ("01" is the first R), or its text, which covers only the
+    // first R written that way, so two Rs with one promise and different checks are never both covered by one ref.
+    if (trimmed.toUpperCase() === p.rId || trimmed === String(index + 1) || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)) return true;
+    const byText = (q: PromisedItem) => trimmed === q.text || trimmed === q.rawText;
+    return byText(p) && promised.findIndex(byText) === index;
+  }
+  return trimmed === p.text || trimmed === String(index + 1);
 }
 
 export interface ComposedDelivered {

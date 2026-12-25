@@ -61,6 +61,26 @@ describe("attributed proof judgments and derived readiness", () => {
       ["R1", { file: "SPEC.md", line: at("- R1. Book a class. Observable: it shows.") }], ["R2", { file: "SPEC.md", line: at("- R2. Cancel it. Observable: the place frees.") }]]);
   });
 
+  it("a comment inside a wrapped bold R label is removed as Work removes it: both Rs are judged, each cited at its own line", () => {
+    const f = fixture();
+    const spec = "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- **R1. Book <!-- a note\nover two lines -->a class.** Observable: booking visible.\n- R2. Cancel. Observable: cancellation visible.\n";
+    f.write(join(f.alpha, "SPEC.md"), spec);
+    const lines = spec.split("\n");
+    expect(readSliceReadiness(f.alpha).items.map((i) => [i.id, i.text, i.source.line])).toEqual([
+      ["R1", "Book a class.", lines.findIndex((l) => l.startsWith("- **R1.")) + 1], ["R2", "Cancel.", lines.findIndex((l) => l.startsWith("- R2.")) + 1]]);
+  });
+
+  it("an accepted R asks for a new judgment when its Observable check changes, as when its promise does", () => {
+    const f = fixture();
+    const spec = (check: string) => `---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: ${check}\n`;
+    f.write(join(f.alpha, "SPEC.md"), spec("it shows under My bookings."));
+    const r1 = readSliceReadiness(f.alpha).items[0]!;
+    f.judge({ scope: "trial/slices/01-alpha", item: "R1", verdict: "accept", reason: "Booked and saw it", evidence: ["proof/evidence.md"], expectedRevision: r1.revision, expectedPrevious: null });
+    expect(readSliceReadiness(f.alpha).items[0]!.state).toBe("accepted");
+    f.write(join(f.alpha, "SPEC.md"), spec("an email confirms it."));
+    expect(readSliceReadiness(f.alpha).items[0]!.state).not.toBe("accepted");
+  });
+
   it("an IMPLEMENTATION-PRD.md with no proof contract section leaves the slice's R list as its promises", () => {
     const f = fixture();
     f.write(join(f.alpha, "SPEC.md"), "---\nid: 01-alpha\n---\n# 01-alpha\n\n## Requirements\n\n- R1. Book a class. Observable: it shows.\n- R2. Cancel it. Observable: the place frees.\n");

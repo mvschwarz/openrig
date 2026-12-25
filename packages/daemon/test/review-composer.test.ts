@@ -1010,6 +1010,18 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["Book a class.", "Cancel."]);
   });
 
+  it("a blank proof contract heading in the PRD authors nothing: an authored README contract beside the SPEC.md wins, as rig proof add reads it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: "# Plan\n\n## Proof contract\n\n## Approach\n\nA form.\n",
+      legacyReadme: "# Old\n\n## Proof contract\n\n- [ ] The form saves a booking.\n", readme: spec("- R1. Book a class. Observable: it shows.") }));
+    expect(r.delivered.items.map((i) => i.promised.text)).toEqual(["The form saves a booking."]);
+  });
+
+  it("a ref by text covers only the first R with that promise, as rig proof add resolves it", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, artifacts: [artifact({ artifactType: "qa", evidences: ["Book a class."] })],
+      readme: spec("- R1. Book a class. Observable: it shows under My bookings.\n- R2. Book a class. Observable: an email confirms it.") }));
+    expect(r.delivered.items.map((i) => i.verified === "missing")).toEqual([false, true]);
+  });
+
   it("shows the plan's media from its R list", () => {
     const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- R1. A booking panel like ![mockup](mockups/panel.png). Observable: it shows.") }));
     expect(r.plan.concise.media.map((m) => m.src)).toEqual(expect.arrayContaining([expect.stringContaining("mockups/panel.png")]));
