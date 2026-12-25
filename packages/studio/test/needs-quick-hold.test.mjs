@@ -6,7 +6,7 @@
 // handlers on fake timers; the answer is counted at the page's api.
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import needs, { answerTiming, ANSWER_WORDS, _dropHolds } from "../web/places/needs/index.mjs";
+import needs, { answerTiming, ANSWER_WORDS, _dropHolds, flushHolds } from "../web/places/needs/index.mjs";
 import { fakeEl } from "./browser/tpl-string.mjs";
 
 let saved;
@@ -25,12 +25,13 @@ const el = () => fakeEl({ innerHTML: "", listeners: {}, contains: () => true, qu
 function studio(view, items) {
   const posts = [];
   const closed = { ...items[0], open: false, ask: { ...items[0].ask, recorded: { text: "Ship it", by: { kind: "you" } } } };
-  const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), { ok: true, outcome: "recorded", item: closed })
+  const inits = [];
+  const ctx = { api: async (/** @type {string} */ u, /** @type {any} */ o) => (o?.method === "POST" ? (posts.push(o.body), inits.push(o), { ok: true, outcome: "recorded", item: closed })
     : { known: true, viewKey: view, items, counts: { current: items.length }, workstreams: [], unregistered: [], none: items.length, canWrite: true, canAnswer: true }),
     href: () => "/needs", badge() {}, go() {}, store: { get: () => null, set() {} } };
   let ac = null;
   const open = async (/** @type {any} */ route, e = el()) => { ac?.abort(); ac = new AbortController(); await needs.main(e, { layer: "current", stream: "all", ...route }, ctx, ac.signal); return e; };
-  return { posts, open };
+  return { posts, inits, open };
 }
 const settle = async () => { for (let n = 0; n < 20; n++) await new Promise((r) => setImmediate(r)); };
 const headOf = (/** @type {string} */ id) => { const h = { getAttribute: (/** @type {string} */ k) => (k === "data-open" ? id : null), closest: (/** @type {string} */ s) => (s === ".hd[data-open]" ? h : null) }; return h; };
@@ -311,4 +312,21 @@ test("the page entering itself again with the next card open: its Allow once wit
   await click(e2, { opt: next, q: "q1", o: "allow" }); await settle();
   assert.equal(posts.length, 1, "after it settled, Allow once sends at once");
   assert.deepEqual(posts[0].choices, { q1: "allow" });
+});
+
+test("the page going away (pagehide) sends a held answer at once, once, as a keepalive request; the countdown then sends nothing more", async (t) => {
+  fake(t);
+  const id = "ask-hold-leave", d = studio("v-leave", [decision(id)]);
+  const e = await d.open({ open: id });
+  await click(e, { opt: id, q: "q1", o: "no" });
+  await click(e, { decide: id }); await settle();
+  assert.match(e.innerHTML, heldRow(id), "held, with Undo");
+  assert.equal(d.posts.length, 0);
+  flushHolds(); await settle();
+  assert.equal(d.posts.length, 1, "sent at once, never dropped");
+  assert.deepEqual(d.posts[0].choices, { q1: "no" }, "exactly the answer that was held");
+  assert.equal(d.inits[0].keepalive, true, "a request that outlives the page");
+  t.mock.timers.tick(10_000); await settle();
+  assert.equal(d.posts.length, 1, "the countdown sends nothing a second time");
+  globalThis.dispatchEvent?.(new Event("pageshow"));   // back from the page cache: ordinary sends again
 });

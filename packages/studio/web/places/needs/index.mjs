@@ -58,17 +58,30 @@ export const pickTiming = { settleMs: 700 };
 // live here, by item key, not in main(): moving within Studio (another card, the list, a chip, Later, another place) aborts main()'s signal
 // but never cancels a hold, so triage (A, then the next card) keeps it; only Undo cancels. Reloading or closing the page drops it with the
 // page's timers, and nothing is sent.
-/** @type {Map<string, { until: number, timer: any, tick: any }>} */
+/** @type {Map<string, { until: number, words: (s: number) => string, send: () => unknown, timer: any, tick: any }>} */
 const holds = new Map();
 /** The mounted Needs you page's redraw (the newest main()), for a held answer that lands after a navigation. */
 let liveDraw = /** @type {null | (() => void)} */ (null);
+/** The page is going away (closed, reloaded, navigated off): a held answer is sent at once, never dropped. Leaving forfeits only the
+ *  countdown; Undo is the way to stop one. Each goes once: unhold clears its timer before its send, and a keepalive request outlives the page. */
+let leaving = false;
+export function flushHolds() {
+  leaving = true;
+  for (const [k, h] of [...holds]) { if (holds.get(k) !== h) continue; unhold(k); void Promise.resolve(h.send()).catch(() => {}); }
+}
+if (typeof globalThis.addEventListener === "function") {
+  globalThis.addEventListener("pagehide", flushHolds);
+  globalThis.addEventListener("pageshow", () => { leaving = false; });   // back from the page cache: sends are ordinary again
+}
+/** Whether the page is going away: a write then goes as a keepalive request. */
+export const pageLeaving = () => leaving;
 /** Cancel a held answer; true when there was one. @param {string} k */
 const unhold = (k) => { const h = holds.get(k); if (!h) return false; clearTimeout(h.timer); clearInterval(h.tick); holds.delete(k); return true; };
 /** Hold one answer: send() runs ms (undoMs unless given) later unless Undo (unhold) comes first. false when that card already holds one.
  *  @param {string} k @param {() => unknown} send */
 function holdAnswer(k, send, ms = answerTiming.undoMs, words = ANSWER_WORDS.answering) {
   if (holds.has(k)) return false;
-  const h = { until: Date.now() + ms, words, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
+  const h = { until: Date.now() + ms, words, send, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
   h.timer = setTimeout(() => { if (holds.get(k) !== h) return; unhold(k); void Promise.resolve(send()).finally(() => liveDraw?.()); }, ms);
   // The countdown, in place on whichever page draws the card (a redraw draws it from the hold).
   // The countdown writes the span's text itself each second, so lit draws that text as a property (.textContent), never as a child part:
@@ -1603,7 +1616,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       // Already done and a step's tick aren't decisions: they carry none (the server writes no record for them either).
       const dec0 = already || step || stepsOnly(i) ? null : decisionOf(i, notes, body.choices ?? {});
       const dec = dec0 && quick && !notes.has(`dkind:${keyOf(i)}`) ? { ...dec0, kind: "one-time" } : dec0;
-      const sent = await writeApi("/api/places/needs/answer", { method: "POST", signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
+      const sent = await writeApi("/api/places/needs/answer", { method: "POST", ...(pageLeaving() ? { keepalive: true } : {}), signal: AbortSignal.timeout(answerTiming.writeMs), body: { id: i.id, revision: i.revision, operationId: op, viewKey: viewOf(i), ...body,
         ...(dec ? { decision: { ...(dec.title ? { title: dec.title } : {}), kind: dec.kind, ...(dec.kind === "standing" && dec.reach ? { reach: dec.reach.level } : {}) } } : {}), ...(i.machine ? { machine: i.machine } : {}) } });
       // "unread" (the item couldn't be read first, so THIS send went nowhere) is a definite no only for a first answer. After an unconfirmed
       // one (the automatic check, or the card still holding its receipt) an earlier send may have landed, so it stays unconfirmed.
