@@ -173,15 +173,16 @@ test("the Live line, the host: Core's cwd as '~/…' under this user's home (the
 });
 
 // The strip said LIVE (and a stopped seat's chip, running) under "That machine isn't answering." / "<agent> isn't running.".
-test("the LIVE line says LIVE only while the terminal is connected; a stopped seat reads Offline, never running", () => {
+test("the LIVE line says LIVE only while the terminal is connected; a stopped seat reads Stopped, never running", () => {
   const waiting = agent({ activity: "needs-input", lastActivity: ago(3) });
   assert.match(toHtml(liveTpl(waiting, null, { live: false })), /^<span class="or-dot waiting"[^>]*><\/span>Waiting at a prompt · 3 min$/, "down: the state, without Live");
   assert.match(toHtml(liveTpl(waiting, null, { live: true })), /<\/span>Live$/);
   const h = toHtml(liveTpl(agent({ workdir: "~/w5/project", startedAt: ago(30) }), null, { live: false }));
   assert.match(h, /^<span class="or-dot [^"]*"[^>]*><\/span>(<!---->)*<span class="v2a-livedir"[^>]*>~\/w5\/project<\/span>(<!---->)* · (<!---->)*<span class="v2a-livestart">started /, "no LIVE and no leading separator");
   assert.doesNotMatch(h, /Live/);
-  // A relay close that says the session is gone marks the agent exited: the one set of state words then say Offline (never Running).
+  // A relay close that says the session is gone marks the agent exited: the one set of state words then say Stopped (never Running).
   const stopped = { ...waiting, state: "exited" };
-  assert.match(toHtml(liveTpl(stopped, null, { live: false })), /<\/span>Offline$/);
-  assert.match(toHtml(stateChip(stopped)), /data-true-state="offline"/);
+  assert.match(toHtml(liveTpl(stopped, null, { live: false })), /<\/span>Stopped$/);
+  assert.match(toHtml(stateChip(stopped)), /data-true-state="stopped"/);
+  assert.match(toHtml(liveTpl({ ...agent({ workdir: "~/x" }), state: "detached" }, null, { live: false })), /class="v2-lost"[\s\S]*Stopped unexpectedly[\s\S]*~\/x/, "its icon never stands without its words");
 });

@@ -36,7 +36,7 @@ import { MARK_FILES, MARK_HEAD, markBytes, markManifest } from "../web/kit/mark.
 import { seatKnowledge, seatFile } from "./places/lib/seatknow.mjs";
 import { seatCwdOf, storeFor } from "./places/lib/context.mjs";
 import { publishStreams } from "./places/lib/press-streams.mjs";   // at start: the workstreams' copy in this Studio's own Press, for a Studio showing it from another machine
-import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf } from "./places/machines.mjs";
+import machinesPlace, { startupOf, agentOf, contextPendingOf, usageLimitOf, seatState } from "./places/machines.mjs";
 import { ANSWER_HERE } from "./places/machinetalk.mjs";   // the line this Studio adds to a Talk send to another machine (deliveredBlocks)
 import { conditionsOf, createConditionHistory, machineRead } from "./places/recovery.mjs";
 import { signinEvidence, signinLostWithAccount, NOTES_WORDS } from "../web/places/agents/recovery.mjs";
@@ -2071,7 +2071,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const kernel = kernelMember(a.rig, about.logicalId);
           const name = kernel?.name ?? label;
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
-          return { ...a, ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
+          return { ...a, state: seatState(a.state, node), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });
     // server side only: the wall's batched read needs each agent's conversation id; never sent to the page. A complete roster is authoritative,
     // so a binding it no longer lists drops its kept read here, even if no wall read runs while the agent is away.

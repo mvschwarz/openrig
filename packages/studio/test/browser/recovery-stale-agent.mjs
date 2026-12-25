@@ -16,8 +16,8 @@ export async function run(){
   let box=root.querySelector('#send textarea');check('composer mounted with kept draft',box?.value===draft);
   box.focus();check('focused kept composer delays redraw',recoveryEditing(root,box));
   H.roster=H.roster.map(a=>({...a,state:'exited',capabilities:{conversation:false,terminal:false,work:true},conversationWhy:'not-running'}));
-  for(let i=0;i<100&&!root.querySelector('[data-true-state="offline"]');i++)await wait(20);
-  check('a confirmed stop updates the chip while the person types',!!root.querySelector('[data-true-state="offline"]'));
+  for(let i=0;i<100&&!root.querySelector('[data-true-state="stopped"]');i++)await wait(20);
+  check('a confirmed stop updates the chip while the person types',!!root.querySelector('[data-true-state="stopped"]'));
   check('focused composer is not replaced mid-word',root.querySelector('#send textarea')===box&&redraws===0);
   box.blur();
   for(let i=0;i<100&&!root.querySelector('[data-stopped]');i++)await wait(20);

@@ -1,9 +1,9 @@
 // @ts-check
 // Needs you's conditions (team recovery). A team that can't work is the person's to-do even though nobody
-// asked: agents waiting for a sign-in, and a stopped agent that open work waits on. They aren't asks: no Answer, nothing recorded in Core.
+// asked: agents waiting for a sign-in, and an agent that open work waits on and that nobody stopped on purpose. They aren't asks: no Answer, nothing recorded in Core.
 // Each clears itself when its cause clears, then shows in History as "Cleared · <when>" for HISTORY_MS. Built only from what the host
 // already reads (this machine's roster, the other machines' agents, the stopped agent's open queue rows); the agent's own state stays its
-// state (Offline, or the sign-in reason) on Agents.
+// state (Stopped unexpectedly, or the sign-in reason) on Agents.
 import { recoveryOf, PROVIDER } from "../../web/places/agents/recovery.mjs";
 
 export const HISTORY_MS = 24 * 3600_000, OPEN_MAX = 5;
@@ -73,8 +73,9 @@ export async function conditionsOf({ here, machines = [], openOf = async () => n
   for (const m of machines) if (!m.stale) prompts(m.agents ?? [], m.id, m.name, m.id);
   // A stopped agent of this machine that open work waits on: one card each, naming the first open item. Signed-out ones are the sign-in
   // card's (Restart alone won't help them), and one stopped with nothing open never makes a card.
+  // Nor does one a person stopped on purpose: its work is paused, not waiting on anyone.
   for (const a of here.agents ?? []) {
-    if (recoveryOf(a)?.reason !== "stopped") continue;
+    const r = recoveryOf(a); if (r?.reason !== "stopped" || r.onPurpose) continue;
     const open = await openOf(a).then((x) => x, () => undefined);
     if (open === undefined) { unknown.push(`recovery:stopped:${a.id}`); continue; }   // its open work couldn't be read: as it was
     if (!open) continue;

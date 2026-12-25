@@ -21,7 +21,7 @@ test("an activity Core doesn't know is 'Not known', never counted or worded as I
   assert.equal(idle.kind, "idle"); assert.equal(inFilter(idle, "idle"), true);
   assert.equal(rowOf({ id: "c@team", name: "c", state: "running", about: { activity: "working" } }, where).kind, "working");
   assert.equal(rowOf({ id: "d@team", name: "d", state: "running", about: { activity: "needs-input" } }, where).kind, "prompt");
-  assert.equal(rowOf({ id: "e@team", name: "e", state: "exited", about: { activity: null } }, where).kind, "offline", "an exited session is offline, not 'not known'");
+  assert.equal(rowOf({ id: "e@team", name: "e", state: "exited", about: { activity: null } }, where).kind, "stopped", "an exited session is stopped, not 'not known'");
   const asks = new Map([["f@team", new Date().toISOString()]]);
   assert.equal(rowOf({ id: "f@team", name: "f", state: "running", about: { activity: null } }, { ...where, asks }).kind, "asked", "an open ask still shows");
 });

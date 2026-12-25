@@ -71,11 +71,27 @@ const terminalOf = (h) => (h.terminal === true ? { terminal: true } : TERMINAL_R
 const enc = encodeURIComponent;
 const str = (v, max = 200) => (typeof v === "string" && v ? v.slice(0, max) : null);
 
-/** A Core node's state in the words the Agents place uses (its stateWord). Anything else is unknown, never guessed. */
+/** A Core node's state, which the Agents place words (everything.mjs SEAT_KIND). Anything else is unknown, never guessed.
+ *  detached: it ended and nobody stopped it, which Core also reports as an exited pane. released: `rig unclaim` let an adopted session go,
+ *  which Core marks detached while it may keep running; only its cleared binding (attachmentType null) tells it from a lost one.
+ *  unreadable: recorded running, but tmux couldn't be read. */
 export function nodeState(n) {
-  if (n?.intentionallyStopped === true) return "stopped";
-  const s = n?.sessionStatus;
-  return s === "running" || s === "detached" || s === "starting" ? s : s === "exited" || s === "failed" ? "exited" : "unknown";
+  const s = n?.sessionStatus, over = s === "detached" || s === "exited" || s === "failed";
+  // Core confirms a requested stop later (stopRequested), so its session can be gone before intentionallyStopped is set.
+  if (n?.intentionallyStopped === true || (over && (n.stopRequested === true || n.standbyStopped === true))) return "stopped";
+  if (s === "detached") return n.attachmentType === null ? "released" : s;
+  if (over) return n.identityVerdict?.reason === "pane_exited" ? "detached" : "exited";
+  if (n?.identityVerdict?.verdict === "tmux_unavailable") return "unreadable";
+  return s === "running" || s === "starting" ? s : "unknown";
+}
+/** The states of a seat whose session OpenRig no longer runs. */
+const ENDED = new Set(["stopped", "exited", "detached", "released"]);
+/** A seat of this machine: the chat app's roster carries only Core's sessionStatus, so Core's own node says why it ended, or that tmux
+ *  couldn't be read. The node can be an older read, so it only explains the roster's state and never contradicts it.
+ *  @param {string} state the roster's @param {any} node */
+export function seatState(state, node) {
+  const said = nodeState(node), up = ["running", "working", "waiting", "idle"].includes(state);
+  return (up ? said === "unreadable" : state !== "starting" && ENDED.has(said) && said !== "exited") ? said : state;
 }
 
 // A lead whose Claude wasn't signed in read "Idle", since only the session and the activity were read.
@@ -112,7 +128,7 @@ export function startupOf(n) {
  *  null when nothing says so. A stopped seat has no limit to report. @param {any} n */
 export function usageLimitOf(n) {
   if (!n || typeof n !== "object") return null;
-  const st = nodeState(n); if (st === "stopped" || st === "exited" || st === "detached") return null;
+  if (ENDED.has(nodeState(n))) return null;
   const at = (/** @type {unknown} */ v) => (typeof v === "string" && v && !Number.isNaN(Date.parse(v)) ? v : null);
   if (n.activityState && typeof n.activityState === "object") {
     const u = n.activityState.usageLimit;
@@ -188,9 +204,9 @@ export function agentOf(n, machineId) {
   if (!n || typeof n !== "object" || n.nodeKind === "infrastructure") return null;
   const seat = str(n.canonicalSessionName, 241); if (!seat || !SEAT.test(seat)) return null;
   const [name, rig] = seat.split("@");
-  // A seat whose session isn't running there (stopped, exited, detached) keeps Core's last startup state (a sign-in it waited on, say), but
+  // A seat whose session isn't running there (ENDED) keeps Core's last startup state (a sign-in it waited on, say), but
   // nothing waits on it now: no sign-in or startup prompt is reported for it, so Sign-ins and Needs you don't count it.
-  const st = nodeState(n), startup = st === "stopped" || st === "exited" || st === "detached" ? null : startupOf(n);
+  const st = nodeState(n), startup = ENDED.has(st) ? null : startupOf(n);
   return { id: `m:${machineId}:${seat}`, seat, name, rig: str(n.rigName) ?? rig, app: str(n.runtime, 40), pod: Object.prototype.hasOwnProperty.call(n, "podNamespace") ? str(n.podNamespace, 80) ?? "" : (str(n.logicalId) ?? "").split(".")[0],
     state: st, model: str(n.model, 80), role: str(n.role, 80),
     // The seat's own attach command on its machine, as Core gives it (rig ps): the exact step a page prints where Studio can't do it yet.

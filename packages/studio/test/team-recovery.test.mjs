@@ -83,15 +83,15 @@ test('conditions: who can\'t work and why, grouped by machine and provider, with
   assert.equal(signinsOn('not a url'), null);
 });
 
-test('conditions: a stopped agent with open work gets one card naming the item and Restart; a stopped and signed-out one gets the sign-in card only', async () => {
+test('conditions: an agent that stopped unexpectedly with open work gets one card naming the item and Restart; one stopped on purpose gets none, and a signed-out one the sign-in card only', async () => {
   const asked = [];
-  const openOf = async (a) => { asked.push(a.id); return a.id === 'w@team' ? { id: 'qitem-20261206120000-aaaaaaaa', title: 'Write the release notes' } : null; };
-  const cards = await conditionsOf({ here: here([lead({ id: 'w@team', name: 'writer', state: 'stopped' }), lead({ id: 'x@team', name: 'x', state: 'exited', about: { signinNeeded: 'codex' } }), lead({ id: 'y@team', name: 'y', state: 'stopped' })]), openOf });
+  const openOf = async (a) => { asked.push(a.id); return a.id === 'w@team' || a.id === 'z@team' ? { id: 'qitem-20261206120000-aaaaaaaa', title: 'Write the release notes' } : null; };
+  const cards = await conditionsOf({ here: here([lead({ id: 'w@team', name: 'writer', state: 'detached' }), lead({ id: 'x@team', name: 'x', state: 'exited', about: { signinNeeded: 'codex' } }), lead({ id: 'y@team', name: 'y', state: 'detached' }), lead({ id: 'z@team', name: 'z', state: 'stopped' })]), openOf });
   assert.deepEqual(cards.map((c) => c.kind), ['signin', 'stopped']);
   const s = cards.find((c) => c.kind === 'stopped');
   assert.equal(s.title, 'writer has stopped with work open: Write the release notes');
   assert.deepEqual(s.action, { label: 'Restart writer', href: '/agents/w%40team?restart=1', external: false });
-  assert.deepEqual(asked, ['w@team', 'y@team'], 'open work is read only for stopped agents, never for a signed-out one');
+  assert.deepEqual(asked, ['w@team', 'y@team'], 'open work is read only for agents that stopped unexpectedly, never for a signed-out one');
 });
 
 test('history: a condition keeps its first-seen time, clears itself when its cause clears, and shows in History as cleared for a day', () => {
@@ -121,7 +121,7 @@ test("history: a card whose cause couldn't be read stays current with its first 
   assert.deepEqual(v.current, []); assert.equal(v.cleared.length, 2, 'read again and gone: Cleared');
   // conditionsOf: an open-work read that fails is unknown, never "nothing open".
   const unknown = [];
-  const cards = await conditionsOf({ here: here([lead({ id: 'w@team', name: 'w', state: 'stopped' })]), openOf: async () => { throw new Error('queue down'); }, unknown });
+  const cards = await conditionsOf({ here: here([lead({ id: 'w@team', name: 'w', state: 'detached' })]), openOf: async () => { throw new Error('queue down'); }, unknown });
   assert.deepEqual(cards, []); assert.deepEqual(unknown, ['recovery:stopped:w@team']);
 });
 
@@ -271,17 +271,20 @@ test('a stopped agent: its header offers About\'s own Restart where the person i
 test('Work: an open item whose agent stopped or can\'t sign in is held, never "In progress", with the one action; a working agent\'s isn\'t', async () => {
   const { agentsOf, rowOf, listModel, heldTpl, WKWORDS } = await import('../web/places/work/list.mjs');
   const roster = { agents: [
-    { id: 'w@team', name: 'writer', state: 'stopped', about: {} },
+    { id: 'w@team', name: 'writer', state: 'detached', about: {} },
+    { id: 'z@team', name: 'rests', state: 'stopped', about: {} },
     { id: 'x@team', name: 'coder', state: 'running', about: { signinNeeded: 'codex', signinLost: true } },
     { id: 'y@team', name: 'busy', state: 'running', about: { activity: 'working' } }] };
   const agents = agentsOf(roster);
   const item = (who, state = 'in-progress', ref = '') => ({ id: `qitem-${who}`, open: true, state, title: 'Write the notes', assignee: { kind: 'agent', address: who, name: who.split('@')[0] }, reference: ref ? { ref } : null });
   const w = rowOf(item('w@team', 'in-progress', 'DOC-12'), agents);
   assert.deepEqual([w.held?.reason, w.progress.words, w.progress.tone], ['stopped', 'In progress · paused: its agent has stopped', 'warn']);
+  const z = rowOf(item('z@team'), agents);
+  assert.deepEqual([z.progress.words, z.progress.tone], ['In progress · paused: its agent has stopped', 'off'], 'stopped on purpose: said, but grey');
   assert.equal(rowOf(item('x@team', 'pending'), agents).progress.words.endsWith('paused: its agent needs a sign-in'), true);
   assert.equal(rowOf(item('y@team'), agents).held, null, 'working: no hold');
   assert.equal(rowOf({ ...item('w@team'), open: false, state: 'done' }, agents).held, null, 'an ended item is never held');
-  const m = listModel([item('w@team', 'in-progress', 'DOC-12'), item('x@team'), item('x@team', 'pending')], { agents });
+  const m = listModel([item('w@team', 'in-progress', 'DOC-12'), item('z@team'), item('x@team'), item('x@team', 'pending')], { agents });
   assert.deepEqual(m.helds.map((h) => [h.id, h.rows.length]), [['w@team', 1], ['x@team', 2]]);
   const { toHtml } = await import('./browser/tpl-string.mjs');
   const el = { innerHTML: toHtml(heldTpl(m.helds, { href: (r) => `/agents/${encodeURIComponent(r.agent)}${r.restart ? '?restart=1' : ''}` })) };

@@ -52,5 +52,5 @@ test("a stopped seat whose Core still reports 'needs-input' (stale activity afte
   const a = agentOf(n, "station-b-host");
   assert.ok(a, "the seat is listed");
   const row = rowOf(a, { machine: "Station B", machineId: "station-b-host", asks: new Map() });
-  assert.equal(row.kind, "offline", `kind ${row.kind}, state ${a.state}, activity ${a.activity}`);
+  assert.equal(row.kind, "stopped", `kind ${row.kind}, state ${a.state}, activity ${a.activity}`);
 });

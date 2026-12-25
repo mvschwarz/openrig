@@ -14,15 +14,16 @@ const notice = {
   summary: "Team seats and edges recorded (information only)",
 };
 
-async function readConditions(t, rows) {
+/** @param {any} [node] how Core says the seat ended; it stopped unexpectedly unless given */
+async function readConditions(t, rows, node = { sessionStatus: "detached" }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "recovery-roster-"));
-  const agent = { key: "builder", seat, runtime: "codex", logicalId: "dev.build", available: false, state: "stopped" };
+  const agent = { key: "builder", seat, runtime: "codex", logicalId: "dev.build", available: false, state: node.sessionStatus };
   const chat = { handle: async (_req, verb) => verb === "roster" ? [200, { groups: [{ agents: [agent] }] }] : [200, { messages: [] }] };
   const fetchImpl = async (input) => {
     const u = new URL(input);
     if (u.pathname === "/api/ps") return new Response(JSON.stringify([{ rigId: "team-id", name: "team" }]));
     if (u.pathname === "/api/rigs/team-id/nodes") return new Response(JSON.stringify([
-      { rigName: "team", logicalId: "dev.build", canonicalSessionName: seat, nodeKind: "agent", runtime: "codex", sessionStatus: "exited", intentionallyStopped: true },
+      { rigName: "team", logicalId: "dev.build", canonicalSessionName: seat, nodeKind: "agent", runtime: "codex", ...node },
     ]));
     if (u.pathname === "/api/queue/list") return new Response(JSON.stringify(
       rows.filter((row) => row.destinationSession === u.searchParams.get("destinationSession") && row.state === u.searchParams.get("state"))
@@ -50,8 +51,13 @@ async function readConditions(t, rows) {
   return body.items.filter((item) => item.kind === "stopped");
 }
 
-test("an informational roster notice alone never asks the person to restart a deliberately stopped agent", async (t) => {
+test("an informational roster notice alone never asks the person to restart a stopped agent", async (t) => {
   assert.deepEqual(await readConditions(t, [notice]), []);
+});
+
+test("real open work of a deliberately stopped agent is paused, and asks nobody for a Restart", async (t) => {
+  const work = { qitemId: "qitem-real-label-change", sourceSession: "operator@team", destinationSession: seat, state: "pending", summary: "Widen the date blank", tags: [] };
+  assert.deepEqual(await readConditions(t, [work], { sessionStatus: "exited", intentionallyStopped: true }), []);
 });
 
 test("real open work behind the roster notice still names that work in its Restart card", async (t) => {
@@ -77,7 +83,7 @@ const instructions = {
   summary: "OpenRig: your standing instructions for the network Acme (acme)",
 };
 
-test("a network's standing-instructions notice alone never asks the person to restart a deliberately stopped agent", async (t) => {
+test("a network's standing-instructions notice alone never asks the person to restart a stopped agent", async (t) => {
   assert.deepEqual(await readConditions(t, [instructions]), []);
 });
 

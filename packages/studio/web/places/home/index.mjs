@@ -183,7 +183,7 @@ export const kernelProvidersOf = (ro) => (ro?.kernelProvidersUnread === true ? n
 /** Who Home's Ask goes to: the kernel's Advisor (the one the person talks to) when the host's agents answer lists it and it isn't offline
  *  (stopped, exited or detached: the first ask would reach nobody while the lead could answer), else the lead. Only Home's ask; the lead
  *  stays the lead everywhere else. @param {any} ro /api/studio/agents @param {string} lead @returns {string} */
-const ASK_OFFLINE = new Set(["offline", "stopped", "exited", "detached"]);
+const ASK_OFFLINE = new Set(["offline", "stopped", "exited", "detached", "released"]);
 export function askTargetOf(ro, lead) {
   const a = (Array.isArray(ro?.agents) ? ro.agents : []).find((/** @type {any} */ x) => x && typeof x.id === "string" && x.id
     && x.rig === "kernel" && x.about?.logicalId === "advisor.lead");

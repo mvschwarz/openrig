@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
-import { createMachines, agentOf, serviceOf, stepText, sshOf, nodeState, pageOf, nameOf, WORDS, AGENTS_MS, KEEP_MS } from "../server/places/machines.mjs";
+import { createMachines, agentOf, serviceOf, stepText, sshOf, nodeState, seatState, pageOf, nameOf, WORDS, AGENTS_MS, KEEP_MS } from "../server/places/machines.mjs";
 
 const CFG = { port: 0, daemon: "http://daemon.invalid", bearer: "operator-test-token", workspace: "Northwind", lead: "lead@team", customer: null, owner: { name: "Maya" }, writes: false, appsRoot: null, roots: {}, origins: [], dataDir: null };
 const HOSTS = [
@@ -139,6 +139,33 @@ test("node shapes: infrastructure, a missing or odd session, and unknown states 
   assert.equal(nodeState({ sessionStatus: "resume_if_possible" }), "unknown");
   assert.equal(nodeState({ sessionStatus: "failed" }), "exited");
   assert.equal(nodeState({ sessionStatus: "running", intentionallyStopped: true }), "stopped");
+});
+
+test("why a seat isn't running: stopped on purpose, lost, let go, or tmux couldn't be read", () => {
+  const lost = { sessionStatus: "detached", attachmentType: "tmux", intentionallyStopped: false };
+  assert.equal(nodeState(lost), "detached");
+  assert.equal(nodeState({ ...lost, attachmentType: undefined }), "detached", "an older Core sends no attachmentType");
+  assert.equal(nodeState({ ...lost, attachmentType: null }), "released", "rig unclaim clears the binding; the session may still run");
+  assert.equal(nodeState({ ...lost, stopRequested: true }), "stopped", "gone before Core confirmed the stop a person asked for");
+  assert.equal(nodeState({ sessionStatus: "running", stopRequested: true }), "running", "asked to stop, but not gone yet");
+  assert.equal(nodeState({ sessionStatus: "exited", standbyStopped: true }), "stopped");
+  assert.equal(nodeState({ sessionStatus: "exited", identityVerdict: { verdict: "mismatch", reason: "pane_exited" } }), "detached", "Core reports a pane that ended by itself as exited");
+  const unread = { verdict: "tmux_unavailable", reason: "tmux_unavailable" };
+  assert.equal(nodeState({ sessionStatus: "running", identityVerdict: unread }), "unreadable");
+  assert.equal(nodeState({ sessionStatus: "exited", intentionallyStopped: true, identityVerdict: unread }), "stopped", "a recorded stop needs no tmux read");
+  assert.equal(nodeState({ sessionStatus: "running", identityVerdict: { verdict: "confirmed" } }), "running");
+});
+
+test("this machine's seat: Core's node explains the chat roster's state, and never contradicts it", () => {
+  const stopped = { sessionStatus: "exited", intentionallyStopped: true }, unread = { sessionStatus: "running", identityVerdict: { verdict: "tmux_unavailable" } };
+  assert.equal(seatState("exited", stopped), "stopped");
+  assert.equal(seatState("detached", { sessionStatus: "detached", attachmentType: null }), "released");
+  assert.equal(seatState("exited", { sessionStatus: "exited", identityVerdict: { reason: "pane_exited" } }), "detached");
+  assert.equal(seatState("running", unread), "unreadable");
+  assert.equal(seatState("running", stopped), "running", "the node was read before the seat started again");
+  assert.equal(seatState("starting", stopped), "starting");
+  assert.equal(seatState("detached", { sessionStatus: "running" }), "detached", "the node was read before the session went");
+  assert.equal(seatState("detached", undefined), "detached", "no node: the roster's word");
 });
 
 test("a machine's own page: an https origin from the entry's notes, and nothing else ever leaves", async (t) => {

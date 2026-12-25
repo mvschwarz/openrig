@@ -272,9 +272,9 @@ window.harness.run = async () => {
   const page = (agent, tab = "") => R(ctx.href({ agent, ...(tab ? { tab } : {}) }));
   await place.main(main(), page("m:laptop:checker@team", "about"), fresh(), again());
   check("its page names it and its machine", main().querySelector(".ahead2 b")?.textContent === "checker" && $("#main [data-machine-sub]")?.textContent === "Codex · dev · laptop", $("#main [data-machine-sub]")?.textContent);
-  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Offline", $("#main [data-machine-chip]")?.textContent);
+  check("its state, in the Agents pages' words", $("#main [data-machine-chip] [data-true-state]")?.textContent === "Stopped unexpectedly", $("#main [data-machine-chip]")?.textContent);
   const about = Object.fromEntries($$("#main table.tbl tr").map((tr) => [tr.cells[0]?.textContent, tr.cells[1]?.textContent]));
-  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Offline", JSON.stringify(about));
+  check("About rows: machine, seat, app, model and the same state", about.Machine === "laptop" && about.Seat === "checker@team" && about.App === "Codex" && about.Model === "opus" && about.State === "Stopped unexpectedly", JSON.stringify(about));
   const tabs = $$("#main nav[data-machine-tabs] a");
   check("its tabs: Conversation, Terminal, Work, What it knows and About, each at its own address, About selected", tabs.map((a) => a.textContent).join("|") === `Conversation|${MTWORDS.terminal}|Work|What it knows|${MTWORDS.about}`
     && tabs.every((a) => a.getAttribute("href") === ctx.href({ agent: "m:laptop:checker@team", tab: a.dataset.tab })) && tabs.find((a) => a.getAttribute("aria-current") === "page")?.textContent === MTWORDS.about, tabs.map((a) => `${a.textContent}=${a.getAttribute("href")}`).join(" "));

@@ -109,7 +109,7 @@ export const stuckLine = (st) => stuckWords(st).replace(/^Stuck: /, "Stuck · ")
 /**
  * The PROGRESS cell's words, tone and bar: where the item is in its workflow (when Core numbers it), then what holds it. Only what's known.
  * @param {any} i the item @param {{ you?: boolean, paused?: boolean, stuck?: boolean, held?: any }} o
- * @returns {{ words: string, tone: "" | "warn" | "bad" | "done", bar: { k: number, n: number } | null }}
+ * @returns {{ words: string, tone: "" | "off" | "warn" | "bad" | "done", bar: { k: number, n: number } | null }}
  */
 export function progressOf(i, { you = false, paused = false, stuck = false, held = /** @type {any} */ (null) } = {}) {
   if (!i?.open) return { words: i?.stateWords ?? (i?.state ? `“${i.state}” (unknown state)` : WWORDS.state.done), tone: "done", bar: null };
@@ -119,7 +119,7 @@ export function progressOf(i, { you = false, paused = false, stuck = false, held
   // An update to a person is something to read (items.mjs fyi): "For you · FYI", never "Waiting to start" as if someone would.
   if (i.fyi) return { words: i.stateWords ?? "For you · FYI", tone: "", bar: null };
   if (you) return { words: then(WWORDS.onYou), tone: "warn", bar };
-  if (held) return { words: `${step || WWORDS.state[i.state === "pending" ? "pending" : "in-progress"]} · ${held.reason === "signin" ? WKWORDS.pausedSignin : WKWORDS.pausedStopped}`, tone: "warn", bar };
+  if (held) return { words: `${step || WWORDS.state[i.state === "pending" ? "pending" : "in-progress"]} · ${held.reason === "signin" ? WKWORDS.pausedSignin : WKWORDS.pausedStopped}`, tone: held.onPurpose ? "off" : "warn", bar };
   if (i.state === "in-progress") return paused ? { words: `${step || WWORDS.state["in-progress"]} · ${WWORDS.pausedAt}`, tone: "warn", bar } : { words: step || WWORDS.state["in-progress"], tone: "", bar };
   if (i.state === "blocked" && isOwnerHold(i.blockedOn)) return { words: then(WKWORDS.onHold), tone: "", bar };
   if (i.state === "blocked") {
@@ -169,7 +169,7 @@ export function listModel(items, { agents = new Map(), show = "all", find = "", 
   for (const r of paused) { const k = r.i.assignee.address, e = byAgent.get(k) ?? { id: k, a: r.a, rows: [] }; e.rows.push(r); byAgent.set(k, e); }
   const byHeld = new Map();
   for (const r of rows.filter((x) => x.held)) { const k = r.i.assignee.address, e = byHeld.get(k) ?? { id: k, a: r.a, rows: [] }; e.rows.push(r); byHeld.set(k, e); }
-  return { rows, shown, counts, streams: [...streams.values()].sort((x, y) => y.count - x.count || x.name.localeCompare(y.name)), prompts: [...byAgent.values()], helds: [...byHeld.values()], show, find: q };
+  return { rows, shown, counts, streams: [...streams.values()].sort((x, y) => y.count - x.count || x.name.localeCompare(y.name)), prompts: [...byAgent.values()], helds: [...byHeld.values()].filter((h) => !h.a?.held?.onPurpose), show, find: q };
 }
 
 /** The summary under the title: "11 items in 4 workstreams · 2 waiting on you · 1 agent waiting at a prompt · 1 stuck" (only what's > 0). */
@@ -210,7 +210,7 @@ export function noticeTpl(m, ctx, onShow) {
     m.show === "prompt" ? nothing : html`<button class="or-act main" type="button" @click=${() => onShow("prompt")}>${WKWORDS.showThem}</button>`}</div>`;
 }
 
-/** Team recovery: one line per agent that holds open items because it stopped or can't work until a sign-in, with its one action: Restart
+/** Team recovery: one line per agent that holds open items because it stopped (not on purpose: listModel leaves those out) or can't work until a sign-in, with its one action: Restart
  *  (its page, the confirm open) or Sign in. Same notice as the prompt's. @param {{ id: string, a: any, rows: any[] }[]} helds @param {any} ctx */
 export function heldTpl(helds, ctx) {
   if (!helds?.length) return nothing;
@@ -219,7 +219,7 @@ export function heldTpl(helds, ctx) {
     const h = a?.held, name = a?.name ?? id.split("@")[0];
     const words = h?.reason === "signin" && h.provider ? WKWORDS.heldSignin(PROVIDER[/** @type {"claude" | "codex"} */ (h.provider)], !!h.lost, what, many) : WKWORDS.heldStopped(what, many);
     const go = h?.reason === "signin" ? html`<a class="v2a-go" href="/accounts">${WKWORDS.signIn}</a>` : html`<a class="v2a-go" href=${ctx.href({ agent: id, restart: "1" })}>${WKWORDS.restartIt(name)}</a>`;
-    return html`<div class="or-notice warn band wk-notice" role="status" data-work-held=${h?.reason ?? ""}><p><span class="or-dot waiting" aria-hidden="true"></span><span><b>${name}</b>${words}</span></p>${go}</div>`;
+    return html`<div class=${`or-notice ${h?.onPurpose ? "" : "warn "}band wk-notice`} role="status" data-work-held=${h?.reason ?? ""}><p><span class=${`or-dot ${h?.onPurpose ? "offline" : "waiting"}`} aria-hidden="true"></span><span><b>${name}</b>${words}</span></p>${go}</div>`;
   });
 }
 
