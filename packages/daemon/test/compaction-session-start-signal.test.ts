@@ -155,6 +155,24 @@ it('a seat that compacts on its own while the /compact waits for idle gets no /c
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
 
+it('a report that lands while the paste is prepared, after the first write check, gets no /compact', async () => {
+  const f = fixture(); const e = f.daemon();
+  await e.maybeAutoCompact(high); completeMap(e);
+  const tmux = (f.transport as any).tmuxAdapter;
+  const paste = tmux.sendText;
+  // As the real adapter: the buffer is loaded first, then the caller's check runs right before the paste.
+  tmux.sendText = async (session: string, text: string, beforeInput?: () => void) => {
+    if (text.startsWith('/compact')) f.signals.push({observedAt: f.now(), generation: 'generation-one'});
+    try { beforeInput?.(); }
+    catch (error) { return {ok: false, code: (error as {code: string}).code, message: (error as Error).message, inputIssued: false}; }
+    return paste(session, text);
+  };
+  await e.maybeAutoCompact(high);
+  await tick(e);
+  expect(compacts(f)).toHaveLength(0);
+  expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
+});
+
 it('a report that lands after /compact was pasted does not withhold its Enter: no command is left in the input box', async () => {
   const f = fixture(); const e = f.daemon();
   await e.maybeAutoCompact(high); completeMap(e);
