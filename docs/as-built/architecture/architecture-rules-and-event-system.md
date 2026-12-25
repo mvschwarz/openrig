@@ -33,12 +33,14 @@ see `agent-spec-and-startup.md` for their flow detail; they are restated here as
 system-level invariants.
 
 1. No runtime Hono in `domain/` and `adapters/`. `adapters/` has none; `domain/`
-   has type-only Hono imports (`import type`) in **4** files
+   has type-only Hono imports (`import type`) in **7** files
    (`git grep -l 'from "hono' -- packages/daemon/src/domain packages/daemon/src/adapters | wc -l`).
-2. Routes depend on the domain; the domain does not depend on routes at
-   runtime. **1** type-only import crosses back:
-   `domain/project-classifier.ts:1` imports `IdentityProvenance` from
-   `routes/require-sender-identity.js`
+2. Routes depend on the domain; the domain is meant not to depend on routes at
+   runtime, but **3** files import from `routes/require-sender-identity.js`:
+   `domain/project-classifier.ts:1` (type-only, `IdentityProvenance`), and at
+   runtime `domain/gateway/human-registry.ts:25` (`canonicalSenderSession`) and
+   `domain/hosts/read-through.ts:33` (`BY_HEADER`, `resolveActorWithDeferral`,
+   `transportSenderSession`)
    (`git grep -lE 'from "(\.\./)+routes/' -- packages/daemon/src/domain packages/daemon/src/adapters | wc -l`).
 3. Shared DB-handle invariants are enforced at construction time.
 4. The reboot is engine-first: domain services land before public-surface
@@ -56,17 +58,17 @@ system-level invariants.
 10. Restore replay uses classification-free projection intent, not stale
     startup-time `no_op` / conflict classifications.
 11. Startup status is explicit session state: `pending`, `ready`,
-    `attention_required`, `failed` (`types.ts:102`).
+    `attention_required`, `failed` (`types.ts:135`).
 12. Session recency depends on monotonic ULIDs: `session-registry.ts` uses
     `monotonicFactory()`. Restore does not pick the newest session by max
     ULID; it resolves the active occupant recorded in the snapshot
     (`resolveActiveSnapshotSession`, `active-occupant.ts:74`, called at
-    `restore-orchestrator.ts:774` and `:971`).
+    `restore-orchestrator.ts:1744` and `:2706`, among other sites).
 13. Readiness checking is a retry loop with exponential backoff and
     configurable timeout, using adapter-specific probes (Claude TUI
     indicator, Codex ready message, terminal immediate).
 14. Restore outcome states are a fixed set (`RestoreNodeResult.status`,
-    `types.ts:475`): `resumed`, `rebuilt`, `fresh-primed`,
+    `types.ts:721`): `resumed`, `rebuilt`, `fresh-primed`,
     `awaiting-decision`, `attention_required`, `failed`, plus
     `operator_recovered` (set only by later reconciliation), `fresh`
     (retained only for the legacy continuity-restoring skip path) and
@@ -74,9 +76,11 @@ system-level invariants.
     restore leaves as it is). `rebuilt` = new process assembled from artifacts.
 15. Restore honesty: a failed resume stops loudly as `awaiting-decision`, with
     the blank session rolled back and no session running
-    (`restore-orchestrator.ts:1055`). No automatic fresh fallback. Fresh launch
+    (`restore-orchestrator.ts:2996`); if that blank session can't be confirmed
+    stopped, the seat reports `attention_required` with its session record left
+    in place (`:2698`). No automatic fresh fallback. Fresh launch
     is explicit follow-up only (`rig up --fresh <seats...>`,
-    `packages/cli/src/commands/up.ts:99`).
+    `packages/cli/src/commands/up.ts:162`).
 16. Post-command handoff required on `up`, `down`, `restore`,
     `snapshot create`: what happened + current state + next action.
 17. Session naming: `{pod}-{member}@{rig}` — human-authored,
@@ -86,22 +90,23 @@ system-level invariants.
 19. Transcripts: bounded capture — a periodic `tmux capture-pane` snapshot of
     the trailing lines (default 1000, every 2 s for an active seat) replaces
     the transcript file, replacing pipe-pane (`transcript-rotation.ts:3`,
-    `:27`–`28`; started at `node-launcher.ts:181`). An idle seat is captured
-    less often, within the 10-second freshness window (`:29`–`33`,
-    `:162`–`163`), and the file is rewritten only when the captured bytes
-    change (`:270`). `readTail` and `grep` strip ANSI; `readFull` returns the
+    `:28`–`29`; started at `node-launcher.ts:364`). An idle seat is captured
+    less often, within the 10-second freshness window (`:30`–`34`,
+    `:276`–`277`), and the file is rewritten only when the captured bytes
+    change (`:415`–`421`). `readTail` and `grep` strip ANSI; `readFull` returns the
     content unfiltered. `rig ask` transcript search: `rg`
     preferred, `grep -E` fallback.
 20. Config precedence: CLI flag > env var > config file
     (`~/.openrig/config.json`, or `$OPENRIG_HOME/config.json` when
-    `OPENRIG_HOME` is set; `packages/cli/src/config-store.ts:939`) > default.
+    `OPENRIG_HOME` is set; `packages/cli/src/openrig-compat.ts:47`–`50`) > default.
 21. Semi-deterministic calibration: build what agents use constantly. Agent
     handles edge cases from error messages.
 22. `rig ask` is context engineering: gathers evidence, does NOT call an
     external LLM. The agent IS the LLM. The exception is the explicit `--wake`
-    flag (`packages/cli/src/commands/ask.ts:88`), which runs one headless
-    question against an existing agent session (`codex exec resume` or
-    `claude -p --resume`, `packages/cli/src/ask-wake.ts:58`–`60`).
+    flag (`packages/cli/src/commands/ask.ts:153`): an explicitly native seat is
+    asked through its live run channel (`ask.ts:26`, `:231`); typed seats and
+    runtime IDs get one headless question against an existing agent session
+    (`codex exec resume` or `claude -p --resume`, `packages/cli/src/ask-wake.ts:58`–`60`).
 23. Spec library truth is YAML on disk; daemon owns the structured
     review/index/cache layer.
 24. Adopted-session parity is tmux-metadata parity, not fake env-var parity.
@@ -120,7 +125,7 @@ system-level invariants.
 
 The reboot supports `local:...` and `path:/abs/...` agent refs. Remote
 `agent_ref` sources remain unsupported and fail in preflight (schema
-validation, `rigspec-schema.ts:563`; restated in compat note 1).
+validation, `rigspec-schema.ts:736`; restated in compat note 1).
 
 ### Startup, delivery and launch invariants
 
@@ -130,27 +135,27 @@ comments:
 - **`ready` is not "submitted" and not "oriented".** A seat can reach
   `startupStatus: ready` while its startup text is unverified or still staged;
   `node.startup_ready` carries a `submission` block saying which
-  (`types.ts:220`). Orientation is a separate, challenge-verified proof:
-  `ready` never means oriented (`types.ts:222`–`227`). See
+  (`types.ts:385`). Orientation is a separate, challenge-verified proof:
+  `ready` never means oriented (`types.ts:391`–`396`). See
   `agent-spec-and-startup.md`.
 - **Default sends never block on busy or unknown.** `--wait-for-idle` is the
   caller's opt-in to wait, and a failed wait returns without sending. Otherwise
   only positive evidence of an open
   picker or approval prompt refuses a send; a busy or unknown seat gets the
-  message with an advisory warning (`session-transport.ts:1427`–`1433`). The
+  message with an advisory warning (`session-transport.ts:4526`–`4536`). The
   audited `--dangerously-interact` override is the only way past an open prompt.
 - **Non-interruptive mode is per-launch flags only.** It never changes
   permissions or native settings files, applies only to full-bypass Claude Code
   and Codex seats, and is saved per rig, off by default
   (`adapters/non-interruptive.ts:9`–`26`; `rigs.non_interruptive`, migration
-  `095`). A rig spec can author it as `non_interruptive` (`rigspec-schema.ts:179`).
+  `095`). A rig spec can author it as `non_interruptive` (`rigspec-schema.ts:204`).
 - **Inside a notify envelope, events are delivered from the log.** Within
-  `withNotifyEnvelope` (`event-bus.ts:106`–`112`), every event persisted through
+  `withNotifyEnvelope` (`event-bus.ts:162`–`171`), every event persisted through
   the event bus must be registered before the callback returns; after commit
   the bus delivers the committed rows from the log, and an unreadable row
   emits `event.delivery_poisoned`. Legacy callers outside an envelope persist
   inside their own transaction and notify subscribers explicitly after commit
-  (`persistWithinTransaction`, `:70`; for example `node-launcher.ts:241`).
+  (`persistWithinTransaction`, `:103`; for example `node-launcher.ts:409`).
 
 ## 2. Event system
 
