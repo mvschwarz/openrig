@@ -3558,6 +3558,26 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
       + `One notice goes out if it's still waiting then.`);
   });
 
+  it("#5196: a created row whose newest wake has a delivery state OpenRig doesn't write doesn't say nothing was typed", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "asker@r",
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const make = async () => (await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    const first = await make(), later = await make();
+    // The later held wake from the same sender folds the first's (#2430); the first is then woken again at the seat, and
+    // that wake's delivery state is one OpenRig doesn't write.
+    hold(first); hold(later);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'asker@r', 'worker@r', 'wake again', ?, 'paused', ?)`)
+      .run(`wake-intent-${first}-again`, first, new Date(Date.now() + 1000).toISOString());
+    for (const id of [first, later]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    const backstop = repo.waitingView(first)!.nextBackstop;
+    expect(backstop.held).toBeUndefined();
+    expect(backstop.note).toBe(`Held earlier by worker@r's typing guard: whether a wake for ${first} is still held at worker@r couldn't be read `
+      + `(unrecognised delivery state "paused"), so it's treated as unclaimed work (rig queue show ${first}).`);
+  });
+
   it("a registered alias without an intent (owner@kernel) is suppressed like its @external address", async () => {
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "owner@kernel", body: "Pick option A or B",
       summary: "A or B?", evidenceRef: "rig queue show qitem-fixture", humanAlert: true });
