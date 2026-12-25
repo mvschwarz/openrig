@@ -64,10 +64,11 @@ interface Network { id: string; handle: string | null; label: string | null }
  *  The daemon keeps names by this rule where it reads them (packages/daemon/src/domain/text-cut.ts displayLine, which also keeps a
  *  joiner between two emoji); a change to one belongs in the other. */
 const plainLine = (text: string): string => stripVTControlCharacters(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
-/** A network as a person reads it: its label and handle. */
+/** A network as a person reads it: its label and handle, else its id. Each is the account's text, so each prints as a plain line;
+ *  the daemon matches a name copied from here (displayLine). */
 const networkName = (network: Network): string => {
   const handle = network.handle ? plainLine(network.handle) : "";
-  return `${plainLine(network.label ?? "") || network.id}${handle ? ` (${handle})` : ""}`;
+  return `${plainLine(network.label ?? "") || plainLine(network.id)}${handle ? ` (${handle})` : ""}`;
 };
 /** " in <network>" when the network is known; nothing otherwise, so one enrollment reads as it always has. */
 const inNetwork = (network: Network | null | undefined): string => (network ? ` in ${networkName(network)}` : "");
@@ -478,11 +479,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       if (choice === undefined) {
         const res = await daemon.get<{ installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
         if (res.status >= 400) return finish(res.status, res.data, opts.json, () => "");
-        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has.
+        // As the daemon names one: its id here, else its network's id or handle, else a label only one enrollment has; a handle or
+        // label matches as stored or as printed (plainLine), so a name copied from status names the enrollment it was printed for.
         const among = res.data.installations ?? [];
         const own = among.find((i) => i.id === network);
-        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network);
-        const labeled = among.filter((i) => i.network?.label === network);
+        const named = own ? [own] : among.filter((i) => i.network?.id === network || i.network?.handle === network || (!!i.network?.handle && plainLine(i.network.handle) === network));
+        const labeled = among.filter((i) => i.network?.label === network || (!!i.network?.label && plainLine(i.network.label) === network));
         const found = named.length === 1 ? named : named.length === 0 && labeled.length === 1 ? labeled : [];
         if (found.length !== 1) {
           console.error(named.length > 1 || (named.length === 0 && labeled.length > 1)

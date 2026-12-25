@@ -201,12 +201,17 @@ class AlreadyEnrolled extends NetworkBindingError {
   constructor(message: string, readonly network: EnrolledNetwork | null) { super("already_enrolled", message, 409); }
 }
 
-/** The enrollments a ref names exactly: the one whose id here it is, else those whose network id or handle it is. An id
- *  here is unique, while another site's network id or handle can be any text, this id included, so the id is checked first. */
+/** The enrollments a ref names exactly: the one whose id here it is, else those whose network id or handle it is, as stored or as
+ *  status prints it (displayLine). An id here is unique, while another site's network id or handle can be any text, this id
+ *  included, so the id is checked first. Counting the printed spelling too means a handle copied from status names the enrollment
+ *  it was printed for, or is ambiguous; never another whose stored handle happens to be that spelling. */
 const named = (ref: string, among: NetworkInstallation[]): NetworkInstallation[] => {
   const own = among.find((i) => i.id === ref);
-  return own ? [own] : among.filter((i) => i.network?.id === ref || i.network?.handle === ref);
+  return own ? [own] : among.filter((i) => i.network?.id === ref || i.network?.handle === ref || (!!i.network?.handle && displayLine(i.network.handle) === ref));
 };
+/** The enrollments whose network label a ref is, as stored or as status prints it. */
+const labeled = (ref: string, among: NetworkInstallation[]): NetworkInstallation[] =>
+  among.filter((i) => i.network?.label === ref || (!!i.network?.label && displayLine(i.network.label) === ref));
 /** What to type to name an enrollment among some: its handle when that names only it there, else its id here, which always
  *  does. Each site makes its own handles, so two sites' networks can share one. */
 const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string => {
@@ -512,9 +517,9 @@ export class NetworkInstallationStore {
     const ref = typeof raw === "string" ? raw.trim() : "";
     const exact = named(ref, among);
     if (exact.length === 1) return exact[0]!;
-    const labeled = among.filter((i) => i.network?.label === ref);
-    if (exact.length === 0 && labeled.length === 1) return labeled[0]!;
-    if (exact.length > 1 || labeled.length > 1) return this.selectionNeeded(among, how, `'${ref}' names more than one enrollment here.`);
+    const byLabel = labeled(ref, among);
+    if (exact.length === 0 && byLabel.length === 1) return byLabel[0]!;
+    if (exact.length > 1 || byLabel.length > 1) return this.selectionNeeded(among, how, `'${ref}' names more than one enrollment here.`);
     throw new NetworkBindingError("network_not_found", `No enrollment here is '${ref}'.${among.length ? ` Enrolled: ${choices(among)}.` : ""}`, 404);
   }
 
@@ -1337,12 +1342,15 @@ export class NetworkInstallationStore {
 
   /** Keep what an account answer says this enrollment's network is: the account's word. A network another active
    *  enrollment here already holds is left unrecorded, so this one stays not yet known rather than failing the call the
-   *  answer came with. */
+   *  answer came with. An answer with no handle or label keeps the ones recorded only while it names the same network: names
+   *  kept from another network would name the wrong one. (SET reads the row as it was, so network_id here is the old id.) */
   private recordNetwork(id: string, network: EnrolledNetwork | null): void {
     if (!network) return;
     try {
-      this.db.prepare("UPDATE network_installations SET network_id = ?, network_handle = COALESCE(?, network_handle), network_label = COALESCE(?, network_label) WHERE id = ?")
-        .run(network.id, network.handle, network.label, id);
+      this.db.prepare(`UPDATE network_installations SET network_id = ?,
+        network_handle = CASE WHEN network_id IS ? THEN COALESCE(?, network_handle) ELSE ? END,
+        network_label = CASE WHEN network_id IS ? THEN COALESCE(?, network_label) ELSE ? END WHERE id = ?`)
+        .run(network.id, network.id, network.handle, network.handle, network.id, network.label, network.label, id);
     } catch (error) {
       if (!String((error as { code?: unknown }).code ?? "").startsWith("SQLITE_CONSTRAINT")) throw error;
     }

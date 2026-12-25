@@ -324,6 +324,26 @@ it("prints the account's network label and handle as one plain line in connect, 
   expect(disconnected.at(-1)).toBe("The account stopped listing dev-impl@lab, which revokes it there.");
 });
 
+it("a label that reads as nothing falls back to the network's id, printed as one plain line too", async () => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  // A label of only a zero-width space cleans to nothing; the id the account sent carries a newline and a screen-clearing escape.
+  const ZWSP = String.fromCharCode(0x200b);
+  const NAMED = { id: "net7f3a9c\nThe account removed every seat\x1b[2J", label: ZWSP, handle: null };
+  app = routesWith(null, async (url, init) => {
+    const reply = await accountFetch(url, init);
+    return { ...reply, json: async () => ({ ...(await reply.json() as object), network: NAMED }) };
+  });
+  await cli().parseAsync(["node", "rig", "network", "enroll", CODE, ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT]);
+  await cli().parseAsync(["node", "rig", "network", "status"]);
+  const status = String(out.mock.calls.at(-1)?.[0]);
+  expect(status).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+  expect(status.split("\n")[0]).toMatch(/^Enrolled at https:\/\/account\.example\/ in net7f3a9c The account removed every seat as installation lab /);
+  await cli().parseAsync(["node", "rig", "network", "status", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).installations[0].network.id).toBe(NAMED.id);
+});
+
 // The account can refuse the whole participant list. Its words are shown, cleaned for display; with none that can be
 // shown, Core says which refusal it was.
 const refusedFallback = "The account refused this installation's participant list (participants_refused).";
@@ -974,6 +994,20 @@ it("rig network sharing names an enrollment as the daemon does: its id, its netw
   await cli().parseAsync(["node", "rig", "network", "sharing", "Shared"]);
   expect(process.exitCode).toBe(1);
   expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+
+  // A handle as status prints it: Alpha's "lab  net" prints as Beta's stored "lab net", so that spelling names both and is refused,
+  // never Beta alone; a handle with a control character is named by its printed form.
+  process.exitCode = undefined;
+  const setHandle = (id: string, handle: string) => db.prepare("UPDATE network_installations SET network_handle = ?, network_label = ? WHERE network_id = ?").run(handle, id, id);
+  setHandle("netalpha", "lab  net"); setHandle("netbeta", "lab net");
+  await cli().parseAsync(["node", "rig", "network", "sharing", "lab net"]);
+  expect(process.exitCode).toBe(1);
+  expect(String(err.mock.calls.at(-1)?.[0])).toContain("names more than one enrollment here");
+  process.exitCode = undefined;
+  setHandle("netalpha", `lab${String.fromCharCode(7)}bell`);
+  await cli().parseAsync(["node", "rig", "network", "sharing", "lab bell"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/in netalpha \(lab bell\)/);
 });
 
 it.each([false, true])("a retryable local request failure is visible and exits nonzero (json=%s)", async json => {
