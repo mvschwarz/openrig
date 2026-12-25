@@ -19,7 +19,7 @@ import { HOSTED_RIG } from "./agent-page.mjs";
 import { herdrAppHref } from "./agent-page.mjs";
 import { EWORDS } from "./everything.mjs";
 import { announceSignIn } from "./signin-banner.mjs";
-import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
+import { dayMonth, KERNEL_RIG, LWORDS, FILTERS, FILTER_WORDS, buildModel, rigsOf, podsOf, inFilter, needsLook, quietOffline, worstOf, stateCounts, rowsIn, parseScope, scopeKey, search, findRows, saysOf, agentsLink, hereSubOf, hereLocationOf, asksFrom, topologyOf } from "./locations.mjs";
 import { cardAddress } from "./address-view.mjs";   // a network agent's card: its address under the name
 import { notesAction } from "./setup-notes.mjs";   // an agent that started without its setup notes: its card's one action
 import { walkTopology, TWORDS, studioPath } from "../../kit/topology.mjs";
@@ -59,6 +59,8 @@ export const VWORDS = Object.freeze({
   running: "Running", notConnected: "Not connected", lastSeenAt: (/** @type {string} */ t) => `Last seen ${t}`,
   checking: "Checking whether this device can reach it…", openThere: (/** @type {string} */ rig) => `Open ${rig}'s Studio ↗`,
   pinnedNone: "Nothing pinned yet. Pin an agent from its page.", none: "No agents here yet.", noneMatch: "No agent matches.",
+  // The main view's search on a phone (no sidebar there): by name, with the chips; nothing found says what was typed.
+  find: "Find an agent", noneFound: (/** @type {string} */ q) => `No agents match '${q}'`,
   // All agents with no agent anywhere: nothing is filtered, so it says what's true, by the location when there's one.
   noneYet: (/** @type {string} */ where) => (where ? `No agents on ${where} yet.` : "No agents yet."),
   legendLines: "a rig and its pods", selected: "Selected", zoom: "Zoom", zoomIn: "Zoom in", zoomOut: "Zoom out", fit: "Fit",
@@ -385,6 +387,20 @@ export async function agentsSidebar(/** @type {HTMLElement} */ el, /** @type {an
   if (rigs.length && await shouldCheckQuietly(globalThis.navigator?.permissions ?? null).catch(() => false)) for (const l of rigs) check(l);
 }
 let sideQuery = "", sideDraw = () => {};
+// The main view's search (a phone's, where there's no sidebar): kept for the page, like the sidebar's, so Back from an agent finds it as left.
+let mainQuery = "";
+// A phone's Locations fold: kept for the page too, so Back from a location finds it open as left.
+let placesOpen = false;
+export const _setMainQuery = (/** @type {string} */ q) => { mainQuery = q; };   // tests: what a person typed into it
+/** The main view's search field: the kit's .or-search, shown only on a phone (the sidebar's Find is the computer's). Drawn in the page's one
+ *  template, so a redraw keeps the field, its focus and its caret. @param {string} q @param {(q: string) => void} onInput */
+export const mainFindTpl = (q, onInput) => html`<label class="or-search v2-mainfind v2-phone-only">${trusted(icon("search", { size: 14 }))}<input type="search" data-main-find placeholder=${VWORDS.find} aria-label=${VWORDS.find} autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" .value=${q} @input=${(/** @type {any} */ e) => onInput(String(e.target.value ?? ""))}></label>`;
+/** What the main view shows for a search and a chip: the agents the search finds (the sidebar's own matching, locations.mjs findRows), then
+ *  the chip's among them. `found` is what the chips count. @param {import("./locations.mjs").Row[]} all @param {string} q @param {string} filter */
+export function shownRows(all, q, filter) {
+  const found = findRows(all, q);
+  return { found, rows: found.filter((r) => inFilter(r, filter)) };
+}
 const roots = new WeakMap(), rootOf = (/** @type {any} */ el) => { let r = roots.get(el); if (!r || r.parentNode !== el) roots.set(el, (r = mount(el))); return r; };
 // "/" takes you to the search (its .or-key hint): the shell's one installSearchKey; a terminal types into xterm's textarea, so
 // the key stays there.
@@ -445,6 +461,16 @@ export function drillTop(/** @type {any} */ model, /** @type {string[]} */ pins,
     ...drillRows(model),
     ...(onMachine ? [] : [{ key: "add", ic: treeIcon("add"), label: LWORDS.addLocation, href: "/agents/add-machine" }])];
 }
+/**
+ * All agents on a phone: its agents come first. The levels (a row for every location, then the add links) pushed every
+ * card off the first screen, so they fold into one "Locations" row, with the worst state inside as its dot. "All agents" isn't a row here
+ * (the title says it), and Pinned keeps its own row once a person pins something: the lead, pinned by default, is already the Talk button. With no agents yet the rows stand open: adding is the thing to do.
+ * @param {ReturnType<typeof drillTop>} items @param {any} model @param {boolean} pinnedRow @param {boolean} open @param {(open: boolean) => void} onToggle
+ */
+export function phoneTopTpl(items, model, pinnedRow, open, onToggle) {
+  const pinned = items.filter((x) => x.key === "pinned" && x.count && pinnedRow), rows = items.filter((x) => !x.head && x.key !== "all" && x.key !== "pinned");
+  return html`${pinned.length ? drillTpl(pinned) : nothing}<details class="or-disclosure v2-places v2-phone-only" ?open=${open || !model.rows.length} @toggle=${(/** @type {any} */ e) => onToggle(e.target.open === true)}><summary><span class="or-tree-label">${LWORDS.locations}</span><span class="or-tree-count">${model.locations.length || ""}</span>${dotOf(worstOf(model.rows) ?? "")}</summary>${drillTpl(rows)}</details>`;
+}
 const headTpl = (/** @type {{ crumbs?: any, kicker?: string, ic?: any, title: any, first?: any, sub?: any, right?: any }} */ h) => html`<header class="v2-head"><div class="v2-headtext">${h.crumbs ?? nothing}${
   h.kicker ? html`<p class="v2-kicker">${h.kicker}</p>` : nothing}<h1 class="v2-title">${h.ic ?? nothing}${h.title}</h1>${h.first ? html`<p class="v2-first" data-first-action>${h.first}</p>` : nothing}${h.sub ? html`<p class="v2-sub">${h.sub}</p>` : nothing}</div>${h.right ? html`<div class="v2-switches">${h.right}</div>` : nothing}</header>`;
 
@@ -473,7 +499,7 @@ export function cardMeta(/** @type {import("./locations.mjs").Row} */ r, /** @ty
   if (r.net && /^[rh]:/.test(r.loc)) return [app, locName].filter(Boolean).join(" · ");
   if (r.net) {
     const whose = r.whose === "yours" ? "yours" : r.whose === "shared" ? "shared" : r.whose ? `${r.whose}'s` : "";
-    const what = r.loc === "chat" ? `${whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
+    const what = r.loc === "chat" ? `${whose === "yours" ? "your " : whose ? `${whose} ` : "a "}chat agent` : r.loc === "coding" ? whose || "a coding agent" : r.loc === "personal" ? whose || "a personal agent" : r.loc === "elsewhere" ? (r.place && r.place !== LWORDS.anotherComputer ? `on ${r.place}` : "on another computer") : "";
     return [app, what].filter(Boolean).join(" · ");
   }
   // A Hosted box's generic rig ("hosted") is left out, and so is its pod: the location's name says which team (e.g. "Claude Code ·
@@ -537,7 +563,7 @@ export function cardsTpl(/** @type {any} */ model, /** @type {import("./location
   const quiet = whole && scope.kind !== "pod" ? rows.filter((r) => quietOffline(r, now)) : [];
   const rest = rows.filter((r) => !look.includes(r) && !quiet.includes(r));
   const out = [];
-  if (look.length) out.push(html`<section class="v2-section"><p class="v2-kicker v2-look">${LWORDS.needsLook(look.length)} <span>${LWORDS.always}</span></p>${gridTpl(look, ctx, locName, size)}</section>`);
+  if (look.length) out.push(html`<section class="v2-section"><p class="v2-kicker v2-look" title=${LWORDS.always}>${LWORDS.needsLook(look.length)}</p>${gridTpl(look, ctx, locName, size)}</section>`);
   if (scope.kind === "all" || scope.kind === "pinned") {
     for (const l of model.locations) {
       const here = rest.filter((r) => r.loc === l.key); if (!here.length) continue;
@@ -820,6 +846,9 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
   if (SIZES.includes(route.size)) store.set("size", route.size);
   let filter = FILTERS.includes(store.get("filter", "all")) ? store.get("filter", "all") : "all";
   const pick = (/** @type {string} */ f) => { filter = f; store.set("filter", f); draw(); };
+  const find = (/** @type {string} */ q) => { mainQuery = q; draw(); };
+  // The search field shows only on a phone; on a wider screen what was typed there doesn't hide cards nobody can see why are gone.
+  const narrow = () => { const sh = /** @type {any} */ (el).closest?.("openrig-shell"); return !sh || sh.hasAttribute("narrow"); };
   const herdr = { at: /** @type {string | null} */ (null), st: { busy: false, said: "" } };
   const root = mount(el);
   let enteredComputer = false;
@@ -846,7 +875,8 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
       if (typeof el.querySelector === "function" && !el.dataset?.copyWired) { el.dataset.copyWired = "1"; installCopy(el); }
       return;
     }
-    const all = rowsIn(model, scope, pins), rows = all.filter((r) => inFilter(r, filter));
+    const all = rowsIn(model, scope, pins), q = narrow() ? mainQuery.trim() : "", { found, rows } = shownRows(all, q, filter);
+    const whole = filter === "all" && !q;   // nothing narrows the list: the locations' own counts, the offline group, the empty locations
     const loc = scope.kind === "rig" || scope.kind === "pod" ? model.locations.find((x) => x.key === scope.loc) : null;
     const c = stateCounts(all);
     const title = scope.kind === "all" ? LWORDS.allAgents : scope.kind === "pinned" ? LWORDS.pinned : scope.kind === "rig" ? rigName(scope.rig ?? "", loc) || "—" : scope.pod || "—";
@@ -856,11 +886,12 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
       : html`${scope.kind === "rig" ? `${LWORDS.pods(new Set(all.map((r) => r.pod)).size)} · ` : ""}${LWORDS.seats(all.length)} · ${LWORDS.working(c.working)}${c.needs ? html` · <span class="v2-state waiting">${LWORDS.needYou(c.needs)}</span>` : nothing}${c.stuck ? html` · <span class="v2-state stuck">${LWORDS.stuck(c.stuck)}</span>` : nothing}${c.offline ? ` · ${LWORDS.offline(c.offline)}` : ""}`;
     const crumbs = scope.kind === "pinned" ? crumbsTpl([UP, { label: LWORDS.pinned }], true) : loc ? crumbsTpl([UP, { label: `${loc.name}${loc.sub ? ` · ${loc.sub}` : ""}`, href: agentsLink({ scope: scopeKey.loc(loc.key) }) },
       ...(scope.kind === "pod" ? [{ label: rigName(scope.rig ?? "", loc) || "—", href: agentsLink({ scope: scopeKey.rig(scope.loc, scope.rig ?? "") }) }] : []), { label: scope.kind === "rig" ? LWORDS.rig : LWORDS.pod }]) : nothing;
-    const content = loading && !all.length ? trusted(waiting(VWORDS.reading)) : scope.kind === "all" && !all.length ? html`<p class="v2-none">${VWORDS.noneYet(model.locations.length === 1 ? model.locations[0].name : "")}</p>` : view === "table" ? tableTpl(model, rows, scope, ctx) : view === "graph" ? graphTpl(model, rows, scope, ctx, filter === "all") : cardsTpl(model, rows, scope, ctx, size, filter === "all");
+    const content = loading && !all.length ? trusted(waiting(VWORDS.reading)) : scope.kind === "all" && !all.length ? html`<p class="v2-none">${VWORDS.noneYet(model.locations.length === 1 ? model.locations[0].name : "")}</p>` : q && !found.length ? html`<p class="v2-none" role="status" data-main-none>${VWORDS.noneFound(q)}</p>`
+      : view === "table" ? tableTpl(model, rows, scope, ctx) : view === "graph" ? graphTpl(model, rows, scope, ctx, whole) : cardsTpl(model, rows, scope, ctx, size, whole);
     const herdrHere = loc?.kind === "here" && scope.kind === "rig" ? herdrButton(ctx, herdr.at, scope.rig ?? "", herdr.st, draw, signal) : nothing;
-    // A phone has no sidebar: one level of collapsed rows, then this level's cards. All agents: Pinned and the Locations;
+    // A phone has no sidebar: one level of collapsed rows, then this level's cards. All agents: Pinned and the Locations, folded (phoneTopTpl);
     // a rig: its pods. Each row is an address, so Back goes up a level.
-    const drill = scope.kind === "all" ? drillTpl(drillTop(model, pins, onMachinePage(ctx)))
+    const drill = scope.kind === "all" ? (loading && !all.length ? nothing : phoneTopTpl(drillTop(model, pins, onMachinePage(ctx)), model, pins.some((id) => id !== ctx.lead), placesOpen, (open) => { placesOpen = open; }))
       : scope.kind === "rig" && loc ? drillTpl(podsOf(all, ctx.lead).filter((p) => p.pod).map((p) => ({ key: `p:${p.pod}`, ic: treeIcon("pod"), label: html`<b>${p.pod}</b>`,
         count: p.rows.length, dot: worstOf(p.rows), href: agentsLink({ scope: scopeKey.pod(loc.key, scope.rig ?? "", p.pod) }) }))) : nothing;
     const fa = scope.kind === "all" && !(loading && !all.length) ? firstAction(model, typeof ctx.lead === "string" ? ctx.lead : null) : null;
@@ -869,7 +900,8 @@ export async function agentsMain(/** @type {HTMLElement} */ el, /** @type {any} 
     const first = !fa ? nothing : fa.kind === "talk" ? html`<a class="or-btn small v2-firstbtn" data-first-action href=${agentHref(ctx, fa.id)}>${bare(LWORDS.talkTo(fa.name, fa.team, fa.rig))}</a>`
       : html`<a class="or-btn small v2-firstbtn" data-first-action href=${agentHref(ctx, "add-machine")}>${trusted(icon("add", { size: 14 }))}${bare(LWORDS.addFirstTeam).replace(/ to get started$/, "")}</a>`;
     render(html`<div class="v2-page" data-scope=${scopeS || "all"} data-view=${view}>${headTpl({ crumbs, ic: scope.kind === "rig" ? treeIcon("rig") : nothing, title, sub, right: html`${first}${herdrHere}${switches(scopeS, view, size)}` })}${
-      drill}${all.length ? chips(all, filter, pick) : nothing}${content}</div>`, root);
+      // A phone's search, above the levels: while it holds words, the levels give way to what it finds.
+      all.length ? mainFindTpl(mainQuery, find) : nothing}${q ? nothing : drill}${all.length ? chips(found, filter, pick) : nothing}${content}</div>`, root);
     // The kit's graph: its zoom (and its lines, when there are any), once per canvas; a redraw keeps the canvas, a new view makes a new one.
     const g = /** @type {any} */ (el.querySelector?.(".or-graph") ?? null);
     if (g && !g.__orGraph) { const undo = installGraph(g); signal.addEventListener("abort", undo, { once: true }); }

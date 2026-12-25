@@ -476,7 +476,13 @@ document.addEventListener("click", (e) => {
       S.info = await api("/api/studio/info").then((x) => (x.ok === false ? S.info : x)); drawYouMenu(); drawHeader(); drawExposed(); render();
     }); return;
   }
-  if (t.tagName === "A" && t.dataset.place && t.getAttribute("slot") === "tools" && parse().place.id === t.dataset.place) { e.preventDefault(); toggleSidebar(t); return; }
+  if (t.tagName === "A" && t.dataset.place && t.getAttribute("slot") === "tools" && parse().place.id === t.dataset.place) {
+    e.preventDefault();
+    // On a phone the tab bar is the way back, as in a phone's own apps: the open place's tab, tapped on a page inside it (an agent, a card),
+    // goes to the place's front. On its front, and on a computer (where the sidebar holds the list), it shows or hides the sidebar.
+    if (shell().hasAttribute("narrow") && !R.atFront(location.href, t.dataset.place)) { go(t.getAttribute("href") ?? `/${t.dataset.place}`); return; }
+    toggleSidebar(t); return;
+  }
   // A link whose own handler already took the click (a document card opening its reading in the drawer, peekDoc) isn't followed as well
   // (the card opened the drawer and then the page went to Files, so the drawer came up empty and the sidebar reloaded).
   if (t.tagName === "A" && !e.defaultPrevented) {

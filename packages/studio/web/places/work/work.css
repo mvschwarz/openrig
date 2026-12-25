@@ -81,6 +81,7 @@
 .wk-fcards{display:flex;flex-wrap:wrap;gap:8px}
 .wk-fcard{display:flex;flex-direction:column;gap:2px;min-width:180px;padding:10px 14px;border-radius:var(--or-radius-card,8px);box-shadow:inset 0 0 0 1px var(--or-line);color:var(--or-text);text-decoration:none}
 .wk-fcard:hover{background:var(--or-side-selected)}
+@media (max-width:560px){.wk-fcard{flex:1 1 100%}}   /* a phone: one under another, one width */
 .wk-fcard b{font-weight:500}
 .wk-sdone{margin-top:12px}
 .wk-intent .intent{max-width:none}
@@ -109,6 +110,27 @@
    lines and its next step in the first cell; where it is, owner, proof and last moved as short columns that never wrap a word; on a narrow
    page the owner and last moved give way. */
 .wk-slicesw{container-type:inline-size}
+/* The missions: a table where there's room; on a phone each mission is a block (its columns wrapped one word a line and ran off the edge):
+   the name and two lines of its intent, then its slices, what needs attention and when it moved on one quiet line. */
+.wk-missionsw{container-type:inline-size}
+.wk-missions .lnk:has(+ .chip){margin-right:8px}   /* the Tour tag sat against the mission's name; on its own line it starts at the edge */
+/* What's still being read, above the page: on the page's own edge. */
+.wk-still{margin:0;padding:16px 28px 0}
+@media (max-width:760px){.wk-still{padding:12px 16px 0}}
+.wk-mintent{display:block}
+.wk-mproj{display:inline}
+@container (max-width:620px){
+  .wk-missions,.wk-missions tbody{display:block}
+  .wk-missions thead{display:none}
+  .wk-missions tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:12px 16px;box-shadow:inset 0 -1px 0 var(--edge)}
+  .wk-missions tr:last-child{box-shadow:none}
+  .wk-missions td{display:block;min-width:0;padding:0;box-shadow:none;color:var(--or-muted);font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+  .wk-missions td:first-child{flex:1 0 100%;color:var(--or-text);font-size:var(--or-body-size);line-height:var(--or-body-lh)}
+  .wk-missions td:nth-child(3):not(:has(.chip)),.wk-missions td:last-child:has(> .muted){display:none}
+  .wk-missions td:last-child::before{content:"Moved "}
+  .wk-mproj{display:block} .wk-msep{display:none}
+  .wk-mintent{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+}
 .wk-slices{table-layout:fixed}
 .wk-slices td{vertical-align:top}
 .wk-slices th:not(:first-child),.wk-slices td:not(:first-child){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -120,6 +142,19 @@
 .wk-snext{display:block;margin-top:4px;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
 .wk-snext .lab{margin-right:4px}
 @container (max-width:620px){.wk-slices .wk-c-owner,.wk-slices .wk-c-moved{display:none}}
+/* A phone: a block per slice, as the missions are. The name column was a third of the width, three words a line. */
+@container (max-width:480px){
+  .wk-slices,.wk-slices tbody{display:block}
+  .wk-slices thead{display:none}
+  .wk-slices tr{display:flex;flex-wrap:wrap;gap:6px 12px;padding:12px 16px;box-shadow:inset 0 -1px 0 var(--edge)}
+  .wk-slices tr:last-child{box-shadow:none}
+  .wk-slices td{display:block;width:auto;padding:0;box-shadow:none}
+  .wk-slices td:first-child{flex:1 0 100%;min-width:0}
+  .wk-slices td.wk-c-where,.wk-slices td.wk-c-proof{width:auto;font-size:var(--or-meta-size);line-height:var(--or-meta-lh)}
+  .wk-slices td.wk-c-proof{color:var(--or-muted)}
+  .wk-slices td.wk-c-proof::before{content:"Proof "}
+  .wk-slices td.wk-c-proof.none{display:none}
+}
 
 /* After walking both pages at the real width: one-line crumbs and states, the next step on one quiet line, the slice's work
    table sized for a laptop, related work and all files folded behind their counts. */
