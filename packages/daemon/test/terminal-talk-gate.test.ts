@@ -122,8 +122,41 @@ describe("TalkGate", () => {
     await h.admit({ type: "text", text: "\x1b[A" });
     shown = "/quit";
     expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/quit" });
-    shown = "/quit is a command";
+    shown = "say /quit later";
     expect(await h.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+
+  // Claude Code's slash menu completes "/exi" to /exit at Enter, and while it's open Core's composer reader can't
+  // read the box (state unknown), so a /exit brought back from history passed too.
+  it("refuses a line the slash menu would complete to /exit or /quit, and reads the prompt row itself while the menu is open", async () => {
+    for (const typed of ["/exi", "/e", "/q", "/exit now", "/quit"]) {
+      expect(await new TalkGate(probe()).admit({ type: "text", text: `${typed}\r` })).toMatchObject({ ok: false, why: "leave" });
+    }
+    expect(await new TalkGate(probe()).admit({ type: "text", text: "/exi\r" })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    for (const fine of ["/export", "/", "/help", "/exits are documented", "hello /exit"]) {
+      expect(await new TalkGate(probe()).admit({ type: "text", text: `${fine}\r` })).toEqual({ ok: true });
+    }
+    // History: the viewer's line is unknown, the composer reader says unknown (null), and the screen shows /exit with the menu open.
+    const menu = ["  ● Done.", "", RULE, "❯ /exit", RULE, "  /exit            Exit the REPL", "  /export          Export the conversation"].join("\n");
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => menu, composer: async () => null });
+    await g.admit({ type: "keys", keys: ["Up"] });
+    expect(await g.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: false, why: "leave", key: "/exit" });
+    // With the menu open on an ordinary line, Enter passes.
+    const ok = new TalkGate({ foreground: async () => "claude", screen: async () => menu.replace("❯ /exit", "❯ /help"), composer: async () => null });
+    await ok.admit({ type: "keys", keys: ["Up"] });
+    expect(await ok.admit({ type: "keys", keys: ["Enter"] })).toEqual({ ok: true });
+  });
+
+  it("a second Ctrl-C that would quit the agent is held back; Ctrl-C that stops work passes", async () => {
+    let footer = "  ⏵⏵ auto mode on (shift+tab to cycle)";
+    const g = new TalkGate({ foreground: async () => "claude", screen: async () => composer("❯ ", footer) });
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: true });
+    footer = "  Press Ctrl-C again to exit";
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+    expect(await g.admit({ type: "text", text: "\x03" })).toEqual({ ok: false, why: "leave", key: "a second Ctrl-C" });
+    footer = "  ctrl + c again to quit";   // Codex's words
+    expect(await g.admit({ type: "keys", keys: ["C-c"] })).toMatchObject({ ok: false, key: "a second Ctrl-C" });
+    expect(talkLine({ why: "leave", key: "a second Ctrl-C" }, "x")).toBe("Talk doesn't send a second Ctrl-C, which would leave a command line behind. Switch to Full terminal if you mean it.");
   });
 
   it("a ! where this viewer's line is unknown is refused when the composer shows nothing typed", async () => {

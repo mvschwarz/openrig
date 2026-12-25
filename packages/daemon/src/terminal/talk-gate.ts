@@ -1,4 +1,4 @@
-import { composerShellMode } from "../domain/composer-prompts.js";
+import { composerShellMode, findComposerInputLineIndex, readComposerPromptLine } from "../domain/composer-prompts.js";
 import type { TerminalInputMessage } from "./TerminalSessionBroker.js";
 
 // Talk: the agent terminal's default. A person types to the agent and it answers. What a terminal can do beyond that is the owner's
@@ -45,7 +45,29 @@ export type TalkDecision = { ok: true } | { ok: false; why: TalkWhy; key?: strin
 const ENTER = new Set(["Enter", "C-m", "KPEnter"]);
 const LEAVE_KEYS = new Map([["C-d", "Ctrl-D"], ["C-z", "Ctrl-Z"], ["C-\\", "Ctrl-\\"]]);
 const LEAVE_CHARS = new Map([["\x04", "Ctrl-D"], ["\x1a", "Ctrl-Z"], ["\x1c", "Ctrl-\\"]]);
-const LEAVE_LINES = new Set(["/exit", "/quit"]);
+const LEAVE_LINES = ["/exit", "/quit"];
+/**
+ * The leave command a line would run at Enter, or null. A slash command runs with whatever follows it ("/exit now"), and the harness's
+ * slash menu completes a prefix: "/exi" + Enter runs /exit in Claude Code (its menu highlights it). So "/e", "/ex", "/q"... count too.
+ */
+export function leaveCommand(text: string): string | null {
+  const cmd = text.trim().split(/\s+/)[0] ?? "";
+  if (!cmd.startsWith("/") || cmd.length < 2) return null;
+  return LEAVE_LINES.find((l) => l === cmd || l.startsWith(cmd)) ?? null;
+}
+/** The harness is waiting for a second Ctrl-C to quit: Claude Code says "Press Ctrl-C again to exit" under its box, Codex "ctrl + c
+ *  again to quit". Then the next Ctrl-C leaves the agent, so Talk holds it back. */
+const EXIT_ARMED = /ctrl\s*[-+]?\s*c\s+again\s+to\s+(exit|quit)/i;
+const SECOND_CTRL_C = "a second Ctrl-C";
+/** The text on the screen's composer prompt row ("❯ …" or Codex's "› …"), read plainly: Core's composer reader gives up while Claude
+ *  Code's slash menu is open under the box (it pushes the footer away), which is exactly when "/exit" is on that row. */
+function promptRowText(screen: string | null): string | null {
+  if (!screen) return null;
+  const lines = screen.replace(/\s+$/, "").split("\n");
+  const i = findComposerInputLineIndex(lines);
+  const row = i < 0 ? null : readComposerPromptLine(lines[i]!);
+  return row ? row.text : null;
+}
 /** Keys (and the same as text) that empty the composer's line: Ctrl-C, Ctrl-U, Esc. They pass, and end a held line. */
 const CLEAR_KEYS = new Set(["C-c", "C-u", "Escape"]);
 const CLEAR_CHARS = new Set(["\x03", "\x15"]);
@@ -94,12 +116,15 @@ export class TalkGate {
 
   private async enter(line: string | null): Promise<TalkDecision> {
     if (line !== null && line.startsWith("!")) return { ok: false, why: "bang" };
-    if (line !== null && LEAVE_LINES.has(line.trim())) return { ok: false, why: "leave", key: line.trim() };
+    const typed = line === null ? null : leaveCommand(line);
+    if (typed) return { ok: false, why: "leave", key: typed };
     // What this viewer typed isn't the whole composer (history, another viewer, a line edited with the cursor): read it from the screen.
     const screen = await this.screen();
     if (screen && composerShellMode(screen)) return { ok: false, why: "bang" };
-    const shown = await this.composer();
-    if (shown !== null && LEAVE_LINES.has(shown)) return { ok: false, why: "leave", key: shown };
+    // The composer as Core's reader sees it, else its prompt row as the screen shows it (history, the slash menu open).
+    const shown = (await this.composer()) ?? promptRowText(screen);
+    const leaving = shown === null ? null : leaveCommand(shown);
+    if (leaving) return { ok: false, why: "leave", key: leaving };
     return { ok: true };
   }
 
@@ -111,10 +136,17 @@ export class TalkGate {
     return (await this.composer()) === "";
   }
 
+  /** The screen says the next Ctrl-C quits the agent. */
+  private async exitArmed(): Promise<boolean> {
+    const screen = await this.screen();
+    return !!screen && EXIT_ARMED.test(screen.split("\n").slice(-8).join("\n"));
+  }
+
   private async keys(keys: string[]): Promise<TalkDecision> {
     let line = this.line, held = this.held;
     for (const k of keys) {
       if (LEAVE_KEYS.has(k)) return { ok: false, why: "leave", key: LEAVE_KEYS.get(k) };
+      if (k === "C-c" && await this.exitArmed()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
       if (CLEAR_KEYS.has(k)) { line = ""; held = false; continue; }
       if (held) {
         // Enter ends the held line and is swallowed (the agent's composer is empty: the "!" never reached it).
@@ -137,6 +169,7 @@ export class TalkGate {
     // A paste is judged as a whole: any of its lines starting with "!" refuses all of it.
     for (let i = 0; i < text.length; i++) {
       const ch = text[i]!;
+      if (ch === "\x03" && await this.exitArmed()) return { ok: false, why: "leave", key: SECOND_CTRL_C };
       if (CLEAR_CHARS.has(ch)) { line = ""; held = false; continue; }
       if (ch === "\x1b") {
         // A lone Esc clears like the Esc key; an escape sequence (an arrow, Home) moves through the line, so the line is unknown.
