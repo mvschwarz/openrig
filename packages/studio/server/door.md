@@ -234,7 +234,9 @@ socket or through a link on the agent port. Your door still decides every person
   host sends on it, and only for a seat it has checked with OpenRig as running on this computer.
 - **What an app sees.** The principal `{ access: "agent", agent: "<member@rig>" }`, and the request header
   `x-openrig-identity: {"agent":"<member@rig>"}`, written from the checked seat alone. An agent is attributed as itself, by its
-  seat, never as a person or as the computer's owner.
+  seat, never as a person or as the computer's owner. The apps runtime and providers are told to read that header
+  (`OPENRIG_STUDIO_IDENTITY_HEADER=x-openrig-identity`, added to your door's own `child.env`), and any `x-openrig-identity` a
+  person's request carries is dropped before your door sees it, so only this socket or your door writes one.
 - **What it keeps out.** A person or process on another computer, and any other user on this one, can't open the socket, so they
   can't be taken for an agent. Everything from outside the computer reaches the apps through the UI's port and your door, as
   before.

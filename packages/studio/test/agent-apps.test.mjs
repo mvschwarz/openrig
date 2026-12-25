@@ -9,7 +9,7 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import install, { agentHeaders, seatOf, DOOR_ENV, SOCKET_ENV } from "../server/agent-hooks.mjs";
+import install, { agentHeaders, seatOf, DOOR_ENV, SOCKET_ENV, IDENTITY_ENV } from "../server/agent-hooks.mjs";
 import { createHost, agentAppsSocketOf, AGENT_NO_APPS } from "../server/host.mjs";
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "studio-agent-"));
@@ -118,6 +118,54 @@ test("agent hooks: no seat, a bad seat or two seats are refused and reach no app
   assert.equal(bad.status, 400);
   assert.match(await upgradeOn(w.sock), / 403 /);
   assert.equal(w.routed.length, 0, "nothing reached an app");
+});
+
+// A door with its own child.env, whose admission records the identity header it was handed and admits anyone.
+const DOOR_WITH_ENV = `
+  export const seen = { identity: [] };
+  export default async function install() {
+    return { admission: {
+        http(req, res, next) { seen.identity.push([req.headers["x-openrig-identity"], req.rawHeaders.some((h) => h.toLowerCase() === "x-openrig-identity")]); return next({ person: "ada" }); },
+        upgrade(req, socket, head, next) { seen.identity.push([req.headers["x-openrig-identity"], null]); return next({ person: "ada" }); } },
+      prefix: "door-",
+      child: { env() { return { DOOR_SETTING: this.prefix + "set", ${IDENTITY_ENV}: "x-door-own" }; }, nodeArgs: () => ["--door-arg"], prefix: "door-" } };
+  }`;
+
+test("agent hooks: with the agent socket open, the SDK's children are told the identity header, after the door's own env, and no person's request brings one in", async (t) => {
+  const w = await installed(t, { door: doorFile(tmp(), DOOR_WITH_ENV) });
+  const mod = await import(w.door);
+  assert.deepEqual(w.hooks.child.env(), { DOOR_SETTING: "door-set", [IDENTITY_ENV]: "x-openrig-identity" }, "the door's env kept, the identity header named last");
+  assert.deepEqual(w.hooks.child.nodeArgs(), ["--door-arg"]);
+  // A person's real request, through a listener as the SDK's: an identity header sent in (twice, too) is gone before the door sees it.
+  const server = http.createServer((req, res) => w.hooks.admission.http(req, res, () => { res.writeHead(200); res.end(`identity: ${req.headers["x-openrig-identity"] ?? "none"}`); }));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close());
+  const sent = await new Promise((resolve, reject) => {
+    const c = net.connect(server.address().port, "127.0.0.1", () => c.write("GET /api/files/tree HTTP/1.1\r\nHost: 127.0.0.1\r\nx-openrig-identity: {\"agent\":\"dev-qa@team\"}\r\nX-OpenRig-Identity: {\"agent\":\"other@team\"}\r\nConnection: close\r\n\r\n"));
+    let b = ""; c.on("data", (d) => { b += d; }); c.on("end", () => resolve(b)); c.on("error", reject);
+  });
+  assert.match(sent.split("\r\n")[0], / 200 /);
+  assert.match(sent, /identity: none/, "nothing reaches the apps as an identity");
+  w.hooks.admission.upgrade({ headers: { "x-openrig-identity": '{"agent":"dev-qa@team"}' } }, {}, null, () => {});
+  assert.deepEqual(mod.seen.identity, [[undefined, false], [undefined, null]], "the door never sees one either");
+  // The agent socket still writes the identity from the checked seat.
+  await socketRequest(w.sock, "/api/files/tree", { headers: { "x-openrig-session": "dev-qa@team" } });
+  assert.equal(w.routed[0].headers["x-openrig-identity"], '{"agent":"dev-qa@team"}');
+});
+
+test("agent hooks: without the agent socket, the door's admission and child go on as they are: no identity header named", async (t) => {
+  const { home } = homeWithFolder();
+  const open = path.join(home, "open"); fs.mkdirSync(open, { mode: 0o755 }); fs.chmodSync(open, 0o755);
+  const door = doorFile(tmp(), DOOR_WITH_ENV);
+  const hooks = await install({ env: { [DOOR_ENV]: door, [SOCKET_ENV]: path.join(open, "apps-agent.sock"), HOME: home }, route: () => assert.fail("never routed"), log: () => {} });
+  t.after(() => hooks.close());
+  assert.deepEqual(hooks.child.env(), { DOOR_SETTING: "door-set", [IDENTITY_ENV]: "x-door-own" }, "the door's own env, untouched");
+  const req = { headers: { "x-openrig-identity": "the door's to decide" }, rawHeaders: ["x-openrig-identity", "the door's to decide"] };
+  hooks.admission.http(req, {}, () => {});
+  assert.deepEqual((await import(door)).seen.identity, [["the door's to decide", true]]);
+  // And a door with no child seam gets one only with the socket open.
+  const w = await installed(t);
+  assert.deepEqual(w.hooks.child.env(), { [IDENTITY_ENV]: "x-openrig-identity" });
+  assert.deepEqual(w.hooks.child.headers(), { "x-test-child": "k" });
 });
 
 test("agent hooks: seatOf and agentHeaders on their own", () => {

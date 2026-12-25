@@ -6,7 +6,8 @@
 //
 // - People: admission is the door's own. The door module (OPENRIG_STUDIO_DOOR) is loaded and installed with the same ctx, and what it
 //   returns is passed through as it is: admission, describe, transformShell, place, onHealth, child. close closes the agent socket
-//   below, then calls the door's. Nothing about a person's request changes.
+//   below, then calls the door's. Nothing about a person's request changes, except that an identity header it carries is dropped
+//   before the door's admission sees it (below).
 // - Agents: one more listener, a unix socket (OPENRIG_STUDIO_AGENT_APPS_SOCKET) beside the UI host's local socket, in the same folder.
 //
 // Owner-only, precisely:
@@ -24,6 +25,12 @@
 //   on this socket never reaches an app; the identity header is written here, from the checked seat alone. WebSocket upgrades are
 //   refused (403): the public apps an agent opens (Files, Writing) use plain requests, and the terminals stay a person's.
 //
+// - What the apps are told: with the socket open, every Node child the SDK starts (the runtime and the providers) gets
+//   OPENRIG_STUDIO_IDENTITY_HEADER=x-openrig-identity through the SDK's child.env, added to the door's own child.env. A provider reads
+//   that header only when it's named so and the SDK's child key marker is present (contract/server-hooks.md, "the child key"). For the
+//   header to name no one falsely, a person's request has any x-openrig-identity dropped before the door's admission sees it, so only
+//   this socket (from the checked seat) or the door itself writes one.
+//
 // When the socket can't be made (its folder fails the check, its path is too long or taken by something that isn't a socket), one
 // boot log line says why and the runtime runs on with the door alone: people are unaffected, and an agent finds no apps to open.
 import http from "node:http";
@@ -37,6 +44,8 @@ export const DOOR_ENV = "OPENRIG_STUDIO_DOOR";
 export const SOCKET_ENV = "OPENRIG_STUDIO_AGENT_APPS_SOCKET";
 /** Where apps read who is asking: the established identity header (contract/server-hooks.md, "Headers"). */
 export const IDENTITY_HEADER = "x-openrig-identity";
+/** The environment variable that names it to the SDK's children (the apps runtime and the providers). */
+export const IDENTITY_ENV = "OPENRIG_STUDIO_IDENTITY_HEADER";
 /** The header Core's UI host names the checked seat in, on this socket only. */
 export const SEAT_HEADER = "x-openrig-session";
 // The headers that go on to the apps: plain request metadata and body framing, nothing that says who someone is.
@@ -59,6 +68,34 @@ export function seatOf(req) {
 export function agentHeaders(req, seat) {
   for (const k of Object.keys(req.headers)) if (!KEEP.has(k)) delete req.headers[k];
   req.headers[IDENTITY_HEADER] = JSON.stringify({ agent: seat });
+}
+
+/** Drops every copy of the identity header from a request, in each view of its headers. Returns nothing; rewrites req. */
+export function dropIdentity(req) {
+  // Node builds headers and headersDistinct from rawHeaders on first read, so both are built before rawHeaders shrinks.
+  const h = req.headers, d = req.headersDistinct, raw = req.rawHeaders;
+  if (h) delete h[IDENTITY_HEADER];
+  if (d) delete d[IDENTITY_HEADER];
+  if (Array.isArray(raw)) for (let i = raw.length - 2; i >= 0; i -= 2) if (String(raw[i]).toLowerCase() === IDENTITY_HEADER) raw.splice(i, 2);
+}
+
+/** The door's admission for people, with any identity header a request carries dropped first; a malformed one as it came. */
+function admitPeople(a) {
+  if (!a || typeof a.http !== "function" || typeof a.upgrade !== "function") return a;
+  return {
+    http(req, ...rest) { dropIdentity(req); return a.http.call(a, req, ...rest); },
+    upgrade(req, ...rest) { dropIdentity(req); return a.upgrade.call(a, req, ...rest); },
+  };
+}
+
+/** The door's child seam with the identity header named in child.env, after the door's own env; a malformed one as it came. */
+function childNaming(c) {
+  if (c != null && (typeof c !== "object" || (c.env != null && typeof c.env !== "function"))) return c;
+  const door = c ?? {};
+  const out = {};
+  for (const k of ["nodeArgs", "headers"]) if (door[k] !== undefined) out[k] = typeof door[k] === "function" ? door[k].bind(door) : door[k];
+  out.env = () => ({ ...(door.env ? door.env() : {}), [IDENTITY_ENV]: IDENTITY_HEADER });
+  return out;
 }
 
 /** The agent socket's request handler: a checked seat is routed as that agent; anything else is refused. */
@@ -111,6 +148,8 @@ export default async function install(ctx) {
     const v = hooks[k];
     if (v !== undefined) out[k] = typeof v === "function" ? v.bind(hooks) : v;
   }
+  // Only with the agent socket open: then the apps read the identity header, so no person's request may bring one in.
+  if (server) { out.admission = admitPeople(hooks.admission); out.child = childNaming(hooks.child); }
   out.close = () => {
     if (server) { try { server.close(); server.closeAllConnections?.(); } catch { /* already closed */ } }
     if (typeof hooks.close === "function") return hooks.close();
