@@ -130,8 +130,15 @@ composition:
       "kind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml # owner: Bob\n      order: 10\n      active: &on true\nready: *on\n");
     const off = planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", false)!.updated;
     expect(off).toContain("# owner: Bob");
-    expect((parse(off) as { ready: boolean }).ready).toBe(true);
+    expect(parse(off)).toMatchObject({ composition: { slices: [{ active: false }] }, ready: true });
     expect((parse(planMissionMembershipRemove(dir, "slices/01-first/slice.yaml")!.updated) as { ready: boolean }).ready).toBe(true);
+  });
+
+  it("writes a real false over an active flag with a string tag", () => {
+    fs.writeFileSync(path.join(dir, "mission.yaml"),
+      "kind: mission\ncomposition:\n  slices:\n    - ref: slices/01-first/slice.yaml\n      order: 10\n      active: !!str true # agreed\n");
+    const off = planMissionMembershipSetActive(dir, "slices/01-first/slice.yaml", false)!.updated;
+    expect(off).toContain("active: false # agreed");
   });
 
   it("removes a member and keeps the others as written", () => {

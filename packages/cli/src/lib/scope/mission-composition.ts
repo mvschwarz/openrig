@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { isMap, isSeq, parseDocument, visit } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 import { ScopeCliError } from "./types.js";
 import { pendingCompletedSliceRefs, markSliceRegistrationsVerified } from "./slice-claims.js";
 import {
@@ -221,7 +221,12 @@ function renderEdit(loaded: LoadedComposition, members: MissionSliceMembership[]
     slices.items = members.map((member) => {
       const entry = authored.get(member.ref);
       if (!entry || !isMap(entry.node)) return document.createNode(member);
-      if (entry.active !== member.active) entry.node.set("active", member.active);
+      if (entry.active !== member.active) {
+        // An authored tag such as `!!str` would turn the new flag into text.
+        const flag = entry.node.get("active", true);
+        if (isScalar(flag)) flag.tag = undefined;
+        entry.node.set("active", member.active);
+      }
       return entry.node;
     });
   } else {
