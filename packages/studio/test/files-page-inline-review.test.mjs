@@ -125,3 +125,46 @@ test("only an attribute's first copy is rewritten: a duplicate stays as the page
   assert.equal((await inlinePage(`<img src="a.png" src="../b.png">`, reader({ "a.png": "A" }))).html, `<img src="${A}" src="../b.png">`);
   assert.equal((await inlinePage(`<script src="a.js" src="b.js"></script>`, reader({ "a.js": "x()" }))).html, `<script>x()</script>`, "a dropped src goes with its copy");
 });
+
+test("an attribute with a character reference this file doesn't decode is never rewritten, so a kept URL keeps it", async () => {
+  const r = reader({ "a.png": "A" });
+  for (const tag of [`<img srcset="a.png 1x, b.png?c=&copy; 2x">`, `<div style="background:url(a.png), url(b.png?c=&copy;)">`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+  assert.equal((await inlinePage(`<img srcset="a.png 1x, b.png?c=&amp;d 2x">`, r)).html, `<img srcset="${A} 1x, b.png?c=&amp;d 2x">`, "a known one is decoded and written back");
+});
+
+test("a stylesheet linked many times is expanded once, and each link is still charged", async () => {
+  let reads = 0; const css = `a{b:url(x.png)}${" ".repeat(200000)}`;
+  await quick("2k links", () => inlinePage(`<link rel="stylesheet" href="s.css">`.repeat(2000), async (p) => { reads++; return p === "s.css" ? enc(css) : p === "x.png" ? enc("A") : null; }));
+  assert.equal(reads, 2);
+  const { html } = await inlinePage(`<link rel="stylesheet" href="s.css">`.repeat(40), reader({ "s.css": css, "x.png": "A" }));
+  assert.ok(html.length <= 40 * 40 + INLINE_OUTPUT_MAX, String(html.length));
+  assert.ok(html.includes(`<link rel="stylesheet" href="s.css">`), "past the budget, the rest stay links");
+});
+
+test("an expanded stylesheet is charged once: six copies of a large image that fit are inlined", async () => {
+  const big = new Uint8Array(INLINE_FILE_MAX);
+  const { html, inlined } = await inlinePage(`<link rel="stylesheet" href="s.css">`, reader({ "s.css": `a{b:${"url(a.png),".repeat(6)}none}`, "a.png": big }));
+  assert.ok(html.startsWith("<style>"), "inlined"); assert.equal(inlined, 7);
+});
+
+test("a raw-text element's own style attribute inlines, its body untouched", async () => {
+  assert.equal((await inlinePage(`<textarea style="background:url(a.png)"><img src="a.png"></textarea>`, reader({ "a.png": "A" }))).html,
+    `<textarea style="background:url(&quot;${A}&quot;)"><img src="a.png"></textarea>`);
+});
+
+test("a stylesheet's rebased reference keeps its folder's encoding: themes%23dark stays a folder", async () => {
+  const { html } = await inlinePage(`<link rel="stylesheet" href="themes%23dark/site.css">`, reader({ "themes#dark/site.css": "a{b:url(missing.png)}" }));
+  assert.equal(html, `<style>a{b:url("themes%23dark/missing.png")}</style>`);
+});
+
+test("a crossorigin link or script stays external, and a page with a <base href> is left as it is", async () => {
+  const r = reader({ "s.css": "a{}", "a.js": "x()", "a.png": "A" });
+  for (const tag of [`<link rel="stylesheet" href="s.css" crossorigin>`, `<script src="a.js" crossorigin="anonymous"></script>`, `<base href="https://cdn.example/"><img src="a.png">`])
+    assert.equal((await inlinePage(tag, r)).html, tag, tag);
+});
+
+test("inside a script's escape states only --> ends the escape; --!> doesn't (it ends a comment, not a script's escaped text)", async () => {
+  const page = `<script><!--<script>--!></script><script src=a.js></script></script>`;
+  assert.equal((await inlinePage(page, reader({ "a.js": "x()" }))).html, page);
+});
