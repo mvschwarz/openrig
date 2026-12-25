@@ -97,9 +97,10 @@ describe("refocus: the registrations' outer bound", () => {
       expect(refocus.length).toBeGreaterThan(0);
       for (const h of refocus) expect(h.timeout).toBe(60);
       // Claude's permission-answer hook waits as long as its prompt is open, which costs the terminal nothing (its dialog
-      // stays answerable): its own bound is checked in permission-answer-hook.test.ts.
+      // stays answerable): its own bound is checked in permission-answer-hook.test.ts. Codex's PermissionRequest hook is
+      // the same class, bounded by the opt-in pre-review window instead: its own bound is checked in openrig-core-plugin.test.ts.
       for (const h of entries.filter((e) => !e.command.includes("refocus.cjs") && !e.command.includes("precompact-hook")
-        && !e.command.includes("permission-answer.cjs"))) expect(h.timeout).toBe(5);
+        && !e.command.includes("permission-answer.cjs") && !e.command.includes("codex-permission-request.cjs"))) expect(h.timeout).toBe(5);
     }
   });
 });
