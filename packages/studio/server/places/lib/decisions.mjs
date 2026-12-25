@@ -96,12 +96,20 @@ export async function markRetired(daemon, id, name, actor) {
   return { ok: r.status === 201 || r.status === 200 };
 }
 
+/** A long sentence, shortened at a word and marked "…": cut at a fixed length, the page read "prints cleanly on A4 for the noticeboar". */
+const SENTENCE_MAX = 400;
+export function clip(s) {
+  if (s.length <= SENTENCE_MAX) return s;
+  const cut = s.slice(0, SENTENCE_MAX - 1), at = cut.lastIndexOf(" ");
+  return `${(at > SENTENCE_MAX / 2 ? cut.slice(0, at) : cut).replace(/[\s,;:—–-]+$/, "")}…`;
+}
+
 /** The citing sentence for one citation: the row's text that names the decision (its title or id), one sentence, else null. */
 export async function sentenceFor(daemon, cite, d) {
   const r = await daemon(`/api/queue/${encodeURIComponent(cite.qitemId)}`);
   if (r.status !== 200) return null;
   const texts = [r.body?.resolution, r.body?.body, r.body?.summary, ...(Array.isArray(r.body?.answers) ? r.body.answers.map((a) => a?.text) : [])].filter((t) => typeof t === "string");
-  const find = (list) => { for (const t of list) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return s.trim().slice(0, 400); return null; };
+  const find = (list) => { for (const t of list) for (const s of t.split(/(?<=[.!?])\s+|\n+/)) if (s.includes(d.title) || s.includes(d.id)) return clip(s.trim()); return null; };
   const hit = find(texts);
   if (hit) return hit;
   // An agent's own words on a row are usually its notes (`rig queue update --note`, what it says when it closes or parks), not the row's

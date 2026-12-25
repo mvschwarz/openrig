@@ -44,4 +44,5 @@ openrig-shell[narrow] .dec-page .v2-head:has(+ .dec-split[data-open]) .dec-filte
 .dec-cite { display: flex; flex-direction: column; gap: 2px; }
 .dec-cite + .dec-cite { padding-top: 8px; box-shadow: inset 0 1px 0 var(--or-row-line); }
 .dec-cite p { margin: 0; }
+.dec-cite .or-link { white-space: nowrap; }
 .dec-cite-said { color: var(--or-text); font: 400 var(--or-body-size)/var(--or-body-lh) var(--or-sans); overflow-wrap: anywhere; }

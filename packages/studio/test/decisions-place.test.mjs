@@ -15,7 +15,7 @@ import { handle as decisions, NOTICE } from "../server/places/decisions.mjs";
 import { handle as needs } from "../server/places/needs.mjs";
 import { _closeStores, _resetAgents } from "../server/places/lib/context.mjs";
 import { recordFromAnswer } from "../server/places/lib/decision-from-answer.mjs";
-import { writeRecord } from "../server/places/lib/decisions.mjs";
+import { writeRecord, clip } from "../server/places/lib/decisions.mjs";
 import { createHost } from "../server/host.mjs";
 
 const dirs = [];
@@ -373,6 +373,29 @@ test("cited in: the citing agent's sentence is found in its own notes on the row
   core.cite(id, "dev-ci@greystone", NOTED);
   const one = await call(decisions, core.d, cfg, { p: `/${id}` });
   assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.sentence]), [["dev-ci@greystone", "The job uses SQLite, per Importer database: SQLite."]]);
+});
+
+// In a walk, one agent that cited again on the same row filled Cited in with the same line 50 times, and pushed the other agents' citations
+// out of the newest 50.
+test("cited in: one entry per agent and row, at its latest citation; the rest counted are other citations, not repeats", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  const id = (await decideInNeeds(core, cfg)).body.decision.id;
+  core.cite(id, "dev-review@greystone", REVIEW);
+  for (let i = 0; i < 60; i++) core.cite(id, "dev-build@greystone", BUILD);
+  core.cite(id, "dev-review@greystone", BUILD);
+  const one = await call(decisions, core.d, cfg, { p: `/${id}` });
+  assert.deepEqual(one.body.decision.citedIn.map((c) => [c.agent, c.qitemId]), [["dev-review@greystone", REVIEW], ["dev-build@greystone", BUILD], ["dev-review@greystone", BUILD]]);
+  assert.equal(one.body.decision.citedMore, undefined, "nothing is hidden: three distinct citations");
+  assert.equal(one.body.decision.cited, 62, "the count is still every act");
+});
+
+test("cited in: a long sentence is cut at a word and marked, never mid-word", () => {
+  const long = `Following Importer database: SQLite, I ${"rewrote the fixtures, ".repeat(30)}and the noticeboard.`;
+  const out = clip(long);
+  assert.ok(out.length <= 400, String(out.length));
+  assert.match(out, / (rewrote|the|fixtures)…$/, out.slice(-30));
+  assert.equal(clip("Short, per Importer database: SQLite."), "Short, per Importer database: SQLite.");
+  assert.match(clip("x".repeat(500)), /^x{399}…$/, "one long word is cut at the limit");
 });
 
 test("a write that doesn't name the view it was made from is refused, like a stale one; nothing changes", async () => {
