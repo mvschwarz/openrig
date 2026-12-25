@@ -22,6 +22,7 @@ import type {
   InstalledResource, ProjectionResult, StartupDeliveryResult, ReadinessResult,
   HarnessLaunchResult, ForkSource,
 } from "../domain/runtime-adapter.js";
+import { typedStartupText } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
 import { isPerSeatRoleGuidance, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
@@ -143,7 +144,7 @@ export class StubRuntimeAdapter implements RuntimeAdapter {
           }
           case "send_text": {
             if (binding.tmuxSession) {
-              const textResult = await this.tmux.sendText(binding.tmuxSession, content);
+              const textResult = await this.tmux.sendText(binding.tmuxSession, typedStartupText(file, content));
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);
               const submitResult = await this.tmux.sendKeys(binding.tmuxSession, ["Enter"]);

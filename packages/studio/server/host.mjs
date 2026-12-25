@@ -955,6 +955,8 @@ const NOTICES = [
   ["Claude Code", /^\s*Base directory for this skill: /],
   ["Claude Code", /^\s*Your claude\.ai usage limit has reset\. Continue the task you were working on/],
   ["OpenRig", /^\s*OpenRig-generated identity context \(not a project task\):/], ["OpenRig", /^\s*OpenRig post-compaction turn boundary\./],
+  // A startup file OpenRig types after the launch input (its role or context file), under Core's own first line (startupFileHeader).
+  ["OpenRig", /^\s*OpenRig startup file \(not a project task\): /],
   ["OpenRig", /^\s*Please respond to this normal user message now by restoring this Claude session after compaction\./],
   ["OpenRig", /^\s*Now audit your compaction restore\b/],
   // From a managed seat's real JSONL (Claude Code 2.1.322-323).

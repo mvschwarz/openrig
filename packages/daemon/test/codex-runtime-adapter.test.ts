@@ -585,6 +585,14 @@ describe("Codex runtime adapter", () => {
     expect(tmux.sendKeys).toHaveBeenCalledWith("r01-qa", ["Enter"]);
   });
 
+  it("types a startup file's OpenRig header first, then a blank line, then the file", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/startup/context.md": "# Context" }), sleep: async () => {} });
+    await adapter.deliverStartup([{ path: "startup/context.md", absolutePath: "/rig/startup/context.md", ownerRoot: "/rig", deliveryHint: "send_text",
+      required: true, appliesOn: ["fresh_start"], typedHeader: "OpenRig startup file (not a project task): startup/context.md" }], makeBinding());
+    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "OpenRig startup file (not a project task): startup/context.md\n\n# Context");
+  });
+
   // OPR.0.3.3.16 - a >100KB send_text startup pack must still travel through the
   // sendText -> sleep -> sendKeys(["Enter"]) sequence unchanged. The large-payload
   // buffer mechanics live in TmuxAdapter; the adapter hands the full content to

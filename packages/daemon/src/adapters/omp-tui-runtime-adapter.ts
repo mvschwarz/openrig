@@ -7,6 +7,7 @@ import type {
   RuntimeAdapter, NodeBinding, ResolvedStartupFile, InstalledResource, ProjectionResult, StartupDeliveryResult,
   ReadinessResult, HarnessLaunchResult, ForkSource, GuidanceChoice, PreparedInput,
 } from "../domain/runtime-adapter.js";
+import { typedStartupText } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
 import { validateResumeToken } from "../domain/resume-token-validation.js";
@@ -347,13 +348,13 @@ export class OmpTuiRuntimeAdapter implements RuntimeAdapter {
           }
           case "send_text": {
             sendingInput = true;
-            if (sendInteractiveText) { await sendInteractiveText(content); break; }
+            if (sendInteractiveText) { await sendInteractiveText(typedStartupText(file, content)); break; }
             if (!binding.tmuxSession) throw new Error("No tmux session bound; no input was sent");
             {
               // Pasted into OMP's composer as one block, then submitted: one message, newlines included.
-              const received = this.prepareInput(binding.tmuxSession, content);
+              const received = this.prepareInput(binding.tmuxSession, typedStartupText(file, content));
               try {
-                const textResult = await this.tmux.sendText(binding.tmuxSession, content);
+                const textResult = await this.tmux.sendText(binding.tmuxSession, typedStartupText(file, content));
                 if (!textResult.ok) throw new Error(textResult.message);
                 const warning = await received();
                 if (warning) warnings.push(warning);

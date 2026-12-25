@@ -78,6 +78,8 @@ describe("startup prompt submission", () => {
     return { db, session, tmux, adapter, readFile, sleep, submitted, start, composer: () => composer };
   }
 
+  // A startup file typed after the launch input opens with OpenRig's own line (startupFileHeader), so a conversation view folds it.
+  const typed = (path: string, body: string) => `OpenRig startup file (not a project task): ${path}\n\n${body}`;
   const file = (name: string, required = true, deliveryHint = "send_text" as "send_text" | "auto" | "guidance_merge"): StartupInput["resolvedStartupFiles"][number] => ({
     path: name, absolutePath: `/fixture/${name}`, ownerRoot: "/fixture", deliveryHint, required, appliesOn: ["fresh_start", "restore"],
   });
@@ -105,7 +107,7 @@ describe("startup prompt submission", () => {
       expect(f.tmux.sendKeys).toHaveBeenCalledTimes(5);
       expect(f.submitted).toEqual(f.tmux.sendText.mock.calls.map(c => c[1]));
       expect(f.submitted[0]).toContain("first.md");
-      expect(f.submitted.slice(1)).toEqual(["Body of /fixture/second.md", "Body of /fixture/third.md"]);
+      expect(f.submitted.slice(1)).toEqual([typed("second.md", "Body of /fixture/second.md"), typed("third.md", "Body of /fixture/third.md")]);
     });
 
     it("reports a later file still staged after its retries without failing startup", async () => {
@@ -118,7 +120,7 @@ describe("startup prompt submission", () => {
       expect(f.tmux.sendText).toHaveBeenCalledTimes(2);
       expect(f.tmux.sendKeys).toHaveBeenCalledTimes(4);
       expect(f.submitted).toHaveLength(1);
-      expect(f.composer()).toBe("/fixture/second.md");
+      expect(f.composer()).toBe(typed("second.md", "/fixture/second.md"));
     });
 
     it.each(["send_text", "auto"] as const)("checks a single %s file without an identity action", async hint => {
@@ -148,7 +150,7 @@ describe("startup prompt submission", () => {
       expect(f.tmux.sendText).toHaveBeenCalledTimes(2);
       expect(f.tmux.sendKeys).toHaveBeenCalledTimes(3);
       expect(f.submitted[0]).toContain("Restore context");
-      expect(f.submitted[1]).toBe("/fixture/second.md");
+      expect(f.submitted[1]).toBe(typed("second.md", "/fixture/second.md"));
     });
 
     it("keeps an earlier staged observation and other warnings after a later file clears", async () => {
@@ -181,7 +183,7 @@ describe("startup prompt submission", () => {
       const result = await f.start({ startupActions: [], resolvedStartupFiles: [file("missing.md", required), file("last.md")] });
       expect(result.ok).toBe(!required);
       if (!result.ok) expect(result.errors).toEqual(["Post-launch file delivery failed: missing.md: missing file"]);
-      expect(f.submitted).toEqual(["/fixture/last.md"]);
+      expect(f.submitted).toEqual([typed("last.md", "/fixture/last.md")]);
     });
 
     it.each([false, true])("preserves required=%s transport errors and retains an earlier unknown observation", async required => {

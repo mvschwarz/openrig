@@ -24,6 +24,7 @@ import type {
   InstalledResource, ProjectionResult, StartupDeliveryResult, ReadinessResult,
   HarnessLaunchResult, ForkSource,
 } from "../domain/runtime-adapter.js";
+import { typedStartupText } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
 import { validateResumeToken } from "../domain/resume-token-validation.js";
@@ -277,7 +278,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
           case "send_text": {
             if (binding.tmuxSession) {
               // The runner reads pane stdin and forwards as RPC prompt (FR-3).
-              const textResult = await this.tmux.sendText(binding.tmuxSession, content);
+              const textResult = await this.tmux.sendText(binding.tmuxSession, typedStartupText(file, content));
               if (!textResult.ok) throw new Error(textResult.message);
               await this.sleep(200);
               const submitResult = await this.tmux.sendKeys(binding.tmuxSession, ["Enter"]);

@@ -243,6 +243,8 @@ test("deliveries fold; whole harness blocks drop; the person's slash commands an
     { from: "user", text: "<task-notification>\n<task-id>bx2</task-id>\n</task-notification>\nAlso, stop the deploy now", native: { kind: "input" } },
     { from: "user", text: summary, native: { kind: "input" } },
     { from: "user", text: '<pasted_content id="9f">\nOpenRig-generated identity context (not a project task):\nlead@team\n</pasted_content id="9f">', native: { kind: "input" } },
+    // A startup file OpenRig typed after the launch input, as Claude Code records it (its own pasted content, under Core's first line).
+    { from: "user", text: '<pasted_content id="39b7">\nOpenRig startup file (not a project task): agents/lead/startup/context.md\n\n# Lead — Startup Context\n\nYou just booted.\n</pasted_content id="39b7">', native: { kind: "input" } },
     { from: "user", text: '<pasted_content id="a1">\nPlease read REPO.md\nand tell me what it says\n</pasted_content id="a1">', native: { kind: "input" } },
     { from: "user", text: "Why did the <task-notification> tag show up earlier?", native: { kind: "input" } },
     { from: "agent", text: "Done." }];
@@ -253,6 +255,7 @@ test("deliveries fold; whole harness blocks drop; the person's slash commands an
     ["other", "Someone", "Merge."], ["me", "", "/deep-pr-review 42, focus on billing"], ["me", "", "Also, stop the deploy now"],
     ["other", "Claude Code", "This session is being continued from a previous conversation that ran out of context. The summary below..."],
     ["other", "OpenRig", "OpenRig-generated identity context (not a project task):"],
+    ["other", "OpenRig", "OpenRig startup file (not a project task): agents/lead/startup/context.md"],
     ["me", "", "Please read REPO.md\nand tell me what it says"], ["me", "", "Why did the <task-notification> tag show up earlier?"], ["agent", "", "Done."]]);
   assert.equal(shown[0].handoff, true); assert.equal(shown[3].original, summary, "a folded opening keeps its original (Show details)");
   assert.ok(!JSON.stringify(shown).includes("/home/tenant907"), "no harness paths reach the page");
@@ -285,6 +288,7 @@ test("unwrapPasted and plumbingOf, case by case", () => {
     ["Base directory for this skill: /home/x/.claude/skills/refocusing\n\n# Refocusing", "Claude Code"],
     ["Your claude.ai usage limit has reset. Continue the task you were working on when the limit was hit.", "Claude Code"],
     ["OpenRig-generated identity context (not a project task):\nx", "OpenRig"], ["OpenRig post-compaction turn boundary. Please acknowledge", "OpenRig"],
+    ["OpenRig startup file (not a project task): agents/operator/agent/startup/context.md\n\n# Operator Agent — Startup Context", "OpenRig"],
     ["Please respond to this normal user message now by restoring this Claude session after compaction. x", "OpenRig"],
     ["Now audit your compaction restore before doing any other work.", "OpenRig"], ["Now audit your compaction restore: read", "OpenRig"],
     ["OpenRig automatic compaction preparation is now required. Current context", "OpenRig"],

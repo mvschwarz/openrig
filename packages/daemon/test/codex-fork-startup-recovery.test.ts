@@ -20,6 +20,8 @@ const PARENT = "01970000-0000-7000-8000-000000000001";
 const CHILD = "01970000-0000-7000-8000-000000000002";
 const STARTED = "Sat Jan  1 12:00:00 2000";
 const ROLE = "Review this project's changes as the independent builder.";
+// Typed after the launch input, the role opens with OpenRig's own line (startupFileHeader), so a conversation view folds it.
+const TYPED_ROLE = `OpenRig startup file (not a project task): role.md\n\n${ROLE}`;
 
 describe("late Codex fork identity", () => {
   let db: Database.Database;
@@ -108,7 +110,7 @@ describe("late Codex fork identity", () => {
     threadId = CHILD;
     availableAfter = 21;
     expect(await orch.startNode(input)).toMatchObject({ ok: true, continuityOutcome: "forked" });
-    expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, ROLE);
+    expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, TYPED_ROLE);
     expect(registry.resumeTokenMatches(input.sessionId, "codex_id", CHILD)).toBe(true);
   });
 
@@ -125,7 +127,7 @@ describe("late Codex fork identity", () => {
     expect(identityReads.at(-1)).toEqual([901, STARTED]);
     expect(tmux.sendShellCommand).toHaveBeenCalledTimes(1);
     expect(tmux.sendText).toHaveBeenCalledTimes(1);
-    expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, ROLE);
+    expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, TYPED_ROLE);
     expect(registry.resumeTokenMatches(input.sessionId, "codex_id", CHILD)).toBe(true);
     expect(registry.getSessionsForRig(input.rigId).map(s => s.id)).toEqual([input.sessionId]);
     expect(await lifecycle().continueStartup("builder@fork-recovery")).toMatchObject({ ok: false, code: "continuation_unavailable" });
@@ -350,7 +352,7 @@ describe("late Codex fork identity", () => {
       record(CHILD, "child-instance");
       expect(await orch.startNode(input)).toMatchObject({ ok: true, continuityOutcome: "forked" });
       expect(registry.resumeTokenMatches(input.sessionId, "codex_id", CHILD)).toBe(true);
-      expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, ROLE);
+      expect(tmux.sendText).toHaveBeenCalledWith(input.binding.tmuxSession, TYPED_ROLE);
     });
 
     it("continue delivers once a child's start-second record appears after the launch timed out", async () => {

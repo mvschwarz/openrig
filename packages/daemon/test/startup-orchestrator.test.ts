@@ -339,6 +339,16 @@ describe("StartupOrchestrator", () => {
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
   });
 
+  it("a startup file typed after the launch input opens with OpenRig's own line, so a conversation can fold it as OpenRig's", async () => {
+    const seed = seedSession();
+    const adapter = mockAdapter({ runtime: "codex" });
+    await createOrchestrator().startNode(makeInput(seed, { adapter,
+      resolvedStartupFiles: [{ path: "agents/lead/startup/context.md", absolutePath: "/fixture/context.md", ownerRoot: "/fixture",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }] }));
+    const typed = vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files).filter((f) => f.deliveryHint === "send_text");
+    expect(typed.map((f) => f.typedHeader)).toEqual(["OpenRig startup file (not a project task): agents/lead/startup/context.md"]);
+  });
+
   describe("OMP native input acknowledgement", () => {
     const sources = ["initial_identity", "restore_preload", "post_launch_file", "after_files", "after_ready"] as const;
 
@@ -1799,7 +1809,7 @@ describe("StartupOrchestrator", () => {
           expect(orchestrator.pendingStartupContext(seed.nodeId, seed.sessionId)).toMatchObject({ mode: "fresh" });
         } else {
           expect(sent(typed)).toEqual(["role.md", "a.md"]);
-          expect(composer).toBe("Contents of a.md");
+          expect(composer).toBe("OpenRig startup file (not a project task): a.md\n\nContents of a.md");
           expect(errorsOf(result).join(" ")).toContain("1 later startup input wasn't sent");
           const guidance = errorsOf(result).join(" ");
           expect(guidance).toContain("OpenRig pasted the next startup input in r01-impl but didn't press Enter");
