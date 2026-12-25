@@ -869,9 +869,23 @@ describe("a Pi seat's managed guidance goes to its own agent folder (#875)", () 
     expect(AGENT_FILE in fs.files).toBe(false);
   });
 
-  it("an OMP seat keeps the repository file: nothing has shown OMP loads its agent folder's AGENTS.md", () => {
-    const omp = new OmpRuntimeAdapter({ tmux: mockTmux(), fsOps: memFs(), stateRoot: STATE_ROOT, runnerEntryPath: RUNNER });
-    expect(omp.guidanceFileFor(seat)).toEqual({ file: null });
+  // #5030: OMP RPC loads PI_CODING_AGENT_DIR/AGENTS.md beside the repository's, so it takes Pi's resolution unchanged.
+  const ompWith = (fs: PiAdapterFsOps) =>
+    new OmpRuntimeAdapter({ tmux: mockTmux(), fsOps: fs, stateRoot: STATE_ROOT, runnerEntryPath: RUNNER });
+
+  it("an OMP seat takes Pi's resolution: its agent-folder AGENTS.md, and nothing without a session", () => {
+    const omp = ompWith(memFs());
+    expect(omp.guidanceFileFor(seat)).toEqual({ file: AGENT_FILE });
+    expect(omp.guidanceFileFor({ tmuxSession: null, cwd: "/work" } as never)).toEqual({ file: null });
+  });
+
+  it.each([
+    ["the agent AGENTS.md is a symlink", AGENT_FILE],
+    ["the agent folder is a symlink", piSeatPaths(STATE_ROOT, SESSION).agentDir],
+  ])("an OMP seat keeps the repository file when %s, and says so", (_case, linked) => {
+    const chosen = ompWith({ ...memFs(), linkInfo: (p: string) => (p === linked ? { link: true, nlink: 1 } : null) }).guidanceFileFor(seat);
+    expect(chosen.file).toBeNull();
+    expect(chosen.note).toMatch(/^omp: .* repository AGENTS\.md/);
   });
 });
 
