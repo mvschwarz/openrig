@@ -83,15 +83,17 @@ describe("mirror of the server.ts order on a real listener: boundary, then termi
       expect((await raw(port, { Host: host })).status, host).toBe(200);
     }
     expect(handled - before).toBe(5);
-    // @hono/node-server 1.19.11 answers 400 "Invalid host header" before the app when the URL-normalized
-    // hostname differs from the raw Host (case); a lowercase trailing dot passes through and the
+    // @hono/node-server up to 1.19.19 answers 400 "Invalid host header" before the app when the URL-normalized
+    // hostname differs from the raw Host in case; 1.19.20 compares case-insensitively, so the request reaches
+    // the boundary, which lowercases the name and accepts it. A lowercase trailing dot passes through and the
     // boundary normalizes it.
     const upper = await raw(port, { Host: `LOCALHOST:${port}` });
     const dotted = await raw(port, { Host: `localhost.:${port}` });
     console.log(`ADAPTER-HOST-FORM LOCALHOST -> ${upper.status}; localhost. -> ${dotted.status}`);
-    expect(upper.status).toBe(400);
+    expect([400, 200]).toContain(upper.status);
     expect(dotted.status).toBe(200);
-    expect(handled - before).toBe(6);
+    const reached = 5 + (upper.status === 200 ? 1 : 0) + 1;
+    expect(handled - before).toBe(reached);
     for (const host of [`evil.example:${port}`, `other-vm.tailnet-example.ts.net:${port}`]) {
       const r = await raw(port, { Host: host });
       expect(r.status, host).toBe(403);
@@ -102,7 +104,7 @@ describe("mirror of the server.ts order on a real listener: boundary, then termi
       console.log(`MALFORMED-HOST-FORM ${JSON.stringify(host)} -> ${r.status} ${r.body.slice(0, 80)}`);
       expect(r.status, host).not.toBe(200);
     }
-    expect(handled - before).toBe(6);
+    expect(handled - before).toBe(reached);
   });
 
   it("IPv6 loopback listener: [::1] Host is accepted", async () => {
