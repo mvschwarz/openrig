@@ -21,6 +21,7 @@ beforeEach(() => {
 printf '%s\\n' "$*" >> "$CALLS"
 if [ "$1 $2" = "queue whoami" ]; then printf '%s' "$ANSWER"; exit "\${ROLE_STATUS:-0}"; fi
 if [ "$1 $2" = "context get" ]; then printf 'CUSTOM REF CONTENT'; exit "\${CONTEXT_STATUS:-0}"; fi
+if [ "$1 $2" = "context work-install" ] && [ -n "$WORK_INSTALL" ]; then printf '%s' "$WORK_INSTALL"; exit 0; fi
 exit 1
 `);
   chmodSync(rig, 0o755);
@@ -98,61 +99,66 @@ fs.writeFileSync = (file, ...args) => {
   expect(state.contextOutput).toMatchObject({ status: "shortened", fullPath: null });
   expect(state.contextOutput.omittedBytes).toBeGreaterThan(0);
 });
-const WORLD_POINTER = "POST-COMPACTION CONTEXT: re-enter your declared operating context";
+// After a compaction the refocus opens with the seat's work context (refocus-work-context.test.ts covers its content):
+// the selected project's install from one `rig context work-install --json` lookup, with each world's exact command.
+const WORK_CONTEXT = "POST-COMPACTION CONTEXT:";
+const PROFILE_COMMAND = "rig context profile alpha/world --situation post-compaction --runtime codex --profile codex-restore";
+const INSTALL = JSON.stringify({
+  position: { workspaceRoot: "/tmp/ws", projectId: "alpha", projectRoot: "/tmp/ws/alpha", selectedBy: "single", missionRoot: null,
+    sliceRoot: null, mission: null, slice: null, frontier: "project" },
+  pieces: [{ altitude: "project", address: "project:SPEC.md", path: "/tmp/ws/alpha/SPEC.md", exists: false, source: "manifest" }],
+  systemWorld: { state: "disabled", source: "env", selection: "disabled", manifestPath: null, id: null, version: null, context: [], skills: [] },
+  worlds: [{ ref: "alpha/world", profiles: { claude: "claude-restore", codex: "codex-restore" } }], skills: [], derive: [], warnings: [],
+});
 const count = (text: string, part: string) => text.split(part).length - 1;
 it.each([
   ["the default content", {}],
   ["a custom content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref" }],
   ["a failed content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref", CONTEXT_STATUS: "1" }],
   ["shortened output", { OPENRIG_REFOCUS_CONTENT_FILE: "LONG" }],
-])("Codex post-compaction refocus points once at the declared world profiles with %s", (_label, overrides: NodeJS.ProcessEnv) => {
+])("Codex post-compaction refocus opens once with the work context and each world's exact profile command with %s", (_label, overrides: NodeJS.ProcessEnv) => {
   if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) {
     overrides = { OPENRIG_REFOCUS_CONTENT_FILE: join(root, "standing.md") };
     writeFileSync(overrides.OPENRIG_REFOCUS_CONTENT_FILE!, "x".repeat(25_000));
   }
   run("codex", "PostCompact");
-  const text = context(run("codex", "UserPromptSubmit", overrides));
-  expect(count(text, WORLD_POINTER)).toBe(1);
-  expect(text).toContain("`rig context work-install`");
-  expect(text).toContain("--situation post-compaction --runtime codex");
+  const text = context(run("codex", "UserPromptSubmit", { WORK_INSTALL: INSTALL, ...overrides }));
+  expect(count(text, WORK_CONTEXT)).toBe(1);
+  expect(text).toContain(PROFILE_COMMAND);
   if (overrides.CONTEXT_STATUS) expect(text).toContain("REFOCUS CONTENT REF FAILED");
   if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) expect(text).toContain("REFOCUS SHORTENED");
-  // The pointer adds no lookup of its own.
-  expect(calls().filter(x => x.startsWith("context ") && x !== "context get custom/ref")).toEqual([]);
+  // One work-install lookup; the context family is otherwise only the configured ref.
+  expect(calls().filter(x => x.startsWith("context ") && x !== "context get custom/ref")).toEqual(["context work-install --json"]);
 });
-it("Codex keeps the pointer on a post-compaction retry without a new compaction obligation", () => {
+it("Codex keeps the work context on a post-compaction retry without a new compaction obligation", () => {
   run("codex", "PostCompact");
   const revision = JSON.parse(readFileSync(refocusStatePath(), "utf8")).pendingRevision;
   expect(revision).toEqual(expect.any(String));
-  expect(count(context(run("codex", "UserPromptSubmit", { PYTHON_STATUS: "1" })), WORLD_POINTER)).toBe(1);
+  expect(count(context(run("codex", "UserPromptSubmit", { PYTHON_STATUS: "1" })), WORK_CONTEXT)).toBe(1);
   const failed = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
   expect(failed).toMatchObject({ pendingOn: "PostCompact", pendingRevision: revision });
   expect(failed.pendingFailure).toContain("trace gap");
   const retry = context(run("codex", "UserPromptSubmit"));
   expect(retry).toContain("retrying the post-compaction refocus");
-  expect(count(retry, WORLD_POINTER)).toBe(1);
+  expect(count(retry, WORK_CONTEXT)).toBe(1);
   const state = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
   expect(state.pendingOn).toBeUndefined();
   expect(state.pendingRevision).toBeUndefined();
   expect(run("codex", "UserPromptSubmit").stdout).toBe("");
 });
-it.each([
-  ["Codex on-demand refocus", "codex", false],
-  ["Claude post-compaction refocus", "claude", true],
-])("%s carries no world pointer", (_label, runtime, compact) => {
-  if (compact) run(runtime, "PostCompact");
-  const text = context(run(runtime, "UserPromptSubmit", compact ? {} : { OPENRIG_REFOCUS_NOW: "1" }));
-  expect(text).not.toContain(WORLD_POINTER);
+it.each(["claude", "codex"])("%s on-demand refocus carries no work context", (runtime) => {
+  const text = context(run(runtime, "UserPromptSubmit", { OPENRIG_REFOCUS_NOW: "1", WORK_INSTALL: INSTALL }));
+  expect(text).not.toContain(WORK_CONTEXT);
+  expect(calls().filter(x => x.startsWith("context "))).toEqual([]);
 });
-// Retrieval already exists; this joins it to the pointer. Not a native compaction, and not an agent following it.
-it("Codex post-compaction pointer leads through work-install to the project's declared Codex profile", async () => {
-  run("codex", "PostCompact");
-  const text = context(run("codex", "UserPromptSubmit"));
-  expect(count(text, WORLD_POINTER)).toBe(1);
-  expect(text).toContain("`rig context work-install`");
-  expect(text).toContain("`--profile <name>`");
-  const profileArgs = text.match(/`rig context profile <world-ref> ([^`]+)`/)?.[1]?.split(" ") ?? [];
-  expect(profileArgs).toEqual(["--situation", "post-compaction", "--runtime", "codex"]);
+it("Claude post-compaction refocus opens with the work context too, with Claude's profile", () => {
+  run("claude", "PostCompact");
+  const text = context(run("claude", "UserPromptSubmit", { WORK_INSTALL: INSTALL }));
+  expect(count(text, WORK_CONTEXT)).toBe(1);
+  expect(text).toContain("rig context profile alpha/world --situation post-compaction --runtime claude --profile claude-restore");
+});
+// Retrieval already exists; this joins the hook's emitted command to it. Not a native compaction, and not an agent following it.
+it("Codex post-compaction work context names the command that serves the project's declared Codex profile", async () => {
 
   // A project declaring one world with a distinct Codex profile; the pack's default and fresh walks carry other bytes.
   const catalog = join(root, "catalog"), project = join(catalog, "alpha"), pack = join(root, "lib", "alpha", "world");
@@ -212,27 +218,34 @@ ${atom("fresh", "fresh")}${atom("default-restore", "post-compaction")}${atom("co
     } finally { process.exitCode = saved; log.mockRestore(); error.mockRestore(); }
   };
 
-  // 1. The selected System World and the project's ordered worlds.
+  // 1. The selected System World and the project's ordered worlds, as the hook's lookup reads them.
   const install = await rigContext("work-install", "--json");
   expect(install.exitCode, install.errors).toBeUndefined();
   const plan = JSON.parse(install.output) as { systemWorld: { state: string; context: unknown[] }; worlds: Array<{ ref: string; profiles?: { codex?: string } }> };
   expect(plan.systemWorld).toMatchObject({ state: "disabled", context: [] });
   expect(plan.worlds).toEqual([{ ref: "alpha/world", profiles: { claude: "claude-restore", codex: "codex-restore" } }]);
-  const [world] = plan.worlds;
 
-  // 2. Follow the pointer with the world's declared Codex profile.
-  const profile = await rigContext("profile", world!.ref, ...profileArgs, "--profile", world!.profiles!.codex!, "--json");
+  // 2. The hook, given that answer, names the exact command; take its arguments from the emitted text.
+  run("codex", "PostCompact");
+  const text = context(run("codex", "UserPromptSubmit", { WORK_INSTALL: install.output }));
+  expect(count(text, WORK_CONTEXT)).toBe(1);
+  const emitted = text.match(/World alpha\/world \(project\): rig context (profile alpha\/world [^\n]+)/)?.[1]?.split(" ") ?? [];
+  expect(emitted).toEqual(["profile", "alpha/world", "--situation", "post-compaction", "--runtime", "codex", "--profile", "codex-restore"]);
+  const profileArgs = emitted.slice(2, 6);
+
+  // 3. Run that command.
+  const profile = await rigContext(...emitted, "--json");
   expect(profile.exitCode, profile.errors).toBeUndefined();
   const composed = JSON.parse(profile.output) as { profileId: string; situation: string; runtime: string; pieces: Array<{ atomId: string; text: string }> };
 
-  // 3. The selected profile's own content comes back, not the default, fresh or other runtime's walk.
+  // 4. The selected profile's own content comes back, not the default, fresh or other runtime's walk.
   expect(composed).toMatchObject({ profileId: "codex-restore", situation: "post-compaction", runtime: "codex" });
   expect(composed.pieces.map(piece => piece.atomId)).toEqual(["codex-restore"]);
   const served = composed.pieces.map(piece => piece.text).join("\n");
   expect(served).toContain("CODEX-RESTORE SENTINEL");
   for (const other of ["DEFAULT-RESTORE", "FRESH", "CLAUDE-RESTORE"]) expect(served).not.toContain(`${other} SENTINEL`);
   // Control: without --profile the same command serves the pack's default post-compaction walk.
-  const fallback = JSON.parse((await rigContext("profile", world!.ref, ...profileArgs, "--json")).output) as { pieces: Array<{ atomId: string }> };
+  const fallback = JSON.parse((await rigContext("profile", "alpha/world", ...profileArgs, "--json")).output) as { pieces: Array<{ atomId: string }> };
   expect(fallback.pieces.map(piece => piece.atomId)).toEqual(["default-restore"]);
 });
 it.each(["claude", "codex"])("%s carries only A's role after PostCompact and reuses the work response", (runtime) => {
@@ -240,8 +253,8 @@ it.each(["claude", "codex"])("%s carries only A's role after PostCompact and reu
   const text = context(run(runtime, "UserPromptSubmit"));
   expect(text).toContain("Your seat's role file:"); expect(text).toContain("/seat/a/role.md");
   expect(text).toContain("Re-read it if your role is unclear"); expect(text).not.toContain("/seat/b");
-  // One lookup serves role and work; with the packet off it also asks for held and pending work.
-  expect(calls().filter(x => x === "queue whoami --json --held-work")).toHaveLength(1);
+  // One lookup serves role, work and, after a compaction, workflow packets; with the packet off it also asks for held and pending work.
+  expect(calls().filter(x => x.startsWith("queue whoami"))).toEqual(["queue whoami --json --held-work --workflow-packets"]);
   expect(run(runtime, "UserPromptSubmit").stdout).toBe("");
 });
 it.each(["claude", "codex"])("%s obtains role once with explicit work override even when Python fails", (runtime) => {

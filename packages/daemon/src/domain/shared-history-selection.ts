@@ -20,7 +20,7 @@ export interface SelectableHistory {
 
 export type SharedHistoryResult =
   | { ok: true; rigId: string; nodeId: string; logicalId: string; snapshotId: string; histories: SelectableHistory[] }
-  | { ok: false; code: "seat_unavailable" | "source_unavailable" | "history_unavailable"; message: string };
+  | { ok: false; code: "seat_unavailable" | "source_unavailable" | "history_unavailable" | "history_not_candidate"; message: string };
 
 const seatUnavailable = (): SharedHistoryResult => ({ ok: false, code: "seat_unavailable", message: "The selected seat is unavailable." });
 // Most often the seat's conversation changed since the last save (a /clear, /resume or new conversation), so the same
@@ -29,6 +29,10 @@ const sourceUnavailable = (rigName: string): SharedHistoryResult => ({ ok: false
   message: `There is no compatible current history source for this seat. To save its current conversation, run rig snapshot ${rigName}; `
     + "to start the seat blank, run rig seat launch <seat> --fresh --reason <why>." });
 const historyUnavailable = (): SharedHistoryResult => ({ ok: false, code: "history_unavailable", message: "This history is no longer available for a resume attempt. Refresh the list." });
+// The ids named are OpenRig's saved session rows, the same ones a launch plan lists for this seat, never native ids.
+const historyNotCandidate = (candidateIds: string[]): SharedHistoryResult => ({ ok: false, code: "history_not_candidate",
+  message: "This snapshot saved more than one possible conversation for this seat, and the selected history isn't one of them. "
+    + `Choose one of: ${candidateIds.filter((id) => HISTORY_REF_RE.test(id)).join(", ")}.` });
 
 /** OMP can have materialized conversations before the first compatible snapshot. Report the
  * registry identities for this exact seat without scanning disk or making them resume choices. */
@@ -82,7 +86,9 @@ export function listSharedHistories(
     || savedNode.runtime !== node.runtime
     || restoreRuntimeCompatibilityError(node.runtime, snapshot.data.nodeStartupContext?.[node.id]?.runtime)) return sourceUnavailable(rig.rig.name);
   const active = resolveActiveSnapshotSession(snapshot.data, node.id);
-  if (active.kind === "ambiguous") return sourceUnavailable(rig.rig.name);
+  // A snapshot that saved several possible conversations for this seat never picks one by itself. Only the original-only
+  // review and apply may name one of those saved candidates; its apply also proves the expected native id first.
+  if (active.kind === "ambiguous" && !selection?.retained) return sourceUnavailable(rig.rig.name);
   if (selection && selection.snapshotId !== snapshot.id) return historyUnavailable();
 
   const allRows = capturedPreviewSessionRows(snapshot);
@@ -91,6 +97,7 @@ export function listSharedHistories(
     if (typeof row.id !== "string" || !HISTORY_REF_RE.test(row.id) || ids.has(row.id)) return sourceUnavailable(rig.rig.name);
     ids.add(row.id);
   }
+  if (active.kind === "ambiguous" && !active.candidateIds.includes(selection?.historySessionId ?? "")) return historyNotCandidate(active.candidateIds);
   const rows = allRows.filter((row) => row.nodeId === node.id);
   const seat: RestoreSeatFacts = { savedRuntime: savedNode.runtime, currentRuntime: node.runtime, recordedSessions: rows,
     declaredRestorePolicy: node.restorePolicy ?? savedNode.restorePolicy };

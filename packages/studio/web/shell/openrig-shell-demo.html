@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>openrig-shell demo</title>
+<!-- A demo of <openrig-shell> (openrig-shell.mjs, from the kit), not linked from the app. It loads
+     the kit's tokens and components, so the frame and the components show as a page gets them. ?selfhosted: a machine with no network.
+     ?open opens the chooser; ?drawer slots a drawer; narrow, the strip is the bottom bar (?more opens its sheet); ?menu sets narrow-menu
+     (the phone sidebar) and ?rail opens it. Every name and address here is an example; the element itself carries none of them. -->
+<link rel="stylesheet" href="../kit/tokens.css">
+<link rel="stylesheet" href="../kit/components.css">
+<style>
+  html, body { margin: 0; background: #121211; }
+  openrig-shell:not(:defined) { visibility: hidden; }
+  .head { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+  .head h1 { margin: 0; font-size: var(--or-title-size); line-height: var(--or-title-lh); font-weight: 500; }
+  .head p { margin: 4px 0 0; color: var(--or-muted); font-size: var(--or-label-size); }
+  .head .ctl { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  .side-search { padding: 0 0 6px; }
+  .stack { display: grid; gap: 16px; }
+  .sect { display: flex; align-items: baseline; gap: 10px; font: 400 12px/16px var(--or-mono); letter-spacing: 0.12em; color: var(--or-wait); text-transform: uppercase; }
+</style>
+<script type="module" src="./openrig-shell.mjs"></script>
+</head>
+<body>
+<div id="mount"></div>
+<script type="module">
+import "../kit/or-icon.mjs";
+import { installTree } from "../kit/tree.mjs";
+import { logoParts } from "../kit/logos.mjs";
+const q = new URLSearchParams(location.search);
+const self = q.has("selfhosted");
+const tool = (icon, label, current, badge) => `<a slot="tools" href="#${label.toLowerCase().replace(/\W+/g, "-")}"${current ? ' aria-current="page"' : ""}><or-icon name="${icon}" size="20"></or-icon><span>${label}</span>${badge ? `<span class="or-badge">${badge}</span>` : ""}</a>`;
+const mk = (app) => `<span class="or-tree-icon" aria-hidden="true"><span style="display:inline-flex;width:13px;height:13px">${logoParts(app, { brand: true }).html}</span></span>`;
+const ic = (name) => `<span class="or-tree-icon" aria-hidden="true"><or-icon name="${name}" size="14"></or-icon></span>`;
+const row = (lvl, { t, c, i = "", l, sub = "", n = "", m = "", d = "", cur }) => `<div class="or-tree-row" data-level="${lvl}">${t === undefined ? "" : t === null ? '<span class="or-tree-spacer"></span>' : `<button class="or-tree-toggle" type="button" aria-expanded="${t}" aria-controls="${c}" aria-label="${l.replace(/<[^>]+>/g, "")}"></button>`}<a class="or-tree-item" href="#a"${cur ? ' aria-current="page"' : ""}>${i}<span class="or-tree-label">${l}${sub ? ` <span class="or-tree-sub">${sub}</span>` : ""}</span>${n ? `<span class="or-tree-count">${n}</span>` : ""}${m ? `<span class="or-tree-meta">${m}</span>` : ""}${d ? `<span class="or-dot ${d}"></span>` : ""}</a></div>`;
+const sidebar = `<div slot="sidebar"><div class="side-search"><label class="or-search"><or-icon name="search" size="14"></or-icon><input type="search" placeholder="Find an agent, rig or location" aria-label="Find an agent, rig or location"><kbd class="or-key" aria-hidden="true">/</kbd></label></div>
+<nav class="or-tree" aria-label="Agents">${row(0, { i: ic("agents"), l: "<b>All agents</b>", n: "24", cur: true })}
+<h3 class="or-tree-head">Pinned</h3>${row(0, { i: mk("claude-code"), l: "web-lead", m: "lead", d: "working" })}${row(0, { i: mk("codex"), l: "api-builder", m: "api", d: "waiting" })}
+<h3 class="or-tree-head">Locations</h3>${row(0, { t: true, c: "g1", i: ic("machines"), l: "<b>Example machine</b>", sub: "· OpenRig hosts" })}
+<div class="or-tree-group" id="g1">${row(1, { t: true, c: "g2", i: ic("places"), l: "web", n: "12", d: "waiting" })}<div class="or-tree-group" id="g2">${row(2, { t: null, i: mk("claude-code"), l: "web-lead", d: "working" })}${row(2, { t: null, i: mk("codex"), l: "web-builder", d: "idle" })}</div>
+${row(1, { t: false, c: "g3", i: ic("places"), l: "api", n: "8", d: "stuck" })}<div class="or-tree-group" id="g3" hidden></div></div>
+${row(0, { t: false, c: "g4", i: ic("machines"), l: "<b>studio-mac</b>", sub: "· your computer", n: "4" })}<div class="or-tree-group" id="g4" hidden></div></nav></div>`;
+const card = (cls, app, name, meta, state, sc, says) => `<article class="or-agent-card ${cls}"><div class="or-agent-card-head"><span class="or-agent-card-mark" aria-hidden="true">${logoParts(app, { brand: true }).html}</span><div class="or-agent-card-who"><a class="or-agent-card-name" href="#a">${name}</a><div class="or-agent-card-meta">${meta}</div></div></div><div class="or-agent-card-state ${sc}"><span class="or-dot ${sc}"></span>${state}</div><p class="or-agent-card-says">${says}</p><div class="or-agent-card-links"><a href="#a">Terminal ↗</a><a href="#a">Talk</a></div></article>`;
+const main = `<section><div class="head"><div><h1>All agents</h1><p>24 agents in 3 locations · 17 working now</p></div><div class="ctl">
+<div class="or-tabs segmented" role="group" aria-label="Card size"><button type="button" aria-pressed="false">Smaller</button><button type="button" aria-pressed="true">Default</button><button type="button" aria-pressed="false">Larger</button></div>
+<div class="or-tabs segmented" role="group" aria-label="View"><button type="button" aria-pressed="true">Cards</button><button type="button" aria-pressed="false">Table</button><button type="button" aria-pressed="false">Graph</button></div></div></div>
+<div class="stack"><div class="or-chip-row" role="group" aria-label="Show"><button class="or-chip" type="button" aria-pressed="true">All <span class="or-chip-count">24</span></button><button class="or-chip" type="button" aria-pressed="false">Working now <span class="or-chip-count">17</span></button><button class="or-chip warn" type="button" aria-pressed="false">Needs me <span class="or-chip-count">2</span></button><button class="or-chip bad" type="button" aria-pressed="false">Stuck <span class="or-chip-count">1</span></button><button class="or-chip" type="button" aria-pressed="false">Idle <span class="or-chip-count">3</span></button><button class="or-chip" type="button" aria-pressed="false">Offline <span class="or-chip-count" title="Couldn't read this count">?</span></button></div>
+<div class="sect">Needs a look · 2 <span style="color: var(--or-muted); font: 13px var(--or-sans); letter-spacing: 0; text-transform: none">always first</span></div>
+<div class="or-agent-cards">${card("needs", "claude-code", "web-lead", "Claude Code · web · Example machine", "Needs you · 8 min", "waiting", "Wants the new release rule confirmed before it goes live. The question is in Needs you; the old rule stays until you answer.")}${card("stuck", "codex", "api-builder", "Codex · api · Example machine", "Stuck · restarted 2 times", "stuck", "Can't reach the export service since its key was rotated. Retrying every 10 minutes.")}${card("", "gemini", "docs-writer", "Gemini · a chat agent", "Working · now", "working", "Rewriting the setup guide's first page so it fits one screen.")}${card("", "claude", "notes-helper", "Claude · a chat agent", "Idle · 2 h", "idle", "Last: sent the summary of yesterday's questions, sorted by topic.")}</div></div></section>`;
+const places = self ? `<h2 slot="places">This machine</h2><a slot="places" href="#create">Create a network</a><a slot="places" href="#join">Join a network</a>`
+  : `<h2 slot="places">Your networks</h2><a slot="places" href="#n1" aria-current="page">Example network</a><a slot="places" href="#n2">Second network</a><hr slot="places"><a slot="places" href="#all">All networks</a>`;
+const drawer = `<aside slot="drawer" style="position:fixed;top:0;right:0;bottom:0;width:min(var(--or-drawer-w),100vw);z-index:40;background:var(--or-panel);box-shadow:inset 1px 0 0 var(--or-line);padding:24px"><h2 style="margin:0 0 8px">web-lead</h2><p style="color:var(--or-muted);margin:0">An example drawer.</p></aside>`;
+const attrs = self ? 'product="Studio" no-network' : 'product="Studio" place-name="Example network" place-state="ok"';
+document.getElementById("mount").outerHTML = `<openrig-shell ${attrs} rail-label="Agents"${q.has("menu") ? " narrow-menu" : ""}>
+<a slot="help" href="#help">Help</a><button slot="header-actions" class="or-avatar" type="button" aria-label="Account">S</button>${places}
+${tool("home", "Home")}${tool("agents", "Agents", true)}${tool("needs-you", "Needs you", false, 2)}${tool("work", "Work")}${tool("people", "People")}${tool("files", "Files")}${tool("apps", "Apps")}${tool("account", "Accounts")}
+${sidebar}${q.has("drawer") ? drawer : ""}${main}</openrig-shell>`;
+installTree(document);
+const shell = () => document.querySelector("openrig-shell");
+customElements.whenDefined("openrig-shell").then(() => requestAnimationFrame(() => {
+  if (q.has("more")) shell().toggleMore(true);
+  if (q.has("open")) shell().openPlaces();
+  if (q.has("rail")) shell().toggleRail(true);
+}));
+</script>
+</body>
+</html>

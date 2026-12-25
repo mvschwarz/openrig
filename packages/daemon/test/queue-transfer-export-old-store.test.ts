@@ -7,6 +7,7 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { QUEUE_TRANSFER_COLUMNS } from "../src/domain/queue-transfer-export.js";
+import { canonicalQueueJson } from "../src/domain/queue-transfer-format.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
 import { exportLocalQueue } from "../src/queue-transfer-export-surface.js";
 import { expectSameBytes } from "./helpers/same-bytes.js";
@@ -71,6 +72,7 @@ it("exports a pre-196 store read-only, without the absent evidence roots", () =>
 it("omits optional columns across tables, including mixed live/archive history", () => {
   store(false, db => db.exec(`ALTER TABLE queue_items DROP COLUMN evidence_ref_roots;
     ALTER TABLE queue_transitions DROP COLUMN identity_principal;
+    DROP INDEX IF EXISTS idx_queue_transitions_archive_slack_owner_notice;
     ALTER TABLE queue_transitions_archive DROP COLUMN transition_note;
     ALTER TABLE queue_transition_wakes DROP COLUMN delivery_status;
     ALTER TABLE mission_control_actions DROP COLUMN audit_notes_json;
@@ -92,7 +94,9 @@ it("omits optional columns across tables, including mixed live/archive history",
 });
 
 it("retains every current field, including real values and present nulls", () => {
-  store(false, db => db.prepare("UPDATE queue_items SET evidence_ref_roots = ?").run('["proof"]'), (file, home) => {
+  // A close's own file is kept only when the close named one, so this row's close names one.
+  store(false, db => db.prepare("UPDATE queue_items SET evidence_ref_roots = ?, close_evidence_ref = ?, close_evidence_ref_roots = ?")
+    .run('["proof"]', "/fixture/answer.png", '["proof"]'), (file, home) => {
     const archive = exported(file, home);
     const row = archive.rows[0];
     const records = {
@@ -103,6 +107,7 @@ it("retains every current field, including real values and present nulls", () =>
       for (const field of fields) expect(records[table as keyof typeof records]).toHaveProperty(field.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()));
     }
     expect(row.evidenceRefRoots).toBe('["proof"]');
+    expect(row).toMatchObject({ closeEvidenceRef: "/fixture/answer.png", closeEvidenceRefRoots: '["proof"]' });
     expect(row.summary).toBeNull();
     expect(row.transitions.map((t: { identityPrincipal: string }) => t.identityPrincipal)).toEqual(["archive principal", "live principal"]);
     expect(row.transitions.map((t: { writerRuntime: string }) => t.writerRuntime)).toEqual(["claude-code", "codex"]);
@@ -168,5 +173,19 @@ it.each(["queue_transitions", "queue_transitions_archive"])("keeps writer runtim
     const missing = table === "queue_transitions" ? 1 : 0;
     expect(transitions[missing]).not.toHaveProperty("writerRuntime");
     expect(transitions[1 - missing].writerRuntime).toBe(missing === 1 ? "claude-code" : "codex");
+  });
+});
+
+// A source updated across migration 239 while an archive it exported is staged compares each row it exports now with the
+// archive's, and refuses a row that differs as stale.
+it("exports an unchanged row the same before and after migration 239 when its close named no file", () => {
+  let before = "";
+  store(239, () => {}, (file, home, migration) => {
+    expect(migration).toMatch(/^238_/);
+    before = canonicalQueueJson(exported(file, home).rows[0]);
+  });
+  store(false, () => {}, (file, home) => {
+    // Red before: the updated store's row also carried closeEvidenceRef: null and closeEvidenceRefRoots: null.
+    expect(canonicalQueueJson(exported(file, home).rows[0])).toBe(before);
   });
 });

@@ -54,6 +54,8 @@ describe("built-in team names and resource resolution", () => {
       const preflight = await rigPreflight({ rigSpecYaml: found.yaml, rigRoot: root, cwdOverride: cwd, fsOps });
       expect(preflight.errors).toEqual([]);
       expect(preflight.ready).toBe(true);
+      // Every stock seat selects openrig-core, so no Claude seat is told it starts without OpenRig's operating skills.
+      expect(preflight.warnings.filter((warning) => warning.includes("starts without OpenRig's operating skills"))).toEqual([]);
       for (const pod of spec.pods) for (const member of pod.members) {
         const agent = resolveAgentRef(member.agentRef, root, fsOps);
         if (!agent.ok) throw new Error(JSON.stringify(agent));

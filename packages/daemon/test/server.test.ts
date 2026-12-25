@@ -22,6 +22,7 @@ import { PodRepository } from "../src/domain/pod-repository.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { PodBundleSourceResolver } from "../src/domain/bundle-source-resolver.js";
 import { createApp } from "../src/server.js";
+import { readRemoteBlocker } from "../src/domain/remote-blocker.js";
 import { mockTmuxAdapter, unavailableCmuxAdapter } from "./helpers/test-app.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 import fs from "node:fs";
@@ -132,6 +133,31 @@ function createAppWithUiDist(db: ReturnType<typeof createFullTestDb>, uiDistDir:
 }
 
 describe("Hono server (production app)", () => {
+  it("gives the stuck sweep's check of host: blockers the registry and fetch a reverse home's requests get", async () => {
+    const home = fs.mkdtempSync(nodePath.join(os.tmpdir(), "remote-host-reads-"));
+    fs.writeFileSync(nodePath.join(home, "hosts.yaml"), "hosts:\n  - id: m1\n    transport: reverse\n    bearer_env: M1_REVERSE_TOKEN\n");
+    const saved = { home: process.env.OPENRIG_HOME, reverse: process.env.OPENRIG_REVERSE_CHANNEL, token: process.env.M1_REVERSE_TOKEN };
+    const restore = (key: string, value: string | undefined) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };
+    const dbs = [createFullTestDb(), createFullTestDb()];
+    const read = (deps: ReturnType<typeof createTestApp>["deps"]) => readRemoteBlocker({ ...deps.remoteHostReads!,
+      loadBindings: () => ({ version: 1, bindings: {} }), selfHostId: "home" }, { hostId: "m1", qitemId: "qitem-x" });
+    try {
+      process.env.OPENRIG_HOME = home;
+      process.env.M1_REVERSE_TOKEN = "m1-token";
+      delete process.env.OPENRIG_REVERSE_CHANNEL;
+      expect(await read(createTestApp(dbs[0]!).deps)).toMatchObject({ kind: "refused", code: "blocker_host_unknown" });
+      process.env.OPENRIG_REVERSE_CHANNEL = "1";
+      expect(await read(createTestApp(dbs[1]!).deps)).toMatchObject({ kind: "unknown", failureClass: "unreachable",
+        detail: expect.stringContaining("no reverse channel connected") });
+    } finally {
+      restore("OPENRIG_HOME", saved.home);
+      restore("OPENRIG_REVERSE_CHANNEL", saved.reverse);
+      restore("M1_REVERSE_TOKEN", saved.token);
+      for (const db of dbs) db.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("GET /healthz reports its process effective UID beside pid", async () => {
     const db = createFullTestDb();
     const { app } = createTestApp(db);
@@ -164,31 +190,34 @@ describe("Hono server (production app)", () => {
     db.close();
   });
 
-  it("serves index.html for root and SPA deep links when a UI bundle exists", async () => {
+  // The classic UI is served at /classic/ to this computer only; the daemon root sends this computer on to it with no Studio.
+  const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1", localPort: 7433 } } };
+
+  it("serves the classic UI's index.html for /classic/ and its SPA deep links when a UI bundle exists", async () => {
     const db = createFullTestDb();
     const uiDistDir = createTempUiDist();
     const app = createAppWithUiDist(db, uiDistDir);
 
-    const rootRes = await app.request("/");
+    const rootRes = await app.request("/classic/", {}, LOCAL);
     expect(rootRes.status).toBe(200);
     expect(rootRes.headers.get("content-type")).toContain("text/html");
     expect(await rootRes.text()).toBe(UI_INDEX_HTML);
 
-    const deepLinkRes = await app.request("/specs");
+    const deepLinkRes = await app.request("/classic/specs", {}, LOCAL);
     expect(deepLinkRes.status).toBe(200);
     expect(deepLinkRes.headers.get("content-type")).toContain("text/html");
     expect(await deepLinkRes.text()).toBe(UI_INDEX_HTML);
 
-    const dottedLogicalIdRes = await app.request("/rigs/rig-1/nodes/dev.impl");
+    const dottedLogicalIdRes = await app.request("/classic/rigs/rig-1/nodes/dev.impl", {}, LOCAL);
     expect(dottedLogicalIdRes.status).toBe(200);
     expect(dottedLogicalIdRes.headers.get("content-type")).toContain("text/html");
     expect(await dottedLogicalIdRes.text()).toBe(UI_INDEX_HTML);
 
+    // Paths that only look like the API or health go to the UI, not to their JSON answers.
     for (const lookalikePath of ["/api", "/apiX", "/healthz-adjacent"]) {
-      const lookalikeRes = await app.request(lookalikePath);
-      expect(lookalikeRes.status, lookalikePath).toBe(200);
-      expect(lookalikeRes.headers.get("content-type"), lookalikePath).toContain("text/html");
-      expect(await lookalikeRes.text(), lookalikePath).toBe(UI_INDEX_HTML);
+      const lookalikeRes = await app.request(lookalikePath, {}, LOCAL);
+      expect(lookalikeRes.status, lookalikePath).toBe(302);
+      expect(lookalikeRes.headers.get("location"), lookalikePath).toBe(`/classic${lookalikePath}`);
     }
 
     fs.rmSync(uiDistDir, { recursive: true, force: true });
@@ -200,7 +229,7 @@ describe("Hono server (production app)", () => {
     const uiDistDir = createTempUiDist();
     const app = createAppWithUiDist(db, uiDistDir);
 
-    const res = await app.request("/assets/app.js");
+    const res = await app.request("/classic/assets/app.js", {}, LOCAL);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/javascript");
     expect(await res.text()).toContain("console.log('rig');");

@@ -1375,6 +1375,21 @@ export class SessionRegistry {
     return rows.map((r) => this.rowToSession(r));
   }
 
+  /** The sessions of these seats of the rig, in getSessionsForRig's order: exactly its rows for these seats, read
+   *  through the per-seat index instead of every session the rig ever had. */
+  getSessionsForNodes(rigId: string, nodeIds: readonly string[]): Session[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.* FROM sessions s
+         JOIN nodes n ON s.node_id = n.id
+         WHERE n.rig_id = ? AND s.node_id IN (SELECT value FROM json_each(?))
+         ORDER BY s.created_at, s.rowid`
+      )
+      .all(rigId, JSON.stringify(nodeIds)) as SessionRow[];
+
+    return rows.map((r) => this.rowToSession(r));
+  }
+
   /** OPR.0.4.3.20 FR-4 — the latest session PER NODE, filtered to live statuses
    *  (running / idle / unknown), with the fields the resume-metadata refresher
    *  needs. Lifted from rig-teardown so both the teardown pre-down path and the
@@ -1405,6 +1420,17 @@ export class SessionRegistry {
       communityHarness: r.community_harness,
       origin: r.origin,
     }));
+  }
+
+  /** The node's newest session row of any origin, by created_at then id. With no binding row, a newest row OpenRig launched
+   *  names the address the seat last ran under (`rig seat stop`, `rig seat clean` and `rig down` delete the binding row and
+   *  keep the session rows): restore launches it there, and the startup review looks for it there. A newest row OpenRig
+   *  didn't launch (an adopted seat's) names nothing to keep. */
+  newestSession(nodeId: string): { sessionName: string; status: string; intentionallyStopped: boolean; origin: string } | null {
+    const row = this.db.prepare(
+      "SELECT session_name, status, intentionally_stopped, origin FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+    ).get(nodeId) as { session_name: string; status: string; intentionally_stopped: number; origin: string } | undefined;
+    return row ? { sessionName: row.session_name, status: row.status, intentionallyStopped: row.intentionally_stopped === 1, origin: row.origin } : null;
   }
 
   getBindingForNode(nodeId: string): Binding | null {

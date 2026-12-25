@@ -10,11 +10,16 @@
 // VERBATIM — status + content-type + body untouched (arch P3). Origin
 // shapes stay the law: no AggregatedPayload wrapping on single-host reads.
 //
-// READ-ONLY IS ENFORCED HERE, AT THE EDGE (FR-7, arch R2): a non-GET
-// request carrying a remote host envelope, or a GET outside the named
-// allowlist below, is REFUSED with a structured error naming the MH-3
+// THE EDGE DECIDES WHAT CROSSES (FR-7, arch R2): a GET outside the named
+// allowlist below, or a non-GET other than the named shared-folder save
+// (READ_THROUGH_WRITES), is REFUSED with a structured error naming the MH-3
 // boundary and is NEVER forwarded. The UI hiding mutation affordances is
 // necessary but not the enforcement.
+//
+// The one write that crosses is a save to a paired machine's shared folder: admission to the network is the lock, and
+// the files' machine stays the authority (its own roots, path checks, conflict answer and history). The save carries
+// the person (`x-openrig-by`, unchanged) and this daemon's relay stamp, as the mission-control forward does for an
+// actor; the origin records both as claims, never as verified.
 //
 // local / absent host param short-circuits to the existing handler before
 // any of this logic runs — the local path is unchanged by construction
@@ -23,13 +28,26 @@
 import type { Context, Next } from "hono";
 import { getSelfHostId, resolvesToLocalHost } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost } from "./hosts-registry-reader.js";
-import { remoteRawRequest } from "./remote-daemon-http.js";
+import { remoteRawRequest, requestNeverConnected, type RemoteRawBytesResult, type RemoteRawResult } from "./remote-daemon-http.js";
 import { authBearerTokenMiddleware } from "../../middleware/auth-bearer-token.js";
+import { BY_HEADER, resolveActorWithDeferral, transportSenderSession } from "../../routes/require-sender-identity.js";
 
 // The 5s single-host READ deadline class (matches the shipped aggregate
 // read class in attention-aggregator.ts; deadline is a REQUIRED arg on the
 // transport by arch ruling — named here, passed explicitly at the call).
 export const READ_THROUGH_TIMEOUT_MS = 5_000;
+/** A forwarded save: the remote-action class (mission-control's 10 s), since the origin may commit to its history. */
+export const READ_THROUGH_WRITE_TIMEOUT_MS = 10_000;
+/** A file's raw bytes (an image or a recording): whole files, so a longer deadline than a JSON read. */
+export const READ_THROUGH_ASSET_TIMEOUT_MS = 30_000;
+/** A file's history (its versions, or an earlier version): the origin may first ask its Studio for its folders (2 s), then
+ *  read the history from it (5 s), so a forward allows both and the origin's own answer gets back first. */
+export const READ_THROUGH_HISTORY_TIMEOUT_MS = 10_000;
+/** Statuses an answer may not carry a body with. */
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+
+/** The non-GET requests that cross the edge: a save to a paired machine's shared folder. Everything else stays local. */
+export const READ_THROUGH_WRITES = ["/api/files/write"] as const;
 
 // THE NAMED CLOSED ALLOWLIST (arch P1). One exported constant; additions
 // are deliberate cross-review extensions, never drive-by edits — flag arch.
@@ -46,11 +64,10 @@ export const READ_THROUGH_TIMEOUT_MS = 5_000;
 // DELIBERATE EXCLUSIONS (recorded, not oversights): the queue GETs named in
 // READ_THROUGH_EXCLUDED, and deeper queue reads (transitions, lineage,
 // inbox/outbox, staged pulls);
-// /api/files/write (a write: the METHOD tooth refuses every non-GET) and
-// /api/files/asset (binary bytes — the raw transport is text-only by design);
-// the other /api/files/* reads cross (below), each answered by the origin's own
-// allowlist and path checks; /api/slices/:name/proof-asset/*
-// (binary — the raw transport is text-only by design);
+// the /api/files/* reads cross (below), each answered by the origin's own
+// allowlist and path checks, and the save crosses as READ_THROUGH_WRITES;
+// /api/slices/:name/proof-asset/*
+// (binary — not part of the shared-folder surface);
 // /api/specs/library/active-lens (a local operator preference with write
 // verbs — its literal segment cannot match `:id/review`'s shape).
 // NUANCE (pinned by test): the slices REFRESH write is excluded by the
@@ -81,11 +98,19 @@ export const READ_THROUGH_ALLOWLIST = [
   // target keep its origin host — the detail read crosses the edge with the
   // same GET discipline as the reads above (origin shape stays the law).
   "/api/scopes/slice",
+  // A fleet Studio showing a paired machine's mission: its slice list (stage, proof, and the resolved SDLC selection
+  // when asked), a slice's PROGRESS narrative, and the mission's execution view. Exact shapes only: the fleet list
+  // (/api/scopes/fleet, aggregated daemon-side), other views and the views' streams stay local.
+  "/api/scopes",
+  "/api/scopes/narrative",
+  "/api/views/execution",
   "/api/queue/open-human-updates",
   // A paired machine's queue: the selected seat's list and one of its rows. An action on a listed row keeps
   // its host through the mission-control forward.
   "/api/queue/list",
   "/api/queue/commit-transitions",
+  // A paired machine's medians and team activity (Live's "what's usual"), read the way its queue list is.
+  "/api/queue/usual",
   "/api/queue/:qitemId",
   // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
   // already makes). Only the tail: the grep sibling stays local.
@@ -94,19 +119,26 @@ export const READ_THROUGH_ALLOWLIST = [
   // session's raw record. The record is terminal-class, so the forwarding entry keeps its terminal guard (below).
   "/api/rigs/:rigId/nodes/:logicalId/native-sessions",
   "/api/sessions/:sessionName/generation-record-session",
-  // A paired machine's shared folders, read only: its roots, a folder's entries
-  // and a text file. The origin stays the authority — its own
-  // OPENRIG_FILES_ALLOWLIST and path checks answer each read, verbatim (no
-  // roots configured is its own empty list and hint). Writes and raw bytes
-  // stay local: see DELIBERATE EXCLUSIONS above.
+  // A paired seat's current conversation, read the way its own machine's Conversation reads it: the plain record names the
+  // bound conversation (its native id, runtime and generation), and the expected-identity record is read only while that
+  // conversation is still the seat's. The seat's own machine checks the identity. Both are terminal-class too.
+  "/api/sessions/:sessionName/generation-record",
+  "/api/sessions/:sessionName/generation-record-expected",
+  // A paired machine's shared folders: its roots, a folder's entries, a text
+  // file (and an earlier version of it, `read?rev=`), a file's versions and its
+  // raw bytes. The origin stays the authority — its own OPENRIG_FILES_ALLOWLIST
+  // and path checks answer each read, verbatim (no roots configured is its own
+  // empty list and hint). The save is READ_THROUGH_WRITES.
   "/api/files/roots",
   "/api/files/list",
   "/api/files/read",
+  "/api/files/versions",
+  "/api/files/asset",
 ] as const;
 
 /** Allowlisted reads that serve raw native records: terminal-class at their route, so forwarding them needs the same
  *  terminal credential here, before anything is dialed (this edge runs before the route table and its guard). */
-const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record-session$/];
+const TERMINAL_CLASS_READS = [/^\/api\/sessions\/[^/]+\/generation-record(-session|-expected)?$/];
 
 /** Exact paths an allowlist pattern's `:seg` would otherwise match: the queue router's other single-segment GETs. A
  *  test reads the router's source so a new one can't forward by accident. */
@@ -127,6 +159,13 @@ export const READ_THROUGH_EXCLUDED = [
 /** Origin response headers a forwarded read keeps: the queue list's page marker (the limit applied, and whether more
  *  rows matched), which the CLI and MCP read to say a list was cut. */
 export const READ_THROUGH_RESPONSE_HEADERS = ["X-OpenRig-Limit", "X-OpenRig-Truncated"] as const;
+/** A file's raw bytes also keep the origin's range answer, so a media player can seek (206 + Content-Range). */
+const ASSET_RESPONSE_HEADERS = [...READ_THROUGH_RESPONSE_HEADERS, "Content-Range", "Accept-Ranges"] as const;
+const ASSET_PATH = "/api/files/asset";
+
+export function isReadThroughWrite(method: string, path: string): boolean {
+  return method === "POST" && (READ_THROUGH_WRITES as readonly string[]).includes(path);
+}
 
 export function isReadThroughPath(path: string): boolean {
   const parts = path.split("/").filter((s) => s !== "");
@@ -141,7 +180,7 @@ export function isReadThroughPath(path: string): boolean {
 }
 
 const MH3_BOUNDARY_MESSAGE =
-  "acting on a remote host is the MH-3 routing lane; the MH-2 read-through forwards allowlisted GET reads only";
+  "acting on a remote host is the MH-3 routing lane; the MH-2 read-through forwards allowlisted GET reads and a shared-folder save only";
 
 /** The param-intercept middleware (arch E2 ruling). Mounted on /api/* ahead
  *  of the route table; consumes the `?host=` envelope for remote reads and
@@ -165,15 +204,16 @@ export function hostReadThrough() {
     }
     const hostId = hostParam;
     const path = c.req.path;
+    const write = isReadThroughWrite(c.req.method, path);
 
-    if (c.req.method !== "GET") {
-      // FR-7 tooth 1: a mutating request never crosses the edge.
+    if (c.req.method !== "GET" && !write) {
+      // FR-7 tooth 1: a mutating request never crosses the edge, except the named shared-folder save.
       return c.json(
         { error: "cross_host_write_refused", boundary: "MH-3", hostId, method: c.req.method, path, message: MH3_BOUNDARY_MESSAGE },
         405,
       );
     }
-    if (!isReadThroughPath(path)) {
+    if (!write && !isReadThroughPath(path)) {
       // FR-7 tooth 2: reads outside the named closed set never cross either.
       return c.json(
         { error: "read_through_path_not_allowed", boundary: "MH-3", hostId, path, message: MH3_BOUNDARY_MESSAGE },
@@ -195,8 +235,16 @@ export function hostReadThrough() {
     const registryLoader =
       (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
     const fetchImpl = c.get("remoteFetchImpl" as never) as typeof fetch | undefined;
-    const fail = (detail: string, failureClass: string, remoteStatus?: number) =>
-      c.json({ error: "remote_read_failed", hostId, failureClass, ...(remoteStatus !== undefined ? { remoteStatus } : {}), detail }, 502);
+    // A save that never left this daemon is "not sent"; one that may have reached the origin is "indeterminate" and is
+    // never reported as not saved. Reads keep their one failure shape.
+    const fail = (detail: string, failureClass: string, remoteStatus?: number, outcome: "not_sent" | "indeterminate" = "not_sent") =>
+      c.json(write
+        ? { error: outcome === "indeterminate" ? "remote_write_indeterminate" : "remote_write_failed", hostId, failureClass, outcome,
+            ...(remoteStatus !== undefined ? { remoteStatus } : {}), detail,
+            message: outcome === "indeterminate"
+              ? `The save was sent to '${hostId}' but no answer came back, so whether it was saved is unknown. Read the file again before saving again.`
+              : `The save didn't reach '${hostId}', so nothing was saved there.` }
+        : { error: "remote_read_failed", hostId, failureClass, ...(remoteStatus !== undefined ? { remoteStatus } : {}), detail }, 502);
 
     const reg = registryLoader();
     if (!reg.ok) return fail(reg.error, "registry");
@@ -214,31 +262,71 @@ export function hostReadThrough() {
     url.searchParams.delete("host");
     const forwardPath = `${path}${url.searchParams.size > 0 ? `?${url.searchParams.toString()}` : ""}`;
 
-    const res = await remoteRawRequest(resolved.host, forwardPath, {
-      timeoutMs: READ_THROUGH_TIMEOUT_MS,
-      fetchImpl,
-      passHeaders: READ_THROUGH_RESPONSE_HEADERS,
-    });
+    const asset = path === ASSET_PATH;
+    const range = asset ? c.req.header("range") : undefined;
+    const history = path === "/api/files/versions" || (path === "/api/files/read" && !!url.searchParams.get("rev"));
+    const timeoutMs = write ? READ_THROUGH_WRITE_TIMEOUT_MS : asset ? READ_THROUGH_ASSET_TIMEOUT_MS
+      : history ? READ_THROUGH_HISTORY_TIMEOUT_MS : READ_THROUGH_TIMEOUT_MS;
+    const common = { timeoutMs, fetchImpl, passHeaders: asset ? ASSET_RESPONSE_HEADERS : READ_THROUGH_RESPONSE_HEADERS };
+    const res: RemoteRawResult | RemoteRawBytesResult = write
+      ? await remoteRawRequest(resolved.host, forwardPath, { ...common, method: "POST", ...await forwardedSave(c) })
+      : asset
+        ? await remoteRawRequest(resolved.host, forwardPath, { ...common, as: "bytes", ...(range ? { headers: { Range: range } } : {}) })
+        : await remoteRawRequest(resolved.host, forwardPath, common);
     if (res.ok) {
       // Arch P3: the origin ANSWERED — its status/content-type/body ARE the
-      // answer, passed through untouched (its own 404/500 included), with the
-      // named page-marker headers. Edge taxonomy errors below are only for the
+      // answer, passed through untouched (its own 404/409/500 included), with the
+      // named headers. Edge taxonomy errors below are only for the
       // forward itself failing.
-      return c.body(res.bodyText, res.status as never, { ...res.headers, "Content-Type": res.contentType });
+      const headers = { ...res.headers, "Content-Type": res.contentType };
+      if (NULL_BODY_STATUSES.has(res.status)) return c.body(null, res.status as never, headers);
+      return c.body("bodyBytes" in res ? res.bodyBytes : res.bodyText, res.status as never, headers);
     }
+    const verb = write ? "save" : "read";
     switch (res.kind) {
       case "bearer":
         return fail(res.detail, "auth-failed");
       case "timeout":
         return fail(
           res.phase === "body"
-            ? `remote read timed out: response headers arrived (HTTP ${res.status}) but the body never completed`
-            : `remote read timed out after ${READ_THROUGH_TIMEOUT_MS}ms`,
+            ? `remote ${verb} timed out: response headers arrived (HTTP ${res.status}) but the body never completed`
+            : `remote ${verb} timed out after ${timeoutMs}ms`,
           "unreachable",
           res.status,
+          "indeterminate",
         );
       case "network":
-        return fail(res.detail, "unreachable");
+        return fail(res.detail, "unreachable", undefined, requestNeverConnected(res) ? "not_sent" : "indeterminate");
     }
   };
+}
+
+/** The forwarded save: its body as sent, the person (`x-openrig-by`) unchanged, and this daemon's relay stamp. When the
+ *  request names an actor (the session header, or a body `actor`), it is re-stamped as the mission-control forward does:
+ *  the origin derives the stamped actor with this hop's provenance, and the body claim is dropped. When it names none,
+ *  nothing is refused here: the origin decides, as it does for a local save. */
+async function forwardedSave(c: Context): Promise<{ body: string; headers: Record<string, string> }> {
+  let body = await c.req.text();
+  const headers: Record<string, string> = { "Content-Type": "application/json", "X-OpenRig-Relay": getSelfHostId() ?? "unknown" };
+  const by = c.req.header(BY_HEADER);
+  if (by !== undefined) headers[BY_HEADER] = by;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const value: unknown = JSON.parse(body);
+    if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+  } catch { /* not JSON: forwarded as sent, and the origin answers it */ }
+  const claim = typeof parsed?.actor === "string" ? parsed.actor : undefined;
+  if (transportSenderSession(c) || claim?.trim()) {
+    const identity = resolveActorWithDeferral(c, { verb: "files write", bodyClaim: claim });
+    if (identity.ok) {
+      headers["X-OpenRig-Session"] = identity.session;
+      // transport:v1 here becomes relay:v1 at the origin; claimed:v1 stays claimed (resolveRecordedProvenance).
+      headers["X-OpenRig-Provenance"] = identity.provenance;
+      if (parsed && "actor" in parsed) {
+        const { actor: _claim, ...rest } = parsed;
+        body = JSON.stringify(rest);
+      }
+    }
+  }
+  return { body, headers };
 }

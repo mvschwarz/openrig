@@ -74,6 +74,9 @@ export interface SuccessorNode {
    *  values, so a successor cannot rely on inheriting the departing occupant's copy — it must be carried here
    *  too, for both a seat handover and a staged runtime switch. Populated by the caller from node provenance. */
   logicalId?: string | null;
+  /** A Claude seat on the kernel or team default with no choice of its own launches with no permission flag, so Claude's
+   *  own order decides (NativePermissionStore's claudeNativeDefault). The successor keeps it, or it launches at the floor. */
+  claudeNativeDefault?: boolean;
   /** 0.5.2-07 model fidelity: the seat's SPEC-pinned model (nodes.model). The successor is a continuity
    *  edge of the same seat, so its launch must READ THE SPEC — a launch path that drops it makes the
    *  running topology drift from the founder-designed one. Populated by the caller from node provenance;
@@ -333,7 +336,7 @@ export class SuccessorSessionLauncher {
     let preflightWarnings: string[] = [];
     if (adapter.preflightLaunch) {
       try {
-        const checked = await adapter.preflightLaunch(binding);
+        const checked = await adapter.preflightLaunch(binding, input.forkSource ? { forkSource: input.forkSource } : undefined);
         if (!checked.ok) return { ok: false, code: "successor_preflight_failed", step: "create_successor",
           message: checked.error, replacementStarted: false };
         preflightWarnings = checked.warnings ?? [];
@@ -840,6 +843,7 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       // Seam B: continuity — the successor launches at the departing seat's posture.
       ...(node.launchPosture ? { launchPosture: node.launchPosture } : {}),
       ...(node.permissionMode ? { permissionMode: node.permissionMode } : {}),
+      ...(node.claudeNativeDefault && node.runtime === "claude-code" ? { claudeNativeDefault: true } : {}),
       // 0.5.2-07: the successor reads the seat's SPEC-pinned model (adapter emits -m/--model).
       model: node.model ?? undefined,
       // #75: the successor reads the seat's resolved effort (saved choice, else authored).

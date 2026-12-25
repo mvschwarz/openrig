@@ -507,7 +507,7 @@ describe("native resume probe", () => {
 
   it("builds a Codex no-profile resume with the explicit -s workspace-write floor flag and operational launch arg", () => {
     expect(buildNativeResumeCommand("codex", "019d-token")).toBe(
-      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' resume '019d-token'"
+      "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'approvals_reviewer=\"user\"' resume '019d-token'"
     );
   });
 
