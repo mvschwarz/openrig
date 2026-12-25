@@ -44,4 +44,6 @@ test("a post (studioLinks): Home's own /home/<date>/… route stays as written; 
   assert.match(post, />index\.html in Pottery site<\/a>/);
   assert.doesNotMatch(post, /\/home\/hosted/);
   assert.match(post, /\/home\/2026-12-25\/posts\/morning/, "Home's own route is left as it is");
+  const ws = await markdown("Workstreams: /home/workstreams", { ctx: folderCtx, pathLinks: true, studioLinks: true });
+  assert.match(ws, /\/home\/workstreams/, "Home's workstreams route too");
 });

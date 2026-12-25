@@ -88,7 +88,8 @@ export async function markdown(src, { ctx, file = null, toFile = (f) => ctx.href
   const bare = new Set();
   // In a post (studioLinks), a Studio route stays as written; a person's folder under /home isn't one (only Home's own /home/<date>/… is),
   // so a post's "/home/<you>/work/pottery-site" reads by its name too.
-  const personHome = (/** @type {string} */ p) => /^\/home\/(?!\d{4}-\d{2}-\d{2}(?:\/|$))/.test(p);
+  // Home's own routes: /home, /home/<YYYY-MM-DD>/…, /home/workstreams (the same rule as studio-ui's, so both Studios read a post alike).
+  const personHome = (/** @type {string} */ p) => /^\/home\/(?!\d{4}-\d{2}-\d{2}(?:\/|$)|workstreams(?:[/?#]|$))/.test(p);
   if (pathLinks && !file) fm.body = withPaths(fm.body, bare, studioLinks ? (p) => !!studioRoute(p, STUDIO_PATH) && !personHome(p) : undefined);
   // A bare path with no file extension names a folder, as an agent writes a project ("/home/<you>/work/pottery-site", no trailing slash):
   // asked and linked as a folder, or Files can't find it and it stays the server path.
