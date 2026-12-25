@@ -621,6 +621,9 @@ function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): b
 
 /** The actor a terminal act is recorded as when it names no responder: explicitly unattributed, never a person. */
 export const UNATTRIBUTED_ACTOR = "human@host";
+/** The tag on a human-answer row a person this linked computer's home vouched for made: their answer counts as theirs in the ask's
+ *  history, with no local person record (admission was checked when it was made). */
+export const LINKED_HOME_TAG = "linked-home";
 /** Recorded on an ask whose answer is kept on it because its source's rig isn't known here (createHumanAnswer). */
 export const ANSWER_NOT_RETURNED_PREFIX = "human-answer not returned:";
 /** The second line of that note: who gave the kept answer. Their words follow it. */
@@ -3824,9 +3827,9 @@ export class QueueRepository {
 
   /** First committed return of a direct ask, including pre-shared-ID Slack replies. `primaryUser`: the actor is the
    *  primary user, who may answer anyone's ask. A shared channel's rows are correspondence, never an answer. */
-  getHumanAnswer(qitemId: string, actorSession: string, opts: { primaryUser?: boolean } = {}): QueueItem | null {
+  getHumanAnswer(qitemId: string, actorSession: string, opts: { primaryUser?: boolean; vouched?: boolean } = {}): QueueItem | null {
     const ask = this.getById(qitemId);
-    if (!this.hasReplyToColumn || !ask || this.isSharedChannel(actorSession) || (!this.answersAsk(ask, actorSession) && !opts.primaryUser)
+    if (!this.hasReplyToColumn || !ask || this.isSharedChannel(actorSession) || (!this.answersAsk(ask, actorSession) && !opts.primaryUser && !opts.vouched)
       || ask.humanIntent === "update" || !this.isPersonAddress(ask.destinationSession)) return null;
     const row = this.db.prepare(`SELECT qitem_id FROM queue_items
       WHERE reply_to = ? AND source_session = ? AND destination_session = ?
@@ -3928,16 +3931,19 @@ export class QueueRepository {
       return [...[...directAnswers, ...relays].map(answer => ({ ...answer, qitemId: returnId })), ...corrections, ...unplacedReplies].sort((a, b) => a.at.localeCompare(b.at));
     }
     const candidates = (this.db.prepare(`SELECT qitem_id, source_session, ts_created,
-        EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer') AS tagged
+        EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer') AS tagged,
+        EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = '${LINKED_HOME_TAG}') AS vouched
       FROM queue_items
       WHERE reply_to = ? AND destination_session = ?
         AND (EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = 'human-answer')
           ${this.hasSummaryColumn ? "OR (qitem_id LIKE 'qitem-slack-inbound-%' AND COALESCE(summary, '') NOT LIKE '[Recovered after gap] %')" : ""})
-      ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number }>)
+      ORDER BY ts_created, rowid`).all(askId, ask.sourceSession) as Array<{ qitem_id: string; source_session: string; ts_created: string; tagged: number; vouched: number }>)
       .filter((row) => !this.isSharedChannel(row.source_session)
         && (this.answersAsk(ask, row.source_session) || (row.tagged === 1 && row.source_session === UNATTRIBUTED_ACTOR)
           // A member's agent's recorded answer stays in the history after its binding ends: admission is for a new answer.
-          || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))));
+          || (row.tagged === 1 && this.heldNetworkBinding(row.source_session))
+          // An answer a linked computer's home vouched for stays its person's: admission was checked when it was made.
+          || (row.tagged === 1 && row.vouched === 1)));
     const firstTagged = candidates.findIndex((row) => row.tagged === 1);
     const history = this.transitionLog.listForQitem(askId);
     // The ask's first close, whatever its state now: a reopen doesn't make later thread replies its answers.
@@ -4078,7 +4084,7 @@ export class QueueRepository {
           ...(relay.optionId !== undefined ? { optionId: relay.optionId } : {}), ...(relay.answeredAt ? { answeredAt: relay.answeredAt } : {}) }] };
       } else {
         if (!ask.relayedAnswers || this.isSharedChannel(input.actorSession)
-          || (!input.direct.primaryUser && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");
+          || (!input.direct.primaryUser && !input.direct.vouched && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");
         const text = input.direct.text ?? option?.label ?? "";
         if (!text.trim()) refuse("Supply the direct answer's words or option.");
         const { eventId, optionId, attachments, recovering, closeAsk } = input.direct;
@@ -7565,6 +7571,8 @@ export class QueueRepository {
    * button set is already final; its resolve continuation must not overwrite those answers.
    */
   resolveDirectHumanReply(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean;
+    /** A person this linked computer's home vouches for (the write contract's admitHomePerson): answers as a registered person does. */
+    vouched?: boolean;
     /** The answering person's identity (a Slack reply's `gateway:slack:v1` and entity id), for a close with no committed answer. */
     identityProvenance?: string | null; identityPrincipal?: string | null;
     /** Mission Control's answer to a decision parked on a person (recordHumanAnswer's `park`): the park closes with it, in this
@@ -7582,7 +7590,7 @@ export class QueueRepository {
         && this.currentParkKey(item.qitemId) === input.park.key ? input.park.key : undefined;
       if (input.park && !park) return null;
       if ((item?.state !== "pending" && !park) || !item || item.humanIntent === "update" || item.relayedAnswers
-        || (!this.answersAsk(item, input.actorSession) && !input.primaryUser)
+        || (!this.answersAsk(item, input.actorSession) && !input.primaryUser && !input.vouched)
         || !this.isPersonAddress(item.destinationSession)) return null;
       // One answer per ask (per park, for a park): another person's committed return is the answer, so the ask closes as
       // theirs, with their words, and this caller's don't settle it (false tells the caller so).
@@ -7592,8 +7600,9 @@ export class QueueRepository {
         const questions = item.humanQuestions ?? [];
         const decision = questions.length && unansweredQuestions(questions, item.humanAnswers ?? {}).length === 0
           ? formatHumanAnswers(questions, item.humanAnswers ?? {}).join("; ") : humanAnswerText(winner.body);
-        return this.closeDirectAsk(item, winner.sourceSession, decision, !this.answersAsk(item, winner.sourceSession),
-          this.answerIdentity(winner.qitemId));
+        const vouchedWinner = winner.tags?.includes(LINKED_HOME_TAG) === true;
+        return this.closeDirectAsk(item, winner.sourceSession, decision, !vouchedWinner && !this.answersAsk(item, winner.sourceSession),
+          this.answerIdentity(winner.qitemId), vouchedWinner);
       }
       // An answer kept on the ask (its source's rig isn't known here) is its committed answer the same way: the ask closes
       // as that person's, with their words, whoever completes it, and false tells another caller theirs didn't settle it.
@@ -7605,14 +7614,16 @@ export class QueueRepository {
           ? formatHumanAnswers(questions, item.humanAnswers ?? {}).join("; ") : kept.words;
         return this.closeDirectAsk(item, kept.actorSession, decision,
           mine ? input.primaryUser === true : !this.answersAsk(item, kept.actorSession),
-          mine ? { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null } : { provenance: null, principal: null });
+          mine ? { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null } : { provenance: null, principal: null },
+          mine && input.vouched === true);
       }
       // A close that consumes this caller's own committed answer carries that answer's identity too, so attribution doesn't
       // depend on who completes it. Only a close with no committed answer takes the caller's.
       const own = park ? this.currentEpisodeAnswer(item.qitemId, input.actorSession, park)
-        : this.getHumanAnswer(item.qitemId, input.actorSession, { primaryUser: input.primaryUser === true });
+        : this.getHumanAnswer(item.qitemId, input.actorSession, { primaryUser: input.primaryUser === true, vouched: input.vouched === true });
       return this.closeDirectAsk(item, input.actorSession, input.decision, input.primaryUser === true,
-        own ? this.answerIdentity(own.qitemId) : { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null });
+        own ? this.answerIdentity(own.qitemId) : { provenance: input.identityProvenance ?? null, principal: input.identityPrincipal ?? null },
+        input.vouched === true);
     })();
     if (!result) return false;
     for (const event of result.persistedEvents) {
@@ -7625,10 +7636,10 @@ export class QueueRepository {
    *  (a choice, or their words) stays on the ask, and the ask is handed to that agent to decide, never closed with it. The
    *  runner reads pending until the agent decides (`rig seat decide-permission`), or the person uses a direct control.
    *  Null when this doesn't apply (no decider, or another person's answer settles it), and the ask closes as before. */
-  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean }): boolean | null {
+  private passRunnerAnswerToDecider(input: { qitemId: string; actorSession: string; decision: string; primaryUser?: boolean; vouched?: boolean }): boolean | null {
     const item = this.getById(input.qitemId);
     if (!this.permissionDecider || item?.state !== "pending" || !runnerPermissionOrigin(item) || item.humanIntent === "update"
-      || (!this.answersAsk(item, input.actorSession) && !input.primaryUser) || !this.isPersonAddress(item.destinationSession)
+      || (!this.answersAsk(item, input.actorSession) && !input.primaryUser && !input.vouched) || !this.isPersonAddress(item.destinationSession)
       || this.committedAnswerFromAnother(item.qitemId, input.actorSession)) return null;
     // A seat's own native prompt (slice 15): a pick of an offered option, or a plain yes or no, is the person's own answer to
     // it, relayed as they gave it, with no agent in between; it closes the ask as theirs (the direct reply below). Only their
@@ -7776,9 +7787,10 @@ export class QueueRepository {
   /** Close a pending direct ask (or a decision parked on a person, with that park's answer) as `actor`, with that answer's
    *  recorded identity, its typed words under the first unanswered question. Inside a transaction. */
   private closeDirectAsk(item: QueueItem, actor: string, decision: string, primaryUser: boolean,
-    identity: { provenance: string | null; principal: string | null }) {
+    identity: { provenance: string | null; principal: string | null }, vouched = false) {
     const asked = item.destinationSession;
     let transitionNote = asked === actor ? "direct human reply received"
+      : vouched ? `reply from ${actor}, a person this computer's home vouched for, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser && actor === UNATTRIBUTED_ACTOR
         ? `reply from someone at the terminal OpenRig can't name (${UNATTRIBUTED_ACTOR}), unattributed, on ${asked}'s ask; not answered by ${asked}`
       : primaryUser ? `reply from ${actor}, the primary user at the terminal, on ${asked}'s ask; not answered by ${asked}`
@@ -7836,6 +7848,8 @@ export class QueueRepository {
    * id, a stranger, a decision already resolved), never an error the socket must retry.
    */
   recordHumanAnswer(input: { qitemId: string; actorSession: string; questionId: string; optionId: string; primaryUser?: boolean;
+    /** A person this linked computer's home vouches for: answers as a registered person does. */
+    vouched?: boolean;
     /** A person's typed words in place of a choice: stored under `questionId`, or with none ("") the first unanswered question. */
     text?: string;
     /** The click's Slack action_ts: a decision parked on the person it asked takes the click only from after its current question posted. */
@@ -7867,7 +7881,7 @@ export class QueueRepository {
         return { status: "not-applicable" as const, reason: `state-${item.state}`, ...(onRecord ? { answerOnRecord: true as const } : {}),
           ...(decidedForThem ? { decidedForThem } : {}) };
       }
-      if (!this.answersAsk(item, input.actorSession) && !input.primaryUser) return { status: "not-applicable" as const, reason: "not-the-asked-human" };
+      if (!this.answersAsk(item, input.actorSession) && !input.primaryUser && !input.vouched) return { status: "not-applicable" as const, reason: "not-the-asked-human" };
       // One answer per question: another person's committed return is the answer (a park's, for its current question), so
       // nothing of this person's is recorded.
       const episodeKey = inPark ? input.park!.key : open ? undefined : this.currentHumanRequiredEpisode(item.qitemId)?.key;
@@ -7935,7 +7949,7 @@ export class QueueRepository {
     // A pending ask's interrupted close finishes here, as theirs; a park resumes with it through the reply resolver.
     if (result.status === "not-applicable" && result.answeredBy) {
       this.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser: input.primaryUser,
-        ...(input.park ? { park: input.park } : {}) });
+        ...(input.vouched ? { vouched: true } : {}), ...(input.park ? { park: input.park } : {}) });
     }
     return result;
   }

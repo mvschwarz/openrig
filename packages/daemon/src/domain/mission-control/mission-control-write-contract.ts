@@ -44,7 +44,7 @@ import type { NotifyRegister } from "../event-bus.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { EventBus } from "../event-bus.js";
-import { humanAnswerId, isBlockerLive, isTypedGateBlocker, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
+import { humanAnswerId, isBlockerLive, isTypedGateBlocker, LINKED_HOME_TAG, mcOperationTag, UNATTRIBUTED_ACTOR, QueueRepositoryError, type QueueRepository, type QueueItem } from "../queue-repository.js";
 import { askBackRoute, terminalAnswerMeaning } from "../receiver-context.js";
 import type { PersistedEvent } from "../types.js";
 import {
@@ -56,6 +56,7 @@ import { isHumanSeatSessionRef } from "../session-name.js";
 import { humanAnswerText, formatHumanAnswers, unansweredQuestions, type HumanAnswers } from "@openrig/work-rules/human-questions";
 import { nativeAnswerReach, nativeAskPastWindow, nativePermissionHook, nativeWordsQitemId, plainYesOrNo, runnerPermissionOrigin, WORDS_PASSED_NOTE } from "../runner-permissions.js";
 import { isHostPairingAsk } from "../hosts/pairing-ask.js";
+import { loadDialHomeConfig } from "../hosts/home-dialer.js";
 
 /** The terminal's act, which names no responder: the generic human seat the web UI also records, read as explicitly
  *  unattributed, never a person. */
@@ -65,6 +66,20 @@ const SETTLING_VERBS = new Set<MissionControlVerb>(["approve", "deny", "resolve"
 /** The route a network member's agent answers by (rig_question_answer's audit notes): such a request is admitted again at
  *  commit (admitMember). */
 const NETWORK_MEMBER_ROUTE = "network-member";
+/** The route a linked computer's home forwards an admitted person's act by (its audit notes: person { name, id }, home, and
+ *  actedBy when a visitor acts for them): admitted by the link itself (admitHomePerson), with no local person record. */
+const LINKED_HOME_ROUTE = "linked-home";
+/** The person a linked computer's home vouches for, as the record names them: "<name> on <home>", and "by <actedBy> for <name>"
+ *  when an admitted visitor acted for them. */
+export interface HomeVouch { name: string; home: string; actedBy?: string }
+/** One line of a name, at most 120 characters, or null. */
+const shortLine = (v: unknown): string | null => {
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return t && t.length <= 120 && !/[\u0000-\u001f\u007f]/.test(t) ? t : null;
+};
+/** "<name> on <home>", or "<visitor> for <name> on <home>" when an admitted visitor acted for them. */
+export const vouchedWords = (v: HomeVouch): string => `${v.actedBy ? `${v.actedBy} for ${v.name}` : v.name} on ${v.home}`;
 
 /** The binding a network member's request was admitted by, as its route's audit notes name it (`binding`): its id, and
  *  the enrollment it was made through or, for one made with a hub URL, that URL. Null when the notes name one that can't
@@ -118,6 +133,12 @@ export interface MissionControlActionInput {
   closeAsk?: boolean;
   /** Operator-supplied audit context. */
   auditNotes?: Record<string, unknown>;
+  /** The daemon that forwarded this request (its X-OpenRig-Relay stamp), or null. A linked computer admits a person its home
+   *  vouches for only when this is the home it linked to (admitHomePerson). */
+  relayedFrom?: string | null;
+  /** Set in process only, by admitHomePerson: the person this linked computer's home vouches for, named for the record. The
+   *  route never passes it. */
+  vouched?: HomeVouch;
   /** `primary-user`: the person at the terminal acts (the TUI), whoever was asked. The terminal's claimed actor is the
    *  Feed's recipient-derived value, not who typed, so the act is recorded as human@host, explicitly unattributed, never
    *  the default person or the claim; the audit notes say whose ask it was. Only a request with no transport identity
@@ -171,6 +192,8 @@ interface WriteContractDeps {
   queueRepo: QueueRepository;
   actionLog: MissionControlActionLog;
   now?: () => Date;
+  /** The home this computer linked to (dial-home.json's homeHostId), or null when it isn't linked. Unset: read from the file. */
+  homeHostId?: () => string | null;
 }
 
 /** Why typed words couldn't go under a question; such words go back to the asker unplaced (#3556). */
@@ -182,6 +205,7 @@ export class MissionControlWriteContract {
   private readonly queueRepo: QueueRepository;
   private readonly actionLog: MissionControlActionLog;
   private readonly now: () => Date;
+  private readonly homeHostId: () => string | null;
 
   constructor(deps: WriteContractDeps) {
     this.db = deps.db;
@@ -189,6 +213,7 @@ export class MissionControlWriteContract {
     this.queueRepo = deps.queueRepo;
     this.actionLog = deps.actionLog;
     this.now = deps.now ?? (() => new Date());
+    this.homeHostId = deps.homeHostId ?? (() => loadDialHomeConfig()?.homeHostId ?? null);
   }
 
   /**
@@ -677,7 +702,7 @@ export class MissionControlWriteContract {
     // Any registered person answers any ask, recorded as themselves; a runner's request keeps its own notes.
     input = this.asActor(input, runnerPermissionOrigin(ask) && this.queueRepo.answersAsk(ask, input.actorSession) ? null : ask.destinationSession, ask).input;
     // The asked person or another registered person answers, or the person at the terminal does on anyone's ask.
-    if ((!this.queueRepo.answersAsk(ask, input.actorSession) && !primaryUser) || ask.humanIntent === "update" || !this.queueRepo.isPersonAddress(ask.destinationSession)) {
+    if ((!this.queueRepo.answersAsk(ask, input.actorSession) && !primaryUser && !input.vouched) || ask.humanIntent === "update" || !this.queueRepo.isPersonAddress(ask.destinationSession)) {
       throw new MissionControlWriteContractError("answer_not_recorded",
         `qitem ${input.qitemId} isn't an ask to ${input.actorSession}, so ${input.actorSession} can't answer it.`, { qitemId: input.qitemId });
     }
@@ -704,7 +729,7 @@ export class MissionControlWriteContract {
           input.appSubmission?.verify();
           const receipt = this.queueRepo.writeRelayedAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? undefined, nudge: input.notify,
-            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser,
+            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser, ...(input.vouched ? { vouched: true } : {}),
               ...(input.closeAsk ? { closeAsk: true } : {}) } },
           { register, afterCommit: wake => { afterCommit.push(wake); } });
           input.appSubmission?.checkpoint(receipt.item);
@@ -731,7 +756,7 @@ export class MissionControlWriteContract {
     // more than one park says the last one, its own close's (listHumanAnswers).
     const latest = ask.state === "done" ? this.queueRepo.listHumanAnswers(input.qitemId, input.actorSession).at(-1) : undefined;
     const existing = park ? this.queueRepo.currentEpisodeAnswer(input.qitemId, input.actorSession, park.key)
-      : latest ? this.queueRepo.getById(latest.qitemId) : this.queueRepo.getHumanAnswer(input.qitemId, input.actorSession, { primaryUser });
+      : latest ? this.queueRepo.getById(latest.qitemId) : this.queueRepo.getHumanAnswer(input.qitemId, input.actorSession, { primaryUser, vouched: input.vouched !== undefined });
     if (existing && (ask.state === "pending" || ask.state === "done" || park)) {
       const decision = questions.length && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0
         ? formatHumanAnswers(questions, ask.humanAnswers ?? {}).join("; ") : humanAnswerText(existing.body);
@@ -793,7 +818,7 @@ export class MissionControlWriteContract {
     // caller named the question.
     const chose = input.optionId !== undefined || typed || (input.questionId !== undefined && !words);
     const pick = { qitemId: input.qitemId, actorSession: input.actorSession, questionId: input.questionId ?? "",
-      optionId: input.optionId ?? "", ...(typed ? { text: words } : {}), primaryUser, ...(park ? { park } : {}) };
+      optionId: input.optionId ?? "", ...(typed ? { text: words } : {}), primaryUser, ...(input.vouched ? { vouched: true } : {}), ...(park ? { park } : {}) };
     // A complete set whose return didn't finish (it failed, or the process stopped): sending again returns exactly those
     // recorded answers, never a bare close. A park's complete set may be an earlier park's, so a park's retry sends its choice.
     const resume = !park && !chose && !words && questions.length > 0 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0;
@@ -865,7 +890,8 @@ export class MissionControlWriteContract {
     // The asker reads who answered, and whose ask it was: never the asked person when someone else answered.
     const forAsked = ask.destinationSession !== input.actorSession ? ask.destinationSession : null;
     const unattributed = primaryUser && input.actorSession === UNNAMED_PRIMARY_USER;
-    const answeredBy = !forAsked ? `Answered by ${input.actorSession}`
+    const answeredBy = input.vouched ? `Answered by ${vouchedWords(input.vouched)}${forAsked ? `, on ${forAsked}'s ask` : ""}`
+      : !forAsked ? `Answered by ${input.actorSession}`
       : unattributed ? `Answered at the terminal by someone OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${forAsked}'s ask`
       : this.queueRepo.isNetworkMember(input.actorSession) ? `Answered by ${input.actorSession}, a network member's agent${typeof input.auditNotes?.association === "string" ? ` associated with ${input.auditNotes.association}` : ""}, on ${forAsked}'s ask`
       : `Answered by ${input.actorSession}, ${primaryUser ? "the primary user at the terminal" : "a registered person"}, on ${forAsked}'s ask`;
@@ -878,9 +904,10 @@ export class MissionControlWriteContract {
       returned = await this.queueRepo.createHumanAnswer({
         sourceSession: input.actorSession, destinationSession: ask.sourceSession,
         body: `${reply}\n${answeredBy} in OpenRig.${unattributed ? `\n${terminalAnswerMeaning(UNNAMED_PRIMARY_USER)} ${askBackRoute(this.queueRepo.reachablePerson(forAsked), UNNAMED_PRIMARY_USER, input.qitemId)}` : ""}`,
-        summary: `${forAsked && unattributed ? `Unattributed (${UNNAMED_PRIMARY_USER})` : input.actorSession} answered${forAsked ? ` ${forAsked}'s ask` : ""}: ${ask.summary ?? input.qitemId}`,
+        summary: `${forAsked && unattributed ? `Unattributed (${UNNAMED_PRIMARY_USER})` : input.vouched ? vouchedWords(input.vouched) : input.actorSession} answered${forAsked ? ` ${forAsked}'s ask` : ""}: ${ask.summary ?? input.qitemId}`,
         tags: [
           "human-answer",
+          ...(input.vouched ? [LINKED_HOME_TAG] : []),
           ...(ask.tags ?? []).filter((t) => /^(project|mission|slice):/.test(t)),
           ...(operation ? [mcOperationTag(operation)] : []),
         ],
@@ -959,7 +986,7 @@ export class MissionControlWriteContract {
         `${input.qitemId} is ${ask.sourceSession}'s permission request, sent to your conversation with the team: answer it there. Nothing was recorded or sent.`,
         { qitemId: input.qitemId, askedIn: "conversation" });
     }
-    if (!primaryUser && !this.queueRepo.answersAsk(ask, input.actorSession)) {
+    if (!primaryUser && !input.vouched && !this.queueRepo.answersAsk(ask, input.actorSession)) {
       throw new MissionControlWriteContractError("answer_not_recorded",
         `qitem ${input.qitemId} is a question for the person in their own conversation, and ${input.actorSession} isn't a person here, so it can't answer it.`,
         { qitemId: input.qitemId });
@@ -993,7 +1020,7 @@ export class MissionControlWriteContract {
         let words = given;
         if (part) {
           const recorded = this.queueRepo.recordHumanAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession, questionId: input.questionId!,
-            optionId: input.optionId ?? "", ...(input.optionId === undefined ? { text: given } : {}), primaryUser,
+            optionId: input.optionId ?? "", ...(input.optionId === undefined ? { text: given } : {}), primaryUser, ...(input.vouched ? { vouched: true } : {}),
             identityProvenance: input.identityProvenance ?? undefined });
           if (recorded.status !== "recorded") {
             const now = this.queueRepo.getById(ask.qitemId);
@@ -1141,7 +1168,7 @@ export class MissionControlWriteContract {
     park?: { key: string; blockedOn: string }): never {
     const ask = this.queueRepo.getById(input.qitemId);
     if (ask?.state === "pending" || (park && ask?.state === "blocked")) {
-      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(park ? { park } : {}) });
+      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(input.vouched ? { vouched: true } : {}), ...(park ? { park } : {}) });
     }
     throw new MissionControlWriteContractError("qitem_already_terminal",
       `${answeredBy} already answered qitem ${input.qitemId}; their answer is kept on it, since this OpenRig doesn't know its source's rig. ${input.actorSession}'s answer wasn't recorded or sent.`,
@@ -1154,7 +1181,7 @@ export class MissionControlWriteContract {
     park?: { key: string; blockedOn: string }): never {
     const ask = this.queueRepo.getById(input.qitemId);
     if (ask?.state === "pending" || (park && ask?.state === "blocked")) {
-      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(park ? { park } : {}) });
+      this.queueRepo.resolveDirectHumanReply({ qitemId: input.qitemId, actorSession: input.actorSession, decision: "", primaryUser, ...(input.vouched ? { vouched: true } : {}), ...(park ? { park } : {}) });
     }
     throw new MissionControlWriteContractError("qitem_already_terminal",
       `${other.sourceSession} already answered qitem ${input.qitemId}; their answer went to ${other.destinationSession} as ${other.qitemId}. ${input.actorSession}'s answer wasn't recorded or sent.`,
@@ -1237,6 +1264,7 @@ export class MissionControlWriteContract {
             actorSession: input.actorSession,
             decision: reason,
             primaryUser: closePending.primaryUser,
+            ...(input.vouched ? { vouched: true } : {}),
             ...(closePending.park ? { park: closePending.park } : {}),
           });
           if (!closed && (!closePending.allowAlreadyDone || this.queueRepo.getById(input.qitemId)?.state !== "done")) {
@@ -1307,6 +1335,13 @@ export class MissionControlWriteContract {
    */
   private asActor(input: MissionControlActionInput, asked: string | null, item: QueueItem): { input: MissionControlActionInput; note: string } {
     if (input.auditNotes?.route === NETWORK_MEMBER_ROUTE) this.admitMember(input, item);
+    // A person this computer's home vouches for acts as themselves, named as the home names them, with no local person record.
+    if (input.auditNotes?.route === LINKED_HOME_ROUTE && input.authority !== "primary-user") {
+      const vouched = this.admitHomePerson(input, item);
+      const forAsked = asked && asked !== input.actorSession ? asked : null;
+      return { input: { ...input, vouched, auditNotes: { ...input.auditNotes, asked: forAsked } },
+        note: `; by ${vouchedWords(vouched)}${forAsked ? `, on ${forAsked}'s ask` : ""}` };
+    }
     const channel = this.queueRepo.isSharedChannel(input.actorSession);
     if (input.authority !== "primary-user") {
       if (channel) {
@@ -1349,6 +1384,30 @@ export class MissionControlWriteContract {
    * else records nothing, and a request whose binding ended is never taken as an ordinary local seat's. Attribution is
    * separate: an answer the agent recorded while bound stays its own.
    */
+  /**
+   * A person a linked computer's home vouches for (the home's forward, route `linked-home`): the link is the door. The request
+   * carries this computer's operator bearer (the route requires it), and its relay stamp is the home this computer linked to
+   * (dial-home.json's homeHostId). The home has admitted the person; its audit notes name them (`person`: name and id, the id
+   * being the act's actor) and the home (`home`), and `actedBy` an admitted visitor who acts for them. Anything else records
+   * nothing. A host pairing request is this computer's own door, which no forwarded person settles.
+   */
+  private admitHomePerson(input: MissionControlActionInput, row: QueueItem): HomeVouch {
+    const refuse = (why: string): never => {
+      throw new MissionControlWriteContractError("answer_not_recorded", `${why} Nothing was recorded on qitem ${row.qitemId}.`, { qitemId: row.qitemId });
+    };
+    const home = this.homeHostId();
+    if (!home) refuse("This computer isn't linked to a home, so a person a home vouches for isn't admitted here.");
+    if (input.relayedFrom !== home) refuse("This request didn't come from the home this computer is linked to, so the person it names isn't admitted here.");
+    const notes = input.auditNotes ?? {};
+    const person = notes.person && typeof notes.person === "object" && !Array.isArray(notes.person) ? notes.person as Record<string, unknown> : {};
+    const name = shortLine(person.name), id = person.id, homeName = shortLine(notes.home);
+    if (!name || !homeName) refuse("The home's request doesn't name the person and the home it comes from, so it isn't admitted.");
+    if (id !== input.actorSession) refuse("The home's request names a person other than the one acting, so it isn't admitted.");
+    if (isHostPairingAsk(row)) refuse(`${row.qitemId} is this computer's own pairing request, which a person from its home doesn't settle.`);
+    const actedBy = shortLine(notes.actedBy);
+    return { name: name!, home: homeName!, ...(actedBy && actedBy !== name ? { actedBy } : {}) };
+  }
+
   private admitMember(input: MissionControlActionInput, row: QueueItem): void {
     const refuse = (why: string): never => {
       throw new MissionControlWriteContractError("answer_not_recorded", `${why} Nothing was recorded on qitem ${row.qitemId}.`, { qitemId: row.qitemId });

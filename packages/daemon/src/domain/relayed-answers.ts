@@ -73,6 +73,8 @@ export type RelayAnswerWrite = {
     readonly optionId?: string;
     readonly text?: string;
     readonly primaryUser?: boolean;
+    /** A person this linked computer's home vouches for: answers directly as a registered person does. */
+    readonly vouched?: boolean;
     readonly eventId?: string;
     readonly recovering?: boolean;
     readonly attachments?: { readonly body: string; readonly tag: string };
