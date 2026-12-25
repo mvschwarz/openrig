@@ -7,6 +7,7 @@ import { queueWaitNotice } from "./queue-wait-backoff.js";
 import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { lastMeaningfulTransition, pendingSince } from "./queue-waiting.js";
+import { rowWakeStillHeld } from "./outbox-handler.js";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { reconcilePendingTurnFailureNoticesForSeats } from "./turn-failure-notice.js";
 // S02 (OPR.0.5.5.2) — STANDING STUCK SWEEP. `queue overdue` and `queue undelivered` are the
@@ -899,8 +900,9 @@ function deliveryResolutionEvidence(
   if (kind === "unclaimed-obligation" && !quiet && deps.queueRepo.isRegisteredHumanUpdate(row) && !deps.queueRepo.deliveryOutcomeFor(qitemId)) {
     return "informational update to a registered human requires no claim";
   }
-  // A temporary hold resolves a failed wake, but unclaimed work still needs its existing standing finding.
-  if (kind === "undelivered-wake" && row.lastNudgeResult === "retained:typing_guard") {
+  // A temporary hold resolves a failed wake, but unclaimed work still needs its existing standing finding. (#5196: only a
+  // hold the seat's records confirm; a wake folded, retired, not on record or unreadable resolves nothing.)
+  if (kind === "undelivered-wake" && row.lastNudgeResult === "retained:typing_guard" && rowWakeStillHeld(deps.db, qitemId, row.destinationSession)) {
     return "source wake held by the seat typing guard";
   }
   return null;
@@ -1605,8 +1607,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // unless its quiet-hours hold has been orphaned before release.
       if (!quiet && deps.queueRepo.isRegisteredHumanUpdate(row)) return null;
       // The seat's typing guard or interruption level held its wake on purpose: it's held and readable at the seat, not
-      // stuck. (A handed-off baton's one held notice is the wake ladder's.)
-      if (row.lastNudgeResult === "retained:typing_guard") return null;
+      // stuck. (A handed-off baton's one held notice is the wake ladder's.) #5196: only while the seat's records confirm that
+      // wake is held. One folded into a later held message from the same sender, or retired, leaves the row unnamed at the
+      // seat, and a hold that isn't on record or can't be read isn't certified: the row stays eligible here.
+      if (row.lastNudgeResult === "retained:typing_guard" && rowWakeStillHeld(deps.db, row.qitemId, row.destinationSession)) return null;
       // A queue-only seat's cold watchdog reminder (#3076) waits, with no nudge, for a person or the seat's next turn:
       // held and readable at the seat, not stuck. A finding would be a poller compensating for the level.
       if (row.sourceSession === "watchdog@system" && row.tags?.includes("watchdog") && row.tags.includes("queue-only")) return null;
@@ -2871,7 +2875,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           if (!row || row.destinationSession !== seat) continue;
           // A typing hold is temporary custody, not a dismissal of this work. Let the closed notice release the row:
           // when the hold clears, it can qualify again even without a newer pending timestamp or wake attempt.
-          if (row.state === "pending" && !row.claimedAt && row.lastNudgeResult === "retained:typing_guard") {
+          if (row.state === "pending" && !row.claimedAt && row.lastNudgeResult === "retained:typing_guard"
+            && rowWakeStillHeld(deps.db, row.qitemId, row.destinationSession)) {
             routedAway.set(id, row);
             continue;
           }

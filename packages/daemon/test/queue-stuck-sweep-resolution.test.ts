@@ -4,6 +4,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { holdWake, releaseWake } from "./helpers/typing-hold.js";
 
 describe("stuck-sweep resolution uses source evidence", () => {
   let db: Database.Database;
@@ -149,6 +150,7 @@ describe("stuck-sweep resolution uses source evidence", () => {
     const { row, finding } = await failedWake();
     const send = vi.fn(async () => ({ ok: true, verified: false }));
     repo.attachTransport({ send });
+    holdWake(db, row.qitemId);
     repo.recordNudgeAttempt(row.qitemId, "retained:typing_guard");
     await sweep();
     expect(repo.getById(finding.qitemId)?.state).toBe("done");

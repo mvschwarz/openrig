@@ -24,6 +24,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { ESCALATION_HOP_TAG, hasConsumedEscalationHop, resolveEscalationOwner } from "../src/domain/escalation-owner.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { holdWake } from "./helpers/typing-hold.js";
 import { SettingsStore } from "../src/domain/user-settings/settings-store.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import type { HumanFragment } from "../src/domain/gateway/human-registry.js";
@@ -3326,6 +3327,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     bindHumanPane("human-reader@kernel");
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "human-reader@kernel",
       body: "Build status", summary: "Build status", evidenceRef: "https://example.test/build", humanIntent: "update", nudge: false });
+    holdWake(db, row.qitemId);
     repo.recordNudgeAttempt(row.qitemId, "retained:typing_guard");
     age(row.qitemId);
     const stored = db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId);
@@ -3426,6 +3428,9 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
   it("a row whose wake the seat's level or hold held isn't reported as unclaimed: it's held at the seat, not stuck", async () => {
     const heldRow = await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "held at a quiet seat", nudge: false });
     const draftRow = await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "held by a draft", nudge: false });
+    // The hold is on record at the seat (#5196: a held result alone no longer certifies it).
+    new OutboxHandler(db).retain({ outboxId: `wake-intent-${heldRow.qitemId}`, senderSession: "asker@r", destinationSession: "worker@r",
+      body: "wake", auditPointer: heldRow.qitemId }, { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" });
     repo.recordNudgeAttempt(heldRow.qitemId, "retained:typing_guard");
     repo.recordNudgeAttempt(draftRow.qitemId, "retained:draft_aware");
     age(heldRow.qitemId); age(draftRow.qitemId);
@@ -3433,6 +3438,144 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     await sweep();
     expect(await unclaimedFinding(heldRow.qitemId)).toEqual([]);
     expect(await unclaimedFinding(draftRow.qitemId)).toHaveLength(1); // a draft can clear: still the sweep's
+  });
+
+  it("#5196: a held result with no held wake on record isn't certified held: the row stays eligible, and its wait view says why", async () => {
+    const row = await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "held, no record", nudge: false });
+    repo.recordNudgeAttempt(row.qitemId, "retained:typing_guard");
+    age(row.qitemId);
+    const backstop = repo.waitingView(row.qitemId)!.nextBackstop;
+    expect(backstop.held).toBeUndefined();
+    expect(backstop.note).toContain(`no held wake for ${row.qitemId} is on record at worker@r`);
+    expect(backstop.note).not.toMatch(/^Held by/);
+    await sweep();
+    expect(await unclaimedFinding(row.qitemId)).toHaveLength(1);
+  });
+
+  it("#5196: a row whose held wake was folded into a later one, or retired by hand, is unclaimed work again; a still-held one isn't", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string, sender: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: sender,
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const make = async (sender: string) => (await repo.create({ sourceSession: sender, destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    const folded = await make("asker@r"), later = await make("asker@r"), retired = await make("other@r");
+    hold(folded, "asker@r"); hold(later, "asker@r"); // one sender: the later held wake folds the earlier into itself (#2430)
+    hold(retired, "other@r");
+    outbox.retire(`wake-intent-${retired}`, "worker@r", "read it");
+    for (const id of [folded, later, retired]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    expect(outbox.getById(`wake-intent-${folded}`)).toMatchObject({ deliveryState: "retired", retirementReason: `coalesced into wake-intent-${later}` });
+    expect(repo.waitingView(later)!.nextBackstop).toMatchObject({ held: true });
+    // Folded or retired: not held now, and the words say it was held earlier (no current-hold claim).
+    for (const [id, words] of [[folded, `its wake was folded into wake-intent-${later}`], [retired, "its held wake was retired at worker@r"]] as const) {
+      const backstop = repo.waitingView(id)!.nextBackstop;
+      expect(backstop.held).toBeUndefined();
+      expect(backstop.note).toContain(words);
+      expect(backstop.note).not.toMatch(/^Held by /);
+    }
+    await sweep();
+    expect(await unclaimedFinding(later)).toEqual([]);
+    expect(await unclaimedFinding(folded)).toHaveLength(1);
+    expect(await unclaimedFinding(retired)).toHaveLength(1);
+  });
+
+  it("#5196: a handed-off row whose held wake was folded doesn't read as held now", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const src = await repo.create({ sourceSession: "asker@r", destinationSession: "relay@r", body: "work", nudge: false });
+    const { created } = await repo.handoff({ qitemId: src.qitemId, fromSession: "relay@r", toSession: "worker@r", nudge: false });
+    const next = await repo.create({ sourceSession: "relay@r", destinationSession: "worker@r", body: "more work", nudge: false });
+    for (const id of [created.qitemId, next.qitemId]) {
+      outbox.retain({ outboxId: `wake-intent-${id}`, senderSession: "relay@r", destinationSession: "worker@r", body: `wake for ${id}`, auditPointer: id }, bind);
+      repo.recordNudgeAttempt(id, "retained:typing_guard");
+    }
+    expect(repo.getById(created.qitemId)).toMatchObject({ handedOffFrom: src.qitemId, state: "pending" });
+    const backstop = repo.waitingView(created.qitemId)!.nextBackstop;
+    expect(backstop.held).toBeUndefined();
+    expect(backstop.note).toMatch(/^Held earlier by worker@r's typing guard/);
+    expect(backstop.note).toContain(`its wake was folded into wake-intent-${next.qitemId}`);
+    expect(repo.waitingView(next.qitemId)!.nextBackstop).toMatchObject({ held: true });
+  });
+
+  it("#5196: a row whose folded wake was followed by a newer wake says what the newer one did, not that foldedWakes lists it", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string, sender: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: sender,
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const make = async () => (await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    const src = await repo.create({ sourceSession: "asker@r", destinationSession: "relay@r", body: "work", nudge: false });
+    const handed = (await repo.handoff({ qitemId: src.qitemId, fromSession: "relay@r", toSession: "worker@r", nudge: false })).created.qitemId;
+    const delivered = await make(), underWay = await make(), last = await make(), relayed = await make();
+    // One sender each: the later held wake folds the earlier ones into itself (#2430).
+    for (const id of [delivered, underWay, last]) hold(id, "asker@r");
+    for (const id of [handed, relayed]) hold(id, "relay@r");
+    // Each folded row is woken again at the seat, and that wake's outcome didn't rewrite the row's held result.
+    const wake = db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'asker@r', 'worker@r', 'wake again', ?, ?, ?)`);
+    const later = new Date(Date.now() + 1000).toISOString();
+    wake.run(`wake-intent-${delivered}-again`, delivered, "delivered", later);
+    wake.run(`wake-intent-${underWay}-again`, underWay, "sending", later);
+    wake.run(`wake-intent-${handed}-again`, handed, "delivered", later);
+    for (const id of [delivered, underWay, last, handed, relayed]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    for (const [id, did] of [[delivered, "was delivered"], [underWay, "is under way"]] as const) {
+      const backstop = repo.waitingView(id)!.nextBackstop;
+      expect(backstop.held).toBeUndefined();
+      expect(backstop.note).toBe(`Held earlier by worker@r's typing guard: the newest wake for ${id} at worker@r ${did}, so its hold isn't `
+        + `confirmed and it's treated as unclaimed work (rig queue show ${id}).`);
+    }
+    // A handoff successor's wait view is the wake ladder's: the same words, under its own past-tense lead.
+    const ladder = repo.waitingView(handed)!.nextBackstop;
+    expect(ladder.held).toBeUndefined();
+    expect(ladder.note).toMatch(/^Held earlier by worker@r's typing guard/);
+    expect(ladder.note).toContain(`the newest wake for ${handed} at worker@r was delivered, so its hold isn't confirmed`);
+    expect(ladder.note).not.toMatch(/folded/);
+    // The newer wake may have been typed, so the lead doesn't say nothing was.
+    expect(ladder.note).toBe(`Held earlier by worker@r's typing guard, and it isn't retried; the newest wake for ${handed} at worker@r was delivered, `
+      + `so its hold isn't confirmed and it's treated as unclaimed work (rig queue show ${handed}). One notice goes out if it's still waiting then.`);
+    await sweep();
+    expect(await unclaimedFinding(delivered)).toHaveLength(1);
+    expect(await unclaimedFinding(last)).toEqual([]);
+  });
+
+  it("#5196: a handoff successor whose newest wake has a delivery state OpenRig doesn't write doesn't say nothing was typed", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "relay@r",
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const src = await repo.create({ sourceSession: "asker@r", destinationSession: "relay@r", body: "work", nudge: false });
+    const handed = (await repo.handoff({ qitemId: src.qitemId, fromSession: "relay@r", toSession: "worker@r", nudge: false })).created.qitemId;
+    const later = (await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    // The later held wake from the same sender folds the successor's (#2430); the successor is then woken again at the seat,
+    // and that wake's delivery state is one OpenRig doesn't write.
+    hold(handed); hold(later);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'relay@r', 'worker@r', 'wake again', ?, 'paused', ?)`)
+      .run(`wake-intent-${handed}-again`, handed, new Date(Date.now() + 1000).toISOString());
+    for (const id of [handed, later]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    const ladder = repo.waitingView(handed)!.nextBackstop;
+    expect(ladder.held).toBeUndefined();
+    expect(ladder.note).toBe(`Held earlier by worker@r's typing guard, and it isn't retried; whether a wake for ${handed} is still held at `
+      + `worker@r couldn't be read (unrecognised delivery state "paused"), so it's treated as unclaimed work (rig queue show ${handed}). `
+      + `One notice goes out if it's still waiting then.`);
+  });
+
+  it("#5196: a created row whose newest wake has a delivery state OpenRig doesn't write doesn't say nothing was typed", async () => {
+    const outbox = new OutboxHandler(db);
+    const bind = { nodeId: "worker-node", session: "worker@r", occupant: null, pane: "%1" };
+    const hold = (qitemId: string) => outbox.retain({ outboxId: `wake-intent-${qitemId}`, senderSession: "asker@r",
+      destinationSession: "worker@r", body: `wake for ${qitemId}`, auditPointer: qitemId }, bind);
+    const make = async () => (await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false })).qitemId;
+    const first = await make(), later = await make();
+    // The later held wake from the same sender folds the first's (#2430); the first is then woken again at the seat, and
+    // that wake's delivery state is one OpenRig doesn't write.
+    hold(first); hold(later);
+    db.prepare(`INSERT INTO outbox_entries (outbox_id, sender_session, destination_session, body, audit_pointer, delivery_state, ts_dispatched)
+      VALUES (?, 'asker@r', 'worker@r', 'wake again', ?, 'paused', ?)`)
+      .run(`wake-intent-${first}-again`, first, new Date(Date.now() + 1000).toISOString());
+    for (const id of [first, later]) { repo.recordNudgeAttempt(id, "retained:typing_guard"); age(id); }
+    const backstop = repo.waitingView(first)!.nextBackstop;
+    expect(backstop.held).toBeUndefined();
+    expect(backstop.note).toBe(`Held earlier by worker@r's typing guard: whether a wake for ${first} is still held at worker@r couldn't be read `
+      + `(unrecognised delivery state "paused"), so it's treated as unclaimed work (rig queue show ${first}).`);
   });
 
   it("a registered alias without an intent (owner@kernel) is suppressed like its @external address", async () => {

@@ -18,6 +18,7 @@ import { runStuckSweep, createStuckSweepStatus, STUCK_SWEEP_FINDING_TAG, finding
 import { findQueueRecovery, recoveryId, recoveryTag } from "../src/domain/queue-recovery.js";
 import { queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
 import { cloneAllMigrationsTestDb } from "./helpers/test-db-template.js";
+import { holdWake, releaseWake } from "./helpers/typing-hold.js";
 
 describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", () => {
   let db: Database.Database;
@@ -387,13 +388,12 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
     const [notice] = findingsTo(to);
     // Q waits behind a typing guard (resolution evidence), so it never qualifies while the guard holds.
     const q = await work("dev1@lane", 90);
-    db.prepare("UPDATE queue_items SET last_nudge_attempt = ?, last_nudge_result = 'retained:typing_guard' WHERE qitem_id = ?")
-      .run(new Date().toISOString(), q.qitemId);
+    holdWake(db, q.qitemId, { attemptAt: new Date().toISOString() });
     breakRowList(notice!.qitemId, "missing");
     queue.claim({ qitemId: a.qitemId, destinationSession: "dev1@lane" });
     await sweep();
     expect(queue.getById(notice!.qitemId)).toMatchObject({ state: "done" });
-    db.prepare("UPDATE queue_items SET last_nudge_attempt = NULL, last_nudge_result = NULL WHERE qitem_id = ?").run(q.qitemId);
+    releaseWake(db, q.qitemId, { clearAttempt: true });
     await sweep();
     await sweep();
     expect(openFor(q).length).toBeGreaterThan(0);
@@ -407,12 +407,12 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
     const [notice] = findingsTo(to);
     expect(notice!.body).toContain(`Every row this notice stands for: ["${row.qitemId}"]`);
     const before = queue.getById(row.qitemId)!;
-    db.prepare("UPDATE queue_items SET last_nudge_result = 'retained:typing_guard' WHERE qitem_id = ?").run(row.qitemId);
+    holdWake(db, row.qitemId);
     await sweep();
     expect(queue.getById(notice!.qitemId)).toMatchObject({ state: "done" });
     expect(findingsTo(to).filter(isOpen)).toHaveLength(0);
     // No new row transition, timestamp or wake attempt: ending the temporary custody is the new fact.
-    db.prepare("UPDATE queue_items SET last_nudge_result = NULL WHERE qitem_id = ?").run(row.qitemId);
+    releaseWake(db, row.qitemId);
     await sweep();
     await sweep();
     const open = findingsTo(to).filter(isOpen);
@@ -431,9 +431,9 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
     const [notice] = findingsTo(to);
     await queue.update({ qitemId: notice!.qitemId, actorSession: to, state: "done",
       closureReason: "no-follow-on", transitionNote: "seen" });
-    db.prepare("UPDATE queue_items SET last_nudge_result = 'retained:typing_guard' WHERE qitem_id = ?").run(row.qitemId);
+    holdWake(db, row.qitemId);
     await sweep();
-    db.prepare("UPDATE queue_items SET last_nudge_result = NULL WHERE qitem_id = ?").run(row.qitemId);
+    releaseWake(db, row.qitemId);
     await sweep();
     expect(findingsTo(to)).toHaveLength(1);
     expect(findingsTo(to).filter(isOpen)).toHaveLength(0);

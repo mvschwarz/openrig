@@ -97,7 +97,7 @@ export interface RecordRelayOwnerNotificationTransportFailedInput extends Format
   qitemId: string;
   actorSession?: string;
 }
-import { DRAFT_HELD_ELIGIBLE_TAG, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
+import { DRAFT_HELD_ELIGIBLE_TAG, GUARD_NUDGE_PREFIX, HELD_RETRY_NOT_ADMITTED, HELD_SENDER_NOTICE_PREFIX, WAKE_INTENT_PREFIX, rowWakeAtSeat, unheldWakeWords, type DraftHeldPassEnd, type OutboxHandler, type OutboxEntry } from "./outbox-handler.js";
 import { readStandbyStop } from "./seat-standby.js";
 import { classifyColdStartStop } from "./seat-cold-start.js";
 import { stopBeforeStart } from "./seat-stop-before-start.js";
@@ -106,7 +106,7 @@ import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, resolveCurrentSessionAddress, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
-import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
+import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, resolvePickupThresholdMinutes, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
@@ -3742,7 +3742,7 @@ export class QueueRepository {
         : undefined;
       text = wrapPaneEnvelope(sourceSession, destinationSession, bareBody, { stampISO, genUuid, replyToQitem: qitemId, networkRequester: this.networkRequesterFor(qitemId), ...this.senderReach(sourceSession) });
     }
-    const deliveryId = `guard-nudge-${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
+    const deliveryId = `${GUARD_NUDGE_PREFIX}${qitemId}-${createHash("sha256").update(JSON.stringify([sourceSession, destinationSession, bodyOverride ?? null])).digest("hex")}`;
     const held = !committedOutboxIds ? this.outbox?.getById(deliveryId) : null;
     if (held?.guardBinding) {
       // Same logical nudge reuses its original frozen envelope, not a new timestamp.
@@ -10700,10 +10700,30 @@ export class QueueRepository {
           note: "The person answers the native prompt. Ordinary recovery resumes when current permission evidence no longer establishes the wait." };
       } else if (!awaitingHuman && view.state === "pending" && (inHand ?? this.db.prepare("SELECT last_nudge_result FROM queue_items WHERE qitem_id = ?")
         .get(qitemId) as { last_nudge_result: string | null } | undefined)?.last_nudge_result === "retained:typing_guard") {
-        // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a
-        // deliberate step.
-        view.nextBackstop = { owner: view.owner, mechanism: "held by the seat's typing guard", dueAt: null, intervalSeconds: null, held: true,
-          note: `Nothing was typed into ${view.owner}. Read it with rig seat held-messages ${view.owner}; changing the seat's level doesn't replay it.` };
+        // An auto-unpark returns a row to pending with its claim kept: such a row keeps its claim, not waits unclaimed.
+        const claimed = Boolean((inHand ?? this.db.prepare("SELECT claimed_at FROM queue_items WHERE qitem_id = ?").get(qitemId) as
+          { claimed_at: string | null } | undefined)?.claimed_at);
+        const wake = rowWakeAtSeat(this.db, qitemId, view.owner);
+        const unheld = unheldWakeWords(wake, qitemId, view.owner, claimed);
+        // A newer wake of the row may have been typed since its hold, or may have been when its newest wake can't be read, so
+        // the note doesn't say nothing was.
+        const lead = (wake.state === "newest" || wake.state === "unknown") ? `Held earlier by ${view.owner}'s typing guard` : `Nothing was typed into ${view.owner}`;
+        if (unheld && claimed) {
+          // #5196: its wake isn't held any more, and the sweep's unclaimed rule skips a claimed row: its stalled-pickup rule
+          // is the backstop, on the pickup threshold from the row's last meaningful change, as for work in progress.
+          const from = view.lastMeaningfulChange?.at;
+          view.nextBackstop = { ...view.nextBackstop, mechanism: "queue-stuck-sweep:pickup (activity checked at detection)",
+            dueAt: from ? new Date(Date.parse(from) + resolvePickupThresholdMinutes() * 60_000).toISOString() : null,
+            note: `${lead}: ${unheld}.` };
+        } else if (unheld) {
+          // #5196: its wake isn't held any more, so the ordinary backstop above stands; say what became of the wake.
+          view.nextBackstop = { ...view.nextBackstop, note: `${lead}: ${unheld}.` };
+        } else {
+          // Held at the seat on purpose: not stuck, and not picked up. Nothing replays it; reading or delivering it is a
+          // deliberate step.
+          view.nextBackstop = { owner: view.owner, mechanism: "held by the seat's typing guard", dueAt: null, intervalSeconds: null, held: true,
+            note: `Nothing was typed into ${view.owner}. Read it with rig seat held-messages ${view.owner}; changing the seat's level doesn't replay it.` };
+        }
       }
     }
     if (view?.state === "blocked") {
