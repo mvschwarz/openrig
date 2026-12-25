@@ -111,6 +111,28 @@ test("a change past the total: the file in progress is marked cut at its last fu
   for (const f of files.slice(files.indexOf(inProgress) + 1)) assert.deepEqual([f.diff, f.cut], [null, true], f.path);
 });
 
+test("a file that becomes a symlink (one numstat entry, two diff chunks) doesn't shift a later file's lines", async () => {
+  _resetChanges();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "change-type-"));
+  const dir = path.join(root, "pantry");
+  fs.mkdirSync(dir);
+  g(dir, "init", "-q");
+  for (const f of ["a.txt", "b.txt", "c.txt"]) fs.writeFileSync(path.join(dir, f), `${f} one\n`);
+  g(dir, "add", "-A"); g(dir, "commit", "-qm", "base");
+  const base = g(dir, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(dir, "a.txt"), "a.txt two\n");
+  fs.rmSync(path.join(dir, "b.txt")); fs.symlinkSync("a.txt", path.join(dir, "b.txt"));
+  fs.writeFileSync(path.join(dir, "c.txt"), "c.txt two\n");
+  g(dir, "add", "-A"); g(dir, "commit", "-qm", "typechange");
+  const a = await readChange(`pantry@${base}..${g(dir, "rev-parse", "HEAD")}`, { roots: { work: root } });
+  assert.equal(a.ok, true, a.why);
+  const by = Object.fromEntries(a.change.files.map((f) => [f.path, f.diff]));
+  assert.match(by["a.txt"], /\+a\.txt two/);
+  assert.match(by["c.txt"], /\+c\.txt two/, "c.txt shows its own lines, not b.txt's symlink half");
+  assert.doesNotMatch(by["c.txt"], /a\.txt/);
+  assert.match(by["b.txt"], /-b\.txt one[\s\S]*\+a\.txt/, "the typechange shows both halves together");
+});
+
 test("files are matched to their diff by place, so a path git quotes still shows its lines", () => {
   const out = 'diff --git "a/caf\\303\\251 menu.md" "b/caf\\303\\251 menu.md"\n--- "a/caf\\303\\251 menu.md"\n+++ "b/caf\\303\\251 menu.md"\n@@ -1 +1 @@\n-tea\n+coffee\n'
     + "diff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1 @@\n-x\n+y\n";

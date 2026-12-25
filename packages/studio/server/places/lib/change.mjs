@@ -84,10 +84,18 @@ export function parseNumstat(out) {
 
 const toLineEnd = (text, max) => { const t = text.slice(0, max), nl = t.lastIndexOf("\n"); return nl >= 0 ? t.slice(0, nl + 1) : ""; };
 /** A whole diff -> [{ text, cut }], one per file in git's order (the same order as --numstat with the same options, so files are matched by
- *  place, never by parsing a path git may quote). Each file's hunks are cut at fileBytes; when the whole read was cut (totalCut), the last
- *  file is the one in progress: it's marked cut and trimmed to its last full line. */
+ *  place, never by parsing a path git may quote). A typechange (a file becoming a symlink, or the reverse) is one numstat entry but two
+ *  chunks under the same "diff --git" line, so a chunk whose header repeats the one before is folded into it. Each file's hunks are cut at
+ *  fileBytes; when the whole read was cut (totalCut), the last file is the one in progress: it's marked cut and trimmed to its last full line. */
 export function splitDiff(out, fileBytes = CAPS.fileBytes, { totalCut = false } = {}) {
-  const chunks = String(out ?? "").split(/^(?=diff --git )/m).filter((c) => c.startsWith("diff --git "));
+  const head = (c) => c.slice(0, c.indexOf("\n") >>> 0);
+  const chunks = [];
+  for (const c of String(out ?? "").split(/^(?=diff --git )/m)) {
+    if (!c.startsWith("diff --git ")) continue;
+    const prev = chunks.at(-1);
+    if (prev !== undefined && head(prev) === head(c)) chunks[chunks.length - 1] = prev + c.slice(c.search(/^@@ /m) >= 0 ? c.search(/^@@ /m) : c.length);
+    else chunks.push(c);
+  }
   return chunks.map((chunk, i) => {
     const at = chunk.search(/^@@ /m), body = at < 0 ? "" : chunk.slice(at);
     const last = totalCut && i === chunks.length - 1;
