@@ -589,8 +589,16 @@ describe("Codex runtime adapter", () => {
     const tmux = mockTmux();
     const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/startup/context.md": "# Context" }), sleep: async () => {} });
     await adapter.deliverStartup([{ path: "startup/context.md", absolutePath: "/rig/startup/context.md", ownerRoot: "/rig", deliveryHint: "send_text",
-      required: true, appliesOn: ["fresh_start"], typedHeader: "OpenRig startup file (not a project task): startup/context.md" }], makeBinding());
-    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "OpenRig startup file (not a project task): startup/context.md\n\n# Context");
+      required: true, appliesOn: ["fresh_start"], typedHeader: "OpenRig startup file: startup/context.md" }], makeBinding());
+    expect(tmux.sendText).toHaveBeenCalledWith("r01-qa", "OpenRig startup file: startup/context.md\n\n# Context");
+  });
+
+  it("an empty startup file types no header-only turn", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs({ "/rig/startup/empty.md": "" }), sleep: async () => {} });
+    await adapter.deliverStartup([{ path: "startup/empty.md", absolutePath: "/rig/startup/empty.md", ownerRoot: "/rig", deliveryHint: "send_text",
+      required: false, appliesOn: ["fresh_start"], typedHeader: "OpenRig startup file: startup/empty.md" }], makeBinding());
+    for (const call of vi.mocked(tmux.sendText).mock.calls) expect(call[1]).not.toContain("OpenRig startup file");
   });
 
   // OPR.0.3.3.16 - a >100KB send_text startup pack must still travel through the

@@ -21,7 +21,7 @@ const CHILD = "01970000-0000-7000-8000-000000000002";
 const STARTED = "Sat Jan  1 12:00:00 2000";
 const ROLE = "Review this project's changes as the independent builder.";
 // Typed after the launch input, the role opens with OpenRig's own line (startupFileHeader), so a conversation view folds it.
-const TYPED_ROLE = `OpenRig startup file (not a project task): role.md\n\n${ROLE}`;
+const TYPED_ROLE = `OpenRig startup file: role.md\n\n${ROLE}`;
 
 describe("late Codex fork identity", () => {
   let db: Database.Database;

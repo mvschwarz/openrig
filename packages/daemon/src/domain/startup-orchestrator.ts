@@ -69,9 +69,10 @@ export const COMMUNITY_FIRST_INPUT_BUDGET_BYTES = 100 * 1024;
  *  went through, so a later file is folded only while the whole input stays well under that; a first file is taken
  *  whatever its size, as before. */
 export const TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES = 48 * 1024;
-/** The line OpenRig types ahead of a startup file it sends after the first input (the identity block's own "(not a project task)" form).
+/** The line OpenRig types ahead of a startup file it sends after the first input. No disclaimer: the file is the agent's own role or
+ *  context, to follow, so the line only says what it is.
  *  Studio's conversation folds a message that opens with it (packages/studio/server/host.mjs NOTICES). */
-export const startupFileHeader = (path: string): string => `OpenRig startup file (not a project task): ${path}`;
+export const startupFileHeader = (path: string): string => `OpenRig startup file: ${path}`;
 
 /**
  * The proof line is held back on purpose when the startup prompt isn't confirmed submitted. Say that

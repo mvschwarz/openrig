@@ -79,7 +79,7 @@ describe("startup prompt submission", () => {
   }
 
   // A startup file typed after the launch input opens with OpenRig's own line (startupFileHeader), so a conversation view folds it.
-  const typed = (path: string, body: string) => `OpenRig startup file (not a project task): ${path}\n\n${body}`;
+  const typed = (path: string, body: string) => `OpenRig startup file: ${path}\n\n${body}`;
   const file = (name: string, required = true, deliveryHint = "send_text" as "send_text" | "auto" | "guidance_merge"): StartupInput["resolvedStartupFiles"][number] => ({
     path: name, absolutePath: `/fixture/${name}`, ownerRoot: "/fixture", deliveryHint, required, appliesOn: ["fresh_start", "restore"],
   });

@@ -75,7 +75,7 @@ describe("auto-mode startup content requires the launched Claude identity", () =
     if (mode === "resume-missing") expect(result.startupStatus).toBe("attention_required");
     expect({ ok: result.ok, content: calls.filter(c => c.kind === "content"), submit: calls.filter(c => c.kind === "submit") }, JSON.stringify(result)).toEqual({
       // Typed after the launch input, the file opens with OpenRig's own line (startupFileHeader).
-      ok: good, content: good ? [{ kind: "content", text: `OpenRig startup file (not a project task): startup.txt\n\n${payload}` }] : [], submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
+      ok: good, content: good ? [{ kind: "content", text: `OpenRig startup file: startup.txt\n\n${payload}` }] : [], submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
     });
     // Readiness brackets content; the completion identity observation takes a fresh pair too, and so does the launch's
     // own record of what it started (#3766).

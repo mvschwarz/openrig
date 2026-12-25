@@ -104,9 +104,10 @@ export interface ResolvedStartupFile {
   typedHeader?: string;
 }
 
-/** What a send_text startup file types: its header (if any), a blank line, then its content. */
+/** What a send_text startup file types: its header (if any), a blank line, then its content. An empty file types nothing more than
+ *  before: no header-only turn. */
 export function typedStartupText(file: Pick<ResolvedStartupFile, "typedHeader">, content: string): string {
-  return file.typedHeader ? `${file.typedHeader}\n\n${content}` : content;
+  return file.typedHeader && content.length ? `${file.typedHeader}\n\n${content}` : content;
 }
 
 // -- Adapter result types --
