@@ -62,3 +62,21 @@ test("a held message survives leaving the page as Not sent, with Retry: it was n
   assert.match(keep, /phase === "waitUp" \? \{ text, at, before, phase: "failed", why: ECHO_WORDS\.heldWhy\(a\.name\) \}/, "as Not sent");
   assert.equal(ECHO_WORDS.heldWhy("Advisor"), "Advisor was still starting, so it wasn't sent.", "under the label 'Not sent.', before Retry");
 });
+
+test("back on a conversation after leaving it, a held message whose retry stopped is Not sent with Retry, never waiting with nothing behind it", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes('if (state.echoes.some((e) => e.phase === "waitUp")) { for (const e of state.echoes) if (e.phase === "waitUp") { e.phase = "failed"; e.why = ECHO_WORDS.heldWhy(a.name); } keepUnconfirmed(); }'));
+  // It runs on each conversation mount, after the kept words are read and before anything is drawn or sent.
+  const mount = src.indexOf('if (state.echoes.some((e) => e.phase === "waitUp"))'), send = src.indexOf("const send = async (text, fromBox, again = null) => {");
+  assert.ok(mount > src.indexOf("const keepUnconfirmed = () =>") && mount < send);
+});
+
+test("a new message while an older one is held waits behind it, so they go in the order written", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(!again && state\.echoes\.some\(\(e\) => e\.phase === "waitUp"\)\) \{\n[^\n]*phase: "waitUp" \};\n\s+state\.echoes\.push\(held\); clearBox\(\); holdUp\(held\);/);
+});
+
+test("a 'still reading' answer to a re-read never blanks the roster already shown", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/views.mjs", import.meta.url), "utf8");
+  assert.ok(src.includes('if (r && typeof r === "object" && r.ok !== false && !(r.stillReading && d.roster?.agents?.length)) { d.roster = r; bumpAll(); } waitLead(d); }'));
+});

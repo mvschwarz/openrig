@@ -2023,7 +2023,11 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     const since = owedSince.get(a.seat) ?? now(); owedSince.set(a.seat, since);
     return now() - since < FIRST_TURN_MAX_MS;
   };
-  const agentState = (/** @type {any} */ a) => ["running", "attached", "idle", "working", "waiting"].includes(a.state) && (a.startupStatus === "pending" || firstTurnOwed(a)) ? "starting"
+  // Core's own startup state for each seat's node, from the last read that joined Core's nodes (kept 30 s): the same Starting the page shows,
+  // for a chat provider whose roster entry doesn't pass startupStatus. One rule for the page and the send route.
+  const nodeStartup = new Map();
+  const startupOfSeat = (/** @type {any} */ a) => a.startupStatus ?? ((k) => (k && now() - k.at < 30_000 ? k.status : undefined))(nodeStartup.get(a.seat));
+  const agentState = (/** @type {any} */ a) => ["running", "attached", "idle", "working", "waiting"].includes(a.state) && (startupOfSeat(a) === "pending" || firstTurnOwed(a)) ? "starting"
     : restartBusy(a.seat) && ["detached", "stopped", "exited"].includes(a.state) ? "starting"
     : a.state === "attached" ? "running" : ["running", "working", "waiting", "idle", "starting", "detached", "stopped", "exited"].includes(a.state) ? a.state : "unknown";
   const roster = async (viewer, rosterLookup) => {
@@ -2151,6 +2155,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
           const whatFor = str(typeof node?.agentSummary === "string" ? node.agentSummary.trim() : null, 300) ?? kernel?.whatFor ?? null;
           // Core's own startup state for the node: an up seat whose startup is still pending reads as starting, also with a chat provider
           // that doesn't pass startupStatus on its roster entry.
+          if (typeof about.startupStatus === "string") nodeStartup.set(a.id, { status: about.startupStatus, at: now() }); else nodeStartup.delete(a.id);
           const starting = about.startupStatus === "pending" && ["running", "idle", "working", "waiting"].includes(a.state);
           return { ...a, ...(starting ? { state: "starting" } : {}), ...(name ? { name, seatName: a.name } : {}), about: { ...about, ...(whatFor ? { whatFor } : {}) } };
         });

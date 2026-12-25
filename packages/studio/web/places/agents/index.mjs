@@ -913,6 +913,9 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     .map(({ text, at, before, phase, why }) => (phase === "waitUp" ? { text, at, before, phase: "failed", why: ECHO_WORDS.heldWhy(a.name) }
       : phase === "failed" ? { text, at, before, phase, why: why ?? "" } : { text, at, before }));
     drafts.set(unconfirmedKey, u.length ? u : ""); };
+  // Back on this conversation after leaving it: a held message's retry stopped with the page it was written on, so it's said as it is, Not
+  // sent with Retry, never "goes as soon as it's up" with nothing behind it.
+  if (state.echoes.some((e) => e.phase === "waitUp")) { for (const e of state.echoes) if (e.phase === "waitUp") { e.phase = "failed"; e.why = ECHO_WORDS.heldWhy(a.name); } keepUnconfirmed(); }
   form.text.oninput = () => { drafts.set(draftKey, form.text.value); opts.onDraft?.(form.text.value); if (state.status === ARRIVE_WORDS.kept) { state.status = ""; out.textContent = ""; }
     // An unconfirmed (or old pending) request's hold lets go once its words are edited, and its stored copy of the words goes with it: the
     // browser keeps no second copy of an Ask the person has since changed. A request still on its way keeps its hold.
@@ -1182,6 +1185,14 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
   };
   // One send, from the box or from the bubble's 'Send again' (an unconfirmed send clears the box like a confirmed one; the
   // dimmed bubble carries the words, and offers Send again once it's late, so nothing has to stay in the box to be sent again).
+  /** A message held for a starting agent: tried again until it goes. Held messages go in the order they were written. @param {any} echo */
+  const holdUp = (echo) => {
+    const retryUp = () => { if (signal.aborted || echo.phase !== "waitUp" || !state.echoes.includes(echo)) return;
+      if (state.pending) { setTimeout(retryUp, 1000); return; }   // another send is on its way: this one goes right after it
+      if (state.echoes.find((x) => x.phase === "waitUp") !== echo) { setTimeout(retryUp, 1000); return; }   // the oldest held one first
+      send(echo.text, false, echo); };
+    setTimeout(retryUp, UP_RETRY_MS);
+  };
   const send = async (text, fromBox, again = null) => {
     if (!canSend || state.pending || !text) return;
     const sentDraft = fromBox ? form.text.value : null;
@@ -1192,6 +1203,13 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
       if (drafts.get(draftKey, "") === sentDraft) { drafts.set(draftKey, ""); opts.onDraft?.(""); }
       if (!signal.aborted && form.text.value === sentDraft) form.text.value = "";
     };
+    // A new message while an older one is held for a starting agent waits behind it, so the two go in the order they were written.
+    if (!again && state.echoes.some((e) => e.phase === "waitUp")) {
+      const held = { id: ++echoIds, text, at: Date.now(), before: echoCount(shown, text) + state.echoes.filter((e) => e.text === text).length, phase: "waitUp" };
+      state.echoes.push(held); clearBox(); holdUp(held);
+      if (!signal.aborted) await draw({ local: true });
+      return;
+    }
     // Sending is an explicit request to see this new message, even after reading older replies.
     // Keep that intent until the first changed read; an unchanged delivery read must not consume it.
     state.followSent = true;
@@ -1224,12 +1242,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     } else if (waitsForUp(s, echo)) {
       // Not up yet: nothing was typed (Studio refused before any input), so trying the same words again can't send them twice.
       echo.phase = "waitUp"; state.followSent = false; state.status = "";
-      const retryUp = () => { if (signal.aborted || echo.phase !== "waitUp" || !state.echoes.includes(echo)) return;
-        if (state.pending) { setTimeout(retryUp, 1000); return; }   // another send is on its way: this one goes right after it
-        // Held messages go in the order they were written: the oldest one still waiting goes first.
-        if (state.echoes.find((x) => x.phase === "waitUp") !== echo) { setTimeout(retryUp, 1000); return; }
-        send(echo.text, false, echo); };
-      setTimeout(retryUp, UP_RETRY_MS);
+      holdUp(echo);
     } else if (s.ok === false) {
       if (again && again.phase !== "failed" && again.durable) echo.phase = "unconfirmed";
       else { echo.phase = "failed"; echo.why = `${a.name} couldn't take your message.${s.why ? " " + String(s.why).replace(/[.\s]+$/, "") + "." : ""}`; }

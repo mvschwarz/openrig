@@ -727,3 +727,25 @@ test("Core's own startup state for the node makes an up agent read as starting, 
   assert.equal(lead?.about?.startupStatus, "pending", JSON.stringify(lead));
   assert.equal(lead?.state, "starting");
 });
+
+test("a send is refused while Core's own node says the agent is starting, also when the chat provider's roster doesn't pass startupStatus", async (t) => {
+  const posts = []; let pending = true;
+  const chat = { handle: async (req, verb, body) => {
+    if (verb === "roster") return [200, { groups: [{ agents: [{ ...AGENTS[0] }] }] }];   // no startupStatus on the roster entry
+    if (req.method === "POST") { posts.push(body); return [200, { result: "accepted", delivery: "delivered" }]; }
+    return [200, { messages: [] }];
+  } };
+  const fetchImpl = async (url) => {
+    const p = new URL(String(url)).pathname;
+    if (p === "/api/ps") return new Response(JSON.stringify([{ rigId: "rig-1", name: "team" }]), { status: 200 });
+    if (p === "/api/rigs/rig-1/nodes") return new Response(JSON.stringify([{ canonicalSessionName: AGENTS[0].seat, runtime: "claude-code", sessionStatus: "running", startupStatus: pending ? "pending" : "ready" }]), { status: 200 });
+    return new Response("{}", { status: 404 });
+  };
+  const post = await serve(t, CFG, { boxChat: chat, fetchImpl });
+  let agents = [];
+  for (let i = 0; i < 20 && !agents.some((a) => a.about); i++) { agents = (await (await post("/api/studio/agents")).json()).agents ?? []; if (!agents.some((a) => a.about)) await new Promise((r) => setTimeout(r, 50)); }
+  assert.equal(agents[0]?.state, "starting", "the page shows Starting from Core's node");
+  const r = await post("/api/studio/agents/lead%40team/send", { method: "POST", body: JSON.stringify({ text: "Where do I find Writing?" }) });
+  assert.equal(r.status, 409, "the send route sees the same Starting"); assert.equal((await r.json()).starting, true);
+  assert.deepEqual(posts, [], "nothing typed while it starts");
+});

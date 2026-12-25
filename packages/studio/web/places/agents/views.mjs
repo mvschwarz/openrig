@@ -211,7 +211,9 @@ function dataOf(ctx) {
     againAt = Date.now();
     // A failed read keeps the last good roster (never blanks the page).
     // While a team is being followed, a failed re-read keeps the follow going on what's shown.
-    Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => withOwnSignin(r, ctx)).then((r) => { if (r && typeof r === "object" && r.ok !== false) { d.roster = r; bumpAll(); } waitLead(d); }, () => { waitLead(d); });
+    Promise.resolve(ctx.api("/api/studio/agents", { fresh: true })).then((r) => withOwnSignin(r, ctx)).then((r) => {
+      // A "still reading" answer (the host's first read under way) never blanks a roster already shown.
+      if (r && typeof r === "object" && r.ok !== false && !(r.stillReading && d.roster?.agents?.length)) { d.roster = r; bumpAll(); } waitLead(d); }, () => { waitLead(d); });
     // A network list that was stale or couldn't be read is read again too (back without a reload, no all-clear). A failed
     // re-read keeps what's shown.
     // force: a sign-in or the shell's studio-network change (a fresh list read "live" while the chooser said
