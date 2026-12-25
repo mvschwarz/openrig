@@ -139,4 +139,9 @@ test("behind a door that sends everyone to its sign-in, OpenRig's key-carrying r
     headers: { "content-type": "application/json", "x-openrig-session": SEAT }, body: "{}" });
   assert.equal(keyless.status, 302); await keyless.body?.cancel();
   assert.equal(seen.length, 1, "nothing more reached the app");
+  // The key never passes a Funnel's public request: refused before the door, as without one.
+  const relayed = await fetch(`http://127.0.0.1:${cfg.port}/api/studio/agent-write/quickstart/drive`, { method: "POST", redirect: "manual",
+    headers: { "content-type": "application/json", "x-openrig-session": SEAT, "x-openrig-daemon-key": KEY, [hostModule.FUNNEL_MARKER]: "1" }, body: "{}" });
+  assert.equal(relayed.status, 403); await relayed.body?.cancel();
+  assert.equal(seen.length, 1, "the relayed request never reached the app");
 });
