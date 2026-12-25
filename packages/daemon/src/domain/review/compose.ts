@@ -1163,9 +1163,10 @@ export function composeSliceReview(inputs: SliceComposeInputs): ComposedSliceRev
   const miniReqsAuthored = hasAuthoredMiniReqs(miniReqs);
   // A slice in Studio's plan shape carries `## Requirements` (`- R1. … Observable: …`) in place of the older pair: its R list is the
   // concise plan and the authored signal, read once here for both. The scaffold's example R sits inside a comment, and an older
-  // bracketed bullet (`- [R1. …]`) is not an R. The R match is Studio's Work's: R1. R1: R1) or R1 -.
+  // bracketed bullet (`- [R1. …]`) is not an R. The R match is Studio's Work's: R1. R1: R1) or R1 -, outside comments (as Work reads
+  // it, so a commented-out R isn't authored).
   const requirementsBody = miniReqsAuthored ? null : extractSection(currentSpec, "Requirements");
-  const requirementsAuthored = requirementsBody !== null && /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?R\d{1,3}\b[.:)\s-]/m.test(requirementsBody);
+  const requirementsAuthored = requirementsBody !== null && /^\s{0,3}[-*+]\s+(?:\*{1,2}|_{1,2})?R\d{1,3}\b[.:)\s-]/m.test(requirementsBody.replace(/<!--[\s\S]*?(?:-->|$)/g, ""));
   const miniReqsIsAuthored = miniReqsAuthored || requirementsAuthored;
   const conciseText = miniReqsAuthored ? miniReqs : requirementsAuthored ? requirementsBody : null;
   const phase = derivePhase({

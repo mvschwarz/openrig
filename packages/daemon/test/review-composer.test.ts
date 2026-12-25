@@ -952,6 +952,11 @@ describe("a SPEC in Studio's plan shape (## Requirements with R items)", () => {
     expect(r.plan.concise.text).toBeNull();
   });
 
+  it("leaves a commented-out R unauthored, as Work does", () => {
+    const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("<!--\n- R1. Book a class. Observable: it shows.\n-->") }));
+    expect(r.phase).toBe("intent");
+  });
+
   it("leaves an older bracketed R hint unauthored", () => {
     const r = composeSliceReview(baseInputs({ nodeFileName: "SPEC.md", prd: null, readme: spec("- [R1. What the person gets, in their words. Observable: what someone could see.]") }));
     expect(r.phase).toBe("intent");
