@@ -1,0 +1,39 @@
+// A release in progress: its page says how far it has got ("1 of 4 done" with a bar) by the mission
+// page's own rule, and its map fits the width the page gives it, so a fourth box is never cut off at 1440px. Invented records.
+import test from 'node:test';import assert from 'node:assert/strict';
+import {releasePage,progressHtml,missionMap,missionProgress,mapBoxWidth,MAP_MIN_BOX,PROGRESS_WORDS} from './browser/work-plan-static.mjs';
+const ctx={href:(t)=>JSON.stringify(t),lead:'lead@nwx'};
+const slice=(key,stage,extra={})=>({key,title:key,column:0,stage:{key:stage},deps:[],...extra});
+const rel=(slices,mission={})=>({mission:{id:'beta',title:'Public beta',shape:{shape:'release',statusWords:'In progress'},lifecycle:{none:true},...mission},slices});
+
+test('the count comes from each slice\'s own records when Core\'s execution view is not there: Done or Proven is done',()=>{
+  const p=missionProgress(rel([slice('a','done'),slice('b','build'),slice('c','review'),slice('d','build')]));
+  assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:1,total:4,known:true});
+  assert.equal(p.line,'1 Done · 2 Building · 1 In review');
+  assert.equal(PROGRESS_WORDS.done(1,4),'1 of 4 done');});
+
+test('Core\'s execution view wins when the host read it (the TUI\'s own numbers and words)',()=>{
+  const p=missionProgress(rel([slice('a','done'),slice('b','build')],{execution:{complete:3,total:5,working:1,waiting:0,proofUnknown:1,open:true,now:[],waves:[]}}));
+  assert.deepEqual({done:p.done,total:p.total,known:p.known},{done:3,total:5,known:true});
+  assert.equal(p.line,'3/5 outcomes complete · 1 working · 1 proof unknown');});
+
+test('a slice whose place can\'t be read makes the count Not known, never a guess; proposals are outside the totals; nothing to count draws nothing',()=>{
+  const unread=missionProgress(rel([slice('a','done'),{key:'b',title:'b',column:0,runUnknown:true,deps:[]}]));
+  assert.equal(unread.known,false);assert.equal(unread.done,null);
+  const html=progressHtml(rel([slice('a','done'),{key:'b',title:'b',column:0,runUnknown:true,deps:[]}]));
+  assert.ok(html.includes('Not known yet (2 slices)'),html);assert.ok(!html.includes('wk-bar'),'no bar for a count that is not known');
+  assert.equal(missionProgress(rel([slice('a','done'),slice('p','plan',{proposed:{by:'lead'}})])).total,1);
+  assert.equal(progressHtml(rel([])),'');});
+
+test('the release page carries the progress line above its map, with the bar at the done share',()=>{
+  const html=releasePage(rel([slice('a','done'),slice('b','build'),slice('c','review'),slice('d','build')]),ctx);
+  assert.ok(html.includes('data-progress'),'the progress line');assert.ok(html.includes('1 of 4 done'));assert.ok(html.includes('width:25%'));
+  assert.ok(html.indexOf('data-progress')<html.indexOf('<h3 class="h3s">Slices</h3>'),'above the map');});
+
+test('the map fits the width it gets: 232px boxes when they fit, narrower down to a floor, then the map scrolls',()=>{
+  assert.equal(mapBoxWidth(4,1040),232,'four boxes need 1,032px');
+  assert.equal(mapBoxWidth(4,924),Math.floor((924-32-72)/4),'the old 924px frame: narrower boxes, all four whole');
+  assert.equal(mapBoxWidth(8,924),MAP_MIN_BOX,'past the floor the map scrolls instead');
+  assert.equal(mapBoxWidth(4,0),232,'not laid out yet: the drawn width stays');
+  const html=missionMap(rel([slice('a','done'),slice('b','build'),slice('c','review'),slice('d','build')]),ctx);
+  for(const i of [0,1,2,3])assert.ok(html.includes(`data-col="${i}"`),`box ${i} carries its place in the row`);});

@@ -353,8 +353,11 @@ function missionMain(el, r, d, plan, ctx, signal) {
   if (m.shape?.shape === "release" && m.shape.statusWords === "Shipped") { draw(el, html`<div class="wl" style="max-width:980px">${legacy(shippedPage(plan, ctx))}${relatedWork(plan, ctx)}</div>`); return; }
   // A release in progress: its record, its lifecycle when one is bound, and its slices as the map (no Items switch).
   if (m.shape?.shape === "release" && !m.ended) {
-    draw(el, html`<div class="wl" style="max-width:980px">${legacy(releasePage(plan, ctx))}${why("The work couldn't be read, so item counts aren't shown.")}${relatedWork(plan, ctx)}</div>`);
+    // Its map takes the width the page has (a four-slice row needs 1,032px; the 980px frame cut the fourth box off at 1440px), and fits
+    // again when the window changes.
+    draw(el, html`<div class="wl" style="max-width:1180px">${legacy(releasePage(plan, ctx))}${why("The work couldn't be read, so item counts aren't shown.")}${relatedWork(plan, ctx)}</div>`);
     const fit = () => { if (el.isConnected) fitMissionMap(el); }; fit(); document.fonts?.ready.then(fit);
+    globalThis.addEventListener?.("resize", fit, { signal });
     const css = /** @type {HTMLLinkElement | null} */ (document.querySelector('link[data-place-css="/places/work/work.css"]')); if (css && !css.sheet) css.addEventListener("load", fit, { once: true });
     return;
   }

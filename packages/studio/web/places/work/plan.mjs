@@ -94,7 +94,7 @@ export function missionMap(d, ctx) {
   const W = 232, H = 124, GX = 24, GY = 48, PAD = 16;
   const proposed = new Set(ks.filter((s) => s.proposed).map((s) => s.key));
   const cols = {}, pos = {};
-  for (const s of ks) { const c = s.column ?? 0; (cols[c] = cols[c] || []).push(s.key); pos[s.key] = { x: PAD + (cols[c].length - 1) * (W + GX), y: PAD + c * (H + GY) }; }
+  for (const s of ks) { const c = s.column ?? 0; (cols[c] = cols[c] || []).push(s.key); pos[s.key] = { x: PAD + (cols[c].length - 1) * (W + GX), y: PAD + c * (H + GY), i: cols[c].length - 1 }; }
   const nr = Math.max(...Object.keys(cols).map(Number)) + 1, nc = Math.max(...Object.values(cols).map((x) => x.length));
   const w = PAD * 2 + nc * W + (nc - 1) * GX, h = PAD * 2 + nr * H + (nr - 1) * GY;
   const edges = ks.flatMap((s) => (s.deps ?? []).filter((x) => x.key && pos[x.key]).map((x) => {
@@ -112,21 +112,36 @@ export function missionMap(d, ctx) {
     // Under an ended mission each box is history ('Not continued'), with no live-work lines (no 'No plan yet', NOT KNOWN or counts).
     if (s.proposed && !ended) {
       const to = ctx.lead ? askHref(ctx, s) : missionHref(ctx, d.mission, { slice: s.key });
-      return html`<a class="gnode propd" data-slice="${s.key}" data-row="${s.column ?? 0}" href="${to}" style="left:${p.x}px;top:${p.y}px;width:${W}px;min-height:${H}px"><span class="row" style="gap:8px;flex-wrap:nowrap">${gi("slice")}<b>${s.title}</b></span><span class="sub">${proposedWords(s.proposed, s.intent)}</span>${s.proposed.open ? html`<span class="sub">${proposedOpen(s.proposed)}</span>` : ""}<span class="sub">${askToPlan(ctx)}</span></a>`;
+      return html`<a class="gnode propd" data-slice="${s.key}" data-row="${s.column ?? 0}" data-col="${p.i}" href="${to}" style="left:${p.x}px;top:${p.y}px;width:${W}px;min-height:${H}px"><span class="row" style="gap:8px;flex-wrap:nowrap">${gi("slice")}<b>${s.title}</b></span><span class="sub">${proposedWords(s.proposed, s.intent)}</span>${s.proposed.open ? html`<span class="sub">${proposedOpen(s.proposed)}</span>` : ""}<span class="sub">${askToPlan(ctx)}</span></a>`;
     }
     const waits = s.waitsOnProposed && !ended ? html`<span class="sub">Waits on a proposed slice</span>` : "";
     const line = ended ? "Not continued" : s.specWhy ? planWhy(s) : s.notes ? notesLine(s.notes) : [stageWords(s), countWords(s, { short: true })].filter(Boolean).join(" · ");
     const gap = s.unlabelled && !ended ? html`<span class="sub">${olderUnlabelled(s.unlabelled)}</span>` : "";
-    return html`<a class="gnode ${n.length ? "ny" : ""} ${s.stage?.key === "done" ? "dn" : ""}" data-slice="${s.key}" data-row="${s.column ?? 0}" href="${missionHref(ctx, d.mission, { slice: s.key })}" style="left:${p.x}px;top:${p.y}px;width:${W}px;min-height:${H}px"><span class="row" style="gap:8px;flex-wrap:nowrap">${gi("slice")}<b>${s.title}</b></span><span class="sub">${line}</span>${ended ? "" : html`${items}${gap}${order}${waits}${dangling}`}</a>`;
+    return html`<a class="gnode ${n.length ? "ny" : ""} ${s.stage?.key === "done" ? "dn" : ""}" data-slice="${s.key}" data-row="${s.column ?? 0}" data-col="${p.i}" href="${missionHref(ctx, d.mission, { slice: s.key })}" style="left:${p.x}px;top:${p.y}px;width:${W}px;min-height:${H}px"><span class="row" style="gap:8px;flex-wrap:nowrap">${gi("slice")}<b>${s.title}</b></span><span class="sub">${line}</span>${ended ? "" : html`${items}${gap}${order}${waits}${dangling}`}</a>`;
   };
   return html`${endedBanner(ended)}<div class="gwrap" style=${ended ? "opacity:.6" : nothing}><div class="graph wk" style="width:${w}px;height:${h}px"><svg class="edges" width="${w}" height="${h}" aria-hidden="true"><defs><marker id="wk-arw" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 8 4 0 8z" style="fill:var(--dim);stroke:none"/></marker></defs>${repeat(edges, (e, i) => edgeKeys[i], edge)}</svg>${repeat(ks, (s, i) => nodeKeys[i], node)
     }</div></div><p class="sub" style="margin-top:8px">Each box is a slice. An arrow means the one above finishes first.${ks.some((s) => s.proposed) ? " A dashed box is proposed: nothing is planned until you ask." : ""}${d.mission?.listed === false ? " This mission doesn't list its slices, so every slice folder is shown." : ""}</p>`;
 }
 
+/** The narrowest a map box gets before the map scrolls instead: a slice title and "Building · 0 of 3 proven" still read on two lines. */
+export const MAP_MIN_BOX = 160;
+/** A map box's width for <cols> boxes side by side in <avail> px: 232 when they fit, else as wide as fits, never under MAP_MIN_BOX. An
+ *  unknown width (0, not laid out yet) keeps 232. @param {number} cols @param {number} avail */
+export function mapBoxWidth(cols, avail) {
+  if (!(avail > 0) || cols < 1) return 232;
+  const fit = Math.floor((avail - 32 - (cols - 1) * 24) / cols);
+  return Math.max(MAP_MIN_BOX, Math.min(232, fit));
+}
 /** Fit recorded metadata before drawing its edges; long titles, Needs you and dangling order must remain readable. */
 export function fitMissionMap(el) {
   const graph = el.querySelector(".graph.wk"); if (!graph) return;
   const nodes = [...graph.querySelectorAll(".gnode")]; if (!nodes.length) return;
+  // The width first (a box's height depends on it): boxes keep 232px when the row fits the space the page gives the map, and narrow to fit it
+  // down to MAP_MIN_BOX; past that the map scrolls sideways (.gwrap), so no box is ever cut off by the page's frame.
+  const box = mapBoxWidth(Math.max(...nodes.map((n) => Number(n.dataset.col ?? 0))) + 1, graph.parentElement?.clientWidth ?? 0);
+  for (const n of nodes) { n.style.width = `${box}px`; n.style.left = `${16 + Number(n.dataset.col ?? 0) * (box + 24)}px`; }
+  const wide = 32 + (Math.max(...nodes.map((n) => Number(n.dataset.col ?? 0))) + 1) * (box + 24) - 24;
+  graph.style.width = `${wide}px`; graph.querySelector("svg.edges")?.setAttribute("width", String(wide));
   for (const n of nodes) n.style.height = "auto";
   const height = Math.max(124, ...nodes.map((n) => Math.ceil(n.getBoundingClientRect().height)));
   const byKey = new Map();
@@ -830,8 +845,35 @@ export function releasePage(d, ctx) {
   // (today: no confirmed Core route yet) says 'Lifecycle information isn't available here'.
   const phases = lc?.steps ? phaseStrip(lc, ctx) : lc?.conflict ? html`<p class="sub">More than one set of steps is recorded for this release (${lc.conflict.join(", ")}), so Studio doesn't pick one.</p>` : lc?.none ? html`<p class="sub">No steps are recorded for this release.</p>` : html`<p class="sub">This release's steps can't be read right now.</p>`;
   return html`${endedBanner(m.ended)}<div class="row sb"><div><span class="lab">Release</span><h2 class="t" style="margin-top:4px">${m.title ?? m.id}</h2>${missionIntent(m, ctx)}${
-    sh.statusWords ? html`<p>${chip(sh.statusWords, k)}</p>` : ""}</div></div>${phases}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
+    sh.statusWords ? html`<p>${chip(sh.statusWords, k)}</p>` : ""}</div></div>${progressHtml(d)}${phases}<h3 class="h3s">Slices</h3>${missionMap(d, ctx)}`;
 }
+/** How far a mission has got, one rule wherever it's drawn (the mission page's Progress, a release's progress line): Core's execution view
+ *  when the host read it (outcomes complete of total, the TUI's own numbers); otherwise each slice's own records, as the slice table and the
+ *  board read them (whereWords: Proven or Done is done). A slice whose place can't be read makes the count Not known, never a guess.
+ *  Proposals stay outside the totals. null: nothing to count. @param {any} d */
+export function missionProgress(d) {
+  const x = d?.mission?.execution ?? null;
+  if (x && Number.isFinite(x.total) && x.total > 0) return { done: x.complete, total: x.total, known: true, line: EXEC_WORDS.progressLine(x) };
+  const slices = (d?.slices ?? []).filter((/** @type {any} */ s) => !s.proposed);
+  if (!slices.length) return null;
+  const words = slices.map(whereWords), tally = new Map();
+  for (const w of words) tally.set(w, (tally.get(w) ?? 0) + 1);
+  const line = [...tally].map(([w, n]) => `${n} ${w}`).join(" · ");
+  if (words.includes("Not known")) return { done: null, total: slices.length, known: false, line };
+  return { done: words.filter((w) => w === "Proven" || w === "Done").length, total: slices.length, known: true, line };
+}
+/** The progress line: "1 of 4 done", a bar, and where the rest are. '' when there's nothing to count. @param {any} d */
+export function progressHtml(d) {
+  const p = missionProgress(d);
+  if (!p) return "";
+  if (!p.known) return html`<div class="wk-prog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.notKnown(p.total)}</b><span class="sub">${p.line}</span></div>`;
+  const pct = Math.round((p.done / p.total) * 100);
+  return html`<div class="wk-prog" data-progress><span class="lab">${EXEC_WORDS.progress}</span><b>${PROGRESS_WORDS.done(p.done, p.total)}</b><span class="wk-bar" role="img" aria-label=${`${pct}% done`}><i style=${`width:${pct}%`}></i></span><span class="sub">${p.line}</span></div>`;
+}
+export const PROGRESS_WORDS = Object.freeze({
+  done: (/** @type {number} */ n, /** @type {number} */ of) => `${n} of ${of} done`,
+  notKnown: (/** @type {number} */ of) => `Not known yet (${of} slice${of === 1 ? "" : "s"})`,
+});
 // The phase strip, Now line and steps, from the bound instance only (server releasePhases). Core's step words are kept; a person holding
 // a step reads 'you', an agent 'With <name>'. Publish says 'you decide' only when its current step is with the person.
 /** A recorded seat's name, read apart from a namesake on the same release (named). @param {unknown} a @param {any} named @param {string} plain */

@@ -75,6 +75,10 @@
 .wk-glance-n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wk-bar{display:block;height:4px;margin-top:6px;border-radius:2px;background:var(--or-line)}
 .wk-bar > i{display:block;height:100%;border-radius:2px;background:var(--or-ok)}
+/* A release's progress line (plan.mjs progressHtml): "1 of 4 done", the bar, where the rest are. */
+.wk-prog{display:flex;flex-direction:column;gap:2px;max-width:520px;padding:10px 14px;border-radius:var(--or-radius-card,8px);background:var(--or-panel);box-shadow:inset 0 0 0 1px var(--or-line)}
+.wk-prog b{color:var(--or-text);font-weight:500}
+.wk-prog .sub{margin:0}
 @media (max-width:760px){.wk-glance{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .wk-plan li{margin:2px 0}
 .wk-now{white-space:pre-wrap;max-width:760px}
