@@ -106,7 +106,8 @@ interface SeatStatusResponse {
   /** The seat's state as `rig ps --nodes` shows it; absent from an older daemon. */
   lifecycle_state?: string;
   /** Beside the lifecycle: the identity check saw a shell in the pane's foreground and didn't verify the seat's agent. */
-  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agent_liveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversation_unverified?: { since: string; detail: string };
   launch_cwd?: string | null;
@@ -387,6 +388,10 @@ function printHuman(status: SeatStatusResponse): void {
   }
   // Beside the lifecycle, as rig ps shows it: a shell where the seat's agent should be, not proof the agent stopped.
   const agent = status.agent_liveness;
+  if (agent?.state === "exited") {
+    console.log(`Agent: exited: the pane holds an idle ${agent.command} with nothing running in it (identity check at `
+      + `${agent.observedAt}). rig launch <rig> <seat> names how to bring it back on its conversation; rig capture ${status.seat_ref} shows the pane.`);
+  }
   if (agent?.state === "not_verified") {
     console.log(`Agent: not verified: the pane's foreground is ${agent.command}, not a verified ${status.runtime ?? "agent"} agent `
       + `(identity check at ${agent.observedAt}). It may have exited to its shell, or run behind a wrapper; rig capture `

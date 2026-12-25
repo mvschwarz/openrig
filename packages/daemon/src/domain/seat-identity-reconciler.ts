@@ -4,7 +4,7 @@ import { readProcessTableCensus } from "./process-table.js";
 import { recordedProcessStillRunning } from "./reconciler.js";
 import { nodeSessionConfirmedMissing } from "./node-inventory.js";
 import { ActivityGrantStore, hasActivityGrantsTable } from "./activity-grants.js";
-import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
+import { observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, listNativeProcesses, verifyPaneIdleShell, mergeNativeProcessEvidence, nativeProcessEvidence, nativeProcessContradicts, nativeProcessIdentityChanged, type NativeProcessLister, type NativeProcessObservation, type NativeProcessRow } from "./native-process-lineage.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { claudeResumeRotation, codexResumeRotation } from "./session-registry.js";
 import { SessionRegistry } from "./session-registry.js";
@@ -504,15 +504,26 @@ export class SeatIdentityReconciler {
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
+        let verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
         if (generation !== this.generation) return;
+        // A shell where the agent should be: the two-sample idle-shell proof a launch uses says whether the agent exited into
+        // it (a crash). Only that proof marks it; anything else (a proof that fails or can't read) leaves the mismatch as it was.
+        // A community runner's bare shell keeps its own detection (above), so it isn't marked here.
+        if (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && seat.tmux_pane
+          && !communityHarnessOf(seat.community_harness, seat.runtime)
+          && isShellForeground(verdict.evidence.observedCommand?.trim().toLowerCase() ?? "")
+          && await verifyPaneIdleShell({ target: seat.tmux_pane, tmux: this.tmux, listProcesses: this.listProcesses }).catch(() => false)) {
+          if (generation !== this.generation) return;
+          verdict = { ...verdict, reason: "agent_exited_to_shell" };
+        }
         if (!this.selectionIsCurrent(seat)) continue;
         // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
         // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
         if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) continue;
         const observedGrant = observedGrants.get(seat.node_id);
         if (observedGrant && (verdict.verdict === "pane_missing"
-          || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
+          || (verdict.verdict === "mismatch" && (verdict.reason === "process_identity_mismatch" || verdict.reason === "agent_exited_to_shell")
+            && observedGrant.shellExitConfirmed))) {
           grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
         }
       } catch {

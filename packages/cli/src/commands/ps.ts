@@ -105,7 +105,8 @@ export interface NodeEntry {
   identityVerdict?: { verdict?: string; reason?: string | null; observedAt?: string | null; evidence?: { observedCommand?: string | null } | null } | null;
   /** The daemon's reading beside the lifecycle: the current identity check saw a shell in the foreground and didn't verify
    *  the seat's agent. Absent otherwise. */
-  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string }
+    | { state: "exited"; reason: "agent_exited_to_shell"; command: string; observedAt: string };
   /** #4443: startup reads ready from the pane, while the conversation it was asked to resume isn't proven. */
   conversationUnverified?: { since: string; detail: string };
   /** The registry's recorded session status, kept when the served sessionStatus is corrected. */
@@ -711,11 +712,15 @@ function livenessLine(seat: string, node: NodeEntry): string {
  *  (the daemon's agentLiveness), a stored shell observation; delivery checks the target again and applies its runtime's own
  *  policy. Not known stopped: the agent can run behind a wrapper. */
 function agentNotVerified(node: NodeEntry): boolean {
-  return node.agentLiveness?.state === "not_verified";
+  return node.agentLiveness?.state === "not_verified" || node.agentLiveness?.state === "exited";
 }
 
 function agentLivenessLine(seat: string, node: NodeEntry): string {
-  const { command, observedAt } = node.agentLiveness!;
+  const { command, observedAt, state } = node.agentLiveness!;
+  if (state === "exited") {
+    return `Liveness (${seat}): recorded running, agent exited: the pane holds an idle ${command} with nothing running in it (identity `
+      + `check at ${observedAt}). rig launch <rig> ${node.logicalId} names how to bring it back on its conversation.`;
+  }
   return `Liveness (${seat}): recorded running, agent not verified: the pane's foreground is ${command}, not a verified `
     + `${node.runtime ?? "agent"} agent (identity check at ${observedAt}). It may have exited to its shell, or run behind a `
     + `wrapper; rig capture ${seat} shows the pane.`;
@@ -950,7 +955,7 @@ const IDENTITY_SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "tcsh", "c
 function identityContradiction(n: NodeEntry): "shell" | "otherRuntime" | "proofFailed" | null {
   const verdict = n.identityVerdict;
   const command = verdict?.evidence?.observedCommand?.trim().toLowerCase();
-  if (verdict?.verdict !== "mismatch" || verdict.reason !== "process_identity_mismatch" || !command) return null;
+  if (verdict?.verdict !== "mismatch" || (verdict.reason !== "process_identity_mismatch" && verdict.reason !== "agent_exited_to_shell") || !command) return null;
   if (IDENTITY_SHELLS.has(command)) return "shell";
   // The identity check's own order: the seat's runtime matches first, then the other runtime contradicts it.
   if (n.runtime === "claude-code" && !command.includes("claude") && command.includes("codex")) return "otherRuntime";
