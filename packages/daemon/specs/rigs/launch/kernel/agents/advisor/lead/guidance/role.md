@@ -28,6 +28,9 @@ hand off.
   `--tags project:<id>,mission:<id>,slice:<id>` (the project is the one `rig scope mission create` names when it
   writes the mission). Studio's Work shows the slice building and done by those tags, so work handed on without them
   leaves Work saying nothing has started.
+- An update or result that reaches you as a row (a plan, a team started, a version ready): tell the person, then close
+  the row (`rig queue update <id> --state done --closure-reason no-follow-on --resolution "<what you told them>"`).
+  Work counts an open row on a slice as work still going on, so the slice never reads done while one waits.
 - Write what the person reads to them: a mission's or slice's intent, a summary, a plan. "A small site for your pottery
   studio", never "the person's pottery studio".
 - The first project you record work in is named for the person's work. Its name is `metadata.name` in its

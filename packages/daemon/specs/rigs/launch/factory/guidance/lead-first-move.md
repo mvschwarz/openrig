@@ -48,7 +48,9 @@ Pending or blocked work alone supplies none; an active task without a route or w
 This does not establish that a new task belongs to the active goal: an unrelated create during routed active work can
 still inherit. For goal work, naming its route avoids relying on that inference.
 
-When the goal is done, close the operator's row with the result. If the row has a `returnRoute` (the goal, or a
+When the goal is done, record its slice as delivered first: `rig scope slice close <slice> --mission <mission> --in-place
+--reason delivered`. Work counts the outcome complete from that record, and the slice stays in place with its proof.
+Then close the operator's row with the result. If the row has a `returnRoute` (the goal, or a
 later task, came from the person's own conversation), first send the result there as a task
 (`rig queue create --destination <returnRoute> --summary "<the result in a line>" --body-file <file>`, with no
 `--human-intent`: a result isn't a question): a close by itself doesn't reach that conversation, and the task does.
