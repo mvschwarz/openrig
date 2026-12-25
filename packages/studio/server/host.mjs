@@ -1212,7 +1212,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   // Also Core's open-all (Herdr on this computer's desktop), which takes the TERMINAL token (Core's terminalAuth), and only from
   // a browser on this same computer (herdrDesktop below).
   // And Core's open of ONE view (a rig: view rig:<id>), for a group's 'Open all terminals' in Everything, under the same rule.
-  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit"]);
+  const DAEMON_WRITES = new Set(["/api/mission-control/action", "/api/terminal/open-all", "/api/terminal/open", "/api/stream/emit", "/api/terminal/mode"]);
   // Decisions you can point to: a decision is a Core stream item. Besides emitting one, the host links it to its source row
   // (act, which also keeps it from retention) and archives it (retire, or the old one after a change), on decision ids only. Emit itself
   // is checked by the decisions module, which writes only a valid record.
@@ -3066,6 +3066,25 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       if (p === "/api/studio/terminal/herdr" && req.method === "GET") {
         // app: this Studio lists the Herdr app, so "Open all terminals" opens it here, in Studio (the desktop or /team/ stays beside it).
         return json(res, 200, { herdr: (await herdrDesktop(req)) ? "desktop" : herdrForwarded(cfg) ? "forwarded" : null, ...(appListed(cfg, "herdr") === true ? { app: true } : {}) });
+      }
+      // This machine's agent terminals: Talk (the default: a person talks to the agent) or Full terminal (Core's talk-gate.ts). One setting
+      // for everyone admitted, inside the room; anyone admitted may change it where this Studio makes changes, and Core records who.
+      if (p === "/api/studio/terminal/mode" && req.method === "GET") {
+        const r = await daemon("/api/terminal/mode");
+        const ok = r.status === 200 && r.body?.ok === true && (r.body.mode === "talk" || r.body.mode === "full");
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: typeof r.body.by === "string" ? r.body.by : null, at: typeof r.body.at === "string" ? r.body.at : null, canChange: cfg.writes === true }
+          : { ok: false, why: "This machine's terminal mode couldn't be read just now." });
+      }
+      if (p === "/api/studio/terminal/mode" && req.method === "POST") {
+        if (cfg.writes !== true) return json(res, 403, { ok: false, why: "This Studio doesn't make changes, so the terminal mode can't be changed here." });
+        let b; try { b = JSON.parse(await readBody(req, 256) || "{}"); } catch { b = null; }
+        if (b?.mode !== "talk" && b?.mode !== "full") return json(res, 400, { ok: false, why: "That isn't Talk or Full terminal." });
+        // Who changed it: who this request acts as here, never a name the page sends.
+        const by = (await actorOf(req)).id;
+        const r = await daemonPost("/api/terminal/mode", { mode: b.mode, by: by ?? null });
+        const ok = r.status === 200 && r.body?.ok === true;
+        return json(res, ok ? 200 : 503, ok ? { ok: true, mode: r.body.mode, by: r.body.by ?? null, at: r.body.at ?? null, canChange: true }
+          : { ok: false, why: "The terminal mode couldn't be changed just now." });
       }
       // "Open all terminals" on this computer: Core's open-all into Herdr (herdrDesktop decides where it's offered; checked again here).
       if (p === "/api/studio/terminal/open-all" && req.method === "POST") {

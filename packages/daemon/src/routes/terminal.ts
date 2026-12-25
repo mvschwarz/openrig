@@ -1,4 +1,6 @@
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { readTerminalMode, writeTerminalMode } from "../domain/terminal/terminal-mode.js";
+import { isTerminalMode } from "../terminal/talk-gate.js";
 // OPR.0.4.6.02 C3 — the terminal-provider-ride daemon routes.
 //
 // ONE canonical, NON-rig-scoped composer for EVERY view kind (arch R1 / guard
@@ -209,6 +211,17 @@ export function terminalRoutes(opts?: { bearerToken?: string | null }): Hono {
     if ("error" in target) return c.json({ code: "body_invalid", error: target.error }, 400);
     const result = await svc.status(provider, session, "herdrApp" in target ? target.herdrApp : undefined);
     return c.json(result, result.code ? statusForOpen(false, result.code) : 200);
+  });
+
+  // This machine's agent terminals: Talk (default; talk-gate.ts) or Full terminal, with who changed it and when. Anyone admitted reads
+  // it; a change goes through the terminal's own bearer (the Studio sends who asked as `by`).
+  app.get("/mode", (c) => c.json({ ok: true, ...readTerminalMode() }));
+  app.post("/mode", authBearerTokenMiddleware({ expectedToken: opts?.bearerToken ?? null, diagnosticContext: "terminal" }), async (c) => {
+    let body: { mode?: unknown; by?: unknown } | null = null;
+    try { body = await c.req.json(); } catch { body = null; }
+    if (!body || !isTerminalMode(body.mode)) return c.json({ ok: false, code: "body_invalid", error: "mode must be talk or full" }, 400);
+    try { return c.json({ ok: true, ...writeTerminalMode(body.mode, typeof body.by === "string" ? body.by : null) }); }
+    catch { return c.json({ ok: false, code: "mode_not_saved", error: "The terminal mode couldn't be saved." }, 500); }
   });
 
   return app;

@@ -10,7 +10,10 @@ import {
   type BrokerTmux,
   type TerminalSessionBroker,
   type TerminalSubscriber,
+  type TerminalInputMessage,
 } from "../terminal/TerminalSessionBroker.js";
+import { TalkGate, TALK_WORDS, type TerminalMode } from "../terminal/talk-gate.js";
+import { readTerminalMode } from "../domain/terminal/terminal-mode.js";
 
 const MAX_EARLY_TERMINAL_FRAMES = 32;
 const MAX_EARLY_TERMINAL_FRAME_BYTES = 256 * 1024;
@@ -164,8 +167,10 @@ export function registerTerminalWs(
 export function registerTerminalWs(
   app: Hono,
   upgradeWebSocket: (createHandler: (c: unknown) => unknown) => unknown,
-  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number },
+  opts: { bearerToken: string | null; livenessIntervalMs?: number; fixedGeometry?: () => boolean; remoteOpenTimeoutMs?: number; terminalMode?: () => TerminalMode },
 ): () => Promise<void> {
+  // Talk (the default) or Full terminal, read for each frame so a change applies to open sockets at their next key.
+  const modeNow = opts.terminalMode ?? (() => readTerminalMode().mode);
   const terminalAuth = terminalAuthMiddleware(opts);
   let shuttingDown = false;
 
@@ -219,12 +224,29 @@ export function registerTerminalWs(
       // pre-populated CHAT frame every time attach is slower than the client.
       const earlyFrames: string[] = [];
       let earlyFrameBytes = 0;
+      // This viewer's Talk gate (talk-gate.ts), made when the socket opens with the daemon's tmux adapter.
+      let talk: TalkGate | null = null;
+      // Input frames are judged and sent one at a time, in arrival order: the gate awaits a pane read, and frames aren't awaited by the
+      // socket, so without this a later key could pass an earlier one (and the gate's line would be read out of order).
+      let inputChain: Promise<void> = Promise.resolve();
 
-      const handleFrame = async (target: TerminalSessionBroker, data: string): Promise<void> => {
+      const handleFrame = (target: TerminalSessionBroker, data: string): Promise<void> => {
+        const run = inputChain.then(() => handleOne(target, data));
+        inputChain = run.catch(() => {});
+        return run;
+      };
+      const handleOne = async (target: TerminalSessionBroker, data: string): Promise<void> => {
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(data) as Record<string, unknown>; }
         catch { return; } // Malformed frames are not input attempts.
         try {
+          // Talk: refused input gets one line to this viewer and never reaches the pane.
+          const input: TerminalInputMessage | null = msg.type === "keys" && Array.isArray(msg.keys) ? { type: "keys", keys: (msg.keys as unknown[]).map(String) }
+            : msg.type === "text" && typeof msg.text === "string" ? { type: "text", text: msg.text } : null;
+          if (input && talk && modeNow() === "talk") {
+            const d = await talk.admit(input);
+            if (!d.ok) { try { subscriber?.send(`\r\n${TALK_WORDS[d.why]}\r\n`); } catch { /* disconnected */ } return; }
+          }
           if (msg.type === "keys" && Array.isArray(msg.keys)) {
             await target.input({ type: "keys", keys: msg.keys as string[] });
           } else if (msg.type === "text" && typeof msg.text === "string") {
@@ -263,6 +285,11 @@ export function registerTerminalWs(
             };
           }
           subscriber = sub;
+          // Async so a tmux without these reads (or one that throws) fails open inside the gate, never failing the frame.
+          talk = new TalkGate({
+            foreground: async () => (typeof tmux.getPaneCommand === "function" ? tmux.getPaneCommand(sessionName, true) : null),
+            screen: async () => (typeof tmux.capturePaneContent === "function" ? tmux.capturePaneContent(sessionName, 20, undefined, true) : null),
+          });
           let b: TerminalSessionBroker;
           try {
             b = await getRegistry(tmux as unknown as BrokerTmux).attach(sessionName, sub);

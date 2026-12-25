@@ -83,6 +83,27 @@ export function findComposerInputLineIndex(lines: string[], promptClass: string 
   return -1;
 }
 
+/**
+ * True when the agent's composer is in its shell mode: the next Enter runs the line as a shell command, not as a prompt. Claude Code
+ * swaps its `❯` for `!` on the input line and shows "! for shell mode" under it. Read from the screen, so it also catches a `!` line
+ * brought back from history. Only the composer's own block counts: the input line sits between two horizontal rules near the bottom,
+ * and agent output above it that happens to start with "!" is not the input.
+ */
+export function composerShellMode(screen: string): boolean {
+  const lines = screen.replace(/\s+$/, "").split("\n").slice(-12);
+  if (lines.some((l) => /^\s*! for shell mode\b/.test(l))) return true;
+  const rule = (l: string | undefined) => /^\s*─{8,}\s*$/.test(l ?? "");
+  for (let i = lines.length - 1; i > 0; i--) {
+    if (!rule(lines[i])) continue;
+    // The input block: the lines between this rule and the one above it.
+    let j = i - 1;
+    while (j >= 0 && !rule(lines[j])) j--;
+    if (j < 0) return false;
+    return /^\s*!(\s|$)/.test(lines[j + 1] ?? "");
+  }
+  return false;
+}
+
 /** Strip a leading prompt glyph from a composer line. */
 export function stripComposerPromptGlyph(line: string, promptClass: string = COMPOSER_PROMPT_CLASS): string {
   return line.replace(promptPattern(promptClass, ""), "");

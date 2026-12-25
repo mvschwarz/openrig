@@ -1313,6 +1313,31 @@ const OFFLINE_STATES = new Set(["exited", "stopped", "detached"]);
 const TYPING_RECHECK_MS = 5000;   // the server keeps each machine's list this long (server/places/lib/protected-seats.mjs)
 /** @param {{ info: string, typingAt?: string, machine: string, typed?: boolean } | null} [paired] a paired machine's agent (machine-term.mjs): its info
  *  address, where to ask whether this Studio still types into it, and the machine's name for the relay's close words. No size poll there: its pane size isn't known here, and the page says so. */
+// This machine's agent terminals: Talk (the default; Core refuses a "!" shell line, keys that leave the agent, and typing into a plain
+// terminal, each said in the terminal) or Full terminal. One setting for everyone admitted; anyone may change it where this Studio makes
+// changes, and it says who turned Full terminal on.
+export const TMODE = Object.freeze({
+  talk: "Talk",
+  full: (/** @type {string | null} */ by) => `Full terminal${by ? ` · turned on by ${by}` : ""}`,
+  toFull: "Full terminal",
+  toTalk: "Back to Talk",
+  failed: "The terminal mode couldn't be changed just now.",
+});
+/** @param {Element | null} slot @param {any} ctx @param {AbortSignal} signal */
+export async function termModeInto(slot, ctx, signal) {
+  if (!slot) return;
+  /** @param {any} m @param {string} [why] */
+  const draw = (m, why = "") => render(m?.ok ? html`<span>${m.mode === "full" ? TMODE.full(m.by ?? null) : TMODE.talk}</span>${m.canChange
+    ? html` <button class="or-link" type="button" data-tmode=${m.mode === "full" ? "talk" : "full"}>${m.mode === "full" ? TMODE.toTalk : TMODE.toFull}</button>` : nothing}${why ? html` <span class="warn">${why}</span>` : nothing}` : nothing, mount(/** @type {HTMLElement} */ (slot)));
+  let m = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { signal, fresh: true })).catch(() => null); if (signal.aborted) return;
+  draw(m);
+  /** @type {HTMLElement} */ (slot).onclick = async (ev) => {
+    const b = /** @type {HTMLButtonElement | null} */ (/** @type {Element} */ (ev.target).closest?.("[data-tmode]")); if (!b) return;
+    b.disabled = true;
+    const r = await Promise.resolve(ctx.api("/api/studio/terminal/mode", { method: "POST", body: { mode: b.dataset.tmode } })).catch(() => null); if (signal.aborted) return;
+    if (r?.ok) { m = r; draw(m); } else draw(m, TMODE.failed);
+  };
+}
 export async function terminal(el, a, ctx, signal, needs = null, paired = null) {
   const infoPath = paired?.info ?? `/api/studio/agents/${encodeURIComponent(a.id)}/terminal`;
   // A paired machine's terminal always opens in Watch; Type is a choice each time: a one-shot flag the agent page's mount
@@ -1337,7 +1362,7 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   const mode = !r.ws || typingOff ? "watch" : paired ? (typedNow ? "type" : "watch") : ctx.store.get("termMode", "watch");
   const choose = (/** @type {string} */ m) => { if (paired) pairedTypeChosen(m === "type" ? pairedKey : ""); else ctx.store.set("termMode", m); ctx.go(location.pathname + location.search, { replace: true }); };
   // The LIVE line (its own render root, #tlive) and Watch | Type as the kit's segmented control.
-  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span><div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
+  const bar = html`<div class="row sb v2a-termbar"><span class="v2a-live" id="tlive"></span>${paired ? nothing : html`<span class="lab lab2" id="tmode" data-term-mode></span>`}<div class="or-tabs segmented v2a-seg" role="group" aria-label=${TWORDS.mode}><button type="button" data-wm="watch" aria-pressed="${mode === "watch"}">${TWORDS.watch}</button>${typingOff ? nothing : html`<button type="button" data-wm="type" aria-pressed="${mode === "type"}" ?disabled=${!r.ws} title=${r.ws ? nothing : TWORDS.noType}>${TWORDS.type}</button>`}</div></div>`;
   // The view takes the agent's real pane size (the host reads it from tmux); unknown, Core's canonical 90 columns, said plainly.
   const known = geometryOf(r.geometry), size = known ?? FALLBACK_GEOMETRY;
   const sizeNote = known ? nothing : html`<span class="lab lab2" id="tsz" style="margin-left:auto">${a.name}'s terminal size isn't known, so it's shown ${size.cols} columns wide.</span>`;
@@ -1360,6 +1385,8 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
   // Only this machine's own terminal offers it: on a paired machine's terminal the button would act on THIS Studio — opening this
   // computer's rigs or linking this Studio's /team/ — and that route never carried a Herdr answer. The read stays off the attach path (#5241, #5292).
   if (!paired) herdrLink(el.querySelector(".bigterm > .row"), ctx, signal, a);   // the button's own read, off the attach path
+  // Talk or Full terminal: this machine's setting (a paired machine keeps its own), off the attach path too.
+  if (!paired) termModeInto(el.querySelector("#tmode"), ctx, signal);
   if (r.ws) {
     let Terminal; try { Terminal = await loadXterm(); } catch (e) { tv.textContent = r.text; tl.textContent = e.message; return; }
     if (signal.aborted) return;
