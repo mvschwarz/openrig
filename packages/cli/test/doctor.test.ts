@@ -1190,8 +1190,10 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain("Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect)");
     // Claude Desktop reads PATH only when it starts, so the fix says to quit and reopen it, and its plugin starts a bare node, so
     // the login PATH needs node's folder whichever way rig is found.
-    expect(row?.fix).toContain("Claude Desktop reads PATH only when it starts: quit it and open it again.");
+    expect(row?.fix).toContain("Claude Desktop reads PATH only when it starts: once PATH is set, quit it and open it again.");
     expect(row?.fix).toContain("Claude Desktop also starts the openrig plugin's server and hooks with a bare node, so its login PATH needs node's folder too");
+    // In the order a person follows: node's folder goes on the login PATH before Desktop is quit and reopened.
+    expect(row!.fix!.indexOf("needs node's folder too")).toBeLessThan(row!.fix!.indexOf("quit it and open it again"));
     expect(row?.fix).not.toContain("restart the app");
     // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
