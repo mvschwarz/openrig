@@ -715,8 +715,11 @@ configurations, as below; do not take the pin from a cached page summary.
     permission mode.
 11. **Report the result from the record.** Follow the goal's task through its
     handoffs to the newest item, and read what the team produced and what its
-    latest review found. When you handed on the person's own task, that chain
-    brings it back to their agent; otherwise tell them here. Work a review sent
+    latest review found. When you handed on the Advisor's task, the lead hands
+    it back to you with the result: hand it on to the Advisor (`rig queue
+    handoff <id> --to advisor-lead@kernel --summary "<the result in a line>"`),
+    which tells the person and closes it. A close by itself reaches no one.
+    Otherwise tell them here. Work a review sent
     back with something to fix isn't done, even when a commit exists: say what
     the review asked for.
     When Studio is on and the work is done, give the person the result as a
