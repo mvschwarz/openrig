@@ -81,3 +81,72 @@ test("the page: a served list is drawn, then the current one, with the current r
   release(); await done;
   assert.deepEqual(asked, ["/api/places/work/projects", "/api/places/work/projects?join=1"]);
 });
+
+test("an answer grown too large is removed on disk too, so a restart doesn't bring the older copy back", async () => {
+  const dataDir = tmp("kept-big-"), w = { writable: () => true };
+  keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, missions: ["small"] }, 1000);
+  await settle();
+  keptAnswers({ dataDir }, w).put("missions", "k", { ok: true, blob: "x".repeat(KEPT_ONE_MAX_BYTES + 1) }, 2000);
+  await settle();
+  _forgetKept();
+  assert.equal(keptAnswers({ dataDir }, w).get("missions", "k"), null);
+});
+
+test("a write checks the lock itself when it happens, and merges with what another Studio wrote meanwhile", async () => {
+  const dataDir = tmp("kept-lock-"), file = path.join(dataDir, KEPT_FILE);
+  keptAnswers({ dataDir }, { writable: (strict) => !strict }).put("missions", "k", { ok: true, missions: ["a"] }, 1000);
+  await settle();
+  assert.ok(!fs.existsSync(file), "the lock was lost since the answer came: nothing written");
+  _forgetKept();
+  const mine = keptAnswers({ dataDir }, { writable: () => true });   // loaded an empty keep
+  fs.writeFileSync(file, JSON.stringify({ schema: "openrig.studio-work-kept.v1", projects: {}, missions: { theirs: { at: 5000, value: { ok: true, missions: ["theirs"] } } } }));
+  mine.put("missions", "mine", { ok: true, missions: ["mine"] }, 6000);
+  await settle();
+  _forgetKept();
+  const again = keptAnswers({ dataDir }, { writable: () => true });
+  assert.deepEqual(again.get("missions", "theirs")?.value.missions, ["theirs"], "another Studio's newer answer isn't lost");
+  assert.deepEqual(again.get("missions", "mine")?.value.missions, ["mine"]);
+});
+
+test("a write that fails leaves no temp file behind", async () => {
+  const dataDir = tmp("kept-dir-");
+  fs.mkdirSync(path.join(dataDir, KEPT_FILE));   // the keep's name taken by a folder: the rename fails
+  keptAnswers({ dataDir }, { writable: () => true }).put("missions", "k", { ok: true, missions: ["a"] }, 1000);
+  await settle();
+  assert.deepEqual(fs.readdirSync(dataDir).filter((n) => n.includes(".tmp-")), []);
+});
+
+test("a kept plan answer a few seconds old after a restart is still served as last good (servedAt) and refreshed, never as current", async () => {
+  const now = Date.now(), store = new Map([["p", { at: now - 1_000, value: { ok: true, missions: ["from disk"] } }]]);
+  const kept = { get: (_k, key) => store.get(key) ?? null, put: () => {} };
+  let reads = 0;
+  const got = await servedMissions("p", async () => { reads++; return { ok: true, missions: ["read now"] }; }, now, { kept });
+  assert.deepEqual(got.missions, ["from disk"]); assert.equal(got.servedAt, new Date(now - 1_000).toISOString());
+  await settle(5); assert.equal(reads, 1, "and a refresh started behind it");
+});
+
+test("the projects list: a kept list older than a day isn't served; a successful empty scan replaces the kept list", async () => {
+  const root = tmp("kept-age-"), dataDir = tmp("kept-age-data-");
+  const p = path.join(root, "projects/shop"); fs.mkdirSync(p, { recursive: true });
+  fs.writeFileSync(path.join(p, "project.yaml"), "schema: openrig.project/v0alpha1\nkind: project\nmetadata:\n  id: shop\n  name: Shop\n");
+  const cfg = { daemon: "http://invented", daemonId: `kept-${path.basename(root)}`, dataDir, roots: { workspace: root } };
+  const ask = async (q = "") => { let body; const u = new URL(`http://x/api/places/work/projects${q}`);
+    await handle({ method: "GET", url: u.href }, {}, { path: "/projects", cfg, viewer: { owner: true, entityId: "maya" },
+      json: (_req, _res, value) => { body = value; return true; }, daemon: async () => ({ status: 200, body: [] }) });
+    return body; };
+  await ask(); await settle();
+  // Two days later, after a restart: the kept list is too old to serve.
+  const file = path.join(dataDir, KEPT_FILE), j = JSON.parse(fs.readFileSync(file, "utf8"));
+  for (const v of Object.values(j.projects)) v.at = Date.now() - 2 * 24 * 60 * 60_000;
+  fs.writeFileSync(file, JSON.stringify(j));
+  _forgetProjects(); _forgetKept();
+  assert.equal((await ask()).servedAt, undefined, "too old: the scan answers");
+  // The project is removed; a successful empty scan is kept, so the next start doesn't bring Shop back.
+  fs.rmSync(path.join(root, "projects/shop"), { recursive: true, force: true });
+  _forgetProjects();
+  assert.deepEqual((await ask("?join=1")).projects, []);
+  await settle();
+  _forgetProjects(); _forgetKept();
+  const next = await ask();
+  assert.deepEqual(next.projects, [], "the empty list, not the removed project");
+});

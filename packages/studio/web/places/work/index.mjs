@@ -614,9 +614,18 @@ const projectRead = (ctx, id, served = false) => { const m = projectMemoOf(ctx);
 // gone) counts as failed and keeps the served answer, never replacing it.
 /** After a served answer (it carries servedAt): the current answer, the same read the overview waits on (the host joins its refresh);
  *  null when it fails. */
-const projectRefreshed = (ctx, id) => { const m = projectMemoOf(ctx);
-  if (!m.has(`n:${id}`)) m.set(`n:${id}`, askMissions(ctx, id, { served: "1", join: "1" }, { fresh: true }).catch(() => null));
-  const p = m.get(`n:${id}`).then((y) => (projectState(y) === "failed" ? null : y));
+/** How long a settled current read is shared (the overview's and the sidebar's asks for one load); a later ask (a Live reread) reads
+ *  again, and a failed read is dropped at once so the next ask retries. */
+export let REFRESH_SHARE_MS = 5_000;
+/** Tests: a shorter share window. @param {number} ms */
+export const setRefreshShare = (ms) => { REFRESH_SHARE_MS = ms; };
+export const projectRefreshed = (ctx, id) => { const m = projectMemoOf(ctx), k = `n:${id}`;
+  if (!m.has(k)) {
+    const q = askMissions(ctx, id, { served: "1", join: "1" }, { fresh: true }).catch(() => null); m.set(k, q);
+    q.then((y) => { const drop = () => { if (m.get(k) === q) m.delete(k); };
+      if (projectState(y) === "failed") drop(); else { const t = /** @type {any} */ (setTimeout(drop, REFRESH_SHARE_MS)); t?.unref?.(); } });
+  }
+  const p = m.get(k).then((y) => (projectState(y) === "failed" ? null : y));
   p.then((y) => { if (y) m.set(`s:${id}`, Promise.resolve(y)); }); return p; };
 const projectState = (x) => (x?.ok === true && Array.isArray(x.missions)
   && x.missions.every((m) => typeof m?.id === "string" && m.id && (m.slices == null || (Array.isArray(m.slices) && m.slices.every((s) => typeof s?.key === "string" && s.key))))
@@ -624,7 +633,10 @@ const projectState = (x) => (x?.ok === true && Array.isArray(x.missions)
 /** Plain Work opens the one recorded library, including while its first pass is empty. An unread or ambiguous inventory keeps the
  * usual view. Explicit views and paired machines never use this choice. @param {any} ctx @param {AbortSignal} signal */
 async function openingLibrary(ctx, signal) {
-  const rec = await projectsRead(ctx);
+  // The current list decides (a list kept from before a restart may miss a project added since); here it's this machine's own folders,
+  // so the current read is quick.
+  let rec = await projectsRead(ctx);
+  if (rec?.servedAt && !signal.aborted) rec = await projectsRead(ctx, { join: true });
   if (signal.aborted || rec?.ok !== true || !Array.isArray(rec.projects) || rec.projects.length !== 1) return null;
   const id = rec.projects[0];
   if (typeof id !== "string" || !id) return null;
@@ -895,10 +907,14 @@ async function overviewMain(el, k, ctx, signal, r = /** @type {any} */ ({})) {
   });
   const reads = ordered.map(readOne);
   // The recorded projects, when their scan lands: each new one starts reading; one listed per machine replaces its single id.
+  // A served list's projects the tree didn't name (servedOnly) leave once the current list (read in full: no machine unread) doesn't name them.
+  const fromTree = new Set(ids), servedOnly = new Set();
   const listed = projectsThen(ctx, (rec) => {
     listing = false; if (signal.aborted) return;
-    const next = new Set(ordered);
-    for (const id of recordedKeys(rec)) next.add(id);
+    const keys = recordedKeys(rec), next = new Set(ordered);
+    if (rec?.servedAt) { for (const id of keys) if (!fromTree.has(id) && !next.has(id)) servedOnly.add(id); }
+    else if (rec?.ok && !rec.machinesUnread?.length) { const now = new Set(keys); for (const id of servedOnly) if (!now.has(id)) next.delete(id); servedOnly.clear(); }
+    for (const id of keys) next.add(id);
     for (const [id, copies] of Object.entries(rec?.ok ? rec.perMachine ?? {} : {})) if (Array.isArray(copies) && copies.length > 1) next.delete(id);   // listed per machine instead
     const added = [...next].filter((id) => !ordered.includes(id));
     ordered = [...next].sort();
@@ -1078,7 +1094,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       projectsThen(ctx, (r) => { const ids = recordedKeys(r), had = new Set(projects.map((p) => p.id));
         let gone = false;
         if (r?.servedAt) { for (const id of ids) if (!had.has(id)) servedOnly.add(id); }
-        else if (servedOnly.size) { const now = new Set(ids); for (let i = projects.length - 1; i >= 0; i--) if (servedOnly.has(projects[i].id) && !now.has(projects[i].id)) { projects.splice(i, 1); gone = true; } servedOnly.clear(); }
+        else if (servedOnly.size && !r?.machinesUnread?.length) { const now = new Set(ids); for (let i = projects.length - 1; i >= 0; i--) if (servedOnly.has(projects[i].id) && !now.has(projects[i].id)) { projects.splice(i, 1); gone = true; } servedOnly.clear(); }
         addRecorded(ids);
         unread = Array.isArray(r?.machinesUnread) ? r.machinesUnread.filter((/** @type {any} */ u) => typeof u?.name === "string") : [];
         homes = r?.ok && Array.isArray(r.machines) ? r.machines : []; if (gone || unread.length || homes.length) drawTree();

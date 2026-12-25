@@ -2,7 +2,7 @@
 // the tree's projects first, and a served projects list followed by the current one.
 import test from "node:test"; import assert from "node:assert/strict";
 import { fakeEl } from "./browser/tpl-string.mjs";
-import workPlace from "../web/places/work/index.mjs";
+import workPlace, { projectRefreshed, setRefreshShare } from "../web/places/work/index.mjs";
 
 const NOW = Date.now(), ago = (m) => new Date(NOW - m * 60000).toISOString();
 const agent = (address) => ({ kind: "agent", address, name: address.split("@")[0] });
@@ -105,4 +105,39 @@ test("the sidebar after a served projects list: a project the current list no lo
   await workPlace.sidebar(side, { view: "in-flight" }, { ...ctx, api: read }, new AbortController().signal);
   assert.match(side.innerHTML, /Mission ops/);
   assert.doesNotMatch(side.innerHTML, /Old shop|Mission gone/, "only the served (last good) list named it, and the current one doesn't");
+});
+
+test("the overview after a served projects list: a project only it named leaves once the current list doesn't name it", async () => {
+  const { setOverviewFirst } = await import("../web/places/work/index.mjs");
+  setOverviewFirst(20);
+  try {
+    const el = fakeEl({ innerHTML: "", addEventListener() {} });
+    const base = api({ "/api/places/work/tree": tree({ projects: [] }) });
+    const listed = (/** @type {string} */ id, /** @type {string} */ title) => ({ ok: true, project: id, title, missions: [{ id: `${id}-m`, ok: true, title: `${title} launch`, workshape: "sdlc", slices: [] }] });
+    const read = async (/** @type {string} */ p, /** @type {any} */ o) => {
+      if (p === "/api/places/work/projects") return { ok: true, projects: ["gone", "ops"], servedAt: "2026-12-25T19:00:00.000Z" };
+      if (p === "/api/places/work/projects?join=1") return { ok: true, projects: ["ops"] };
+      if (p.includes("missions=1")) return p.includes("project=gone") ? listed("gone", "Old Shop") : listed("ops", "Ops");
+      return base(p, o);
+    };
+    await workPlace.main(el, { missions: "all" }, { ...ctx, api: read }, new AbortController().signal);
+    assert.match(el.innerHTML, /Ops launch/);
+    assert.doesNotMatch(el.innerHTML, /Old Shop launch/, "only the served (last good) list named it");
+  } finally { setOverviewFirst(6_000); }
+});
+
+test("a project's current read is shared for one load, then a later ask (a Live reread) reads again; a failed one retries", async () => {
+  setRefreshShare(20);
+  try {
+    let asks = 0, fail = false;
+    const c = { ...ctx, api: async (/** @type {string} */ p) => { asks++; return fail ? { ok: false, status: 503, why: "down" } : { ok: true, project: "dock", missions: [] }; } };
+    await Promise.all([projectRefreshed(c, "dock"), projectRefreshed(c, "dock")]);
+    assert.equal(asks, 1, "two asks together: one read");
+    await new Promise((r) => setTimeout(r, 40));
+    await projectRefreshed(c, "dock");
+    assert.equal(asks, 2, "a later ask reads again");
+    fail = true; await new Promise((r) => setTimeout(r, 40));
+    assert.equal(await projectRefreshed(c, "dock"), null); fail = false;
+    assert.ok(await projectRefreshed(c, "dock"), "a failed read is retried at once");
+  } finally { setRefreshShare(5_000); }
 });

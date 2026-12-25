@@ -210,5 +210,6 @@ export function createStore(dir, { lease = takeWriterLease, now = Date.now, log 
     chain = run.then(() => {}, () => {});
     return run;
   };
-  return { get writable() { return current().writer; }, get why() { const w = current(); return w.writer ? null : w.why; }, dir, read, update, close: () => l.release?.() };
+  // writableNow: the lock checked now (strict), for a write about to happen.
+  return { get writable() { return current().writer; }, get writableNow() { return current(true).writer; }, get why() { const w = current(); return w.writer ? null : w.why; }, dir, read, update, close: () => l.release?.() };
 }

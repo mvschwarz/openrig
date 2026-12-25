@@ -56,3 +56,17 @@ test("the projects scan is one read at a time: asks while it's out share it; onc
   assert.deepEqual(await a, await b);
   const c = projectsRead(ctx); assert.equal(n, 2, "a later ask reads again (nothing kept)"); release(); await c;
 });
+
+test("a standalone Studio opens its one library only when the current list (not a list kept from before a restart) names just it", async () => {
+  const calls = [], navigations = [];
+  const ctx = { href: router.href, has: () => false, go: (...a) => navigations.push(a), api: async (url) => { url = String(url); calls.push(url);
+    if (url === "/api/places/machines/") return { machines: [] };
+    if (url === "/api/places/work/projects") return { ok: true, projects: ["lib"], servedAt: "2026-12-25T19:00:00.000Z" };
+    if (url === "/api/places/work/projects?join=1") return { ok: true, projects: ["lib", "other"] };
+    if (url.includes("missions=1")) return { ok: true, project: "lib", library: true, missions: [] };
+    if (url === "/api/places/work/tree") return { ok: true, tree: { projects: [] } };
+    return { ok: false, status: 404 }; } };
+  await work.main(element(), router.parse("http://x/work").route, ctx, new AbortController().signal);
+  assert.ok(calls.includes("/api/places/work/projects?join=1"), "the current list was asked");
+  assert.ok(!navigations.some((n) => /project[^&]*lib/.test(String(n[0]))), "two projects now: not the library's page");
+});

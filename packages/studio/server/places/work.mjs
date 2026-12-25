@@ -1119,15 +1119,16 @@ export async function servedMissions(key, read, now = Date.now(), { join = false
   if (!s) {
     if (missionsServed.size >= MISSIONS_KEPT_MAX) missionsServed.delete(missionsServed.keys().next().value);
     const k = kept?.get("missions", key);
-    s = { at: k?.at ?? 0, good: k?.value ?? null, flight: null }; missionsServed.set(key, s);
+    // From disk: a last good answer, never a current one (local: read by this process), so it's served with its servedAt and refreshed.
+    s = { at: k?.at ?? 0, good: k?.value ?? null, flight: null, local: false }; missionsServed.set(key, s);
   }
   const st = s;
   // An answer is as old as the read it came from: stamped with when that read started (now), not when it finished.
-  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; kept?.put("missions", key, v, now); } return v; }).finally(() => { st.flight = null; }));
+  const refresh = () => (st.flight ??= read().then((v) => { if (v?.ok) { st.good = v; st.at = now; st.local = true; kept?.put("missions", key, v, now); } return v; }).finally(() => { st.flight = null; }));
   const age = now - st.at;
   // readNow (a page's own read): the read already on its way, else a read now; never an answer that has already come back.
   if (readNow) return refresh();
-  if (st.good && age < MISSIONS_FRESH_MS) return st.good;
+  if (st.good && st.local !== false && age < MISSIONS_FRESH_MS) return st.good;
   // The page's second ask (join): the refresh its served answer started (refresh joins a read in flight), or a read now; never served again.
   if (join) return refresh();
   if (st.good && age < MISSIONS_KEEP_MS) { refresh().catch(() => {}); return { ...st.good, servedAt: new Date(st.at).toISOString() }; }
@@ -1226,8 +1227,11 @@ export function cachedProjects(roots, now = Date.now(), scan = recordedProjects)
   const refresh = () => {
     const e = projectsCache.get(k) ?? {};
     if (e.inflight) return e.inflight;
-    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now() }); return ids; },
-      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now() }); return e.ids; } projectsCache.delete(k); return []; })
+    // scannedAt: when the scan that found these ids started (a failed refresh keeps the last good ids and their scannedAt; at is when
+    // this entry was last tried, for PROJECTS_MS).
+    const started = Date.now();
+    e.inflight = scan(roots).then((ids) => { projectsCache.set(k, { ids, at: Date.now(), scannedAt: started }); return ids; },
+      () => { if (e.ids) { projectsCache.set(k, { ids: e.ids, at: Date.now(), scannedAt: e.scannedAt ?? e.at }); return e.ids; } projectsCache.delete(k); return []; })
       .finally(() => { const cur = projectsCache.get(k); if (cur) delete cur.inflight; });
     projectsCache.set(k, e);
     return e.inflight;
@@ -1713,9 +1717,10 @@ export async function handle(req, res, args) {
   if (kind === "projects") {
     // Just started (nothing scanned yet): the last good list from disk at once, with its servedAt, while the scan runs; the page asks
     // again with join=1, which waits for that scan. Without it, the first Work after a restart waits for the whole cold scan, blank.
-    const kept = keptAnswers(cfg), pkey = projectsKey(roots), last = url.searchParams.get("join") === "1" || projectsKnown(roots) ? null : kept.get("projects", pkey);
+    // A kept list older than the keep window (a day, as plan answers) isn't served; the scan answers.
+    const kept = keptAnswers(cfg), pkey = projectsKey(roots), k0 = url.searchParams.get("join") === "1" || projectsKnown(roots) ? null : kept.get("projects", pkey);
+    const last = k0 && Date.now() - k0.at < MISSIONS_KEEP_MS ? k0 : null;
     if (last) { cachedProjects(roots).catch(() => []); return json(res, 200, { ...last.value, servedAt: new Date(last.at).toISOString(), ...unreadOut() }); }
-    const startedAt = Date.now();
     const projects = await cachedProjects(roots).catch(() => []), own = Object.keys(cfg?.roots ?? {}).length > 0;
     const machines = own ? [] : machinesOfProjects(roots).map((m) => ({ ...m, projects: m.projects.filter((id) => projects.includes(id)) })).filter((m) => m.projects.length);
     // A project on more than one machine: each copy by its key ("<id>@<machine>", what its reads ask for) and its machine's name, so
@@ -1726,8 +1731,12 @@ export async function handle(req, res, args) {
     for (const id of Object.keys(perMachine)) if (perMachine[id].length < 2) delete perMachine[id];
     const titles = Object.fromEntries(Object.entries(titlesOfProjects(roots)).filter(([k]) => projects.includes(k.replace(/@[^@]*$/, ""))));
     const answer = { ok: true, projects, ...(Object.keys(titles).length ? { titles } : {}), ...(machines.length ? { machines } : {}), ...(Object.keys(perMachine).length ? { perMachine } : {}) };
-    if (projects.length) kept.put("projects", pkey, answer, startedAt);
-    return json(res, 200, { ...answer, ...unreadOut() });
+    // Kept for the next start: a scan that succeeded (an empty one too, so removed projects don't come back), stamped with when that
+    // scan started. Not a scan that failed with nothing to fall back on (no entry), nor one with a machine unread (a partial list would
+    // become the next start's baseline and drop that machine's rows).
+    const scanned = projectsCache.get(pkey), unread = unreadOut();
+    if (scanned?.ids && !unread.machinesUnread) kept.put("projects", pkey, answer, scanned.scannedAt ?? Date.now());
+    return json(res, 200, { ...answer, ...unread });
   }
 
   // Home's "Latest", the five items
