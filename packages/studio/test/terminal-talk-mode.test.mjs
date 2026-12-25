@@ -2,6 +2,7 @@
 // it makes changes; who changed it is who the request acts as here, never a name the page sends; Core's terminal token carries it.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import { createHost } from "../server/host.mjs";
 import { termModeInto } from "../web/places/agents/index.mjs";
@@ -88,6 +89,7 @@ test("Talk's lines come as frames beside the terminal, never written into it: ta
   assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: true, why: "quit", line: "The agent has quit…" })), { kind: "front", shell: true, why: "quit", line: "The agent has quit…" });
   assert.deepEqual(talkFrame(bytes({ type: "talk-front", shell: false })), { kind: "front", shell: false });
   assert.deepEqual(talkFrame(bytes({ type: "talk", why: "bang", line: "x", quiet: true })), { kind: "refused", why: "bang", line: "x", quiet: true }, "the rest of a held line: quiet");
+  for (const why of ["unread", "unchecked"]) assert.deepEqual(talkFrame(bytes({ type: "talk", why, line: "x" })), { kind: "refused", why, line: "x" }, why);
   for (const bad of [{ type: "talk", why: "other", line: "x" }, { type: "talk", why: "bang" }, { type: "talk-front", shell: true, why: "quit" }, { type: "geometry", cols: 80, rows: 24 }, "nope"]) {
     assert.equal(talkFrame(bytes(bad)), null, JSON.stringify(bad));
   }
@@ -103,4 +105,10 @@ test("Talk's lines come as frames beside the terminal, never written into it: ta
   assert.deepEqual(sizes, [[100, 30]]);
   assert.deepEqual(term.written, ["screen text"]);
   assert.equal(ws.binaryType, "arraybuffer");
+});
+
+test("typing into a quit agent's shell says the agent quit (with Restart), not 'a plain terminal', even on a socket opened after the quit", () => {
+  const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
+  assert.match(src, /tl\.textContent = f\.why === "plain" && agentSeat \? TMODE\.quitLine : f\.line;/);
+  assert.match(src, /const quit = f\.shell && \(f\.why === "quit" \|\| agentSeat\);/);
 });

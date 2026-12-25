@@ -1539,20 +1539,21 @@ export async function terminal(el, a, ctx, signal, needs = null, paired = null) 
       // machine's own lines in the stream).
       onTalk: paired ? null : (f) => {
         if (signal.aborted || !tl) return;
+        // Quit, not a plain terminal, when this seat is an agent: one socket's own history can't tell (a socket opened after the quit reads
+        // "plain"), the seat's runtime can.
+        const agentSeat = ["claude-code", "codex", "pi"].includes(String(a.app ?? a.about?.runtime ?? ""));
         // Said in the footer under the terminal, never over it (at 390 px the box covered the prompt line). A shell in front stays said
         // there until the agent is back; a refusal shows for TALK_LINE_MS, and the rest of an already refused line (quiet) doesn't restart it.
         if (f.kind === "front") {
           // An agent that quit: the page reads Stopped, with Restart (drawn again once, when that's news); back again, it reads as Core says.
-          // Quit, not a plain terminal, when this seat is an agent: one socket's own history can't tell (a new socket after a redraw read
-          // "plain"), the seat's runtime can.
-          const quit = f.shell && (f.why === "quit" || ["claude-code", "codex", "pi"].includes(String(a.app ?? a.about?.runtime ?? "")));
+          const quit = f.shell && (f.why === "quit" || agentSeat);
           if (quit !== quitAgents.has(a.id)) { if (quit) quitAgents.add(a.id); else quitAgents.delete(a.id); if (!paired) { ctx.go(location.pathname + location.search, { replace: true }); return; } }
           frontLine = f.shell ? (quit ? TMODE.quitLine : f.line) : null;
           if (open) { clearTimeout(talkTimer); talkTimer = null; showFront(); }
           return;
         }
         if (f.quiet && talkTimer) return;
-        clearTimeout(talkTimer); tl.textContent = f.line; tl.classList.add("warn");
+        clearTimeout(talkTimer); tl.textContent = f.why === "plain" && agentSeat ? TMODE.quitLine : f.line; tl.classList.add("warn");
         talkTimer = setTimeout(() => { talkTimer = null; if (signal.aborted) return; showFront(); }, TALK_LINE_MS);
       },
       onGeometry: paired ? (cols, rows) => { if (signal.aborted) return; if (cols !== term.cols || rows !== term.rows) { term.resize(cols, rows); refit(); } el.querySelector("#tsz")?.remove(); } : null,
