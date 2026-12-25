@@ -10,7 +10,10 @@ import { toHtml } from "./browser/tpl-string.mjs";
 test("a slice's proof: Proven when every promise has its proof, Changed when its words changed, otherwise Not yet", () => {
   assert.equal(PROVEN_WORDS.of({ scope: { paired: 3, total: 3 } }), "Proven");
   assert.equal(PROVEN_WORDS.of({ total: 2, proven: 2 }), "Proven");
-  assert.equal(PROVEN_WORDS.of({ scope: { paired: 1, total: 3, stage: { key: "unknown", why: "Can't count yet: R2 changed, and its proof isn't tied to the new wording." } } }), "Changed");
+  assert.equal(PROVEN_WORDS.of({ scope: { paired: 1, total: 3, stage: { key: "unknown", reason: "changed", why: "Can't count yet: R2 changed, and its proof isn't tied to the new wording." } } }), "Changed");
+  // By the stage's code, never its sentence: an unknown whose words say "changed" without the code is Not yet, and a reworded why still reads Changed.
+  assert.equal(PROVEN_WORDS.of({ scope: { paired: 1, total: 3, stage: { key: "unknown", why: "The order changed while reading." } } }), "Not yet");
+  assert.equal(PROVEN_WORDS.of({ scope: { paired: 1, total: 3, stage: { key: "unknown", reason: "changed", why: "Reworded entirely." } } }), "Changed");
   for (const s of [{ scope: { paired: 0, total: 3 } }, { scope: { total: 0 } }, {}, { scope: { stage: { key: "unknown", why: "The proof can't be read." } } }, null])
     assert.equal(PROVEN_WORDS.of(s), "Not yet", JSON.stringify(s));
   const src = fs.readFileSync(new URL("../web/places/work/plan.mjs", import.meta.url), "utf8");

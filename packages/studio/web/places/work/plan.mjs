@@ -595,7 +595,7 @@ export const PROVEN_WORDS = Object.freeze({
   of: (/** @type {any} */ s) => {
     const c = s?.scope, total = c ? c.total : s?.total, done = c ? c.paired : s?.proven;
     if (Number.isFinite(total) && total > 0 && done === total) return PROVEN_WORDS.proven;
-    if (c?.stage?.key === "unknown" && /\bchanged\b/.test(String(c.stage.why ?? ""))) return PROVEN_WORDS.changed;
+    if (c?.stage?.key === "unknown" && c.stage.reason === "changed") return PROVEN_WORDS.changed;
     return PROVEN_WORDS.notYet;
   },
 });
