@@ -26,10 +26,18 @@ node <this skill's folder>/scripts/decisions.mjs
 ```
 
 For each of your in-progress rows it prints:
-- **Decided for this work:** decisions made on this row or on the rows it was handed on from, one-time ones included. "Publish the v0.4
-  notes" authorizes that publish; it is not permission for a later release.
+- **Decided for this work:** decisions made on this row or on the rows it was handed on from, or cited on any of them, one-time ones
+  included. "Publish the v0.4 notes" authorizes that publish; it is not permission for a later release.
 - **Standing for this area:** decisions the person marked to keep following ("Agents follow this from now on"), for your project,
   mission or slice (or your rig).
+
+Then **Answers to your own asks**: decisions answering a question you asked that no row of yours lists yet. When one answers the
+question you held a row for, cite it on that row (below): it's then that work's decision, and it stays with the work when the row is
+handed on to someone else.
+
+If anything couldn't be read in full (more records than one read takes, a row list at its limit, a handoff history cut short), the
+list starts with **Incomplete** and says what's missing. Don't read a missing decision as "nothing was decided": check Studio's Work ›
+Decisions, or ask.
 
 Each line is `id · title · decided by <name>, <when>`. Read one in full with `node <this skill's folder>/scripts/decisions.mjs show <id>`.
 Add `--json` to either for machine output.
@@ -70,9 +78,10 @@ rig queue create --destination <person>@external --human-intent decision --tags 
 
 and keep your own row blocked on that ask until they answer (the `messaging-the-human` skill has the details).
 
-**The ask's tags set how far a Standing decision reaches.** It applies to every agent whose work carries all of the ask's project,
-mission and slice tags. For a choice the whole project should follow (a database, a library, a convention), tag the ask with the
-project only; add a mission or slice tag only when the decision is really just for that part.
+**The ask's tags give the decision its area; the person picks how far a Standing one reaches.** When they keep an answer as Standing,
+Studio offers the ask's slice, its mission or its whole project, and starts at the mission. The decision then applies to every agent
+whose work is in that part. Tag the ask with the project, mission and slice it really belongs to, so those are the choices the
+person sees. If the decision should reach the whole project (a database, a library, a convention), say so in your ask.
 
 You may also propose the record. Add these lines to your ask's body:
 

@@ -290,4 +290,22 @@ describe("team launch permission defaults", () => {
     expect(team().filter((rule) => ["Bash(node:*)", "Bash(node *)", "Bash(node)"].includes(rule))).toEqual([]);
     expect(allow({ kernelAuthority: true }).filter((rule) => expected.includes(rule))).toEqual([]);
   });
+
+  // A vendored path with a space (or `*`, `(`, `)`) would change what an exact-path rule means, so neither the Press's nor the decisions
+  // reader's rules are written for it: the seat is asked instead.
+  it("writes no exact-path script rule for a vendored path that holds a space", () => {
+    const home = mkdtempSync(join(tmpdir(), "script allow "));
+    vi.stubEnv("OPENRIG_HOME", home);
+    vi.stubEnv("OPENRIG_WORKSPACE_ROOT", "/w/space");
+    const plugin = join(home, "plugins", "openrig-core");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    for (const [skill, file] of [["digests", "digests.mjs"], ["decisions", "decisions.mjs"]]) {
+      mkdirSync(join(plugin, "skills", skill, "scripts"), { recursive: true });
+      writeFileSync(join(plugin, "skills", skill, "scripts", file), "");
+    }
+    const args = operationalLaunchArgs("claude-code", { managedCompaction: false, teamPermissionDefault: true, launchPosture: "floor" } as any);
+    const rules = (JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { allow: string[] } }).permissions.allow;
+    expect(rules.filter((rule) => rule.includes("digests.mjs") || rule.includes("decisions.mjs"))).toEqual([]);
+  });
 });

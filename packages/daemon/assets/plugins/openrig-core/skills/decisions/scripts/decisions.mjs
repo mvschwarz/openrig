@@ -3,7 +3,8 @@
 //   node decisions.mjs                    decisions for each of your in-progress rows: this work's own, then the area's Standing ones
 //   node decisions.mjs show <id>          one decision in full: what was decided, why, who, when, from where, its status
 //   node decisions.mjs cite <id> <row>    record that <row> acts on it (rig stream act <id> --work <row>)
-//   add --json for machine output: { work: [per row], asked: [answers to your own asks no row shows] }
+//   add --json for machine output: { work: [per row], asked: [answers to your own asks no row shows], incomplete: [what couldn't be read] }
+// Every read that stops short says so (incomplete): a short list is never shown as the whole one.
 // A decision is a stream item tagged `decision` whose body is JSON with schema openrig.decision/v1 (Studio writes it when a person decides
 // in Needs you). Status is derived as Studio derives it: changed when a newer decision replaces it, retired when archived with no
 // successor, else active. Only active decisions are listed for your work.
@@ -15,19 +16,23 @@ const SCHEMA = "openrig.decision/v1";
 const RIG = process.env.RIG_BIN || "rig";
 const rig = (args) => JSON.parse(execFileSync(RIG, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
 
-/** Every decision record in the stream, archived ones included, each with its status. */
-export function readAll(run = rig) {
-  const items = []; let after = null;
-  for (let page = 0; page < 50; page++) {
+const PAGES = 50, PAGE = 200, ROWS = 500, HOPS = 8, CITE_READS = 40;
+
+/** Every decision record in the stream, archived ones included, each with its status. Past PAGES pages the read stops, and
+ *  `incomplete` (when given) says so, as Studio's reader marks such a read partial. */
+export function readAll(run = rig, incomplete = null) {
+  const items = []; let after = null, full = false;
+  for (let page = 0; page < PAGES; page++) {
     const got = run(["stream", "list", "--tag", "decision", "--include-archived", "--limit", "200", "--json", ...(after ? ["--after", after] : [])]);
     const list = Array.isArray(got) ? got : got?.items ?? [];
     for (const it of list) {
       let j = null; try { j = JSON.parse(it.body); } catch { /* not a record */ }
       if (j?.schema === SCHEMA && j.id === it.streamItemId && j.title && j.decision) items.push({ ...j, archivedAt: it.archivedAt ?? null });
     }
-    if (list.length < 200) break;
-    after = list.at(-1)?.streamSortKey; if (!after) break;
+    if (list.length < PAGE) { full = true; break; }
+    after = list.at(-1)?.streamSortKey; if (!after) { full = true; break; }
   }
+  if (!full) incomplete?.push(`Only the first ${PAGES * PAGE} decision records were read; newer ones aren't listed here (Studio's Work › Decisions has them all).`);
   const replacedBy = new Map(items.filter((d) => d.replaces).map((d) => [d.replaces, d.id]));
   return items.map((d) => ({ ...d, status: replacedBy.has(d.id) ? "changed" : d.archivedAt ? "retired" : "active", ...(replacedBy.has(d.id) ? { replacedBy: replacedBy.get(d.id) } : {}) }));
 }
@@ -42,18 +47,29 @@ export function covers(scope = {}, work = {}) {
 const tag = (tags, p) => (tags ?? []).find((t) => typeof t === "string" && t.startsWith(p + ":"))?.slice(p.length + 1);
 
 /** Your in-progress rows, each as a piece of work: its scope and the rows it was handed on from (its own decisions are this work's).
- *  The rows come from the whole in-progress list, not whoami's short recent list, so none is missed however many you hold. */
-export function myWork(run = rig, me = run(["queue", "whoami", "--json"])) {
+ *  The rows come from the whole in-progress list, not whoami's short recent list, so none is missed however many you hold. A list
+ *  that couldn't be read, one at its limit, and a handoff chain cut short each say so in `incomplete` (when given). */
+export function myWork(run = rig, me = run(["queue", "whoami", "--json"]), incomplete = null) {
   const session = String(me?.session ?? "");
   let rows = [];
   try {
-    const got = session ? run(["queue", "list", "--destination", session, "--state", "in-progress", "--limit", "500", "--full", "--json"]) : [];
+    const got = session ? run(["queue", "list", "--destination", session, "--state", "in-progress", "--limit", String(ROWS), "--full", "--json"]) : [];
     rows = Array.isArray(got) ? got : got?.items ?? [];
-  } catch { rows = (me?.asDestination?.recent ?? []).filter((r) => r?.state === "in-progress"); }   // an older CLI: the recent list
+    if (rows.length >= ROWS) incomplete?.push(`You hold ${ROWS} or more rows in progress; only the first ${ROWS} are listed here.`);
+  } catch {
+    // An older CLI without these filters, or a failed read: the recent list whoami gives, which can miss rows.
+    rows = (me?.asDestination?.recent ?? []).filter((r) => r?.state === "in-progress");
+    incomplete?.push("Your in-progress rows couldn't be listed; only the recent ones `rig queue whoami` reports are here, and others may be missing.");
+  }
   const rigName = session.split("@")[1];
   return rows.map((r) => {
     const chain = [r.qitemId]; let from = r.handedOffFrom;
-    for (let hop = 0; from && hop < 8; hop++) { chain.push(from); try { from = run(["queue", "show", from, "--json"])?.handedOffFrom ?? null; } catch { from = null; } }
+    for (let hop = 0; from; hop++) {
+      if (hop >= HOPS) { incomplete?.push(`${r.qitemId}: its handoff history goes back more than ${HOPS} rows; only the newest ${HOPS} were read.`); break; }
+      chain.push(from);
+      try { from = run(["queue", "show", from, "--json"])?.handedOffFrom ?? null; }
+      catch { incomplete?.push(`${r.qitemId}: the row it was handed on from (${from}) couldn't be read, so rows before it aren't checked.`); from = null; }
+    }
     return { row: r.qitemId, summary: r.summary ?? "", chain, asker: session || null, scope: { project: tag(r.tags, "project"), mission: tag(r.tags, "mission"), slice: tag(r.tags, "slice"), rig: rigName } };
   });
 }
@@ -74,30 +90,49 @@ export function showText(d) {
 }
 const line = (d) => `- ${d.id} · ${d.title}${d.kind === "standing" ? reachWords(d.scope) : ""} · decided by ${d.decidedBy?.name ?? "?"}, ${String(d.at).slice(0, 16).replace("T", " ")}Z${d.kind === "one-time" ? " · one-time" : ""}`;
 
-/** Active decisions answering this seat's own asks that no listed row already shows (its tags differ, or it has no row in progress). */
+/** Active decisions answering this seat's own asks that no listed row already shows as its own. */
 export function askedOnly(all, out, session) {
   const listed = new Set(out.flatMap((w) => w.own.map((d) => d.id)));
   return all.filter((d) => d.status === "active" && !!session && d.askedBy === session && !listed.has(d.id));
 }
 
-// This work's own decisions: those made on the row or the rows it was handed on from, and those answering an ask this seat made for work
-// in the row's area (the asker's own row isn't the ask, so a one-time answer would otherwise be acted on but never listed or cited).
-const mine = (d, w) => w.chain.includes(d.source?.qitemId) || (!!w.asker && d.askedBy === w.asker && covers(d.scope, w.scope));
+/** The rows each active decision is cited on (`rig stream act <id> --work <row>`), as `rig stream show` reports them: id → Set of rows.
+ *  Read for the active one-time decisions only (a Standing one reaches the work through its area anyway), at most CITE_READS of them,
+ *  newest first; past that, or on a failed read, `incomplete` says so. */
+export function citesOf(all, run = rig, incomplete = null) {
+  const out = new Map();
+  const want = all.filter((d) => d.status === "active" && d.kind === "one-time").sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  if (want.length > CITE_READS) incomplete?.push(`Where decisions are cited was read for the newest ${CITE_READS} one-time decisions only.`);
+  for (const d of want.slice(0, CITE_READS)) {
+    try {
+      const readers = run(["stream", "show", d.id, "--json"])?.outcome?.readers;
+      if (!Array.isArray(readers)) { incomplete?.push(`Where ${d.id} is cited couldn't be read.`); continue; }
+      out.set(d.id, new Set(readers.filter((x) => x?.action === "act" && x.work).map((x) => String(x.work))));
+    } catch { incomplete?.push(`Where ${d.id} is cited couldn't be read.`); }
+  }
+  return out;
+}
+
+// This work's own decisions: those made on the row or on a row it was handed on from, and those cited on any of them. The link is the
+// record's own (its source row, or a citation), so it travels with the work through handoffs and never reaches unrelated work by area.
+// An answer to an ask of yours is listed apart (askedOnly) until you cite it on the row it was for.
+const mine = (d, w, cites) => w.chain.includes(d.source?.qitemId) || w.chain.some((row) => cites?.get(d.id)?.has(row));
 
 /** For each piece of work: its own active decisions, then the area's active Standing ones that aren't already its own. */
-export function forWork(all, work) {
+export function forWork(all, work, cites = new Map()) {
   const active = all.filter((d) => d.status === "active");
   return work.map((w) => ({
     ...w,
-    own: active.filter((d) => mine(d, w)),
-    area: active.filter((d) => d.kind === "standing" && covers(d.scope, w.scope) && !mine(d, w)),
+    own: active.filter((d) => mine(d, w, cites)),
+    area: active.filter((d) => d.kind === "standing" && covers(d.scope, w.scope) && !mine(d, w, cites)),
   }));
 }
 
 function main(argv) {
   const json = argv.includes("--json"), args = argv.filter((a) => a !== "--json");
   if (args[0] === "show") {
-    const d = readAll().find((x) => x.id === args[1]);
+    const incomplete = [], d = readAll(rig, incomplete).find((x) => x.id === args[1]);
+    if (!d && incomplete.length) { console.error(`No decision ${args[1]} among those read. ${incomplete.join(" ")}`); process.exit(1); }
     if (!d) { console.error(`No decision ${args[1]}.`); process.exit(1); }
     if (json) { console.log(JSON.stringify(d, null, 2)); return; }
     console.log(showText(d));
@@ -108,18 +143,20 @@ function main(argv) {
     execFileSync(RIG, ["stream", "act", args[1], "--work", args[2]], { stdio: "inherit" });
     return;
   }
-  const me = rig(["queue", "whoami", "--json"]);
-  const all = readAll(), out = forWork(all, myWork(rig, me));
+  const me = rig(["queue", "whoami", "--json"]), incomplete = [];
+  const all = readAll(rig, incomplete), work = myWork(rig, me, incomplete);
+  const out = forWork(all, work, work.length ? citesOf(all, rig, incomplete) : new Map());
   // Answers to this seat's own asks show even when it has no row in progress.
   const asked = askedOnly(all, out, me?.session ?? null);
-  if (json) { console.log(JSON.stringify({ work: out, asked }, null, 2)); return; }
-  if (!out.length && !asked.length) { console.log("No work in progress, so no decisions to show. `node decisions.mjs show <id>` reads one."); return; }
+  if (json) { console.log(JSON.stringify({ work: out, asked, incomplete }, null, 2)); return; }
+  if (incomplete.length) console.log(`Incomplete: this list may be missing decisions.\n${incomplete.map((x) => `- ${x}`).join("\n")}\n`);
+  if (!out.length && !asked.length) { console.log(`No work in progress${incomplete.length ? " was found" : ""}, so no decisions to show. \`node decisions.mjs show <id>\` reads one.`); return; }
   for (const w of out) {
     console.log(`${w.row}${w.summary ? ` (${w.summary.slice(0, 80)})` : ""}`);
     console.log(w.own.length ? `Decided for this work:\n${w.own.map(line).join("\n")}` : "Decided for this work: none yet.");
     console.log(w.area.length ? `Standing for this area:\n${w.area.map(line).join("\n")}` : "Standing for this area: none.");
   }
-  if (asked.length) console.log(`You asked for these (no row in progress matches their area):\n${asked.map(line).join("\n")}`);
+  if (asked.length) console.log(`Answers to your own asks (cite one on the row it was for, so it stays with that work through handoffs):\n${asked.map(line).join("\n")}`);
   console.log('\nActing on one? Say so in your words ("…, per <title>.") and record it: node decisions.mjs cite <id> <your row>.');
 }
 
