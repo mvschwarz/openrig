@@ -208,21 +208,24 @@ only this computer, so there's no sign-in to skip.
   they act as no person, as a principal that names no registered person does (above). The digests skill's scripts read and write
   Studio here, since your door answers Studio's TCP port.
 - **Agents don't name themselves on the local socket.** A request there that names a seat (`x-openrig-session`) is refused.
-  An agent has one way in, the same as for driving, focusing and annotating an app: this computer's OpenRig, which proves the
-  agent's seat by its own transport and carries the request to Studio with the key it gave Studio at start (`rig studio drive|focus|
-  annotate|open`). That request reaches Studio's `/api/studio/agent-write/…` past your door, because the key is OpenRig's proof,
-  as the local socket's is the computer user's. `rig studio open <app>` returns a link to one of the apps on the agent port,
+  An agent has one way in, the same for driving, focusing, annotating and opening an app (`rig studio drive|focus|annotate|open`):
+  this computer's OpenRig, which carries the request to Studio with the key it gave Studio at start and the seat it names (Studio
+  checks that seat is running on this computer). That request reaches Studio's `/api/studio/agent-write/…` past your door, because
+  the key shows it came through OpenRig, but never one a Funnel relayed, or any while this computer is exposed. Behind a door,
+  Studio carries drive, focus and annotations to the apps over the agent socket below. `rig studio open <app>` is taken only from
+  a client on this computer, and returns a link to one of the apps on the agent port,
   usable once within a minute, when this Studio serves its apps to an agent (a door, a local socket, an agent port and the apps
   runtime; see **Agents and the apps**). Otherwise it says there are no apps to open.
 - **The agent port** (`agentPort`) listens on 127.0.0.1 only and answers only at `127.0.0.1:<agentPort>`. Any process on this
-  computer can reach a loopback port, another user's included, so the port serves nothing without a link: opening one sets a
-  cookie for this port alone, good for 30 minutes.
+  computer can reach a loopback port, another user's included, so the port serves nothing without a link: opening one sets an
+  HttpOnly, SameSite=Strict session cookie for 127.0.0.1, good for 30 minutes. Like OpenRig's own seat-named requests, a link is
+  given to a client on this computer that names a running seat; it isn't a sign-in.
 
 ### Agents and the apps
 
 With a `localSocket` and an `agentPort`, an agent on this computer opens the apps (Files, Writing) as itself, through a link
 `rig studio open` gave it on the agent port. Your door still decides every person's request; agents never pass through it.
-Who the agent is comes from OpenRig's own check of its seat, as for `rig studio drive` and `focus`. The agent socket below is
+Who the agent is comes from the seat OpenRig names, checked running here, as for `rig studio drive` and `focus`. The agent socket below is
 only the UI host's internal hop to the apps runtime behind a door, not a second way of proving an agent.
 
 - **How it's wired.** OpenRig gives the SDK its own hooks module, `server/agent-hooks.mjs`, as `STUDIO_SERVER_HOOKS`, with

@@ -217,11 +217,12 @@ const fromDaemon = (w, seat, key = DAEMON_KEY) => fetch(`http://127.0.0.1:${w.cf
   headers: { "content-type": "application/json", "x-openrig-daemon-key": key, "x-openrig-session": seat }, body: "{}" });
 /** The host as Core starts it behind a door, in this process: an ingress port, the local socket and the agent port, with an apps runtime
  *  stand-in on TCP (where people's requests go) and one on the agent socket (where an agent's go). */
-async function hostWorld(t, { agentSocket = true } = {}) {
+async function hostWorld(t, { agentSocket = true, tcpDoor = false } = {}) {
   const { dir } = homeWithFolder();
   const localSock = path.join(dir, "local.sock"), agentSock = path.join(dir, "apps-agent.sock");
   const tcpSeen = [], sockSeen = [];
-  const tcpRuntime = recorder(tcpSeen); await new Promise((r) => tcpRuntime.listen(0, "127.0.0.1", r)); t.after(() => { tcpRuntime.closeAllConnections?.(); tcpRuntime.close(); });
+  // tcpDoor: the runtime's TCP listener behind a door, which turns away a request with no person's credentials (as the door module does).
+  const tcpRuntime = tcpDoor ? http.createServer((req, res) => { tcpSeen.push({ url: req.url, method: req.method }); req.resume(); res.writeHead(302, { location: "/.openrig/signin" }); res.end(); }) : recorder(tcpSeen); await new Promise((r) => tcpRuntime.listen(0, "127.0.0.1", r)); t.after(() => { tcpRuntime.closeAllConnections?.(); tcpRuntime.close(); });
   if (agentSocket) { const s = recorder(sockSeen); await new Promise((r) => s.listen(agentSock, r)); t.after(() => { s.closeAllConnections?.(); s.close(); }); }
   const [port, agentPort] = [await freePort(), await freePort()];
   const cfg = { port, origins: [], daemon: await fakeDaemon(t), bearer: "", workspace: "W", owner: { name: "Owner" }, writes: false, appsRoot: null, roots: {},
@@ -300,4 +301,35 @@ test("agentAppsSocketOf: only behind a door with a local socket, an agent port a
   assert.equal(agentAppsSocketOf(base), "/home/o/s/apps-agent.sock");
   for (const k of ["door", "localSocket", "agentPort", "sdkRuntime", "agentAppsSocket"]) assert.equal(agentAppsSocketOf({ ...base, [k]: null }), null, k);
   for (const s of ["/home/o/other/apps-agent.sock", "/home/o/s/local.sock", "/home/o/s/files.sock", "relative.sock"]) assert.equal(agentAppsSocketOf({ ...base, agentAppsSocket: s }), null, s);
+});
+
+/** What OpenRig sends for rig studio drive|focus|annotate: its key and the seat it names, to the app contract's verb. */
+const verbFromDaemon = (w, verb, { method = "POST", body = "{}", query = "", headers = {} } = {}) => fetch(`http://127.0.0.1:${w.cfg.port}/api/studio/agent-write/notes/${verb}${query}`, { method, redirect: "manual",
+  headers: { "content-type": "application/json", "x-openrig-daemon-key": DAEMON_KEY, "x-openrig-session": "dev-qa@team", ...headers }, ...(method === "POST" ? { body } : {}) });
+
+test("host: behind a door, rig studio drive, focus and annotate reach the app over the agent socket as the seat, never the door's TCP listener", async (t) => {
+  const w = await hostWorld(t, { tcpDoor: true });
+  for (const [verb, o] of [["drive", { body: JSON.stringify({ action: "open", path: "a.md" }) }], ["focus", { method: "GET", query: "?since=2" }], ["focus", {}], ["annotations", { body: JSON.stringify({ text: "Checked" }) }]]) {
+    const r = await verbFromDaemon(w, verb, o);
+    assert.equal(r.status, 200, `${verb} ${o.method ?? "POST"}: ${await r.clone().text()}`); await r.body?.cancel();
+  }
+  assert.equal(w.tcpSeen.length, 0, "nothing went to the door's TCP listener");
+  assert.equal(w.sockSeen.length, 4);
+  for (const x of w.sockSeen) assert.equal(x.headers["x-openrig-session"], "dev-qa@team");
+  assert.equal(JSON.parse(w.sockSeen[0].body).by, "dev-qa@team");
+  assert.match(w.sockSeen[1].url, /since=2/);
+});
+
+test("host: behind a door with no agent socket, drive says there are no apps to open, and nothing reaches the door's listener", async (t) => {
+  const w = await hostWorld(t, { tcpDoor: true, agentSocket: false });
+  const r = await verbFromDaemon(w, "drive");
+  assert.equal(r.status, 404); await r.body?.cancel();
+  assert.equal(w.tcpSeen.length, 0);
+});
+
+test("host: the key never lets a request a Funnel relayed past the door", async (t) => {
+  const w = await hostWorld(t);
+  const r = await verbFromDaemon(w, "open", { headers: { "tailscale-funnel-request": "1" } });
+  assert.notEqual(r.status, 200); await r.body?.cancel();
+  assert.equal(w.sockSeen.length, 0);
 });

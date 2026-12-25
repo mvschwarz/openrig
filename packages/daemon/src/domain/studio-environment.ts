@@ -43,7 +43,7 @@ export interface StudioEnvironment {
    *  skip the door; agents on this machine reach their routes there, and scripts the UI's own page. Only with a door. */
   localSocket?: string;
   /** The UI's agent port: a loopback port from 1024 to 65535, never one of the UI's own ports, where an agent on this machine opens
-   *  what a link minted over the local socket gives it. Only with localSocket. */
+   *  the link rig studio open gives it. Only with localSocket. */
   agentPort?: number;
 }
 

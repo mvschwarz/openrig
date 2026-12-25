@@ -1,6 +1,6 @@
 import { html } from "hono/html";
 import { studioEntryLocation } from "./domain/studio-startup.js";
-import { fromThisComputer, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
+import { fromThisComputer, fromLocalClient, canonicalSenderSession, SENDER_IDENTITY_HEADER } from "./routes/require-sender-identity.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./routes/runtime-switch-custody.js";
 import { bodyLimit } from "hono/body-limit";
 import type { ServeConfigState, ServedOrigins } from "./domain/studio-origins.js";
@@ -992,6 +992,8 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ ok: false, why: "Use an app's id and drive, focus, annotations or open." }, 400);
       }
       if (verb === "open" && c.req.method !== "POST") return c.json({ ok: false, why: "Open an app with rig studio open <app>." }, 400);
+      // A link to an app is for an agent on this machine: never minted for a client at another address, or one a proxy relayed.
+      if (verb === "open" && !fromLocalClient(c)) return c.json({ ok: false, why: "Open this machine's apps from an agent's seat on this machine." }, 403);
       const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
       if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
       const entry = deps.studioEntry;

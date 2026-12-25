@@ -2812,10 +2812,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
   };
   // The agent actor: an agent seat on this box opens this box's apps, saves and reads back through the real routes, as ITSELF. It is never
   // the owner, never a person, and never the local page's owner seat. It comes from exactly two places:
-  // - the local socket (0600, only the box user reaches it; req.openrigLocalSocket, set only by its own listener, never the TCP
-  //   port), with x-openrig-session naming a seat Core says is live on this box;
-  // - the agent listener (loopback), with a session cookie set by a single-use link that only the local socket mints.
-  // An agent reaches only the apps' own paths (SDK_PATH, minus the terminals) and, over the local socket, the link mint. Its app requests go
+  // - this machine's OpenRig, with the key it gave Studio at start and the seat it names (agentWrite: rig studio drive|focus|annotate|open),
+  //   a seat Core says is live on this box;
+  // - the agent listener (loopback), with a session cookie set by a single-use link that only rig studio open mints.
+  // An agent reaches only the apps' own paths (SDK_PATH, minus the terminals). Its app requests go
   // to the apps runtime over the runtime's agent socket (sdkProxy, agent-hooks.mjs), with the checked seat, and the apps see it as that
   // agent. The ingress listener never reads the agent header or the agent cookie.
   const AGENT_LINK_MS = 60_000, AGENT_SESSION_MS = 30 * 60_000, AGENT_COOKIE = "studio_agent";
@@ -2850,7 +2850,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     return sdkProxy(req, res, cfg, url, { agent: seat }, guard);
   };
   /** A request on the local socket that names a seat. Agents have one way in, the daemon's (rig studio drive|focus|annotate|open: the
-   *  seat proven by its transport, carried here with the daemon's key), so a seat named on this socket is refused, never taken on its word.
+   *  seat OpenRig names, carried here with the daemon's key), so a seat named on this socket is refused, never taken on its word.
    *  The socket stays for this machine's own processes with no seat (the box's checks read /api/studio/info over it). */
   const agentLocal = (req, res) => json(res, 403, { ok: false, why: "An agent opens this machine's apps with rig studio open <app>, through this machine's OpenRig." });
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
@@ -2870,7 +2870,7 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
     if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
     // open (rig studio open <app>): a single-use link on the agent port that opens the app's page as this seat. The same way in as drive,
-    // focus and annotate: the daemon proves the seat by its transport and carries it here with its key; the agent port only redeems it.
+    // focus and annotate: the daemon names the seat and carries it here with its key; the agent port only redeems it.
     if (verb === "open") {
       if (req.method !== "POST") return json(res, 404, { ok: false, why: "Open an app with a POST." });
       if (!cfg.agentPort || !agentAppsSocketOf(cfg)) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
@@ -2898,8 +2898,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
       for (const [k, v] of url.searchParams) target.searchParams.set(k, v);
       if (verb === "drive" && !target.searchParams.has("surface")) target.searchParams.set("surface", surface);
     }
+    // Behind a door the runtime's TCP listener admits only through the door, so the agent's request goes over the runtime's agent socket
+    // with the checked seat, as an agent's page does (sdkProxy); with no door, its TCP listener answers this machine as before.
+    const agentSock = cfg.door ? agentAppsSocketOf(cfg) : null;
+    if (cfg.door && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
+    const init = { method: req.method, headers: { ...(body ? { "content-type": "application/json" } : {}), ...(agentSock ? { host: target.host, "x-openrig-session": seat } : {}) }, body, redirect: "manual", signal: AbortSignal.timeout(15000) };
     let r; try {
-      r = await fetch(target, { method: req.method, headers: body ? { "content-type": "application/json" } : {}, body, redirect: "manual", signal: AbortSignal.timeout(15000) });
+      r = agentSock ? await socketFetch(agentSock)(target, init) : await fetch(target, init);
     } catch { return json(res, 502, { ok: false, why: "The apps runtime isn't answering." }); }
     let text; try { text = await readCapped(r.body, AGENT_ANSWER_MAX); } catch { return json(res, 502, { ok: false, why: "The apps runtime didn't finish its answer." }); }
     if (text === null) return json(res, 502, { ok: false, why: "The apps runtime's answer was too long to carry back (over 1 MB)." });
@@ -2935,10 +2940,13 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (new URL(req.url ?? "/", "http://x").pathname === "/healthz" && (req.method === "GET" || req.method === "HEAD") && !req.headers?.upgrade) return health(req, res);
     if (req.openrigAgentListener === true) return agentListener(req, res);
     if (fromLocalSocket(req) && req.headers?.["x-openrig-session"] !== undefined) return agentLocal(req, res);
-    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: the daemon's proof of the seat, as the
-    // local socket's is the box user's, so it doesn't wait on a person's sign-in at the door. Anything else under this path goes on to the door.
+    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: the key is OpenRig's proof that the request
+    // came through it, as the local socket's mode is the box user's, so it doesn't wait on a person's sign-in at the door. The seat is the
+    // one OpenRig names, checked live here. Anything else under this path goes on to the door.
     { const p0 = new URL(req.url ?? "/", "http://x").pathname;
-      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
+      // Never from the internet: a request a Funnel relayed, or any while this machine is exposed, goes on to the door's refusals.
+      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && req.headers?.[FUNNEL_MARKER] === undefined && !exposed().length
+        && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
     if (!(await door(req))) {
       // The refusal's value ("public" or "exposed") in x-openrig-refused. A page load gets words, never raw JSON; API reads stay JSON.
       if (req.openrigRefusal) res.setHeader("x-openrig-refused", req.openrigRefusal);
@@ -3933,7 +3941,7 @@ async function sdkProxy(req, res, cfg, url, viewer, guard = (r, o) => requestGua
   const agent = typeof viewer?.agent === "string" ? viewer.agent : null;
   if (!viewer?.admitted && !agent) return json(res, 403, { ok: false, why: "Sign in to this machine first." });
   const target = new URL(url.pathname + url.search, cfg.sdkRuntime);
-  // An agent (a seat this host checked with Core: agentLocal, agentListener) goes over the apps runtime's agent socket, never the TCP
+  // An agent (a seat this host checked with Core: agentWrite, agentListener) goes over the apps runtime's agent socket, never the TCP
   // forward, which admits only through the door. Without that socket there's nothing for an agent to open here.
   const agentSock = agent ? agentAppsSocketOf(cfg) : null;
   if (agent && !agentSock) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
