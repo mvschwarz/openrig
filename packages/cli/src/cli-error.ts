@@ -74,6 +74,15 @@ export function formatCliError(err: unknown): { ok: false; error: { code: string
   return { ok: false, error: { code: e?.code ?? "cli_error", message } };
 }
 
+/** A command's own error, the way runProgram renders an error that reaches it: under --json one
+ *  `{ ok: false, error: { code, message } }` object on stdout, so a script reading stdout gets JSON; otherwise the message
+ *  on stderr, as before. A caller that says nothing about json follows the command line. Sets the exit code. */
+export function printCommandError(message: string, code: string, json?: boolean, exitCode = 1): void {
+  if (json ?? wantsJsonOutput(process.argv.slice(2))) console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  else console.error(message);
+  process.exitCode = exitCode;
+}
+
 /** Recursively give every command exitOverride so parse errors throw instead of exiting. */
 export function applyExitOverride(program: Command): void {
   const walk = (cmd: Command) => {
