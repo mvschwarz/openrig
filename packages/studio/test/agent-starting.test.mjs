@@ -73,7 +73,7 @@ test("back on a conversation after leaving it, a held message whose retry stoppe
 
 test("a new message while an older one is held waits behind it, so they go in the order written", () => {
   const src = fs.readFileSync(new URL("../web/places/agents/index.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(!again && state\.echoes\.some\(\(e\) => e\.phase === "waitUp"\)\) \{\n[^\n]*phase: "waitUp" \};\n\s+state\.echoes\.push\(held\); clearBox\(\); holdUp\(held\);/);
+  assert.match(src, /if \(!again && state\.echoes\.some\(\(e\) => e\.phase === "waitUp"\)\) \{\n[^\n]*phase: "waitUp" \};\n\s+state\.echoes\.push\(held\); keepUnconfirmed\(\); clearBox\(\); holdUp\(held\);/, "kept at once, so a reload keeps its words");
 });
 
 test("a 'still reading' answer to a re-read never blanks the roster already shown", () => {

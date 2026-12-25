@@ -1209,7 +1209,7 @@ export async function conversation(el, a, route, ctx, signal, opts = {}) {
     // A new message while an older one is held for a starting agent waits behind it, so the two go in the order they were written.
     if (!again && state.echoes.some((e) => e.phase === "waitUp")) {
       const held = { id: ++echoIds, text, at: Date.now(), before: echoCount(shown, text) + state.echoes.filter((e) => e.text === text).length, phase: "waitUp" };
-      state.echoes.push(held); clearBox(); holdUp(held);
+      state.echoes.push(held); keepUnconfirmed(); clearBox(); holdUp(held);   // kept, so a reload keeps its words (as Not sent, with Retry)
       if (!signal.aborted) await draw({ local: true });
       return;
     }
