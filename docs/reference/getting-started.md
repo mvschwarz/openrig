@@ -1297,7 +1297,13 @@ rig daemon startup on
   `~/Library/LaunchAgents/dev.openrig.daemon.<id>.plist`), and a private file,
   `$OPENRIG_HOME/daemon-startup.env` (mode 0600), with the rest of this shell's
   environment (below). Then it enables and loads it, and waits for the daemon to
-  answer, as `rig daemon start` waits.
+  answer, as `rig daemon start` waits. If that file is missing later, the manager
+  still starts the daemon, without the variables it held (bearer tokens among
+  them): `rig daemon status` says the file is missing, and under launchd the
+  daemon's log does too. Run `on` again to record it.
+- **Run `on` and `off` one at a time for a home.** Two at once aren't kept apart,
+  so the unit or agent from one can end up beside the other's private file. Run
+  `on` again if two overlapped.
 - **On Linux it says whether linger is on,** with `loginctl enable-linger <user>`
   when it's off. Without linger, the unit starts when you log in and stops when you
   log out.
@@ -1394,8 +1400,13 @@ throughout.
 - **When a step fails,** it says which registration is still there, beside the
   daemon it starts by hand.
 - **`rig destroy`** does the same removal, starting no daemon, before it removes this
-  home's state, so no daemon starts for the destroyed home at the next login. When
-  the manager can't be reached, it removes the files and prints the commands left.
+  home's state, so no daemon starts for the destroyed home at the next login. It
+  does this even when this home's config can't be read. When the manager can't be
+  reached, it removes the files and prints the commands left. Whatever it couldn't
+  remove, it says so and still goes on: until you run those commands, a
+  registration left behind starts a daemon for the new, empty home at the next
+  login. With `--backup`, a private file it couldn't remove is in the backup, and
+  the command names it there.
   A registration under the earlier fixed names whose home can't be read is named,
   with the command that shows which home it runs, and left as it is.
 
@@ -1522,7 +1533,10 @@ that fails, or whose answer can't be read, reads `unknown`, not `no`. On Linux, 
 `systemctl --user` gives no answer at all (no user manager from this shell, as in a
 container or a `sudo -u` shell), a unit whose file isn't in your unit folder
 (`~/.config/systemd/user`, or `$XDG_CONFIG_HOME/systemd/user`) reads `no`, with the
-reason; one whose file is there still reads `unknown`. It also reads
+reason; one whose file is there still reads `unknown`. On macOS, when `launchctl
+print` gives no answer and neither LaunchAgents folder holds the agent's file, it
+reads `no`, with the reason, since launchd loads an agent at login only from one of
+those folders. It also reads
 the fixed names earlier versions of this page used, `openrig-daemon.service` and
 `local.openrig.daemon`, as this home's when they run this home's daemon, and as
 unknown when the home they run can't be read.

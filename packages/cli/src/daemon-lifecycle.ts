@@ -1165,8 +1165,12 @@ async function waitForOwnRecord(deps: LifecycleDeps, pid: number, waitMs: number
 }
 
 /** What the daemon's log says since `offset` about why it ended: its own listen-failure or database-conflict line. */
+function logSince(deps: LifecycleDeps, offset: number): string {
+  return deps.readFileFrom ? deps.readFileFrom(LOG_FILE, offset) ?? "" : Buffer.from(deps.readFile(LOG_FILE) ?? "").subarray(offset).toString();
+}
+
 function endedBecause(deps: LifecycleDeps, offset: number): string {
-  const log = deps.readFileFrom ? deps.readFileFrom(LOG_FILE, offset) ?? "" : Buffer.from(deps.readFile(LOG_FILE) ?? "").subarray(offset).toString();
+  const log = logSince(deps, offset);
   const line = log.match(/^(?:Error: )?(OPENRIG_DB_CONFLICT:[^\r\n]*)/m)?.[1] ?? log.match(/^(OPENRIG_LISTEN_FAILED [^\r\n]*)/m)?.[1];
   return line ? ` ${line}` : ` See ${LOG_FILE}.`;
 }
@@ -1206,6 +1210,21 @@ async function startManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
   return awaitManagedDaemon(opts, deps, manager, pid, logOffset);
 }
 
+/** After the daemon the manager ran as `pid` ended before it was ready: the PID the manager runs next, read until `endsAt`
+ *  (and no more reads than that leaves room for), or undefined. The manager can take a while to start it again (launchd's
+ *  ThrottleInterval, 10 s by default) and reads no PID in between. A listener that couldn't bind isn't started again by
+ *  either manager (RestartPreventExitStatus=69; exit 0 under launchd), so then nothing is waited for. */
+async function waitForReplacement(deps: LifecycleDeps, manager: DaemonManager, pid: number, endsAt: number, logOffset: number): Promise<number | undefined> {
+  const sleep = deps.sleep ?? defaultSleep;
+  for (let reads = Math.ceil(Math.max(0, endsAt - Date.now()) / MANAGER_POLL_MS) + 1; reads > 0; reads--) {
+    const now = await manager.mainPid().catch(() => null);
+    if (typeof now === "number" && now !== pid) return now;
+    if (/^OPENRIG_LISTEN_FAILED /m.test(logSince(deps, logOffset)) || Date.now() >= endsAt) return undefined;
+    await sleep(MANAGER_POLL_MS);
+  }
+  return undefined;
+}
+
 /** Waits for the daemon the manager runs as PID `pid` to be ready, and for its own daemon.json. `followed`: the wait already
  *  moved to the PID the manager named after the first one was gone, and ends when the first wait would have. */
 async function awaitManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manager: DaemonManager, pid: number, logOffset: number,
@@ -1228,6 +1247,8 @@ async function awaitManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
   let port = opts.port || DEFAULT_PORT;
   let readiness: Awaited<ReturnType<typeof awaitOwnedReadiness>>;
   let unverifiedSecondary: boolean;
+  const sleep = deps.sleep ?? defaultSleep;
+  let state = readState(deps);
   try {
     if (anyPort) {
       const published = await waitForOwnRecord(deps, pid, waitMs, assertChild);
@@ -1236,8 +1257,9 @@ async function awaitManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
       }
       port = published.port;
     }
+    // What's left of the budget once the record named the port: the readiness wait doesn't start it again.
     readiness = await awaitOwnedReadiness({
-      deps, pid, port, probeHost, waitMs, assertChild, reportedPorts: anyPort,
+      deps, pid, port, probeHost, waitMs: Math.max(0, endsAt - Date.now()), assertChild, reportedPorts: anyPort,
       progress: (elapsed) => `Waiting for the daemon ${manager.describe} started (pid ${pid}) to be ready (${elapsed}s elapsed; ${waitMs / 1000}s limit).`,
     });
     unverifiedSecondary = readiness.unverified !== null
@@ -1246,23 +1268,25 @@ async function awaitManagedDaemon(opts: StartOptions, deps: LifecycleDeps, manag
       assertChild();
       throw new ManagedStartError("daemon", `The daemon ${manager.describe} started (pid ${pid}) isn't ready after ${waitMs / 1000}s; ${stillRuns(liveness())}. Last probe: ${readiness.lastProbe}. Check it with rig daemon status, and see ${LOG_FILE}.`);
     }
+    // The entry writes daemon.json once every listener is up, a moment after /healthz first answers. It can still end (or
+    // the manager replace it) meanwhile, so its PID is checked each round and before it's taken without its record.
+    state = readState(deps);
+    for (const deadline = Date.now() + 5_000; state?.pid !== pid && Date.now() < deadline;) {
+      await sleep(MANAGER_POLL_MS);
+      assertChild();
+      state = readState(deps);
+    }
+    if (state?.pid !== pid) assertChild();
   } catch (error) {
-    // The PID it named is gone and the manager runs another now (it started the daemon again): the job is that one, so
-    // wait for it, once, within the same budget.
+    // The PID it named is gone: the manager may start the daemon again, so the job is the PID it runs next. Wait for it,
+    // once, within the same budget.
     if (!followed && liveness() === "dead") {
-      const now = await manager.mainPid().catch(() => null);
-      if (typeof now === "number" && now !== pid) return awaitManagedDaemon(opts, deps, manager, now, logOffset, { endsAt });
+      const now = await waitForReplacement(deps, manager, pid, endsAt, logOffset);
+      if (now !== undefined) return awaitManagedDaemon(opts, deps, manager, now, logOffset, { endsAt });
     }
     throw error;
   }
   const { databaseWarnings, unverified } = readiness;
-  // The entry writes daemon.json once every listener is up, a moment after /healthz first answers.
-  const sleep = deps.sleep ?? defaultSleep;
-  let state = readState(deps);
-  for (const deadline = Date.now() + 5_000; state?.pid !== pid && Date.now() < deadline;) {
-    await sleep(MANAGER_POLL_MS);
-    state = readState(deps);
-  }
   for (const warning of databaseWarnings) console.error(`Warning: ${warning}`);
   if (unverifiedSecondary) {
     console.error(`Warning: daemon started (pid ${pid}), but its listener on ${unverified!.join(", ")} could not be verified: the check got no clear answer, not a refusal. Check /healthz on that address before relying on it.`);
@@ -1928,13 +1952,20 @@ async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promis
  *  says it too). */
 export interface StopReport { through?: string; afterStop?: string; warning?: string }
 
+/** OPENRIG_URL naming another daemon than this home's record: what it addresses and the record's own URL, or undefined. */
+function addressedElsewhere(state: DaemonState | null): { explicitUrl: string; stateUrl: string } | undefined {
+  const explicitUrl = readOpenRigUrl();
+  const stateUrl = state ? `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}` : undefined;
+  return stateUrl && explicitUrl && new URL(explicitUrl).origin !== new URL(stateUrl).origin ? { explicitUrl, stateUrl } : undefined;
+}
+
 export async function stopDaemon(deps: LifecycleDeps, report: StopReport = {}): Promise<"stopped" | "no-target"> {
   let state = readState(deps);
   const configured = resolveConfiguredDaemonTarget();
   const explicitUrl = readOpenRigUrl();
   const stateUrl = state ? `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}` : undefined;
   const target = stateUrl ?? explicitUrl?.replace(/\/+$/, "") ?? `http://${formatDaemonHostForUrl(configured.host)}:${configured.port}`;
-  if (stateUrl && explicitUrl && new URL(explicitUrl).origin !== new URL(stateUrl).origin) {
+  if (addressedElsewhere(state)) {
     throw new Error(`Cannot stop safely: addressed ${explicitUrl}/healthz does not match local PID ${state!.pid} at ${stateUrl}/healthz; no signal sent.`);
   }
   const check = `${target}/healthz`;
@@ -2101,6 +2132,11 @@ export async function restartDaemon(opts: StartOptions, deps: LifecycleDeps): Pr
     throw new Error(`Not restarted: ${guard.fact} ${guard.action}`);
   }
   const state = readState(deps);
+  // OPENRIG_URL addresses another daemon than this home's record: neither is restarted, as the stop below refuses it.
+  const elsewhere = addressedElsewhere(state);
+  if (elsewhere) {
+    throw new Error(`Not restarted: addressed ${elsewhere.explicitUrl}/healthz does not match local PID ${state!.pid} at ${elsewhere.stateUrl}/healthz; nothing was restarted.`);
+  }
   const owner = state ? await managerRunning(deps, state.pid) : undefined;
   if (state && owner && "manager" in owner) {
     const { manager } = owner;

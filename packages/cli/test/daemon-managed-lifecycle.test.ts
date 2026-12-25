@@ -413,3 +413,81 @@ describe("a daemon launchd starts can't be signalled from this user for a moment
     expect(error.message).toBe(`The daemon systemd user unit openrig-daemon-abc.service started (pid ${first}) ended before it was ready. See ${LOG_FILE}.`);
   });
 });
+
+describe("the wait for the manager's daemon stays inside its budget, and follows a replacement through the manager's gap", () => {
+  const refusedNow = () => Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  type Fn = ReturnType<typeof vi.fn>;
+
+  it("port 0, a record that names its port late: the readiness wait gets what's left of the budget, not all of it again", async () => {
+    const w = world({ anyPort: "explicit" });
+    const original = (w.manager.start as Fn).getMockImplementation()!;
+    let record: string | undefined;
+    (w.manager.start as Fn).mockImplementation(async () => { await original(); record = w.files.get(STATE_FILE); w.files.delete(STATE_FILE); });
+    const t0 = Date.now();
+    let clock = t0;
+    vi.spyOn(Date, "now").mockImplementation(() => (clock += 500));
+    // daemon.json names the port only 29 s into a 30 s budget, and /healthz never answers.
+    const late = () => record !== undefined && clock - t0 >= 29_000;
+    const { exists, readFile } = w.deps;
+    w.deps.exists = (file) => (file === STATE_FILE ? late() : exists(file));
+    w.deps.readFile = (file) => (file === STATE_FILE ? (late() ? record! : null) : readFile(file));
+    w.deps.fetch = async () => { throw refusedNow(); };
+    const error = await startDaemon({ port: 0, host: "127.0.0.1", readinessWaitSeconds: 30 }, w.deps).catch((e: unknown) => e as ManagedStartError);
+    expect(error).toBeInstanceOf(ManagedStartError);
+    expect(error.message).toMatch(/isn't ready after 30s/);
+    // The budget and the reads around it, never the budget twice over.
+    expect(clock - t0).toBeLessThan(40_000);
+  });
+
+  it("the manager runs none for a moment before it starts the daemon again (launchd's throttle): the start waits through that gap and follows the new one", async () => {
+    const w = world();
+    const first = 7800, second = 7801;
+    let startedAt = 0;
+    let started = false;
+    const elapsed = () => Date.now() - startedAt;
+    // The first PID ends at 0.1 s, before it answers; the manager runs none until 0.7 s, then runs the second.
+    const running = (): number | null => (!started ? null : elapsed() < 100 ? first : elapsed() < 700 ? null : second);
+    (w.manager.start as Fn).mockImplementation(async () => { w.manager.calls.push("start"); started = true; startedAt = Date.now(); });
+    (w.manager.mainPid as Fn).mockImplementation(async () => running());
+    w.deps.isProcessAlive = (pid) => pid === running();
+    w.deps.processLiveness = (pid) => (pid === running() ? "alive" : "dead");
+    w.deps.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    w.deps.fetch = async () => {
+      const pid = running();
+      if (pid !== second) throw refusedNow();
+      w.files.set(STATE_FILE, JSON.stringify({ pid, port: 7433, host: "127.0.0.1", db: "/home/you/.openrig/openrig.sqlite", startedAt: new Date().toISOString() }));
+      return { ok: true, status: 200, json: async () => ({ pid, bind: { mode: "explicit", hosts: ["127.0.0.1"], tailscaleDetected: false } }) };
+    };
+    const started2 = await startDaemon({ port: 7433, readinessWaitSeconds: 10 }, w.deps);
+    expect(started2).toMatchObject({ pid: second, managedBy: "systemd user unit openrig-daemon-abc.service" });
+    expect(w.spawn).not.toHaveBeenCalled();
+  });
+
+  it("a daemon that answers, then ends while its record is awaited, with nothing after it: ended before it was ready, never a start that answers", async () => {
+    const w = world();
+    const original = (w.manager.start as Fn).getMockImplementation()!;
+    (w.manager.start as Fn).mockImplementation(async () => { await original(); w.files.delete(STATE_FILE); });
+    const fetch = w.deps.fetch;
+    let answered = false;
+    w.deps.fetch = async (url) => { const res = await fetch(url); answered = true; return res; };
+    w.deps.sleep = async () => { const pid = w.main(); if (answered && pid !== null) w.deps.kill(pid, "SIGKILL"); };
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => (clock += 1_000));
+    const error = await startDaemon({ port: 7433 }, w.deps).catch((e: unknown) => e as ManagedStartError);
+    expect(error).toBeInstanceOf(ManagedStartError);
+    expect(error.message).toMatch(/^The daemon systemd user unit openrig-daemon-abc\.service started \(pid \d+\) ended before it was ready\./);
+  });
+
+  it("restart, with OPENRIG_URL addressing another daemon than this home's record: nothing is restarted, as rig daemon stop refuses it", async () => {
+    const w = world({ managerRunning: true });
+    vi.stubEnv("OPENRIG_URL", "http://10.0.0.9:7433");
+    try {
+      const error = await restartDaemon({ port: 7433 }, w.deps).catch((e: unknown) => e as Error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toMatch(/^Not restarted: addressed http:\/\/10\.0\.0\.9:7433\/healthz does not match local PID \d+ at http:\/\/127\.0\.0\.1:7433\/healthz; nothing was restarted\.$/);
+      expect(w.manager.calls).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

@@ -215,3 +215,10 @@ it("--wait-for-kernel with an answer that has no kernel state: waits for the ker
   ]);
   expect(process.exitCode).toBeUndefined();
 });
+
+it.each([["--port", "7500"], ["--db", "other.sqlite"]])("a start that asks for another daemon (%s %s): today's answer, and the running daemon's team isn't asked to start", async (flag, value) => {
+  expect(await start(flag, value)).toEqual([]);
+  expect(errors).toContain(ALREADY_RUNNING());
+  expect(logs.filter((line) => /starting now/.test(line))).toEqual([]);
+  expect(process.exitCode).toBe(1);
+});

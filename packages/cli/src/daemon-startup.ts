@@ -564,8 +564,19 @@ export function compareToInstall(run: RegisteredRun, deps: Pick<StartupProbeDeps
   // WorkingDirectory, a user unit's default), not the directory this command runs in. This install's is already anchored
   // where `rig daemon startup on` runs.
   const resolveDb = (file: string, base: string) => (file.trim() === "" || file.trim() === ":memory:" ? file : path.resolve(base, file));
+  // The file each one opens, as the system resolves the path: a ".." after a symbolic link goes up from where the link
+  // points, which path.resolve (collapsing it first) doesn't follow. A file not there yet is its folder's, plus its name.
+  const opens = (file: string, base: string): string => {
+    const named = file.trim();
+    if (named === "" || named === ":memory:") return file;
+    const joined = path.isAbsolute(named) ? named : `${base}${path.sep}${named}`;
+    const real = deps.realpath(joined);
+    if (real !== joined) return real;
+    const folder = deps.realpath(path.dirname(joined));
+    return folder !== path.dirname(joined) ? path.join(folder, path.basename(joined)) : path.resolve(joined);
+  };
   if (db === undefined) unread.push("OPENRIG_DB");
-  else if (resolveDb(db, deps.userHome) !== resolveDb(install.db, process.cwd())) {
+  else if (opens(db, deps.userHome) !== opens(install.db, process.cwd())) {
     const opened = resolveDb(db, deps.userHome);
     differences.push(`database: it uses ${db}${opened !== db ? ` (${opened}, from the user's home, where the manager starts it)` : ""}; this home's db.path is ${install.db}`);
   }
@@ -641,7 +652,9 @@ async function readLaunchdLabel(deps: StartupProbeDeps, label: string): Promise<
       return { manager: "launchd", name: label, registered: true, file: print.path, startsAtLogin: "no", now, ...nowPid,
         reason: `it is loaded now${print.path ? ` from ${print.path}` : ""}, but no LaunchAgents folder holds its file, so launchd won't load it at the next login` };
     }
-    return { manager: "launchd", name: label, registered: false, startsAtLogin: "no" };
+    // No file in either LaunchAgents folder, so launchd doesn't load it at the next login, whatever print couldn't answer.
+    return { manager: "launchd", name: label, registered: false, startsAtLogin: "no",
+      ...(print.loaded === "unknown" ? { note: `${print.reason}, and no LaunchAgents folder holds ${label}.plist` } : {}) };
   }
   const loadNow = `launchctl bootstrap ${domain} ${shellWord(file)}`;
   // Not loaded: that it loads at the next login is said only once it's known to (the yes below); disabled, it doesn't.
@@ -982,7 +995,8 @@ export function realStartupProbeDeps(install: StartupInstall): StartupProbeDeps 
         return code === "ENOENT" || code === "ENOTDIR" ? "missing" : { failure: code ?? String(error) };
       }
     },
-    realpath: (file) => { try { return fs.realpathSync(file); } catch { return file; } },
+    // The system's realpath(3): fs.realpathSync resolves "." and ".." in the text before it follows any link.
+    realpath: (file) => { try { return fs.realpathSync.native(file); } catch { return file; } },
     readText: (file) => {
       try { return fs.readFileSync(file, "utf8"); }
       catch (error) {

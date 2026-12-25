@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ConfigStore } from "../config-store.js";
 import { formatDaemonHostForUrl } from "../client.js";
-import { currentStartupInstall, realDeps } from "./daemon.js";
+import { realDeps, startupInstallForRetirement } from "./daemon.js";
 import { getDefaultOpenRigPath, getPreferredOpenRigHome, readOpenRigEnv } from "../openrig-compat.js";
 import {
   DESTROY_CONFIRM_TOKEN,
@@ -79,7 +79,8 @@ function realDestroyDeps(): DestroyDeps {
     },
     // The registration `rig daemon startup on` made for this home, with `rig daemon startup off`'s own steps (no new daemon).
     retireStartup: async (stateRoot: string) => {
-      const install = await currentStartupInstall();
+      // A config that can't be read doesn't stop it: destroy goes on with compatibility defaults (resolveRuntimeConfig).
+      const install = await startupInstallForRetirement();
       if (install.home !== resolve(stateRoot)) return undefined;
       const { realStartupProbeDeps } = await import("../daemon-startup.js");
       const { realStartupFiles, retireStartupRegistration } = await import("../daemon-startup-control.js");

@@ -217,6 +217,18 @@ function words(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** After a stop that failed and a status that doesn't read running: whether the manager behind `registration` runs no
+ *  daemon now, by its own read (true), or what it runs. A stale daemon.json names the daemon that was stopped, and the
+ *  manager may already run another (a restart after a failure), so that record alone doesn't confirm the stop. */
+async function managerRunsNone(registration: StartupRegistration | undefined, probe: Pick<StartupProbeDeps, "exec" | "uid" | "userHome">): Promise<true | string> {
+  if (!registration?.registered) return true;
+  const manager = managerFor(registration, probe);
+  if (!manager) return `whether the ${kindOf(registration.manager ?? "launchd")} ${registration.name} runs a daemon now couldn't be read (this shell has no user id to ask launchd with)`;
+  const now = await manager.mainPid().catch((error: unknown) => ({ unknown: words(error) }));
+  if (now === null) return true;
+  return typeof now === "number" ? `the ${manager.describe} runs pid ${now} now` : `whether the ${manager.describe} runs a daemon now couldn't be read (${now.unknown})`;
+}
+
 /** The names left out of the recorded environment, by why. */
 function leftOutLines(leftOut: Array<{ name: string; why: string }>): string[] {
   const byWhy = new Map<string, string[]>();
@@ -323,8 +335,9 @@ export async function turnStartupOn(ctx: StartupControlDeps): Promise<boolean> {
       if (report.warning) ctx.err(`Warning: ${report.warning}`);
     } catch (error) {
       const after = await getDaemonStatus(ctx.lifecycle);
-      if (after.state === "running" || after.state === "unverified") {
-        ctx.err(`Nothing changed: the daemon that runs now didn't stop. ${words(error)}`);
+      const managerNow = after.state === "running" || after.state === "unverified" ? undefined : await managerRunsNone(before, probe);
+      if (managerNow !== true) {
+        ctx.err(`Nothing changed: the daemon that runs now didn't stop${managerNow ? ` (${managerNow})` : ""}. ${words(error)}`);
         return false;
       }
       ctx.err(`The daemon stopped, but its stop isn't confirmed clean: ${words(error)}`);
@@ -459,8 +472,9 @@ export async function turnStartupOff(ctx: StartupControlDeps): Promise<boolean> 
       if (report.warning) ctx.err(`Warning: ${report.warning}`);
     } catch (error) {
       const after = await getDaemonStatus(ctx.lifecycle);
-      if (after.state === "running" || after.state === "unverified") {
-        ctx.err(`Nothing changed: the daemon the manager runs didn't stop. ${words(error)}`);
+      const managerNow = after.state === "running" || after.state === "unverified" ? undefined : await managerRunsNone(owning, probe);
+      if (managerNow !== true) {
+        ctx.err(`Nothing changed: the daemon the manager runs didn't stop${managerNow ? ` (${managerNow})` : ""}. ${words(error)}`);
         return false;
       }
       ctx.err(`The daemon stopped, but its stop isn't confirmed clean: ${words(error)}`);
@@ -622,7 +636,7 @@ async function startAgain(ctx: StartupControlDeps, what: string, left?: StartupR
 
 /** What `rig destroy` did about this home's login registration: lines to print, and the exact commands that finish what it
  *  couldn't. */
-export interface StartupRetired { lines: string[]; remaining: string[] }
+export interface StartupRetired { lines: string[]; remaining: string[]; /** Files it couldn't remove. */ left?: string[] }
 
 /** For `rig destroy`, before it removes this home's state (and recreates its folder): unregisters this home's daemon from the
  *  OS manager with `off`'s own steps, starting nothing, and removes the private environment file, so no daemon starts for
@@ -632,13 +646,14 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
   const { probe, files } = input;
   const lines: string[] = [];
   const remaining: string[] = [];
+  const left: string[] = [];
   if (probe.platform !== "linux" && probe.platform !== "darwin") return { lines, remaining };
   const placed = renderStartupFile(probe.install, { platform: probe.platform, userHome: probe.userHome, uid: probe.uid, user: probe.user, xdgConfigHome: input.xdgConfigHome, homeExists: true });
   const kind = kindOf(placed.manager);
   const envFile = startupEnvironmentFile(probe.install.home);
   const remove = (file: string): boolean => {
     try { if (files.read(file) === null) return false; files.remove(file); return true; }
-    catch (error) { lines.push(`${file} couldn't be removed (${words(error)})`); remaining.push(`rm -f ${shellWord(file)}`); return false; }
+    catch (error) { lines.push(`${file} couldn't be removed (${words(error)})`); remaining.push(`rm -f ${shellWord(file)}`); left.push(file); return false; }
   };
   const stepsFor = (name: string) => placed.manager === "systemd"
     ? [`systemctl --user disable ${name}`, "systemctl --user daemon-reload"]
@@ -653,7 +668,7 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
     if (!ours && !earlier && !fileThere && (registration.startsAtLogin !== "unknown" || registration.homeUnknown)) {
       if (remove(envFile)) lines.push(`Removed ${envFile}.`);
       if (registration.homeUnknown) lines.push(homeUnknownWords(registration, probe));
-      return { lines, remaining };
+      return { lines, remaining, ...(left.length ? { left } : {}) };
     }
     const unreachable = await managerUnreachable(probe);
     if (unreachable) {
@@ -663,7 +678,7 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
       lines.push(`The ${kind} ${placed.name} that starts this home's daemon couldn't be unregistered: ${unreachable}.${removedUnit || removedEnv ? ` Removed ${[removedUnit && placed.path, removedEnv && envFile].filter(Boolean).join(" and ")}, so it doesn't start a daemon at the next login.` : ""} Finish from a login of this user with the commands below.`);
       remaining.push(...managerSteps);
       if (earlier) remaining.push(earlier.manager === "systemd" ? `systemctl --user disable --now ${earlier.name}` : `launchctl bootout gui/${probe.uid ?? "$(id -u)"}/${earlier.name}`);
-      return { lines, remaining };
+      return { lines, remaining, ...(left.length ? { left } : {}) };
     }
     try {
       await unregister({ probe, files, out: (line) => lines.push(line) }, placed, envFile, ours || registration.startsAtLogin === "unknown", earlier);
@@ -686,5 +701,5 @@ export async function retireStartupRegistration(input: { probe: StartupProbeDeps
     remove(envFile);
     remaining.push(...managerSteps, `rm -f ${shellWord(placed.path)}`);
   }
-  return { lines, remaining };
+  return { lines, remaining, ...(left.length ? { left } : {}) };
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Command } from "commander";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import {
@@ -13,6 +13,9 @@ import {
   type DestroyDeps,
 } from "../src/destroy-helpers.js";
 import { destroyCommand } from "../src/commands/destroy.js";
+import { startupInstallForRetirement } from "../src/commands/daemon.js";
+import { OPENRIG_DIR } from "../src/daemon-lifecycle.js";
+import type { StartupInstall } from "../src/daemon-startup.js";
 import { readRecordedTmuxServerArgs } from "../src/tmux-attachment.js";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
@@ -547,5 +550,42 @@ describe("destroy command", () => {
     expect(exitCode).toBeUndefined();
     expect(logs.join("\n")).toContain("DESTROY PLAN");
     expect(logs.join("\n")).toContain("bad config json");
+  });
+});
+
+describe("a private file the retirement couldn't remove is named where it is once the state has gone", () => {
+  const env = "/home/you/.openrig/daemon-startup.env";
+  const plan = (backup: boolean) => ({
+    scope: "state" as const, backup, stateRoot: "/home/you/.openrig", daemonHost: "127.0.0.1", daemonPort: 7433, managedTmuxSessions: [],
+    targets: [{ path: "/home/you/.openrig", kind: "state_root" as const, ...(backup ? { backupPath: "/home/you/.openrig.backup" } : {}) }], warnings: [],
+  });
+  const retired = () => vi.fn(async () => ({ lines: [`${env} couldn't be removed (EACCES: permission denied)`], remaining: [`rm -f ${env}`], left: [env] }));
+
+  it("with --backup: it went into the backup, and the command that removes it names it there", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: retired() });
+    const result = await executeDestroy(plan(true), deps);
+    expect(result.startup).toEqual({
+      lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} went into the backup with the rest, at /home/you/.openrig.backup/daemon-startup.env: it can hold secrets, so remove it there.`],
+      remaining: ["rm -f /home/you/.openrig.backup/daemon-startup.env"],
+    });
+  });
+
+  it("without --backup: it was removed with the rest, and no command is left for it", async () => {
+    const deps = makeDestroyDeps({ exists: vi.fn(() => true), retireStartup: retired() });
+    const result = await executeDestroy(plan(false), deps);
+    expect(result.startup).toEqual({ lines: [`${env} couldn't be removed (EACCES: permission denied)`, `${env} was removed with the rest.`], remaining: [] });
+  });
+});
+
+describe("retiring the registration needs only the home: a config that can't be read doesn't keep it", () => {
+  it("a malformed config.json: this home's own install, with the defaults", async () => {
+    const install = await startupInstallForRetirement(async () => { throw new Error("Config file at /home/you/.openrig/config.json is malformed. Fix the JSON or reset with: rig config reset"); });
+    expect(install.home).toBe(resolve(OPENRIG_DIR));
+    expect(install.port).toBe("7433");
+  });
+
+  it("a config that reads: the install it gives", async () => {
+    const given = { home: "/home/you/.openrig" } as unknown as StartupInstall;
+    expect(await startupInstallForRetirement(async () => given)).toBe(given);
   });
 });

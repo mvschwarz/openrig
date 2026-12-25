@@ -20,6 +20,7 @@ import {
   startupEnvironmentFile,
   readExecStart,
   readStartupRegistration,
+  realStartupProbeDeps,
   renderLaunchdPlist,
   renderStartupFile,
   renderSystemdUnit,
@@ -38,6 +39,8 @@ import { daemonCommand } from "../src/commands/daemon.js";
 const MAC_HOME = "/Users/you";
 const LINUX_HOME = "/home/you";
 const ok = (stdout: string, code = 0, stderr = ""): ProbeRun => ({ code, stdout, stderr });
+/** Text for a RegExp, every metacharacter escaped. */
+const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function install(userHome: string, over: Partial<StartupInstall> = {}): StartupInstall {
   const home = path.join(userHome, ".openrig");
@@ -384,7 +387,7 @@ describe("rig daemon status on Linux: the systemd user unit for this home", () =
       const exec = scripted({ [`systemctl --user is-enabled ${UNIT}`]: answer, [`systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]: answer });
       const reg = await readStartupRegistration(probeDeps("linux", exec));
       expect(reg, JSON.stringify(answer)).toMatchObject({ registered: false, startsAtLogin: "no" });
-      expect(startupStatusLines(reg)[0]).toMatch(new RegExp(`^Starts at login: no \\(no systemd user unit for this home; systemctl --user is-enabled.+, and ${UNIT_FILE.replace(/[.]/g, "\\.")} isn't there\\)\\. Turn it on with: rig daemon startup on$`));
+      expect(startupStatusLines(reg)[0]).toMatch(new RegExp(`^Starts at login: no \\(no systemd user unit for this home; systemctl --user is-enabled.+, and ${literally(UNIT_FILE)} isn't there\\)\\. Turn it on with: rig daemon startup on$`));
       expect(exec.calls).toEqual([`systemctl --user is-enabled ${UNIT}`, `systemctl --user is-enabled ${EARLIER_STARTUP_NAMES.unit}`]);
     }
     // XDG_CONFIG_HOME moves the folder, as it moves where on writes the unit.
@@ -1206,5 +1209,55 @@ describe("a launchd agent that isn't loaded says it loads at the next login only
       }), { [AGENT_FILE]: "present" }));
       expect(reg, JSON.stringify(extra)).toMatchObject({ startsAtLogin: "no", now: "not loaded now", turnOn: `launchctl enable gui/501/${LABEL}` });
     }
+  });
+});
+
+describe("the database a registration opens, as the system resolves its path", () => {
+  const here = startupInstall({ daemonEnv: buildDaemonEnv({ PATH: "/usr/bin:/bin" }, { port: 7433, db: "/project/db.sqlite" }), node: "/usr/bin/node", entry: "/usr/lib/openrig/daemon/dist/index.js", home: "/home/you/.openrig" });
+  const compare = (db: string, realpath: (file: string) => string) => compareToInstall({ program: here.node, entry: here.entry, env: new Map([["OPENRIG_HOME", here.home], ["OPENRIG_DB", db]]) },
+    { realpath, userHome: "/home/you", install: here });
+
+  it("a '..' after a symbolic link goes up from where the link points: another file, so no match", () => {
+    // /project/link points to /other/child, so /project/link/../db.sqlite opens /other/db.sqlite.
+    const real: Record<string, string> = { "/project/link/../db.sqlite": "/other/db.sqlite", "/project/db.sqlite": "/project/db.sqlite" };
+    const realpath = (file: string) => real[file] ?? file;
+    expect(compare("/project/link/../db.sqlite", realpath)).toEqual({ verdict: "no", differences: ["database: it uses /project/link/../db.sqlite (/project/db.sqlite, from the user's home, where the manager starts it); this home's db.path is /project/db.sqlite"] });
+    expect(compare("/project/db.sqlite", realpath)).toEqual({ verdict: "yes", differences: [] });
+  });
+
+  it("a database not created yet is compared by its folder, as the system resolves that", () => {
+    const real: Record<string, string> = { "/project/link/..": "/other", "/project": "/project" };
+    const realpath = (file: string) => real[file] ?? file;
+    const fresh = startupInstall({ daemonEnv: buildDaemonEnv({ PATH: "/usr/bin:/bin" }, { port: 7433, db: "/project/new.sqlite" }), node: "/usr/bin/node", entry: "/usr/lib/openrig/daemon/dist/index.js", home: "/home/you/.openrig" });
+    const run = (db: string) => compareToInstall({ program: fresh.node, entry: fresh.entry, env: new Map([["OPENRIG_HOME", fresh.home], ["OPENRIG_DB", db]]) }, { realpath, userHome: "/home/you", install: fresh });
+    expect(run("/project/link/../new.sqlite").verdict).toBe("no");
+    expect(run("/project/new.sqlite")).toEqual({ verdict: "yes", differences: [] });
+  });
+
+  it.skipIf(process.platform === "win32")("the probe's own realpath follows the link before its '..', as the system opens the path", () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "startup-db-")));
+    try {
+      fs.mkdirSync(path.join(dir, "other", "child"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "project"));
+      fs.symlinkSync(path.join(dir, "other", "child"), path.join(dir, "project", "link"));
+      fs.writeFileSync(path.join(dir, "other", "db.sqlite"), "other");
+      fs.writeFileSync(path.join(dir, "db.sqlite"), "project");
+      const linked = `${path.join(dir, "project", "link")}${path.sep}..${path.sep}db.sqlite`;
+      expect(realStartupProbeDeps(here).realpath(linked)).toBe(path.join(dir, "other", "db.sqlite"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("launchd, when launchctl print can't answer and no LaunchAgents folder holds the agent's file", () => {
+  it("no, since launchd loads an agent at login only from one of those folders, and status says why", async () => {
+    const exec = scripted({
+      [`launchctl print gui/501/${LABEL}`]: ok("", 125, "Domain does not support specified action\n"),
+      [`launchctl print gui/501/${EARLIER_STARTUP_NAMES.label}`]: notLoaded(EARLIER_STARTUP_NAMES.label),
+    });
+    const reg = await readStartupRegistration(probeDeps("darwin", exec));
+    expect(reg).toMatchObject({ registered: false, startsAtLogin: "no" });
+    expect(startupStatusLines(reg)[0]).toMatch(new RegExp(`^Starts at login: no \\(no launchd agent for this home; launchctl print.+Domain does not support specified action.*, and no LaunchAgents folder holds ${literally(LABEL)}\\.plist\\)\\. Turn it on with: rig daemon startup on$`));
   });
 });

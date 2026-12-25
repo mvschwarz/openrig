@@ -252,6 +252,17 @@ export async function currentStartupInstall(): Promise<StartupInstall> {
   return startupInstall({ daemonEnv, node: process.execPath, entry: path.join(getDaemonPath(), "dist/index.js"), home: OPENRIG_DIR });
 }
 
+/** For `rig destroy`, which retires this home's registration before its state goes: the install `currentStartupInstall`
+ *  gives, or, when this home's config can't be read (a malformed config.json), one from the home alone. The unit's or
+ *  agent's name and both files it writes come from the home, so retiring them doesn't need the config. */
+export async function startupInstallForRetirement(read: () => Promise<StartupInstall> = currentStartupInstall): Promise<StartupInstall> {
+  try { return await read(); }
+  catch {
+    const { startupInstall } = await import("../daemon-startup.js");
+    return startupInstall({ daemonEnv: {}, node: process.execPath, entry: path.join(getDaemonPath(), "dist/index.js"), home: OPENRIG_DIR });
+  }
+}
+
 function currentUser(): string | undefined {
   try { return os.userInfo().username; } catch { return process.env["USER"]; }
 }
@@ -495,8 +506,10 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           );
         } catch (error) {
           // This daemon is already running. If its team couldn't start because no coding agent was signed in when it
-          // started, start the team now, with no stop; otherwise this fails on "already running" as before.
-          if (!(error instanceof DaemonAlreadyRunningError) || skipKernel) throw error;
+          // started, start the team now, with no stop; otherwise this fails on "already running" as before. A start that
+          // asks for another daemon (a flag the manager can't carry: another port, host or database) isn't asking about
+          // that one, so it fails as before too.
+          if (!(error instanceof DaemonAlreadyRunningError) || skipKernel || byHandFlags.length) throw error;
           const { running } = error;
           // --wait-for-kernel also waits out another start or setup holding the request off, up to the same timeout.
           const kernelStart = await startKernelOnRunningDaemon(`http://${formatDaemonHostForUrl(running.host ?? "127.0.0.1")}:${running.port}`,

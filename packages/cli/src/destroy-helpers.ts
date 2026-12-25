@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { exactSessionTarget } from "./tmux-attachment.js";
 import Database from "better-sqlite3";
+import { join, relative } from "node:path";
+import { shellWord } from "./cross-host-executor.js";
 
 export const DESTROY_CONFIRM_TOKEN = "destroy-openrig-state";
 
@@ -44,7 +46,7 @@ export interface DestroyResult {
   warnings: string[];
   /** What happened to this home's start-at-login registration (`rig daemon startup on`), when there was one to retire: what
    *  was done, and the exact commands that finish what couldn't be. */
-  startup?: { lines: string[]; remaining: string[] };
+  startup?: { lines: string[]; remaining: string[]; left?: string[] };
 }
 
 export interface ListenerInspection {
@@ -59,7 +61,7 @@ export interface DestroyDeps {
   /** Unregisters this home's daemon from the OS manager and removes its private environment file, so nothing starts a
    *  daemon for the destroyed home at the next login (the unit or agent lives outside the state root, which destroy
    *  recreates). Undefined when the state root isn't the home a registration is for. Absent: nothing to retire. */
-  retireStartup?: (stateRoot: string) => Promise<{ lines: string[]; remaining: string[] } | undefined>;
+  retireStartup?: (stateRoot: string) => Promise<{ lines: string[]; remaining: string[]; left?: string[] } | undefined>;
   inspectListener: (host: string, port: number) => Promise<ListenerInspection>;
   findListeningPid: (port: number) => number | null;
   killProcess: (pid: number) => void;
@@ -269,13 +271,31 @@ export async function executeDestroy(plan: DestroyPlan, deps: DestroyDeps): Prom
     }
   }
 
+  const moved: Array<{ from: string; to?: string }> = [];
   for (const target of plan.targets) {
     if (!deps.exists(target.path)) continue;
     if (plan.backup && target.backupPath) {
       deps.renamePath(target.path, target.backupPath);
       backupPaths.push(target.backupPath);
+      moved.push({ from: target.path, to: target.backupPath });
     } else {
       deps.removePath(target.path);
+      moved.push({ from: target.path });
+    }
+  }
+  // A file retirement couldn't remove (the private environment file) that was in what moved: in the backup now, so the
+  // command that removes it names it there; or gone with what was removed.
+  for (const file of startup?.left ?? []) {
+    const went = moved.find((target) => file !== target.from && isWithinPath(file, target.from));
+    if (!went || !startup) continue;
+    const command = `rm -f ${shellWord(file)}`;
+    if (went.to) {
+      const now = join(went.to, relative(went.from, file));
+      startup.remaining = startup.remaining.map((line) => (line === command ? `rm -f ${shellWord(now)}` : line));
+      startup.lines.push(`${file} went into the backup with the rest, at ${now}: it can hold secrets, so remove it there.`);
+    } else {
+      startup.remaining = startup.remaining.filter((line) => line !== command);
+      startup.lines.push(`${file} was removed with the rest.`);
     }
   }
 
@@ -293,7 +313,7 @@ export async function executeDestroy(plan: DestroyPlan, deps: DestroyDeps): Prom
     tmuxKilled,
     tmuxMissing,
     warnings,
-    ...(startup && (startup.lines.length || startup.remaining.length) ? { startup } : {}),
+    ...(startup && (startup.lines.length || startup.remaining.length) ? { startup: { lines: startup.lines, remaining: startup.remaining } } : {}),
   };
 }
 

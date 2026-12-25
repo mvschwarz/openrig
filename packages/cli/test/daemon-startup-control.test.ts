@@ -27,6 +27,7 @@ import {
   type StartupRegistration,
 } from "../src/daemon-startup.js";
 import { buildDaemonEnv, startDaemon, STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
+import * as lifecycleModule from "../src/daemon-lifecycle.js";
 import { DAEMON_SUPERVISOR_ENV } from "@openrig/daemon/daemon-shutdown";
 
 afterEach(() => vi.restoreAllMocks());
@@ -875,3 +876,55 @@ describe("rig daemon start on a home with no login registration, on systemd 252 
 async function stopForDestroy(world: ReturnType<typeof linuxWorld>): Promise<void> {
   await world.ctx.lifecycle.daemonManager!().then(async (lookup) => { if ("manager" in lookup && lookup.manager) await lookup.manager.stop(); });
 }
+
+describe("a stop that fails while the manager may already run another daemon: the manager's own read decides, not a stale record", () => {
+  /** The stop fails after the daemon it stopped (the unit's) is gone, leaving its daemon.json, as an unclean stop does; the
+   *  manager's next MainPID read gives `after` (0: none). */
+  const failedStop = (world: ReturnType<typeof linuxWorld>, after: number) => vi.spyOn(lifecycleModule, "stopDaemon").mockImplementation(async (deps) => {
+    const record = deps.readFile(STATE_FILE);
+    deps.kill(world.pid(), "SIGTERM");
+    if (record) deps.writeFile(STATE_FILE, record);
+    world.answer(`systemctl --user show ${world.unit} -p MainPID -p ActiveState`, ok(`MainPID=${after}\nActiveState=${after ? "active" : "inactive"}\n`));
+    throw new Error("its shutdown receipt names no clean stop");
+  });
+
+  it("off: the manager runs another daemon after the failed stop: nothing is removed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    world.out.length = 0;
+    world.err.length = 0;
+    failedStop(world, 6100);
+    expect(await turnStartupOff(world.ctx)).toBe(false);
+    expect(world.err).toEqual([`Nothing changed: the daemon the manager runs didn't stop (the systemd user unit ${world.unit} runs pid 6100 now). its shutdown receipt names no clean stop`]);
+    expect(world.files.has(world.unitPath)).toBe(true);
+    expect(world.files.has(world.envFile)).toBe(true);
+  });
+
+  it("off: the manager runs none after the failed stop: it goes on, as before", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    world.out.length = 0;
+    world.err.length = 0;
+    failedStop(world, 0);
+    await turnStartupOff(world.ctx);
+    expect(world.err[0]).toBe("The daemon stopped, but its stop isn't confirmed clean: its shutdown receipt names no clean stop");
+    expect(world.out.some((line) => line.startsWith("Off: "))).toBe(true);
+    expect(world.files.has(world.unitPath)).toBe(false);
+  });
+
+  it("on again, with the manager running another daemon after the failed stop: nothing is written", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const world = linuxWorld();
+    await turnStartupOn(world.ctx);
+    // The private file is gone, so on writes the files again and restarts the daemon through the manager.
+    world.files.delete(world.envFile);
+    world.out.length = 0;
+    world.err.length = 0;
+    failedStop(world, 6100);
+    expect(await turnStartupOn(world.ctx)).toBe(false);
+    expect(world.err).toEqual([`Nothing changed: the daemon that runs now didn't stop (the systemd user unit ${world.unit} runs pid 6100 now). its shutdown receipt names no clean stop`]);
+    expect(world.files.has(world.envFile)).toBe(false);
+  });
+});
