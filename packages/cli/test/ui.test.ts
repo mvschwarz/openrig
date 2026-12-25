@@ -526,6 +526,15 @@ describe("rig ui disable-extension", () => {
     });
 
 
+    it("an app copied but not enabled is 'partial' under --json, never 'refused', with the daemon's code and words", async () => {
+      const words = "The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.";
+      await withDaemon({ status: 409, body: { error: "app_partly_added", message: words } }, async port => {
+        const json = (await runIn(port, [nodePath.resolve("/abs/releases"), "--json"])).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        expect(json).toContainEqual({ state: "partial", status: 409, error: "app_partly_added", message: words });
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
     it("an installer stopped partway is never 'refused' under --json: it says unknown, with the daemon's code and words", async () => {
       const words = "The installer was stopped after 120 seconds before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.";
       await withDaemon({ status: 500, body: { error: "installer_stopped", message: words } }, async port => {

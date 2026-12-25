@@ -262,8 +262,9 @@ export function uiCommand(depsOverride?: UiDeps): Command {
         const message = error instanceof Error ? error.message : String(error);
         const { status, code } = (error ?? {}) as { status?: number; code?: string };
         // --json: a refusal is JSON on stdout too, so an agent that asked for JSON always gets an answer it can parse. Only the daemon's refusals
-        // say "refused" (nothing was added); any other failure, an installer stopped partway included, says "unknown".
-        if (options.json) console.log(JSON.stringify({ state: code && INSTALL_REFUSALS.has(code) ? "refused" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
+        // say "refused" (nothing was added); an app copied but not enabled says "partial"; any other failure, a stopped installer included, "unknown".
+        // An app copied but not enabled says "partial": its files are in the Studio.
+        if (options.json) console.log(JSON.stringify({ state: code && INSTALL_REFUSALS.has(code) ? "refused" : code === "app_partly_added" ? "partial" : "unknown", ...(status ? { status } : {}), ...(code ? { error: code } : {}), message }));
         else console.error(message);
         process.exitCode = 1;
       }

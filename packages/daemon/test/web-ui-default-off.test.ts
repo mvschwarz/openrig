@@ -167,6 +167,11 @@ describe("web UI default off (ui.enabled)", () => {
     const stopped = await post();
     expect(stopped.status).toBe(500);
     expect(await stopped.json()).toEqual({ error: "installer_stopped", message: "The installer was stopped after 120 seconds before it finished." });
+    // Copied but not enabled: its own code, never a refusal (the files are in the Studio).
+    deps.installStudioApp = async () => { throw Object.assign(new Error("The app was installed but could not be enabled."), { name: "StudioAppPartial" }); };
+    const partial = await post();
+    expect(partial.status).toBe(409);
+    expect(await partial.json()).toEqual({ error: "app_partly_added", message: "The app was installed but could not be enabled." });
   });
 
   it("reports the owned Studio startup state while Core remains healthy", async () => {

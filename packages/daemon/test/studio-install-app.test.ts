@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { installStudioApp, studioInstallerPath, StudioAppRefused, StudioAppStopped, type RunInstaller } from "../src/domain/studio-install-app.js";
+import { installStudioApp, installerOutcome, studioInstallerPath, StudioAppRefused, StudioAppStopped, StudioAppPartial, type RunInstaller } from "../src/domain/studio-install-app.js";
 
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); });
@@ -109,11 +109,32 @@ describe("installStudioApp", () => {
     expect((await installStudioApp({ workspace, source, run: report(["releases-old: surface entry missing (x)"]), sleep: noSleep })).state).toBe("active");
   });
 
-  it("an enable that fails after the copy names --replace, not the installer's own flags", async () => {
+  it("an enable that fails after the copy is a partial add, never a refusal, and names --replace, not the installer's own flags", async () => {
     const workspace = studio(), source = appFolder({ id: "releases" });
     const run: RunInstaller = async () => ({ code: 1, stdout: "", stderr: "\nThe app was installed but could not be enabled. Resolve the settings error, then retry the same command with --force --enable.\n" });
     const error = await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(e => e);
+    // The files are in the Studio, so "refused" (nothing added) would be wrong.
+    expect(error).toBeInstanceOf(StudioAppPartial);
+    expect(error).not.toBeInstanceOf(StudioAppRefused);
     expect(error.message).toBe("The app was installed but could not be enabled. Resolve the settings error, then add it again with --replace.");
+  });
+
+  it("the installer's own outcome: a time-limit kill, a signal, or output past the buffer is a stop, never an exit code that reads as refused", () => {
+    expect(installerOutcome(null, "ok", "")).toEqual({ code: 0, stdout: "ok", stderr: "" });
+    expect(installerOutcome(Object.assign(new Error("exit"), { code: 2 }), "", "no")).toEqual({ code: 2, stdout: "", stderr: "no" });
+    expect(installerOutcome(Object.assign(new Error("t"), { killed: true, signal: "SIGTERM" }), "", "").stopped).toBe("timeout");
+    expect(installerOutcome(Object.assign(new Error("s"), { killed: false, signal: "SIGKILL" }), "", "").stopped).toBe("signal");
+    // Output past maxBuffer kills it without `killed` or `signal`; its diagnostic stays in the output.
+    const big = installerOutcome(Object.assign(new Error("stdout maxBuffer length exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), "lots", "");
+    expect([big.stopped, big.stdout]).toEqual(["output", "lots"]);
+  });
+
+  it("an installer stopped by too much output says so, as a stop", async () => {
+    const workspace = studio(), source = appFolder({ id: "releases" });
+    const run: RunInstaller = async () => ({ code: 1, stdout: "copying\n", stderr: "", stopped: "output" });
+    const e = await installStudioApp({ workspace, source, run, sleep: noSleep }).catch((x) => x);
+    expect(e).toBeInstanceOf(StudioAppStopped);
+    expect(e.message).toMatch(/^The installer was stopped because its output passed 4 MB before it finished, so the app may be partly added\./);
   });
 
   it("an installer stopped partway (its time limit, or a signal) is no refusal: the app may be partly added, and the words say what to do", async () => {
@@ -131,16 +152,20 @@ describe("installStudioApp", () => {
     const workspace = studio(), source = appFolder({ id: "releases" });
     const before = { a: process.env.OPENRIG_AUTH_BEARER_TOKEN, t: process.env.OPENRIG_TERMINAL_BEARER_TOKEN };
     process.env.OPENRIG_AUTH_BEARER_TOKEN = "synthetic-operator"; process.env.OPENRIG_TERMINAL_BEARER_TOKEN = "synthetic-terminal";
+    // Windows reads env names without case, so a lower-case copy is the same token there: it stays out too (the PR's review round).
+    process.env.openrig_auth_bearer_token = "synthetic-operator-lower";
     try {
       let seen: NodeJS.ProcessEnv = {};
       const run: RunInstaller = async (_i, _a, env) => { seen = env; return { code: 2, stdout: "", stderr: "no\n" }; };
       await installStudioApp({ workspace, source, run, sleep: noSleep }).catch(() => {});
       expect(seen.OPENRIG_AUTH_BEARER_TOKEN).toBeUndefined();
       expect(seen.OPENRIG_TERMINAL_BEARER_TOKEN).toBeUndefined();
+      expect(Object.keys(seen).filter((k) => /bearer_token/i.test(k))).toEqual([]);
       expect(seen.OPENRIG_STUDIO_DIR).toBe(workspace);
     } finally {
       if (before.a === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN; else process.env.OPENRIG_AUTH_BEARER_TOKEN = before.a;
       if (before.t === undefined) delete process.env.OPENRIG_TERMINAL_BEARER_TOKEN; else process.env.OPENRIG_TERMINAL_BEARER_TOKEN = before.t;
+      delete process.env.openrig_auth_bearer_token;
     }
   });
 

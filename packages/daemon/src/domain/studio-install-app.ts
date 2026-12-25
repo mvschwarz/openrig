@@ -29,18 +29,30 @@ export class StudioAppStopped extends Error {
   constructor(message: string, readonly output: string) { super(message); this.name = "StudioAppStopped"; }
 }
 
+/** The installer copied the app but couldn't enable it: the files are in the Studio, so this isn't a refusal (nothing added) either. */
+export class StudioAppPartial extends Error {
+  constructor(message: string, readonly output: string) { super(message); this.name = "StudioAppPartial"; }
+}
+
 export const INSTALLER_LIMIT_MS = 120_000;
-export type RunInstaller = (installer: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ code: number; stdout: string; stderr: string; stopped?: "timeout" | "signal" }>;
+const INSTALLER_OUTPUT_MAX = 4 * 1024 * 1024;
+type Outcome = { code: number; stdout: string; stderr: string; stopped?: "timeout" | "signal" | "output" };
+export type RunInstaller = (installer: string, args: string[], env: NodeJS.ProcessEnv) => Promise<Outcome>;
+
+/** execFile's callback as an outcome. A run stopped from outside gives no exit code of its own, so it's never read as a refusal: the time
+ *  limit's kill, another signal, or output past maxBuffer (which kills it without `killed` or `signal`). */
+export function installerOutcome(error: unknown, stdout: unknown, stderr: unknown): Outcome {
+  const e = error as (NodeJS.ErrnoException & { code?: unknown; killed?: boolean; signal?: string | null }) | null;
+  const code = e ? (typeof e.code === "number" ? Number(e.code) : 1) : 0;
+  const stopped = !e ? undefined : e.killed ? "timeout" as const : e.signal ? "signal" as const : e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output" as const : undefined;
+  return { code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), ...(stopped ? { stopped } : {}) };
+}
 
 const runNode: RunInstaller = (installer, args, env) => new Promise((resolve) => {
-  execFile(process.execPath, [installer, ...args], { env, timeout: INSTALLER_LIMIT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-    const e = error as (NodeJS.ErrnoException & { code?: unknown; killed?: boolean; signal?: string | null }) | null;
-    const code = e ? (typeof e.code === "number" ? Number(e.code) : 1) : 0;
-    // A run stopped from outside (the time limit kills it; or another signal) is no refusal: it gives no exit code of its own.
-    const stopped = e && (e.killed || e.signal) ? (e.killed ? "timeout" as const : "signal" as const) : undefined;
-    resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), ...(stopped ? { stopped } : {}) });
-  });
+  execFile(process.execPath, [installer, ...args], { env, timeout: INSTALLER_LIMIT_MS, maxBuffer: INSTALLER_OUTPUT_MAX }, (error, stdout, stderr) => resolve(installerOutcome(error, stdout, stderr)));
 });
+/** The daemon's own bearer tokens, by name without case (Windows reads env names that way). */
+const DAEMON_TOKENS = new Set(["OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_TERMINAL_BEARER_TOKEN"]);
 
 const readJson = (file: string): any => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
 const sleepFor = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -66,15 +78,22 @@ export async function installStudioApp(opts: {
   const installer = studioInstallerPath(workspace);
   if (!fs.existsSync(installer)) throw new Error(`This Studio has no SDK installer at ${installer}; update Core so its Studio release includes one.`);
   const args = [source, "--enable", ...(provider ? ["--provider", provider] : []), ...(opts.replace ? ["--force"] : [])];
-  // The daemon's own bearer tokens stay out of the installer's environment, as Core keeps them out of the SDK's preparation and runtime.
-  const { OPENRIG_AUTH_BEARER_TOKEN: _auth, OPENRIG_TERMINAL_BEARER_TOKEN: _terminal, ...env } = process.env;
+  // The daemon's own bearer tokens stay out of the installer's environment, as Core keeps them out of the SDK's preparation and runtime;
+  // matched without case, so a lower-case copy on Windows (the same variable there) stays out too.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !DAEMON_TOKENS.has(k.toUpperCase())));
   const r = await run(installer, args, { ...env, OPENRIG_STUDIO_DIR: workspace });
   const output = `${r.stdout}${r.stderr}`.trim();
-  if (r.stopped) throw new StudioAppStopped(`The installer was stopped ${r.stopped === "timeout" ? `after ${INSTALLER_LIMIT_MS / 1000} seconds` : "by a signal"} before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.`, output);
-  // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
-  if (r.code !== 0) throw new StudioAppRefused(((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
-    .replace("Use --force to replace it.", "Add it again with --replace to replace it.")
-    .replace("retry the same command with --force --enable.", "add it again with --replace."), output);
+  const why = { timeout: `after ${INSTALLER_LIMIT_MS / 1000} seconds`, signal: "by a signal", output: `because its output passed ${INSTALLER_OUTPUT_MAX / 1024 / 1024} MB` } as const;
+  if (r.stopped) throw new StudioAppStopped(`The installer was stopped ${why[r.stopped]} before it finished, so the app may be partly added. Check Studio's Apps, then add it again with --replace.`, output);
+  if (r.code !== 0) {
+    // The installer's words, except its own flag: here, replacing an app already in the Studio is --replace (replace: true).
+    const words = ((r.stderr || r.stdout).trim() || `The installer stopped (exit ${r.code}).`)
+      .replace("Use --force to replace it.", "Add it again with --replace to replace it.")
+      .replace("retry the same command with --force --enable.", "add it again with --replace.");
+    // Copied, then not enabled (the SDK's own words for it): the files are in the Studio, so it's a partial add, never a refusal.
+    if (/was installed but could not be enabled/.test(words)) throw new StudioAppPartial(words, output);
+    throw new StudioAppRefused(words, output);
+  }
   // The installer's last write is the registration record with a fresh marker; the runtime reports on that marker.
   const record = readJson(path.join(workspace, ".studio-release", "extensions.json"));
   const marker = typeof record?.marker === "string" ? record.marker : null;

@@ -988,6 +988,8 @@ export function createApp(deps: AppDeps): Hono {
         if ((error as Error)?.name === "StudioAppRefused") return c.json({ error: "app_refused", message: (error as Error).message }, 422);
         // Stopped partway (domain StudioAppStopped): not a refusal, since the app may be partly added.
         if ((error as Error)?.name === "StudioAppStopped") return c.json({ error: "installer_stopped", message: (error as Error).message }, 500);
+        // Copied but not enabled (domain StudioAppPartial): the files are in the Studio, so not a refusal either.
+        if ((error as Error)?.name === "StudioAppPartial") return c.json({ error: "app_partly_added", message: (error as Error).message }, 409);
         return c.json({ error: "studio_app_install_failed", message: error instanceof Error ? error.message : String(error) }, 500);
       }
     });
