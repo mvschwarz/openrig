@@ -4920,10 +4920,12 @@ export class SessionTransport {
       // A dialog drawn after the readiness check, while this message was being typed, can take the Enter as its answer:
       // Claude Code 2.1.316 draws a permission prompt in place of the input box and accepts its highlighted Yes. A seat
       // mid-turn can start a tool and show its permission dialog at any moment, so unless the check read the seat idle, the
-      // screen is read once more just before the Enter, with the readiness check's own dialog reader. A dialog there
-      // withholds it, unless Claude's own input box is still drawn under it holding this text (2.1.356 keeps the box and
-      // queues the message). A deliberate answer (--dangerously-interact) has its own check above.
-      if (!promptOverride && (checkedActivity ?? waitEvidence.activity)?.state !== "idle") {
+      // screen is read once more just before the Enter, with the readiness check's own dialog reader. A seat read idle only
+      // on Claude's own report (#1641) is read again too: its screen showed nothing OpenRig recognises, as an unknown one's
+      // does. A dialog there withholds it, unless Claude's own input box is still drawn under it holding this text (2.1.356
+      // keeps the box and queues the message). A deliberate answer (--dangerously-interact) has its own check above.
+      const checked = checkedActivity ?? waitEvidence.activity;
+      if (!promptOverride && (checked?.state !== "idle" || checked?.reason === "self_report_idle")) {
         const dialog = await this.dialogOnScreen({ sessionName, runtime, attachmentType: sessionMeta.attachmentType, binding: observed?.binding, text,
           ...(boxBefore ? { screen: boxBefore.pane } : {}) });
         // As after the prompt-override read above: a binding that changed during this read means it wasn't of the pane the
@@ -4935,6 +4937,8 @@ export class SessionTransport {
             ...(waitMode ? waitEvidence : {}), activity: dialog,
             error: `Text was pasted into '${sessionName}', but Enter was not sent: a prompt opened there while the message was being typed (${dialog.reason}), and a message must not answer it.${promptRoute(sessionName, dialog)} The text may be in its input box or may have been taken by the prompt; inspect it before sending again.` });
         }
+        // The result says what the send went on, since the screen couldn't show it.
+        if (checked?.reason === "self_report_idle") sendAdvisory = [sendAdvisory, `activity: the screen showed nothing OpenRig recognises, so this was sent on Claude's own report that the seat is idle at its prompt (rig capture ${sessionName} shows the screen).`].filter(Boolean).join(" ");
       }
 
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
