@@ -178,9 +178,13 @@ export interface SliceProofRenderOpts {
   mission?: string;
 }
 
+/** A value as one shell word for the example command: as is when it's plain, else single-quoted (a folder name with a space). */
+const shellWord = (v: string): string => (/^[A-Za-z0-9._\/@:+=,-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
+
 export function renderSliceProofTemplate(opts: SliceProofRenderOpts): string {
   const raw = fs.readFileSync(resolveTemplate("proof.md"), "utf8");
-  return replacePlaceholders(raw, { id: opts.id, title: opts.title, slice: opts.slice ?? "<slice folder>", mission: opts.mission ?? "<mission>" });
+  return replacePlaceholders(raw, { id: opts.id, title: opts.title,
+    slice: opts.slice ? shellWord(opts.slice) : "<slice folder>", mission: opts.mission ? shellWord(opts.mission) : "<mission>" });
 }
 
 /** Convert a folder-slug to a title-cased display name. */
