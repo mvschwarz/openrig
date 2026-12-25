@@ -8,6 +8,8 @@ import needs, { answerTiming, holdsAnswer } from "../web/places/needs/index.mjs"
 import { fakeEl } from './browser/tpl-string.mjs';   // Needs draws with lit-html; this keeps its HTML as text
 
 let saved;
+// What Decide sends, not its hold (needs-quick-hold.test.mjs): here it sends at once.
+answerTiming.decideHoldMs = 0;
 beforeEach(() => { saved = { document: globalThis.document, location: globalThis.location, CSS: globalThis.CSS };
   globalThis.document = { querySelector: () => ({}) }; globalThis.location = { pathname: "/needs", search: "" }; globalThis.CSS = { escape: (s) => s }; });
 afterEach(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v; });
@@ -414,8 +416,9 @@ test("a To-do gets a one-click Done, sent to the asker as the answer 'Done.'", a
   await needs.main(e, { layer: "current", stream: "all", open: "" }, ctx, signal);
   assert.match(e.innerHTML, /data-done="qitem-todo">Done</);
   const btn = { disabled: false, textContent: "Done", setAttribute() {}, dataset: { done: t.id } };
-  await e.listeners.click({ target: { closest: () => btn } });
-  await new Promise((r) => setTimeout(r, 10));
+  // Done is held with Undo before it sends, as a closed card's option is (test/needs-quick-hold.test.mjs); not here.
+  const was = answerTiming.undoMs; answerTiming.undoMs = 0;
+  try { await e.listeners.click({ target: { closest: () => btn } }); await new Promise((r) => setTimeout(r, 10)); } finally { answerTiming.undoMs = was; }
   assert.equal(posts.length, 1); assert.equal(posts[0].text, "Done.");
   // Its line says Done, never "Answered in your words.".
   const after = el();

@@ -47,8 +47,14 @@ export const incompleteOf = (d) => d?.refresh === "failed" || !!d?.partial;
 const hhmm = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 // An answer's write gives up after writeMs (the tunnel would cut it near 100 s with no word on the page), and an unconfirmed one is
 // checked once, recheckMs later.
-export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000 };   // tests shorten these
-// An open card's A holds its answer undoMs, saying "Answering in 5 s · Undo", before it sends: Core can't reopen an answered ask. The holds
+// decideHoldMs: the full form's Decide holds its answer this long, with Undo, as A does (Decide sent at once, with no way to stop it before
+// it went); 0 sends at once (tests that aren't about the hold).
+export const answerTiming = { writeMs: 30_000, recheckMs: 10_000, undoMs: 5_000, decideHoldMs: 5_000 };   // tests shorten these
+// A one-click answer button that a newer read just moved under the pointer (cards added or removed above it) doesn't answer for settleMs:
+// the press was aimed at what was there before (the list jumped and an option was recorded that the person never meant to press).
+export const pickTiming = { settleMs: 700 };
+// An open card's A, a closed card's option and a To-do's Done hold their answer undoMs (Decide, decideHoldMs), saying "Answering in 5 s · Undo", before it sends:
+// Core can't reopen an answered ask. The holds
 // live here, by item key, not in main(): moving within Studio (another card, the list, a chip, Later, another place) aborts main()'s signal
 // but never cancels a hold, so triage (A, then the next card) keeps it; only Undo cancels. Reloading or closing the page drops it with the
 // page's timers, and nothing is sent.
@@ -58,13 +64,15 @@ const holds = new Map();
 let liveDraw = /** @type {null | (() => void)} */ (null);
 /** Cancel a held answer; true when there was one. @param {string} k */
 const unhold = (k) => { const h = holds.get(k); if (!h) return false; clearTimeout(h.timer); clearInterval(h.tick); holds.delete(k); return true; };
-/** Hold one answer: send() runs undoMs later unless Undo (unhold) comes first. false when that card already holds one.
+/** Hold one answer: send() runs ms (undoMs unless given) later unless Undo (unhold) comes first. false when that card already holds one.
  *  @param {string} k @param {() => unknown} send */
-function holdAnswer(k, send, words = ANSWER_WORDS.answering) {
+function holdAnswer(k, send, ms = answerTiming.undoMs, words = ANSWER_WORDS.answering) {
   if (holds.has(k)) return false;
-  const h = { until: Date.now() + answerTiming.undoMs, words, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
-  h.timer = setTimeout(() => { if (holds.get(k) !== h) return; unhold(k); void Promise.resolve(send()).finally(() => liveDraw?.()); }, answerTiming.undoMs);
+  const h = { until: Date.now() + ms, words, timer: /** @type {any} */ (null), tick: /** @type {any} */ (null) };
+  h.timer = setTimeout(() => { if (holds.get(k) !== h) return; unhold(k); void Promise.resolve(send()).finally(() => liveDraw?.()); }, ms);
   // The countdown, in place on whichever page draws the card (a redraw draws it from the hold).
+  // The countdown writes the span's text itself each second, so lit draws that text as a property (.textContent), never as a child part:
+  // a text write here deleted lit's marker, and the next in-place redraw threw ("Cannot set properties of null").
   h.tick = setInterval(() => { for (const at of globalThis.document?.querySelectorAll?.(`[data-answering="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`) ?? []) at.textContent = h.words(secondsLeft(h)); }, 1000);
   h.tick?.unref?.();
   holds.set(k, h);
@@ -475,8 +483,8 @@ const answeredLine = (n, ctx) => html`<div class="nd-done" role="status" data-an
   ctx?.href ? html`<a class="lnk nd-inhistory" href=${needsHref(ctx, { layer: "decided" })}>${NWORDS.inHistory} ›</a>` : nothing}</div>`;
 /** An answer's own states on the card: pressed, and refused with no reason of the server's. */
 export const ANSWER_WORDS = Object.freeze({ sending: "Sending…", notSent: "Not sent. Try again.",
-  // An open card's A, while it holds: "Answering in 5 s · Undo" (Undo is the button after it).
-  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo",
+  // A held answer, while it holds: "Answering in 5 s · Undo to change it." (Undo is the button between them).
+  answering: (/** @type {number} */ s) => `Answering in ${s} s ·`, undo: "Undo", undoTo: "to change it.",
   // A step's tick: nothing is answered from the person's side, so it says what's marked.
   marking: (/** @type {number} */ s) => `Marking done in ${s} s ·` });
 export const DECIDED_WORDS = Object.freeze({ unblocked: "See the work it was holding up →",
@@ -644,9 +652,8 @@ export function cardPreview(text, title) {
   return lines[0] ?? "";
 }
 /** A closed card's options: EVERY option of its one
- *  question, recommended first. Pressing one opens the card with it chosen, so the whole text is in front of the person before Decide;
- *  nothing is answered from a closed card (a closed card's one-tap recommendation answered unread, and an option without a recommendation
- *  didn't show at all). [] when the card can't be answered here (recOf's rules). */
+ *  question, recommended first. Pressing one answers with it in one click, as a one-time answer held answerTiming.undoMs with Undo before
+ *  it sends, as an open card's A is. [] when the card can't be answered here (recOf's rules). */
 export function pickOptionsOf(i, data, layer = "") {
   const qs = i?.ask?.questions, one = Array.isArray(qs) && qs.length === 1 ? qs[0] : null;
   if (!one || !Array.isArray(one.options) || !one.options.length || !answerableHere(i, data, layer)) return [];
@@ -770,11 +777,14 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
   const canAnswer = data.canAnswer === true && !i.readOnly && !decided;
   if (n?.outcome === "recorded" || n?.outcome === "already") return decidedCard(n, i.title, ctx);
   if (n?.outcome === "elsewhere" && !decided) return elsewhereCard(n);   // in History, its card says how it was answered
-  const picks = pickOptionsOf(i, data, r.layer);
+  // A held answer (a closed card's option or Done, or an open card's A) says so on any draw of its card, open or closed, with Undo, until it
+  // sends; while it's held, the closed card offers nothing else to press.
+  const held = holds.get(keyOf(i));
+  const picks = held ? [] : pickOptionsOf(i, data, r.layer);
   const there = !decided ? terminalHref(i, ctx) : "";
   const link = linkRequestOf(i) && !decided;
   const linkHref = link && !i.machine ? ctx.href({ agent: "add-machine" }) : "";
-  const quick = open || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
+  const quick = open || held || (!canAct && !canAnswer && !linkHref && !there) ? nothing : html`<span class="qa">${linkHref ? html`<a class="btn sec sm" href=${linkHref} data-link-request>Open the link request</a>` : nothing}${
     there ? html`<a class="btn sec sm" href=${there} data-answer-there>${NWORDS.answerThere}</a>` : nothing}${picks.map((p) => html`<button class="btn sec sm" type="button" data-pick=${keyOf(i)} data-q=${p.q} data-o=${p.o} >${p.label}${p.recommended ? html` <span class="rec">Recommended</span>` : nothing}</button>`)}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     !picks.length && canAnswer && i.ask && !i.update && !i.permission && !there && !linkHref && !todoDone(i, data, r.layer) ? html`<button class="btn sec sm" type="button" data-answer-open=${keyOf(i)}>${NWORDS.answerOpen}</button>` : nothing}${
@@ -804,9 +814,8 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
     i.askedIn === "conversation" ? html`<span class="sub" data-asked-in>${NWORDS.askedIn(agentName(from, named))}</span>` : nothing}${
     open || !preview ? nothing : html`<span class="prevw">${preview}</span>`}${open ? nothing : pathLine(i.path, false, named)}${tagline(i, ctx, { hideStream: true, hideRef: true })}${
     !open && n?.outcome === "refused" && n.why ? html`<p class="warn" role="status" data-refused>${n.why}</p>` : nothing}</div>${quick}</div>`;
-  // A held answer (an open card's A) says so on any draw of its card, open or closed, with Undo, until it sends.
-  const held = holds.get(keyOf(i));
-  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)} .textContent=${ANSWER_WORDS.answering(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button></div>` : nothing;
+  // A held answer says so on any draw of its card, open or closed, with Undo, until it sends.
+  const heldRow = held ? html`<div class="nd-quick" data-held=${keyOf(i)}><span role="status" data-answering=${keyOf(i)} .textContent=${ANSWER_WORDS.answering(secondsLeft(held))}></span> <button class="or-link" type="button" data-undo=${keyOf(i)}>${ANSWER_WORDS.undo}</button> ${ANSWER_WORDS.undoTo}</div>` : nothing;
   if (!open) return html`<article class="ask-card">${head}${heldRow}</article>`;
   const why = personText;
   // The text as card-parts.mjs splits it: read open (main), background folded, each option's result; else the whole text as one.
@@ -856,7 +865,7 @@ function itemCard(i, r, ctx, data, { chosen, notes, named = null }, rendered = n
         replyBox(i, from, answered, notes.has(`draft:${keyOf(i)}`) ? notes.get(`draft:${keyOf(i)}`) : (["failed", "uncertain", "changed"].includes(notes.get(`reply:${keyOf(i)}`)?.outcome) ? notes.get(`reply:${keyOf(i)}`).text ?? "" : ""), !!answerable, named)}</div>` : nothing}<div data-reply-status=${keyOf(i)} style="display:contents">${replyState(notes.get(`reply:${keyOf(i)}`), i.parked ? nameIn(i.assignee, named, whoWords(i.assignee)) : "")}</div>${
     // What Decide will save sits above it: it changes what Decide does, so it's read before the press, not after.
     answerable && !promptPick && !stepsOnly(i) ? decisionBits(i, notes, ch) : nothing}<div class="row">${
-    answerable && !stepsOnly(i) ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)}>${verb}</button>` : nothing}${
+    answerable && !stepsOnly(i) ? html`<button class="btn pri" type="button" data-decide=${keyOf(i)} .textContent=${verb}></button>` : nothing}${
     todoDone(i, data, r.layer) ? html`<button class="btn sec" type="button" data-done=${keyOf(i)}>${NWORDS.done}</button>` : nothing}${
     canAct && alreadyDoneHere(i, data, r.layer) && !holds.has(keyOf(i)) ? html`<button class="btn ghost" type="button" data-already=${keyOf(i)}>${NWORDS.alreadyDone}</button>` : nothing}${
     canAct && i.update ? updateButtons(i, "") : canAct && r.layer === "current" ? html`<button class="btn ghost" type="button" data-layer="later" data-id=${keyOf(i)}>Later</button>` : nothing}${
@@ -971,6 +980,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
     styles("/places/home/home.css"); styles("/places/needs/needs.css");
     if (r.layer === "replies") return repliesMain(el, ctx, signal);
     let root = mount(el);
+    // Entered again by the page itself (the next card opening after an answer, or a move's reread): its first draw is a move.
+    const reentered = carried !== null;
     const keptLine = carried?.layer === r.layer ? carried.line : nothing; carried = null;
     // The body stayed empty for the whole read. Say it's reading (under the line a move here carried over).
     render(html`<div class="pad"><h2 class="t">${TITLES[r.layer] ?? "Needs you"}</h2>${keptLine}${trusted(waiting("Reading what's waiting on you…"))}</div>`, root);
@@ -1239,7 +1250,31 @@ export default /** @satisfies {import("../../types").Place} */ ({
     // This page enters itself again (the next card opens, or the list is read again after a move): the line goes with it (carried).
     const reenter = (/** @type {string} */ url) => { carried = { layer: r.layer, line: lineOf(lists().items).line }; ctx.go(url, { replace: true }); };
     const PAGE = 10;   // the first cards; "Show N more waiting" shows the rest
-    const draw = () => {
+    // When something other than the person's own press or key last moved the cards: pickTiming. Every draw compares the cards before and
+    // after, whatever started it (a newer read, a held answer landing, the working count, an open card's thread), so a background redraw
+    // can't move an answer button under a resting pointer and have it answer.
+    let listMovedAt = -Infinity, lastLayout = /** @type {string | null} */ (null);
+    // A new-card banner or a changed card's height can move a button without changing the shown ids. Compare the drawn positions too,
+    // against the page's own top so the person's scrolling isn't a move; the banner marker also covers environments without layout
+    // measurement.
+    const layout = () => {
+      const ids = d?.known && Array.isArray(d.items) ? lists().shown.map(keyOf).join("\n") : "";
+      const top = el.getBoundingClientRect?.();
+      const positions = [...(el.querySelectorAll?.(".ask-card .hd[data-open]") ?? [])].map((h) => {
+        const at = h.getBoundingClientRect?.();
+        return at ? [h.getAttribute("data-open"), at.x - (top?.x ?? 0), at.y - (top?.y ?? 0), at.width, at.height].join(":") : "";
+      }).join("\n");
+      return `${held.size ? "new\n" : ""}${ids}\n${positions}`;
+    };
+    const justMoved = () => Date.now() - listMovedAt < pickTiming.settleMs;
+    // The draws a press or key makes before it waits on anything (opening a card, a choice, a hold) are the person's own: they don't start
+    // the window. What lands later (an answer's result, the next card moving up) does. Each handler starts its turn itself: the microtask
+    // runs when the handler returns at its first await (a browser checks microtasks between listeners, so a separate listener can't).
+    let byPerson = false;
+    const personTurn = () => { byPerson = true; queueMicrotask(() => { byPerson = false; }); };
+    // Each draw is compared with what the last one put on the page (a newer read has already replaced the data before it draws).
+    const draw = () => { paint(); const now = layout(); if ((lastLayout !== null || reentered) && !byPerson && now !== lastLayout) listMovedAt = Date.now(); lastLayout = now; };
+    const paint = () => {
       if (d.ok === false || !d.known) { render(html`<div class="pad"><h2 class="t">Needs you</h2><p class="muted">${whyOf(d)}</p></div>`, root); return; }
       const { notes } = viewState(d.viewKey), state = viewState(d.viewKey);
       restoreDrafts(state, d.items);
@@ -1502,6 +1537,8 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (nextOpen !== null && !signal.aborted) { const k = nextOpen; nextOpen = null; if (k) { reenter(ctx.href({ needs: { ...r, open: k } })); return res; } filterTo({ open: "" }); }
       void reread(); return res; };
     // A pressed answer says so at once: "Sending…", busy, and no second press.
+    /** Cards whose Decide answer is in flight (after its hold). @type {Set<string>} */
+    const deciding = new Set();
     const pressed = (t) => { t.disabled = true; t.setAttribute?.("aria-busy", "true"); t.textContent = ANSWER_WORDS.sending; };
     const find = (id) => d.items.find((x) => keyOf(x) === id);
     // A question asked from a card vanished after a reload, because the thread lived only in this
@@ -1551,7 +1588,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       if (res?.ok === false) { draw(); return; }
       reenter(location.pathname + location.search);
     };
-    // A quick answer (a permission prompt's pick; a closed card never answers) never saves a Standing decision the person
+    // A quick answer (a permission prompt's pick, a closed card's option or Done) never saves a Standing decision the person
     // didn't see: the Saves-as and "Agents keep following this" controls are only on the open card. So a quick path sends one-time, unless
     // the person set the kind themselves on that card (a dkind note).
     // With the daemon overloaded, a Decide waited with no word on the page (the
@@ -1634,6 +1671,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       return notes.get(keyOf(i))?.outcome;
     };
     el.addEventListener("input", (e) => {
+      personTurn();
       // Search: every word must match, across the ref, title, who asked and the text. In place, as the person types.
       const qBox = /** @type {HTMLInputElement | null} */ (/** @type {Element} */ (e.target).closest?.("input[data-q]"));
       if (qBox && el.contains(qBox)) { filterTo({ q: qBox.value }); return; }
@@ -1672,6 +1710,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
       /** @type {HTMLElement | null} */ (el.querySelector(`[data-dedit="${CSS.escape(k)}"]`))?.focus();
     };
     el.addEventListener("click", async (e) => {
+      personTurn();
       const at = /** @type {Element} */ (e.target);
       // A click anywhere in a clipped reading opens the rest (a link in it still goes where it says; selecting text doesn't open it).
       const clip = /** @type {HTMLElement | null} */ (at.closest?.("[data-clip]") ?? null);
@@ -1754,33 +1793,32 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // A seat's permission prompt in the person's conversation (one question: Allow once / Deny) answers when an option is pressed, like
         // the recommendation's quick button; there's nothing else to set, and Decide sat apart (a person pressed Allow once three times
         // over 80 s and nothing was sent). Typed words still go with Decide.
-        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
+        if (it && isPromptPick(it) && (it.ask?.questions?.length ?? 0) === 1) { if (justMoved()) return; pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return; }
         const m = { ...(chosen.get(ds.opt) ?? {}) }; m[ds.q] = ds.o; chosen.set(ds.opt, m); if (it) writeDraft(it, String(notes.get(`own:${ds.opt}`) ?? ""), m); draw(); return;
       }
       // Undo on a held answer (an open card's A): nothing is sent, and the card is as it was, its head focused.
       if (ds.undo) { if (unhold(ds.undo)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-open="${CSS.escape(ds.undo)}"]`))?.focus?.(); } return; }
-      // A closed card's option: open the card with it chosen (the whole text first; Decide sends). Never an answer from the closed card.
-      if (ds.pick) {
-        // One click answers: the closed card's choice goes as a one-time answer.
-        const it = find(ds.pick); if (!it) return;
-        pressed(t); await act(() => answer(it, { choices: { [ds.q]: ds.o } }, { quick: true })); return;
+      // A closed card's option, or a to-do's Done: one click answers, as a one-time answer. It's held answerTiming.undoMs with Undo before it
+      // sends, as an open card's A is (Core can't reopen an answered ask), and a press on a list a newer read just moved does nothing
+      // (pickTiming): a card retiring above another moved its recommended option under a resting pointer.
+      if (ds.pick || ds.done) {
+        const it = find(ds.pick || ds.done); if (!it || justMoved()) return;
+        const k = keyOf(it), body = ds.pick ? { choices: { [ds.q]: ds.o } } : { text: NWORDS.doneWords }, opts = { quick: true, done: !ds.pick };
+        if (holdAnswer(k, () => act(() => answer(it, body, opts)))) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
+        return;
       }
       // Already done: held with Undo as A is, then the words "Already done." as the answer. A step's Done: its own hold (two steps can be
       // held at once), then that one question's "done" and nothing else; once sent it's done.
       if (ds.already) {
-        const it = find(ds.already); if (!it) return;
+        const it = find(ds.already); if (!it || justMoved()) return;
         const k = keyOf(it);
         if (holdAnswer(k, () => act(() => answer(it, { already: true, text: NWORDS.alreadyWords }, { quick: true, already: true })))) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${CSS.escape(k)}"]`))?.focus?.(); }
         return;
       }
       if (ds.step && ds.q) {
-        const it = find(ds.step); if (!it || stepDone(it, ds.q)) return;
-        if (holdAnswer(stepHold(keyOf(it), ds.q), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; }), ANSWER_WORDS.marking)) draw();
+        const it = find(ds.step); if (!it || stepDone(it, ds.q) || justMoved()) return;
+        if (holdAnswer(stepHold(keyOf(it), ds.q), () => act(async () => { const res = await answer(it, { choices: { [ds.q]: "done" } }, { quick: true, step: true }); return res; }), answerTiming.undoMs, ANSWER_WORDS.marking)) draw();
         return;
-      }
-      if (ds.done) {
-        const it = find(ds.done); if (!it) return;
-        pressed(t); await act(() => answer(it, { text: NWORDS.doneWords }, { quick: true, done: true })); return;
       }
       if (ds.decide) {
         const i = find(ds.decide), typed = /** @type {HTMLTextAreaElement | null} */ (el.querySelector(`textarea[data-own="${CSS.escape(keyOf(i))}"]`))?.value;
@@ -1791,7 +1829,14 @@ export default /** @satisfies {import("../../types").Place} */ ({
         // The options the person picked are their answer; their own words go when nothing is picked. Both: the picks go, and the card
         // says the words didn't (they stay as the card's draft).
         const picked = Object.keys(ch).length > 0;
-        pressed(t); await act(() => answer(i, picked ? { choices: ch } : { text: own }, picked && own ? { wordsKept: own } : {})); return;
+        // One send per card at a time: a press while its answer is in flight sends nothing.
+        const k = keyOf(i); if (deciding.has(k)) return;
+        const body = picked ? { choices: ch } : { text: own }, opts = picked && own ? { wordsKept: own } : {};
+        const send = async () => { deciding.add(k); try { await act(() => answer(i, body, opts)); } finally { deciding.delete(k); } };
+        // Held decideHoldMs with Undo before it sends, as A is: Core can't reopen an answered ask.
+        if (answerTiming.decideHoldMs <= 0) { pressed(t); await send(); return; }
+        if (holdAnswer(k, send, answerTiming.decideHoldMs)) { draw(); /** @type {HTMLElement | null | undefined} */ (el.querySelector?.(`[data-undo="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`))?.focus?.(); }
+        return;
       }
       // A recovery card's Dismiss: for everyone, until its cause changes. A refusal means the card has gone already; the read shows it.
       if (ds.dismissRecovery) { t.disabled = true; await writeApi("/api/places/needs/recovery-dismiss", { method: "POST", body: { id: ds.dismissRecovery } }); fresh(); ctx.refreshSidebar?.()?.catch?.(() => {}); ctx.go(location.pathname + location.search, { replace: true }); return; }
@@ -1873,6 +1918,7 @@ export default /** @satisfies {import("../../types").Place} */ ({
     globalThis.document?.addEventListener?.("keydown", fromPage);
     signal.addEventListener("abort", () => globalThis.document?.removeEventListener?.("keydown", fromPage), { once: true });
     el.addEventListener("keydown", (/** @type {KeyboardEvent} */ e) => {
+      personTurn();
       const tgt = /** @type {Element} */ (e.target), t = tgt.closest?.(".hd[data-open]");
       // In the decision's title: Enter saves it, Esc puts the old one back.
       const dt = /** @type {HTMLInputElement | null} */ (tgt.closest?.("input[data-dtitle]") ?? null);

@@ -1,6 +1,8 @@
 // The explainer-first Needs you in a real browser. Open a card (the rest dims), see
 // how it came up, ask the owner inside the card, read the answer there, decide, and see today's session when nothing is left.
-import needs from "/web/places/needs/index.mjs";
+import needs, { answerTiming } from "/web/places/needs/index.mjs";
+// What Decide sends and what follows, not its hold (needs-answer and needs-quick-hold check that): here it sends at once.
+answerTiming.decideHoldMs = 0;
 
 const lead = { kind: "agent", name: "payments-lead", address: "payments-lead@shop", rig: "shop" };
 const A = "qitem-20261123000001-aaaaaaaa", B = "qitem-20261123000002-bbbbbbbb";
