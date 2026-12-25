@@ -109,8 +109,16 @@ async function decideInNeeds(core, cfg, decision) {
   const items = await call(needs, core.d, cfg, { p: "/items" });
   const it = items.body.items.find((i) => i.id === ASK);
   assert.ok(it, "the ask is in Needs you");
-  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise.
+  // As the card does: it sends the kind it showed (this ask proposes "Standing: yes", which the card prefills), unless the test says otherwise,
+  // and for Standing the level on its "Applies to" line, read from the names route as the card reads it (a test that names `reach`, even
+  // as undefined, sends that instead).
   const sent = decision === null ? undefined : { kind: "standing", ...(decision ?? {}) };
+  if (sent?.kind === "standing" && !("reach" in sent)) {
+    const from = typeof it.from?.address === "string" && !it.from.address.endsWith("@external") ? it.from.address : "";
+    const q = new URLSearchParams({ ...(it.project ? { project: it.project } : {}), ...(it.mission ? { mission: it.mission } : {}), ...(it.mission && it.slice ? { slice: it.slice } : {}), ...(from ? { asker: from } : {}) });
+    const names = await call(decisions, core.d, cfg, { p: `/names?${q}` });
+    if (names.body?.reach) sent.reach = names.body.reach;
+  }
   return call(needs, core.d, cfg, { method: "POST", p: "/answer", body: { id: ASK, revision: it.revision, choices: { q1: "sqlite" }, operationId: "op-decide-0001", viewKey: "maya", ...(sent ? { decision: sent } : {}) } });
 }
 
@@ -391,18 +399,18 @@ test("a write that doesn't name the view it was made from is refused, like a sta
 test("a proposed topic (or template) is completed by the person's answer; a full proposed title is kept when it was the answer, else takes the answer", async () => {
   const core = fakeCore();
   const it = (body) => ({ id: ASK, title: "Importer retry policy?", from: { address: "builder@importer" }, body, ask: { intent: "decision", questions: [] }, project: "importer" });
-  const r1 = await recordFromAnswer(core.d, { it: it("Need a call. Decision title: Importer retry policy: <attempts> tries. Standing: yes"), text: "5 tries, exponential from 30s", edit: { kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });   // the card sends the kind it showed (the inline proposal's, proposalOf's test)
+  const r1 = await recordFromAnswer(core.d, { it: it("Need a call. Decision title: Importer retry policy: <attempts> tries. Standing: yes"), text: "5 tries, exponential from 30s", edit: { kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external" });   // the card sends the kind it showed (and its reach) (the inline proposal's, proposalOf's test)
   assert.equal(r1.ok, true, JSON.stringify(r1)); assert.equal(r1.decision.title, "Importer retry policy: 5 tries, exponential from 30s"); assert.equal(r1.decision.kind, "standing");
   const r2 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy: 3 tries\nStanding: no"), text: "3 tries", person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 120e3 });
   assert.equal(r2.decision.title, "Importer retry policy: 3 tries"); assert.equal(r2.decision.kind, "one-time");
   // The card sends the proposal back as the title when the person leaves it; a title they changed is theirs.
-  const r3 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Importer retry policy", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 240e3 });
+  const r3 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Importer retry policy", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 240e3 });
   assert.equal(r3.decision.title, "Importer retry policy: 5 tries");
-  const r4 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Import retries: five", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 360e3 });
+  const r4 = await recordFromAnswer(core.d, { it: it("Decision title: Importer retry policy. Standing: yes"), text: "5 tries", edit: { title: "Import retries: five", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 360e3 });
   assert.equal(r4.decision.title, "Import retries: five");
   // A full proposed title answered otherwise was saved as proposed ("Workspace scripts: Node" with
   // decision "Python"). The card sends the proposal back unchanged; the record takes its topic and the answer given.
-  const r5 = await recordFromAnswer(core.d, { it: { ...it("Decision title: Workspace scripts: Node\nStanding: yes"), title: "Workspace scripts: Node or Python?", ask: { intent: "decision", questions: [{ id: "q", question: "Which?", options: [{ id: "n", label: "Node" }, { id: "p", label: "Python" }] }] } }, choices: { q: "p" }, edit: { title: "Workspace scripts: Node", kind: "standing" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 480e3 });
+  const r5 = await recordFromAnswer(core.d, { it: { ...it("Decision title: Workspace scripts: Node\nStanding: yes"), title: "Workspace scripts: Node or Python?", ask: { intent: "decision", questions: [{ id: "q", question: "Which?", options: [{ id: "n", label: "Node" }, { id: "p", label: "Python" }] }] } }, choices: { q: "p" }, edit: { title: "Workspace scripts: Node", kind: "standing", reach: "project" }, person: { entityId: "maya" }, name: "Maya", actor: "maya@external", now: Date.now() + 480e3 });
   assert.equal(r5.decision.title, "Workspace scripts: Python"); assert.equal(r5.decision.decision, "Python");
 });
 
@@ -611,7 +619,7 @@ test("with no work area a Standing answer reaches the rig only when the person w
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
   const names = await call(decisions, core.d, cfg, { p: "/names?asker=dev-review%40greystone" });
   assert.deepEqual([names.body.reach, names.body.names, names.body.reaches], ["rig", { rig: "greystone" }, []], "the card is told: the whole rig");
-  const quiet = await decideInNeeds(core, cfg, { kind: "standing" });   // a Standing answer that didn't acknowledge the rig
+  const quiet = await decideInNeeds(core, cfg, { kind: "standing", reach: undefined });   // a Standing answer that didn't acknowledge the rig
   assert.equal(recOfId(core, quiet.body.decision.id).kind, "one-time", "never a reach the person wasn't shown");
   core = fakeCore(); cfg = cfgOf();
   core.rows.set(ASK, { ...core.rows.get(ASK), tags: [] });
@@ -769,4 +777,19 @@ test("an untagged ask whose asker's rows can't be read: no reach offered, and a 
   assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
   const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
   assert.equal(rec.kind, "one-time", "an unread area is never saved as the whole rig");
+});
+
+// A card whose names read failed once shows no "Applies to" line and sends Standing with no reach; the Decide's own read may then
+// succeed. Never a reach the person wasn't shown: with no reach sent, it's saved one-time.
+test("a card read that failed once, then a Decide read that succeeds: Standing sent with no reach saves one-time", async () => {
+  const core = fakeCore(), cfg = cfgOf();
+  untaggedAsk(core, [["mission:m1-import", "slice:s1-tests"]]);
+  const d0 = core.d;
+  let fail = 1;
+  const d = Object.assign(async (p) => String(p).startsWith("/api/queue/list?destinationSession=dev-review") && fail-- > 0 ? { status: 503, body: null } : d0(p), d0);
+  assert.equal((await call(decisions, d, cfg, { p: "/names?asker=dev-review%40greystone" })).body.unread, true, "the card's read failed");
+  const r = await decideInNeeds({ ...core, d }, cfg, { reach: undefined });   // the card showed no line, so it sends no reach
+  assert.equal(r.body.outcome, "recorded", JSON.stringify(r.body));
+  const rec = JSON.parse(core.stream.find((s) => s.streamItemId === r.body.decision.id).body);
+  assert.equal(rec.kind, "one-time");
 });

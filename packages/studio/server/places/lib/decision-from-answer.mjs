@@ -39,8 +39,10 @@ export async function recordFromAnswer(daemon, { it, choices, text, edit, person
   const area = rf.area ?? own;
   // With no area, a Standing decision reaches the asker's whole rig; the card shows that and sends reach 'rig'. Without that
   // acknowledgement it's saved one-time. A reach the card didn't offer gets the card's default (the mission, else the project).
-  // An asker whose rows couldn't be read gives no reach at all, so the answer is saved one-time whatever the card sent.
-  const kind = asked === "standing" && (rf.unread || (!rf.area && edit?.reach !== "rig")) ? "one-time" : asked;
+  // Standing only with the reach the card showed (it sends the level on its "Applies to" line, or 'rig'): a card that showed no line
+  // sends none, and its Decide's own read may name an area the person never saw, so that's saved one-time (fail narrow). An asker whose
+  // rows couldn't be read gives no reach at all, so the answer is one-time whatever the card sent.
+  const kind = asked === "standing" && (rf.unread || !edit?.reach || (!rf.area && edit.reach !== "rig")) ? "one-time" : asked;
   const scope = reachScope(area, kind === "standing" ? (rf.reaches.includes(edit?.reach) ? edit.reach : rf.reach) : "slice");
   invalidateDecisions();   // the next read shows it (and again after the write)
   const written = await writeRecord(daemon, {
