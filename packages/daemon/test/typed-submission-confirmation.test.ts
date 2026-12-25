@@ -708,6 +708,25 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.submitted).toEqual([]);
   });
 
+  // A person's draft that is exactly the message's text, with drafts delivered: a freeze leaves the paste unconfirmed,
+  // but the box held text before it, so the text there isn't taken for OpenRig's. Switched to refuse, the next send is
+  // refused over it with no key pressed; back on deliver, a send joins it as a draft and says so.
+  it.each(["claude-code", "codex"])("%s: a person's draft that is exactly a timed-out paste's text gets no Enter as OpenRig's", async (runtime) => {
+    const draft = "check 15: reply pong15";
+    const s = seat({ runtime, draft });
+    const { thaw } = freeze(s);
+    expect(await send(s, draft, undefined, () => true)).toMatchObject({ ok: false, reason: "send_failed", inputPhase: "attempted" });
+    thaw(false);
+    const refused = await send(s, "check 16: reply pong16", undefined, () => false);
+    expect(refused, JSON.stringify({ runtime, calls: s.calls, refused })).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(s.submitted).toEqual([]);
+    expect(s.calls).toEqual([`paste-timeout:${draft}`]);
+    const joined = await send(s, "check 17: reply pong17", undefined, () => true);
+    expect(s.submitted).toEqual([`${draft}check 17: reply pong17`]);
+    expect(joined.ownPasteSubmitted).toBeUndefined();
+    expect(joined.warning).toContain("had a draft at its prompt and transport.draft_delivery is deliver");
+  });
+
   // Unknown, so deliver and report: a box that can't be read from a server that answers settles nothing, so the next
   // message goes, and says it may have joined the earlier one, rather than being refused.
   it("a timed-out paste whose box can't be read once tmux answers: the next message is delivered and says it may have joined", async () => {

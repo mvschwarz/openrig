@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import stringWidth from "string-width";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TMUX_DEADLINE_MARK, TMUX_NOT_ANSWERING_MARK } from "../src/adapters/tmux-diagnostics.js";
 import nativePaste from "./fixtures/claude-paste-footer.json";
 import permissionFrames from "./fixtures/claude-permission-auto-mode.json";
 import { wrapPaneEnvelope } from "../src/lib/pane-envelope.js";
@@ -2840,6 +2841,25 @@ describe("plain messages held for a draft", () => {
     expect(order).toEqual([1, 2]);
     await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle");
     expect(f.submissions.filter(s => s.includes("first request") || s.includes("second request"))).toHaveLength(2);
+  });
+
+  // A freeze at the retry's buffer step (load-buffer, before any check or paste) types nothing: the message stays held
+  // and eligible, the pass ends as uncertain rather than as a draft seen, and it goes once tmux answers again, once.
+  it("keeps a held message held and eligible when tmux stops answering at its buffer step, then delivers it once", async () => {
+    const f = fixture(undefined, { runtime: "claude-code" }); await f.enable(); f.bodies.a = "draft";
+    await f.transport.send("worker@test", "first request", { actorSession: "pm@test" });
+    f.bodies.a = "";
+    f.hooks.load = () => {
+      throw Object.assign(new Error("tmux did not answer this call, nor a quick check, so its client was ended after 10 s. The command may still run when tmux answers again."),
+        { [TMUX_DEADLINE_MARK]: 10_000, [TMUX_NOT_ANSWERING_MARK]: { since: "2026-12-25T06:00:00.000Z", cause: "tmux did not answer within 5 s" } });
+    };
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("unknown");
+    expect(held(f).map(r => [r.delivery_state, tagged(r)])).toEqual([["retained", true]]);
+    expect(f.writes).toEqual([]);
+    f.hooks.load = undefined;
+    expect(await f.repo.deliverDraftHeldMessagesOnIdle("worker@test", "idle")).toBe("done");
+    expect(held(f).map(r => r.delivery_state)).toEqual(["delivered"]);
+    expect(f.submissions.filter(s => s.includes("first request"))).toHaveLength(1);
   });
 
   it("keeps them held while the draft stays, typing nothing over it", async () => {

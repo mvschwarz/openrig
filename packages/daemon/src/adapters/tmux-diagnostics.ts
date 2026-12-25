@@ -1,3 +1,18 @@
+// The tmux exec's deadline and the adapter's quick check, kept here with no side effects of their own so the adapter
+// can read them without loading the exec (which binds node:child_process when it loads).
+export const TMUX_EXEC_TIMEOUT_MS = 30_000;
+// Read at each call, so a test can end a stalled client in a fraction of a second instead of waiting out the real deadline.
+let execTimeoutMs = TMUX_EXEC_TIMEOUT_MS;
+/** Test seam: replace the execution deadline, or restore the default with no argument. */
+export function setTmuxExecTimeoutMs(ms: number = TMUX_EXEC_TIMEOUT_MS): void { execTimeoutMs = ms; }
+/** The execution deadline each tmux client gets now (TMUX_EXEC_TIMEOUT_MS unless a test set another). */
+export function tmuxExecTimeoutMs(): number { return execTimeoutMs; }
+
+/** How long a cheap "does the server answer?" check waits (TmuxAdapter.answersWithin): 5 s, or a third of a shorter
+ *  deadline a test set, so the check stays well inside one ordinary call's deadline. */
+export const TMUX_ANSWER_CHECK_MS = 5_000;
+export function tmuxAnswerCheckMs(): number { return Math.max(1, Math.min(TMUX_ANSWER_CHECK_MS, Math.ceil(execTimeoutMs / 3))); }
+
 /** Set by the tmux exec on the error of a client it ended at its deadline: that deadline, in ms. */
 export const TMUX_DEADLINE_MARK = "tmuxDeadlineMs";
 /** Set by the tmux adapter on an error once a quick check confirmed the server doesn't answer: when, and why. */

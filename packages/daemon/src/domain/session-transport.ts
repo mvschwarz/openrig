@@ -4740,12 +4740,15 @@ export class SessionTransport {
     // send with its own input rule (managed compaction, a deliberate interaction) and an unreadable box are unchanged.
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
     const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? this.draftDeliveryChoice() : undefined;
+    // Whether this read saw the box clear just before the paste: only then can text there later be this send's own.
+    let boxReadClear = false;
     if (boxRuntime && draftChoice) {
       let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.
       if ((box.status === "typed" || box.status === "typed-with-suggestion") && !ownLeftoverSubmitted && await submitOwnLeftover()) {
         box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       }
+      boxReadClear = box.status === "empty" || (box.status === "likely-suggestion" && box.confidence === "high");
       if (box.status === "typed" || box.status === "typed-with-suggestion") {
         if (draftChoice === "refuse") {
           heldInputBox = box.status;
@@ -4904,8 +4907,13 @@ export class SessionTransport {
         || textResult.code === HELD_RETRY_NOT_ADMITTED);
       if (opts?.deliverNowOrNotAtAll && !policyRefusal && textResult.inputIssued !== false) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
       const noInput = policyRefusal || textResult.inputIssued === false;
-      // Whether this paste landed is unknown: the next send to this occupant settles it before it types (see above).
-      if (!noInput) noteUnsubmitted();
+      // The server stopped answering while the paste was being prepared (its buffer step), before any check or input:
+      // not delivered, as when that's found before the write, so a held message stays held for its next try.
+      if (!policyRefusal && textResult.notAnswering) return observe({ ...notAnsweringResult(sessionName, textResult.notAnswering), ...(waitMode ? waitEvidence : {}) });
+      // Whether this paste landed is unknown: the next send to this occupant settles it before it types (see above). It's
+      // recorded only when the box read clear just before the paste: otherwise matching text there may be a person's
+      // draft, and OpenRig never presses Enter on it as its own.
+      if (!noInput && boxReadClear) noteUnsubmitted();
       return observe({
         ok: false,
         sessionName,

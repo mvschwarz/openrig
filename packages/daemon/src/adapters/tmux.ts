@@ -1,7 +1,6 @@
 import type { InputReadDiagnostic } from "../domain/input-read-diagnostic.js";
 import { EARLY_END_COMMANDS, FENCED_WRITE_COMMANDS, isSessionAbsenceError, isTmuxDeadlineError, TMUX_DEADLINE_MARK,
-  TMUX_NOT_ANSWERING_MARK, tmuxDiagnosticStart, tmuxNotAnswering, tmuxReportedError } from "./tmux-diagnostics.js";
-import { tmuxAnswerCheckMs } from "./tmux-exec.js";
+  TMUX_NOT_ANSWERING_MARK, tmuxAnswerCheckMs, tmuxDiagnosticStart, tmuxNotAnswering, tmuxReportedError } from "./tmux-diagnostics.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../domain/seat-delivery-guard.js";
 import { writeFile as fsWriteFile, unlink as fsUnlink, readFile as fsReadFile, mkdir as fsMkdir } from "node:fs/promises";
 import { accessSync, statSync, constants as fsConstants } from "node:fs";
@@ -136,6 +135,9 @@ export type TmuxResult =
     /** #3253: a recovery that went ahead without the seat's requested limit. */
     processLimits?: SeatProcessLimitsNotice }
   | { ok: false; code: string; message: string; stopPhase?: StopPhase; inputReadFailure?: InputReadDiagnostic; inputIssued?: boolean;
+    /** A text write that ended while its buffer was being prepared, before any check or input, because the server
+     *  doesn't answer: the not-answering record (sendText). */
+    notAnswering?: { since: string; cause: string };
     /** #3253: a fresh launch whose limit can't be applied (`process_limits_*`); retryable when unverified. */
     retryable?: boolean; processLimits?: SeatProcessLimitsProblem };
 
@@ -2669,7 +2671,10 @@ export class TmuxAdapter {
         } catch { /* best-effort cleanup */ }
       }
       const failure = classifyWriteError(err);
-      return failure.ok ? failure : { ...failure, inputIssued };
+      // Ended at the buffer step (no check or paste of this send had started) because the server doesn't answer: the
+      // caller is told that, not only that the write failed.
+      const silent = bufferLoaded ? null : tmuxNotAnswering(err);
+      return failure.ok ? failure : { ...failure, inputIssued, ...(silent ? { notAnswering: silent } : {}) };
     } finally {
       if (created) {
         try {

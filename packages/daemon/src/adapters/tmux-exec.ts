@@ -4,7 +4,7 @@ import { accessSync, constants, mkdirSync, statSync, writeFileSync } from "node:
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
-import { FENCED_WRITE_COMMANDS, TMUX_DEADLINE_MARK } from "./tmux-diagnostics.js";
+import { FENCED_WRITE_COMMANDS, TMUX_DEADLINE_MARK, tmuxExecTimeoutMs } from "./tmux-diagnostics.js";
 import { withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import type { ArgvExecFn, ExecFn } from "./tmux.js";
 import { mayStartTmuxServer, reportTmuxServerLimit, startsServerOnly, TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS,
@@ -14,16 +14,7 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 // exec's 1 MiB default holds about a dozen 1000-line panes; a batched capture chains 24 (#161). A bound, not an allocation.
 export const TMUX_MAX_BUFFER = 64 * 1024 * 1024;
-export const TMUX_EXEC_TIMEOUT_MS = 30_000;
-// Read at each call, so a test can end a stalled client in a fraction of a second instead of waiting out the real deadline.
-let execTimeoutMs = TMUX_EXEC_TIMEOUT_MS;
-/** Test seam: replace the execution deadline, or restore the default with no argument. */
-export function setTmuxExecTimeoutMs(ms: number = TMUX_EXEC_TIMEOUT_MS): void { execTimeoutMs = ms; }
-
-/** How long a cheap "does the server answer?" check waits (TmuxAdapter.answersWithin): 5 s, or a third of a shorter
- *  deadline a test set, so the check stays well inside one ordinary call's deadline. */
-export const TMUX_ANSWER_CHECK_MS = 5_000;
-export function tmuxAnswerCheckMs(): number { return Math.max(1, Math.min(TMUX_ANSWER_CHECK_MS, Math.ceil(execTimeoutMs / 3))); }
+export { setTmuxExecTimeoutMs, TMUX_ANSWER_CHECK_MS, TMUX_EXEC_TIMEOUT_MS, tmuxAnswerCheckMs } from "./tmux-diagnostics.js";
 
 // The first client seeds tmux's global environment. Seat credentials still arrive through
 // the explicit per-session config channel, never through the daemon's ambient credentials.
@@ -31,7 +22,7 @@ function tmuxClientEnvironment(): NodeJS.ProcessEnv {
   return withoutTmuxCredentialEnv(process.env);
 }
 
-const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: execTimeoutMs, killSignal: "SIGKILL" as const });
+const tmuxExecOptions = () => ({ windowsHide: true, maxBuffer: TMUX_MAX_BUFFER, timeout: tmuxExecTimeoutMs(), killSignal: "SIGKILL" as const });
 
 /** Where the tmux command starts in a client's argv, past the binary and its server flags. */
 function commandIndex(argv: readonly string[]): number {
@@ -40,22 +31,22 @@ function commandIndex(argv: readonly string[]): number {
   return command;
 }
 
-function warnTmuxDeadline(err: unknown, started: number, argv: string[], timeoutMs = execTimeoutMs): void {
+function warnTmuxDeadline(err: unknown, started: number, argv: string[], timeoutMs = tmuxExecTimeoutMs()): void {
   const failure = err as { killed?: boolean; signal?: string } | null;
   if (!failure?.killed || failure.signal !== "SIGKILL" || performance.now() - started < timeoutMs) return;
   // Marked for callers (isTmuxDeadlineError): tmux didn't answer this client within its deadline.
   if (err && typeof err === "object") Object.assign(err, { [TMUX_DEADLINE_MARK]: timeoutMs });
   // A call with its own shorter deadline is a deliberate quick check; its caller reports what it found.
-  if (timeoutMs < execTimeoutMs) return;
+  if (timeoutMs < tmuxExecTimeoutMs()) return;
   const command = commandIndex(argv);
   const paneTarget = argv.indexOf("-t", command + 1);
   const sessionTarget = ["new-session", "detach-client"].includes(argv[command] ?? "") ? argv.indexOf("-s", command + 1) : -1;
   const target = paneTarget >= 0 ? paneTarget : sessionTarget;
   // Name the operation and target, never payloads, environment values or whole command lines.
   console.warn("[tmux] execution deadline exceeded; client killed", {
-    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: execTimeoutMs,
+    command: argv[command] ?? argv[0], target: target < 0 ? "(server)" : argv[target + 1] ?? "(unknown)", timeoutMs: tmuxExecTimeoutMs(),
   });
-  if (err instanceof Error) err.message = `tmux did not answer within ${execTimeoutMs / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
+  if (err instanceof Error) err.message = `tmux did not answer within ${tmuxExecTimeoutMs() / 1000} s and its client was ended; the write may still have happened. Check with rig capture before resending.\n` + err.message;
 }
 
 const WRITE_FENCE_NAME = "openrig-write-fence";

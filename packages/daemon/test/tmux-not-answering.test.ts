@@ -171,6 +171,21 @@ describe("C: the adapter's quick check", () => {
     expect(await t.adapter.setWindowOption("@1", "@openrig-probe", "x")).toEqual({ ok: true });
   });
 
+  // Ended at its buffer step, a text write typed nothing, so it carries the not-answering record for its caller to say
+  // so. Ended at the paste, it may have reached the input box: it carries none, and stays an issued write.
+  it.each(["load-buffer", "paste-buffer"])("a text write ended at %s carries the not-answering record only when nothing was typed", async (step) => {
+    setTmuxExecTimeoutMs(1_500);
+    const t = adapterOn({ answers: () => false, call: (argv, options) => argv[1] !== step ? Promise.resolve("")
+      : new Promise<string>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })));
+      }) });
+    const result = await t.adapter.sendText("%1", "hello");
+    if (result.ok) throw new Error("the write should have failed");
+    expect(result.inputIssued).toBe(step === "paste-buffer");
+    if (step === "load-buffer") expect(result.notAnswering).toEqual({ since: "2026-12-24T06:00:00.000Z", cause: "tmux did not answer within 0.5 s" });
+    else expect(result.notAnswering).toBeUndefined();
+  });
+
   it("a slow call whose server answers the quick check is left to finish", async () => {
     setTmuxExecTimeoutMs(1_500);
     const t = adapterOn({ answers: () => true, call: async (argv) => {
