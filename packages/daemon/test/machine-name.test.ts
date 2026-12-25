@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { machineName, osDisplayName, thisMachineDisplayName, thisMachineName, type RunNameCommand } from "../src/domain/hosts/machine-name.js";
+import { machineName, osDisplayName, studioMachineName, thisMachineDisplayName, thisMachineName, type RunNameCommand } from "../src/domain/hosts/machine-name.js";
 
 const configured = (value: string) => ({ value, source: "file" as const });
 
@@ -29,6 +29,26 @@ describe("the name a person can tell a machine by", () => {
     expect(thisMachineName({ setting: () => { throw new Error("settings unreadable"); }, rigNames: () => [], hostname: () => "lab-box-1" }))
       .toBe("lab-box-1");
     expect(thisMachineName({ setting: () => null, rigNames: () => { throw new Error("no db"); }, hostname: () => "localhost" })).toBeNull();
+  });
+});
+
+// The name this machine's own Studio shows in its header: the same source and order, with the hostname's short form.
+describe("the name this machine's Studio shows", () => {
+  const configured = (value: string) => () => ({ value, source: "file" as const });
+  it("is the configured host.name when someone set it", () => {
+    expect(studioMachineName({ setting: configured("Build box"), rigNames: () => ["lab"], hostname: () => "lab-box-1.example.lan" })).toBe("Build box");
+  });
+  it("is the hostname's short form when host.name isn't set", () => {
+    const unset = () => ({ value: "localhost", source: "default" as const });
+    expect(studioMachineName({ setting: unset, rigNames: () => ["lab"], hostname: () => "lab-box-1.example.lan" })).toBe("lab-box-1");
+    expect(studioMachineName({ setting: unset, rigNames: () => [], hostname: () => "lab-box-1" })).toBe("lab-box-1");
+    expect(studioMachineName({ setting: () => { throw new Error("settings unreadable"); }, rigNames: () => [], hostname: () => "lab-box-1.local" })).toBe("lab-box-1");
+  });
+  it("falls back to the one rig, then the full hostname, as before", () => {
+    const unset = () => null;
+    expect(studioMachineName({ setting: unset, rigNames: () => ["kernel", "lab"], hostname: () => "localhost.localdomain" })).toBe("lab");
+    expect(studioMachineName({ setting: unset, rigNames: () => ["kernel"], hostname: () => "localhost.localdomain" })).toBe("localhost.localdomain");
+    expect(studioMachineName({ setting: unset, rigNames: () => [], hostname: () => { throw new Error("no hostname"); } })).toBe("");
   });
 });
 
