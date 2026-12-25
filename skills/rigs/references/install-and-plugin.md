@@ -110,9 +110,11 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     `claude plugin marketplace add "<plugins>/openrig"`, then
     `claude plugin install openrig@openrig-app`. If they already chose where to install it on Claude Code's screens
     before the command failed, keep that choice: add `--scope user`, `--scope project` or `--scope local` to match.
-    If your app refuses that run (Claude Code's auto mode can refuse a
-    plugin install), tell them what it refused, and ask them to type the same two commands with `!` in front. It
-    reports one option not yet set: that's the seat for the MCP tools,
+    If your app refuses that run (Claude Code's auto mode can refuse a plugin install), tell them what it refused and
+    why, and let them choose: add the plugin themselves on their app's own plugin screen, if it has one (in Claude Code,
+    `/plugin`: its **Marketplaces** tab adds the folder `<plugins>/openrig`, then they install `openrig` from it), or
+    leave it out for now, so the team's questions won't come in by themselves and you check at each turn (SKILL.md step
+    2). Don't retry it another way. The shell install reports one option not yet set: that's the seat for the MCP tools,
     which this route leaves blank, so don't ask the person to set it. **Installed this way, the plugin does nothing in
     this conversation until the person types `/reload-plugins`** (you can't run it) or starts a new session. Ask for the
     reload: it keeps this conversation, and the hooks wake only the conversation that handed the work over.
