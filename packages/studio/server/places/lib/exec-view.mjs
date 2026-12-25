@@ -102,10 +102,13 @@ export function reduceExecution(/** @type {any} */ row) {
   };
 }
 
-/** Core's execution view for one mission, reduced (reduceExecution). null when Core can't give it. */
-export async function readExecution(daemon, { project, mission }) {
+/** Core's execution view for one mission, reduced (reduceExecution): { view } when Core answered (view null when it has nothing recorded for
+ *  the mission yet), { view: null, failed: true } when it didn't (no answer, a refusal, or an answer without its rows). */
+export async function readExecutionResult(daemon, { project, mission }) {
   const q = new URLSearchParams(Object.entries({ mission, project }).filter(([, v]) => v)).toString();
   const r = await Promise.resolve(daemon(`/api/views/execution?${q}`)).catch(() => null);
-  const row = r?.status === 200 && Array.isArray(r.body?.rows) ? r.body.rows[0] : null;
-  return row ? reduceExecution(row) : null;
+  if (r?.status !== 200 || !Array.isArray(r.body?.rows)) return { view: null, failed: true };
+  return { view: r.body.rows[0] ? reduceExecution(r.body.rows[0]) : null };
 }
+/** Core's execution view for one mission, reduced (reduceExecution). null when Core can't give it, or has none. */
+export async function readExecution(daemon, where) { return (await readExecutionResult(daemon, where)).view; }

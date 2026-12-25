@@ -2,7 +2,7 @@
 // Views over Core's items, read only: nothing here writes to Core or to Studio's store. Every read is headerless (no sender), so a
 // Studio read never counts as an agent checking in.
 import { missionScopes, sliceScopeKept, forgetScopes, runOf, notInSlice } from "./lib/scope-read.mjs";
-import { readExecution } from "./lib/exec-view.mjs";
+import { readExecutionResult } from "./lib/exec-view.mjs";
 import { requestContext, normalize, classify, personAddress } from "./lib/context.mjs";
 import { recordedViaSlack, slackReplyStep, slackPosted } from "./lib/items.mjs";   // also Work's list rows (closersFor)
 import { waiting, homeOf } from "./needs.mjs";
@@ -729,6 +729,8 @@ export async function sharedStuck(args) {
 export const WORK_STUCK_WAIT_MS = 15_000;
 /** Said where the shared read couldn't answer: stuck isn't known, never "nothing's stuck" (the services' words). */
 export const STUCK_UNKNOWN = "Studio couldn't check whether open items are past their pickup deadline, so some stuck items may not be marked.";
+/** A mission whose execution view this machine's Core couldn't give just now (the read failed or was refused). */
+export const EXECUTION_UNREAD = "This mission's diagram couldn't be read just now. Reload the page to check again.";
 const judgedAsIs = { of: (/** @type {any} */ row) => stuckOf(row), known: true };
 /** A service's (or area's) health from its items: open count, the oldest open item's creation, what needs you, what's stuck, and the newest
  *  item (rough edge 2: the newest ROW's time, summary and state, not its newest transition). */
@@ -1061,9 +1063,14 @@ async function planOf(c, daemon, roots, { mission, slice, project, dir = null, c
     if (items === null) x.runUnknown = true;
   }
   // How the work runs: Core's execution view for this mission (the TUI's projection), on the mission's own page only.
-  const execution = isService || listOnly || slice ? null : await readExecution(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
-  // The diagram from a paired machine whose Core doesn't relay the execution view: said, never an empty space where it would be.
-  const executionWhy = !execution && onMachine && !isService && !listOnly && !slice ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.` : null;
+  const exec = isService || listOnly || slice ? null : await readExecutionResult(daemon, { project: projectId ?? project, mission: nodePath.basename(mdir.real) });
+  const execution = exec?.view ?? null;
+  // The diagram from a paired machine whose Core doesn't relay the execution view, or one this machine's Core couldn't give: said, never an
+  // empty space where it would be, and never read as a mission not started (missionUnstarted). Core answering with nothing recorded is
+  // neither: no notice.
+  const executionWhy = execution || isService || listOnly || slice ? null
+    : onMachine ? `This mission's diagram is on ${machineNames.get(onMachine) ?? onMachine} and can't be shown here yet.`
+    : exec?.failed ? EXECUTION_UNREAD : null;
   const wsOut = { ...(execution ? { execution } : {}), ...(executionWhy ? { executionWhy } : {}), ...(ms?.tour ? { tour: true } : {}), workshape: ws.workshape, ...(ws.source ? { workshapeSource: ws.source } : {}), ...(ws.conflict ? { workshapeConflict: true } : {}), ...(service ? { service } : {}) };
   if (slice) {
     const s = out.find((x) => x.key === picked.key);
