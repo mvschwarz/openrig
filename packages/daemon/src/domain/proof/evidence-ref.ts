@@ -1,0 +1,24 @@
+/** How an artifact's `evidences:` ref names a promise, the one rule for every reader of a slice's proof (the review composer's
+ *  DELIVERED and the scope view's paired count), matching what `rig proof add` accepts and writes. */
+export interface EvidenceTarget {
+  /** The promise as shown: a checkbox item's text, or an R's promise. */
+  text: string;
+  /** The authored line as written (an R's whole bullet), when it differs from `text`. */
+  rawText?: string;
+  /** A SPEC.md R item's number ("R1"), when the promises are Studio's R list. */
+  rId?: string;
+}
+
+/** Whether `ref` names `targets[index]`. An R is named by its number, its position ("01" is the first R) or its text, which covers
+ *  only the first R written that way, so two Rs with one promise and different checks are never both covered by one ref. A
+ *  checkbox item is named by its text or its 1-based position. */
+export function refMatches(ref: string, targets: readonly EvidenceTarget[], index: number): boolean {
+  const trimmed = ref.trim();
+  const p = targets[index]!;
+  if (p.rId) {
+    if (trimmed.toUpperCase() === p.rId || trimmed === String(index + 1) || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)) return true;
+    const byText = (q: EvidenceTarget) => trimmed === q.text || trimmed === q.rawText;
+    return byText(p) && targets.findIndex(byText) === index;
+  }
+  return trimmed === p.text.trim() || trimmed === String(index + 1);
+}

@@ -61,6 +61,7 @@ import {
 } from "../scope/scaffold-placeholder.js";
 import { parseLogicalCheckboxes, type LogicalCheckboxItem } from "../scope/logical-checkbox.js";
 import { requirementsSection } from "../scope/requirement-items.js";
+import { refMatches } from "../proof/evidence-ref.js";
 
 // --- Fixed, visible v1 thresholds (markdown-steered tuning is a named fast-follow) ---
 export const IDLE_WITH_WORK_THRESHOLD_MIN = 30;
@@ -521,18 +522,6 @@ export function derivePhase(s: PhaseSignals): ReviewPhase {
 // ---------------------------------------------------------------------------
 
 /** An `evidences:` ref matches a promised item by exact text or 1-based index. */
-function refMatches(ref: string, promised: PromisedItem[], index: number): boolean {
-  const trimmed = ref.trim();
-  const p = promised[index]!;
-  if (p.rId) {
-    // An R is named as `rig proof add` names it: its number, its position ("01" is the first R), or its text, which covers only the
-    // first R written that way, so two Rs with one promise and different checks are never both covered by one ref.
-    if (trimmed.toUpperCase() === p.rId || trimmed === String(index + 1) || (/^\d+$/.test(trimmed) && Number.parseInt(trimmed, 10) === index + 1)) return true;
-    const byText = (q: PromisedItem) => trimmed === q.text || trimmed === q.rawText;
-    return byText(p) && promised.findIndex(byText) === index;
-  }
-  return trimmed === p.text || trimmed === String(index + 1);
-}
 
 export interface ComposedDelivered {
   items: DeliveredItem[];

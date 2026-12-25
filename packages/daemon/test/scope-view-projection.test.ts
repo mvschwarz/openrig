@@ -134,6 +134,18 @@ describe("scope-view projection (store-direct)", () => {
     expect(d.proofContract[2]!.drops[0]!.artifactType).toBe("guard");
   });
 
+  it("a slice in Studio's R shape pairs a drop by the R it names, as `rig proof add` writes it (R1, 01, or its text)", () => {
+    const R = "/root/slices/20-r-shape";
+    const spec = "---\nid: OPR.T.20\n---\n\n# Fixture\n\n## Requirements\n\n- R1. Book a class. Observable: it shows under My bookings.\n"
+      + "- R2. Cancel a class. Observable: it leaves My bookings.\n- R3. Pay for a class. Observable: a receipt arrives.\n";
+    const drop = (name: string, refs: string[]) => [`${R}/proof/${name}.md`,
+      `---\nslice: OPR.T.20\nartifact_type: qa\nverdict: PASS\nevidences:\n${refs.map((r) => `  - "${r}"`).join("\n")}\n---\nbody`] as const;
+    const files = Object.fromEntries([[`${R}/SPEC.md`, spec], drop("by-number", ["R1"]), drop("by-position", ["02"]), drop("by-text", ["Pay for a class."])]);
+    const d = projectSliceScope(fsFixture(files, ["/root", "/root/slices", R, `${R}/proof`]), R)!;
+    expect(d.proofContract.map((c) => [c.id, c.paired])).toEqual([["R1", true], ["R2", true], ["R3", true]]);
+    expect(d.proof).toEqual({ paired: 3, total: 3 });
+  });
+
   it("pairs a text evidence ref that YAML.stringify folded onto a continuation line", () => {
     // `rig proof add` writes the C1 header with YAML.stringify, which folds a long plain scalar.
     const folded = `---

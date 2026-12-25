@@ -9,6 +9,7 @@ import * as path from "node:path";
 import YAML from "yaml";
 import { findFrontmatterBlock } from "../frontmatter.js";
 import { readSliceReadiness, readProofContract, type ScopeReadiness, type ProofPolicyRead } from "../proof/judgments.js";
+import { refMatches } from "../proof/evidence-ref.js";
 import { createHash } from "node:crypto";
 import { NODE_FILE_PRECEDENCE } from "./node-file.js";
 import { parseMarkdownSections } from "../markdown-address.js";
@@ -156,16 +157,19 @@ function readLocks(fm: string): ScopeLocks {
   };
 }
 
-/** Join drops → contract items: a drop's evidence ref matches an item by its 1-based
- *  index (the shipped `--evidences "4,5"` convention) or by exact item text. */
+/** Join drops → contract items by the one evidence-ref rule (evidence-ref.ts): a checkbox item by its 1-based index (the shipped
+ *  `--evidences "4,5"` convention) or its exact text; an R by its number, position or text, as `rig proof add` writes it. */
 function pairContract(items: ReturnType<typeof readProofContract>, drops: C1Drop[]): ProofContractItem[] {
-  return items.map((item) => {
-    const { index, text } = item;
-    const matching = drops.filter((d) =>
-      d.evidences.some((ref) => ref === String(index) || ref.trim() === text.trim()),
-    );
+  // An R item (Studio's R list) carries its Observable, as the judge reads it; a checkbox item doesn't.
+  const targets = items.map((item) => {
+    const r = item as typeof item & { observable?: string | null; rawText?: string };
+    return { text: item.text, ...(r.observable !== undefined ? { rId: item.id, rawText: r.rawText } : {}) };
+  });
+  return items.map((item, i) => {
+    const matching = drops.filter((d) => d.evidences.some((ref) => refMatches(ref, targets, i)));
+    const { rawText: _rawText, ...shown } = item as typeof item & { rawText?: string };
     return {
-      ...item,
+      ...shown,
       paired: matching.length > 0,
       drops: matching.map((d) => ({ file: d.file, artifactType: d.artifactType, verdict: d.verdict, media: d.media })),
     };

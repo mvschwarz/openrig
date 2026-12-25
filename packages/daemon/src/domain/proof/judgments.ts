@@ -136,7 +136,7 @@ export function readProofContract(dir: string, io: ScopeFsDeps) {
     // reader as `rig proof add` and the review composer (requirement-items), so all three name the same promises Work shows.
     const spec = contents.spec ?? null;
     if (selected.source || spec === null) return [];
-    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, observable: r.observable, index: index + 1,
+    return (requirementsSection(spec)?.items ?? []).map((r, index) => ({ id: r.id, text: r.promise, rawText: r.text, observable: r.observable, index: index + 1,
       source: { file: files.spec, line: r.line } }));
   }
   const file = files[selected.source], section = resolveAddress(contents[selected.source]!, ["proof-contract"]);
@@ -260,7 +260,9 @@ export function readSliceReadiness(dir: string, io: ScopeFsDeps = proofFs, readP
         else if (worst === "pending") { state = "pending"; reason = `Waiting on ${judges.filter(j => j.state === "pending").map(j => j.actor).join(", ")}`; }
         else { const by = judges.find(j => j.state === worst)!; state = worst; reason = `${by.actor}: ${by.reason}`; }
       } else if (judgment) [state, reason] = evaluate(judgment);
-      return { ...p, revision, state, reason, judgment, judges };
+      // The authored line is for matching evidence refs (the scope view), not part of an item's readiness.
+      const { rawText: _rawText, ...shown } = p as typeof p & { rawText?: string };
+      return { ...shown, revision, state, reason, judgment, judges };
     });
     if (policy && !items.length) issues.push("No authored proof contract");
   } catch (e) { issues.push(e instanceof Error ? e.message : String(e)); }
