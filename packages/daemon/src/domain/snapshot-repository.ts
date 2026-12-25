@@ -410,18 +410,26 @@ export class SnapshotRepository {
         }
       }
       const nodeExists = this.db.prepare("SELECT 1 FROM nodes WHERE id = ?");
-      /** The snapshot comeback stops at for this selection, kept when it's doomed; returned for its kind. */
-      const keepStop = (selection: ComebackSnapshotSelection): string | undefined => {
-        const stop = selection.chosen?.id ?? selection.conflict?.snapshotId;
-        if (stop !== undefined && doomedIds.has(stop)) needed.add(stop);
-        return stop;
-      };
-      for (const { nodeId, logicalId } of nodes.values()) {
-        if (!nodeExists.get(nodeId)) continue;
-        const stop = keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId));
-        if (stop !== undefined && PERIODIC_KIND.has(this.rowById(stop)?.kind ?? "")) {
-          keepStop(this.selectComebackSnapshot(rigId, nodeId, logicalId, { skipKinds: PERIODIC_KIND }));
-        }
+      let looking = [...nodes.values()].filter(({ nodeId }) => nodeExists.get(nodeId))
+        .map((node) => ({ ...node, pastPeriodic: false }));
+      // Decode each capture once for all nodes still looking. Selecting per node re-decoded the same captures and
+      // held the event loop for seconds on a fresh launch with a large history.
+      const ids = this.db.prepare("SELECT id FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC")
+        .all(rigId) as Array<{ id: string }>;
+      for (const { id } of ids) {
+        if (looking.length === 0) break;
+        const row = this.rowById(id);
+        if (!row) continue;
+        let data: SnapshotData;
+        try { data = decodeStoredSnapshotData(row.data); } catch { continue; }
+        if (!isRestoreUsableSnapshotData(data)) continue;
+        const periodic = PERIODIC_KIND.has(row.kind);
+        looking = looking.filter((node) => {
+          if ((periodic && node.pastPeriodic) || !comebackStopsAt(data, node)) return true;
+          if (doomedIds.has(id)) needed.add(id);
+          node.pastPeriodic = true;
+          return periodic;
+        });
       }
     } catch {
       return null;
@@ -455,6 +463,15 @@ export class SnapshotRepository {
       createdAt: row.created_at,
     };
   }
+}
+
+/** Whether comeback chooses this capture or stops at its recorded occupant conflict. */
+function comebackStopsAt(data: SnapshotData, { nodeId, logicalId }: { nodeId: string; logicalId: string }): boolean {
+  if (!resolveSnapshotRestoreTopology(data).intendedNodes.some((node) => node.id === nodeId && node.logicalId === logicalId)) return false;
+  if (resolveActiveSnapshotSession(data, nodeId).kind === "resolved") return true;
+  const recorded = data.activeOccupantsByNode?.[nodeId];
+  return recorded?.kind === "ambiguous"
+    && recorded.candidateIds.filter((cid) => data.sessions.some((s) => s.id === cid && s.nodeId === nodeId && s.status === "running")).length >= 2;
 }
 
 /** Read historical selection provenance without rewriting saved snapshots or
