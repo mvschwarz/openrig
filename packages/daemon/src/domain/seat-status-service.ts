@@ -5,7 +5,8 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { readPlatformEnv } from "./platform-env.js";
 import { TerminalPolicyStore } from "./terminal-policy.js";
-import type { RigRepository } from "./rig-repository.js";
+import { RigRepository } from "./rig-repository.js";
+import type { SeatDeliveryGuard } from "./seat-delivery-guard.js";
 import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
@@ -119,6 +120,13 @@ interface SeatMatch {
   entry: NodeInventoryEntry;
 }
 
+/** #5140: the name a seat command hands the delivery guard. A name the guard resolves stays as written. A logical
+ *  pod.member@rig reference becomes its node ID. Send, wake and watchdog delivery don't use this. */
+export function seatCommandRef(guard: SeatDeliveryGuard, ref: string): string {
+  if (guard.maybeTarget(ref)) return ref;
+  return new SeatStatusService({ rigRepo: new RigRepository(guard.db) }).logicalSeatNodeId(ref) ?? ref;
+}
+
 export class SeatStatusService {
   private rigRepo: RigRepository;
   private env: NodeJS.ProcessEnv;
@@ -165,6 +173,16 @@ export class SeatStatusService {
     }
 
     return { ok: true, status: this.projectStatus(ref, matches[0]!.entry) };
+  }
+
+  /** The node a logical seat reference (pod.member@rig) names by this lookup; null for any other spelling, or
+   *  unless exactly that one logical seat matches. */
+  logicalSeatNodeId(seatRef: string): string | null {
+    const ref = seatRef.trim();
+    const parsed = parseSessionName(ref);
+    if (parsed.kind !== "canonical" || !parsed.member.includes(".")) return null;
+    const matches = this.findMatches(ref);
+    return matches.length === 1 && matches[0]!.entry.logicalId === parsed.member ? matches[0]!.entry.nodeId : null;
   }
 
   getStatusByNodeId(nodeId: string): SeatStatusResult {

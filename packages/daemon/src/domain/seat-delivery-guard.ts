@@ -772,8 +772,7 @@ export class SeatDeliveryGuard {
  * resolve by node/canonical address for preferences and lifecycle preflight.
  * #174: an archived rig can keep a binding to the same session name as a live
  * seat, so unarchived matches win; archived ones count only when nothing else
- * matches. Exactly one match is still required. #5140: a dotted logical seat is
- * also named as logical.id@rig, as seat status parses it. */
+ * matches. Exactly one match is still required. */
 export function resolveGuardTarget(db: Database.Database, name: string): GuardTarget | null {
   // Reuse the plan, not its rows: each input check must still see a changed binding or occupant.
   const rows = reusedStatement(db, `SELECT n.id AS nodeId,
@@ -785,11 +784,10 @@ export function resolveGuardTarget(db: Database.Database, name: string): GuardTa
       r.archived_at AS archivedAt
     FROM nodes n JOIN rigs r ON r.id=n.rig_id LEFT JOIN bindings b ON b.node_id=n.id
     WHERE n.id=? OR b.tmux_session=? OR b.tmux_pane=? OR n.logical_id=?
-      OR (instr(n.logical_id,'.')>0 AND n.logical_id || '@' || r.name=?)
       OR (replace(n.logical_id,'.','-') || '@' || r.name=?
         AND (b.tmux_session IS NULL OR b.tmux_session=(SELECT session_name FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1))
       )`)
-    .all(name, name, name, name, name, name) as Array<GuardTarget & { archivedAt: string | null; physicalName: string | null; logicalId: string; rigName: string; latestStatus: string | null }>;
+    .all(name, name, name, name, name) as Array<GuardTarget & { archivedAt: string | null; physicalName: string | null; logicalId: string; rigName: string; latestStatus: string | null }>;
   const eligible = rows.filter(row => row.nodeId === name || row.physicalName === name || row.pane === name || row.logicalId === name
     || !hasOtherSeatHistory(db, name, row.nodeId));
   // A stopped same-seat predecessor may retain the exact physical spelling.
