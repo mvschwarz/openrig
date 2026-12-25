@@ -840,6 +840,20 @@ describe("rig doctor", () => {
     expect(parsed.checks.length).toBeGreaterThan(0);
   });
 
+  it("a config file that can't be parsed is the first failed check, and the other checks still run", async () => {
+    const message = "Config file at /home/me/.openrig/config.json is malformed. Fix the JSON or reset with: rig config reset";
+    const deps = makeDeps({ configStore: { resolve: () => { throw new Error(message); } } });
+    const program = new Command();
+    program.addCommand(doctorCommand(deps));
+
+    const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "doctor", "--json"]));
+
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.healthy).toBe(false);
+    expect(parsed.checks[0]).toEqual({ name: "config_file", status: "fail", message: `${message} The checks below used the default settings.` });
+    expect(parsed.checks.map((check: { name: string }) => check.name)).toEqual(expect.arrayContaining(["node_version", "tmux"]));
+  });
+
   it("--json stays healthy when cmux is only a warning", async () => {
     const deps = makeDeps({
       exec: (cmd: string) => {
