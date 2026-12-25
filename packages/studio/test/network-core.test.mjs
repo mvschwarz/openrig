@@ -1099,3 +1099,22 @@ test("the module has one send, by id; Core's address codes on it keep the send's
   assert.deepEqual(await n.send(agents.find((a) => a.address === ANSWERER).id, { text: "Hi" }), { ok: false, why: WHY.unknownAgent });
   assert.deepEqual(await n.send(agents.find((a) => a.address === OTHER_LEAD).id, { text: "Hi" }), { ok: false, why: "The network didn't accept this request." });
 });
+
+test("no active binding: the newest ended one that knows its network is shown, never the oldest by list order", async () => {
+  const old = binding({ id: "netb-old0000000000000001", hubSeat: `ws-abcd1234-lead@n-${NET}`, networkId: null, connectionId: null, state: "revoked", updatedAt: "2026-12-03T18:28:21.176Z" });
+  const newer = binding({ id: "netb-new0000000000000002", state: "disconnected", updatedAt: "2026-12-22T09:00:00.000Z" });
+  for (const bindings of [[old, newer], [newer, old]]) {
+    const r = await createCoreNetwork({}, fakeCore({ bindings }).deps).agents();
+    assert.equal(r.ended?.state, "disconnected", JSON.stringify(r.ended)); assert.equal(r.ended?.at, "2026-12-22T09:00:00.000Z");
+  }
+});
+
+test("a pinned network id still shows a binding waiting for its ids as waiting, never 'not on this machine'", async () => {
+  const waiting = binding({ id: "netb-wait000000000000003", networkId: null, connectionId: null });
+  const r = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [waiting] }).deps).agents();
+  assert.notEqual(r.notSetUp, true, JSON.stringify(r)); assert.ok(r.why && !/isn't on this machine/.test(r.why), r.why);
+  // A pinned id still never shows another network's binding.
+  const other = binding({ id: "netb-othr000000000000004", networkId: "netother000000000000000000" });
+  const o = await createCoreNetwork({ networkBinding: NET }, fakeCore({ bindings: [other] }).deps).agents();
+  assert.equal(o.notSetUp, true);
+});

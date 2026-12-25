@@ -159,7 +159,9 @@ export default function createCoreNetwork(cfg, deps = {}) {
     const list = r?.status === 200 ? (Array.isArray(r.body) ? r.body : r.body?.bindings) : null;
     if (!Array.isArray(list)) return { why: WHY.unreachable, unread: true };
     const valid = list.filter((b) => b && typeof b.id === "string");
-    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned)) : valid;
+    // A pinned network id also keeps an active binding still waiting for its ids (no network yet), so it reads as waiting, never as
+    // "not on this machine"; another network's binding is still never shown.
+    const usable = pinned ? valid.filter((b) => (/^netb-/.test(pinned) ? b.id === pinned : networkOf(b) === pinned || (networkOf(b) === null && b.state === "active"))) : valid;
     if (pinned && !usable.length) return { why: WHY.pinnedMissing, none: true };
     // An active binding that isn't a network to show is shown as it is, and never reads as no network:
     // - held: Core marks it (`held`: its seat's name breaks the network's naming rule), in Core's words;
@@ -194,7 +196,10 @@ export default function createCoreNetwork(cfg, deps = {}) {
     if (held) return { why: heldWords(held), held: true };
     if (kept.length > 1) return { why: kept.some((b) => keptOf(b).held) ? WHY.held : WHY.waiting, held: true };
     // An ended binding (revoked or disconnected): the supported unavailable state, naming its network so the page stays on it.
-    const ended = usable.find((b) => lead && b.localSession === lead) ?? (usable.length === 1 ? usable[0] : null);
+    // The newest one that knows its network, never the oldest by list order (a revoked pre-0.8.2 binding beside a newer one).
+    const newest = (list) => [...list].sort((x, y) => (networkOf(y) ? 1 : 0) - (networkOf(x) ? 1 : 0) || String(y.updatedAt ?? "").localeCompare(String(x.updatedAt ?? "")))[0] ?? null;
+    const leads = usable.filter((b) => lead && b.localSession === lead);
+    const ended = leads.length ? newest(leads) : (usable.length === 1 ? usable[0] : null);
     return ended ? { why: WHY.notActive, ended: { state: text(ended.state, 20), network: { id: networkOf(ended) }, at: iso(ended.updatedAt) } } : { why: WHY.none, none: true };
   }
 
