@@ -507,7 +507,9 @@ recent lines (1000 by default), rewritten as the pane changes, so only its sessi
 policy is `resume_if_possible`, an agent seat's default). When it doesn't,
 a seat that has run before isn't started fresh on its own: nothing is started for it, and the output names the command
 to start just that seat fresh (`rig seat launch <seat> --fresh --reason "<why>"`). A seat that has no saved startup
-context either isn't offered a fresh start: the output says so, and asks you to restore its original session by hand.
+context either is told it can't be started fresh, and asked to restore its original session by hand. When there was no
+resume token, `rig up` doesn't offer that seat a fresh start. When a resume was tried and failed, `rig up` may still
+offer one; the fresh start then stops for want of startup context, so restore the session by hand.
 A seat set to `relaunch_fresh` or `checkpoint_only` starts a fresh conversation without trying to resume (an ordinary
 terminal seat defaults to `relaunch_fresh`). OpenRig's managed compaction is off by default
 (`policies.claude_compaction.enabled`). When a Claude seat that loads the `openrig-core` plugin compacts, that

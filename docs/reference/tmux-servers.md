@@ -67,7 +67,11 @@ running. A later `rig setup` writes the block back: setup has no option to leave
 `mouse` and `history-limit` until it restarts, or until you set them yourself (for example `tmux set -g mouse off`;
 before tmux 3.7 a new `history-limit` reaches new panes only). `set -g` changes the server's default only: each seat
 session carries its own `mouse on` from the daemon, which the default doesn't override. To turn it off in one seat, run
-`tmux set-option -t <session> mouse off`. The daemon sets it on again for each new seat session. The daemon's `set-clipboard` and `copy-command` don't
+`tmux set-option -t <session> mouse off` on the seat's own server: from inside the seat, or from another shell with the
+server arguments `rig terminal status --json` reports (`tmux.serverArgs`, for example
+`tmux -S <socketPath> set-option -t <session> mouse off`). A plain `tmux` in another shell reaches your default server,
+which with `isolated` isn't the seat's: it can miss the session, or change a session of yours with the same name. The
+daemon sets it on again for each new seat session. The daemon's `set-clipboard` and `copy-command` don't
 come from the file, so removing the block doesn't affect them. They're set again after each daemon restart, so a
 change you make to them lasts until then. There's no setting that turns them off: to keep them off your own server,
 use `terminal.tmux_server isolated` for a new instance.
