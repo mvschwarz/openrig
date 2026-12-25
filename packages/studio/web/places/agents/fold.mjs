@@ -164,6 +164,10 @@ const NOTICE_ONLY = [
   /^No action (?:is )?(?:needed|required), so I(?:'ve| have)? (?:marked|closed) it(?: as)? (?:done|read)[.!]?$/i,
   /^(?:The|This|That) (?:row|notice)(?:'s own text)? says to mark it done once read(?:, so I (?:closed|marked) it(?: done)?)?[.!]?$/i,
   /^No sessions of the person's own were found(?: \(only OpenRig's own \d+, which are skipped\))?[.!]?$/i,
+  /^(?:The|My) (?:standing )?(?:instructions|guidance) (?:are|is) unchanged(?: from what I(?:'ve| have)? already read)?(?:, so I(?:'m| am) (?:closing|marking) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?)?[.!]?$/i,
+  /^I(?:'m| am) (?:closing|marking) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?[.!]?$/i,
+  /^I(?:'ve| have) (?:closed|marked) (?:the|this|that) (?:notice|row)(?: as)?(?: done| read)?[.!]?$/i,
+  /^Nothing (?:new )?(?:here )?needs your attention[.!]?$/i,
 ];
 const noticeSentences = (/** @type {string} */ t) => String(t).split(/(?<=[.?!;])\s+/).map((x) => x.trim().replace(/;$/, ".")).filter(Boolean);
 /** The agent's turns from k that only answer a marked notice: short, no link, and every sentence a known bookkeeping one (a queue id isn't

@@ -135,3 +135,16 @@ test("'Studio has moved' isn't an instructions notice: its own moved rules keep 
   // The kit's tags are exact keys: a look-alike suffix is no notice.
   assert.equal(conversationNotice({ ...kernel, tags: ["openrig-notice:kit-updated-extra"] }), null);
 });
+
+test("an Advisor's word that the instructions are unchanged, or that it closed the notice, folds; news or an ask after it shows", () => {
+  const kit = from("OpenRig: Organize my work was updated.", { notice: "instructions" });
+  for (const t of ["The instructions are unchanged from what I've already read, so I'm closing the notice.", "The guidance is unchanged.",
+    "I'm closing the notice.", "I've marked this notice as read.", "Nothing needs your attention.", "Nothing new needs your attention.", "Nothing new here needs your attention.", "I'm marking this row done.", "I've closed the row."]) {
+    const e = foldEntries([kit, agent(t)], ["0", "1"]);
+    assert.equal(e.length, 1, t); assert.equal(e[0].replies?.[0]?.text, t, t);
+  }
+  for (const t of ["The instructions are unchanged. Your shop page is ready for you to look at.", "I'm closing the notice. Can I publish the gallery now?",
+    "Nothing new needs your attention, but see https://example.com/report for today's numbers."]) {
+    assert.equal(foldEntries([kit, agent(t)], ["0", "1"]).length, 2, t);
+  }
+});
