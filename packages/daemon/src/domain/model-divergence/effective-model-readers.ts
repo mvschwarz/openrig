@@ -283,9 +283,9 @@ export function readPiModelObservation(
   scope: PiOccupantScope,
   maxScanBytes = MAX_SCAN_BYTES,
 ): PiModelObservation {
-  const header = readFirstLine(sessionFile);
-  if (header === null) return { ok: false, reason: `Pi session file ${sessionFile} is unreadable` };
-  const boundary = parsePiSessionHeader(header);
+  const head = readLeadingLines(sessionFile, 2);
+  if (head === null) return { ok: false, reason: `Pi session file ${sessionFile} is unreadable` };
+  const boundary = sessionHeaderBoundary(head);
   if (!boundary) return { ok: false, reason: `Pi session file ${sessionFile} has no readable session header` };
   const picked = scanBackward(sessionFile, (lines) => newestPiModel(lines, boundary, scope), maxScanBytes);
   return picked ?? { ok: false, reason: `no determinate assistant record from the current occupant in the bounded read of ${sessionFile}` };
@@ -328,8 +328,25 @@ function newestPiModel(
   return null;
 }
 
-/** The first line of a file, read bounded (a Pi session header is small). null when unreadable. */
-function readFirstLine(path: string, maxBytes = 64 * 1024): string | null {
+/** The session header's boundary. Pi writes the header as the first line. OMP (18.12.6 and 19.8.9) writes a `title`
+ *  record first, rewritten in place as the session is named, and the header second. Only that one leading title
+ *  record is passed over; anything else before the header is still no header. */
+function sessionHeaderBoundary(head: string[]): PiSessionBoundary | null {
+  return parsePiSessionHeader(head[0] ?? "")
+    ?? (isTitleRecord(head[0]) && head[1] !== undefined ? parsePiSessionHeader(head[1]) : null);
+}
+
+function isTitleRecord(line: string | undefined): boolean {
+  try {
+    const parsed = JSON.parse(line ?? "") as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as Record<string, unknown>)["type"] === "title";
+  } catch {
+    return false;
+  }
+}
+
+/** The first `count` lines of a file, read bounded (the header lines are small). null when unreadable. */
+function readLeadingLines(path: string, count: number, maxBytes = 64 * 1024): string[] | null {
   let fd: number;
   try {
     fd = openSync(path, "r");
@@ -339,9 +356,7 @@ function readFirstLine(path: string, maxBytes = 64 * 1024): string | null {
   try {
     const buf = Buffer.alloc(maxBytes);
     const read = readSync(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, read).toString("utf-8");
-    const newline = text.indexOf("\n");
-    return newline >= 0 ? text.slice(0, newline) : text;
+    return buf.subarray(0, read).toString("utf-8").split("\n").slice(0, count);
   } catch {
     return null;
   } finally {

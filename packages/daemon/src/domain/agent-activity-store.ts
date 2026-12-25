@@ -40,6 +40,8 @@ export interface HookActivityInput {
   /** The provider's own session id the hook reports (Claude's session_id). A stated reset is kept only when this is
    *  the seat's own Claude session (its resume token), so a helper on another login can't park the seat's pool. */
   sessionId?: string | null;
+  /** Claude Code's own permission_mode on the hook ("default" is Manual); kept only for a Claude seat's known modes. */
+  permissionMode?: string | null;
 }
 
 export type RecordHookActivityResult =
@@ -135,6 +137,10 @@ export class AgentActivityStore {
   /** Rows of window reads by read and node, with the window key they were read under. Only rows are kept: occupant,
    *  freshness and time decisions are made from them on every call. */
   private readonly windowMemo = new Map<string, { key: string; rows: unknown[] }>();
+  /** latestUnsupersededFinishedTurn's scan of one remembered window (by the rows' identity, so a changed window is scanned
+   *  again): the Stop it found, before the occupant check, which is made on every call. A burst of node reads parses a
+   *  seat's window once instead of once per read. */
+  private readonly finishedTurnScans = new WeakMap<object, AgentActivity | null>();
 
   constructor(deps: AgentActivityStoreDeps) {
     this.db = deps.db;
@@ -279,7 +285,18 @@ export class AgentActivityStore {
       generation,
     });
     activity.turnId = input.turnId ?? null;
+    // A Claude seat at a permission prompt names what it asks about with the constant descriptor its PermissionRequest left
+    // (#2562: "Bash: npm [arguments hidden]", "Bash: details withheld", "Tool: Write"), never the command itself, so a
+    // prompt card can say more than "a prompt". Only an open request from this occupant counts.
+    if (session.runtime === "claude-code" && activity.state === "needs_input"
+      && ((input.hookEvent === "Notification" && input.subtype === "permission_prompt") || input.hookEvent === "PermissionPromptConfirmed")) {
+      const stop = this.getPermissionStopForNode(session.node_id, session.session_name);
+      if (stop.state === "request_observed") activity.evidence = stop.command;
+    }
     if (input.hookAgentId !== undefined) activity.hookAgentId = input.hookAgentId;
+    if (session.runtime === "claude-code" && typeof input.permissionMode === "string" && CLAUDE_PERMISSION_MODES.has(input.permissionMode)) {
+      activity.claudePermissionMode = input.permissionMode;
+    }
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
@@ -615,7 +632,7 @@ export class AgentActivityStore {
     //      tap's discard-condition change that turns this label into a still-flowing consumer row is a
     //      FOLLOW-ON (verify-demotion) — NOT this fold; in the INTERIM
     //      the unchanged tap still discards it (a bounded regression whose exposure is the mint-race
-    //      transient; mm2 is unaffected — its daemon carries no occupant_tenures table until 0.5.1).
+    //      transient; the other machine is unaffected — its daemon carries no occupant_tenures table until 0.5.1).
     //      Ignorance and evidence get DIFFERENT verdicts; the two paths must not collapse.
     // Gate runs only when a resolver is injected (else legacy clock-only, no label).
     const verdict = this.occupantVerdict(nodeId, activity, referenceTime);
@@ -861,6 +878,36 @@ export class AgentActivityStore {
     return null;
   }
 
+  /** #5275: the current occupant's newest finished Claude turn (a Stop hook) that no later sign-in or billing failure
+   *  followed, or null. Claude sends StopFailure instead of Stop when a turn ends on an API error, so such a Stop is evidence
+   *  the seat's sign-in works. Walks the same records as latestUnsupersededProviderFailure, newest first by the emitter's
+   *  order: a typed authentication or billing StopFailure ends it, and the Stop must be the live occupant's by
+   *  getLatestForNode's generation rules (an unknown, unresolvable or replaced occupant reads null). Only the node's newest
+   *  SOURCE_ORDER_WINDOW records are read. It isn't aged by the freshness window, so it holds while the seat idles. */
+  latestUnsupersededFinishedTurn(input: { nodeId?: string | null; sessionName: string; now?: Date }): AgentActivity | null {
+    const sessionName = physicalSessionName(this.db, input.sessionName);
+    const nodeId = input.nodeId ?? this._resolveSession({ sessionName })?.node_id;
+    if (!nodeId) return null;
+    const rows = this.sessionWindow(nodeId, sessionName);
+    let found = this.finishedTurnScans.get(rows);
+    if (found === undefined) {
+      found = null;
+      for (const row of rows) {
+        const activity = parseActivityPayload(row.payload)?.activity;
+        if (!activity) continue;
+        if (activity.rawEvent === "StopFailure") {
+          const reason = claudeProviderFailureReason(activity.runtime, activity.rawEvent, activity.rawSubtype);
+          if (reason === "provider_auth_error" || reason === "provider_billing_error") break;
+          continue;
+        }
+        if (activity.rawEvent === "Stop" && activity.runtime === "claude-code" && activity.evidenceSource === "runtime_hook") { found = activity; break; }
+      }
+      this.finishedTurnScans.set(rows, found);
+    }
+    if (!found) return null;
+    return "demoted" in this.occupantVerdict(nodeId, found, input.now ?? this.now()) ? null : found;
+  }
+
   /** W2a-1 — the dead-tenure verdict: the claim's occupant generation is REGISTERED FOR THIS NODE and
    *  DIFFERENT from the live generation. The membership gate runs before this helper, so an uncommitted
    *  reservation can never manufacture a positive dead-tenure finding.
@@ -886,7 +933,7 @@ export class AgentActivityStore {
    *  a positive liveness claim). The STORE delivers the row carrying generationProvenance:"unresolved"
    *  at the ACTIVITY layer; turning that label into a still-flowing CONSUMER row is the tap FOLLOW-ON
    *  (verify-demotion) — the unchanged tap still discards it in the
-   *  INTERIM (a bounded regression, mint-race-transient exposure; mm2 has no occupant_tenures table
+   *  INTERIM (a bounded regression, mint-race-transient exposure; the other machine has no occupant_tenures table
    *  until 0.5.1). Kept DISTINCT from generationMismatch: ignorance and evidence get different verdicts,
    *  and the paths must not collapse — at the store now, and at the tap when the follow-on lands. */
   private generationUnresolved(
@@ -959,6 +1006,26 @@ export class AgentActivityStore {
       LIMIT 1
     `).get(sessionName) as SessionLookupRow | undefined;
     return row ?? null;
+  }
+}
+
+/** Claude Code's permission modes as its hooks name them; "default" is the mode Claude labels Manual. */
+export const CLAUDE_PERMISSION_MODES: ReadonlySet<string> = new Set(["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
+
+/** The permission mode a Claude seat's own hooks last reported, from its current occupant only: what Claude actually
+ *  runs in, where the launch plan can only say what was asked for. Null when that occupant hasn't reported one. */
+export function latestClaudePermissionMode(db: Database.Database, nodeId: string): { mode: string; observedAt: string | null } | null {
+  try {
+    const live = (db.prepare("SELECT generation_uuid AS generation FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(nodeId) as { generation: string } | undefined)?.generation;
+    if (!live) return null;
+    const row = db.prepare(`SELECT json_extract(payload, '$.activity.claudePermissionMode') AS mode, json_extract(payload, '$.activity.eventAt') AS observedAt
+      FROM events WHERE node_id = ? AND type = 'agent.activity' AND json_valid(payload)
+        AND json_extract(payload, '$.activity.generation') = ? AND json_type(payload, '$.activity.claudePermissionMode') = 'text'
+      ORDER BY seq DESC LIMIT 1`).get(nodeId, live) as { mode: string; observedAt: string | null } | undefined;
+    return row && CLAUDE_PERMISSION_MODES.has(row.mode) ? row : null;
+  } catch {
+    return null;
   }
 }
 

@@ -1,0 +1,17 @@
+{
+  "//": "typed boundaries with no build. Files opt in with // @ts-check; `npm run typecheck` runs tsc --noEmit over them.",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "target": "es2023",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["es2023", "dom", "dom.iterable"],
+    "strict": false,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": ["web/**/*.mjs", "web/types.d.ts", "server/**/*.mjs"],
+  "exclude": ["node_modules", "**/node_modules"]
+}

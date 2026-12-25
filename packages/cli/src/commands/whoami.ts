@@ -45,7 +45,7 @@ interface WhoamiIdentity {
   memberId: string;
   sessionName: string | null;
   runtime: string;
-  networkBinding?: { id: string; hubSeat: string; hubUrl: string; requestExample?: string };
+  networkBinding?: { id: string; hubSeat: string; connection?: string | null; network?: string | null; hubUrl: string; requestExample?: string; instructions?: string };
 }
 
 interface WhoamiPeer {
@@ -431,7 +431,7 @@ left out. --all-peers lists every one (today's compact output).`)
       console.log(`Transport:  ${id.attachmentType === "external_cli" ? "external_cli (outbound only)" : id.attachmentType}`);
       if (id.networkBinding) {
         const net = id.networkBinding;
-        console.log(`Network:    as ${net.hubSeat} at ${net.hubUrl} (experimental and unsupported). rig network peers lists whom you can ask; rig network request <peer> --id <request-id> --body-file <file> uses your own connection. Binding ${net.id} remains available for explicit selection.`);
+        console.log(`Network:    as ${net.hubSeat}${net.network ? ` on ${net.network}` : ""}${net.connection === null ? " (waiting for the hub's ids)" : ""} at ${net.hubUrl} (experimental and unsupported). rig network peers lists whom you can ask; rig network request <peer> --id <request-id> --body-file <file> uses your own connection. Binding ${net.id} remains available for explicit selection.${net.instructions ? ` Your standing instructions for this network: rig queue show ${net.instructions}.` : ""}`);
       }
       console.log(`Resolved:   via ${data.resolvedBy.replace(/_/g, " ")}`);
 

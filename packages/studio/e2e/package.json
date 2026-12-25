@@ -1,0 +1,13 @@
+{
+  "name": "@openrig/studio-ui-e2e",
+  "private": true,
+  "description": "The Studio UI's browser gate. Its own package so the Studio UI itself keeps no dependencies.",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "smoke:mac": "playwright test --project=macos-smoke"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}

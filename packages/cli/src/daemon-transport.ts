@@ -1,5 +1,6 @@
 import { HttpsProxyAgent, type HttpsProxyAgentOptions } from "https-proxy-agent";
 import type { ClientRequest } from "node:http";
+import { TLSSocket } from "node:tls";
 import { nodeHttpFetch } from "./long-request-fetch.js";
 
 /** A failed proxy connection is not evidence that the daemon answered or stopped. */
@@ -9,6 +10,44 @@ export class SandboxProxyError extends Error {
     super(message);
     this.name = "SandboxProxyError";
   }
+}
+
+/**
+ * Waits for the daemon's TLS handshake through the tunnel to finish. https-proxy-agent returns this socket mid-handshake,
+ * and Node 22.24.0 (nodejs/node#67606; later lines carry the same check) fails a request with "socket hang up" when the
+ * socket it's handed already holds unread bytes: on a busy machine, the daemon's handshake reply. On 'secureConnect' that
+ * reply has been read, and a Node/OpenSSL daemon sends its session tickets only after the client's last handshake message.
+ * Limit: a TLS endpoint that sends its NewSessionTicket in a separate record (a Go server, say, or a TLS-terminating proxy
+ * in front of the daemon) can still trip Node's check after 'secureConnect'. The complete fix is upstream (nodejs/node#68144).
+ */
+function handshakeFinished(socket: TLSSocket, daemon: string, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stopListening = () => {
+      socket.off("secureConnect", onSecure).off("error", fail).off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onSecure = () => {
+      stopListening();
+      resolve();
+    };
+    const fail = (error: unknown) => {
+      stopListening();
+      // This socket never reaches the request, so nothing else listens to it: keep a late error from its tunnel (the tunnel
+      // socket's own abort reaches it as an 'error') from going unhandled.
+      socket.on("error", () => {});
+      socket.destroy();
+      reject(error);
+    };
+    const onClose = () => fail(signal?.aborted ? signal.reason
+      : new Error(`The TLS connection to daemon ${daemon} through the sandbox proxy closed before its handshake finished.`));
+    const onAbort = () => fail(signal?.reason);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    socket.once("secureConnect", onSecure).once("error", fail).once("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 class SandboxProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri> {
@@ -21,15 +60,15 @@ class SandboxProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri> {
     let status: number | undefined;
     const onConnect = (response: { statusCode: number }) => { status = response.statusCode; };
     req.once("proxyConnect", onConnect);
+    let socket: Awaited<ReturnType<HttpsProxyAgent<string>["connect"]>>;
     try {
-      const socket = await super.connect(req, options);
+      socket = await super.connect(req, options);
       if (status !== undefined && status !== 200) {
         // The library has closed the real proxy socket and returned a replay socket. Discard that response before
         // node:http can mistake it for a daemon reply; let the agent reject the request through its normal callback.
         socket.destroy();
         throw new SandboxProxyError(`Sandbox proxy refused CONNECT (HTTP ${status}) for daemon ${this.daemon}; no daemon request was sent.`);
       }
-      return socket;
     } catch (error) {
       if (error instanceof SandboxProxyError || this.callerSignal?.aborted) throw error;
       // Do not retain ECONNREFUSED as the daemon's cause, or expose a proxy URL/parser message with credentials.
@@ -37,6 +76,15 @@ class SandboxProxyAgent<Uri extends string> extends HttpsProxyAgent<Uri> {
     } finally {
       req.removeListener("proxyConnect", onConnect);
     }
+    // CONNECT succeeded, so a TLS error from here on is the daemon's own (a certificate that fails verification, say): the
+    // wait sits outside the catch above. secureConnecting is Node's undocumented flag, set on every TLSSocket and cleared
+    // just before 'secureConnect'. The documented getProtocol() can't stand in: on a client mid-handshake it already reads
+    // "TLSv1.3", not "unknown". The flag is false for an HTTPS proxy's own connection returned for an HTTP daemon, which
+    // must not wait, and if a later Node drops it the socket is handed over at once, as before.
+    if (socket instanceof TLSSocket && (socket as TLSSocket & { secureConnecting?: boolean }).secureConnecting === true) {
+      await handshakeFinished(socket, this.daemon, this.callerSignal);
+    }
+    return socket;
   }
 }
 

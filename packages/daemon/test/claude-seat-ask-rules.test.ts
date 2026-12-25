@@ -19,7 +19,7 @@ import { RigSpecExporter } from "../src/domain/rigspec-exporter.js";
 import { RigSpecCodec, LegacyRigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema, LegacyRigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "../src/domain/claude-permission-rules.js";
-import { operationalLaunchArgs, KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../src/adapters/kernel-authority.js";
+import { operationalLaunchArgs, KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, teamClaudeAllow } from "../src/adapters/kernel-authority.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { composedSeatPermissionPolicy, sendsSeatPermissionPolicy } from "../src/domain/claude-continuation-launch.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
@@ -108,7 +108,7 @@ describe("launch composition puts the seat's asks in the one --settings value", 
   it("keeps the team default's grants and hooks, and the seat's stricter deny, beside its asks", () => {
     const choice = { teamPermissionDefault: true, managedCompaction: true, claudePermissions: selected };
     const settings = settingsOf(operationalLaunchArgs("claude-code", choice));
-    expect(settings.permissions.allow).toEqual([...TEAM_CLAUDE_ALLOW, ...selected.allow]);
+    expect(settings.permissions.allow).toEqual([...teamClaudeAllow(), ...selected.allow]);
     expect(settings.permissions.deny).toEqual(selected.deny);
     expect(settings.permissions.ask).toEqual(expect.arrayContaining(selected.ask));
     expect(settings.hooks).toEqual(settingsOf(operationalLaunchArgs("claude-code", { teamPermissionDefault: true, managedCompaction: true })).hooks);

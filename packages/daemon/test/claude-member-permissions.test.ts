@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { operationalLaunchArgs, TEAM_CLAUDE_ALLOW } from "../src/adapters/kernel-authority.js";
+import { operationalLaunchArgs, teamClaudeAllow } from "../src/adapters/kernel-authority.js";
 
 const settings = (args: string[]) => {
   expect(args.filter(arg => arg === "--settings")).toHaveLength(1);
@@ -13,8 +13,8 @@ describe("per-member Claude permission rules", () => {
     const second = { ...defaults, claudePermissions: { allow: ["Bash(node lane-b.mjs *)"], deny: ["Read(./lane-a/**)"] } };
     const a = settings(operationalLaunchArgs("claude-code", first));
     const b = settings(operationalLaunchArgs("claude-code", second));
-    expect(a.permissions).toEqual({ allow: [...TEAM_CLAUDE_ALLOW, ...first.claudePermissions.allow], deny: first.claudePermissions.deny });
-    expect(b.permissions).toEqual({ allow: [...TEAM_CLAUDE_ALLOW, ...second.claudePermissions.allow], deny: second.claudePermissions.deny });
+    expect(a.permissions).toEqual({ allow: [...teamClaudeAllow(), ...first.claudePermissions.allow], deny: first.claudePermissions.deny });
+    expect(b.permissions).toEqual({ allow: [...teamClaudeAllow(), ...second.claudePermissions.allow], deny: second.claudePermissions.deny });
     expect(a.hooks).toEqual(settings(operationalLaunchArgs("claude-code", defaults)).hooks);
     expect(a.idleCompaction).toBe(false);
   });

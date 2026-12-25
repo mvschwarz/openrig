@@ -28,6 +28,7 @@ import { AgentsBandView } from "./AgentsBandView.js";
 import { FleetBand } from "./FleetBand.js";
 import type { EvidenceContext } from "./EvidenceOpener.js";
 import { sessionMemberLabel } from "../../lib/session-name.js";
+import { appPath } from "@/lib/app-path";
 
 const SURFACE_ACTOR = "human@host";
 
@@ -101,7 +102,7 @@ export function RigAgentsPage() {
           <>
             <span>·</span>
             <span data-testid="rig-agents-anchor">anchored: {anchoredSlice}</span>
-            <a href="/agents" className="hover:underline" data-testid="rig-agents-unanchor">
+            <a href={appPath("/agents")} className="hover:underline" data-testid="rig-agents-unanchor">
               [full rig]
             </a>
           </>

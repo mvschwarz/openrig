@@ -6,6 +6,7 @@ import type { TranscriptStore } from "./transcript-store.js";
 import { resolveWorkspaceContext, type WhoamiWorkspaceBlock } from "./workspace/workspace-resolver.js";
 import { rigStillBeingBuilt } from "./rigs-being-built.js";
 import { shownHubUrl } from "./network/network-requests.js";
+import { closedAsEnded, currentNetworkInstructions } from "./network/network-instructions.js";
 
 export interface WhoamiResult {
   resolvedBy: "node_id" | "session_name";
@@ -31,7 +32,10 @@ export interface WhoamiResult {
     /** The seat's active network binding (`rig network connect`), present only while it has one: the binding id, the
      *  seat's address on the hub, and the hub, with any query hidden as `rig network status` shows it. The peers it can
      *  ask are `rig network peers`'. */
-    networkBinding?: { id: string; hubSeat: string; hubUrl: string; requestExample?: string };
+    networkBinding?: { id: string; hubSeat: string; connection: string | null; network: string | null; hubUrl: string; requestExample?: string;
+      /** The seat's standing instructions for this network, which OpenRig gave it (network-instructions.ts), so a seat whose
+       *  conversation moved on can read them again. Present once given. */
+      instructions?: string };
   };
   peers: Array<{
     logicalId: string;
@@ -174,10 +178,15 @@ export class WhoamiService {
    *  connector has no table, and so no binding. */
   private activeNetworkBinding(nodeId: string): WhoamiResult["identity"]["networkBinding"] {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'network_bindings'").get()) return undefined;
-    const row = this.db.prepare("SELECT id, hub_seat AS hubSeat, hub_url AS hubUrl FROM network_bindings WHERE node_id = ? AND state = 'active'")
-      .get(nodeId) as { id: string; hubSeat: string; hubUrl: string } | undefined;
-    return row && { id: row.id, hubSeat: row.hubSeat, hubUrl: shownHubUrl(row.hubUrl),
-      requestExample: "rig network request <peer> --id <request-id> --body-file <file>" };
+    const row = this.db.prepare("SELECT id, hub_seat AS hubSeat, connection_id AS connection, network_id AS network, hub_url AS hubUrl FROM network_bindings WHERE node_id = ? AND state = 'active'")
+      .get(nodeId) as { id: string; hubSeat: string; connection: string | null; network: string | null; hubUrl: string } | undefined;
+    if (!row) return undefined;
+    // The latest notice given to this binding: an earlier binding's on the same connection isn't this one's, so none is named
+    // until this binding's first pass gives its own.
+    const mine = currentNetworkInstructions(this.db, { nodeId, connectionId: row.connection, networkId: row.network }, row.id);
+    const instructions = mine && !closedAsEnded(this.db, mine) ? mine.id : undefined;
+    return { id: row.id, hubSeat: row.hubSeat, connection: row.connection, network: row.network, hubUrl: shownHubUrl(row.hubUrl),
+      requestExample: "rig network request <peer> --id <request-id> --body-file <file>", ...(instructions ? { instructions } : {}) };
   }
 
   private senderAddress(sessionName: string, nodeId: string): string {
