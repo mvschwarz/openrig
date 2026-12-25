@@ -120,13 +120,12 @@ test("the real host behind a door: the socket (0600 in a 0700 folder) skips the 
   assert.equal(JSON.parse(info.body).door, true);
   // The digests scripts read it the same way: over the socket the config names, never the door's port.
   assert.equal((await studioGet("/api/studio/info", { port, socket: sock })).door, true);
-  // An agent on this machine: what it's offered. This config names no agent apps socket (agent-apps.test.mjs has one), so apps is false;
-  // the agent port is set, so entry is true.
-  const agent = await socketGet(sock, "/api/studio/agent", { ...host, "x-openrig-session": "dev-qa@team" });
-  assert.equal(agent.status, 200, agent.body);
-  assert.deepEqual(JSON.parse(agent.body), { ok: true, seat: "dev-qa@team", apps: false, entry: true });
-  const stranger = await socketGet(sock, "/api/studio/agent", { ...host, "x-openrig-session": "nobody@team" });
-  assert.equal(stranger.status, 403);
+  // A seat named on this socket is refused, live or not: agents have one way in, the daemon's (rig studio …, agent-apps.test.mjs).
+  for (const seat of ["dev-qa@team", "nobody@team"]) {
+    const agent = await socketGet(sock, "/api/studio/agent", { ...host, "x-openrig-session": seat });
+    assert.equal(agent.status, 403, agent.body);
+    assert.match(JSON.parse(agent.body).why, /rig studio open/);
+  }
   // The agent port: 127.0.0.1 only, its own Host, and nothing without a link's session.
   const wrongHost = await new Promise((resolve, reject) => { const r = http.get({ host: "127.0.0.1", port: agentPort, path: "/", headers: { host: `localhost:${agentPort}` } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); }); r.on("error", reject); });
   assert.equal(wrongHost, 403);

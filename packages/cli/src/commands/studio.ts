@@ -21,7 +21,7 @@ export function contractBody(text: string): Record<string, unknown> {
 
 export function studioCommand(client?: () => Promise<StudioClient>): Command {
   const connect = client ?? (async () => { const { DaemonClient } = await import("../client.js"); return new DaemonClient() as StudioClient; });
-  const run = async (app: string, verb: "drive" | "focus" | "annotations", body: string | undefined, query?: string) => {
+  const run = async (app: string, verb: "drive" | "focus" | "annotations" | "open", body: string | undefined, query?: string) => {
     let payload: Record<string, unknown> | undefined;
     try { payload = body === undefined ? undefined : contractBody(body); }
     catch (error) { console.error((error as Error).message); process.exitCode = 1; return; }
@@ -63,5 +63,9 @@ export function studioCommand(client?: () => Promise<StudioClient>): Command {
     .argument("<app>", "The app's id")
     .argument("<body>", "The annotations body as JSON ({ scope, records }), or @file")
     .action((app: string, body: string) => run(app, "annotations", body));
+  studio.command("open")
+    .description("Get a single-use link that opens an app's page as this agent (on this machine's agent port, behind its door)")
+    .argument("<app>", "The app's id")
+    .action((app: string) => run(app, "open", "{}"));
   return studio;
 }

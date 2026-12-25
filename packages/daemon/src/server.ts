@@ -988,9 +988,10 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ ok: false, why: "Run rig studio from an agent's seat: a browser page can't act as an agent." }, 403);
       }
       const { app: appId, verb } = c.req.param();
-      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations"].includes(verb)) {
-        return c.json({ ok: false, why: "Use an app's id and drive, focus or annotations." }, 400);
+      if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(appId) || !["drive", "focus", "annotations", "open"].includes(verb)) {
+        return c.json({ ok: false, why: "Use an app's id and drive, focus, annotations or open." }, 400);
       }
+      if (verb === "open" && c.req.method !== "POST") return c.json({ ok: false, why: "Open an app with rig studio open <app>." }, 400);
       const seat = c.req.header(SENDER_IDENTITY_HEADER)?.trim();
       if (!seat) return c.json({ ok: false, error: "actor_required", why: "Run this from an agent's seat, so Studio knows which agent it is." }, 400);
       const entry = deps.studioEntry;

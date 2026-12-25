@@ -211,6 +211,10 @@ const recorder = (seen) => http.createServer((req, res) => {
   req.on("end", () => { seen.push({ url: req.url, method: req.method, headers: { ...req.headers }, body: b }); res.writeHead(200, { "content-type": "application/json", etag: '"e1"' }); res.end(JSON.stringify({ ok: true, from: "runtime" })); });
 });
 
+const DAEMON_KEY = "daemon-key-for-tests-0123456789";
+/** What this machine's OpenRig sends for an agent (rig studio …): its key and the seat its transport proved, with no sign-in. */
+const fromDaemon = (w, seat, key = DAEMON_KEY) => fetch(`http://127.0.0.1:${w.cfg.port}/api/studio/agent-write/notes/open`, { method: "POST", redirect: "manual",
+  headers: { "content-type": "application/json", "x-openrig-daemon-key": key, "x-openrig-session": seat }, body: "{}" });
 /** The host as Core starts it behind a door, in this process: an ingress port, the local socket and the agent port, with an apps runtime
  *  stand-in on TCP (where people's requests go) and one on the agent socket (where an agent's go). */
 async function hostWorld(t, { agentSocket = true } = {}) {
@@ -221,7 +225,7 @@ async function hostWorld(t, { agentSocket = true } = {}) {
   if (agentSocket) { const s = recorder(sockSeen); await new Promise((r) => s.listen(agentSock, r)); t.after(() => { s.closeAllConnections?.(); s.close(); }); }
   const [port, agentPort] = [await freePort(), await freePort()];
   const cfg = { port, origins: [], daemon: await fakeDaemon(t), bearer: "", workspace: "W", owner: { name: "Owner" }, writes: false, appsRoot: null, roots: {},
-    door: doorFile(), localSocket: localSock, agentPort, sdkRuntime: `http://127.0.0.1:${tcpRuntime.address().port}`,
+    door: doorFile(), localSocket: localSock, agentPort, daemonKey: DAEMON_KEY, sdkRuntime: `http://127.0.0.1:${tcpRuntime.address().port}`,
     ...(agentSocket ? { agentAppsSocket: agentSock } : {}), apps: [{ id: "notes", frame: "/surfaces/notes.html" }] };
   const h = await createHost(cfg); t.after(() => h.close());
   const serve = (mark, listen) => { const s = http.createServer((req, res) => { mark(req); return h(req, res); }); s.on("upgrade", (req, socket, head) => { mark(req); return h.upgrade(req, socket, head); }); return new Promise((r) => { listen(s, r); t.after(() => { s.closeAllConnections?.(); s.close(); }); }); };
@@ -231,35 +235,30 @@ async function hostWorld(t, { agentSocket = true } = {}) {
   return { cfg, localSock, agentSock, tcpSeen, sockSeen, host: { host: `127.0.0.1:${port}` } };
 }
 
-test("host: an agent's app request goes over the agent socket with its checked seat, never a client's identity; nothing over TCP", async (t) => {
+test("host: a seat named on the local socket is refused; an agent's way in is the daemon's, which the door lets through only with its key", async (t) => {
   const w = await hostWorld(t);
-  const info = await socketRequest(w.localSock, "/api/studio/agent", { headers: { ...w.host, "x-openrig-session": "dev-qa@team" } });
-  assert.deepEqual(JSON.parse(info.body), { ok: true, seat: "dev-qa@team", apps: true, entry: true });
-  const r = await socketRequest(w.localSock, "/api/notes/list?x=1", { headers: { ...w.host, "x-openrig-session": "dev-qa@team", accept: "application/json",
-    cookie: "s=ada", authorization: "Bearer forged", "x-openrig-signin": "forged", "x-openrig-identity": "owner", "x-openrig-by": '{"person":"ada"}' } });
-  assert.equal(r.status, 200, r.body);
-  assert.deepEqual(JSON.parse(r.body), { ok: true, from: "runtime" });
-  assert.equal(r.headers.etag, '"e1"', "the runtime's answer headers, as for people");
-  assert.equal(w.tcpSeen.length, 0, "never the TCP forward");
-  assert.equal(w.sockSeen.length, 1);
-  const got = w.sockSeen[0];
-  assert.equal(got.url, "/api/notes/list?x=1");
-  assert.equal(got.headers["x-openrig-session"], "dev-qa@team", "the seat this host checked");
-  assert.equal(got.headers.host, new URL(w.cfg.sdkRuntime).host);
-  for (const k of ["cookie", "authorization", "x-openrig-signin", "x-openrig-identity", "x-openrig-by"]) assert.equal(got.headers[k], undefined, k);
-  // A seat Core doesn't report running on this machine: refused here, and nothing reaches either runtime.
-  const stranger = await socketRequest(w.localSock, "/api/notes/list", { headers: { ...w.host, "x-openrig-session": "nobody@team" } });
-  assert.equal(stranger.status, 403);
-  assert.equal(w.sockSeen.length, 1); assert.equal(w.tcpSeen.length, 0);
+  const r = await socketRequest(w.localSock, "/api/notes/list", { headers: { ...w.host, "x-openrig-session": "dev-qa@team" } });
+  assert.equal(r.status, 403); assert.match(JSON.parse(r.body).why, /rig studio open/);
+  assert.equal(w.sockSeen.length, 0); assert.equal(w.tcpSeen.length, 0);
+  // The daemon's route with its key: past the door, no sign-in. A wrong key, or none, goes to the door like any request.
+  const ok = await fromDaemon(w, "dev-qa@team"); assert.equal(ok.status, 200, await ok.clone().text()); await ok.body?.cancel();
+  const wrong = await fromDaemon(w, "dev-qa@team", "not-the-key"); assert.equal(wrong.status, 302, "the door decides"); await wrong.body?.cancel();
+  // A seat Core doesn't report running on this machine: refused even with the key.
+  const stranger = await fromDaemon(w, "nobody@team"); assert.equal(stranger.status, 403); await stranger.body?.cancel();
 });
 
-test("host: the agent link's session reaches the agent socket too, with the agent port's Host for the page's own Origin", async (t) => {
+test("host: rig studio open mints a single-use agent link; its session reaches the agent socket with the agent port's Host for the page's own Origin", async (t) => {
   const w = await hostWorld(t);
-  const mint = await socketRequest(w.localSock, "/api/studio/agent-entry", { method: "POST", headers: { ...w.host, origin: `http://127.0.0.1:${w.cfg.port}`, "content-type": "application/json", "x-openrig-session": "dev-qa@team" }, body: JSON.stringify({ app: "notes" }) });
-  assert.equal(mint.status, 200, mint.body);
-  const link = new URL(JSON.parse(mint.body).url);
+  const mint = await fromDaemon(w, "dev-qa@team");
+  assert.equal(mint.status, 200, await mint.clone().text());
+  const minted = await mint.json();
+  assert.equal(minted.seat, "dev-qa@team"); assert.equal(minted.app, "notes");
+  const link = new URL(minted.url);
+  assert.equal(link.host, `127.0.0.1:${w.cfg.agentPort}`);
   const entry = await fetch(link, { redirect: "manual" });
   assert.equal(entry.status, 303); await entry.body?.cancel();
+  const again = await fetch(link, { redirect: "manual" });
+  assert.equal(again.status, 403, "single use"); await again.body?.cancel();
   const cookie = String(entry.headers.get("set-cookie")).split(";")[0];
   const agentOrigin = `http://127.0.0.1:${w.cfg.agentPort}`;
   const save = await fetch(`${agentOrigin}/api/notes/save`, { method: "POST", headers: { cookie, origin: agentOrigin, "content-type": "application/json", "x-openrig-session": "other@team", "x-openrig-identity": "owner" }, body: JSON.stringify({ text: "hi" }) });
@@ -286,12 +285,10 @@ test("host: a person's request behind the door goes over TCP with the door's cre
   assert.equal(w.tcpSeen[0].headers["x-openrig-identity"], undefined);
 });
 
-test("host: without the agent socket, apps is false and an agent's app request finds nothing to open; people are unaffected", async (t) => {
+test("host: without the agent socket, rig studio open finds nothing to open; people are unaffected", async (t) => {
   const w = await hostWorld(t, { agentSocket: false });
-  const info = await socketRequest(w.localSock, "/api/studio/agent", { headers: { ...w.host, "x-openrig-session": "dev-qa@team" } });
-  assert.deepEqual(JSON.parse(info.body), { ok: true, seat: "dev-qa@team", apps: false, entry: true });
-  const r = await socketRequest(w.localSock, "/api/notes/list", { headers: { ...w.host, "x-openrig-session": "dev-qa@team" } });
-  assert.equal(r.status, 404); assert.deepEqual(JSON.parse(r.body), { ok: false, why: AGENT_NO_APPS });
+  const r = await fromDaemon(w, "dev-qa@team");
+  assert.equal(r.status, 404); assert.deepEqual(await r.json(), { ok: false, why: AGENT_NO_APPS });
   assert.equal(w.tcpSeen.length, 0);
   const person = await fetch(`http://127.0.0.1:${w.cfg.port}/api/notes/list`, { headers: { cookie: "s=ada" } });
   assert.equal(person.status, 200); await person.body?.cancel();

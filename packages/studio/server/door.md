@@ -41,8 +41,8 @@ rig config set studio.environment_file /absolute/path/studio-environment.json
 | `invite` | Optional. Where people are invited: an https URL or a path on Studio's own address. With it, the account menu offers **Invite people**, and People's Invite people opens it too. |
 | `doorTimeoutMs` | Optional. How long your door may take to decide a request, in milliseconds: a whole number from 500 to 30000. Without it, 2000 (see **Fail closed** below). |
 | `pressDuties` | Optional. `false` turns off this Studio's own Press duties (its scheduled posts and front page). Set it on a Studio whose Press duties another Studio on the same machine performs, so the posts aren't made twice. Without it, or `true`, this Studio performs them as usual. |
-| `localSocket` | Optional. Studio's local socket, for agents and scripts on this computer (see **The local socket and the agent port** below): an absolute path of at most 103 bytes, with no control characters, inside the home folder of the user OpenRig runs as. Studio makes the socket's folder (its parent must exist) or checks it: a real folder that user owns, mode 0700, with no folder above it writable by another user. The socket itself is 0600. |
-| `agentPort` | Optional, and only with `localSocket`. A loopback port from 1024 to 65535 where an agent on this computer opens the link it was given over the local socket. Never the UI's `port` or one of its `previews`; Studio's own ports are chosen around it. |
+| `localSocket` | Optional. Studio's local socket, for scripts on this computer (see **The local socket and the agent port** below): an absolute path of at most 103 bytes, with no control characters, inside the home folder of the user OpenRig runs as. Studio makes the socket's folder (its parent must exist) or checks it: a real folder that user owns, mode 0700, with no folder above it writable by another user. The socket itself is 0600. |
+| `agentPort` | Optional, and only with `localSocket`. A loopback port from 1024 to 65535 where an agent on this computer opens the link `rig studio open` gave it. Never the UI's `port` or one of its `previews`; Studio's own ports are chosen around it. |
 
 Other keys are ignored, with one log line each. OpenRig reads and checks the file every time it starts Studio. If the
 file can't be read, isn't JSON, names no door, or fails any check, **Studio stays off** and its status says why. It
@@ -207,20 +207,23 @@ only this computer, so there's no sign-in to skip.
   socket is 0600, in a folder that is 0700. So its requests and live connections skip your door. They come with no principal, so
   they act as no person, as a principal that names no registered person does (above). The digests skill's scripts read and write
   Studio here, since your door answers Studio's TCP port.
-- **An agent on the local socket** names itself with `x-openrig-session`: its seat, which Core must report running on this
-  computer. `GET /api/studio/agent` answers what this Studio offers it, `{ ok, seat, apps, entry }`. `entry` is `true` when an
-  agent port is set, and then `POST /api/studio/agent-entry` with `{ "app": "<id>" }` (and Studio's own `Origin`) makes a link to one of the apps on the agent
-  port, usable once within a minute. `apps` says whether this Studio serves its apps to an agent: `true` with a door, a local
-  socket, an agent port and the apps runtime (see **Agents and the apps**), else `false`, and then an agent finds no apps to
-  open.
+- **Agents don't name themselves on the local socket.** A request there that names a seat (`x-openrig-session`) is refused.
+  An agent has one way in, the same as for driving, focusing and annotating an app: this computer's OpenRig, which proves the
+  agent's seat by its own transport and carries the request to Studio with the key it gave Studio at start (`rig studio drive|focus|
+  annotate|open`). That request reaches Studio's `/api/studio/agent-write/…` past your door, because the key is OpenRig's proof,
+  as the local socket's is the computer user's. `rig studio open <app>` returns a link to one of the apps on the agent port,
+  usable once within a minute, when this Studio serves its apps to an agent (a door, a local socket, an agent port and the apps
+  runtime; see **Agents and the apps**). Otherwise it says there are no apps to open.
 - **The agent port** (`agentPort`) listens on 127.0.0.1 only and answers only at `127.0.0.1:<agentPort>`. Any process on this
   computer can reach a loopback port, another user's included, so the port serves nothing without a link: opening one sets a
   cookie for this port alone, good for 30 minutes.
 
 ### Agents and the apps
 
-With a `localSocket` and an `agentPort`, an agent on this computer opens the apps (Files, Writing) as itself, over the local
-socket or through a link on the agent port. Your door still decides every person's request; agents never pass through it.
+With a `localSocket` and an `agentPort`, an agent on this computer opens the apps (Files, Writing) as itself, through a link
+`rig studio open` gave it on the agent port. Your door still decides every person's request; agents never pass through it.
+Who the agent is comes from OpenRig's own check of its seat, as for `rig studio drive` and `focus`. The agent socket below is
+only the UI host's internal hop to the apps runtime behind a door, not a second way of proving an agent.
 
 - **How it's wired.** OpenRig gives the SDK its own hooks module, `server/agent-hooks.mjs`, as `STUDIO_SERVER_HOOKS`, with
   your door's path in `OPENRIG_STUDIO_DOOR`. It loads your door with the same `ctx` and passes on everything your door returns:

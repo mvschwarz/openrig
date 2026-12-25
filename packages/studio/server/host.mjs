@@ -2849,29 +2849,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (p.startsWith("/surfaces/") && !(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.frame === p)) return json(res, 404, { ok: false, why: "That page isn't one of this machine's apps." });
     return sdkProxy(req, res, cfg, url, { agent: seat }, guard);
   };
-  /** A request on the local socket that names a seat: that seat, checked, or a refusal. Never the owner seat in its place. */
-  const agentLocal = async (req, res) => {
-    const seat = req.headers["x-openrig-session"];
-    if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
-    const url = new URL(req.url, "http://x");
-    // What this machine offers an agent, so a check can tell "nothing here" from "the app failed". entry: whether it has an agent port for
-    // the links below. apps: whether this Studio serves its apps to an agent, which it does over the apps runtime's agent socket
-    // (agentAppsSocketOf: a door, this socket, an agent port and the apps runtime), matching what an app request from an agent gets.
-    if (url.pathname === "/api/studio/agent" && req.method === "GET") return json(res, 200, { ok: true, seat, apps: Boolean(agentAppsSocketOf(cfg)), entry: Boolean(cfg.agentPort) });
-    if (url.pathname === "/api/studio/agent-entry" && req.method === "POST") {
-      const bad = requestGuard(req, cfg, { write: true });
-      if (bad) return json(res, 403, { ok: false, why: bad });
-      if (!cfg.agentPort) return json(res, 404, { ok: false, why: "This machine has no agent entry yet." });
-      let app = null; try { const b = JSON.parse(await readBody(req, 1024) || "{}"); app = typeof b?.app === "string" ? b.app : null; } catch { app = null; }
-      const frame = app && /^[a-z0-9][a-z0-9-]{0,63}$/.test(app) ? appFrame(app) : null;
-      if (!frame) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
-      sweep(agentLinks);
-      const t = randomBytes(24).toString("base64url");
-      agentLinks.set(t, { seat, to: frame, until: now() + AGENT_LINK_MS });
-      return json(res, 200, { ok: true, url: `${agentOrigin()}/agent-entry?t=${t}`, app, seat, expiresInSeconds: AGENT_LINK_MS / 1000 });
-    }
-    return toApps(req, res, seat, url, (r, o) => requestGuard(r, cfg, o));
-  };
+  /** A request on the local socket that names a seat. Agents have one way in, the daemon's (rig studio drive|focus|annotate|open: the
+   *  seat proven by its transport, carried here with the daemon's key), so a seat named on this socket is refused, never taken on its word.
+   *  The socket stays for this machine's own processes with no seat (the box's checks read /api/studio/info over it). */
+  const agentLocal = (req, res) => json(res, 403, { ok: false, why: "An agent opens this machine's apps with rig studio open <app>, through this machine's OpenRig." });
   /** An agent's request to one of this machine's apps (the app contract's drive, focus and annotations), carried by this machine's OpenRig
    *  (rig studio drive|focus|annotate, behind the daemon's bearer): the daemon's key, a live seat, a registered app, never a browser. The
    *  contract's own body goes to the apps runtime, with the seat as `by`, so what the agent did is recorded as that agent's. */
@@ -2882,12 +2863,24 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (bad) return json(res, 403, { ok: false, why: bad });
     if (req.headers.origin !== undefined) return json(res, 403, { ok: false, why: "Use this machine's own page." });
     const m = AGENT_WRITE.exec(url.pathname);
-    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations"))) return json(res, 404, { ok: false, why: "An agent drives, focuses or annotates this machine's apps only." });
+    if (!m || !(req.method === "POST" || (req.method === "GET" && m[2] !== "annotations" && m[2] !== "open"))) return json(res, 404, { ok: false, why: "An agent drives, focuses, annotates or opens this machine's apps only." });
     const seat = req.headers["x-openrig-session"];
     if (typeof seat !== "string" || !(await seatIsLive(seat))) return json(res, 403, { ok: false, why: "That isn't a live agent on this machine." });
     const [, app, verb] = m;
     if (!(registeredApps(cfg) ?? cfg.apps ?? []).some((a) => a?.id === app)) return json(res, 404, { ok: false, why: "That isn't one of this machine's apps." });
     if (!cfg.sdkRuntime) return json(res, 404, { ok: false, why: "This machine's apps aren't running." });
+    // open (rig studio open <app>): a single-use link on the agent port that opens the app's page as this seat. The same way in as drive,
+    // focus and annotate: the daemon proves the seat by its transport and carries it here with its key; the agent port only redeems it.
+    if (verb === "open") {
+      if (req.method !== "POST") return json(res, 404, { ok: false, why: "Open an app with a POST." });
+      if (!cfg.agentPort || !agentAppsSocketOf(cfg)) return json(res, 404, { ok: false, why: AGENT_NO_APPS });
+      const frame = appFrame(app);
+      if (!frame) return json(res, 404, { ok: false, why: "That app has no page an agent can open." });
+      sweep(agentLinks);
+      const t = randomBytes(24).toString("base64url");
+      agentLinks.set(t, { seat, to: frame, until: now() + AGENT_LINK_MS });
+      return json(res, 200, { ok: true, url: `${agentOrigin()}/agent-entry?t=${t}`, app, seat, expiresInSeconds: AGENT_LINK_MS / 1000 });
+    }
     const target = new URL(AGENT_VERB_PATH[verb], cfg.sdkRuntime);
     // Drive goes to the surface the app's page polls: its own id, except the project app (catalog id local-preview), whose page is its
     // registered surface (surface with its own address, else its frame's /surfaces/<surface>.html).
@@ -2942,6 +2935,10 @@ export async function createHost(cfg, { fetchImpl = fetch, boxChat = null, files
     if (new URL(req.url ?? "/", "http://x").pathname === "/healthz" && (req.method === "GET" || req.method === "HEAD") && !req.headers?.upgrade) return health(req, res);
     if (req.openrigAgentListener === true) return agentListener(req, res);
     if (fromLocalSocket(req) && req.headers?.["x-openrig-session"] !== undefined) return agentLocal(req, res);
+    // An agent's request carried by this machine's OpenRig with the key it gave Studio at start: the daemon's proof of the seat, as the
+    // local socket's is the box user's, so it doesn't wait on a person's sign-in at the door. Anything else under this path goes on to the door.
+    { const p0 = new URL(req.url ?? "/", "http://x").pathname;
+      if (p0.startsWith("/api/studio/agent-write/") && !req.headers?.upgrade && sameSecret(req.headers["x-openrig-daemon-key"], cfg.daemonKey)) return agentWrite(req, res, new URL(req.url, "http://x")); }
     if (!(await door(req))) {
       // The refusal's value ("public" or "exposed") in x-openrig-refused. A page load gets words, never raw JSON; API reads stay JSON.
       if (req.openrigRefusal) res.setHeader("x-openrig-refused", req.openrigRefusal);
@@ -3911,7 +3908,7 @@ export function passHeaders(r, keys) {
 }
 
 /** An agent's app request (agentWrite): /api/studio/agent-write/<app>/<drive|focus|annotations>, and where each goes in the apps runtime. */
-export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations)$/;
+export const AGENT_WRITE = /^\/api\/studio\/agent-write\/([a-z0-9][a-z0-9-]{0,63})\/(drive|focus|annotations|open)$/;
 export const AGENT_VERB_PATH = Object.freeze({ drive: "/api/drive", focus: "/api/focus", annotations: "/api/annotations" });
 /** The same secret, compared in constant time; an empty one is never a match. */
 export function sameSecret(given, want) {
