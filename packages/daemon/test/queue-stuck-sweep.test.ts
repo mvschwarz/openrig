@@ -2051,20 +2051,25 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
   });
 
   it("a relay whose work has ended retires, naming that work; one whose work is open, missing or a prompt's stays; a claimed one keeps its custody", async () => {
-    const [done, handed, open, prompt] = [await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r")];
+    const [done, handed, unrecorded, open, prompt] = [await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"), await mkRow("dev@r"),
+      await mkRow("dev@r")];
     db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(done.qitemId);
-    db.prepare("UPDATE queue_items SET state = 'handed-off' WHERE qitem_id = ?").run(handed.qitemId);
+    // A handoff records its successor; a generic update can write handed-off with none, which isn't a handoff the relay can trust.
+    db.prepare("UPDATE queue_items SET state = 'handed-off', handed_off_to = 'next@r', closure_reason = 'handed_off_to', closure_target = 'next@r' WHERE qitem_id = ?")
+      .run(handed.qitemId);
+    db.prepare("UPDATE queue_items SET state = 'handed-off' WHERE qitem_id = ?").run(unrecorded.qitemId);
     db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on', tags = ? WHERE qitem_id = ?")
       .run(JSON.stringify(["wake-prompt-refusal"]), prompt.qitemId);
-    const relays = { done: await relayFor(done.qitemId), handed: await relayFor(handed.qitemId), open: await relayFor(open.qitemId),
-      prompt: await relayFor(prompt.qitemId), missing: await relayFor("qitem-no-such-work"), claimed: await relayFor(done.qitemId, "2") };
+    const relays = { done: await relayFor(done.qitemId), handed: await relayFor(handed.qitemId), unrecorded: await relayFor(unrecorded.qitemId),
+      open: await relayFor(open.qitemId), prompt: await relayFor(prompt.qitemId), missing: await relayFor("qitem-no-such-work"),
+      claimed: await relayFor(done.qitemId, "2") };
     db.prepare("UPDATE queue_items SET state = 'in-progress', claimed_at = ? WHERE qitem_id = ?").run(new Date().toISOString(), relays.claimed);
     await runSweep({ resolveOrchestrator: () => "orch@r" });
     for (const [relay, work, state] of [[relays.done, done.qitemId, "done"], [relays.handed, handed.qitemId, "handed-off"]] as const) {
       expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
       expect(relayNotes(relay)).toEqual([expect.stringContaining(`the work it was raised for, ${work}, has ended (${state})`)]);
     }
-    for (const relay of [relays.open, relays.prompt, relays.missing]) {
+    for (const relay of [relays.unrecorded, relays.open, relays.prompt, relays.missing]) {
       expect(repo.getById(relay)!.state).toBe("pending");
       expect(relayNotes(relay)).toEqual([]);
     }
@@ -2074,6 +2079,23 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     await runSweep({ resolveOrchestrator: () => "orch@r" });
     expect(relayNotes(relays.claimed)).toHaveLength(1);
     expect(repo.getById(relays.open)!.state).toBe("pending");
+  });
+
+  it("a relay noted while claimed, then put back unclaimed, retires on the next pass", async () => {
+    const work = await mkRow("dev@r");
+    db.prepare("UPDATE queue_items SET state = 'done', closure_reason = 'no-follow-on' WHERE qitem_id = ?").run(work.qitemId);
+    const relay = await relayFor(work.qitemId);
+    repo.claim({ qitemId: relay, destinationSession: "worker@r" });
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relay)!.state).toBe("in-progress");
+    expect(relayNotes(relay)).toHaveLength(1);
+    repo.unclaim(relay, "worker@r", "returned unanswered");
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(repo.getById(relay)).toMatchObject({ state: "done", closureReason: "no-follow-on" });
+    // The close carries the same words; nothing else is noted, then or on a later pass.
+    expect(relayNotes(relay)).toHaveLength(2);
+    await runSweep({ resolveOrchestrator: () => "orch@r" });
+    expect(relayNotes(relay)).toHaveLength(2);
   });
 
   it("an unclaimed finding filed about OpenRig's relay before this change closes, naming why", async () => {
