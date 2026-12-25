@@ -132,22 +132,35 @@ export function parseProofContract(prdContent: string): string[] | null {
 }
 
 /**
- * The R promises of a slice's `## Requirements` list (Studio's plan shape):
- * one per bullet that starts `R<n>.` or `R<n>:`, as `{ id: "R1", text }` with
- * the bullet's first line. A bracketed scaffold bullet (`- [R1. …]`) is not
- * one. Null when the document has no such section.
+ * The R promises of a slice's requirements list, read exactly as Studio's Work reads SPEC.md (planproof.mjs parseSpec), so a drop
+ * names an R the person can see: HTML comments and fenced blocks aren't the plan (the scaffold's own example sits in a comment), the
+ * first `## Requirements` section counts, also with a one-word qualifier ("Key requirements", never "Non-requirements"), a bullet is
+ * indented at most three spaces, a `**R1. …**` label loses its bold, and an R's number is a number (`R01` is R1). Each item is
+ * `{ id: "R1", text }`, text being the bullet's first line. A bracketed scaffold bullet (`- [R1. …]`) is not one. Null when the
+ * document has no such section.
  */
 export function parseRequirementItems(doc: string): Array<{ id: string; text: string }> | null {
-  const lines = doc.split("\n");
-  const start = lines.findIndex((l) => /^##\s+Requirements\s*$/i.test(l.trim()));
-  if (start === -1) return null;
+  let fence: string | null = null, inReq = false, found = false;
   const items: Array<{ id: string; text: string }> = [];
-  for (let i = start + 1; i < lines.length && !/^##\s/.test(lines[i]!); i++) {
-    // The same R as Studio's Work counts (planproof.mjs): `R1.`, `R1:`, `R1)`, `R1 -` or `R1 <text>`.
-    const m = /^\s*[-*+]\s+(?:\*{1,2}|_{1,2})?(R\d{1,3})\b[.:)\s-]/.exec(lines[i]!);
-    if (m) items.push({ id: m[1]!.toUpperCase(), text: lines[i]!.replace(/^\s*[-*+]\s+/, "").trim() });
+  for (const line of doc.replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/)) {
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) { if (f && f[1]![0] === fence[0] && f[1]!.length >= fence.length && !f[2]!.trim()) fence = null; continue; }
+    if (f) { fence = f[1]!; continue; }
+    const h = /^##\s+(.+?)\s*#*\s*$/.exec(line);
+    if (h) {
+      if (inReq) break;   // Studio reads the first requirements section only
+      inReq = !found && /^(?!non[\s-])(?:[a-z]+[\s-])?requirements\b/i.test(h[1]!);
+      found ||= inReq;
+      continue;
+    }
+    if (!inReq) continue;
+    const b = /^\s{0,3}[-*+]\s+(.*)$/.exec(line);
+    if (!b) continue;
+    const text = b[1]!.trim();
+    const m = /^\s*R(\d{1,3})\b[.:)\s-]*(.*)$/.exec(text.replace(/^\*\*(R\d+\b(?:[^`*]|`[^`]*`)*?)\*\*/, "$1"));
+    if (m) items.push({ id: `R${Number(m[1])}`, text });
   }
-  return items;
+  return found ? items : null;
 }
 
 function isVideoFile(filePath: string): boolean {

@@ -24,7 +24,7 @@
          agreed: the decision or direction that agreed it
        Now: Proven
      Put media under `proof/`, then attach it with the drop verb, not by hand:
-       rig proof add {{id}} --artifact-type qa --verdict PASS --candidate-sha <tip> --evidences "R1" --media "<file>"
+       rig proof add {{slice}} --mission {{mission}} --artifact-type qa --verdict PASS --candidate-sha <tip> --money-evidence "<one line>" --evidences "R1" --media "<file>"
      Hand-placing files without a drop leaves them unpaired and `unverified`. -->
 
 Closed by: [who closed the slice]   Date: [when]

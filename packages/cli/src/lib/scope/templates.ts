@@ -173,11 +173,14 @@ export function renderSliceProgressTemplate(sliceName: string): string {
 export interface SliceProofRenderOpts {
   id: string;
   title: string;
+  /** The slice's folder and its mission's name, for the example `rig proof add <folder> --mission <mission>` (a slice id isn't found). */
+  slice?: string;
+  mission?: string;
 }
 
 export function renderSliceProofTemplate(opts: SliceProofRenderOpts): string {
   const raw = fs.readFileSync(resolveTemplate("proof.md"), "utf8");
-  return replacePlaceholders(raw, { id: opts.id, title: opts.title });
+  return replacePlaceholders(raw, { id: opts.id, title: opts.title, slice: opts.slice ?? "<slice folder>", mission: opts.mission ?? "<mission>" });
 }
 
 /** Convert a folder-slug to a title-cased display name. */

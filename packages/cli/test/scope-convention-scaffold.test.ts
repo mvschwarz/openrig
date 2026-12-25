@@ -548,4 +548,11 @@ describe("OPR.0.4.4.23 teaching surfaces name the drop verb", () => {
     expect(proof).toContain("SPEC.md");
     expect(proof).toContain("Hand-placing files without a drop");
   });
+
+  it("the PROOF.md example runs as written: the slice by its folder and mission (an id isn't found), with the money line proof add requires", () => {
+    const proof = renderSliceProofTemplate({ id: RENDER_OPTS.id, title: RENDER_OPTS.title, slice: "03-booking", mission: "studio-site" });
+    expect(proof).toContain('rig proof add 03-booking --mission studio-site --artifact-type qa --verdict PASS --candidate-sha <tip> --money-evidence "<one line>" --evidences "R1"');
+    expect(proof).not.toContain(`rig proof add ${RENDER_OPTS.id} `);
+    expect(renderSliceProofTemplate({ id: RENDER_OPTS.id, title: RENDER_OPTS.title })).toContain("rig proof add <slice folder> --mission <mission> ");
+  });
 });

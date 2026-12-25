@@ -276,6 +276,18 @@ describe("rig proof add (fs-level, temp workspace)", () => {
     expect(errs.join("\n")).toContain("this drop names no R from SPEC.md's ## Requirements");
   });
 
+  it("an R is read as Studio's Work reads it: never from a comment or a fenced block, a qualified heading counts, R01 is R1", async () => {
+    // In a walk, an R left inside the scaffold's comment was accepted by --evidences while Work said it tracks no promise.
+    fs.writeFileSync(
+      path.join(sliceDir, "SPEC.md"),
+      "---\nid: OPR.X.20\n---\n# s\n## Key requirements\n<!-- For example:\n- R1. A draft left in the comment. Observable: none.\n-->\n```\n- R2. Inside a fence. Observable: none.\n```\n- **R03.** Book a class. Observable: it shows.\n        - R4. Indented past a bullet. Observable: none.\n## Requirements\n- R5. A second requirements section Work doesn't read.\n",
+    );
+    await run(baseArgs(["--evidences", "R1,R2,R3,R4,R5"]));
+    const out = errs.join("\n");
+    for (const r of ["R1", "R2", "R4", "R5"]) expect(out).toContain(`evidences ref '${r}' matches no R in SPEC.md's ## Requirements (known: R3)`);
+    expect(out).not.toContain("evidences ref 'R3'");
+  });
+
   it("zero noise: NO contract declared => no contract advisory", async () => {
     await run(baseArgs());
     expect(errs.join("\n")).not.toContain("ADVISORY (D2");
