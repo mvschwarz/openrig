@@ -63,6 +63,16 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(culture, "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
   });
 
+  it("refuses a source whose folder is a link into OpenRig's files: where the write lands decides, not the name (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === culture)!.repair!.id;
+    const inside = path.join(assets, "rigs", "shared");
+    fs.mkdirSync(path.dirname(inside), { recursive: true });
+    fs.renameSync(rigDir, inside);
+    fs.symlinkSync(inside, rigDir);
+    expect(applyRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("built into OpenRig") });
+    expect(fs.readFileSync(path.join(inside, path.basename(culture)), "utf8")).toContain(`Read ${home}/docs/playbook.md first.`);
+  });
+
   it("keeps each repair, and applying one fixes that gap at its source and says the seat keeps its old context until its next start", () => {
     const check = checkSeat(deps(), rigId, "dev1.impl")!;
     const inRig = check.findings.find((f) => f.repair?.file === culture)!;
@@ -100,6 +110,19 @@ describe("checkSeat and applyRepair", () => {
     expect(fs.readFileSync(guidance, "utf8")).toBe(before);
     expect(readRepair(deps(), id)).toMatchObject({ undone: { by: "pat@external" } });
     expect(readRepair(deps(), id)!.applied).toBeUndefined();
+  });
+
+  it("undo never writes a moved line inside a block a start rewrites, even when the line's old place is outside (#5439)", () => {
+    const id = checkSeat(deps(), rigId, "dev1.impl")!.findings.find((f) => f.repair?.file === guidance)!.repair!.id;
+    expect(applyRepair(deps(), id).ok).toBe(true);
+    const repaired = `Your notes: ${home}/notes/archive/today.md`;
+    // The repaired line now sits only inside OpenRig's block (its source says the same, so a start rewrites it as is).
+    const builtin = path.join(assets, "guidance", "CULTURE-default.md");
+    fs.writeFileSync(builtin, `# OpenRig culture\n${repaired}`);
+    const text = fs.readFileSync(guidance, "utf8").replace(`${repaired}\n`, "Another line.\n").replace("# OpenRig culture\nBe plain.", `# OpenRig culture\n${repaired}`);
+    fs.writeFileSync(guidance, text);
+    expect(undoRepair(deps(), id)).toMatchObject({ ok: false, code: "not_allowed", message: expect.stringContaining("inside one of OpenRig's blocks") });
+    expect(fs.readFileSync(guidance, "utf8")).toBe(text);
   });
 
   it("undo finds the repaired line after other edits moved it, and refuses when it can't tell which line", () => {

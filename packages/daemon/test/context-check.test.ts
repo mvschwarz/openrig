@@ -80,6 +80,18 @@ describe("findByName", () => {
     expect(cut.complete).toBe(false);
   });
 
+  it.skipIf(process.getuid?.() === 0)("says a search with a folder it couldn't read is incomplete: a twin may be in it (#5439)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-unreadable-"));
+    write(path.join(root, "a", "STYLE.md"), "x");
+    write(path.join(root, "locked", "STYLE.md"), "x");
+    fs.chmodSync(path.join(root, "locked"), 0o000);
+    try {
+      const found = findByName(root, "STYLE.md");
+      expect([...found]).toEqual([path.join(root, "a", "STYLE.md")]);
+      expect(found.complete).toBe(false);
+    } finally { fs.chmodSync(path.join(root, "locked"), 0o755); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("says a search the depth bound cut is incomplete: a twin deeper down may exist (#5439)", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "find-by-depth-"));
     write(path.join(root, "a", "STYLE.md"), "x");
@@ -165,6 +177,17 @@ describe("checkSeatContext", () => {
     expect(found[0]!.message).toBe("dev1-impl@acme imports docs/gone.md into what it reads at its start, which isn't there: Claude Code skips a missing import without saying so.");
   });
 
+  it("reads the imports inside a managed block, at their line in the file, and reads the ones that are there (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFollow @docs/gone.md.\nAnd @docs/here.md.");
+    write(path.join(s.cwd, "docs", "here.md"), "# Here\nthe imported text");
+    const ctx = buildSeatContext(s.input);
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    const gone = checkSeatContext(ctx, s.env()).findings.find((f) => f.ref === "docs/gone.md")!;
+    expect(gone).toMatchObject({ severity: "gap", kind: "path", at: { file: s.guidanceFile } });
+    expect(lines[gone.at!.line - 1]).toBe("Follow @docs/gone.md.");
+    expect(ctx.pieces.some((p) => p.file === path.join(s.cwd, "docs", "here.md"))).toBe(true);
+  });
+
   it("never repairs text built into OpenRig", () => {
     const s = seat(() => "# dev1-impl");
     const finding = checkSeatContext(buildSeatContext(s.input), s.env()).findings.find((f) => f.ref === "/nowhere/at/all.md")!;
@@ -187,6 +210,26 @@ describe("checkSeatContext", () => {
     const rigOwn = run(path.join(s.root, "rig-assets"));
     expect(rigOwn.repair?.file, "a source that isn't OpenRig's is repairable").toBe(path.join(s.root, "rig-assets", "guidance", "CULTURE-default.md"));
     expect(run(path.join(s.root, "old", "node_modules", "@openrig", "cli", "daemon", "assets")).repair, "another install's shipped file never is").toBeUndefined();
+  });
+
+  it("reads a block's commands from its source as the next start writes it, not the copy the seat started with (#5439)", () => {
+    // The seat started with a broken ref in the rig's culture block; the source has since been fixed, and has a new broken one.
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/start.md");
+    fs.writeFileSync(s.rigCultureFile, "# Team culture\nFirst run rig context get team/start-here.md\nThen rig context get team/gone.md");
+    const refs = checkSeatContext(buildSeatContext(s.input), s.env()).findings.filter((f) => f.kind === "context-ref").map((f) => [f.ref, f.at]);
+    expect(refs).toEqual([["team/gone.md", { file: s.rigCultureFile, line: 3 }]]);
+  });
+
+  it("repairs a command in a block a start keeps on the line that names it, below the block's BEGIN marker (#5439)", () => {
+    const s = seat(() => "# dev1-impl", "# Team culture\nFirst run rig context get team/old/guide.md");
+    const kept = { ...s.input, blockDecision: () => ({ standing: "edited" as const, write: false }) };
+    const env = s.env({ resolveLibrary: (ref) => ref === "team/old/guide.md" ? { ok: false, message: "no file by that name.", candidates: ["team/new/guide.md"] } : { ok: true } });
+    const f = checkSeatContext(buildSeatContext(kept), env).findings.find((x) => x.kind === "context-ref")!;
+    const lines = fs.readFileSync(s.guidanceFile, "utf8").split("\n");
+    expect(f.repair?.file).toBe(s.guidanceFile);
+    expect(lines[f.repair!.line - 1]).toBe("First run rig context get team/old/guide.md");
+    expect(f.repair!.after).toBe("First run rig context get team/new/guide.md");
+    expect(f.at).toEqual({ file: s.guidanceFile, line: f.repair!.line });
   });
 
   it("says a path from another machine is a note, and a typo in this machine's tree is a gap", () => {

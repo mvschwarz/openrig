@@ -34,10 +34,10 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function checkApp() {
+function checkApp(operatorToken: string | null = null) {
   const app = new Hono();
   app.use("*", async (c, next) => { c.set("rigRepo" as never, new RigRepository(db) as never); await next(); });
-  app.route("/api/context", contextCheckRoutes());
+  app.route("/api/context", contextCheckRoutes({ operatorToken }));
   return app;
 }
 
@@ -91,11 +91,34 @@ describe("/api/context", () => {
     expect(((await again.json()) as { counts: { gaps: number } }).counts.gaps).toBe(0);
   });
 
+  it("with an operator bearer configured, proposing, applying and undoing a repair need it; reading and checking don't (#5439)", async () => {
+    const app = checkApp("op-secret");
+    const checked = await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme" }), headers: { "content-type": "application/json" } });
+    expect(checked.status).toBe(200);
+    const id = ((await checked.json()) as { seats: Array<{ findings: Array<{ repair?: { id: string } }> }> }).seats.flatMap((s) => s.findings).find((f) => f.repair)!.repair!.id;
+    expect((await app.request(`/api/context/repairs/${id}`)).status).toBe(200);
+    for (const verb of ["propose", "apply", "undo"]) {
+      const res = await app.request(`/api/context/repairs/${id}/${verb}`, { method: "POST", body: JSON.stringify({ person: "pat" }), headers: { "content-type": "application/json" } });
+      expect(res.status, verb).toBe(401);
+    }
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/playbook.md first.`);
+    const applied = await app.request(`/api/context/repairs/${id}/apply`, { method: "POST", headers: { authorization: "Bearer op-secret" } });
+    expect(applied.status).toBe(200);
+    expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
+  });
+
   it("says plainly what's wrong with a request", async () => {
     const app = checkApp();
     expect((await app.request("/api/context/check", { method: "POST", body: "{}", headers: { "content-type": "application/json" } })).status).toBe(400);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "nope" }), headers: { "content-type": "application/json" } })).status).toBe(404);
     expect((await app.request("/api/context/check", { method: "POST", body: JSON.stringify({ rig: "acme", seat: "x.y" }), headers: { "content-type": "application/json" } })).status).toBe(404);
+    // An adopted seat keeps the session name it came with: found by that name, with or without its rig (#5439).
+    const node = db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = 'dev1.impl'").get(rigId) as { id: string };
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s-adopted', ?, 'my-existing-claude', 'running')").run(node.id);
+    for (const body of [{ seat: "my-existing-claude" }, { rig: "acme", seat: "my-existing-claude" }]) {
+      const res = await app.request("/api/context/check", { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+      expect(res.status, JSON.stringify(body)).toBe(200);
+    }
     expect((await app.request("/api/context/repairs/0123456789abcdef")).status).toBe(404);
     expect((await app.request("/api/context/repairs/..%2F..%2Fx/apply", { method: "POST" })).status).toBe(404);
   });

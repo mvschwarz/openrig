@@ -9,6 +9,7 @@
 import { Hono, type Context } from "hono";
 import type Database from "better-sqlite3";
 import type { ContextPackLibraryService } from "../domain/context-packs/context-pack-library-service.js";
+import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { applyRepair, checkRig, checkSeat, daemonCheckDeps, proposeRepair, readRepair, undoRepair, type CheckDeps } from "../domain/context-check-service.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { transportSenderSession } from "./require-sender-identity.js";
@@ -28,6 +29,13 @@ function rigIdOf(db: Database.Database, rig: string): string | null {
 
 /** A seat named by its session name (dev1-impl@acme), or by its logical id within a named rig. */
 export function resolveSeatRef(db: Database.Database, seat: string, rig?: string | null): { rigId: string; logicalId: string } | null {
+  // A session's stored name first: an adopted seat keeps the name it came with (my-existing-claude), which no rule derives (#5439).
+  try {
+    const rigId = rig ? rigIdOf(db, rig) : null;
+    const stored = db.prepare(`SELECT n.rig_id AS rigId, n.logical_id AS logicalId FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE s.session_name = ? AND (? IS NULL OR n.rig_id = ?) ORDER BY s.rowid DESC LIMIT 1`).get(seat, rigId, rigId) as { rigId: string; logicalId: string } | undefined;
+    if (stored) return stored;
+  } catch { /* a database without sessions: the names below */ }
   if (rig) {
     const rigId = rigIdOf(db, rig);
     if (!rigId) return null;
@@ -45,8 +53,11 @@ function canonical(logicalId: string, rigName: string): string {
   return dot > 0 ? deriveCanonicalSessionName(logicalId.slice(0, dot), logicalId.slice(dot + 1), rigName) : `${logicalId}@${rigName}`;
 }
 
-export function contextCheckRoutes(): Hono {
+export function contextCheckRoutes(opts: { operatorToken?: string | null } = {}): Hono {
   const router = new Hono();
+  // Proposing, applying and undoing a repair are operator writes (they file a card or change a file), gated as Mission Control's
+  // writes are: with an operator bearer configured, only a request that presents it; with none, as before (#5439).
+  const requireOperator = authBearerTokenMiddleware({ expectedToken: opts.operatorToken ?? null });
 
   // GET /api/context/seat?seat=<session name | logical id>[&rig=<rig>] — what the seat was told (seat-context.ts).
   router.get("/seat", (c) => {
@@ -88,7 +99,7 @@ export function contextCheckRoutes(): Hono {
     return c.json(repair);
   });
 
-  router.post("/repairs/:id/propose", async (c) => {
+  router.post("/repairs/:id/propose", requireOperator, async (c) => {
     const body = await c.req.json().catch(() => ({})) as { person?: unknown };
     const person = typeof body.person === "string" ? body.person.trim() : "";
     if (!/^[^\s,]{1,200}$/.test(person)) return c.json({ error: "person_required", message: "Say who decides: { \"person\": \"<their id>\" }." }, 400);
@@ -97,8 +108,8 @@ export function contextCheckRoutes(): Hono {
     try {
       const db = (c.get("rigRepo" as never) as RigRepository).db as Database.Database;
       // One open card per repair: asking again returns it.
-      const findOpenByTag = (tag: string) => (db.prepare(`SELECT qitem_id AS qitemId FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
-        AND tags IS NOT NULL AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) ORDER BY ts_created DESC LIMIT 1`).get(tag) as { qitemId: string } | undefined) ?? null;
+      const findOpenByTag = (tag: string) => (db.prepare(`SELECT qitem_id AS qitemId, destination_session AS destinationSession FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
+        AND tags IS NOT NULL AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?) ORDER BY ts_created DESC LIMIT 1`).get(tag) as { qitemId: string; destinationSession: string } | undefined) ?? null;
       const result = await proposeRepair({}, { create: (input: never) => queue.create(input), findOpenByTag }, c.req.param("id"), person, transportSenderSession(c) ?? null);
       return result.ok ? c.json(result, result.existing ? 200 : 201) : c.json({ error: "repair_not_proposable", message: result.message }, 404);
     } catch (e) {
@@ -109,14 +120,14 @@ export function contextCheckRoutes(): Hono {
 
   // Apply and undo are recorded with whoever asked (`by`: the calling seat, or none for a person's own terminal); neither is refused
   // for being an agent's call. The session header names a caller; it isn't authentication (Build's read of #5439, C3).
-  router.post("/repairs/:id/undo", (c) => {
+  router.post("/repairs/:id/undo", requireOperator, (c) => {
     const result = undoRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);
     if (result.ok) return c.json(result);
     const status = result.code === "not_found" ? 404 : result.code === "write_failed" ? 500 : 409;
     return c.json({ error: result.code, message: result.message, ...(result.repair ? { repair: result.repair } : {}) }, status);
   });
 
-  router.post("/repairs/:id/apply", (c) => {
+  router.post("/repairs/:id/apply", requireOperator, (c) => {
     // A person applies a repair from their own terminal or by accepting its card (the daemon applies that itself); the usual way for an
     // agent is to propose it to a person (rig context repair propose).
     const result = applyRepair(depsOf(c), c.req.param("id"), transportSenderSession(c) ?? null);

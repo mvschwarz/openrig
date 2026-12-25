@@ -12,6 +12,7 @@ import type Database from "better-sqlite3";
 import type { ContextPackLibraryService } from "./context-packs/context-pack-library-service.js";
 import { resolveLibraryAddress } from "./context-packs/library-address.js";
 import { parseManifest } from "./context-packs/manifest-parser.js";
+import { isShippedOpenRigPath } from "./builtin-startup-files.js";
 import { checkSeatContext, type CheckEnv, type ContextFinding, type ContextRepair, type SeatCheck } from "./context-check.js";
 import { OPENRIG_ASSETS_ROOT, OPENRIG_SPECS_ROOT, readSeatContext, type SeatContext } from "./seat-context.js";
 import { traceTopologyChain } from "./topology-trace.js";
@@ -159,11 +160,17 @@ export type ApplyResult =
 /** Which files a repair may change: the seat's own guidance file outside OpenRig's blocks, and startup or block sources that
  *  aren't built into OpenRig. Never a file in OpenRig's assets, never a link, never a file outside what the seat's context names. */
 function allowedTarget(deps: CheckDeps, repair: StoredRepair, ctx: SeatContext): string | null {
-  for (const root of [deps.assetsRoot ?? OPENRIG_ASSETS_ROOT, deps.specsRoot ?? OPENRIG_SPECS_ROOT]) {
-    const rel = nodePath.relative(root, repair.file);
-    if (rel === "" || (!rel.startsWith("..") && !nodePath.isAbsolute(rel))) return "It is built into OpenRig, which a repair never changes.";
-  }
   try { if (fs.lstatSync(repair.file).isSymbolicLink()) return "It is a link; a repair doesn't write through links."; } catch { return "The file isn't there now."; }
+  // Where the write would land, through any linked folder above the file (a linked folder alone is fine: macOS's /tmp is one):
+  // OpenRig's files are refused by where they are, not by the name the seat's context gives them, in any install on this machine.
+  let real: string;
+  try { real = fs.realpathSync(repair.file); } catch { return "The file isn't there now."; }
+  const inside = (root: string, f: string) => { const rel = nodePath.relative(root, f); return rel === "" || (!rel.startsWith("..") && !nodePath.isAbsolute(rel)); };
+  const realOf = (root: string) => { try { return fs.realpathSync(root); } catch { return root; } };
+  for (const root of [deps.assetsRoot ?? OPENRIG_ASSETS_ROOT, deps.specsRoot ?? OPENRIG_SPECS_ROOT]) {
+    if (inside(root, real) || inside(realOf(root), real)) return "It is built into OpenRig, which a repair never changes.";
+  }
+  if (isShippedOpenRigPath(real)) return "It is built into OpenRig, which a repair never changes.";
   const named = new Set<string>();
   for (const p of ctx.pieces) {
     if (p.kind === "seat-text" && p.file) named.add(p.file);
@@ -171,13 +178,17 @@ function allowedTarget(deps: CheckDeps, repair: StoredRepair, ctx: SeatContext):
     if (p.kind === "managed-block" && p.block?.kept && p.file) named.add(p.file);
   }
   if (!named.has(repair.file)) return "It isn't one of the files this seat's context comes from now.";
-  if (ctx.guidanceFile === repair.file) {
-    // Inside a block a start rewrites, the repair belongs in the block's source. A block a start keeps (a person's edit) persists as
-    // it stands, so a repair may change it there (decideManagedBlock keeps it edited).
-    const pieces = ctx.pieces.filter((p) => p.kind === "managed-block" && p.file === repair.file && p.lines && !p.block?.kept);
-    if (pieces.some((p) => repair.line >= p.lines!.start && repair.line <= p.lines!.end)) return "It is inside one of OpenRig's blocks, which a start rewrites from the block's source.";
-  }
+  if (insideRewrittenBlock(ctx, repair.file, repair.line)) return INSIDE_BLOCK;
   return null;
+}
+
+const INSIDE_BLOCK = "It is inside one of OpenRig's blocks, which a start rewrites from the block's source.";
+
+/** Whether `line` of the seat's guidance file is inside a block a start rewrites: a repair there belongs in the block's source. A
+ *  block a start keeps (a person's edit) persists as it stands, so a repair may change it there (decideManagedBlock keeps it edited). */
+function insideRewrittenBlock(ctx: SeatContext, file: string, line: number): boolean {
+  if (ctx.guidanceFile !== file) return false;
+  return ctx.pieces.some((p) => p.kind === "managed-block" && p.file === file && p.lines && !p.block?.kept && line >= p.lines.start && line <= p.lines.end);
 }
 
 /** Apply a kept repair: the person's accept is the authority; the file's hash, the allow list and the line guard it. */
@@ -260,6 +271,10 @@ export function undoRepair(deps: CheckDeps, id: string, by: string | null = null
     else if (lines[repair.line - 1] !== repair.before || matches.length > 1) {
       return { ok: false, code: "line_moved", message: `The repaired line isn't where it was, or isn't the only one like it, so it wasn't changed. ${handBack}`, repair };
     }
+  }
+  // Found elsewhere, the line is checked where it is now: never written inside a block a start rewrites.
+  if (at !== -1 && at !== repair.line - 1 && insideRewrittenBlock(ctx, repair.file, at + 1)) {
+    return { ok: false, code: "not_allowed", message: `This repair can't change ${repair.file}. The repaired line is now inside one of OpenRig's blocks, which a start rewrites from the block's source. ${handBack}`, repair };
   }
   if (at !== -1) {
     lines[at] = repair.before;
@@ -366,15 +381,16 @@ export function repairAsk(deps: Pick<CheckDeps, "openrigHome">, id: string, pers
  *  itself when a person asked from Studio or a plain terminal. One card per repair while it is open: asking again returns it. */
 export async function proposeRepair(
   deps: Pick<CheckDeps, "openrigHome">,
-  queue: { create(input: never): Promise<{ qitemId: string }>; findOpenByTag?(tag: string): { qitemId: string } | null },
+  queue: { create(input: never): Promise<{ qitemId: string }>; findOpenByTag?(tag: string): { qitemId: string; destinationSession?: string } | null },
   id: string, person: string, asker: string | null,
-): Promise<{ ok: true; qitemId: string; existing: boolean } | { ok: false; message: string }> {
+): Promise<{ ok: true; qitemId: string; existing: boolean; person: string } | { ok: false; message: string }> {
   const ask = repairAsk(deps, id, person);
   if (!ask.ok) return ask;
   const open = queue.findOpenByTag?.(`${REPAIR_TAG}:${id}`);
-  if (open) return { ok: true, qitemId: open.qitemId, existing: true };
+  // The open card may ask someone else than this request names: say whom it asks, never the person just named.
+  if (open) return { ok: true, qitemId: open.qitemId, existing: true, person: (open.destinationSession ?? personDestination(person)).replace(/@external$/, "") };
   const created = await queue.create({ ...ask.create, sourceSession: asker ?? OPENRIG_SENDER, ...(asker ? {} : { wakeTrigger: "openrig" }), nudge: true } as never);
-  return { ok: true, qitemId: created.qitemId, existing: false };
+  return { ok: true, qitemId: created.qitemId, existing: false, person };
 }
 
 /** The person's latest answer to a repair card's question, wherever it was recorded: a click (humanAnswers), or their words relayed
@@ -456,6 +472,8 @@ export function wireContextRepairAnswers(eventBus: Pick<EventBus, "subscribe">, 
         const repair = readRepair(deps(), id);
         const resolution = !accepted(card) ? `Not now: repair ${id} wasn't applied, and nothing changed.`
           : repair?.applied ? `Accepted: repair ${id} was applied${repair.applied.gone ? ", and the gap is gone" : ", though the check still finds the gap"}.`
+          // The why, from the repair's record: a card a relayed answer closed takes no more notes, so this answer carries it.
+          : repair?.refused?.message ? `Accepted, but repair ${id} wasn't applied: ${repair.refused.message}`
           : `Accepted, but repair ${id} wasn't applied: the card's history says why.`;
         queue.update({ qitemId, actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on", resolution });
       }).catch((error) => {

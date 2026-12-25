@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { ContextPiece, SeatContext } from "./seat-context.js";
+import { pointersIn, type ContextPiece, type SeatContext } from "./seat-context.js";
 import { isShippedOpenRigPath } from "./builtin-startup-files.js";
 
 export type FindingKind = "path" | "context-ref" | "skill" | "routing" | "guidance";
@@ -109,7 +109,8 @@ export function findByName(root: string, name: string, { maxDepth = 4, maxEntrie
   const walk = (dir: string, depth: number) => {
     if (seen > maxEntries) { cut = true; return; }
     let ents: fs.Dirent[] = [];
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    // A folder that can't be read wasn't searched either: a twin may be in it (#5439).
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { cut = true; return; }
     for (const e of ents) {
       if (++seen > maxEntries) { cut = true; return; }
       if (e.isSymbolicLink()) continue;
@@ -289,15 +290,21 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
     findings.push({ id: shortId(who, key), ...f });
   };
 
+  // The text each piece is checked as, by every pass (paths, imports, skills, the commands it tells the seat to run). A block a start
+  // rewrites is checked as its source has it: that is what the seat's next start writes (the running seat keeps the copy it started
+  // with, which the view notes), and its lines are the source's. A block a start keeps (a person's edit, or one whose record can't be
+  // read: decideManagedBlock) is checked as it stands in the file, where a repair changes it.
+  const checked: ContextPiece[] = [];
   for (const piece of ctx.pieces) {
     if (!piece.text || piece.channel === "skills" || piece.channel === "resources") continue;
-    // A block a start rewrites is checked as its source has it: that is what the seat's next start writes (the running seat keeps
-    // the copy it started with, which the view notes), and its lines are the source's. A block a start keeps (a person's edit, or
-    // one whose record can't be read: decideManagedBlock) is checked as it stands in the file, where a repair changes it.
     const fromSource = piece.kind === "managed-block" && piece.source.path && !piece.block?.kept ? read(piece.source.path) : null;
     // A kept block's lines start at its BEGIN marker; its text starts on the line after.
-    const p: ContextPiece = fromSource !== null ? { ...piece, text: fromSource, file: piece.source.path, lines: { start: 1, end: fromSource.split("\n").length } }
-      : piece.kind === "managed-block" && piece.block?.kept && piece.lines ? { ...piece, lines: { start: piece.lines.start + 1, end: piece.lines.end - 1 } } : piece;
+    checked.push(fromSource !== null ? { ...piece, text: fromSource, file: piece.source.path, lines: { start: 1, end: fromSource.split("\n").length } }
+      : piece.kind === "managed-block" && piece.block?.kept && piece.lines ? { ...piece, lines: { start: piece.lines.start + 1, end: piece.lines.end - 1 } } : piece);
+  }
+
+  for (const p of checked) {
+    const piece = ctx.pieces.find((q) => q.order === p.order) ?? p;   // as the seat's file has it (its imports' lines are the file's)
     const text = p.text ?? "";
     const src = editableSource(p, env, read);
     const at = (line: number) => (p.file ? { file: p.file, line: (p.lines?.start ?? 1) + line - 1 } : undefined);
@@ -363,35 +370,41 @@ export function checkSeatContext(ctx: SeatContext, env: CheckEnv): SeatCheck {
       decide: `Start it again once its runtime is ready${ctx.seat.session ? ` (rig seat launch ${ctx.seat.session} --fresh --reason "<why>")` : ""}; a start that gets through writes ${nodePath.basename(g.file)}. If it was removed on purpose, say so.` });
   }
 
-  // The commands a seat is told to run for more context.
-  for (const p of ctx.pieces) {
-    if (p.channel !== "pulled" || !p.pointer?.ref) continue;
-    const r = env.resolveLibrary(p.pointer.ref, /^rig context profile\b/.test(p.pointer.command) ? "profile" : "get");
+  // The commands a seat is told to run for more context, read from the same text as the passes above: after a repair to a block's
+  // source, the check reads the source's line, not the copy the seat started with (#5439).
+  const commands = new Map<string, { command: string; ref: string | null; tellers: ContextPiece[] }>();
+  for (const p of checked) {
+    for (const ptr of pointersIn(p.text ?? "")) {
+      const hit = commands.get(ptr.command);
+      if (hit) { if (!hit.tellers.includes(p)) hit.tellers.push(p); } else commands.set(ptr.command, { ...ptr, tellers: [p] });
+    }
+  }
+  for (const { command, ref, tellers } of commands.values()) {
+    if (!ref) continue;
+    const r = env.resolveLibrary(ref, /^rig context profile\b/.test(command) ? "profile" : "get");
     if (r.ok) continue;
-    const toldBy = ctx.pieces.filter((q) => p.pointer!.toldBy.includes(q.order));
-    const teller = toldBy[0];
+    const teller = tellers[0]!;
+    const text = teller.text ?? "";
+    // The line that names it, within the teller's checked text; its file line from the text's first line.
+    const lineInPiece = text.split("\n").findIndex((l) => l.includes(ref)) + 1;
     let repair: ContextRepair | undefined;
     let decide: string | undefined;
-    const base = p.pointer.ref.split("#")[0]!;
+    const base = ref.split("#")[0]!;
     const sameName = (r.candidates ?? []).filter((c) => nodePath.basename(c) === nodePath.basename(base));
-    if (sameName.length === 1 && teller?.text) {
+    if (sameName.length === 1 && lineInPiece) {
       const src = editableSource(teller, env, read);
       if ("file" in src) {
         const fileText = read(src.file);
-        const fixed = p.pointer.ref.replace(base, sameName[0]!);
-        const lineInPiece = teller.text.split("\n").findIndex((l) => l.includes(p.pointer!.ref!)) + 1;
-        const sourceLine = fileText === null || lineInPiece === 0 ? null
-          : (teller.kind === "managed-block" && !teller.block?.kept) || teller.kind === "startup-text" ? lineInSource(fileText, p.pointer.ref, lineInPiece) : src.offset + lineInPiece;
-        if (fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, p.pointer.ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
+        const fixed = ref.replace(base, sameName[0]!);
+        const sourceLine = fileText === null ? null : teller.kind === "startup-text" ? lineInSource(fileText, ref, lineInPiece) : src.offset + lineInPiece;
+        if (fileText !== null && sourceLine) repair = oneLineRepair(src.file, fileText, sourceLine, ref, fixed, `Use ${fixed}, the one file by that name in the pack.`) ?? undefined;
       } else decide = src.why;
     }
     if (!repair && !decide) decide = (r.candidates?.length ? `The pack has: ${r.candidates.slice(0, 8).join(", ")}. ` : "") + "Say which it should load, or remove the line.";
-    // The line that names it, in the file the teller's text lives in (a block's body starts the line after its BEGIN marker).
-    const namedAt = teller?.text ? teller.text.split("\n").findIndex((l) => l.includes(p.pointer!.ref!)) + 1 : 0;
-    const tellerLine = teller?.lines ? (namedAt ? teller.lines.start + namedAt - (teller.kind === "managed-block" ? 0 : 1) : teller.lines.start) : 1;
-    add({ severity: "gap", kind: "context-ref", ref: p.pointer.ref, piece: teller ? pieceRef(teller) : null,
-      ...(teller?.file ? { at: { file: teller.file, line: tellerLine } } : {}),
-      message: `${who} is told to run ${p.pointer.command}, which doesn't load: ${r.message}`,
+    const tellerLine = teller.lines ? (lineInPiece ? teller.lines.start + lineInPiece - 1 : teller.lines.start) : 1;
+    add({ severity: "gap", kind: "context-ref", ref, piece: pieceRef(teller),
+      ...(teller.file ? { at: { file: teller.file, line: tellerLine } } : {}),
+      message: `${who} is told to run ${command}, which doesn't load: ${r.message}`,
       ...(repair ? { repair } : {}), ...(decide ? { decide } : {}), ...(r.candidates?.length ? { candidates: r.candidates.slice(0, 10) } : {}) });
   }
 

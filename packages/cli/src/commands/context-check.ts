@@ -2,7 +2,7 @@
 // a person accepts. Every answer comes from the daemon (GET /api/context/seat, POST /api/context/check,
 // /api/context/repairs), so the CLI and Studio say the same thing about the same rig.
 import { Command } from "commander";
-import type { DaemonClient } from "../client.js";
+import { operatorAuthHeaders, type DaemonClient } from "../client.js";
 
 export interface ContextPieceWire {
   order: number; channel: string; kind: string; title: string;
@@ -90,10 +90,11 @@ export function formatCheck(check: CheckWire, opts: { all?: boolean } = {}): str
 
 /** File a repair as a Needs you decision for a person. The daemon writes the card from the kept repair, asked by this seat when a
  *  seat runs the command (the answer then wakes it), else by OpenRig. One open card per repair: asking again returns it. */
-export async function proposeRepair(client: DaemonClient, id: string, person: string): Promise<{ qitemId: string; existing: boolean }> {
-  const res = await client.post<{ qitemId?: string; existing?: boolean }>(`/api/context/repairs/${encodeURIComponent(id)}/propose`, { person });
+export async function proposeRepair(client: DaemonClient, id: string, person: string): Promise<{ qitemId: string; existing: boolean; person: string }> {
+  const res = await client.post<{ qitemId?: string; existing?: boolean; person?: string }>(`/api/context/repairs/${encodeURIComponent(id)}/propose`, { person }, { headers: operatorAuthHeaders() });
   if (res.status !== 200 && res.status !== 201) throw new Error(message(res.data, res.status));
-  return { qitemId: String(res.data.qitemId ?? ""), existing: res.data.existing === true };
+  // An open card may ask someone else than the person named: the daemon says whom it asks.
+  return { qitemId: String(res.data.qitemId ?? ""), existing: res.data.existing === true, person: typeof res.data.person === "string" && res.data.person ? res.data.person : person };
 }
 
 const message = (data: unknown, status: number) => (data as { message?: string; error?: string } | null)?.message ?? (data as { error?: string } | null)?.error ?? `The daemon answered HTTP ${status}.`;
@@ -144,7 +145,7 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
         const client = await getClient();
         const res = await client.post<CheckWire>("/api/context/check", { ...(rig ? { rig } : {}), ...(seat ? { seat } : {}) });
         if (res.status !== 200) throw new Error(message(res.data, res.status));
-        const proposed: Array<{ repair: string; qitemId?: string; existing?: boolean; error?: string }> = [];
+        const proposed: Array<{ repair: string; qitemId?: string; existing?: boolean; person?: string; error?: string }> = [];
         if (opts.propose) {
           for (const f of res.data.seats.flatMap((s) => s.findings)) {
             if (!f.repair) continue;
@@ -157,7 +158,7 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
           console.log(formatCheck(res.data, { all: opts.all }));
           if (opts.propose) {
             if (proposed.length === 0) console.log(`No repairs to put in front of ${opts.propose}.`);
-            for (const p of proposed) console.log(p.qitemId ? `Repair ${p.repair} ${p.existing ? "was already" : "is"} waiting for ${opts.propose} in Needs you (${p.qitemId}).` : `Repair ${p.repair} wasn't filed: ${p.error}`);
+            for (const p of proposed) console.log(p.qitemId ? `Repair ${p.repair} ${p.existing ? "was already" : "is"} waiting for ${p.person ?? opts.propose} in Needs you (${p.qitemId}).` : `Repair ${p.repair} wasn't filed: ${p.error}`);
           }
         }
         process.exitCode = res.data.counts.gaps > 0 ? 1 : 0;
@@ -190,8 +191,8 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
     .action(async (id: string, opts: { to: string }) => {
       try {
         const client = await getClient();
-        const { qitemId, existing } = await proposeRepair(client, id, opts.to);
-        console.log(`Repair ${id} ${existing ? "was already" : "is"} waiting for ${opts.to} in Needs you (${qitemId}). Their Accept applies it.`);
+        const { qitemId, existing, person } = await proposeRepair(client, id, opts.to);
+        console.log(`Repair ${id} ${existing ? "was already" : "is"} waiting for ${person} in Needs you (${qitemId}). Their Accept applies it.`);
       } catch (err) {
         console.error((err as Error).message);
         process.exitCode = 2;
@@ -204,7 +205,7 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
     .action(async (id: string, opts: { json?: boolean }) => {
       try {
         const client = await getClient();
-        const res = await client.post<{ ok: boolean; back: boolean; takesEffect: string; repair: { file: string; line: number; before: string } }>(`/api/context/repairs/${encodeURIComponent(id)}/undo`, {});
+        const res = await client.post<{ ok: boolean; back: boolean; takesEffect: string; repair: { file: string; line: number; before: string } }>(`/api/context/repairs/${encodeURIComponent(id)}/undo`, {}, { headers: operatorAuthHeaders() });
         if (res.status !== 200) throw new Error(message(res.data, res.status));
         if (opts.json) console.log(JSON.stringify(res.data, null, 2));
         else console.log([`Put back: ${res.data.repair.file}, line ${res.data.repair.line} reads "${res.data.repair.before}" again.`,
@@ -223,7 +224,7 @@ Routing evals: put sample tasks in the seat's topology folder as ROUTING.yaml:
     .action(async (id: string, opts: { json?: boolean }) => {
       try {
         const client = await getClient();
-        const res = await client.post<{ ok: boolean; gone: boolean; takesEffect: string; repair: { file: string; line: number; summary: string } }>(`/api/context/repairs/${encodeURIComponent(id)}/apply`, {});
+        const res = await client.post<{ ok: boolean; gone: boolean; takesEffect: string; repair: { file: string; line: number; summary: string } }>(`/api/context/repairs/${encodeURIComponent(id)}/apply`, {}, { headers: operatorAuthHeaders() });
         if (res.status !== 200) throw new Error(message(res.data, res.status));
         if (opts.json) console.log(JSON.stringify(res.data, null, 2));
         else console.log([`Applied: ${res.data.repair.summary} (${res.data.repair.file}, line ${res.data.repair.line})`,

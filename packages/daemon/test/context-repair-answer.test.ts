@@ -61,10 +61,10 @@ afterEach(() => {
 });
 
 /** Propose through the daemon route, as the CLI and Studio do; with a seat header, as that seat. */
-async function propose(repairId: string, asker?: string) {
+async function propose(repairId: string, asker?: string, person = "human-test") {
   const res = await app.request(`/api/context/repairs/${repairId}/propose`, { method: "POST", headers: { "Content-Type": "application/json", ...(asker ? { "x-openrig-session": asker } : {}) },
-    body: JSON.stringify({ person: "human-test" }) });
-  return { status: res.status, body: await res.json() as { qitemId: string; existing: boolean } };
+    body: JSON.stringify({ person }) });
+  return { status: res.status, body: await res.json() as { qitemId: string; existing: boolean; person: string } };
 }
 async function card(asker?: string): Promise<{ qitemId: string; repairId: string }> {
   const check = checkSeat(deps(), rigId, "dev1.impl")!;
@@ -96,6 +96,16 @@ describe("a context repair in Needs you", () => {
     expect(fs.readFileSync(guidance, "utf8")).toContain(`Read ${root}/docs/team/playbook.md first.`);
     expect(readRepair(deps(), repairId)!.applied, "the person it was relayed for applied it, not the agent that relayed it").toMatchObject({ by: PERSON });
     expect((await answerRow(qitemId))?.resolution).toMatch(/^Accepted: repair .* was applied, and the gap is gone\.$/);
+  });
+
+  it("a relayed Accept that can't apply says why on its answer, since the card it closed takes no more notes (#5439)", async () => {
+    const { qitemId, repairId } = await card();
+    fs.appendFileSync(guidance, "A line someone added since the check.\n");
+    repo.writeRelayedAnswer({ qitemId, actorSession: ASKER, identityProvenance: "transport:v1", writerRuntime: undefined,
+      relay: { attributedTo: PERSON, text: "Yes, apply it", channel: "terminal", questionId: "repair", optionId: "accept" } } as never);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(readRepair(deps(), repairId)!.applied).toBeUndefined();
+    expect((await answerRow(qitemId))?.resolution).toMatch(new RegExp(`^Accepted, but repair ${repairId} wasn't applied: .*changed`));
   });
 
   it("changes nothing when the relayed answer is Not now", async () => {
@@ -133,6 +143,9 @@ describe("a context repair in Needs you", () => {
     expect(repo.getById(first.qitemId)!.sourceSession).toBe("daemon@kernel");
     const again = await propose(first.repairId, ASKER);
     expect(again).toMatchObject({ status: 200, body: { qitemId: first.qitemId, existing: true } });
+    // Asked again for someone else, the open card is still the first person's, and the answer says so.
+    const other = await propose(first.repairId, undefined, "someone-else");
+    expect(other).toMatchObject({ status: 200, body: { qitemId: first.qitemId, existing: true, person: "human-test" } });
   });
 
   it("Accept applies it and records who accepted (as the queue attributes the answer); the file changes and the gap is gone", async () => {

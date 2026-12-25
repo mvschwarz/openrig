@@ -31,6 +31,7 @@ import { resolveSeatSkillRouter, scanSeatSkills, seatSkillPaths, seatSkillPathsF
 import { findManagedBlocks } from "./managed-blocks.js";
 import { decideManagedBlock, managedBlockRecords } from "./managed-block-records.js";
 import { codexAcceptsDeveloperInstructions } from "../adapters/codex-runtime-adapter.js";
+import { seatRuntimeHome } from "./seat-runtime-home.js";
 
 export type ContextChannel = "guidance" | "skills" | "resources" | "first-input" | "pulled";
 export type ContextLayer = "openrig" | "rig" | "seat" | "user" | "runtime" | "skill" | "plugin";
@@ -103,6 +104,9 @@ export interface SeatContextInput {
   /** OpenRig's own asset folder: a block whose source lives here is built into OpenRig. */
   assetsRoot: string;
   home?: string;
+  /** The folder the seat's runtime reads its user files from when its launch names one (CLAUDE_CONFIG_DIR, CODEX_HOME); without it,
+   *  ~/.claude or ~/.codex under `home`. */
+  runtimeHome?: string;
   read?: (path: string) => string | null;
   /** When a file last changed (to say the seat's own file was edited after its start); default: the file's mtime. */
   changedAt?: (path: string) => Date | null;
@@ -197,7 +201,7 @@ export function ruleBody(text: string): string {
  *  folder, the seat's file is OpenRig's and comes between (`after` holds what follows it there, and the folder's start rules). Codex:
  *  the user's AGENTS.md, then each folder's above the seat's. */
 export function runtimeGuidanceFiles(runtime: string | null, cwd: string, seatFile: string | null, home: string,
-  read: (p: string) => string | null = defaultRead, platform: NodeJS.Platform = process.platform): GuidanceFile[] & { after?: GuidanceFile[] } {
+  read: (p: string) => string | null = defaultRead, platform: NodeJS.Platform = process.platform, runtimeHome?: string): GuidanceFile[] & { after?: GuidanceFile[] } {
   const out: GuidanceFile[] & { after?: GuidanceFile[] } = [];
   out.after = [];
   if (runtime !== "claude-code" && runtime !== "codex") return out;
@@ -205,15 +209,17 @@ export function runtimeGuidanceFiles(runtime: string | null, cwd: string, seatFi
   for (let dir = nodePath.dirname(cwd); dir !== nodePath.dirname(dir); dir = nodePath.dirname(dir)) dirsAbove.unshift(dir);
   const add = (list: GuidanceFile[], f: GuidanceFile) => { if (f.path !== seatFile && !list.some((x) => x.path === f.path) && !out.some((x) => x.path === f.path)) list.push(f); };
   if (runtime === "codex") {
-    add(out, { path: nodePath.join(home, ".codex", "AGENTS.md"), layer: "user", describe: "This user's own AGENTS.md, which Codex loads for every session" });
+    add(out, { path: nodePath.join(runtimeHome ?? nodePath.join(home, ".codex"), "AGENTS.md"), layer: "user", describe: "This user's own AGENTS.md, which Codex loads for every session" });
     for (const dir of dirsAbove) add(out, { path: nodePath.join(dir, "AGENTS.md"), layer: "runtime", describe: "AGENTS.md in a folder above the seat's, which the runtime also loads" });
     return out;
   }
   const managed = platform === "darwin" ? "/Library/Application Support/ClaudeCode/CLAUDE.md" : platform === "win32" ? "C:\\Program Files\\ClaudeCode\\CLAUDE.md" : "/etc/claude-code/CLAUDE.md";
   add(out, { path: managed, layer: "runtime", describe: "This machine's managed CLAUDE.md, which Claude Code loads for every user and session" });
-  add(out, { path: nodePath.join(home, ".claude", "CLAUDE.md"), layer: "user", describe: "This user's own CLAUDE.md, which Claude Code loads for every session" });
-  for (const r of startupRules(nodePath.join(home, ".claude", "rules"), read)) {
-    add(out, { rule: true, path: r, layer: "user", describe: `A rule of this user's (~/.claude/rules/${nodePath.relative(nodePath.join(home, ".claude", "rules"), r)}), which Claude Code loads for every session` });
+  // A seat whose launch names its own Claude home (CLAUDE_CONFIG_DIR) reads the user files there, not in ~/.claude (#5439).
+  const claudeHome = runtimeHome ?? nodePath.join(home, ".claude");
+  add(out, { path: nodePath.join(claudeHome, "CLAUDE.md"), layer: "user", describe: "This user's own CLAUDE.md, which Claude Code loads for every session" });
+  for (const r of startupRules(nodePath.join(claudeHome, "rules"), read)) {
+    add(out, { rule: true, path: r, layer: "user", describe: `A rule of this user's (${runtimeHome ? nodePath.join(claudeHome, "rules") : "~/.claude/rules"}/${nodePath.relative(nodePath.join(claudeHome, "rules"), r)}), which Claude Code loads for every session` });
   }
   const folderFiles = (dir: string, list: GuidanceFile[], where: string) => {
     for (const [rel, what] of [["CLAUDE.md", "CLAUDE.md"], [".claude/CLAUDE.md", ".claude/CLAUDE.md"], ["CLAUDE.local.md", "CLAUDE.local.md"]] as const) {
@@ -321,8 +327,11 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   const push = (p: Omit<ContextPiece, "order">) => { pieces.push(p); if (input.runtime === "claude-code") pushImports(p, 1, new Set(p.file ? [p.file] : [])); };
   // Claude Code reads each `@path` a guidance file imports right after it, up to four hops (code.claude.com/docs/en/memory).
   const pushImports = (p: Omit<ContextPiece, "order">, hop: number, seen: Set<string>) => {
-    if ((p.kind !== "guidance-file" && p.kind !== "seat-text") || !p.file || p.text === null) return;
-    const found = importsIn(p.text, p.file, home).map((x) => ({ ...x, line: x.line + (p.lines ? p.lines.start - 1 : 0) }));
+    // A managed block is text in the same file, so Claude Code reads its imports too (#5439); its text starts the line after its
+    // BEGIN marker, where its lines start.
+    if ((p.kind !== "guidance-file" && p.kind !== "seat-text" && p.kind !== "managed-block") || !p.file || p.text === null) return;
+    const offset = p.lines ? p.lines.start - (p.kind === "managed-block" ? 0 : 1) : 0;
+    const found = importsIn(p.text, p.file, home).map((x) => ({ ...x, line: x.line + offset }));
     if (!found.length) return;
     p.imports = [];
     for (const imp of found) {
@@ -350,7 +359,7 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   if (input.seatSkillsFromRecord) notes.push("This seat isn't running, so its own skills folder isn't there now: its skills are listed from the record of its last start, each from its source. Its next start writes them again.");
 
   // 1. Guidance files the runtime loads on its own, before the seat's own file.
-  const runtimeFiles = input.cwd ? runtimeGuidanceFiles(input.runtime, input.cwd, input.guidanceFile, home, read) : null;
+  const runtimeFiles = input.cwd ? runtimeGuidanceFiles(input.runtime, input.cwd, input.guidanceFile, home, read, process.platform, input.runtimeHome) : null;
   const pushGuidance = (g: GuidanceFile) => {
     const raw = read(g.path);
     const text = raw !== null && g.rule ? ruleBody(raw) : raw;
@@ -506,6 +515,7 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
   // The fold budget counts the whole identity block as the orchestrator writes it.
   let used = identity ? Buffer.byteLength(identityBlock) : 0;
   let typedAfter = false;
+  let laterFile = false;
   for (const f of files) {
     const content = read(f.absolutePath);
     const hint = f.deliveryHint === "auto" ? resolveConcreteHint(f.path, content ?? "", f.orientation) : f.deliveryHint;
@@ -514,9 +524,12 @@ export function buildSeatContext(input: SeatContextInput): SeatContext {
     if (!f.appliesOn.includes("fresh_start")) pNotes.push("Sent only when the seat is restored, not on a fresh start.");
     if (content === null) { pNotes.push(`${f.absolutePath} isn't there now; the seat got it at its last start.`); }
     const bytes = content === null ? 0 : Buffer.byteLength(content);
-    if (!typedAfter && content !== null && used > 0 && used + bytes + 2 > TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES) typedAfter = true;
+    // The first file goes into the first input whatever its size, as the orchestrator takes it (#5439); a later one that doesn't fit
+    // is typed after it, with every file after that.
+    if (!typedAfter && content !== null && laterFile && used + bytes + 2 > TYPED_FIRST_INPUT_FOLD_BUDGET_BYTES) typedAfter = true;
     if (typedAfter) pNotes.push("Typed after the first input, as its own message (the first input was full).");
     used += bytes + 2;
+    laterFile = true;
     push({ channel: "first-input", kind: "startup-text", title: content ? firstHeading(content) ?? f.path : f.path, source: describeStartupSource(f, input.assetsRoot),
       file: f.absolutePath, ...(content === null ? { text: null } : bounded(content)), bytes, sha256: content === null ? null : sha(content), notes: pNotes });
   }
@@ -622,6 +635,9 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
     { resolved_files_json: string; startup_actions_json: string; projection_entries_json: string; runtime: string | null; guidance_file: string | null; created_at?: string } | undefined;
   const runtime = row?.runtime ?? detail.runtime ?? null;
   const cwd = detail.cwd ?? null;
+  // Where the seat's runtime reads its user files: the home its launch names, else the default under `home`.
+  let runtimeHome: string | undefined;
+  try { runtimeHome = runtime === "claude-code" || runtime === "codex" ? seatRuntimeHome(db, detail.nodeId, runtime).home : undefined; } catch { runtimeHome = undefined; }
   const guidanceFile = cwd ? seatGuidanceFile(runtime, cwd, new RigRepository(db).getRigClaudeManagedBlockFile(rigId), row?.guidance_file ?? null) : null;
   let seatSkills: Array<{ id: string; description: string; file: string }> = [];
   let seatSkillsFromRecord = false;
@@ -634,10 +650,14 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
       if (fs.existsSync(kept.projectionsPath)) paths = kept;
     }
     if (paths) {
-      seatSkills = scanSeatSkills(paths).skills;
+      const scan = scanSeatSkills(paths);
+      seatSkills = scan.skills;
       // Taken down, a seat keeps only the record of the skills its start wrote: list those from their sources, so a stopped
-      // seat isn't said to lack skills it gets at every start.
-      if (seatSkills.length === 0) { seatSkills = skillsFromProjectionRecord(paths); seatSkillsFromRecord = seatSkills.length > 0; }
+      // seat isn't said to lack skills it gets at every start. Only when its skills folder is gone: a folder that's there with no
+      // skill in it (or only refused ones) is what the seat has, and stays empty (#5439).
+      if (seatSkills.length === 0 && scan.rejected.length === 0 && !fs.existsSync(paths.skillsRoot)) {
+        seatSkills = skillsFromProjectionRecord(paths); seatSkillsFromRecord = seatSkills.length > 0;
+      }
       if (runtime === "claude-code") {
         // A Claude seat reads its own skills through its seat plugin, listed as <plugin>:<skill>, its router among them.
         const router = resolveSeatSkillRouter(paths);
@@ -669,6 +689,7 @@ export function readSeatContext(db: Database.Database, rigId: string, logicalId:
     ...(seatSkillsFromRecord ? { seatSkillsFromRecord } : {}),
     assetsRoot: opts.assetsRoot ?? OPENRIG_ASSETS_ROOT,
     ...(opts.home ? { home: opts.home } : {}),
+    ...(runtimeHome ? { runtimeHome } : {}),
     ...(opts.read ? { read: opts.read } : {}),
   });
 }
