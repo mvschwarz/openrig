@@ -3281,6 +3281,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           machineName: () => thisMachineName({ setting: () => new ContextPackSettingsStore().resolveOne("host.name"), rigNames: () => rigRepo.listUnarchivedRigNames() }) }),
         // The shared roots an answer's file is read from, as Slack reads a row's evidence.
         filesAllowlist: () => deps.filesAllowlist ?? [],
+        // A network's decisions go into the stream, where the decisions skill reads them.
+        streams: streamStore,
         log,
       }, Number.isFinite(pollSeconds) && pollSeconds >= 5 ? { intervalMs: pollSeconds * 1000 } : {});
     }

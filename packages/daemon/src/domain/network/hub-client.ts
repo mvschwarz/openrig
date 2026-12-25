@@ -114,7 +114,23 @@ export interface HubSession {
   /** The network's guidance for sharing outside it, as its owner wrote it (rig_policy, where the hub offers it): its text
    *  (empty when none is written), who wrote it, when it last changed, and the hub's own note on what it covers. */
   policy?(): Promise<HubPolicy>;
+  /** The decisions the network's people made, oldest first, recorded after `since` (rig_decisions, where the hub offers it): each an
+   *  openrig.decision/v1 record. */
+  decisions?(since?: string): Promise<HubDecision[]>;
   end(): Promise<void>;
+}
+
+/** A person's decision as the hub keeps it: the decisions skill's record (openrig.decision/v1), with the network it belongs to. */
+export interface HubDecision { schema: "openrig.decision/v1"; id: string; title: string; decision: string; at: string; [field: string]: unknown }
+
+/** rig_decisions' answer: the records that read as decisions (schema, a decision id, a title, what was decided and when). Anything
+ *  else in the list is left out, never guessed at; an answer without a list can't be read, and throws. */
+export function readHubDecisions(value: unknown): HubDecision[] {
+  const list = (value as { decisions?: unknown } | null)?.decisions;
+  if (!Array.isArray(list)) throw new HubError("refused", "The hub's answer to rig_decisions had no list, so it couldn't be read.");
+  return list.filter((d): d is HubDecision => !!d && typeof d === "object" && (d as HubDecision).schema === "openrig.decision/v1"
+    && typeof (d as HubDecision).id === "string" && /^decision-[a-z0-9-]{1,100}$/.test((d as HubDecision).id)
+    && typeof (d as HubDecision).title === "string" && typeof (d as HubDecision).decision === "string" && typeof (d as HubDecision).at === "string");
 }
 
 /** A network's sharing guidance as the hub's rig_policy answers it. */
@@ -285,6 +301,7 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
       return { ...item(created), ...(typeof warning?.code === "string" ? { createWarning: warning.code } : {}) };
     },
     policy: async () => readHubPolicy(await call("rig_policy", {})),
+    decisions: async (since) => readHubDecisions(await call("rig_decisions", since ? { since } : {})),
     offers: async (tool, inputProperty) => {
       const pages = catalog ??= [];
       try {

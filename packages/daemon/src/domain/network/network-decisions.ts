@@ -1,0 +1,46 @@
+// A network's decisions in this machine's stream. A person who says a decision in their chat ("keep the refund window at 30 days") has it
+// recorded on their network as theirs, with who and when. This keeps a copy of each one in the stream, where the decisions skill, the
+// digests and Studio's Decisions read decisions: a stream item tagged `decision` whose id is the decision's own id, so a copy is written
+// once however many passes or seats read it. The record keeps its network (scope.network, source.network), so a machine on two networks
+// never mixes them.
+import type { StreamEmitInput } from "../stream-store.js";
+import type { NetworkBinding } from "./network-bindings.js";
+import type { HubDecision, HubSession } from "./hub-client.js";
+
+/** The stream as this needs it: the idempotent emit (the same streamItemId answers the row already there). */
+export interface DecisionStream { emit(input: StreamEmitInput): unknown }
+
+const PAGE = 200;
+// The last decision's time each network was read up to, per stream: a daemon's first pass reads them all, which is safe (each write is
+// idempotent), and the next reads only newer ones.
+const cursors = new WeakMap<DecisionStream, Map<string, string>>();
+
+/** Copy the network's decisions recorded since the last read into the stream. -> how many it read (written or already there). */
+export async function syncNetworkDecisions(stream: DecisionStream, binding: Pick<NetworkBinding, "networkId" | "localSession">,
+  hub: Pick<HubSession, "decisions">, live: () => boolean = () => true): Promise<number> {
+  const networkId = binding.networkId;
+  if (!networkId || !hub.decisions) return 0;
+  let byNetwork = cursors.get(stream);
+  if (!byNetwork) cursors.set(stream, byNetwork = new Map());
+  let read = 0;
+  for (let since = byNetwork.get(networkId) ?? ""; live();) {
+    const page: HubDecision[] = await hub.decisions(since || undefined);
+    for (const decision of page) {
+      // A record that names another network isn't this one's to keep (a hub answers only its own; this holds that).
+      const scoped = (decision.scope as { network?: unknown } | undefined)?.network;
+      if (scoped !== undefined && scoped !== networkId) continue;
+      stream.emit({
+        streamItemId: decision.id,
+        sourceSession: binding.localSession,
+        body: JSON.stringify({ ...decision, scope: { ...(decision.scope as object | undefined), network: networkId } }),
+        format: "json",
+        hintType: "decision",
+        hintTags: ["decision", `network:${networkId}`],
+      });
+      read++;
+    }
+    if (page.length) byNetwork.set(networkId, since = page[page.length - 1]!.at);
+    if (page.length < PAGE) break;
+  }
+  return read;
+}
