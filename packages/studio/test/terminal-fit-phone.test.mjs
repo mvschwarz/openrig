@@ -86,3 +86,24 @@ test("unstick: a key goes only once the terminal has attached (its first screen 
   assert.equal(await q, false, "never attached: nothing sent");
   assert.deepEqual(ws2.sent, []);
 });
+
+test("unstick: Esc and digits go only while the agent, read again at the press, still waits; Interrupt keeps its row", async () => {
+  const { pressUnstick } = await import("../web/places/agents/term-socket.mjs");
+  const sent = [];
+  const sendKeys = async (keys) => { sent.push(keys); return true; };
+  const waiting = { id: "a1", state: "running", about: { activity: "needs-input" } }, working = { id: "a1", state: "running", about: { activity: "working" } };
+  // The menu was answered elsewhere: the roster no longer reads a choice. No key goes, and the row goes away.
+  assert.deepEqual(await pressUnstick({ name: "1", readAgent: async () => working, sendKeys }), { outcome: "not-waiting", keepRow: false });
+  assert.deepEqual(sent, [], "no keys frame for a choice that isn't there any more");
+  // Still waiting: the digit goes, and it answered the choice, so the row goes.
+  assert.deepEqual(await pressUnstick({ name: "1", readAgent: async () => waiting, sendKeys }), { outcome: "sent", keepRow: false });
+  assert.deepEqual(sent.splice(0), [["1"]]);
+  // A read that fails sends anyway (the tap is the person's own act).
+  assert.deepEqual(await pressUnstick({ name: "escape", readAgent: async () => { throw new Error("down"); }, sendKeys }), { outcome: "sent", keepRow: false });
+  assert.deepEqual(sent.splice(0), [["Escape"]]);
+  // Interrupt isn't checked against a choice, and its row stays: a dialog can ignore Ctrl-C, and Esc must stay reachable.
+  assert.deepEqual(await pressUnstick({ name: "interrupt", readAgent: async () => working, sendKeys }), { outcome: "sent", keepRow: true });
+  assert.deepEqual(sent.splice(0), [["C-c"]]);
+  // A key that didn't reach the terminal keeps the row.
+  assert.deepEqual(await pressUnstick({ name: "2", readAgent: async () => waiting, sendKeys: async () => false }), { outcome: "failed", keepRow: true });
+});

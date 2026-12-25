@@ -24,7 +24,7 @@ import { asksFrom, hereSubOf, networkLocationOf, stateOf, agentsLink, scopeKey, 
 import { dayWords, dayClock, agoWords } from "../../shell/times.mjs";
 import { workTab } from "./agent-work.mjs";
 import { FALLBACK_GEOMETRY, geometryOf, fitTerminal, charRatio, MONO, TERM_THEME, FONT_READABLE } from "./term-fit.mjs";
-import { termConnection, frameFor, sendKeysOnce, UNSTICK_KEYS } from "./term-socket.mjs";
+import { termConnection, frameFor, sendKeysOnce, pressUnstick } from "./term-socket.mjs";
 import { FIT_WORDS, fitLease, fitSize } from "./term-fit-phone.mjs";
 import { COMPOSER_WORDS, sendFrames, base64Of, sendablePicture, waitingOnChoice, freshAgent } from "./term-composer.mjs";
 import { relayClose, pairedTermInfo } from "./machine-term.mjs";   // a paired machine's agent's Terminal: the relay's close words
@@ -765,17 +765,17 @@ export const INTERRUPT_REST_MS = 5000;
 function unstickRow(a, ctx, say, onDone = () => {}) {
   const row = document.createElement("span"); row.className = "v2a-unstick"; row.setAttribute("role", "group"); row.setAttribute("aria-label", UNSTICK_WORDS.label);
   const send = async (name, words) => {
-    // A read that fails sends anyway (fail open, as the composer does): the tap is the person's own act.
-    if (name !== "interrupt") {
-      const now = (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id);
-      if (now && !waitingOnChoice(now)) { say(UNSTICK_WORDS.notWaiting(a.name)); onDone(); return false; }
-    }
-    const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
-    const ok = info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys: UNSTICK_KEYS[name] }) : false;
-    say(ok ? UNSTICK_WORDS.sent(words, a.name) : UNSTICK_WORDS.failed(a.name));
-    // Esc or a digit answers the choice, so the row goes. Interrupt doesn't (a dialog can ignore Ctrl-C): the row stays, Interrupt rests.
-    if (ok && name !== "interrupt") onDone();
-    return ok;
+    const r = await pressUnstick({
+      name,
+      readAgent: async () => (await ctx.api("/api/studio/agents").catch(() => null))?.agents?.find?.((/** @type {any} */ x) => x?.id === a.id) ?? null,
+      sendKeys: async (keys) => {
+        const info = await ctx.api(`/api/studio/agents/${encodeURIComponent(a.id)}/terminal`, { fresh: true }).catch(() => null);
+        return info?.ws ? await sendKeysOnce({ connect: () => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${info.ws}`), keys }) : false;
+      },
+    });
+    say(r.outcome === "sent" ? UNSTICK_WORDS.sent(words, a.name) : r.outcome === "not-waiting" ? UNSTICK_WORDS.notWaiting(a.name) : UNSTICK_WORDS.failed(a.name));
+    if (!r.keepRow) onDone();
+    return r.outcome === "sent";
   };
   for (const [name, words, title] of [["escape", UNSTICK_WORDS.escape, ""], ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["4", "4", ""], ["interrupt", UNSTICK_WORDS.interrupt, UNSTICK_WORDS.interruptTitle]]) {
     const b = document.createElement("button"); b.type = "button"; b.className = "or-btn small"; b.textContent = words; b.dataset.unstick = name;
