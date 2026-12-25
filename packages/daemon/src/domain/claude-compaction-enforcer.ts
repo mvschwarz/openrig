@@ -2561,10 +2561,13 @@ export class ClaudeCompactionEnforcer {
     };
     // Asked before any of /compact is written, never between its paste and its Enter: withholding the Enter then would
     // leave the command in the seat's input box with no owner to clear it.
+    let compactedOnItsOwn = false;
     const checkNotCompacted = () => {
       if (attempt.startedAt !== undefined
-        && this.matchingCompactSignal(input.sessionName, { attemptId: attempt.attemptId, writeAt: attempt.startedAt, generation: attempt.occupantGeneration, sessionId: null, transcriptPath: null }))
+        && this.matchingCompactSignal(input.sessionName, { attemptId: attempt.attemptId, writeAt: attempt.startedAt, generation: attempt.occupantGeneration, sessionId: null, transcriptPath: null })) {
+        compactedOnItsOwn = true;
         throw new DeliveryGuardError("seat_compacted_on_its_own", "The seat compacted on its own after this attempt began; /compact was not submitted.");
+      }
     };
     const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
     // Whatever the command could not carry, the restore request carries instead. An explicitly
@@ -2619,6 +2622,7 @@ export class ClaudeCompactionEnforcer {
       delete attempt.compactInFlight;
     }
     if (!result.ok || result.outcome === "retained") {
+      if (compactedOnItsOwn) result = { ...result, reason: "seat_compacted_on_its_own" };
       if (result.inputReadFailure) {
         attempt.inputReadFailure = { stage: "compact", ...result.inputReadFailure };
         this.persist(input.sessionName, attempt.attemptId, { inputReadFailure: attempt.inputReadFailure });
@@ -2645,7 +2649,7 @@ export class ClaudeCompactionEnforcer {
       // A typing-guard draft hold (`draft_*`) is `not_reached` too, but it is a refusal, not an idle wait: it stops
       // as not sent, and a fresh attempt may begin after the retry cooldown.
       const draftHold = policyDraftHold || (typeof result.reason === "string" && result.reason.startsWith("draft_"));
-      if (attempt.status === "waiting" && notSent && phase === "not_reached" && !draftHold
+      if (attempt.status === "waiting" && notSent && phase === "not_reached" && !draftHold && !compactedOnItsOwn
         && (attempt.mode === "automatic" || this.now() < attempt.deadlineAt!)) {
         return { ok: false, reason: "waiting_for_idle", deferredBy: { reason: result.reason, activity: result.activity } };
       }

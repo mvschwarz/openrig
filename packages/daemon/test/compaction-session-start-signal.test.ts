@@ -168,7 +168,6 @@ it('a report that lands while the paste is prepared, after the first write check
     return paste(session, text);
   };
   await e.maybeAutoCompact(high);
-  await tick(e);
   expect(compacts(f)).toHaveLength(0);
   expect(e.getPreparationState(seat)).toMatchObject({status: 'stopped', reason: 'seat_compacted_on_its_own', compact: 'not_sent'});
 });
