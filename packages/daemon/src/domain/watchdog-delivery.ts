@@ -46,6 +46,9 @@ export function watchdogQueueWriters(queue: QueueRepository) {
 /** The most ids one occurrence tries past a closed row of its own before giving up with no input. */
 const QUEUE_ONLY_ROW_ID_TRIES = 100;
 const OPEN_ROW_STATES = new Set(["pending", "in-progress", "blocked"]);
+// These guard refusals cannot name this attempt's managed recipient. Other pre-input failures
+// (transport unavailable, a draft, a paused guard) still name their recipient and retain their own outcome.
+const UNRESOLVED_GUARD_TARGET = new Set(["guard_target_changed", "guard_target_unknown"]);
 
 /** The input adapter; scheduled occurrence custody is reconciled outside the actual transport call. */
 export function makeWatchdogDeliver(deps: {
@@ -228,6 +231,10 @@ export function makeWatchdogDeliver(deps: {
           ...(beforeWrite ? { beforeWrite } : {}), ...(refreshTarget ? { onInputEffect: (effect: "pasted" | "submitted") => { if (effect === "pasted") inputPasted = true; } } : {}) });
       if ((recipientChanged || recipientUnresolved) && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
         return recipientChanged ? recipientMoved() : unresolved();
+      }
+      if (source.policy === PARKED_OWNER_POLICY_NAME && UNRESOLVED_GUARD_TARGET.has(result.reason ?? "")
+        && result.sent === false && result.inputPhase !== "attempted" && result.inputPhase !== "written") {
+        return unresolved();
       }
       const fact = readSendOutcome(result, writtenFact(result));
       // A held reminder keeps the transport's own reason (what held it), as a failure does, so its history can name it.

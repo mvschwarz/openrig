@@ -194,6 +194,14 @@ describe("local Studio composition", () => {
     expect(runtime.sdkEnvironment).toMatchObject({ OPENRIG_AUTH_BEARER_TOKEN: undefined, OPENRIG_TERMINAL_BEARER_TOKEN: undefined });
   });
 
+  it("gives the UI host the daemon's key for agents' app requests, and the SDK never; with no key, neither has one, whatever Core's environment says", () => {
+    const stale = { PATH: "/usr/bin", OPENRIG_STUDIO_DAEMON_KEY: "stale" };
+    const keyed = localStudioComposition({ ...options(), environment: stale, daemonKey: "k-1" }).runtime;
+    expect([{ ...keyed.environment, ...keyed.uiEnvironment }, { ...keyed.environment, ...keyed.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual(["k-1", undefined]);
+    const none = localStudioComposition({ ...options(), environment: stale }).runtime;
+    expect([{ ...none.environment, ...none.uiEnvironment }, { ...none.environment, ...none.sdkEnvironment }].map((c) => c.OPENRIG_STUDIO_DAEMON_KEY)).toEqual([undefined, undefined]);
+  });
+
   it("tells both children the vendored openrig-core folder, the copy seats load; without one, nothing, whatever Core's environment says", () => {
     const told = (corePluginDir?: string, environment: NodeJS.ProcessEnv = { PATH: "/usr/bin" }) => {
       const { runtime } = localStudioComposition({ ...options(), environment, ...(corePluginDir ? { corePluginDir } : {}) });

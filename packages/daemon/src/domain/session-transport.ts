@@ -1068,7 +1068,11 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   // The program's own /model picker: its highlighted row can sit above the scan window, and Enter there confirms it.
   const modelPicker = options.runtime === "codex" ? currentCodexModelPicker(paneContent)
     : options.runtime === undefined || options.runtime === "claude-code" ? currentClaudeModelMenu(paneContent) : null;
-  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? currentClaudeMcpMenu(paneContent) ?? findCurrentClaudeQuestion(paneContent);
+  // Claude's MCP approval prompts, likewise: read on a Claude seat, one read without its runtime, or a plain terminal (where a
+  // person may run Claude); on an agent of another kind (Codex, Pi, OMP, a community harness) one on the screen is its output.
+  const mcpMenu = options.runtime == null || options.runtime === "claude-code" || options.runtime === "terminal"
+    ? currentClaudeMcpMenu(paneContent) : null;
+  const programSelection = modelPicker ?? themeMenu ?? claudePicker ?? mcpMenu ?? findCurrentClaudeQuestion(paneContent);
   // A Claude permission dialog draws its answers as numbered rows (`❯ 1. Yes`), which the generic selector below reads as a
   // choice, and the wake ladder then routes as one. Its footer names it, so it's read as the permission prompt it is. The
   // program's own menus and AskUserQuestion above stay choices; either way nothing is typed into it. Only the current

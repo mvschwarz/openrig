@@ -78,6 +78,28 @@ describe("PL-019 projectRigToGraph: agentActivity + currentQitems", () => {
     expect(result.nodes[0].data.agentActivity).toEqual(RUNNING_ACTIVITY);
   });
 
+  it("projects sessionStatus and intentionallyStopped without changing the stored status", () => {
+    const input = makeRig(
+      [
+        { id: "n1", logicalId: "stopped" },
+        { id: "n2", logicalId: "lost" },
+      ],
+      [],
+      [
+        { ...makeRunningSession("n1"), status: "exited" },
+        makeRunningSession("n2"),
+      ]
+    );
+    const base = { startupStatus: null, canonicalSessionName: null, restoreOutcome: "n-a" };
+    const overlay: InventoryOverlay[] = [
+      { ...base, logicalId: "stopped", sessionStatus: "exited", intentionallyStopped: true },
+      { ...base, logicalId: "lost", sessionStatus: "detached", intentionallyStopped: false },
+    ];
+    const [stopped, lost] = projectRigToGraph(input, overlay).nodes;
+    expect(stopped.data).toMatchObject({ status: "exited", sessionStatus: "exited", intentionallyStopped: true });
+    expect(lost.data).toMatchObject({ status: "running", sessionStatus: "detached", intentionallyStopped: false });
+  });
+
   it("projects context token totals onto RFNodeData when overlay carries them", () => {
     const input = makeRig(
       [{ id: "n1", logicalId: "alpha", role: "worker" }],
