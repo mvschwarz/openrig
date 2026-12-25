@@ -46,7 +46,9 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin, unless this app already has it, they've declined it, or they've said not to ask about it (step 2). In Codex, ask earlier: with the shared Codex
+5. Then offer the openrig plugin, unless this app already has it, they've declined it, or they've said not to ask about it (step 2).
+   Say in one clause what it does, so they can decide: it brings the team's questions, seat prompts and results into
+   this conversation by themselves, so they don't have to ask you to check. In Codex, ask earlier: with the shared Codex
    config writes you name before Codex seats first start, as its own question in that message
    ([references/writes-and-scope.md](references/writes-and-scope.md)). Otherwise (in Codex, only if that moment has
    passed), it's due once their answers to the
@@ -145,6 +147,11 @@ has the cases.
   it reports `daemonBind`. A no to Herdr is
   `--no-herdr`; keeping it on this computer is `rig config set daemon.host 127.0.0.1` before the daemon starts. Don't
   ask again about anything this message settled. Setup doesn't start the daemon.
+  Leave setup's router-line question out of that message (its `router_line` step, which shows a line naming
+  `OPENRIG_SESSION_NAME` and `rig skill loadout`): a newcomer can't judge it, and with no answer OpenRig writes nothing,
+  while every seat still finds its own skills. Raise it only if they ask what OpenRig writes into `CLAUDE.md` or
+  `AGENTS.md`, in plain words ("OpenRig can add one line to each agent's CLAUDE.md or AGENTS.md pointing it at its own
+  skills; without it they still find them"), and save their answer with `rig setup --router-line yes` or `no`.
   Leave the openrig plugin out of that list: it's offered later (step 2), and in Codex with the config writes you name
   before Codex seats start.
   Then `rig doctor`, and carry any missing login into the handoff. Read setup's whole output, not just its end: step 2
@@ -167,6 +174,12 @@ commands; if the two ever differ, this step is right.
 - **Start OpenRig:** `rig daemon status`, and `rig daemon start` if it isn't running. If a supervisor (systemd, launchd)
   runs it, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
   `rig preflight` and `rig doctor` don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
+  **If they sign in to Claude with a setup token** (`CLAUDE_CODE_OAUTH_TOKEN` in their shell, from `claude setup-token`),
+  a daemon you start from your own tool may not have it: there `claude auth status` can say logged out while it says
+  logged in (`oauth_token`) in their terminal, and the kernel then reads as blocked on Claude's sign-in. When that
+  happens, don't ask them to run `claude auth login`: ask them to run `rig daemon stop` and then `rig daemon start` in
+  a terminal of their own, outside this app, where the token is set, then read `rig status` again. A normal Claude
+  sign-in (`/login`) isn't affected.
   Keep it. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
   the goal: if no one is registered, make that offer, whether or not the start's output named it, and register only
   on the person's yes.

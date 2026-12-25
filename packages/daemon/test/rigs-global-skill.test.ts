@@ -73,6 +73,20 @@ describe("the rigs skill installed globally", () => {
     expect(skill).not.toContain("person-facing version");
   });
 
+  // A newcomer's first run (a fresh box, Start here): the plugin offer says what it's for, setup's router-line question
+  // isn't put to a newcomer in OpenRig's own terms, and a setup-token sign-in isn't sent to claude auth login.
+  it("first run: the plugin offer says what it does, the router-line question waits, and a setup token restarts the daemon from the person's shell", () => {
+    for (const dir of [SOURCE, PACKAGED]) {
+      const skill = readFileSync(join(dir, "SKILL.md"), "utf8");
+      const plugin = readFileSync(join(dir, "references", "install-and-plugin.md"), "utf8");
+      expect(skill).toContain("Say in one clause what it does");
+      expect(plugin).toContain("Say in one clause what it does");
+      expect(skill).toContain("Leave setup's router-line question out of that message");
+      expect(skill).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(skill).toContain("don't ask them to run `claude auth login`");
+    }
+  });
+
   it("is not an openrig-core plugin skill", () => {
     expect(existsSync(resolve(import.meta.dirname, "../assets/plugins/openrig-core/skills/rigs"))).toBe(false);
   });

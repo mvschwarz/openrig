@@ -29,7 +29,7 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   missing isn't harmless: say which one, and that a team may need it (`starter` runs its reviewer on Codex). Pass it on
   in the handoff so the operator fits the team before anything starts.
 
-- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it, they've already said no, or they've said not to ask about it. **Ask it as its own question,
+- **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it, they've already said no, or they've said not to ask about it. Say in one clause what it does, so they can decide: it brings the team's questions, seat prompts and results into this conversation by themselves, so they don't have to ask you to check. **Ask it as its own question,
   once you've relayed the person's answers to the operator's first questions after the handover, or, at your first turn
   after the handover, if no question from the operator is waiting then (SKILL.md step 2), in a message of its own: not
   in a list of optional extras, and not together with joining, registering or the operator's questions.** If a
