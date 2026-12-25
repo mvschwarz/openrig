@@ -43,6 +43,8 @@ type Seat = {
   clientActivity?: () => number | null;
   /** How many of the next Enters fail as a killed tmux client's does (nothing submitted). */
   failedEnters?: number;
+  /** The transport's clock, when a test needs to place a person's activity between its reads. */
+  now?: () => Date;
 };
 
 describe("a typed message to a Claude seat counts as taken on Claude's own report (#14)", () => {
@@ -51,7 +53,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   afterEach(() => { db.close(); });
 
   function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null,
-    failedEnters = 0 }: Seat = {}) {
+    failedEnters = 0, now }: Seat = {}) {
     const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
     const rig = rigRepo.createRig("my-rig");
     const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime });
@@ -123,7 +125,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const setting: { deliver?: boolean } = {};
     const slept: number[] = [];
     const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); },
-      deliverOverDraft: () => setting.deliver ?? true });
+      deliverOverDraft: () => setting.deliver ?? true, ...(now ? { now } : {}) });
     return { transport, setting, tmux, submitted, calls, state, hook, at, slept: () => slept.reduce((a, b) => a + b, 0) };
   }
   const send = (s: ReturnType<typeof seat>, text: string, opts?: SendOpts, deliverOverDraft?: () => boolean) => {
@@ -725,6 +727,31 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.submitted).toEqual([`${draft}check 17: reply pong17`]);
     expect(joined.ownPasteSubmitted).toBeUndefined();
     expect(joined.warning).toContain("had a draft at its prompt and transport.draft_delivery is deliver");
+  });
+
+  // The box read clear, then, before the paste, a person typed the message's exact text; the paste timed out and never
+  // landed. Their activity came after that clear read, so the text isn't OpenRig's: no Enter is pressed on it, even when
+  // the activity was more than a second before the paste itself.
+  it("a person who types the exact text between the clear read and a paste that never lands gets no Enter as OpenRig's", async () => {
+    const text = "check 18: reply pong18";
+    const start = Date.parse("2026-12-25T12:00:00.000Z");
+    let clock = start;
+    const s = seat({ now: () => new Date(clock), clientActivity: () => start + 500 });
+    const tmux = s.tmux as unknown as { sendText: ReturnType<typeof vi.fn> };
+    let firstRead = true;
+    // The clear read happens at the start; the paste two seconds later.
+    // The input-box read is the full-screen capture (no line count); the readiness read before it takes the last rows.
+    s.at.capture = (lines) => { if (firstRead && !lines) { firstRead = false; clock += 2_000; } };
+    tmux.sendText.mockImplementationOnce(async () => {
+      s.calls.push(`paste-timeout:${text}`);
+      s.state.composer = text; // the person's own typing, not the paste
+      return { ok: false as const, code: "send_failed", inputIssued: true,
+        message: "tmux did not answer within 30 s and its client was ended; the write may still have happened." };
+    });
+    expect(await send(s, text, undefined, () => false)).toMatchObject({ ok: false, inputPhase: "attempted" });
+    const after = await send(s, "check 19: reply pong19", undefined, () => false);
+    expect(s.submitted, JSON.stringify({ calls: s.calls, after })).toEqual([]);
+    expect(after).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
   });
 
   // Unknown, so deliver and report: a box that can't be read from a server that answers settles nothing, so the next

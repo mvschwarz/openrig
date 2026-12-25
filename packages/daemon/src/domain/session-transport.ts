@@ -4740,12 +4740,17 @@ export class SessionTransport {
     // send with its own input rule (managed compaction, a deliberate interaction) and an unreadable box are unchanged.
     const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
     const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? this.draftDeliveryChoice() : undefined;
-    // Whether this read saw the box clear just before the paste: only then can text there later be this send's own.
+    // Whether this read saw the box clear just before the paste: only then can text there later be this send's own. When it
+    // was read (taken before the read): a person active at the terminal after that may have typed what's there, so it's the
+    // ownership cutoff for a paste that wasn't confirmed, not the later paste time.
     let boxReadClear = false;
+    let boxReadAt = this.now().getTime();
     if (boxRuntime && draftChoice) {
+      boxReadAt = this.now().getTime();
       let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       // OpenRig's own earlier message in the box isn't a person's draft (#14): submitted first, then the box is read again.
       if ((box.status === "typed" || box.status === "typed-with-suggestion") && !ownLeftoverSubmitted && await submitOwnLeftover()) {
+        boxReadAt = this.now().getTime();
         box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
       }
       boxReadClear = box.status === "empty" || (box.status === "likely-suggestion" && box.confidence === "high");
@@ -4853,10 +4858,11 @@ export class SessionTransport {
     // A slash command is never recorded: pressing Enter on it again would run it again, and its sender (managed
     // compaction's /compact, say) decides that itself. A message that only starts with a path ("/tmp/x is ready") is.
     // The record is unsettled: the next send reads the box before it types (below).
-    const noteUnsubmitted = (): void => {
+    // `ownedFrom` is the cutoff for a person's activity: the paste time, or for a paste that wasn't confirmed, the clear read.
+    const noteUnsubmitted = (ownedFrom: number = pastedAt): void => {
       if ((runtime !== "claude-code" && runtime !== "codex") || !sessionMeta.nodeId || promptOverride || arrowKey || SLASH_COMMAND.test(text)
         || opts?.preserveInput || opts?.typedExactly || opts?.expectedActivity !== undefined || opts?.deliverNowOrNotAtAll) return;
-      this.ownLeftovers.set(sessionMeta.nodeId, { occupant: this.currentOccupant(sessionMeta.nodeId), text, pastedAt, unsettled: true });
+      this.ownLeftovers.set(sessionMeta.nodeId, { occupant: this.currentOccupant(sessionMeta.nodeId), text, pastedAt: ownedFrom, unsettled: true });
     };
     const tagIssued = (error: unknown): never => {
       if (writeIssued && error && typeof error === "object") (error as { inputAttempted?: boolean }).inputAttempted = true;
@@ -4913,7 +4919,7 @@ export class SessionTransport {
       // Whether this paste landed is unknown: the next send to this occupant settles it before it types (see above). It's
       // recorded only when the box read clear just before the paste: otherwise matching text there may be a person's
       // draft, and OpenRig never presses Enter on it as its own.
-      if (!noInput && boxReadClear) noteUnsubmitted();
+      if (!noInput && boxReadClear) noteUnsubmitted(boxReadAt);
       return observe({
         ok: false,
         sessionName,

@@ -186,6 +186,22 @@ describe("C: the adapter's quick check", () => {
     else expect(result.notAnswering).toBeUndefined();
   });
 
+  // The buffer loaded, then the server read not answering and the paste itself was refused unsent: nothing was typed, so the
+  // write carries the not-answering record, as one ended at its buffer step does.
+  it("a text write whose paste is refused unsent after its buffer loaded carries the not-answering record", async () => {
+    let check = async () => {};
+    const ran: string[] = [];
+    const t = adapterOn({ answers: () => false, call: async (argv) => { ran.push(argv[1]!); if (argv[1] === "load-buffer") await check(); return ""; } });
+    // While the buffer loads a quick check gets no answer; once it has loaded (its own answer ended the reading), the server
+    // reads not answering again before the paste.
+    check = async () => { expect(await t.adapter.answersWithin()).toBe("not_answering"); };
+    const result = await t.adapter.sendText("%1", "hello", () => t.hold());
+    if (result.ok) throw new Error("the write should have failed");
+    expect(ran).not.toContain("paste-buffer");
+    expect(result.inputIssued).toBe(false);
+    expect(result.notAnswering).toMatchObject({ since: "2026-12-24T06:00:00.000Z" });
+  });
+
   it("a slow call whose server answers the quick check is left to finish", async () => {
     setTmuxExecTimeoutMs(1_500);
     const t = adapterOn({ answers: () => true, call: async (argv) => {

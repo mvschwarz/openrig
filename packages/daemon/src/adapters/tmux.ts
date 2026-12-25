@@ -2671,9 +2671,9 @@ export class TmuxAdapter {
         } catch { /* best-effort cleanup */ }
       }
       const failure = classifyWriteError(err);
-      // Ended at the buffer step (no check or paste of this send had started) because the server doesn't answer: the
-      // caller is told that, not only that the write failed.
-      const silent = bufferLoaded ? null : tmuxNotAnswering(err);
+      // Ended at the buffer step (no check or paste of this send had started), or with the paste refused unsent, because the
+      // server doesn't answer: nothing was typed, so the caller is told that, not only that the write failed.
+      const silent = bufferLoaded && inputIssued ? null : tmuxNotAnswering(err);
       return failure.ok ? failure : { ...failure, inputIssued, ...(silent ? { notAnswering: silent } : {}) };
     } finally {
       if (created) {
